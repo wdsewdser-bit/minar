@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { usageWindows, rateLimitWindow, mergeWindows } from '../quota.mjs';
+
+test('rejected quota reports exhaustion and retains the reset without utilization', () => {
+  const [w] = rateLimitWindow({ status:'rejected', rateLimitType:'five_hour', resetsAt:100 }, 50);
+  assert.deepEqual(w, { id:'five_hour', used_percent:100, reset_at_ms:100000, observed_at_ms:50, source:'claude:rate_limit_event' });
+});
 import { ClaudeBridgeSession } from '../session.mjs';
 test('usage projects percentages and ISO resets without retaining secrets',()=>{
  const w=usageWindows({token:'SECRET',rate_limits:{five_hour:{utilization:42,resets_at:'2030-01-01T00:00:00Z',token:'SECRET'},seven_day:{utilization:12,resets_at:null}}},123);
@@ -37,6 +42,29 @@ test('active SDK queries usage proactively then keeps timestamped cache on failu
  await session.initialize({cwd:process.cwd(),model:'haiku'});const turn=await session.sendTurn({prompt:'test',streaming_input:true});await turn.completion;
  const quota=await session.queryUsage();assert.equal(calls,2);assert.equal(quota.windows.find(w=>w.id==='five_hour').used_percent,35);assert.equal(quota.windows.find(w=>w.id==='seven_day').used_percent,20);assert.equal(quota.stale,true);assert.equal(typeof quota.observed_at_ms,'number');assert(!JSON.stringify(events).includes('SECRET'));assert(!events.some(e=>e.event==='stream_message'&&e.data.type==='rate_limit_event'));await session.stop();
 });
+test('SDK rejection with a generic terminal error preserves its structured reset', async () => {
+  const events = [];
+  const reset = Math.ceil(Date.now() / 1000) + 3600;
+  const session = new ClaudeBridgeSession({ emitEvent: e => events.push(e),
+    selfCheckFn: async () => ({sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}),
+    sdkQuery: () => ({
+      async *[Symbol.asyncIterator]() {
+        yield {type:'system',subtype:'init',session_id:'rejected-quota'};
+        yield {type:'rate_limit_event',rate_limit_info:{status:'rejected',rateLimitType:'five_hour',resetsAt:reset,private_value:'SECRET'}};
+        yield {type:'result',session_id:'rejected-quota',is_error:true,errors:['generic error']};
+      }, close() {},
+    }),
+  });
+  await session.initialize({cwd:process.cwd(),model:'haiku'});
+  const turn = await session.sendTurn({prompt:'test',streaming_input:true,poll_quota:false});
+  await turn.completion;
+  const summary = events.find(e => e.event === 'turn_completed')?.data;
+  assert.equal(summary?.is_error, true);
+  assert.equal(summary?.result_text, 'Claude usage limit rejected: ' + JSON.stringify({reset_at_ms:reset * 1000}));
+  assert(!JSON.stringify(events).includes('SECRET'));
+  await session.stop();
+});
+
 test('no active query is unknown and does not start a paid conversation',async()=>{
  const session=new ClaudeBridgeSession({emitEvent:()=>{}});assert.deepEqual(await session.queryUsage(),{windows:[],observed_at_ms:null,stale:true});
 });

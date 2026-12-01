@@ -114,6 +114,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Persist routing changes before the next complete turn starts executing.
     fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent], _user_turn: bool) -> Result<(), RuntimeError> { Ok(()) }
 
+    /// Return true only after the host durably schedules recovery from a known quota reset.
+    fn schedule_quota_recovery(&self, _session: &SessionId, _run: &RunId, _error: &ProviderError) -> bool { false }
+
     /// Disabled by default; semantic classification belongs to the shared host decision backend.
     /// Host supplies trusted backend kind; provider names and model IDs cannot imply subscription.
     fn tier_cache_provider_kind(&self, _provider:&ProviderId)->String {"unknown".into()}
@@ -1474,6 +1477,7 @@ struct ActiveTurn {
     request: TurnRequest,
     deferred_job_receipts: Option<(MessageId, Vec<String>)>,
     provider_failed: bool,
+    quota_recovery_scheduled: bool,
     reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
     cancel: CancellationToken,
     phase: InFlightPhase,
@@ -2321,6 +2325,7 @@ where
             request: queued.request,
             deferred_job_receipts,
             provider_failed: false,
+            quota_recovery_scheduled: false,
             reply: Some(queued.reply),
             cancel,
             phase: InFlightPhase::RunningStep(tokio::spawn(async {
@@ -2683,6 +2688,7 @@ where
                             }
                         }
                         turn.provider_failed = true;
+                        turn.quota_recovery_scheduled = self.backend.schedule_quota_recovery(&self.session_id, &turn.run_id, &err);
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
@@ -3438,7 +3444,7 @@ where
         };
         let notification_turn = !turn.request.job_notification_ids.is_empty();
         let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
-            || (status == RunStatus::Failed && turn.provider_failed));
+            || (status == RunStatus::Failed && turn.provider_failed && !turn.quota_recovery_scheduled));
         if self.in_turn_rollover_limit.is_some() && status != RunStatus::Succeeded {
             if let Err(error) = self.persist_delegation_segment(&mut turn) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
@@ -3455,9 +3461,8 @@ where
         }
         if (status == RunStatus::Succeeded || notification_turn) && self.tower_engine.is_some() {
             let mut turn_messages = std::mem::take(&mut turn.messages);
-            if pause_job_wakes {
-                // input.enqueued keeps the timeline card. Do not also carry the failed
-                // prompt in model history; the next user turn will receive it once.
+            if pause_job_wakes || (notification_turn && turn.quota_recovery_scheduled) {
+                // Keep the timeline card, but do not carry its failed prompt in model history.
                 turn_messages.retain(|message| !message.native_items.iter().any(|item| item.kind == "job_notification"));
             }
             // 最终助手消息与流式活块共享 ID / Final assistant and live block share an ID.
@@ -3598,6 +3603,7 @@ where
                         .expect("active turn always has a start event").clone(),
                     finished: terminal.clone(),
                     pause_wakes: pause_job_wakes,
+                    quota_recovery_scheduled: turn.quota_recovery_scheduled,
                 });
                 match persist_turn_commit_with_notifications(&store, &mut commit_req, notification, turn.deferred_job_receipts.take()) {
                     Ok(outcome) => {

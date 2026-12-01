@@ -220,6 +220,8 @@ rpc_methods! {
     ClaudeChannelSet => "claude.channel.set",
     CacheKeepaliveGet => "cache.keepalive.get",
     CacheKeepaliveSet => "cache.keepalive.set",
+    QuotaAutomationGet => "quota.automation.get",
+    QuotaAutomationSet => "quota.automation.set",
     AuthLoginStart => "auth.login.start",
     AuthLoginSubmit => "auth.login.submit",
     AuthLoginCancel => "auth.login.cancel",

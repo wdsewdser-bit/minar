@@ -387,6 +387,15 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             false,
             None,
         ),
+        429 if serde_json::from_str::<serde_json::Value>(&failure.body)
+            .is_ok_and(|body| body["type"] == "subscription_reset") => (
+            ProviderError::RateLimited {
+                message: format!("HTTP 429 rate limited: {summary}"),
+                retry_after_ms: failure.retry_after_ms,
+            },
+            false,
+            None,
+        ),
         429 => (
             ProviderError::RateLimited {
                 message: format!("HTTP 429 rate limited: {summary}"),

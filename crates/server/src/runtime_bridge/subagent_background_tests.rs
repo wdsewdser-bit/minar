@@ -9,6 +9,133 @@ async fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
     }).await.expect("subagent test condition did not become ready")
 }
 
+#[tokio::test]
+async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let runner = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+    let exec = |call, input| runner.execute(CallId::new(call), "subagent".into(), input, CancellationToken::new());
+    for input in [json!({}), json!({"task":"", "brief":"do not use the alias here"}),
+        json!({"task":" \t\n\u{3000}"}), json!({"brief":"   ", "background":false})] {
+        let result = exec("empty-task", input).await;
+        assert!(result.is_error, "{}", result.output);
+        assert!(result.output.contains("'task'") && result.output.contains("non-empty"), "{}", result.output);
+    }
+    let empty = exec("empty-list", json!({"action":"list"})).await;
+    assert!(!empty.is_error);
+    assert_eq!(serde_json::from_str::<Value>(&empty.output).unwrap(), json!({"items":[]}));
+    assert!(f.events(&sid, "subagent.started").is_empty());
+    assert!(provider.take_requests().is_empty());
+
+    let finish_success = Arc::new(tokio::sync::Notify::new());
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(finish_success.clone(), vec![
+        ModelEvent::TextDelta { text: "验".repeat(220) }
+    ]));
+    provider.high_scripts.lock().unwrap().push_back(ScriptAction::Hang { cancelled: Arc::new(AtomicBool::new(false)), started: None });
+    let task = "fx.js. Do not include the second sentence";
+    // Exercise the actual background tool admission path with a real parent run.
+    provider.push_low(tool_call_events("named-first", "subagent", json!({"task":task, "context":"fresh"})));
+    provider.push_low(tool_call_events("named-second", "subagent", json!({"task":task, "tier":"high", "context":"fresh"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent continued".into() }]);
+    send(&f, &sid, "named-dispatch").await;
+    assert_eq!(f.finalized(&sid).await["text"], "parent continued");
+    let started = f.events(&sid, "subagent.started");
+    assert_eq!(started.len(), 2);
+    let first = started[0]["child_id"].as_str().unwrap();
+    let second = started[1]["child_id"].as_str().unwrap();
+    let requests = provider.take_requests();
+    for (call, name, child) in [("named-first", "fx-js", first), ("named-second", "fx-js-2", second)] {
+        let identity = json!({"name":name,"child_id":child,"task_summary":"fx.js."});
+        assert!(requests.iter().any(|r| has_tool_result(r, call, &identity.to_string(), false)), "missing admission: {identity}");
+    }
+    let list = exec("list-running", json!({"action":"list"})).await;
+    let list: Value = serde_json::from_str(&list.output).unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert!(list["items"].as_array().unwrap().iter().all(|item| item["status"] == "running" && item["resumable"] == false));
+
+    provider.push_low(vec![ModelEvent::TextDelta { text: "received success".into() }]);
+    finish_success.notify_one();
+    let success = wait_for(|| notice(&f, &sid, "succeeded")).await;
+    assert_eq!(success["notification"]["summary"], format!("子代理 fx-js（fx.js.）成功：{}", "验".repeat(200)));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "received stop".into() }]);
+    assert_eq!(f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":second})).unwrap()["status"], "requested");
+    let interruption = wait_for(|| notice(&f, &sid, "interrupted")).await;
+    assert_eq!(interruption["notification"]["child_id"], second);
+    assert!(interruption["notification"]["summary"].as_str().unwrap().starts_with("子代理 fx-js-2（fx.js.）已中断：被中断："));
+
+    let mut long_task = "查".repeat(45);
+    long_task.push_str("。这一句不需要显示");
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Error(ProviderError::Transport {
+        message: "mid-stream network fixture failure".into(), retryable: false,
+    }));
+    provider.push_low(tool_call_events("named-fail", "subagent", json!({"name":"fleet-js", "task":long_task, "context":"fresh"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent waiting for notice".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "received failure".into() }]);
+    // Let the previous wake turn settle before submitting a real user turn.
+    wait_for(|| (f.events(&sid, "run.finished").len() >= 3).then_some(())).await;
+    send(&f, &sid, "named-fail-turn").await;
+    let failed = wait_for(|| notice(&f, &sid, "failed")).await;
+    let failed = &failed["notification"];
+    assert_eq!(failed["task_summary"], "查".repeat(40));
+    let prefix = format!("子代理 fleet-js（{}）失败：传输错误：", "查".repeat(40));
+    assert!(failed["summary"].as_str().unwrap().starts_with(&prefix), "{failed}");
+    assert!(failed["error"].as_str().unwrap().contains("mid-stream network fixture failure"), "{failed}");
+
+    let list = exec("list-terminal", json!({"action":"list"})).await;
+    let list: Value = serde_json::from_str(&list.output).unwrap();
+    let children = list["items"].as_array().unwrap();
+    assert_eq!(children.len(), 3);
+    for (name, id, status) in [("fx-js", first, "succeeded"), ("fx-js-2", second, "interrupted"),
+        ("fleet-js", failed["child_id"].as_str().unwrap(), "failed")] {
+        let item = children.iter().find(|item| item["name"] == name).unwrap();
+        assert_eq!(item["child_id"], id);
+        assert_eq!(item["status"], status, "{item}");
+        assert_eq!(item["resumable"], true, "{item}");
+        assert!(item["last_activity_at_ms"].as_i64().unwrap() > 0);
+        assert_eq!(item["failure_reason"].is_null(), status == "succeeded", "{item}");
+    }
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_safeguard_notice_keeps_model_tag_and_original_excerpt_without_retry() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let original = format!("safeguards flagged / Details: [reasoning_extraction] {}", "原".repeat(160));
+    provider.push_med_error(ProviderError::Protocol { message: original.clone() });
+    provider.push_low(tool_call_events("safeguard-child", "subagent", json!({
+        "name":"check-js", "task":"Review parser tests", "context":"fresh"
+    })));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent continues".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent sees error".into() }]);
+    send(&f, &sid, "safeguard-parent").await;
+    let failed = wait_for(|| notice(&f, &sid, "failed")).await;
+    let failed = &failed["notification"];
+    let terminal = f.events(&sid, "subagent.failed").pop().unwrap();
+    let provider_error = terminal["error"].as_str().unwrap();
+    assert!(provider_error.contains(&original), "{terminal}");
+    let expected_excerpt: String = provider_error.chars().take(160).collect();
+    assert_eq!(failed["summary"], format!("子代理 check-js（Review parser tests）失败：上游安全过滤误报（模型 model-med 拦截，细节标签 reasoning_extraction，与任务内容不一定相关）：{expected_excerpt}"));
+    let requests = provider.take_requests();
+    let child_requests: Vec<_> = requests.iter().filter(|r| r.session_id.as_str() == failed["child_id"].as_str().unwrap()).collect();
+    assert_eq!(child_requests.len(), 1, "an upstream filter must not retry or switch models");
+    assert_eq!(child_requests[0].model_id, "model-med");
+    f.shutdown().await;
+}
+
+#[test]
+fn subagent_failure_details_recognize_upstream_markers_and_other_categories() {
+    use super::super::subagent_background::failure_reason;
+    for (raw, label) in [
+        ("reasoning_extraction", "上游安全过滤误报（模型 Sonnet 拦截，细节标签 reasoning_extraction，与任务内容不一定相关）"),
+        ("AUP rejection", "上游安全过滤误报（模型 Sonnet 拦截，细节标签 AUP，与任务内容不一定相关）"),
+        ("safeguards flagged", "上游安全过滤误报（模型 Sonnet 拦截，细节标签 未提供，与任务内容不一定相关）"),
+        ("auth required", "被拒"), ("deadline exceeded", "超时"), ("protocol error", "模型报错"),
+        ("cancelled", "被中断"), ("transport error", "传输错误"),
+        ("transport error: connection refused", "传输错误"), ("request refused", "被拒"),
+    ] {
+        assert_eq!(failure_reason(raw, Some("Sonnet"), false, false), format!("{label}：{raw}"));
+    }
+}
+
 async fn send(f: &Fixture, sid: &str, id: &str) {
     f.service.turn_send(&f.admin, command(id, json!({
         "session_id": sid, "skip_prefetch": true,
@@ -70,7 +197,8 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
             matches!(b, Block::Text { text } if text.contains("<result>BACKGROUND_EVIDENCE_42") && text.contains(one))
         })));
     assert_eq!(f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":two})).unwrap()["status"], "requested");
-    wait_for(|| f.events(&sid, "subagent.failed").into_iter().find(|e| e["child_id"] == two && e["state"] == "cancelled")).await;
+    let ended = wait_for(|| f.events(&sid, "subagent.failed").into_iter().find(|e| e["child_id"] == two && e["state"] == "cancelled")).await;
+    assert_eq!(ended["status"], "interrupted");
     f.shutdown().await;
 }
 
@@ -95,12 +223,13 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     wait_for(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
     let card = notice(&f, &sid, "interrupted").unwrap();
     assert_eq!(card["notification"]["job_id"], child);
+    assert_eq!(card["notification"]["summary"], "子代理 interrupted-task（interrupted task）已中断：被中断：宿主重启中断了后台子代理；可用名称或 ID 续接。");
     assert!(f.service.store.get_job_notification(card["notification"]["id"].as_str().unwrap()).unwrap().unwrap().delivered_at.is_some());
     assert_eq!(restarted.session_subagents(json!({"session_id":sid})).unwrap()["items"][0]["state"], "interrupted");
     // Retire the now-obsolete in-memory task before running the resumed child.
     f.service.registry.cancel_subagents(Some(&sid), None).await;
     provider.push_med(vec![ModelEvent::TextDelta { text: "RESUMED_RESULT".into() }]);
-    provider.push_low(tool_call_events("resume-interrupted", "subagent", json!({"resume":child,"brief":"continue"})));
+    provider.push_low(tool_call_events("resume-interrupted", "subagent", json!({"resume":"interrupted-task","task":"continue"})));
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_CONTINUED_AFTER_RESTART".into() }]);
     restarted.turn_send(&f.admin, command("resume-after-restart", json!({"session_id":sid, "skip_prefetch":true,
         "content":[{"type":"text","text":"resume after restart"}]}))).await.unwrap();
@@ -142,7 +271,7 @@ async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraw
     }))).await.unwrap();
     assert_eq!(f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"][0]["state"], "cancelled");
     assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
-    assert!(notice(&f, &sid, "cancelled").is_none());
+    assert!(notice(&f, &sid, "interrupted").is_none());
     f.shutdown().await;
 }
 
@@ -188,7 +317,7 @@ async fn files_only_restores_running_child_writes_and_keeps_its_notification() {
     assert!(!reader_cancelled.load(Ordering::SeqCst));
     assert!(f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"].as_array().unwrap()
         .iter().any(|item| item["readonly"]==true && item["state"]=="running"));
-    let card = wait_for(|| notice(&f,&sid,"cancelled")).await;
+    let card = wait_for(|| notice(&f,&sid,"interrupted")).await;
     assert_eq!(card["notification"]["job_id"], child);
     let row = f.service.store.get_job_notification(card["notification"]["id"].as_str().unwrap()).unwrap().unwrap();
     assert_ne!(serde_json::from_str::<Value>(&row.payload).unwrap()["withdrawn"], true);

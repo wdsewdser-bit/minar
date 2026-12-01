@@ -9,7 +9,7 @@ const selfCheckFn = async () => ({ checked_at: 1, sdk: { available: true, resume
 const usage = { input_tokens: 5, cache_creation_input_tokens: 100, cache_read_input_tokens: 200, output_tokens: 2 };
 const server = id => ({ harness: { env: { HARNESS_MCP_TOKEN: 'test', HARNESS_MCP_CATALOG: id } } });
 
-async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false } = {}) {
+async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false, automatic = false } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
@@ -18,8 +18,10 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     const args = JSON.parse(raw);
     assert.equal(req.headers['x-harness-window-nonce'], 'private');
     ops.push(args);
-    const data = args.op === 'prepare' ? { switch: args.native === 'old-native', token: 'proposal-1',
-      limit_tokens: limit, forced: retryHard && ops.some(op => op.op === 'failed'), prompt: 'Continue, earlier action already completed' }
+    const data = args.op === 'prepare' || args.op === 'prepare_auto' ? {
+      switch: args.op === 'prepare_auto' || args.native === 'old-native', token: 'proposal-1', old: 'old-native',
+      limit_tokens: limit, forced: retryHard && ops.some(op => op.op === 'failed'),
+      prompt: automatic ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed' }
       : args.op === 'commit' ? { committed: committed = true } : { ok: true };
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(data));
@@ -27,11 +29,11 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
   await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
   const bridge = new ClaudeBridgeSession({ selfCheckFn, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
     const idx = calls.push(options);
-    const id = idx === 2 || idx === 4 ? 'new-native' : 'old-native';
-    if (idx === 2 && failCandidate) throw Error('candidate startup failed');
+    const id = automatic || idx === 2 || idx === 4 ? 'new-native' : 'old-native';
+    if ((automatic || idx === 2) && failCandidate) throw Error('candidate startup failed');
     yield { type: 'system', subtype: 'init', session_id: id };
     const requestUsage = idx === 3 && retryHard ? { ...usage, input_tokens: limit } : usage;
-    const usedTool = idx === 1 || (idx === 3 && retryHard);
+    const usedTool = !automatic && (idx === 1 || (idx === 3 && retryHard));
     const message = { id: 'model-' + idx, model: 'claude-haiku-5-5', usage: requestUsage, content: usedTool ? [
       { type: 'tool_use', id: 'old-tool-' + idx, name: 'mcp__harness__run_code', input: {} },
     ] : [{ type: 'text', text: 'DONE' }] };
@@ -47,17 +49,21 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
         yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
         return;
       }
-    } else if (idx === 2 || idx === 4) {
+    } else if (automatic || idx === 2 || idx === 4) {
       assert.equal(committed, true, 'candidate frames must be gated by a durable ACK');
     }
     yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'end_turn', result: 'DONE', usage };
   })() });
   try {
-    await bridge.initialize({ model: 'claude-haiku-5-5' });
+    await bridge.initialize({ model: 'claude-haiku-5-5', ...(automatic ? { session_id: 'old-native' } : {}) });
     const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: 'Initial request', system_prompt: 'Prefix bytes\n\n固定', poll_quota: false,
       mcp_servers: server('base'), ...(enabled ? { context_handoff: {
-        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk',
+        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic,
       } } : {}) });
+    if (automatic && failCandidate) {
+      await assert.rejects(turn.completion, { code: 'AUTO_HANDOFF_FAILED' });
+      return { calls, ops, events };
+    }
     if (limit <= 305 && !retryHard) {
       await assert.rejects(turn.completion, e => e.code === 'HANDOFF_PREFIX_TOO_LARGE');
       assert.equal(ops.some(op => op.op === 'commit'), false);
@@ -71,7 +77,7 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     assert.equal(events.filter(e => e.event === 'turn_started').length, 1);
     assert.equal(events.filter(e => e.event === 'turn_completed').length, 1);
     assert.equal(events.filter(e => e.event === 'stream_message' && e.data.type === 'result').length, 1);
-    assert.equal(executionCount, retryHard ? 2 : 1);
+    assert.equal(executionCount, automatic ? 0 : retryHard ? 2 : 1);
     return { calls, ops, events, summary };
   } finally {
     await bridge.stop();
@@ -113,6 +119,22 @@ test('a failed requested switch does not disable a later hard-limit switch', asy
   assert.equal(calls[3].resume, undefined);
   assert.equal(ops.filter(op => op.op === 'prepare').length, 2);
   assert.equal(summary.session_id, 'new-native');
+});
+
+test('a completed-turn wake starts in a fresh candidate without first resuming the old window', async () => {
+  const { calls, ops, events, summary } = await exercise({ automatic: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].resume, undefined);
+  assert.deepEqual(ops.map(op => op.op), ['enabled', 'prepare_auto', 'commit', 'observe', 'complete']);
+  assert.equal(events.filter(e => e.event === 'window_handoff').length, 1);
+  assert.equal(summary.session_id, 'new-native');
+});
+
+test('a completed-turn candidate failure does not send the continuation to the old window', async () => {
+  const { calls, ops } = await exercise({ automatic: true, failCandidate: true });
+  assert.equal(calls.length, 1);
+  assert.equal(ops.find(op => op.op === 'failed')?.continuing_old_window, false);
+  assert.equal(ops.some(op => op.op === 'commit'), false);
 });
 
 test('disabled in-turn handoff retains the original query and MCP catalog without installing hooks', async () => {
@@ -161,6 +183,11 @@ test('CLI fallback records degradation without switching or updating the CLI cat
     assert.deepEqual(ops, ['degraded']);
     assert(events.some(e => e.event === 'warning' && e.data.code === 'IN_TURN_HANDOFF_UNAVAILABLE'));
     assert(!events.some(e => e.event === 'window_handoff'));
+    const before = args;
+    await assert.rejects(bridge.sendTurn({ prompt: 'Automatic continuation', mcp_servers: server('base'),
+      context_handoff: { endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: true },
+    }), { code: 'AUTO_HANDOFF_UNAVAILABLE' });
+    assert.equal(args, before, 'automatic continuation must not spawn a CLI query');
   } finally {
     await bridge.stop();
     endpoint.closeAllConnections();

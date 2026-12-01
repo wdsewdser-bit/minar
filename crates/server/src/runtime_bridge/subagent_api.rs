@@ -94,6 +94,10 @@ pub(super) struct Dispatch<'a> {
     pub thinking: ThinkingLevel,
     pub tier: Tier,
     pub brief: String,
+    pub task: &'a str,
+    pub task_summary: &'a str,
+    pub name_base: &'a str,
+    pub child_name: &'a mut String,
     pub fork_prefix: Option<(Vec<String>, Value)>,
     pub readonly: bool,
     pub max_rollovers: Option<&'a Value>,
@@ -118,7 +122,7 @@ pub(super) struct Report {
     pub actual_model: Option<String>,
     pub timed_out: bool,
     pub cancelled: bool,
-    pub failed: bool,
+    pub failure_reason: Option<String>,
     pub partial: bool,
     pub child_session: bool,
     pub resume_fallback_reason: Option<String>,
@@ -133,7 +137,7 @@ impl Report {
             actual_model: None,
             timed_out: false,
             cancelled: false,
-            failed: true,
+            failure_reason: None,
             partial: false,
             child_session: false,
             resume_fallback_reason: None,
@@ -195,17 +199,21 @@ impl SessionToolRunner {
                 dispatch.tier, dispatch.thinking, &features, settings,
                 sessions::ChildSessionMeta {
                     call_id: dispatch.call_id.as_str(), trigger: dispatch.trigger, trigger_reason: dispatch.trigger_reason,
-                    brief: &dispatch.brief, readonly: dispatch.readonly, automatic: dispatch.automatic,
+                    brief: dispatch.task, readonly: dispatch.readonly, automatic: dispatch.automatic,
+                    name_base: dispatch.name_base, task_summary: dispatch.task_summary,
                 }, job,
             )
         } else {
             sessions::touch_resumed_child_session(
                 &self.dispatcher, child_id, &dispatch.provider_id, &dispatch.model_id, dispatch.tier,
-                dispatch.thinking, &features, dispatch.readonly, Some(settings), &dispatch.brief, job,
+                dispatch.thinking, &features, dispatch.readonly, Some(settings), dispatch.task, dispatch.task_summary, job,
             )
         };
         match prep {
-            Ok(seq) => super::set_dispatch_seq(registry, child_id, seq),
+            Ok((seq, name)) => {
+                *dispatch.child_name = name;
+                super::set_dispatch_seq(registry, child_id, seq);
+            }
             Err(error) => return Report::error(error),
         }
         let info = json!({
@@ -213,7 +221,8 @@ impl SessionToolRunner {
             "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
             "thinking": dispatch.thinking, "readonly": dispatch.readonly, "automatic": dispatch.automatic,
             "trigger": dispatch.trigger, "trigger_reason": dispatch.trigger_reason,
-            "brief": bounded(&dispatch.brief, 12000),
+            "brief": bounded(dispatch.task, 12000),
+            "subagent_name": dispatch.child_name.as_str(), "task_summary": dispatch.task_summary, "state": "running",
             "context": dispatch.context, "context_fallback_reason": dispatch.context_fallback_reason,
             "resumed": dispatch.is_resume, "background": dispatch.background.is_some(),
         });
@@ -227,7 +236,7 @@ impl SessionToolRunner {
             None,
             now,
         );
-        if let Some(bg) = dispatch.background.as_deref_mut() { bg.admit(); }
+        if let Some(bg) = dispatch.background.as_deref_mut() { bg.admit(dispatch.child_name, dispatch.task_summary); }
         let initial_run_seq = if dispatch.is_resume {
             sessions::next_run_seq_for_stream(&self.store, child_id)
         } else {
@@ -375,7 +384,13 @@ impl SessionToolRunner {
             .and_then(|r| r.map_err(|e| e.to_string()));
         let mut outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(error) => return Report::error(error),
+            Err(error) => {
+                let mut report = Report::error(stopped.unwrap_or(&error));
+                report.timed_out = timed_out;
+                report.cancelled = !timed_out && dispatch.cancel.is_cancelled();
+                report.child_session = true;
+                return report;
+            }
         };
         let partial = execution.partial.lock().expect("partial");
         // Completed steps are already written by the actor. Only salvage text from
@@ -418,7 +433,7 @@ impl SessionToolRunner {
                     None
                 }
             });
-        let failed = error.is_some();
+        let failure_reason = error.clone();
         let mut has_partial = false;
         let output = if let Some(error) = error {
             let ledger = self.store.read_with(|c| {
@@ -469,8 +484,8 @@ impl SessionToolRunner {
             usage: partial.usage.clone(),
             actual_model: partial.actual_model.clone(),
             timed_out,
-            cancelled: outcome.status == RunStatus::Cancelled && dispatch.cancel.is_cancelled() && !timed_out,
-            failed,
+            cancelled: !timed_out && (stopped.is_some() || outcome.status == RunStatus::Cancelled),
+            failure_reason,
             partial: has_partial,
             child_session: true,
             resume_fallback_reason,

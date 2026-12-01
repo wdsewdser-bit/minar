@@ -232,6 +232,13 @@ impl Server {
         let loopback = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mut tasks = Vec::new();
+        if let Some(runtime) = self.runtime.clone() {
+            let quota_stop = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                runtime.run_quota_automation(quota_stop).await;
+                Ok(())
+            }));
+        }
         let router = self.clone().router();
         let mut local_stop = stop_rx.clone();
         tasks.push(tokio::spawn(async move {

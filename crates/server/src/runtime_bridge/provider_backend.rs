@@ -275,6 +275,14 @@ impl RuntimeBackend for SessionBackend {
         }
         Ok(())
     }
+    fn schedule_quota_recovery(&self, session: &SessionId, run: &RunId, error: &ProviderError) -> bool {
+        if self.api_child.is_some() { return false; }
+        match quota_automation::schedule_rejection(&self.registry,session.as_str(),run.as_str(),error) {
+            Ok(scheduled) => scheduled,
+            Err(error) => { eprintln!("could not schedule quota recovery for {session}: {error}"); false }
+        }
+    }
+
     fn validate_rewind_target(
         &self,
         session: &SessionId,
@@ -406,8 +414,28 @@ impl ProviderRegistry {
                 })
             });
         }
+        let quota_notice = request.messages.iter().rev().find(|message| message.role == Role::User)
+            .and_then(|message| message.native_items.iter().find(|item| item.kind == "job_notification"
+                && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota."))));
+        if quota_notice.is_some_and(|item| item.payload["provider_id"] != request.provider_id.as_str()
+            || !quota_automation::route_matches(self, &item.payload)) {
+            return Box::pin(async { Err(ProviderError::AuthRequired {
+                message: "未投递额度通知：订阅账号或会话路由已变化".into(),
+            }) });
+        }
+        use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND};
+        let auto_handoff = request.messages.iter().rev().find(|message| message.role == Role::User)
+            .and_then(|message| message.native_items.iter().find(|item|
+                item.kind == "job_notification" && item.payload["kind"] == AUTO_WAKE_KIND));
+        let auto_handoff = if let Some(item) = auto_handoff {
+            match serde_json::from_value::<AutoHandoff>(item.payload.clone()) {
+                Ok(wake) if !api_child && wake.provider_id == request.provider_id.as_str()
+                    && wake.model_id == request.model_id => Some(wake),
+                _ => return Box::pin(async { Err(ProviderError::Protocol { message: "Automatic handoff route changed".into() }) }),
+            }
+        } else { None };
         let mut fallback_reason = None;
-        if !api_child && self.catalog_available(request.provider_id.as_str()) == Some(false) {
+        if !api_child && quota_notice.is_none() && auto_handoff.is_none() && self.catalog_available(request.provider_id.as_str()) == Some(false) {
             if let Some(store) = self.store() {
                 let route:Option<(String,String,String,String,String)>=store.read_with(|c|{
                     let mut q=c.prepare("SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1")?;
@@ -575,6 +603,9 @@ impl ProviderRegistry {
                     auth::now_ms(),
                 );
             }
+            if auto_handoff.is_some() && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
+                return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
+            }
             if entry.kind == "claude-bridge" || entry.kind == "claude" {
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "claude_bridge".to_owned(),
@@ -602,14 +633,18 @@ impl ProviderRegistry {
                     serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
                 }).transpose()?;
                 let mut window_catalog = None;
-                let window = if !interactive && features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && user_turn {
+                let window = if !interactive && features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && (user_turn || auto_handoff.is_some()) {
                     agy_mcp.pin_claude_window(&session_id, &catalog).map(|id| {
                         window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
                             resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
-                            .map(Arc::new).map_err(|message| ProviderError::Protocol {message})
+                            .map(|turn| Arc::new(turn.with_route(request.provider_id.0.clone(), request.model_id.clone(), auto_handoff.clone())))
+                            .map_err(|message| ProviderError::Protocol {message})
                     }).transpose()?
                 } else { None };
+                if auto_handoff.is_some() && window.is_none() {
+                    return Err(ProviderError::Protocol { message: "Automatic handoff requires an enabled Claude SDK window".into() });
+                }
                 let window_options = window.as_ref().map(|w| harness_providers::claude_bridge::ClaudeContextHandoff(w.bridge_options(&endpoint)));
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 keeper.parents.lock().expect("cache parents").insert(

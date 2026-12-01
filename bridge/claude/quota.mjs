@@ -13,10 +13,13 @@ export function usageWindows(response, at = Date.now()) {
 export function rateLimitWindow(info, at = Date.now()) {
   return WINDOW_IDS.flatMap(id => {
     const unified = info?.unifiedWindows?.[id];
-    const w = Number.isFinite(unified?.utilization) ? unified : info?.rateLimitType === id ? info : null;
-    if (!Number.isFinite(w?.utilization)) return [];
-    return [{ id, used_percent: Math.max(0, Math.min(100, w.utilization * 100)),
-      reset_at_ms: Number.isFinite(w.resetsAt) ? w.resetsAt * 1000 : null,
+    const primary = info?.rateLimitType === id ? info : null;
+    const w = Number.isFinite(unified?.utilization) ? unified : primary;
+    const rejected = primary?.status === 'rejected';
+    if (!rejected && !Number.isFinite(w?.utilization)) return [];
+    const reset = rejected ? (primary.resetsAt ?? w?.resetsAt) : w.resetsAt;
+    return [{ id, used_percent: rejected ? 100 : Math.max(0, Math.min(100, w.utilization * 100)),
+      reset_at_ms: Number.isFinite(reset) ? reset * 1000 : null,
       observed_at_ms: at, source: 'claude:rate_limit_event' }];
   });
 }

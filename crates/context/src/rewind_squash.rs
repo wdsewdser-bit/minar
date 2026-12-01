@@ -650,8 +650,8 @@ fn format_system_squash_summary(
             .map(|e| format!(" evidence=#{}", e))
             .unwrap_or_default();
         lines.push(format!(
-            "- 事务笔记结晶 (<note:{}{}{}{}>): {}",
-            note.kind,
+            "- 事务笔记 (<note:{}{}{}{}>): {}",
+            crate::skeletal_tower::note_display_kind(&note.kind),
             task,
             status,
             ev,

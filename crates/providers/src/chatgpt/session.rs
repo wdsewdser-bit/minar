@@ -147,6 +147,11 @@ impl ChatGptSession {
             .clone()
             .ok_or(AuthError::LoginRequired)
     }
+    /// Local account identity for scoping durable subscription work. Never sent to UI.
+    pub fn current_account_id(&self) -> Option<String> {
+        self.auth().ok().map(|auth| auth.account_id().to_owned())
+    }
+
     pub async fn status(&self) -> Result<Value, AuthError> {
         let _op = self.operation.lock().await;
         self.load().await?;

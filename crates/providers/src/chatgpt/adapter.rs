@@ -202,7 +202,7 @@ impl HttpTransport for StatusTransport {
             let result = inner.post_sse(req, cancel).await;
             let result = result.map_err(|e| match e {
                 crate::HttpTransportError::Status(mut s) => {
-                    s.body = "ChatGPT upstream request rejected (body redacted)".into();
+                    s.body = redacted_status_body(&s);
                     crate::HttpTransportError::Status(s)
                 }
                 other => other,
@@ -216,6 +216,46 @@ impl HttpTransport for StatusTransport {
         })
     }
 }
+fn redacted_status_body(status: &crate::HttpStatusFailure) -> String {
+    const REDACTED: &str = "ChatGPT upstream request rejected (body redacted)";
+    if status.status != 429 { return REDACTED.into(); }
+    let parsed = serde_json::from_str::<serde_json::Value>(&status.body).unwrap_or_default();
+    let err = &parsed["error"];
+    if err["type"] == "overloaded_error" || err["code"] == "overloaded_error" {
+        return "overloaded_error".into();
+    }
+    if err["type"] == "insufficient_quota" || err["code"] == "insufficient_quota" {
+        return "insufficient_quota".into();
+    }
+    let resets_at = err["resets_at"].as_i64().filter(|n| *n > 0);
+    let resets_in = err["resets_in_seconds"].as_i64().filter(|n| *n > 0);
+    if resets_at.is_some() || resets_in.is_some() || status.retry_after_ms.is_some() {
+        // Only allow-list timing metadata. The durable worker, not HTTP retry, waits out the reset.
+        return serde_json::json!({"type":"subscription_reset", "resets_at":resets_at, "resets_in_seconds":resets_in}).to_string();
+    }
+    REDACTED.into()
+}
+
+#[test]
+fn subscription_429_preserves_timing_without_exposing_body_or_retrying() {
+    let mut failure = crate::HttpStatusFailure {
+        status: 429,
+        retry_after_ms: None,
+        body: r#"{"error":{"type":"usage_limit_reached","resets_at":1900000000,"message":"secret"}}"#.into(),
+    };
+    failure.body = redacted_status_body(&failure);
+    assert!(!failure.body.contains("secret"));
+    let (error,retryable,_) = crate::classify_http_failure(failure);
+    assert!(!retryable);
+    let ProviderError::RateLimited { message, .. } = error else { panic!("not a quota error"); };
+    assert_eq!(crate::quota_reset_from_message(&message, 0), Some(1_900_000_000_000));
+    let mut overload = crate::HttpStatusFailure {
+        status:429, retry_after_ms:Some(1000), body:r#"{"error":{"type":"overloaded_error","message":"secret"}}"#.into(),
+    };
+    overload.body = redacted_status_body(&overload);
+    assert!(matches!(crate::classify_http_failure(overload).0,ProviderError::Transport { .. }));
+}
+
 enum RequestFailure {
     Status(crate::HttpStatusFailure),
     Provider(ProviderError),

@@ -802,6 +802,14 @@ fn render_pinned_message(msg: &Message) -> Option<String> {
     }
 }
 
+/// Model-facing label only; persisted note kinds and their parsers stay unchanged.
+pub fn note_display_kind(kind: &str) -> &str {
+    match kind {
+        "reasoning" => "rationale",
+        _ => kind,
+    }
+}
+
 fn format_note_line(n: &LedgerNoteEntry) -> String {
     let pin_prefix = if n.is_pinned { "📌 " } else { "" };
     let task = n
@@ -821,7 +829,7 @@ fn format_note_line(n: &LedgerNoteEntry) -> String {
     format!(
         "- {}[note:{}{}{}{}] {}",
         pin_prefix,
-        normalize_newlines(&n.kind),
+        normalize_newlines(note_display_kind(&n.kind)),
         task,
         status,
         ev,
@@ -844,7 +852,7 @@ fn format_extracted_note(n: &NoteTag) -> String {
         .evidence_seq
         .map(|e| format!(" evidence=#{}", e))
         .unwrap_or_default();
-    format!("[note:{}{}{}{}] {}", n.kind, task, status, ev, n.content)
+    format!("[note:{}{}{}{}] {}", note_display_kind(&n.kind), task, status, ev, n.content)
 }
 
 fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {

@@ -1531,6 +1531,8 @@ export function App() {
                 }}
                 loadCacheKeepalive={async () => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.get",{})).config}
                 saveCacheKeepalive={async config => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.set",{config})).config}
+                loadQuotaAutomation={async () => (await client.call<{config:import("./QuotaAutomationSettings.tsx").QuotaAutomationConfig}>("quota.automation.get",{})).config}
+                saveQuotaAutomation={async config => (await client.call<{config:import("./QuotaAutomationSettings.tsx").QuotaAutomationConfig}>("quota.automation.set",{config})).config}
                 loadMcp={async () => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.get", {})}
                 saveMcp={async (config) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.set", { config })}
                 reconnectMcp={async (server) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.reconnect", server ? { server } : {})}
@@ -1727,7 +1729,7 @@ export function App() {
                   <For each={activeSubagents()}>{item => {
                     const modelText = () => [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
                     const durText = () => formatSubagentDuration(item, subagentListNow());
-                    const summaryText = () => item.trigger_reason || item.brief || "子代理任务";
+                    const summaryText = () => item.task_summary || item.trigger_reason || item.brief || "子代理任务";
                     return (
                       <button
                         type="button"
@@ -1745,7 +1747,7 @@ export function App() {
                           <Show when={item.automatic}><span class="subagent-tag">{item.trigger === "prefetch" ? "预取" : "防滑坡"}</span></Show>
                           <Show when={durText()}><span class="subagent-dur mono">{durText()}</span></Show>
                         </div>
-                        <div class="subagent-row-brief">{summaryText()}</div>
+                        <div class="subagent-row-brief"><Show when={item.name}>{name => <strong>{name()} · </strong>}</Show>{summaryText()}</div>
                         <Show when={item.error}><div class="subagent-row-err">{item.error}</div></Show>
                         <Show when={!item.child_session || !item.child_id}><div class="muted subagent-row-legacy">旧记录无独立子会话</div></Show>
                       </button>

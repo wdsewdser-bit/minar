@@ -785,7 +785,15 @@ impl RuntimeService {
             .unwrap_or(100)
             .clamp(1, 500) as i64;
 
-        let items = self.store.read_with(|c| {
+        let items = list_subagents(&self.store, Some(&self.registry), &session_id, Some(limit))?;
+        Ok(json!({ "items": items }))
+    }
+}
+
+/// One session-scoped projection for both the UI and the parent tool.
+/// The UI keeps its paged session rows; the tool also sees pre-upgrade event-only children.
+pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>, session_id: &str, limit: Option<i64>) -> Result<Vec<Value>> {
+    let items = store.read_with(|c| {
             let parent_exists: bool = c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
                 [&session_id],
@@ -794,7 +802,7 @@ impl RuntimeService {
             if !parent_exists {
                 return Err(harness_store::StoreError::NotFound {
                     entity: "session",
-                    id: session_id.clone(),
+                    id: session_id.to_owned(),
                 });
             }
 
@@ -834,7 +842,7 @@ impl RuntimeService {
                     let entry = by_child.entry(cid).or_insert_with(|| json!({}));
                     if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
                         if etype == "subagent.started" || (etype == "tool.state" && payload["state"] == "running") {
-                            for k in ["state", "finished_at_ms", "duration_ms", "error", "timed_out", "partial"] {
+                            for k in ["state", "status", "finished_at_ms", "duration_ms", "error", "failure_reason", "timed_out", "partial"] {
                                 dst.remove(k);
                             }
                         }
@@ -859,7 +867,8 @@ impl RuntimeService {
             let mut q = c.prepare(
                 "SELECT s.id, s.baseline_tier, s.backend_id, s.model_id, s.current_thinking,
                         s.settings_json, s.state, s.created_at_ms, s.updated_at_ms,
-                        r.state, r.started_at_ms, r.ended_at_ms
+                        r.state, r.started_at_ms, r.ended_at_ms,
+                        (SELECT at_ms FROM event WHERE stream_id=s.id ORDER BY seq DESC LIMIT 1)
                  FROM session s
                  LEFT JOIN run r ON r.rowid = (
                      SELECT r2.rowid FROM run r2
@@ -870,7 +879,7 @@ impl RuntimeService {
                  ORDER BY s.created_at_ms DESC, s.rowid DESC
                  LIMIT ?2",
             )?;
-            let mut rows = q.query((&session_id, limit))?;
+            let mut rows = q.query((session_id, limit.unwrap_or(-1)))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
                 let child_id: String = r.get(0)?;
@@ -885,10 +894,11 @@ impl RuntimeService {
                 let run_state: Option<String> = r.get(9)?;
                 let run_started_at: Option<i64> = r.get(10)?;
                 let run_ended_at: Option<i64> = r.get(11)?;
+                let child_activity_at: Option<i64> = r.get(12)?;
 
                 let settings: Value = serde_json::from_str(&settings_raw).unwrap_or_else(|_| json!({}));
                 let call_id = settings.get("call_id").and_then(Value::as_str).map(str::to_owned);
-                let mut ev = by_child.get(&child_id).cloned().unwrap_or_else(|| json!({}));
+                let mut ev = by_child.remove(&child_id).unwrap_or_else(|| json!({}));
                 if let Some(call) = call_id.as_deref() {
                     if let Some(call_ev) = by_call.get(call).and_then(Value::as_object) {
                         if let Some(dst) = ev.as_object_mut() {
@@ -899,13 +909,8 @@ impl RuntimeService {
                     }
                 }
 
-                let is_active = self
-                    .registry
-                    .cache_keepalive
-                    .active_subagents
-                    .lock()
-                    .expect("active_subagents")
-                    .contains(&child_id);
+                let is_active = registry.is_some_and(|registry| registry.subagent_runs
+                    .lock().expect("subagent runs").contains_key(&child_id));
                 let ev_state = ev["state"].as_str();
                 let state = if is_active {
                     "running"
@@ -955,11 +960,24 @@ impl RuntimeService {
                     .and_then(Value::as_bool)
                     .or_else(|| ev["automatic"].as_bool());
 
+                let name = settings["subagent_name"].as_str().map(str::to_owned)
+                    .unwrap_or_else(|| legacy_child_name(&child_id));
+                let task_summary = settings["task_summary"].as_str().map(str::to_owned)
+                    .unwrap_or_else(|| subagent::task_summary(brief.as_deref().unwrap_or("")));
+                let status = subagent_status(&ev, state, is_active);
+                let last_activity_at_ms = [Some(updated_at_ms), child_activity_at, ev["at_ms"].as_i64(), run_ended_at]
+                    .into_iter().flatten().max().unwrap_or(updated_at_ms);
                 out.push(json!({
                     "child_id": child_id,
+                    "name": name,
+                    "task_summary": task_summary,
+                    "status": status,
+                    "last_activity_at_ms": last_activity_at_ms,
+                    "failure_reason": listed_failure(&ev, status),
+                    "resumable": !is_active,
                     "call_id": ev["call_id"].as_str().or(call_id.as_deref()),
                     "child_session": true,
-                    "state": state,
+                    "state": if state == "cancelled" { state } else if status == "succeeded" { "completed" } else { status },
                     "background": ev["background"],
                     "tier": tier,
                     "provider": provider,
@@ -980,11 +998,45 @@ impl RuntimeService {
                     "error": ev["error"],
                 }));
             }
+            if limit.is_none() {
+                // Do not resurrect a deleted durable child or show a rejected dispatch as a child.
+                let mut exists = c.prepare("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)")?;
+                let mut legacy: Vec<_> = by_child.into_iter().filter(|(_, ev)|
+                    ev["started_at_ms"].is_number() && ev["child_session"] != true).collect();
+                legacy.sort_by(|(a_id, a), (b_id, b)| b["at_ms"].as_i64().cmp(&a["at_ms"].as_i64()).then(a_id.cmp(b_id)));
+                for (child_id, ev) in legacy {
+                    if exists.query_row([&child_id], |row| row.get::<_, bool>(0))? { continue; }
+                    let status = subagent_status(&ev, ev["state"].as_str().unwrap_or("interrupted"), false);
+                    out.push(json!({
+                        "name": legacy_child_name(&child_id), "child_id": child_id, "status": status,
+                        "task_summary": subagent::task_summary(ev["brief"].as_str().unwrap_or("")),
+                        "last_activity_at_ms": ev["at_ms"], "failure_reason": listed_failure(&ev, status), "resumable": true,
+                    }));
+                }
+            }
             Ok(out)
         })?;
+    Ok(items)
+}
 
-        Ok(json!({ "items": items }))
+fn subagent_status(ev: &Value, state: &str, active: bool) -> &'static str {
+    if active { return "running"; }
+    match ev["status"].as_str().unwrap_or(state) {
+        "completed" | "succeeded" if ev["timed_out"] != true => "succeeded",
+        "completed" | "succeeded" | "failed" | "timed_out" => "failed",
+        _ => "interrupted",
     }
+}
+
+fn listed_failure(ev: &Value, status: &str) -> Option<String> {
+    if !matches!(status, "failed" | "interrupted") { return None; }
+    Some(ev["failure_reason"].as_str().map(str::to_owned).unwrap_or_else(|| {
+        let reason = ev["error"].as_str().unwrap_or(if status == "interrupted" {
+            "子代理已停止或宿主已重启，未记录终态"
+        } else { "未记录具体错误" });
+        subagent_background::failure_reason(reason, ev["actual_model"].as_str().or(ev["model"].as_str()),
+            ev["timed_out"] == true, status == "interrupted")
+    }))
 }
 
 pub(super) fn is_child_session(store: &Store, sid: &str) -> Result<bool> {
@@ -998,7 +1050,14 @@ pub(super) fn is_api_child(store: &Store, sid: &str) -> Result<bool> {
     is_child_session(store, sid)
 }
 
+pub(super) fn legacy_child_name(child_id: &str) -> String {
+    let short: String = child_id.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("旧子代理#{short}")
+}
+
 pub(super) struct ChildSessionMeta<'a> {
+    pub name_base: &'a str,
+    pub task_summary: &'a str,
     pub call_id: &'a str,
     pub trigger: &'a str,
     pub trigger_reason: Option<&'a str>,
@@ -1020,7 +1079,8 @@ fn insert_child_session(
     meta: ChildSessionMeta<'_>,
     api_child: Option<subagent::api::ChildSettings>,
     background: Option<subagent_background::Job>,
-) -> Result<Option<u64>> {
+) -> Result<(Option<u64>, String)> {
+    let name_base = meta.name_base.to_owned();
     let brief_excerpt: String = meta.brief.chars().take(2000).collect();
     let mut settings_obj = json!({
         "tier": tier,
@@ -1031,13 +1091,13 @@ fn insert_child_session(
         "trigger": meta.trigger,
         "trigger_reason": meta.trigger_reason,
         "brief": brief_excerpt,
+        "task_summary": meta.task_summary,
         "readonly": meta.readonly,
         "automatic": meta.automatic,
     });
     if let Some(child) = api_child {
         settings_obj["api_child"] = json!(child);
     }
-    let settings = settings_obj.to_string();
     let features = serde_json::to_string(features)?;
     let (parent, sid, provider, model) = (parent.to_owned(), sid.to_owned(), provider.to_owned(), model.to_owned());
     let created = json!({ "session_id": sid, "parent_session_id": parent, "title": "子代理",
@@ -1045,6 +1105,20 @@ fn insert_child_session(
     let now = auth::now_ms();
     let event = format!("evt_{}", auth::random_secret()?);
     dispatcher.commit(move |store| store.write_with(move |tx, _| {
+        // Allocate within the admission transaction so parallel dispatches cannot claim the same name.
+        let name = {
+            let mut query = tx.prepare("SELECT EXISTS(SELECT 1 FROM session WHERE parent_session_id=?1
+                AND json_extract(settings_json,'$.subagent_name')=?2 COLLATE NOCASE)")?;
+            let mut name = name_base.clone();
+            let mut suffix = 2;
+            while query.query_row((&parent, &name), |row| row.get::<_, bool>(0))? {
+                name = format!("{name_base}-{suffix}");
+                suffix += 1;
+            }
+            name
+        };
+        settings_obj["subagent_name"] = json!(name);
+        let settings = settings_obj.to_string();
         tx.execute("INSERT INTO stream (id,kind,last_seq) VALUES (?1,'session',1)", [&sid])?;
         let inserted = tx.execute("INSERT INTO session (id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,
                 features_json,policy_json,settings_json,current_thinking, state,created_at_ms,updated_at_ms,parent_session_id)
@@ -1054,7 +1128,7 @@ fn insert_child_session(
         if inserted == 0 { return Err(harness_store::StoreError::NotFound { entity: "parent session", id: parent }); }
         tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
             VALUES (?1,?2,1,'session.created',1,?3,?4)", (&event,&sid,now,&created))?;
-        background.as_ref().map(|job| job.insert(tx, now)).transpose()
+        Ok((background.as_ref().map(|job| job.insert(tx, now)).transpose()?, name))
     }).map_err(Error::from))
 }
 
@@ -1063,7 +1137,7 @@ pub(super) fn insert_api_child_session(
     dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
     meta: ChildSessionMeta<'_>, background: Option<subagent_background::Job>,
-) -> Result<Option<u64>> {
+) -> Result<(Option<u64>, String)> {
     insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, Some(child), background)
 }
 
@@ -1085,10 +1159,21 @@ pub(in crate::runtime_bridge) fn lookup_resumable_child(
     parent_session_id: &str,
     resume_id: &str,
 ) -> std::result::Result<ResumableChild, String> {
-    let sid = resume_id.to_owned();
+    let selector = resume_id.to_owned();
     let pid = parent_session_id.to_owned();
     store
         .read_with(move |c| {
+            let sid = c.query_row(
+                "SELECT COALESCE(
+                    (SELECT id FROM session WHERE id=?1),
+                    (SELECT id FROM session WHERE parent_session_id=?2 AND state<>'deleted'
+                     AND COALESCE(json_extract(settings_json,'$.subagent_name'), '旧子代理#' || substr(id,-12))=?1 COLLATE NOCASE
+                     ORDER BY created_at_ms, rowid LIMIT 1),
+                    (SELECT json_extract(payload_json,'$.child_id') FROM event
+                     WHERE stream_id=?2 AND type='subagent.started' AND ?1='旧子代理#' || substr(json_extract(payload_json,'$.child_id'),-12)
+                     ORDER BY seq LIMIT 1), ?1)",
+                (&selector, &pid), |r| r.get::<_, String>(0),
+            )?;
             let mut q = c.prepare(
                 "SELECT parent_session_id, active_tier, backend_id, model_id, current_thinking, settings_json
                  FROM session WHERE id=?1 AND state<>'deleted'",
@@ -1267,8 +1352,10 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
     readonly: bool,
     api_child: Option<subagent::api::ChildSettings>,
     brief: &str,
+    task_summary: &str,
     background: Option<subagent_background::Job>,
-) -> Result<Option<u64>> {
+) -> Result<(Option<u64>, String)> {
+    let task_summary = task_summary.to_owned();
     let (sid, provider, model) = (sid.to_owned(), provider.to_owned(), model.to_owned());
     let features_json = serde_json::to_string(features)?;
     let brief_excerpt: String = brief.chars().take(2000).collect();
@@ -1287,6 +1374,10 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
                 settings["explicit_model"] = json!(format!("{provider}/{model}"));
                 settings["readonly"] = json!(readonly);
                 settings["brief"] = json!(brief_excerpt);
+                let name = settings["subagent_name"].as_str().map(str::to_owned)
+                    .unwrap_or_else(|| legacy_child_name(&sid));
+                settings["subagent_name"] = json!(name);
+                settings["task_summary"] = json!(task_summary);
                 settings["child_mode"] = json!(if api_child.is_some() { "api" } else { "bridge" });
                 if let Some(child) = api_child {
                     settings["api_child"] = json!(child);
@@ -1307,7 +1398,7 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
                         now,
                     ),
                 )?;
-                background.as_ref().map(|job| job.insert(tx, now)).transpose()
+                Ok((background.as_ref().map(|job| job.insert(tx, now)).transpose()?, name))
             })
             .map_err(Error::from)
     })
@@ -1399,7 +1490,7 @@ pub(super) fn insert_bridge_child_session(
     dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, meta: ChildSessionMeta<'_>,
     background: Option<subagent_background::Job>,
-) -> Result<Option<u64>> {
+) -> Result<(Option<u64>, String)> {
     insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None, background)
 }
 

@@ -3,13 +3,63 @@ use super::*;
 use harness_store::job_notifications::settle_background_subagent_in_tx;
 pub(super) use harness_store::job_notifications::BackgroundSubagentJob as Job;
 
-pub(super) fn finish(job: &Job, dispatcher: &Dispatcher, state: &str, event: Value, result: &ToolExecResult, now: i64) -> Result<bool> {
+pub(super) fn failure_reason(raw: &str, model: Option<&str>, timed_out: bool, interrupted: bool) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let has = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
+    let excerpt = raw.chars().take(160).collect::<String>().replace(['\r', '\n', '\t'], " ");
+    let aup = lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == "aup");
+    if !interrupted && !timed_out && (aup || has(&["safeguards flagged", "reasoning_extraction"])) {
+        let tag = if lower.contains("reasoning_extraction") { "reasoning_extraction" } else {
+            lower.split_once("details:").and_then(|(_, rest)| rest.trim_start().strip_prefix('['))
+                .and_then(|rest| rest.split_once(']')).map(|(tag, _)| tag)
+                .filter(|tag| !tag.is_empty() && tag.len() <= 40 && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                .unwrap_or(if aup { "AUP" } else { "未提供" })
+        };
+        let model = model.filter(|s| !s.trim().is_empty()).unwrap_or("未知");
+        return format!("上游安全过滤误报（模型 {model} 拦截，细节标签 {tag}，与任务内容不一定相关）：{excerpt}");
+    }
+    let category = if interrupted {
+        "被中断"
+    } else if timed_out {
+        "超时"
+    } else if has(&["cancelled", "canceled", "interrupted", "已取消", "中断"]) {
+        "被中断"
+    } else if has(&["timeout", "timed out", "deadline exceeded", "超时"]) {
+        "超时"
+    } else if has(&["connection refused", "connection reset", "econnrefused", "econnreset", "broken pipe"]) {
+        "传输错误"
+    } else if has(&["denied", "forbidden", "unauthorized", "permission", "auth required", "refused", "rejected", "rate limit", "status 401", "status 403", "status 429", "被拒", "权限"]) {
+        "被拒"
+    } else if has(&["transport", "connection", "broken pipe", "socket", "network", "eof", "传输", "连接"]) {
+        "传输错误"
+    } else {
+        "模型报错"
+    };
+    format!("{category}：{}", if excerpt.trim().is_empty() { "无更多错误详情" } else { &excerpt })
+}
+
+fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value {
+    let name = event["subagent_name"].as_str().map(str::to_owned)
+        .unwrap_or_else(|| sessions::legacy_child_name(&job.child));
+    let task = event["task_summary"].as_str().filter(|s| !s.is_empty()).unwrap_or("未记录任务摘要");
+    let status = event["status"].as_str().unwrap_or("failed");
+    let error = event["failure_reason"].as_str();
+    let (label, detail) = match status {
+        "succeeded" => ("成功", output.trim().chars().take(200).collect::<String>()),
+        "interrupted" => ("已中断", error.unwrap_or("被中断：未记录具体原因").to_owned()),
+        _ => ("失败", error.unwrap_or("模型报错：未记录具体原因").to_owned()),
+    };
+    json!({
+        "version":1, "job_id":job.child, "job_kind":"subagent", "status":status,
+        "origin_run_id":job.origin_run, "summary":format!("子代理 {name}（{task}）{label}：{detail}"),
+        "name":name, "child_id":job.child, "task_summary":task, "error":error,
+        "output":output.chars().take(23800).collect::<String>(), "applied_file_changes":changes,
+    })
+}
+
+pub(super) fn finish(job: &Job, dispatcher: &Dispatcher, state: &str, event: Value, output: &str, changes: usize, now: i64) -> Result<bool> {
+    let payload = notification(job, &event, output, changes);
     let job = job.clone();
-    let payload = json!({
-        "version":1, "job_id":job.child, "job_kind":"subagent", "status":state,
-        "origin_run_id":job.origin_run, "summary":format!("子代理 {}：{state}", job.child),
-        "output": result.output, "applied_file_changes":result.applied_file_changes,
-    });
     let state = state.to_owned();
     dispatcher.commit(move |store| store.write_with(move |tx, _| {
         settle_background_subagent_in_tx(tx, &job, &state, event, payload, now)
@@ -19,17 +69,23 @@ pub(super) fn finish(job: &Job, dispatcher: &Dispatcher, state: &str, event: Val
 pub(super) fn recover(dispatcher: &Dispatcher) -> Result<()> {
     dispatcher.commit(|store| store.write_with(|tx, _| {
         let jobs = {
-            let mut stmt = tx.prepare("SELECT id,session_id,COALESCE(json_extract(spec_json,'$.origin_run_id'),parent_run_id),json_extract(spec_json,'$.child_id'),json_extract(spec_json,'$.call_id')
-                FROM job WHERE kind='subagent' AND state='running' AND json_type(spec_json,'$.dispatch_seq')='integer'")?;
-            let rows = stmt.query_map([], |r| Ok(Job {id:r.get(0)?,parent:r.get(1)?,origin_run:r.get(2)?,child:r.get(3)?,call:r.get(4)?}))?;
+            let mut stmt = tx.prepare("SELECT j.id,j.session_id,COALESCE(json_extract(j.spec_json,'$.origin_run_id'),j.parent_run_id),
+                json_extract(j.spec_json,'$.child_id'),json_extract(j.spec_json,'$.call_id'),s.settings_json
+                FROM job j LEFT JOIN session s ON s.id=json_extract(j.spec_json,'$.child_id')
+                WHERE j.kind='subagent' AND j.state='running' AND json_type(j.spec_json,'$.dispatch_seq')='integer'")?;
+            let rows = stmt.query_map([], |r| Ok((Job {id:r.get(0)?,parent:r.get(1)?,origin_run:r.get(2)?,child:r.get(3)?,call:r.get(4)?}, r.get::<_, Option<String>>(5)?)))?;
             rows.collect::<std::result::Result<Vec<_>,_>>()?
         };
         let now = auth::now_ms();
-        for job in jobs {
-            let reason = "宿主重启中断了后台子代理；可用此 subagent_id 续接。";
-            let payload = json!({"version":1,"job_id":job.child,"job_kind":"subagent","status":"interrupted",
-                "origin_run_id":job.origin_run,"summary":reason,"output":format!("{reason} [subagent_id: {}]",job.child)});
-            settle_background_subagent_in_tx(tx, &job, "interrupted", json!({"call_id":job.call,"error":reason}), payload, now)?;
+        for (job, settings) in jobs {
+            let settings: Value = settings.as_deref().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or(Value::Null);
+            let task = settings["task_summary"].as_str().map(str::to_owned)
+                .unwrap_or_else(|| subagent::task_summary(settings["brief"].as_str().unwrap_or("")));
+            let reason = "宿主重启中断了后台子代理；可用名称或 ID 续接。";
+            let event = json!({"call_id":job.call,"status":"interrupted","error":reason,
+                "subagent_name":settings["subagent_name"],"task_summary":task,"failure_reason":failure_reason(reason, None, false, true)});
+            let payload = notification(&job, &event, reason, 0);
+            settle_background_subagent_in_tx(tx, &job, "interrupted", event, payload, now)?;
         }
         Ok(())
     }).map_err(Error::from))

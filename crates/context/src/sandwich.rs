@@ -322,7 +322,7 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
     }
     if input.features.enable_rationale {
         sections.push(
-            "[RATIONALE_SPEC] 调用 run_code 时必填 rationale（至少15个非空白字符）：操作说明，写清为什么执行这一步、已排除的方案和预期结果；参数被拒绝且工具尚未执行时只允许补充一次，不要重放已执行命令。".to_string()
+            "[RATIONALE_SPEC] 调用 run_code 时必填 rationale（至少15个非空白字符）：操作说明：写明本次操作的用途、不采用的做法和预期结果；参数被拒绝且工具尚未执行时只允许补充一次，不要重放已执行命令。".to_string()
         );
     }
 

@@ -13,7 +13,11 @@ export function restartChildPollOnDispatch(
 export function subagentEventState(previous: Record<string, unknown>, event: DurableEvent): Record<string, unknown> {
   if (event.type === "subagent.started") return { name: "subagent", state: "running" };
   if (event.type === "subagent.completed" || event.type === "subagent.failed") {
-    return { name: "subagent", state: event.data.state ?? (event.type === "subagent.completed" ? "completed" : "failed") };
+    return { name: "subagent", state: event.data.status === "failed" || event.data.status === "interrupted"
+      ? event.data.status : event.data.state ?? (event.type === "subagent.completed" ? "completed" : "failed") };
+  }
+  if (event.data.name === "subagent" && (event.data.status === "failed" || event.data.status === "interrupted")) {
+    return { state: event.data.status };
   }
   // The actor may settle the dispatch tool call before or after the child finishes.
   if (previous.background === true && event.data.background !== true) return { state: previous.state };
@@ -126,6 +130,8 @@ export function mergeSubagentItems(
       : cardState;
     const merged: SubagentItem = {
       child_id: childId ?? existing?.child_id ?? "",
+      name: asStr(card.subagent_name) ?? existing?.name,
+      task_summary: asStr(card.task_summary) ?? existing?.task_summary,
       call_id: callId ?? existing?.call_id,
       child_session: card.child_session === true || existing?.child_session === true,
       state: mergedState,

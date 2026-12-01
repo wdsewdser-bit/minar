@@ -615,15 +615,18 @@ pub const RUN_CODE_DESCRIPTION: &str = include_str!("run_code_desc.md");
 pub fn subagent_tool_schema() -> Value {
     json!({
         "name": "subagent",
-        "description": "Dispatch a subagent for isolated, long-output investigation or independent parallelizable work, or resume an existing subagent from this session via `resume`. By default (`background: true`) the call immediately returns `[subagent_id: <id>]`; continue other work. The result is delivered automatically when the subagent finishes: do not poll. Do not write the same files in parallel. Pass `background: false` only when your next step immediately depends on the result. Prefer passing `resume: <id>` to follow up with an existing subagent instead of creating a new one so its history and context are reused. When resuming, `brief` is sent as the next message and original model/tier/permissions are inherited unless overridden. Keep brief focused on the task goal and acceptance criteria (in fork mode the child already inherits project context). Do not dispatch for simple 1-2 step local lookups or edits you can do directly.",
+        "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list (read-only). Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results arrive automatically; do not poll. Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
         "parameters": {
             "type": "object",
             "properties": {
-                "brief": { "type": "string" },
+                "action": { "type": "string", "enum": ["list"], "description": "Omit to dispatch or resume; list returns the current session's children and their status, failure reason and resumability." },
+                "name": { "type": "string", "description": "Optional short name for a new child. Defaults to a short name from the first task sentence; duplicates receive a suffix." },
+                "task": { "type": "string", "description": "Non-empty task prompt or follow-up message. Required unless action is list." },
+                "brief": { "type": "string", "description": "Legacy alias for task." },
                 "background": { "type": "boolean", "default": true },
                 "resume": {
                     "type": "string",
-                    "description": "Optional existing subagent ID (from `[subagent_id: ...]`) from the current parent session to continue with `brief` as the next message. Rejects unknown, cross-parent, or still-running IDs."
+                    "description": "Existing child name or ID from this parent session. Unknown, cross-parent, or still-running children are rejected."
                 },
                 "context": {
                     "type": "string",
@@ -648,7 +651,6 @@ pub fn subagent_tool_schema() -> Value {
                 "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 3600000 },
                 "allow_write": { "type": "boolean", "description": "Permission requests still follow the parent session policy." }
             },
-            "required": ["brief"],
             "additionalProperties": false
         }
     })
@@ -697,7 +699,7 @@ pub fn run_code_tool_schema() -> Value {
                 },
                 "rationale": {
                     "type": "string",
-                    "description": "Operation note: purpose of this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled."
+                    "description": "Operation note: purpose of this step, approaches not being used, and expected result. At least 15 non-whitespace characters when enabled."
                 },
                 "squash_transaction": {
                     "type": "boolean",

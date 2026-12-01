@@ -477,6 +477,8 @@ impl SessionToolRunner {
                 } else {
                     "exec"
                 }
+            } else if name == "subagent" && input["action"] == "list" {
+                "read"
             } else {
                 tool_effect_class(&name)
             };
@@ -606,7 +608,7 @@ impl SessionToolRunner {
             }
 
             if name == "subagent" {
-                if features.soft_gate {
+                if features.soft_gate && input["action"] != "list" {
                     self_subagent.behavior_gate_record_subagent_adoption();
                 }
                 return self_subagent.dispatch_subagent(call_id, input, cancel, SUBAGENT_ORIGIN.try_with(Clone::clone).ok()).await;

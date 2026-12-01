@@ -2,59 +2,55 @@
   "mode": "classic_tools",
   "tools": [
     {
-      "name": "read",
       "description": "Read file lines or symbol outline with BLAKE3 short revision.",
+      "name": "read",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
+          "end": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "outline_only": {
+            "type": "boolean"
+          },
           "path": {
             "type": "string"
           },
           "start": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "end": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "outline_only": {
-            "type": "boolean"
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [
           "path"
         ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
-      "name": "edit",
       "description": "Apply line-anchored edits guarded by expected_rev (BLAKE3[0..8]).",
+      "name": "edit",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "path": {
-            "type": "string"
-          },
           "edits": {
-            "type": "array",
             "items": {
-              "type": "object",
+              "additionalProperties": false,
               "properties": {
-                "start": {
-                  "type": "integer",
-                  "minimum": 1
-                },
                 "end": {
-                  "type": "integer",
-                  "minimum": 1
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "new_text": {
+                  "type": "string"
                 },
                 "old_anchor": {
                   "type": "string"
                 },
-                "new_text": {
-                  "type": "string"
+                "start": {
+                  "minimum": 1,
+                  "type": "integer"
                 }
               },
               "required": [
@@ -63,10 +59,14 @@
                 "old_anchor",
                 "new_text"
               ],
-              "additionalProperties": false
-            }
+              "type": "object"
+            },
+            "type": "array"
           },
           "expected_rev": {
+            "type": "string"
+          },
+          "path": {
             "type": "string"
           }
         },
@@ -75,18 +75,15 @@
           "edits",
           "expected_rev"
         ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
-      "name": "write",
       "description": "Write file contents with optional expected_rev CAS guard.",
+      "name": "write",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "path": {
-            "type": "string"
-          },
           "content": {
             "type": "string"
           },
@@ -95,50 +92,53 @@
           },
           "force": {
             "type": "boolean"
+          },
+          "path": {
+            "type": "string"
           }
         },
         "required": [
           "path",
           "content"
         ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
-      "name": "grep",
       "description": "Search workspace files with regex pattern and optional glob filter.",
+      "name": "grep",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "pattern": {
-            "type": "string"
-          },
-          "path": {
-            "type": "string"
+          "context_lines": {
+            "minimum": 0,
+            "type": "integer"
           },
           "glob": {
             "type": "string"
           },
-          "context_lines": {
-            "type": "integer",
-            "minimum": 0
-          },
           "max_matches": {
-            "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
           }
         },
         "required": [
           "pattern"
         ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
-      "name": "bash",
       "description": "Execute a shell command in the workspace.",
+      "name": "bash",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
           "cmd": {
             "type": "string"
@@ -147,59 +147,75 @@
             "type": "string"
           },
           "timeout_ms": {
-            "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "type": "integer"
           }
         },
         "required": [
           "cmd"
         ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
+      "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list (read-only). Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results arrive automatically; do not poll. Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
       "name": "subagent",
-      "description": "Dispatch a subagent for isolated, long-output investigation or independent parallelizable work, or resume an existing subagent from this session via `resume`. By default (`background: true`) the call immediately returns `[subagent_id: <id>]`; continue other work. The result is delivered automatically when the subagent finishes: do not poll. Do not write the same files in parallel. Pass `background: false` only when your next step immediately depends on the result. Prefer passing `resume: <id>` to follow up with an existing subagent instead of creating a new one so its history and context are reused. When resuming, `brief` is sent as the next message and original model/tier/permissions are inherited unless overridden. Keep brief focused on the task goal and acceptance criteria (in fork mode the child already inherits project context). Do not dispatch for simple 1-2 step local lookups or edits you can do directly.",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "brief": {
+          "action": {
+            "description": "Omit to dispatch or resume; list returns the current session's children and their status, failure reason and resumability.",
+            "enum": [
+              "list"
+            ],
             "type": "string"
           },
-          "background": {
-            "type": "boolean",
-            "default": true
+          "allow_write": {
+            "description": "Permission requests still follow the parent session policy.",
+            "type": "boolean"
           },
-          "resume": {
-            "type": "string",
-            "description": "Optional existing subagent ID (from `[subagent_id: ...]`) from the current parent session to continue with `brief` as the next message. Rejects unknown, cross-parent, or still-running IDs."
+          "background": {
+            "default": true,
+            "type": "boolean"
+          },
+          "brief": {
+            "description": "Legacy alias for task.",
+            "type": "string"
           },
           "context": {
-            "type": "string",
+            "default": "fork",
+            "description": "fork (default) inherits parent system layers, tools, and post-seal ledger notes for prefix cache reuse; fresh uses a minimal stateless system prompt.",
             "enum": [
               "fork",
               "fresh"
             ],
-            "default": "fork",
-            "description": "fork (default) inherits parent system layers, tools, and post-seal ledger notes for prefix cache reuse; fresh uses a minimal stateless system prompt."
-          },
-          "preset": {
             "type": "string"
           },
-          "tier": {
-            "type": "string",
-            "enum": [
-              "low",
-              "med",
-              "high",
-              "xhigh"
-            ]
+          "files": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "model": {
             "type": "string"
           },
+          "name": {
+            "description": "Optional short name for a new child. Defaults to a short name from the first task sentence; duplicates receive a suffix.",
+            "type": "string"
+          },
+          "preset": {
+            "type": "string"
+          },
+          "resume": {
+            "description": "Existing child name or ID from this parent session. Unknown, cross-parent, or still-running children are rejected.",
+            "type": "string"
+          },
+          "task": {
+            "description": "Non-empty task prompt or follow-up message. Required unless action is list.",
+            "type": "string"
+          },
           "thinking": {
-            "type": "string",
             "enum": [
               "off",
               "low",
@@ -207,73 +223,71 @@
               "high",
               "xhigh",
               "max"
-            ]
+            ],
+            "type": "string"
           },
-          "files": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+          "tier": {
+            "enum": [
+              "low",
+              "med",
+              "high",
+              "xhigh"
+            ],
+            "type": "string"
           },
           "timeout_ms": {
-            "type": "integer",
+            "maximum": 3600000,
             "minimum": 100,
-            "maximum": 3600000
-          },
-          "allow_write": {
-            "type": "boolean",
-            "description": "Permission requests still follow the parent session policy."
+            "type": "integer"
           }
         },
-        "required": [
-          "brief"
-        ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
-      "name": "glob",
       "description": "Find workspace files matching a glob pattern.",
+      "name": "glob",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "pattern": {
-            "type": "string"
+          "max_files": {
+            "minimum": 1,
+            "type": "integer"
           },
           "path": {
             "type": "string"
           },
-          "max_files": {
-            "type": "integer",
-            "minimum": 1
+          "pattern": {
+            "type": "string"
           }
         },
         "required": [
           "pattern"
         ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
-      "name": "effort",
       "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
+      "name": "effort",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "tier": {
-            "type": "string",
+          "duration": {
             "enum": [
-              "low",
-              "med",
-              "high",
-              "xhigh"
-            ]
+              "once",
+              "turn",
+              "pinned"
+            ],
+            "type": "string"
           },
           "model": {
             "type": "string"
           },
+          "reason": {
+            "type": "string"
+          },
           "thinking": {
-            "type": "string",
             "enum": [
               "off",
               "low",
@@ -281,49 +295,48 @@
               "high",
               "xhigh",
               "max"
-            ]
+            ],
+            "type": "string"
           },
-          "duration": {
-            "type": "string",
+          "tier": {
             "enum": [
-              "once",
-              "turn",
-              "pinned"
-            ]
-          },
-          "reason": {
+              "low",
+              "med",
+              "high",
+              "xhigh"
+            ],
             "type": "string"
           }
         },
         "required": [
           "reason"
         ],
-        "additionalProperties": false
+        "type": "object"
       }
     },
     {
-      "name": "history",
       "description": "Query session event history by sequence range or keyword.",
+      "name": "history",
       "parameters": {
-        "type": "object",
+        "additionalProperties": false,
         "properties": {
-          "seq": {
-            "type": "integer",
-            "minimum": 0
-          },
           "from_seq": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "to_seq": {
-            "type": "integer",
-            "minimum": 0
+            "minimum": 0,
+            "type": "integer"
           },
           "keyword": {
             "type": "string"
+          },
+          "seq": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "to_seq": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
-        "additionalProperties": false
+        "type": "object"
       }
     }
   ]

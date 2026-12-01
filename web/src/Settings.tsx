@@ -4,6 +4,7 @@ import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import { ClaudeChannelSettings, type ClaudeChannel } from "./ClaudeChannelSettings.tsx";
 import { CacheKeepaliveSettings } from "./CacheKeepaliveSettings.tsx";
+import { QuotaAutomationSettings, type QuotaAutomationConfig } from "./QuotaAutomationSettings.tsx";
 import { McpSettings } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
@@ -81,6 +82,8 @@ export interface SettingsProps {
   saveClaudeChannel?: (channel: ClaudeChannel) => Promise<ClaudeChannel>;
   loadCacheKeepalive?: () => Promise<CacheKeepaliveConfig>;
   saveCacheKeepalive?: (config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>;
+  loadQuotaAutomation?: () => Promise<QuotaAutomationConfig>;
+  saveQuotaAutomation?: (config: QuotaAutomationConfig) => Promise<QuotaAutomationConfig>;
   loadMcp?: () => Promise<McpStateResponse>;
   saveMcp?: (config: McpConfig) => Promise<McpStateResponse>;
   reconnectMcp?: (server?: string) => Promise<McpStateResponse>;
@@ -416,6 +419,7 @@ export function Settings(props: SettingsProps) {
                 </For>
               </div>
               <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings load={props.loadCacheKeepalive} save={props.saveCacheKeepalive}/></Show>
+              <Show when={props.loadQuotaAutomation}><QuotaAutomationSettings load={props.loadQuotaAutomation!} save={props.saveQuotaAutomation} /></Show>
               <details class="advanced">
                 <summary>高级：内部标志名</summary>
                 <dl class="facts mono">

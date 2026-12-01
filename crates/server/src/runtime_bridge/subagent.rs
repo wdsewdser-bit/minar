@@ -170,6 +170,37 @@ fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+pub(super) fn task_summary(task: &str) -> String {
+    let task = task.trim();
+    let end = task.char_indices().find_map(|(i, c)| {
+        let end = i + c.len_utf8();
+        match c {
+            '\n' | '\r' if i > 0 => Some(i),
+            '。' | '！' | '？' | '.' | '!' | '?'
+                if i > 0 && (!c.is_ascii() || task[end..].chars().next().is_none_or(char::is_whitespace)) => Some(end),
+            _ => None,
+        }
+    }).unwrap_or(task.len());
+    bounded(&task[..end].split_whitespace().collect::<Vec<_>>().join(" "), 40)
+}
+
+fn short_name(source: &str) -> String {
+    let mut words = source.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty());
+    let name = bounded(&words.by_ref().take(5).collect::<Vec<_>>().join("-"), 24);
+    let name = name.trim_end_matches('-');
+    if name.is_empty() { "子代理".into() } else { name.into() }
+}
+
+fn dispatch_task(input: &Value) -> std::result::Result<&str, &'static str> {
+    input.get("task").or_else(|| input.get("brief")).and_then(Value::as_str)
+        .map(str::trim).filter(|text| !text.is_empty())
+        .ok_or("INVALID_ARGUMENT: subagent 'task' (or legacy 'brief') must be a non-empty task description; fill in the task and retry")
+}
+
+fn dispatch_identity(name: &str, child_id: &str, task_summary: &str) -> Value {
+    json!({"name":name, "child_id":child_id, "task_summary":task_summary})
+}
+
 struct BackgroundDispatch {
     origin_run: String,
     admission: Option<oneshot::Sender<ToolExecResult>>,
@@ -177,10 +208,11 @@ struct BackgroundDispatch {
 }
 
 impl BackgroundDispatch {
-    fn admit(&mut self) {
+    fn admit(&mut self, name: &str, task_summary: &str) {
         if let (Some(job), Some(reply)) = (&self.job, self.admission.take()) {
+            let identity = dispatch_identity(name, &job.child, task_summary);
             let _ = reply.send(ToolExecResult::ok_readonly(format!(
-                "子代理已在后台派发。结果会自动送达，无需轮询。\n\n[subagent_id: {}]", job.child
+                "子代理已在后台派发。结果会自动送达，无需轮询。\n{identity}\n\n[subagent_id: {}]", job.child
             )));
         }
     }
@@ -251,7 +283,7 @@ fn parse_optional_resume(input: &Value) -> std::result::Result<Option<String>, S
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| Some(s.to_owned()))
-            .ok_or_else(|| "INVALID_ARGUMENT: subagent 'resume' must be a non-empty subagent ID".to_owned()),
+            .ok_or_else(|| "INVALID_ARGUMENT: subagent 'resume' must be a non-empty subagent name or ID".to_owned()),
     }
 }
 
@@ -274,7 +306,8 @@ fn post_seal_ledger_notes(store: &Store, session_id: &str, sealed_at_ms: i64) ->
     }
     let mut lines = Vec::new();
     for (kind, status, content) in rows {
-        let tag = if status.is_empty() { kind } else { format!("{kind}/{status}") };
+        let kind = harness_context::skeletal_tower::note_display_kind(&kind);
+        let tag = if status.is_empty() { kind.to_owned() } else { format!("{kind}/{status}") };
         lines.push(format!("- [{tag}] {}", content.trim()));
     }
     bounded(&lines.join("
@@ -539,6 +572,25 @@ impl SessionToolRunner {
     }
 
     pub(super) async fn dispatch_subagent(&self, call_id: CallId, input: Value, cancel: CancellationToken, origin: Option<RunId>) -> ToolExecResult {
+        match input.get("action") {
+            Some(action) if action == "list" => {
+                let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
+                return match sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None) {
+                    Ok(items) => {
+                        let items: Vec<_> = items.into_iter().map(|item| json!({
+                            "name": item["name"], "child_id": item["child_id"], "status": item["status"],
+                            "task_summary": item["task_summary"], "last_activity_at_ms": item["last_activity_at_ms"],
+                            "failure_reason": item["failure_reason"], "resumable": item["resumable"],
+                        })).collect();
+                        ToolExecResult::ok_readonly(json!({"items": items}).to_string())
+                    }
+                    Err(error) => subagent_error(error),
+                };
+            }
+            None => {},
+            Some(_) => return subagent_error("INVALID_ARGUMENT: subagent 'action' must be list (omit to dispatch or resume)"),
+        }
+        if let Err(error) = dispatch_task(&input) { return subagent_error(error); }
         match input.get("background") {
             Some(Value::Bool(false)) => return self.execute_subagent(call_id, input, cancel).await,
             None | Some(Value::Bool(true)) => {},
@@ -583,6 +635,18 @@ impl SessionToolRunner {
         cancel: CancellationToken,
         mut background: Option<&mut BackgroundDispatch>,
     ) -> (ToolExecResult, SubagentRunMeta) {
+        let brief_base = match dispatch_task(&input) {
+            Ok(task) => task,
+            Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
+        };
+        let task_summary = task_summary(brief_base);
+        let name_base = match input.get("name").filter(|name| !name.is_null()) {
+            None => short_name(&task_summary).to_lowercase(),
+            Some(name) => match name.as_str().filter(|s| s.chars().any(char::is_alphanumeric)) {
+                Some(name) => short_name(name),
+                None => return (subagent_error("INVALID_ARGUMENT: subagent 'name' must contain a letter or number"), SubagentRunMeta::default()),
+            },
+        };
         let tier = match parse_optional_tier(&input) {
             Ok(t) => t,
             Err(reason) => {
@@ -660,44 +724,19 @@ output,
                 }, SubagentRunMeta::default());
             }
         };
-        let mut resumed_meta: Option<sessions::ResumableChild> = None;
-        if let Some(ref rid) = resume_id {
-            if let Some(ref registry) = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade) {
-                if registry.subagent_runs.lock().expect("subagent runs").contains_key(rid) {
-                    let output = format!("子代理失败，主会话保持原模型继续；原因：SUBAGENT_STILL_RUNNING: subagent '{rid}' is still running");
-                    return (ToolExecResult {
-                        images: Vec::new(),
-                        output,
-                        is_error: true,
-                        applied_file_changes: 0,
-                        squash_requested: false,
-                        tracked_op_succeeded: false,
-                        preflight_status: None,
-                        slump_signal: None,
-                        slump_outcomes: Vec::new(),
-                        harness_notes: Vec::new(), hot_files: Vec::new(),
-                    }, SubagentRunMeta::default());
-                }
+        let resumed_meta = if let Some(ref selector) = resume_id {
+            let meta = match sessions::lookup_resumable_child(&self.store, &self.session_id, selector) {
+                Ok(meta) => meta,
+                Err(reason) => return (subagent_error(reason), SubagentRunMeta::default()),
+            };
+            if self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|registry|
+                registry.subagent_runs.lock().expect("subagent runs").contains_key(&meta.child_id)) {
+                return (subagent_error(format!("SUBAGENT_STILL_RUNNING: subagent '{selector}' is still running")), SubagentRunMeta::default());
             }
-            match sessions::lookup_resumable_child(&self.store, &self.session_id, rid) {
-                Ok(meta) => resumed_meta = Some(meta),
-                Err(reason) => {
-                    let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
-                    return (ToolExecResult {
-                        images: Vec::new(),
-                        output,
-                        is_error: true,
-                        applied_file_changes: 0,
-                        squash_requested: false,
-                        tracked_op_succeeded: false,
-                        preflight_status: None,
-                        slump_signal: None,
-                        slump_outcomes: Vec::new(),
-                        harness_notes: Vec::new(), hot_files: Vec::new(),
-                    }, SubagentRunMeta::default());
-                }
-            }
-        }
+            Some(meta)
+        } else {
+            None
+        };
         let is_resume = resumed_meta.is_some();
         let insert_row = resumed_meta.as_ref().is_none_or(|m| m.parent_session_id.is_none());
         let explicit_tier = input.get("tier").filter(|v| !v.is_null()).is_some()
@@ -711,7 +750,6 @@ output,
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let brief_base = input.get("brief").and_then(Value::as_str).unwrap_or("");
         let extra_anchors = self.file_anchors_from_input(&input);
         let full_brief = if extra_anchors.is_empty() {
             brief_base.to_owned()
@@ -754,6 +792,7 @@ output,
                     format!("{}-{}", call_id, auth::now_ms())
                 }))
             });
+        let name_base = if is_resume && insert_row { sessions::legacy_child_name(&child_id) } else { name_base };
         let mut resolved_tier = if !explicit_tier {
             resumed_meta.as_ref().map(|m| m.tier).unwrap_or(tier)
         } else {
@@ -812,12 +851,11 @@ output,
         let mut dispatched_child = None;
         let mut has_child_session = false;
         let mut was_cancelled = false;
-        let mut api_failed = false;
+        let mut api_error = None;
+        let mut child_name = String::new();
         let mut live_guard = None;
 
-        let result = if brief_base.trim().is_empty() {
-            Err("TaskBrief is required".into())
-        } else if let Ok((mut provider_id, mut model_id, default_thinking)) = target {
+        let result = if let Ok((mut provider_id, mut model_id, default_thinking)) = target {
             let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
             if let Some(registry) = registry {
                 let fork_snap = if is_resume {
@@ -943,6 +981,10 @@ output,
                         thinking,
                         tier: resolved_tier,
                         brief: fork_brief,
+                        task: brief_base,
+                        task_summary: &task_summary,
+                        name_base: &name_base,
+                        child_name: &mut child_name,
                         fork_prefix: fork_system.zip(fork_tools_schema),
                         readonly,
                         max_rollovers: input.get("max_rollovers"),
@@ -964,9 +1006,9 @@ output,
                     actual_model = result.actual_model;
                     timed_out = result.timed_out;
                     has_partial = result.partial;
-                    has_child_session = result.child_session;
+                    has_child_session = result.child_session || !child_name.is_empty();
                     was_cancelled = result.cancelled;
-                    api_failed = result.failed;
+                    api_error = result.failure_reason;
                     resume_fallback_reason = result.resume_fallback_reason;
                     result.output
                 } else {
@@ -1020,7 +1062,9 @@ output,
                                 call_id: call_id.as_str(),
                                 trigger,
                                 trigger_reason: trigger_reason.as_deref(),
-                                brief: &brief_base,
+                                brief: brief_base,
+                                name_base: &name_base,
+                                task_summary: &task_summary,
                                 readonly,
                                 automatic,
                             },
@@ -1037,13 +1081,15 @@ output,
                             &features,
                             readonly,
                             None,
-                            &brief_base,
+                            brief_base,
+                            &task_summary,
                             background.as_ref().and_then(|bg| bg.job.as_ref()).cloned(),
                         )
                     };
                     match session_prep {
                     Err(error) => Err(error.to_string()),
-                    Ok(dispatch_seq) => {
+                    Ok((dispatch_seq, name)) => {
+                        child_name = name;
                         set_dispatch_seq(&registry, &child_id, dispatch_seq);
                         has_child_session = true;
                         let child_run_id = format!("{child_id}-run-{child_run_seq}");
@@ -1134,6 +1180,9 @@ output,
                                 "thinking": thinking,
                                 "child_id": child_id,
                                 "child_session": true,
+                                "subagent_name": child_name,
+                                "task_summary": task_summary,
+                                "state": "running",
                                 "readonly": readonly,
                                 "automatic": automatic,
                                 "trigger": trigger,
@@ -1148,7 +1197,7 @@ output,
                             started_at_ms,
                         );
 
-                        if let Some(bg) = background.as_deref_mut() { bg.admit(); }
+                        if let Some(bg) = background.as_deref_mut() { bg.admit(&child_name, &task_summary); }
                         let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
                         let mut work_changes = 0usize;
                         let work = self.subagent_work(
@@ -1313,6 +1362,15 @@ output,
                 Some(reason),
             ),
         };
+        let explicitly_cancelled = was_cancelled && !timed_out;
+        let status = if explicitly_cancelled { "interrupted" }
+            else if timed_out || is_error || api_error.is_some() { "failed" }
+            else { "succeeded" };
+        let error_reason = error_reason.or(api_error).or_else(|| timed_out.then(|| "未完成：子代理超时 / deadline exceeded".into()));
+        let failure_reason = (status != "succeeded").then(|| subagent_background::failure_reason(
+            error_reason.as_deref().unwrap_or("子代理未完成"), actual_model.as_deref().or(resolved_model.as_deref()),
+            timed_out, explicitly_cancelled,
+        ));
         let duration_ms = started.elapsed().as_millis() as u64;
         let summary = (!is_error).then(|| bounded(&output, 2000));
         let out_truncated = output.chars().count() > 16000;
@@ -1331,6 +1389,10 @@ output,
                 "duration_ms": duration_ms,
                 "summary": summary,
                 "error": error_reason,
+                "failure_reason": failure_reason,
+                "status": status,
+                "subagent_name": (!child_name.is_empty()).then_some(child_name.as_str()),
+                "task_summary": task_summary,
                 "usage": usage_out,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
@@ -1339,18 +1401,18 @@ output,
                 "timed_out": timed_out,
                 "partial": has_partial,
         });
-        let explicitly_cancelled = was_cancelled && !timed_out;
         let bg_job = background.as_ref().filter(|bg| bg.admission.is_none()).and_then(|bg| bg.job.as_ref());
         if bg_job.is_none() {
             let mut event = terminal_event.clone();
             if explicitly_cancelled { event["state"] = json!("cancelled"); }
             append_observed_event(&self.dispatcher, &self.session_id,
-                if is_error { "subagent.failed" } else { "subagent.completed" }, None, event, None, finished_at);
+                // Synchronous partial output remains a completed tool result; status still describes the child.
+                if is_error || explicitly_cancelled { "subagent.failed" } else { "subagent.completed" }, None, event, None, finished_at);
         }
         let terminal_tool = json!({
                 "call_id": call_id,
                 "name": "subagent",
-                "state": if explicitly_cancelled { "cancelled" } else if is_error || (bg_job.is_some() && (timed_out || api_failed)) { "failed" } else { "completed" },
+                "state": if explicitly_cancelled { "cancelled" } else if is_error || (bg_job.is_some() && status == "failed") { "failed" } else { "completed" },
                 "background": bg_job.is_some(),
                 "effect_class": if readonly { "read" } else { "exec" },
                 "tier": tier,
@@ -1365,6 +1427,10 @@ output,
                 "output": bounded(&output, 16000),
                 "output_truncated": out_truncated,
                 "error": error_reason,
+                "failure_reason": failure_reason,
+                "status": status,
+                "subagent_name": (!child_name.is_empty()).then_some(child_name.as_str()),
+                "task_summary": task_summary,
                 "usage": usage_out,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
@@ -1377,6 +1443,9 @@ output,
         if let Some(ref cid) = dispatched_child {
             if let Some(ref fb) = resume_fallback_reason {
                 returned_output.push_str(&format!("\n[subagent_resume_fallback: {fb}]"));
+            }
+            if !child_name.is_empty() {
+                returned_output.push_str(&format!("\n\n[subagent_dispatch: {}]", dispatch_identity(&child_name, cid, &task_summary)));
             }
             returned_output.push_str(&format!("\n\n[subagent_id: {cid}]"));
         }
@@ -1393,9 +1462,9 @@ output,
             harness_notes: Vec::new(), hot_files: Vec::new(),
         };
         let wake = bg_job.is_some_and(|job| {
-            let status = if timed_out { "timed_out" } else if explicitly_cancelled { "cancelled" }
-                else if is_error || api_failed { "failed" } else { "succeeded" };
-            subagent_background::finish(job, &self.dispatcher, status, terminal_event, &exec, finished_at).unwrap_or_else(|error| {
+            // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
+            let job_state = if explicitly_cancelled { "cancelled" } else { status };
+            subagent_background::finish(job, &self.dispatcher, job_state, terminal_event, &output, total_changes, finished_at).unwrap_or_else(|error| {
                 eprintln!("background subagent {} could not persist completion: {error}", job.child);
                 false
             })
@@ -1403,7 +1472,7 @@ output,
         if bg_job.is_none() || wake {
             append_observed_event(&self.dispatcher, &self.session_id, "tool.state", None, terminal_tool, None, finished_at);
         }
-        if wake && !is_error && !api_failed && !explicitly_cancelled && !timed_out {
+        if wake && status == "succeeded" {
             if let Some(guard) = &mut live_guard { guard.keep_cache = true; }
         }
         let registry = live_guard.as_ref().map(|guard| guard.registry.clone());

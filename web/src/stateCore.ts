@@ -86,10 +86,19 @@ export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_RE
 
 /** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条 / Real warnings and failures stay visible live and on replay; normal-flow info is excluded. */
 export function backendNotices(events: DurableEvent[]): string[] {
+  let pendingAutoHandoff: DurableEvent | undefined;
+  for (const event of events) {
+    if (event.type === "context.bridge_auto_handoff_planned") pendingAutoHandoff = event;
+    if (event.type === "run.started" || event.type === "input.enqueued" ||
+      (event.type === "context.bridge_auto_handoff_cancelled" && event.run_id === pendingAutoHandoff?.run_id)) {
+      pendingAutoHandoff = undefined;
+    }
+  }
   return events.flatMap((event) => {
     const data = event.data ?? {};
   // 桥接换窗提示是给模型看的；界面只显示换窗卡片 / Bridge advice targets the model; the UI shows only the switch card.
     if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return [String(data.message ?? `Context handoff: ${data.level}`)];
+    if (event === pendingAutoHandoff) return [String(data.message ?? "将自动换窗；5 秒内发送消息可取消。")];
   if (event.type === "context.bridge_handoff_failed") return [`换窗失败：${String(data.message ?? "未知错误")}`];
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return [String(data.message ?? "Claude 回合内换窗未启用")];
     if (event.type === "provider.warning") {
@@ -388,6 +397,11 @@ function applyUltra(session: SessionView, value: unknown, seq?: string): Session
   return { ...session, ultra: value, ultraSeq: seq };
 }
 
+function humanInputId(event: DurableEvent): string | undefined {
+  if (event.type !== "input.enqueued" || event.data.role === "system_notification") return undefined;
+  return String(event.data.message_id ?? event.data.input_id ?? "") || undefined;
+}
+
 function carriesMessageText(event: DurableEvent): boolean {
   return event.type === "message.finalized" || event.type === "input.enqueued";
 }
@@ -538,7 +552,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       // 标题只来自服务端会话字段；用户消息事件不再本地推导标题。
       // Titles come only from the server session field; input events never derive titles locally.
       const id=String(d.message_id ?? d.input_id ?? "");
-      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:d.role==="system_notification"?"system_notification":"user",notification:jobNotification(d),text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true,attachments:Array.isArray(d.attachments)?d.attachments:undefined,attachmentDelivery:typeof d.attachment_delivery==="string"?d.attachment_delivery:undefined})};
+      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:d.role==="system_notification"?"system_notification":"user",notification:jobNotification(d),text:String(d.text ?? ""),finalized:true,seq:evt.seq,gseq:evt.gseq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true,attachments:Array.isArray(d.attachments)?d.attachments:undefined,attachmentDelivery:typeof d.attachment_delivery==="string"?d.attachment_delivery:undefined})};
       break;
     }
     case "run.started": {
@@ -589,6 +603,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       const messageId = String(d.message_id ?? "");
       const role = String(d.role ?? "assistant");
       if (role === "harness_note") break;
+      // A user finalization commits the answer's context, not a new send time.
+      const position = (role === "user" ? next.events.find(e => humanInputId(e) === messageId) : undefined) ?? evt;
       const live = next.liveBlocks[messageId];
       const text =
         typeof d.text === "string"
@@ -619,9 +635,9 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           selectedModel: typeof d.selected_model === "string" ? d.selected_model : undefined,
           contentDeferred: d.content_deferred === true,
           finalized: true,
-          gseq: evt.gseq,
-          seq: evt.seq,
-          at_ms: evt.at_ms,
+          gseq: position.gseq,
+          seq: position.seq,
+          at_ms: position.at_ms,
           extracted_notes: Array.isArray(d.extracted_notes)
             ? (d.extracted_notes as string[])
             : undefined,
@@ -728,17 +744,23 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       if (Array.isArray(d.active_message_ids)) {
         // 历史定稿事件是保留索引；回退可重新激活已折叠消息 / Retained finalizations index messages that a revert may reactivate.
         const index = new Map(next.messages.map((message) => [message.message_id, message]));
+        const userInputs = new Map<string, DurableEvent>();
+        const finalizedIds = new Set<string>();
         for (const event of next.events) {
-          if (event.type !== "message.finalized" && event.type !== "input.enqueued") continue;
+          if (!carriesMessageText(event)) continue;
           const data = event.data;
-          const id = String(data.message_id ?? "");
+          const id = String(data.message_id ?? (event.type === "input.enqueued" ? data.input_id : undefined) ?? "");
+          const inputId = humanInputId(event);
+          if (inputId && !userInputs.has(inputId)) userInputs.set(inputId, event);
+          if (event.type === "message.finalized") finalizedIds.add(id);
+          const position = userInputs.get(id) ?? event;
           index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, run_id: event.run_id ?? index.get(id)?.run_id, role: String(data.role ?? (event.type==="input.enqueued"?"user":"assistant")),
             notification:jobNotification(data) ?? index.get(id)?.notification,
             attachments:Array.isArray(data.attachments)?data.attachments:index.get(id)?.attachments,
             attachmentDelivery:typeof data.attachment_delivery==="string"?data.attachment_delivery:index.get(id)?.attachmentDelivery,
             thinkingStatus:data.thinking_status as TimelineMessage["thinkingStatus"],parts:Array.isArray(data.parts)?data.parts:undefined,orderSource:data.order_source as TimelineMessage["orderSource"],
             text: String(data.text ?? ""), contentDeferred: data.content_deferred === true, finalized: true,
-            seq: event.seq, gseq: event.gseq, at_ms: event.at_ms,
+            seq: position.seq, gseq: position.gseq, at_ms: position.at_ms,
             extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });
         }
         const active = (d.active_message_ids as string[]).flatMap((id) => {
@@ -751,15 +773,15 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           const message = index.get(id);
           return message?.seq && !activeIds.has(id) && compareDecimal(message.seq, cut) <= 0 ? [message] : [];
         }).sort((a, b) => compareDecimal(a.seq!, b.seq!));
-        // 取消或失败回合的输入从未定稿，不进模型上下文名单，但切点之前的仍是可见历史 /
-        // Inputs of cancelled or failed turns are never finalized, so no activation lists them; those before the cut remain history.
-        const finalizedIds = new Set(next.events.flatMap((e) => e.type === "message.finalized" ? [String(e.data.message_id ?? "")] : []));
-        const kept = new Set([...folded, ...active].map((m) => m.message_id));
+        // Squash removes messages from model context, not human sends from the transcript.
+        // Other activations still keep unfinalized inputs only before the revert cut.
         const messages = [...folded, ...active];
+        const kept = new Set(messages.map(m => m.message_id));
         for (const m of next.messages) {
-          if (kept.has(m.message_id) || finalizedIds.has(m.message_id) || m.role !== "user" || m.notification) continue;
+          if (kept.has(m.message_id) || m.role !== "user" || m.notification) continue;
+          const preserveSquashedInput = d.reason === "rewind_squash" && userInputs.has(m.message_id);
           const message = index.get(m.message_id);
-          if (!message?.seq || compareDecimal(message.seq, cut) > 0) continue;
+          if (!message?.seq || (!preserveSquashedInput && (finalizedIds.has(m.message_id) || compareDecimal(message.seq, cut) > 0))) continue;
           const at = messages.findIndex((other) => !!other.seq && compareDecimal(other.seq, message.seq!) > 0);
           messages.splice(at < 0 ? messages.length : at, 0, message);
         }

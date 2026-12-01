@@ -215,7 +215,8 @@ impl Store {
         let sid = session_id.to_owned();
         self.read_with(move |conn| {
             let mut q = conn.prepare("SELECT id,session_id,kind,payload,created_at,delivered_at
-                FROM job_notification WHERE session_id=?1 AND delivered_at IS NULL
+                FROM job_notification WHERE session_id=?1 AND delivered_at IS NULL AND kind NOT LIKE 'quota.%'
+                  AND kind<>'context.auto_handoff'
                   AND (json_extract(payload,'$.deferred_until_user')=1 OR
                        EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1))
                 ORDER BY created_at,rowid LIMIT ?2")?;

@@ -497,3 +497,98 @@ async fn e_reasoning_delta_reaches_live_web_snapshot_before_finalization() {
     assert!(f.events(&sid,"run.finished").is_empty());gate.notify_one();f.finalized(&sid).await;
     assert!(f.events(&sid,"message.finalized").iter().any(|m|m["role"]=="assistant"&&m["reasoning"]=="visible thinking"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_finished_turn_wakes_once_in_a_fresh_native_window() {
+    use super::w11_review_tests::{Fixture, command};
+    use crate::agy_mcp::window::AUTO_WAKE_KIND;
+    let f = Fixture::new();
+    let script = f._dir.path().join("auto-handoff-fixture.mjs");
+    std::fs::write(&script, r#"
+import assert from 'node:assert/strict';
+import readline from 'node:readline';
+const emit = x => console.log(JSON.stringify(x));
+let round = 0;
+readline.createInterface({input:process.stdin}).on('line', async line => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});
+return;
+  }
+  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
+  if (r.op !== 'send_turn') return;
+  const config = p.context_handoff;
+  const env = p.mcp_servers.harness.env;
+  const headers = {'content-type':'application/json','x-harness-mcp-token':env.HARNESS_MCP_TOKEN,
+'x-harness-window-nonce':config.nonce,'x-harness-mcp-catalog':config.catalog_id};
+  const post = async (url, data) => {
+const res = await fetch(url, {method:'POST',headers,body:JSON.stringify(data)});
+const reply = await res.json();
+assert.ok(res.ok, JSON.stringify(reply));
+return reply;
+  };
+  const control = (op, rest) => post(config.endpoint, {op,...rest});
+  await control('enabled');
+  let native = 'old-native', text = '可以在这里换窗';
+  if (++round === 1) {
+assert.equal(config.after_turn, false);
+await control('observe', {native,request:'request-in-old-window',tokens:180000});
+const ledger = await post(env.HARNESS_MCP_ENDPOINT, {tool:'ledger_append',arguments:{
+  task_id:'task',title:'Implement handoff',status:'in_progress',text:'Implementation complete',next_step:'Run HANDOFF_ONLY_TESTS'}});
+assert.equal(ledger.is_error,false,JSON.stringify(ledger));
+  } else {
+assert.equal(round, 2);
+assert.equal(config.after_turn, true);
+const plan = await control('prepare_auto');
+assert.equal(plan.switch, true, JSON.stringify(plan));
+assert.equal(plan.old, native);
+assert.match(plan.prompt, /已换窗.*只做.*next_step.*不要重做/s);
+assert.match(plan.prompt, /Run HANDOFF_ONLY_TESTS/);
+const previous_session_id = native;
+native = 'new-native';
+assert.equal((await control('commit', {native,token:plan.token,system_prompt:p.system_prompt})).committed, true);
+emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id}});
+await control('observe', {native,request:'request-in-new-window',tokens:4000});
+text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
+  }
+  await control('complete', {normal:true});
+  emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:native,uuid:'anchor-'+round,message:{content:[{type:'text',text}]}}});
+  emit({type:'event',event:'stream_message',data:{type:'result',session_id:native,is_error:false,result:text}});
+  emit({type:'event',event:'turn_completed',data:{session_id:native,is_error:false}});
+  emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+});
+"#).unwrap();
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+    }));
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec!["one".into()], has_key: true, provider: None,
+    });
+    let sid = f.service.session_create(&f.admin, command("auto-handoff-session", json!({
+        "workspace_id":"isolated", "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.service.turn_send(&f.admin, command("auto-handoff-turn", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Implement handoff and run HANDOFF_ONLY_TESTS."}]
+    }))).await.unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let runs = f.events(&sid, "run.finished");
+            if runs.len() == 2 || runs.iter().any(|run| run["status"] != "succeeded") { break runs; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("runs={:?} reminders={:?} handoff={:?}", f.events(&sid,"run.finished"),
+        f.events(&sid,"context.bridge_auto_handoff_planned"), f.events(&sid,"context.bridge_handoff_failed")));
+    assert_eq!(finished.len(), 2, "{finished:?}");
+    assert!(finished.iter().all(|run| run["status"] == "succeeded"), "{finished:?}");
+    let switches = f.events(&sid, "context.bridge_handoff");
+    assert_eq!(switches.len(), 1);
+    assert_eq!(switches[0]["old_native_session"], "old-native");
+    assert_eq!(switches[0]["new_native_session"], "new-native");
+    assert_eq!(f.events(&sid, "context.bridge_auto_handoff_planned").len(), 1);
+    assert_eq!(f.events(&sid, "input.enqueued").iter().filter(|e| e["notification"]["kind"] == AUTO_WAKE_KIND).count(), 1);
+    assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"] == "Ran HANDOFF_ONLY_TESTS once from the ledger."));
+    bridge.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
+}

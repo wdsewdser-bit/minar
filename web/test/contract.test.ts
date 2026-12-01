@@ -1194,6 +1194,66 @@ test("activation keeps never-finalized inputs from cancelled turns before the cu
   assert.deepEqual(reverted.sessions["sess-1"].messages,[]);
 });
 
+test("rewind squash keeps a human input that interrupted an automatic wake", () => {
+  const event = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) =>
+    ({ ...makeEvent(String(seq), String(seq), type, data), run_id, at_ms: seq * 1000 });
+  const events = [
+    event(1, "input.enqueued", { message_id: "wake", input_id: "iw", role: "system_notification", text: "Job completed" }),
+    event(2, "run.started", { input_ids: ["iw"] }, "auto"),
+    event(3, "input.enqueued", { message_id: "human", input_id: "ih", text: "New request", attachment_delivery: "files" }),
+    event(4, "message.finalized", { message_id: "wake", role: "system_notification", text: "Job completed" }, "auto"),
+    event(5, "run.finished", { status: "cancelled", reason: "cancelled" }, "auto"),
+    event(6, "message.finalized", { message_id: "interrupted", role: "assistant", text: "", finish: "cancelled" }, "auto"),
+    event(7, "run.started", { input_ids: ["ih"] }, "requested"),
+    event(8, "message.part", { message_id: "reply", kind: "text", text: "Response" }, "requested"),
+    event(9, "message.finalized", { message_id: "human", role: "user", text: "New request" }, "requested"),
+    event(10, "message.finalized", { message_id: "reply", role: "assistant", text: "Response" }, "requested"),
+    event(11, "input.enqueued", { message_id: "later-wake", input_id: "il", role: "system_notification", text: "Another job completed" }),
+    event(12, "message.finalized", { message_id: "later-wake", role: "system_notification", text: "Another job completed" }, "later"),
+    event(13, "message.finalized", { message_id: "summary", role: "system", text: "Squashed context" }),
+    event(14, "context.activated", { reason: "rewind_squash", through_seq: "12", active_message_ids: ["later-wake", "summary"] }),
+  ];
+  const receive = (state: ReturnType<typeof createInitialState>, event: DurableEvent) => reduceState(state, { type: "event.received", event });
+  const replay = (timeline: DurableEvent[], historyBeforeSeq?: string) => reduceState(createInitialState(), {
+    type: "baseline.commit", logEpoch: "wake", baseline: {
+      subscriptionKey: "wake", cutGseq: timeline.at(-1)!.gseq, timeline, liveBlocks: [], sessionIds: ["sess-1"], historyBeforeSeq,
+    },
+  });
+  const before = events.slice(0, 10).reduce(receive, createInitialState());
+  const online = events.slice(10).reduce(receive, before);
+  const paged = replay(events.slice(2), "3");
+  const full = reduceState(paged, { type: "session.history_prepended", sessionId: "sess-1", before: "3", events: events.slice(0, 2) });
+  for (const state of [online, replay(events), paged, full]) {
+    const session = state.sessions["sess-1"];
+    assert.deepEqual(session.messages.map(m => m.message_id), ["human", "later-wake", "summary"]);
+    assert.equal(session.messages[0].text, "New request");
+    assert.equal(session.messages[0].attachmentDelivery, "files");
+    assert.deepEqual(turnFlow(eventsByTurn(session.events).get("human") ?? []).map(part => part.kind), ["text"]);
+  }
+  const ids = before.sessions["sess-1"].messages.map(m => m.message_id);
+  assert.ok(ids.indexOf("human") < ids.indexOf("reply"));
+  const reverted = receive(online, event(15, "context.activated", { reason: "revert", through_seq: "2", active_message_ids: [] }));
+  assert.ok(!reverted.sessions["sess-1"].messages.some(m => m.message_id === "human"));
+});
+
+test("user finalization and context activation keep the original send timestamp", () => {
+  const input = { ...makeEvent("1", "1", "input.enqueued", { input_id: "i", message_id: "u", text: "Request" }), at_ms: 1000 };
+  const reply = { ...makeEvent("2", "2", "message.part", { message_id: "reply", kind: "text", text: "Response" }), at_ms: 2000 };
+  const finalized = { ...makeEvent("3", "3", "message.finalized", { message_id: "u", role: "user", text: "Request" }), at_ms: 3000 };
+  const activation = makeEvent("4", "4", "context.activated", { reason: "rewind_squash", through_seq: "3", active_message_ids: ["u"] });
+  let online = createInitialState();
+  for (const event of [input, reply, finalized, activation]) {
+    online = reduceState(online, { type: "event.received", event });
+    const message = online.sessions["sess-1"].messages[0];
+    assert.deepEqual([message.seq, message.at_ms], [input.seq, input.at_ms]);
+    assert.ok(message.at_ms! < reply.at_ms);
+  }
+  const replay = reduceState(createInitialState(), { type: "baseline.commit", logEpoch: "send-time", baseline: {
+    subscriptionKey: "send-time", cutGseq: "4", timeline: [input, reply, finalized, activation], liveBlocks: [],
+  } });
+  assert.deepEqual(replay.sessions["sess-1"].messages, online.sessions["sess-1"].messages);
+});
+
 test("W17 context activation yields identical online and reconnect message projections", () => {
   const events = [
     makeEvent("1","1","message.finalized",{message_id:"keep",role:"user",text:"preserved"}),

@@ -1,8 +1,9 @@
 //! Deliver the durable job-notification queue through the owning session actor.
 
 use super::*;
+use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
 use harness_store::JobNotificationRecord;
-use harness_types::{JobNotificationPayload, MessageId};
+use harness_types::{tiers::{ModelSelector, OverrideDuration}, JobNotificationPayload, MessageId};
 use std::collections::BTreeSet;
 use tokio::sync::mpsc;
 
@@ -83,6 +84,10 @@ impl NotificationWorker {
                         let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(&sid))?.into_iter().map(|row| row.id).collect();
                         let rows: Vec<_> = rows.into_iter().filter(|row| pending_ids.contains(&row.id)).collect();
                         if rows.is_empty() { continue; }
+                        if rows[0].kind.starts_with("quota.") {
+                            let payload: Value = serde_json::from_str(&rows[0].payload)?;
+                            if !quota_automation::route_matches(&registry, &payload) { continue; }
+                        }
                         let available = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",[&sid],|r| r.get::<_,bool>(0))?))?;
                         if !available { break; }
                         let pending = turns::PendingSubmission::new(Arc::clone(&submissions), sid.clone());
@@ -177,6 +182,8 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     summaries.push(summary);
     notifications.push(raw);
     }
+    let auto_handoff = (row.kind == AUTO_WAKE_KIND).then(|| serde_json::from_str::<AutoHandoff>(&row.payload)).transpose()?;
+    if auto_handoff.is_some() { prompt = AUTO_WAKE_PROMPT.to_owned(); }
     let summary = summaries.join(" · ");
     let blocks = vec![Block::Text { text: prompt.clone() }];
     let content_ref = store.put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
@@ -205,8 +212,25 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     let receipt_ids = ids.clone();
     let message_id_tx = message_id.clone();
     let now = auth::now_ms();
+    let quota = row.kind.starts_with("quota.");
+    let quota_account = quota.then(|| notification["quota_account"].as_str().map(str::to_owned)).flatten();
+    let expires = (quota && row.kind != "quota.resume").then(|| notification["reset_at_ms"].as_i64()).flatten();
+    let auto_check = auto_handoff.clone();
     let accepted = dispatcher.commit(move |s| s.write_with(move |tx, _| {
         if harness_store::job_notifications::job_wakes_paused(tx, &sid)? { return Ok(false); }
+        if let Some(wake) = &auto_check {
+            if !tx.query_row(AUTO_WAKE_VALID, wake.guard_params(&sid, None), |row| row.get::<_,bool>(0))? {
+                for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; }
+                return Ok(false);
+            }
+        }
+        if quota && (!tx.query_row(quota_automation::ENABLED, [], |r| r.get::<_,bool>(0))?
+            || tx.query_row("SELECT EXISTS(SELECT 1 FROM quota_wait WHERE session_id=?1 AND account=?2 AND rejected=1)",
+                (&sid,&quota_account), |r| r.get::<_,bool>(0))?) { return Ok(false); }
+        if expires.is_some_and(|reset| now >= reset) {
+            for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; }
+            return Ok(false);
+        }
         for id in &ids {
             let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))", (id,&sid), |r| r.get(0))?;
             if !pending { return Ok(false); }
@@ -249,6 +273,20 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     }).map_err(Error::from))?;
     if !accepted { return Ok(None); }
     let mut request = TurnRequest::new(prompt).with_input_id(input_id).with_content(blocks);
+    if row.kind.starts_with("quota.") {
+        if let (Some(provider),Some(model)) = (notification["provider_id"].as_str(),notification["model_id"].as_str()) {
+            request.override_selector = Some(ModelSelector {
+                tier:None, explicit_model:Some(format!("{provider}/{model}")), thinking:None,
+                duration:OverrideDuration::Turn,
+            });
+        }
+    }
+    if let Some(wake) = auto_handoff {
+        request.override_selector = Some(ModelSelector {
+            tier:None, explicit_model:Some(format!("{}/{}", wake.provider_id, wake.model_id)), thinking:None,
+            duration:OverrideDuration::Turn,
+        });
+    }
     request.accepted_message_id = Some(message_id);
     request.job_notification_meta = Some(notification);
     request.job_notification_ids = receipt_ids;

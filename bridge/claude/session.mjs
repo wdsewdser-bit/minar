@@ -905,6 +905,9 @@ export class ClaudeBridgeSession {
     }
 
     const transport = params.transport || this.preferredTransport;
+    if (params.context_handoff?.after_turn && transport !== 'sdk') {
+      throw new BridgeError('AUTO_HANDOFF_UNAVAILABLE', 'Automatic context handoff requires Claude SDK; the old window was not resumed.');
+    }
     if (resumeSessionAt && this.selfcheck) {
       const sdkSupports = Boolean(this.selfcheck.sdk?.available && this.selfcheck.sdk?.resume_session_at_supported);
       const cliSupports = Boolean(this.selfcheck.cli?.available && this.selfcheck.cli?.resume_session_at_supported);
@@ -1094,12 +1097,30 @@ export class ClaudeBridgeSession {
 
   async #executeSdkTurn(p, turnGen) {
     const window = windowClient(p.contextHandoff, p.mcpServers);
-    if (!window) return this.#executeSdkSegment(p, turnGen, null);
+    if (!window) {
+      if (p.contextHandoff?.after_turn) {
+        throw new BridgeError('AUTO_HANDOFF_UNAVAILABLE', 'Automatic context handoff requires a Harness window controller.');
+      }
+      return this.#executeSdkSegment(p, turnGen, null);
+    }
     await window.call('enabled').catch(() => {});
     let next = { ...p, mcpServers: window.servers };
     let candidate = null;
     let priorUsage = null;
     const active = () => this.#turnGeneration === turnGen && this.activeTurn && !this.activeTurn.interrupted;
+    const fresh = plan => {
+      const images = Array.isArray(p.prompt) ? p.prompt.filter(block => block.type === 'image') : [];
+      const prompt = images.length ? [{ type: 'text', text: plan.prompt }, ...images] : plan.prompt;
+      return { ...p, mcpServers: window.servers, sessionId: null, resumeSessionAt: null, resumeDropsTurn: null, prompt, streamingInput: true };
+    };
+    if (p.contextHandoff.after_turn && active()) {
+      const plan = await window.call('prepare_auto');
+      if (!active()) return;
+      if (!plan.switch) throw new BridgeError('AUTO_HANDOFF_SKIPPED', 'Automatic context handoff is no longer safe; the old window was not resumed.');
+      candidate = { ...plan, automatic: true };
+      this.activeTurn.windowTransition = true;
+      next = fresh(candidate);
+    }
     while (active()) {
       let proposal = null;
       let committed = !candidate;
@@ -1138,7 +1159,7 @@ export class ClaudeBridgeSession {
             }
             if (plan.switch) await window.call('failed', { message: 'A steer or cancellation arrived before the boundary', continuing_old_window: active() });
             if (plan.need_ledger) return { hookSpecificOutput: { hookEventName: 'PostToolBatch',
-              additionalContext: 'Ledger is stale. Before further work, call ledger_append with the latest progress, next_step and edit anchors.' } };
+              additionalContext: 'Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.' } };
           } catch (error) {
             await window.call('failed', { message: error.message, continuing_old_window: true }).catch(() => {});
           }
@@ -1193,6 +1214,10 @@ export class ClaudeBridgeSession {
               await window.call('failed', { message: 'Claude did not stop successfully at the tool boundary', continuing_old_window: false }).catch(() => {});
               proposal = null;
             }
+            await observed;
+            const normal = msg.is_error === false && (['end_turn', 'stop', 'stop_sequence'].includes(msg.stop_reason)
+              || (msg.stop_reason == null && msg.subtype === 'success'));
+            await window.call('complete', { normal }).catch(() => {});
             if (priorUsage) msg.usage = addUsage(priorUsage, msg.usage);
           }
           return true;
@@ -1211,9 +1236,10 @@ export class ClaudeBridgeSession {
       if (candidate && !committed) {
         const reason = failed?.message || 'Candidate did not report a native model request';
         const tooLarge = failed?.code === 'HANDOFF_PREFIX_TOO_LARGE';
-        await window.call('failed', { message: reason, code: failed?.code, continuing_old_window: !ambiguous && !tooLarge }).catch(() => {});
+        await window.call('failed', { message: reason, code: failed?.code, continuing_old_window: !candidate.automatic && !ambiguous && !tooLarge }).catch(() => {});
         if (tooLarge) throw failed;
         if (ambiguous) throw new BridgeError('HANDOFF_COMMIT_UNCERTAIN', reason);
+        if (candidate.automatic) throw new BridgeError('AUTO_HANDOFF_FAILED', reason);
         next = { ...p, mcpServers: window.servers, sessionId: candidate.old, resumeSessionAt: null, resumeDropsTurn: null,
           prompt: 'Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.' };
         candidate = null;
@@ -1221,10 +1247,8 @@ export class ClaudeBridgeSession {
         continue;
       }
       if (!proposal) return;
-      const images = Array.isArray(p.prompt) ? p.prompt.filter(block => block.type === 'image') : [];
-      const prompt = images.length ? [{ type: 'text', text: proposal.prompt }, ...images] : proposal.prompt;
       candidate = proposal;
-      next = { ...p, mcpServers: window.servers, sessionId: null, resumeSessionAt: null, resumeDropsTurn: null, prompt, streamingInput: true };
+      next = fresh(candidate);
     }
   }
 
@@ -1494,9 +1518,18 @@ export class ClaudeBridgeSession {
   #handleStreamMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'rate_limit_event') {
-      const windows=rateLimitWindow(msg.rate_limit_info);
+      const info = msg.rate_limit_info;
+      const windows=rateLimitWindow(info);
+      if (this.activeTurn && info?.status === 'rejected' && !info.isUsingOverage) {
+        const reset = windows.find(window => window.id === info.rateLimitType)?.reset_at_ms;
+        if (Number.isSafeInteger(reset) && reset > Date.now()) this.activeTurn.quotaResetAtMs = reset;
+      }
       if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.emit('quota',this.#quota);}
       return; // Raw SDK data must never enter persisted native items.
+    }
+    if (msg.type === 'result' && msg.is_error && this.activeTurn?.quotaResetAtMs) {
+      // Preserve only the normalized time on the terminal error, never raw SDK rate-limit metadata.
+      msg = { ...msg, result: 'Claude usage limit rejected: ' + JSON.stringify({ reset_at_ms: this.activeTurn.quotaResetAtMs }) };
     }
     // Opt-in test evidence records only frame kinds/counts, never prompts or credentials.
     if (process.env.HARNESS_CLAUDE_EVENT_TRACE) {

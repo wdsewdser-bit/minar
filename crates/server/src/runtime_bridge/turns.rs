@@ -298,6 +298,8 @@ impl RuntimeService {
             let pending =
                 PendingSubmission::new(Arc::clone(&self.pending_submissions), sid.clone());
 
+            let update_gate = Arc::clone(&self.update_gate);
+            let rewinding = Arc::clone(&self.rewinding);
             tokio::spawn(async move {
                 let pending = pending;
                 // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
@@ -704,8 +706,36 @@ impl RuntimeService {
                     None,
                 ) {
                     record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
-                } else if let Some(quota) = quota {
-                    quota.persist(store, sid, run_id_str);
+                } else {
+                    if let Some(quota) = quota {
+                        quota.persist(store.clone(), sid.clone(), run_id_str.clone());
+                    }
+                    if let Some(window) = registry.agy_mcp.idle_claude_window(&sid) {
+                        use crate::agy_mcp::window::AUTO_WAKE_DELAY;
+                        match window.plan_auto_handoff(&run_id_str, &inp_id, outcome.status, &outcome.assistant_text).await {
+                            Ok(Some(wake)) => {
+                                tokio::time::sleep(AUTO_WAKE_DELAY).await;
+                                // Serialize against user input acceptance and rewinds. The queue checks again at delivery.
+                                let _gate = update_gate.lock().await;
+                                let queued = if !rewinding.lock().expect("rewinding").contains(&sid)
+                                    && registry.agy_mcp.idle_claude_window(&sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
+                                {
+                                    wake.enqueue(&store, &sid).unwrap_or_else(|error| {
+                                        eprintln!("automatic handoff enqueue for {sid}: {error}");
+                                        false
+                                    })
+                                } else { false };
+                                if queued {
+                                    registry.agy_mcp.wake_jobs(&sid);
+                                } else {
+                                    append_observed_event(&dispatcher, &sid, "context.bridge_auto_handoff_cancelled",
+                                        Some(&run_id_str), json!({"source":"claude_sdk"}), None, auth::now_ms());
+                                }
+                            }
+                            Ok(None) => (),
+                            Err(error) => eprintln!("automatic handoff check for {sid}: {error}"),
+                        }
+                    }
                 }
             });
         }

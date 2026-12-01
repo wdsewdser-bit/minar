@@ -271,7 +271,11 @@ impl TowerEngine {
         if value["epoch_no"].as_u64()!=Some(self.state.epoch_no){return;}
         let Ok(layers)=serde_json::from_value::<Vec<String>>(value["system_layers"].clone()) else{return;};
         // Only freeze upgraded prefixes containing the prior contract. Fresh epochs use current text.
-        if layers.iter().any(|s|s.contains("已排除死胡同")||s.contains("decision|progress|constraint|reasoning")) || value["tools_schema"].to_string().contains("alternatives already ruled out") {
+        if layers.iter().any(|s| {
+            s.contains("已排除死胡同")
+                || s.contains("decision|progress|constraint|reasoning")
+                || s.contains("写清为什么执行这一步、已排除的方案和预期结果")
+        }) || value["tools_schema"].to_string().contains("alternatives already ruled out") {
             self.state.legacy_prompt_prefix=Some((self.state.epoch_no,layers,value["tools_schema"].clone()));
         }
     }

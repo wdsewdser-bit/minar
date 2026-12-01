@@ -51,6 +51,9 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 14,
     sql: include_str!("../migrations/0014_part_compaction_reference_indexes.sql"),
+}, Migration {
+    version: 15,
+    sql: include_str!("../migrations/0015_quota_automation.sql"),
 }];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。

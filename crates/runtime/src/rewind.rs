@@ -2923,6 +2923,7 @@ pub(crate) struct NotificationTurnCommit {
     pub started: PersistentEvent,
     pub finished: PersistentEvent,
     pub pause_wakes: bool,
+    pub quota_recovery_scheduled: bool,
 }
 
 pub(crate) fn persist_turn_commit_with_notifications(
@@ -3316,7 +3317,13 @@ pub(crate) fn persist_turn_commit_with_notifications(
                     if let Some(message_id) = message_id {
                         harness_store::job_notifications::mark_deferred_job_notification_delivered(tx, sid.as_str(), id, now_ms, message_id.as_str())?;
                     } else {
-                        harness_store::mark_job_notification_delivered_in_tx(tx, id, now_ms)?;
+                        let parked = if notification.as_ref().is_some_and(|wake| wake.quota_recovery_scheduled) {
+                            // Keep ordinary job results for a real user turn. A rejected quota
+                            // notice is superseded by the already-persisted recovery.
+                            tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
+                                WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND kind NOT LIKE 'quota.%'", (id, sid.as_str()))? != 0
+                        } else { false };
+                        if !parked { harness_store::mark_job_notification_delivered_in_tx(tx, id, now_ms)?; }
                     }
                 }
             }
@@ -3325,7 +3332,8 @@ pub(crate) fn persist_turn_commit_with_notifications(
                 // Rows left over from the paused backlog stay queued for the next real input.
                 // A new result enqueued after this transaction can use the normal wake path.
                 tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
-                    WHERE session_id=?1 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0)", [sid.as_str()])?;
+                    WHERE session_id=?1 AND delivered_at IS NULL AND kind NOT LIKE 'quota.%'
+                      AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0)", [sid.as_str()])?;
             }
             if let Some(wake) = notification {
                 let mut finished = wake.finished;

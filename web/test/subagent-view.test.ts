@@ -82,6 +82,23 @@ test("background dispatch acknowledgments never settle the child card or list", 
   assert.equal(toolActivity([started, terminal, ack])[0].state, "cancelled");
 });
 
+test("named children retain their identity when the background acknowledgement follows interruption", () => {
+  const event = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
+    event_id: "named" + seq, stream_id: "s1", seq: String(seq), gseq: String(seq), type, event_version: 1, at_ms: seq,
+    data: { call_id: "delegate", ...data },
+  });
+  const started = event(1, "subagent.started", {
+    child_id: "opaque-id", child_session: true, background: true, subagent_name: "fleet-js", task_summary: "Inspect fleet.js",
+  });
+  const stopped = event(2, "subagent.failed", { child_id: "opaque-id", state: "cancelled", status: "interrupted", background: true });
+  const ack = event(3, "tool.state", { name: "subagent", state: "completed" });
+  const [item] = mergeSubagentItems([], [started, stopped, ack], true);
+  assert.equal(item.name, "fleet-js");
+  assert.equal(item.task_summary, "Inspect fleet.js");
+  assert.equal(item.child_id, "opaque-id");
+  assert.equal(item.state, "interrupted");
+});
+
 test("mergeSubagentItems merges earlier server items with live events and marks idle running as interrupted", () => {
   const serverItems: SubagentItem[] = [
     { child_id: "c-old", call_id: "call-old", child_session: true, state: "completed", tier: "med", model: "claude-sonnet-5-5", brief: "earlier turn task", started_at_ms: 1000, duration_ms: 500 },

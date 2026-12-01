@@ -367,6 +367,15 @@ impl AgyMcpServer {
         Some(id)
     }
 
+    pub(crate) fn idle_claude_window(&self, session: &str) -> Option<Arc<window::WindowTurn>> {
+        let (window, activity, tools) = {
+            let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+            let reg = sessions.get(session)?;
+            (reg.window.clone()?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
+        };
+        (!activity.is_active() && !tools.has_background_work()).then_some(window)
+    }
+
     pub(crate) fn set_claude_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) { reg.window = window; }
     }

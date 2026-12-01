@@ -244,3 +244,105 @@ fn atomic_native_commit_is_visible_in_restart_replay() {
         Ok(())
     }).unwrap();
 }
+
+fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str) {
+    let note = LedgerNoteEntry {
+        id: id.into(),
+        kind: "progress".into(),
+        task_key: Some("task".into()),
+        status: Some(if status == "in_progress" { "active" } else { status }.into()),
+        content: json!({"task_id":"task","title":"Test", "status":status,"text":"Read sources","next_step":next_step}).to_string(),
+        evidence_seq: None,
+        is_pinned: false,
+    };
+    harness_runtime::rewind::execute_store_record_note(&turn.store, &SessionId::new(&turn.session), &note).unwrap();
+    turn.event("context.bridge_ledger", json!({"native":"old","note_id":id})).unwrap();
+}
+
+#[tokio::test]
+async fn automatic_handoff_requires_an_unambiguous_normal_end_and_latest_actionable_ledger() {
+    use harness_types::events::RunStatus;
+    let (_dir, turn) = fixture();
+    let turn = turn.with_route("test".into(), "model".into(), None);
+    turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    let check = |status, text| turn.plan_auto_handoff("r", "inp", status, text);
+    turn.control(&review_registration(), json!({"op":"complete","normal":true})).await.unwrap();
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "not finished");
+    turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "no ledger");
+    record_auto_ledger(&turn, "first", "in_progress", "Run tests");
+    record_auto_ledger(&turn, "done", "done", "Stale follow-up");
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "latest ledger is done");
+    record_auto_ledger(&turn, "empty", "in_progress", " \t\n");
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "no next_step");
+    record_auto_ledger(&turn, "resume", "in_progress", "Run tests");
+    turn.control(&review_registration(), json!({"op":"complete","normal":false})).await.unwrap();
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "no normal native end");
+    turn.control(&review_registration(), json!({"op":"complete","normal":true})).await.unwrap();
+    for status in [RunStatus::Cancelled, RunStatus::Failed, RunStatus::Uncertain] {
+        assert!(check(status, "可以在这里换窗").await.unwrap().is_none(), "{status:?}");
+    }
+    assert!(check(RunStatus::Succeeded, "要不要继续？").await.unwrap().is_none());
+    turn.event("permission.requested", json!({"permission_id":"awaiting"})).unwrap();
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "unresolved approval");
+    turn.event("permission.resolved", json!({"permission_id":"awaiting"})).unwrap();
+    turn.store.write_with(|tx, _| {
+        tx.execute("INSERT INTO meta(key,value_json) VALUES ('job_wake_paused:s','true')", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "provider wake pause");
+    turn.store.write_with(|tx, _| {
+        tx.execute("DELETE FROM meta WHERE key='job_wake_paused:s'", [])?;
+        Ok(())
+    }).unwrap();
+    turn.observe(&json!({"native":"old","request":"small","tokens":10})).await.unwrap();
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "below hint");
+    turn.observe(&json!({"native":"old","request":"large","tokens":75})).await.unwrap();
+    let wake = check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().expect("eligible");
+    assert!(wake.enqueue(&turn.store, "s").unwrap());
+    assert!(!wake.enqueue(&turn.store, "s").unwrap(), "only one wake per native window");
+    assert!(check(RunStatus::Succeeded, "可以在这里换窗").await.unwrap().is_none(), "no repeated plan");
+}
+
+#[tokio::test]
+async fn automatic_handoff_is_cancelled_by_new_user_input_and_skips_model_requested_switch() {
+    use harness_types::events::RunStatus;
+    let (_dir, turn) = fixture();
+    let turn = turn.with_route("test".into(), "model".into(), None);
+    turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    record_auto_ledger(&turn, "next", "in_progress", "Run tests");
+    turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+    turn.control(&review_registration(), json!({"op":"complete","normal":true})).await.unwrap();
+    let plan = || turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "可以在这里换窗");
+    let wake = plan().await.unwrap().expect("eligible before any switch or new input");
+    turn.execute_tool(&review_registration(), "context", json!({"action":"new"})).await.unwrap();
+    assert!(plan().await.unwrap().is_none(), "model already requested new");
+    turn.state.lock().await.model_requested = false;
+    turn.event("input.enqueued", json!({"input_id":"user-new","role":"user"})).unwrap();
+    assert!(!wake.enqueue(&turn.store, "s").unwrap(), "new user input cancels pending wake");
+    assert!(plan().await.unwrap().is_none());
+}
+
+#[test]
+fn automatic_handoff_close_distinguishes_waiting_from_leaving_the_switch_to_the_user() {
+    for text in [
+        "要不要继续", "请确认", "你决定", "你选 A 还是 B", "等待用户输入", "下一步：待确认",
+        "可以在这里换窗吗？", "请确认能否换窗。可以在这里换窗。", "下一步：等待你的回复。",
+        "Should I continue", "Please confirm", "You decide.", "Please choose A or B", "I'm waiting for your reply.",
+        "You can switch windows here, if you'd like.", "Which option", "Could you review. You can switch windows here.",
+        "下一步：未定。", "下一步：", "Next step: unknown.", "Next step:",
+        "I updated the ledger but haven't decided what to do.", "Status unchanged.", "", "完成。",
+        "任务已完成。可以在这里换窗。", "All done. You can switch windows here.",
+    ] {
+        assert!(!allows_automatic_handoff(text), "{text}");
+    }
+    for text in [
+        "可以在这里换窗", "我已写入账本，可以在这里换窗。", "准备完成。现在可以换窗。", "请换窗。",
+        "已记录台账。下一步：运行测试。", "You can switch windows here.",
+        "I recorded the progress. You can switch to a new context window.", "The next step is running tests.",
+    ] {
+        assert!(allows_automatic_handoff(text), "{text}");
+    }
+}

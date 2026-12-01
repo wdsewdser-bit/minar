@@ -420,6 +420,7 @@ mod data_controls;
 #[cfg(test)]
 mod data_controls_tests;
 mod job_notifications;
+mod quota_automation;
 mod subagent_background;
 mod recovery;
 

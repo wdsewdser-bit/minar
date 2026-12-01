@@ -1837,7 +1837,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     // 1. Vision-capable writable child
     f.service.turn_send(&f.admin, command("vis-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "VISION"}]}))).await.unwrap();
     let fin1 = f.finalized(&sid).await;
-    let fin1_body = fin1["text"].as_str().unwrap().split("\n\n[subagent_id:").next().unwrap();
+    let fin1_body = fin1["text"].as_str().unwrap().rsplit_once("\n\n[subagent_dispatch: ").expect("dispatch metadata separates the child answer").0;
     let v1: Value = serde_json::from_str(fin1_body).unwrap();
     assert_eq!(v1["hasImage"], true, "{v1}");
     assert_eq!(v1["hasPlaceholder"], false, "{v1}");
@@ -1856,7 +1856,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     }).await.unwrap();
     let msgs = f.events(&sid, "message.finalized");
     let fin2 = msgs.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
-    let fin2_body = fin2["text"].as_str().unwrap().split("\n\n[subagent_id:").next().unwrap();
+    let fin2_body = fin2["text"].as_str().unwrap().rsplit_once("\n\n[subagent_dispatch: ").expect("dispatch metadata separates the child answer").0;
     let v2: Value = serde_json::from_str(fin2_body).unwrap();
     assert_eq!(v2["hasImage"], false, "{v2}");
     assert_eq!(v2["hasPlaceholder"], true, "{v2}");
@@ -1993,7 +1993,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     let txt2 = fin2["text"].as_str().unwrap();
     assert!(txt2.ends_with(&format!("[subagent_id: {child_id}]")), "{txt2}");
     assert!(!txt2.contains("[subagent_resume_fallback:"), "{txt2}");
-    let body2: Value = serde_json::from_str(txt2.split("\n\n[subagent_id:").next().unwrap()).unwrap();
+    let body2: Value = serde_json::from_str(txt2.rsplit_once("\n\n[subagent_dispatch: ").expect("dispatch metadata separates the child answer").0).unwrap();
     assert_eq!(body2["initSessionId"], "claude-native-123");
     assert_eq!(body2["model"], "claude-med", "must inherit original model even if tier changed");
     assert_eq!(body2["prompt"], "FOLLOWUP_QUESTION");
