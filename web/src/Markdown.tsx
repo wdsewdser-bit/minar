@@ -1,5 +1,7 @@
-import {For,createMemo} from "solid-js";
+import {For,createMemo,createSignal,onCleanup} from "solid-js";
 import type {JSX} from "solid-js";
+import {fenceLanguage,highlight} from "./highlightCore.ts";
+import {copyText} from "./clipboard.ts";
 function safeLink(href:string):string|undefined {
  if(/[\u0000-\u0020\u007f]/.test(href))return;
  return /^(https?:|mailto:)/i.test(href)||/^(#|\/|\.\.?\/)/.test(href)?href:undefined;
@@ -15,7 +17,7 @@ function inline(text:string,depth=0):JSX.Element {
   at=n+token.length;
  }pieces.push(text.slice(at));return pieces;
 }
-type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;items?:string[];level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
+type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;lang?:string;items?:string[];level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
 const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/,QUOTE=/^ {0,3}>\s?/;
 // 行内代码里的竖线和转义竖线不分列 / Pipes inside code spans or escaped pipes do not split cells.
 const cells=(line:string)=>{const parts=line.trim().match(/(?:\\\||\x60[^\x60]*\x60|[^|])+|\|/g)??[];const out:string[]=[""];for(const p of parts){if(p==="|")out.push("");else out[out.length-1]+=p;}const t=line.trim();if(t.startsWith("|"))out.shift();if(t.endsWith("|")&&!t.endsWith("\\|"))out.pop();return out.map(c=>c.trim().replace(/\\\|/g,"|"));};
@@ -25,7 +27,7 @@ function blocks(source:string):Block[]{
  const lines=source.replace(/\r\n?/g,"\n").split("\n"),out:Block[]=[];let n=0;
  while(n<lines.length){
   if(!lines[n].trim()){n++;continue;}
-  if(/^\s*\x60{3}/.test(lines[n])){n++;const code:string[]=[];while(n<lines.length&&!/^\s*\x60{3}/.test(lines[n]))code.push(lines[n++]);if(n<lines.length)n++;out.push({kind:"code",text:code.join("\n")});continue;}
+  if(/^\s*\x60{3}/.test(lines[n])){const lang=fenceLanguage(lines[n].replace(/^\s*\x60{3,}/,""));n++;const code:string[]=[];while(n<lines.length&&!/^\s*\x60{3}/.test(lines[n]))code.push(lines[n++]);if(n<lines.length)n++;out.push({kind:"code",text:code.join("\n"),lang});continue;}
   const heading=lines[n].match(HEADING);if(heading){out.push({kind:"heading",level:heading[1].length,text:heading[2]});n++;continue;}
   if(RULE.test(lines[n])){out.push({kind:"hr"});n++;continue;}
   if(QUOTE.test(lines[n])){const quote:string[]=[];while(n<lines.length&&QUOTE.test(lines[n]))quote.push(lines[n++].replace(QUOTE,""));out.push({kind:"quote",text:quote.join("\n")});continue;}
@@ -39,9 +41,20 @@ function Table(props:{block:Block}){
  const style=(i:number):JSX.CSSProperties|undefined=>props.block.align?.[i]?{"text-align":props.block.align[i]}:undefined;
  return <div class="md-table"><table><thead><tr><For each={props.block.head}>{(c,i)=><th style={style(i())}>{inline(c)}</th>}</For></tr></thead><tbody><For each={props.block.rows}>{row=><tr><For each={row}>{(c,i)=><td style={style(i())}>{inline(c)}</td>}</For></tr>}</For></tbody></table></div>;
 }
+/**
+ * 代码块：顶栏是语言名和复制按钮，正文按语言着色。着色片段只作为文本节点插入。
+ * A code block: a bar with the language and a copy button, then the coloured source. Coloured
+ * pieces are inserted as text nodes only.
+ */
+function CodeBlock(props:{block:Block}){
+ const [copied,setCopied]=createSignal<""|"ok"|"failed">("");let timer:ReturnType<typeof setTimeout>|undefined;
+ onCleanup(()=>clearTimeout(timer));
+ const copy=async()=>{const ok=await copyText(props.block.text??"");setCopied(ok?"ok":"failed");clearTimeout(timer);timer=setTimeout(()=>setCopied(""),1600);};
+ return <div class="md-code"><div class="md-code-head"><span class="md-code-lang">{props.block.lang||"代码"}</span><button type="button" class="md-code-copy" aria-live="polite" onClick={()=>void copy()}>{copied()==="ok"?"已复制":copied()==="failed"?"复制失败":"复制"}</button></div><pre><code>{highlight(props.block.text??"",props.block.lang).map(token=>token.kind?<span class={`tk-${token.kind}`}>{token.text}</span>:token.text)}</code></pre></div>;
+}
 function render(block:Block):JSX.Element{
  switch(block.kind){
-  case "code":return <pre><code>{block.text}</code></pre>;
+  case "code":return <CodeBlock block={block}/>;
   case "ul":return <ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>;
   case "ol":return <ol><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
   case "heading":return <div class={`md-h md-h${block.level}`} role="heading" aria-level={block.level}>{inline(block.text??"")}</div>;
@@ -52,7 +65,7 @@ function render(block:Block):JSX.Element{
  }
 }
 const sameList=(a?:readonly unknown[],b?:readonly unknown[])=>a===b||(!!a&&!!b&&a.length===b.length&&a.every((v,i)=>v===b[i]));
-const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.level===b.level&&sameList(a.items,b.items)&&sameList(a.head,b.head)&&sameList(a.align,b.align)
+const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.lang===b.lang&&a.level===b.level&&sameList(a.items,b.items)&&sameList(a.head,b.head)&&sameList(a.align,b.align)
  &&(a.rows===b.rows||(!!a.rows&&!!b.rows&&a.rows.length===b.rows.length&&a.rows.every((row,i)=>sameList(row,b.rows![i]))));
 /**
  * 同一位置内容没变的块沿用上一次的对象，<For> 就保留它的节点；流式追加时只重建变化的尾块。

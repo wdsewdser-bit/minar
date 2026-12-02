@@ -18,3 +18,18 @@ test("streamed appends keep earlier blocks and rebuild only the changed tail",as
  assert.equal(reuseBlocks(table,parseBlocks("|a|b|\n|---|--:|\n|1|2|"))[0],table[0]);
  assert.notEqual(reuseBlocks(table,parseBlocks("|a|b|\n|---|--:|\n|1|3|"))[0],table[0]);
 });
+test("code blocks show their language, a copy button and coloured tokens as text",async()=>{
+ const html=renderToString(()=>Markdown({text:"\x60\x60\x60ts\nconst x = \"<b>\"; // note\n\x60\x60\x60\n\n\x60\x60\x60\nplain\n\x60\x60\x60"}));
+ assert.match(html,/md-code-lang[^>]*>(<!--[^>]*-->)*ts</);
+ assert.match(html,/<button[^>]*md-code-copy[^>]*>(<!--[^>]*-->)*复制/);
+ assert.match(html,/<span[^>]*class="tk-kw"[^>]*>const<\/span>/);
+ assert.match(html,/<span[^>]*class="tk-com"[^>]*>\/\/ note<\/span>/);
+ assert.match(html,/tk-str[^>]*>&quot;&lt;b>&quot;|tk-str[^>]*>"&lt;b>"|tk-str[^>]*>&quot;&lt;b&gt;&quot;/);
+ assert(!html.includes("<b>"));
+ assert.equal((html.match(/<pre[^>]*><code/g)||[]).length,2);
+ const {reuseBlocks,parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");
+ const first=reuseBlocks([],parseBlocks("\x60\x60\x60js\nx\n\x60\x60\x60"));
+ assert.equal(first[0].lang,"js");
+ assert.equal(reuseBlocks(first,parseBlocks("\x60\x60\x60js\nx\n\x60\x60\x60"))[0],first[0]);
+ assert.notEqual(reuseBlocks(first,parseBlocks("\x60\x60\x60py\nx\n\x60\x60\x60"))[0],first[0],"a changed language rebuilds the block");
+});

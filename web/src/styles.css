@@ -40,6 +40,7 @@
   --danger-soft: color-mix(in srgb, var(--danger) 14%, transparent);
   --warn-soft: color-mix(in srgb, var(--warn) 14%, transparent);
   --warn-text: #e3b341;
+  --syn-kw: #a5aeff; --syn-str: #9ecb8f; --syn-num: #e0b46c; --syn-com: var(--g7); --syn-add: #7ee787; --syn-del: #ff9a8f;
   --shadow: 0 12px 32px rgb(0 0 0 / 0.45);
   --scrim: rgb(0 0 0 / 0.55);
   color-scheme: dark;
@@ -56,6 +57,7 @@
   --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
   --warn-soft: color-mix(in srgb, var(--warn) 12%, transparent);
   --warn-text: #9a6700;
+  --syn-kw: #4b57d6; --syn-str: #1a7f37; --syn-num: #9a6700; --syn-com: var(--g7); --syn-add: #1a7f37; --syn-del: #cf222e;
   --shadow: 0 12px 32px rgb(15 17 20 / 0.14);
   --scrim: rgb(15 17 20 / 0.35);
   color-scheme: light;
@@ -378,6 +380,21 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .markdown-body ul, .markdown-body ol { margin: 0 0 10px; padding-left: 1.4em; }
 .markdown-body li { margin: 2px 0; }
 .markdown-body pre { white-space: pre; }
+/* 代码块：顶栏放语言名和复制按钮，正文横向滚动 */
+.md-code { margin: var(--s2) 0 10px; border: 1px solid var(--line); border-radius: var(--r1); background: var(--panel); overflow: hidden; max-width: 100%; }
+.md-code-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); min-height: 30px; padding: 0 var(--s1) 0 var(--s4); border-bottom: 1px solid var(--line); color: var(--mute); font-size: var(--fs-xs); }
+.md-code-lang { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-code-copy { flex: none; min-height: 26px; padding: 0 var(--s2); border-radius: 6px; color: var(--sub); font-size: var(--fs-xs); }
+.md-code-copy:hover { background: var(--hover); color: var(--text); }
+.md-code pre { margin: 0; border: 0; border-radius: 0; background: none; }
+.tk-kw { color: var(--syn-kw); }
+.tk-str { color: var(--syn-str); }
+.tk-num { color: var(--syn-num); }
+.tk-com { color: var(--syn-com); }
+.tk-meta { color: var(--mute); }
+.tk-add { color: var(--syn-add); background: color-mix(in srgb, var(--syn-add) 10%, transparent); }
+.tk-del { color: var(--syn-del); background: color-mix(in srgb, var(--syn-del) 10%, transparent); }
+@media (pointer: coarse) { .md-code-head { min-height: 36px; } .md-code-copy { min-height: 32px; padding: 0 var(--s3); } }
 .markdown-body .md-h { margin: 14px 0 8px; font-weight: 600; }
 .markdown-body > .md-h:first-child { margin-top: 0; }
 .markdown-body .md-h1 { font-size: 1.35em; }
