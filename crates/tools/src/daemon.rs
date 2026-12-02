@@ -1167,8 +1167,10 @@ impl DaemonManager {
         };
 
         let (status, notification_id) = final_status;
-        if let Some(id) = notification_id {
-            self.shared.complete_daemon(&status, &id);
+        if notification_id.is_some() {
+            // 这次停止是调用方要求的，终态就是这次调用的返回值：只更新界面，不再给模型发结束通知。
+            // The caller asked for this stop and gets the final status as its result: update the UI, send the model no completion notice.
+            self.shared.emit_daemon_changed(&status);
         }
         Ok(status)
     }

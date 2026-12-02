@@ -90,7 +90,8 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
     }).ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let Some(mut data) = data else { return failure("Unknown background job in this session"); };
     if action == "cancel" { return ToolExecResult::ok_readonly(json!({"job_id":id,"cancellation_requested":false}).to_string()); }
-    if action == "wait" { result_was_read(Some(store), sid, id); }
+    // A finished job's status carries what its notice would say; wait adds the output.
+    result_was_read(Some(store), sid, id);
     if data.get("job").is_none() {
         data["job"] = json!({"job_id":id,"kind":data["job_kind"],"state":data["status"],"command":data["command"]});
     }
@@ -100,8 +101,8 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
     ToolExecResult::ok_readonly(data.to_string())
 }
 
-/// The model now has this job's output, so its finished-job notice must not cut the running turn short.
-/// The notice is still delivered once the session is idle, where it checkpoints the job's file changes.
+/// The model now knows how this job ended, so its finished-job notice must not cut the running turn short.
+/// A job that changed files still gets its notice once the session is idle, where the turn checkpoints the changes.
 fn result_was_read(store: Option<&harness_store::Store>, sid: &str, id: &JobId) {
     let Some(store) = store else { return; };
     let (sid, notice) = (sid.to_owned(), format!("notif-job-{id}"));
@@ -148,7 +149,10 @@ pub(crate) async fn control_in_turn(store: Option<&harness_store::Store>, sid: &
         // A job may be evicted after the initial lookup, including while wait is asleep.
         if action == "status" {
             return match jobs.get(&id) {
-                Some(record) => ToolExecResult::ok_readonly(json!({"job":record,"output":null}).to_string()),
+                Some(record) => {
+                    if jobs.is_settled(&id) { result_was_read(store, sid, &id); }
+                    ToolExecResult::ok_readonly(json!({"job":record,"output":null}).to_string())
+                }
                 None => durable_control(store, sid, &id, action),
             };
         }

@@ -75,34 +75,55 @@ pub(super) fn delivers_at_tool_boundary(kind: &str) -> bool {
 }
 
 impl Drain {
+    /// The undelivered notices this scope may admit, oldest first.
+    fn pending(&self, scope: Scope) -> Result<Vec<JobNotificationRecord>> {
+        let (store, sid) = (&self.store, &self.sid);
+        let mut rows = store.list_undelivered_job_notifications(Some(sid))?;
+        // 模型已经用 job wait 或 status 读到结果、又没有文件改动要做检查点的通知：直接结清，不为它开回合。
+        // A result the model already read with job wait or status, with no file changes to checkpoint, is settled without a turn.
+        // A notice that does not state its file changes (a job lost to a restart) is still delivered.
+        let seen: Vec<String> = {
+            let inflight = self.inflight.lock().unwrap();
+            rows.iter().filter(|row| row.kind == "job.bridge" && !inflight.contains(&row.id)
+                && serde_json::from_str::<Value>(&row.payload).is_ok_and(|payload|
+                    payload["result_read"] == true && payload["applied_file_changes"].as_u64() == Some(0)))
+                .map(|row| row.id.clone()).collect()
+        };
+        if !seen.is_empty() {
+            let (ids, now) = (seen.clone(), auth::now_ms());
+            store.write_with(move |tx, _| { for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; } Ok(()) })?;
+            rows.retain(|row| !seen.contains(&row.id));
+        }
+        rows.retain(|row| match scope {
+            Scope::All => true,
+            Scope::Urgent => notification_policy(&row.kind).is_some(),
+            Scope::Running => delivers_at_tool_boundary(&row.kind),
+        });
+        rows.retain(|row| {
+            let payload = serde_json::from_str::<Value>(&row.payload).unwrap_or(Value::Null);
+            // A result the running turn already read does not cut that turn short.
+            !(scope == Scope::Running && payload["result_read"] == true) && payload["deferred_until_user"] != true
+        });
+        Ok(rows)
+    }
+
     async fn round(&self, scope: Scope) -> Result<()> {
         let (store, sid) = (&self.store, &self.sid);
         if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { return Ok(()); }
-        // Briefly debounce native completions; legacy notification kinds stay separate.
-        let mut rows = store.list_undelivered_job_notifications(Some(sid))?;
-        let admitted = |kind: &str| match scope {
-            Scope::All => true,
-            Scope::Urgent => notification_policy(kind).is_some(),
-            Scope::Running => delivers_at_tool_boundary(kind),
-        };
-        rows.retain(|row| admitted(&row.kind));
+        // Briefly debounce native completions.
+        let mut rows = self.pending(scope)?;
         if rows.iter().any(|row| row.kind == "job.bridge") {
             tokio::time::sleep(Duration::from_millis(120)).await;
-            rows = store.list_undelivered_job_notifications(Some(sid))?;
-            rows.retain(|row| admitted(&row.kind));
+            rows = self.pending(scope)?;
         }
-        // A result the running turn already read with job wait does not cut that turn short.
-        if scope == Scope::Running {
-            rows.retain(|row| !serde_json::from_str::<Value>(&row.payload).is_ok_and(|payload| payload["result_read"] == true));
-        }
-        rows.retain(|row| !serde_json::from_str::<Value>(&row.payload)
-            .is_ok_and(|payload| payload["deferred_until_user"] == true));
         let mut groups = Vec::new();
-        let mut native = Vec::new();
+        let mut finished = Vec::new();
         let mut saw_subagent = false;
         for row in rows {
             match row.kind.as_str() {
-                "job.bridge" => native.push(row),
+                // 结束的命令和守护进程合成一条通知、一个回合；逐条送会让积压的每一条各开一轮。
+                // Finished commands and daemons share one notice and one turn; one turn each turns a backlog into as many turns.
+                kind if delivers_at_tool_boundary(kind) => finished.push(row),
                 // Keep the position of the first subagent result, but rescan all
                 // subagent results when that batch is ready to be admitted.
                 "job.subagent" if saw_subagent => {},
@@ -110,7 +131,7 @@ impl Drain {
                 _ => groups.push(vec![row]),
             }
         }
-        if !native.is_empty() { groups.push(native); }
+        if !finished.is_empty() { groups.push(finished); }
         for rows in groups {
             let gate = self.update_gate.lock().await;
             if self.rewinding.lock().unwrap().contains(sid) { break; }
@@ -119,6 +140,10 @@ impl Drain {
                 // freeze a batch behind it: results may arrive or become stale.
                 if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
                 store.pending_subagent_notifications(sid, auth::now_ms())?
+            } else if delivers_at_tool_boundary(&rows[0].kind) {
+                // Take the batch now: notices that arrived while earlier groups were delivered join it.
+                let inflight = self.inflight.lock().unwrap().clone();
+                self.pending(scope)?.into_iter().filter(|row| delivers_at_tool_boundary(&row.kind) && !inflight.contains(&row.id)).collect()
             } else {
                 let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
                 let inflight = self.inflight.lock().unwrap();
@@ -689,7 +714,8 @@ mod tests {
         f.shutdown().await;
     }
 
-    /// The turn that read a job's result with job wait is not cut short by that job's notice.
+    /// The turn that read a job's result with job wait is not cut short by that job's notice,
+    /// and a job that changed no files gets no notice turn afterwards either.
     #[tokio::test]
     async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
         let f = Fixture::new();
@@ -702,7 +728,6 @@ mod tests {
         f.model.scripts.lock().unwrap().extend([
             vec![ModelEvent::ToolCall { call_id: CallId::new("read-missing"), name: "read".into(), input: json!({"path":"missing-file"}) }],
             vec![ModelEvent::TextDelta { text: "FIRST_RUN_WENT_ON".into() }],
-            vec![ModelEvent::TextDelta { text: "notice handled".into() }],
         ]);
         let first = handle.submit_turn_channel(TurnRequest::new("a long task")).await.unwrap();
         let id = jobs.register_bridge_job(JobKind::Exec,"read mid-run".into(),CancelToken::new(),"detached-origin");
@@ -719,10 +744,12 @@ mod tests {
             harness_types::events::PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
         wait_round(&mut rounds, 1).await;
         let requests = f.model.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3, "the first run went on to its next step, then the notice ran");
+        assert_eq!(requests.len(), 2, "the first run went on to its next step; the read result gets no turn of its own");
         assert!(!serde_json::to_string(&requests[1].messages).unwrap().contains("READ_COMMAND_OUTPUT"));
-        assert!(serde_json::to_string(&requests[2].messages).unwrap().contains("READ_COMMAND_OUTPUT"), "the idle delivery still happens");
         drop(requests);
+        // 没有文件改动要记：空闲后直接结清，不再补发。 / No file changes to checkpoint: settled once idle, not delivered again.
+        assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
+        assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
         f.shutdown().await;
     }
 
@@ -1080,6 +1107,10 @@ mod tests {
         jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("build ok".into()), 0);
         let pending = store.get_job_notification(&notice).unwrap().unwrap();
         assert_ne!(serde_json::from_str::<Value>(&pending.payload).unwrap()["result_read"], true);
+        // A finished job's status tells the model what the notice would.
+        let status = json!({"job_id":id,"action":"status"});
+        crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &status, CancellationToken::new()).await;
+        assert_eq!(serde_json::from_str::<Value>(&store.get_job_notification(&notice).unwrap().unwrap().payload).unwrap()["result_read"], true);
         let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
         assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["output"], "build ok");
         // Still pending for the idle delivery, which checkpoints the job's file changes.
@@ -1705,6 +1736,98 @@ mod tests {
         assert_eq!(f.events(&sid, "input.enqueued").len(), 2);
         assert_eq!(f.events(&sid, "run.finished").len(), 2);
         assert_eq!(f.model.requests.lock().unwrap().len(), 2);
+        f.shutdown().await;
+    }
+
+    /// 线上：会话忙了一小时，攒下十几条守护进程结束通知，空闲后一条一个回合地送，白开了十几轮。
+    /// A backlog of finished daemons and commands is delivered as one notice in one turn.
+    #[tokio::test]
+    async fn a_backlog_of_daemon_and_command_notices_is_delivered_in_one_turn() {
+        let f = Fixture::new();
+        let sid = f.create();
+        for n in 0..10i64 {
+            let payload = json!({"version":1,"job_id":format!("daemon-{n}"),"job_kind":"daemon","status":"succeeded","summary":format!("BACKLOG_{n}_DONE")});
+            assert!(f.service.store.enqueue_job_notification(&format!("notif-daemon-{n}"), &sid, "daemon", &payload.to_string(), 1 + n).unwrap());
+        }
+        let payload = json!({"version":1,"job_id":"job-1","job_kind":"exec","status":"succeeded","summary":"COMMAND_DONE","applied_file_changes":1});
+        assert!(f.service.store.enqueue_job_notification("notif-job-job-1", &sid, "job.bridge", &payload.to_string(), 20).unwrap());
+        script_reply(&f);
+        // 重启后恢复积压的通知。 / A restart resumes the pending notices.
+        let restarted = f.restart();
+        let (_, mut rounds) = worker_state(&restarted, &sid);
+        wait_round(&mut rounds, 1).await;
+
+        let inputs = f.events(&sid, "input.enqueued");
+        assert_eq!(inputs.len(), 1, "one notice for the whole backlog");
+        assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(), 11);
+        // 批里靠后的命令改过文件：改动数照样记在这条通知上，由这个回合做检查点。
+        // A command later in the batch changed a file: the count is still carried by the notice, whose turn checkpoints it.
+        assert_eq!(inputs[0]["notification"]["applied_file_changes"], 1);
+        assert_eq!(f.events(&sid, "run.finished").len(), 1);
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "one model turn for the whole backlog");
+        let sent = serde_json::to_string(&requests[0].messages).unwrap();
+        for mark in ["BACKLOG_0_DONE", "BACKLOG_9_DONE", "COMMAND_DONE"] { assert!(sent.contains(mark), "{mark}"); }
+        drop(requests);
+        for id in (0..10).map(|n| format!("notif-daemon-{n}")).chain(["notif-job-job-1".to_owned()]) {
+            assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_some(), "{id}");
+        }
+        f.shutdown().await;
+    }
+
+    /// 结果已经被 job wait 读过、又没有文件改动要记的通知，不再为它单开一个回合。
+    /// A result the model already read, with no file changes to checkpoint, is settled without a turn.
+    #[tokio::test]
+    async fn a_read_result_without_file_changes_is_settled_without_a_turn() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let read = json!({"version":1,"job_id":"job-read","job_kind":"exec","status":"succeeded","summary":"READ_ALREADY","result_read":true,"applied_file_changes":0});
+        assert!(f.service.store.enqueue_job_notification("notif-job-job-read", &sid, "job.bridge", &read.to_string(), 1).unwrap());
+        // 有文件改动的仍然送达：那个回合给改动做检查点。 / One with file changes is still delivered: its turn checkpoints them.
+        let changed = json!({"version":1,"job_id":"job-changed","job_kind":"exec","status":"succeeded","summary":"CHANGED_FILES","result_read":true,"applied_file_changes":1});
+        assert!(f.service.store.enqueue_job_notification("notif-job-job-changed", &sid, "job.bridge", &changed.to_string(), 2).unwrap());
+        script_reply(&f);
+        // 重启后恢复积压的通知。 / A restart resumes the pending notices.
+        let restarted = f.restart();
+        let (_, mut rounds) = worker_state(&restarted, &sid);
+        wait_round(&mut rounds, 1).await;
+
+        for id in ["notif-job-job-read", "notif-job-job-changed"] {
+            assert!(f.service.store.get_job_notification(id).unwrap().unwrap().delivered_at.is_some(), "{id}");
+        }
+        let inputs = f.events(&sid, "input.enqueued");
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["notification"]["id"], "notif-job-job-changed");
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let sent = serde_json::to_string(&requests[0].messages).unwrap();
+        assert!(sent.contains("CHANGED_FILES") && !sent.contains("READ_ALREADY"), "{sent}");
+        drop(requests);
+        f.shutdown().await;
+    }
+
+    /// 模型自己停掉的守护进程，终态已经在工具结果里：不再发结束通知。自己退出的照常通知。
+    /// A daemon stopped on request already reported its final state as the tool result: no completion notice. One that exits by itself still notifies.
+    #[tokio::test]
+    async fn a_daemon_stopped_on_request_sends_no_completion_notice() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        let gateway = Arc::clone(&f.service.sessions.lock().unwrap()[sid.as_str()].session_tool_runner.gateway);
+        let notices = || f.service.store.read_with(|c| Ok(c.query_row(
+            "SELECT COUNT(*),COUNT(delivered_at) FROM job_notification WHERE session_id=?1 AND kind='daemon'", [&sid],
+            |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)))?)).unwrap();
+        gateway.lock().unwrap().daemon_start("keeper", "ping -n 60 127.0.0.1", harness_tools::DaemonStartOptions::default()).unwrap();
+        let stopped = gateway.lock().unwrap().daemon_stop("keeper").unwrap();
+        assert!(stopped.pid.is_none());
+        assert_eq!(notices().0, 0, "the stop result already told the model");
+        assert!(!f.events(&sid, "daemon.changed").is_empty(), "the UI still learns the daemon stopped");
+
+        script_reply(&f);
+        gateway.lock().unwrap().daemon_start("oneshot", "echo done", harness_tools::DaemonStartOptions::default()).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while notices() != (1, 1) { tokio::time::sleep(Duration::from_millis(50)).await; }
+        }).await.expect("a daemon that exits by itself is still reported");
         f.shutdown().await;
     }
 }
