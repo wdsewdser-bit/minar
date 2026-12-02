@@ -103,6 +103,16 @@ fn utf8_limit_reference_barrier_and_logical_event_ranges() {
                 .collect::<Vec<_>>(),
             (1..=a).collect::<Vec<_>>()
         );
+        // 回放缓存整条流的序号再按 through 截取，必须与直接按 through 读出的集合相同。
+        // Replay caches the whole stream's seqs and cuts at `through`; that must equal a direct read.
+        assert_eq!(
+            parts::session_seqs(&tx, "s", u64::MAX)
+                .unwrap()
+                .range(..=a)
+                .copied()
+                .collect::<Vec<_>>(),
+            (1..=a).collect::<Vec<_>>()
+        );
         for b in a..=8 {
             for limit in [1, 2, 100] {
                 let expected: Vec<_> = before

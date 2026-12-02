@@ -167,7 +167,19 @@ pub struct Subscription {
     baseline_parts: Option<BaselineParts>,
     live_bases: BTreeMap<String, LiveBase>,
     pending: Option<Pending>,
+    /// 回放期间复用的会话序号集合，追上后丢弃 / Session seqs reused while replaying, dropped once caught up.
+    note_seqs: Option<NoteSeqs>,
     pub metrics: ReplayMetrics,
+}
+/// 校验笔记证据要用会话的全部逻辑序号。读一次要走完整条流，大会话上百毫秒，
+/// 而回放里每条带笔记的助手消息都要用，所以一次回放只读一次。
+/// Validating note evidence needs every logical seq of the session. Reading them walks the
+/// whole stream, over a hundred milliseconds on a large session, and every replayed assistant
+/// message with notes needs them, so one replay reads them once.
+pub(crate) struct NoteSeqs {
+    sid: String,
+    through: u64,
+    all: BTreeSet<u64>,
 }
 pub struct Replay {
     pub acceptance: Value,
@@ -452,6 +464,7 @@ impl Dispatcher {
             baseline_parts: (compact_baseline && request.mode == "baseline").then(BaselineParts::default),
             live_bases: BTreeMap::new(),
             pending: None,
+            note_seqs: None,
             metrics: ReplayMetrics::default(),
         };
         let mut state = self.state.lock().expect("dispatcher");
@@ -557,7 +570,23 @@ impl Dispatcher {
     }
 
     /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.
+    /// 截至 through 的会话逻辑序号。缓存里是整条流的序号，取其中不超过 through 的部分，
+    /// 与直接按 through 读出来的集合相同：各行覆盖的序号区间互不重叠且按序排列。
+    /// The session's logical seqs up to `through`. The cache holds the whole stream; its part at
+    /// or below `through` equals a direct read, because rows cover disjoint, ordered seq ranges.
+    fn note_seqs(&self,cache:&mut Option<NoteSeqs>,sid:&str,through:u64)->Result<BTreeSet<u64>> {
+        if !cache.as_ref().is_some_and(|c|c.sid==sid&&c.through>=through) {
+            let all=self.store.read_with(|c| part_compaction::session_seqs(c,sid,u64::MAX))?;
+            let covered=all.last().copied().unwrap_or(0);
+            if covered<through { return Ok(self.store.read_with(|c| part_compaction::session_seqs(c,sid,through))?); }
+            *cache=Some(NoteSeqs{sid:sid.to_owned(),through:covered,all});
+        }
+        Ok(cache.as_ref().expect("note seqs cached").all.range(..=through).copied().collect())
+    }
     pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
+        self.project_event_with(event,&mut None)
+    }
+    fn project_event_with(&self,event:&mut Value,note_seqs:&mut Option<NoteSeqs>)->Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
             crate::prefetch_contract::project(&kind,&mut event["data"]);
             if kind=="session.created" && event["data"]["backend"]=="claude-bridge" {
@@ -604,7 +633,7 @@ impl Dispatcher {
                             if message.role == harness_types::Role::Assistant && !message.extracted_notes.is_empty() {
                                 let sid=event["stream_id"].as_str().unwrap_or("");
                                 let through=event["seq"].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
-                                let valid = self.store.read_with(|c| part_compaction::session_seqs(c,sid,through))?;
+                                let valid = self.note_seqs(note_seqs,sid,through)?;
                                 let parsed=harness_context::extract_notes_with_seqs(&text,&harness_types::HarnessFeatures::ultra_saver(),&valid);
                                 event["data"]["text"]=json!(parsed.cleaned_text);
                                 event["data"]["note_diagnostics"]=json!(parsed.diagnostics);
@@ -696,6 +725,7 @@ impl Dispatcher {
             baseline_parts: None,
             live_bases: BTreeMap::new(),
             pending: None,
+            note_seqs: None,
             metrics: ReplayMetrics::default(),
         };
         let mut page = Pending {
@@ -855,7 +885,7 @@ impl Dispatcher {
         let mut projected_bytes = 2;
         let mut delivered = after;
         for mut event in candidates {
-            self.project_event(&mut event)?;
+            self.project_event_with(&mut event,&mut sub.note_seqs)?;
             // 大正文通过有界分块 RPC 按需读取，引用仍保留 / Defer oversized text to bounded content chunks, retaining its blob reference.
             if serde_json::to_vec(&event)?.len() > PAGE_BYTES - 2048
                 && event["type"] == "message.finalized" && event["data"]["content_ref"].is_object() {
@@ -969,6 +999,7 @@ impl Dispatcher {
             }
             sub.through = pending.cut;
             sub.baseline_parts = None;
+            sub.note_seqs = None;
         } else {
             sub.pending = Some(pending);
         }
