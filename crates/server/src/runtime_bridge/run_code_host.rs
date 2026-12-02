@@ -394,12 +394,25 @@ impl SessionRunCodeHost {
         }
 
         let execution = self.job_execution.as_ref();
-        if let Some(execution) = &execution {
-            if is_mutating_tool(tool) && !matches!(name, "bash") { execution.block_steer(); }
+        // 改动类调用进行期间，插话不能把脚本转后台。bash 只护到审批结束：命令本身正是插话要带走的。
+        // A steer cannot hand the script off in the middle of a mutating call. bash is fenced
+        // through its approval only, because its command is what a steer hands off.
+        let mut steer_fence = if is_mutating_tool(tool) { execution.map(|e| e.protect_from_steer()) } else { None };
+        if let Some(execution) = execution {
+            // 转后台的脚本不能再申请审批。这类调用转后台后仍免审批时，做完它脚本照样可转；
+            // 否则脚本留在前台把活做完，不留下半截修改。
+            // A detached script cannot ask for approval. Where this kind of call would still run
+            // unapproved once detached, the script stays steerable after it; otherwise it keeps
+            // the foreground and finishes, instead of stopping halfway through its changes.
+            let unapproved_when_detached = match self.pinned_policy.as_deref() {
+                Some("auto_approve") => true,
+                Some("auto_edits") => is_file_write_tool(tool),
+                _ => false,
+            };
+            if is_mutating_tool(tool) && name != "bash" && !unapproved_when_detached { execution.block_steer(); }
         }
         if is_mutating_tool(tool) {
-            let _approval_fence = execution.as_ref().map(|e| e.protect_from_steer());
-            let detached = execution.as_ref().is_some_and(|e| e.was_steered());
+            let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
             let always = !detached && (self.permissions.has_always_rule(&self.session_id, tool)
                 || self.permissions.has_always_rule(&self.session_id, action));
@@ -490,6 +503,7 @@ impl SessionRunCodeHost {
             ));
         }
 
+        if name == "bash" { steer_fence = None; }
         let recorded_args = args.clone();
         let result = {
             let (feat, root, result) = if matches!(tool, "bash" | "h.bash") {
@@ -533,6 +547,7 @@ impl SessionRunCodeHost {
                     }
                 })
         };
+        drop(steer_fence);
         let signal = gateway_slump_signal(tool, result.as_ref());
         if let Some(signal) = signal {
             self.slump_outcomes.push(Some(signal));

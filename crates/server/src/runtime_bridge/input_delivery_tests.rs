@@ -98,6 +98,151 @@ async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
     assert_eq!(serde_json::from_str::<Value>(&state).unwrap()["status"], "succeeded", "{state}");
 }
 
+fn barrier_script() -> (&'static str, &'static str) {
+    if cfg!(windows) {
+        ("power_shell", "$PID | Out-File -Encoding ascii started.pid; while (!(Test-Path release.go)) { Start-Sleep -Milliseconds 20 }; Write-Output SCRIPT_DONE")
+    } else {
+        ("sh", "echo $$ > started.pid; while test ! -f release.go; do sleep 0.02; done; echo SCRIPT_DONE")
+    }
+}
+
+fn steered_jobs(f: &Fixture, sid: &str) -> Vec<String> {
+    f.service.store.read_with(|c| {
+        let mut q = c.prepare("SELECT id FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.detach_reason')='user_steer'")?;
+        let rows = q.query_map([sid], |r| r.get::<_,String>(0))?;
+        Ok(rows.map(|r| r.unwrap()).collect())
+    }).unwrap()
+}
+
+async fn approve(f: &Fixture, sid: &str, nth: usize) {
+    let id = until(|| f.events(sid,"permission.requested").get(nth).and_then(|e| e["permission_id"].as_str().map(str::to_owned))).await;
+    f.service.permissions.reply(&f.admin, &id, PermissionDecisionKind::Once).unwrap();
+}
+
+/// Writing a file first does not pin a script to the foreground: it is handed off while it
+/// waits on its command, and what it wrote before and after the steer stays revertible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_hands_off_a_script_that_already_wrote_a_file() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    f.service.session_update(&f.admin, command("allow-exec", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"policy_id":"auto_approve"}
+    }))).await.unwrap();
+    let (shell, script) = barrier_script();
+    let code = format!("await h.write('pre.txt', 'pre'); const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); await h.write('post.txt', 'post'); return r.status;", serde_json::to_string(script).unwrap());
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("script"), name:"run_code".into(), input:json!({
+            "code":code,"timeout_ms":90000,"rationale":"Write, wait on a barrier, then write again for the handover test"
+        }) }],
+        vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
+        vec![ModelEvent::TextDelta { text:"job result noted".into() }],
+    ]);
+    f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
+    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    assert_eq!(std::fs::read_to_string(root.join("pre.txt")).unwrap(), "pre");
+    f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
+    until(|| (f.events(&sid,"run.finished").len() == 2).then_some(())).await;
+    assert_eq!(f.events(&sid,"run.finished")[0]["reason"], "user_steered");
+    assert!(!root.join("post.txt").exists(), "the script is still waiting on its command");
+    let jobs = steered_jobs(&f, &sid);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let job = jobs[0].clone();
+    // The steer's own turn is sealed; the script has not reported back yet.
+    until(|| (f.events(&sid,"checkpoint.sealed").len() == 2).then_some(())).await;
+    let checkpoint = f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].as_str().unwrap().to_owned();
+    std::fs::write(root.join("release.go"), "go").unwrap();
+    until(|| f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap()).await;
+    until(|| (f.events(&sid,"run.finished").len() == 3).then_some(())).await;
+    let state = f.service.store.read_with(|c| {
+        Ok(c.query_row("SELECT result_json FROM job WHERE id=?1", [&job], |r| r.get::<_,String>(0))?)
+    }).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&state).unwrap()["status"], "succeeded", "{state}");
+    assert_eq!(std::fs::read_to_string(root.join("post.txt")).unwrap(), "post");
+    let journalled: Vec<String> = f.service.store.read_with(|c| {
+        let mut q = c.prepare("SELECT path_display FROM file_change WHERE json_extract(metadata_json,'$.bridge_job_id')=?1 AND phase='applied' ORDER BY prepared_gseq")?;
+        let rows = q.query_map([&job], |r| r.get::<_,String>(0))?;
+        Ok(rows.map(|r| r.unwrap()).collect())
+    }).unwrap();
+    assert_eq!(journalled, ["pre.txt", "post.txt"]);
+    until(|| (f.events(&sid,"checkpoint.sealed").len() == 3).then_some(())).await;
+    // The wake turn has sealed its checkpoint; the session may need a moment more to go idle.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for attempt in 0.. {
+            match f.service.session_context_mutate(&f.admin, "session.revert", command(&format!("undo-script-{attempt}"), json!({
+                "session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"
+            }))).await {
+                Ok(_) => break,
+                Err(error) if error.message == "SESSION_BUSY" => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("revert failed: {error:?}"),
+            }
+        }
+    }).await.expect("the session never went idle");
+    assert!(!root.join("pre.txt").exists(), "the write made before the steer is reverted with the job");
+    assert!(!root.join("post.txt").exists(), "the write made after the steer is reverted with the job");
+}
+
+/// A steer that lands while the script waits for an approval cannot hand it off at that
+/// moment. It is tried again, so the script moves to the background once its command runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_refused_during_an_approval_hands_off_once_the_command_runs() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let (shell, script) = barrier_script();
+    let code = format!("const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); return r.status;", serde_json::to_string(script).unwrap());
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("script"), name:"run_code".into(), input:json!({
+            "code":code,"timeout_ms":90000,"rationale":"Wait for an approval, then on a barrier, for the handover test"
+        }) }],
+        vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
+        vec![ModelEvent::TextDelta { text:"job result noted".into() }],
+    ]);
+    f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
+    until(|| (!f.events(&sid,"permission.requested").is_empty()).then_some(())).await;
+    f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(f.events(&sid,"run.finished").is_empty(), "an approval in progress is not handed off");
+    assert!(steered_jobs(&f, &sid).is_empty());
+    approve(&f, &sid, 0).await;
+    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    until(|| (f.events(&sid,"run.finished").len() == 2).then_some(())).await;
+    assert_eq!(f.events(&sid,"run.finished")[0]["reason"], "user_steered");
+    let jobs = steered_jobs(&f, &sid);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    std::fs::write(root.join("release.go"), "go").unwrap();
+    until(|| f.service.store.get_job_notification(&format!("notif-job-{}", jobs[0])).unwrap()).await;
+}
+
+/// A detached script cannot ask for approval. Under a policy that makes its writes ask, a
+/// script that has written a file therefore stays in the foreground and finishes its work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_whose_writes_need_approval_is_not_handed_off() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let (shell, script) = barrier_script();
+    let code = format!("await h.write('pre.txt', 'pre'); const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); await h.write('post.txt', 'post'); return r.status;", serde_json::to_string(script).unwrap());
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("script"), name:"run_code".into(), input:json!({
+            "code":code,"timeout_ms":90000,"rationale":"Write with approval around a barrier for the handover test"
+        }) }],
+        vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
+    ]);
+    f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
+    approve(&f, &sid, 0).await;
+    approve(&f, &sid, 1).await;
+    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(f.events(&sid,"run.finished").is_empty(), "the script keeps the foreground");
+    std::fs::write(root.join("release.go"), "go").unwrap();
+    approve(&f, &sid, 2).await;
+    until(|| (f.events(&sid,"run.finished").len() == 2).then_some(())).await;
+    assert_eq!(std::fs::read_to_string(root.join("post.txt")).unwrap(), "post");
+    assert!(steered_jobs(&f, &sid).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_claim_failure_falls_back_but_post_dispatch_failure_is_uncertain() {
     use tokio::sync::Notify;

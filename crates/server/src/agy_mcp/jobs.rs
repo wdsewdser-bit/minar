@@ -291,30 +291,42 @@ pub(crate) async fn dispatch(
     });
     let mut reason = "explicit";
     if !explicit_bg {
-        let steered = async {
-            let Some(control) = &turn.input_control else { return std::future::pending::<()>().await; };
-            let mut events = control.subscribe();
-            loop {
-                if events.borrow_and_update().steer { break; }
-                if events.changed().await.is_err() { return; }
-            }
-        };
-        reason = tokio::select! {
-            biased;
-            outcome = &mut worker => return Some((outcome.unwrap_or_else(|_| failure("Tool worker failed")), false)),
-            _ = steered => "user_steer",
-            _ = tokio::time::sleep_until(started + wait_budget) => "foreground_timeout",
-        };
-        if cancel.is_cancelled() || turn.parent.is_cancelled() { jobs.cancel_if_foreground(&id); }
-        let promotion = if reason == "user_steer" {
-            turn.input_control.as_ref().and_then(|control| control.promote(|| jobs.promote_with_reason(&id, reason))).unwrap_or(Ok(false))
-        } else { jobs.promote_with_reason(&id, reason) };
-        match promotion {
-            Ok(true) => {},
-            Ok(false) => return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false)),
-            Err(error) => {
-                eprintln!("could not promote bridge job {id}: {error}");
-                return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false));
+        // 插话到来时，工具可能正卡在一次审批或写入上，那一刻转不了后台。过一会儿再试，
+        // 同时照常等它结束、等前台等待到时。间隔逐次加倍，封顶半秒。
+        // A steer can land while the tool is inside an approval or a write and cannot be handed
+        // off at that instant. It is tried again, with the delay doubling up to half a second,
+        // while the tool's end and the foreground limit are still watched.
+        let mut refused: u32 = 0;
+        loop {
+            let steered = async {
+                if refused > 0 {
+                    return tokio::time::sleep(Duration::from_millis((25u64 << refused.min(5)).min(500))).await;
+                }
+                let Some(control) = &turn.input_control else { return std::future::pending::<()>().await; };
+                let mut events = control.subscribe();
+                loop {
+                    if events.borrow_and_update().steer { break; }
+                    if events.changed().await.is_err() { return; }
+                }
+            };
+            reason = tokio::select! {
+                biased;
+                outcome = &mut worker => return Some((outcome.unwrap_or_else(|_| failure("Tool worker failed")), false)),
+                _ = steered => "user_steer",
+                _ = tokio::time::sleep_until(started + wait_budget) => "foreground_timeout",
+            };
+            if cancel.is_cancelled() || turn.parent.is_cancelled() { jobs.cancel_if_foreground(&id); }
+            let promotion = if reason == "user_steer" {
+                turn.input_control.as_ref().and_then(|control| control.promote(|| jobs.promote_with_reason(&id, reason))).unwrap_or(Ok(false))
+            } else { jobs.promote_with_reason(&id, reason) };
+            match promotion {
+                Ok(true) => break,
+                Ok(false) if reason == "user_steer" => refused += 1,
+                Ok(false) => return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false)),
+                Err(error) => {
+                    eprintln!("could not promote bridge job {id}: {error}");
+                    return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false));
+                }
             }
         }
     }
