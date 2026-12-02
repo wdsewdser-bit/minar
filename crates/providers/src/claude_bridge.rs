@@ -1982,6 +1982,7 @@ pub struct ClaudeBridge {
     startup_selfcheck: Arc<Mutex<Option<ClaudeSelfCheckReport>>>,
     quota: Arc<Mutex<Value>>,
     interactive_quota: Arc<Mutex<Value>>,
+    usage_refreshing: Arc<AtomicBool>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
@@ -2008,6 +2009,7 @@ impl ClaudeBridge {
             startup_selfcheck: Arc::new(Mutex::new(None)),
             quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
             interactive_quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
+            usage_refreshing: Arc::new(AtomicBool::new(false)),
             capabilities: Arc::new(Mutex::new(caps)),
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -2048,6 +2050,26 @@ impl ClaudeBridge {
                 Err(_)=>quota.lock().expect("quota")["stale"]=json!(true),
             }
         } else {quota.lock().expect("quota")["stale"]=json!(true);}
+    }
+    /// 后台刷新额度缓存，同一时刻只跑一个；调用方立即读 `cached_usage`，不等桥接回包。
+    /// Single-flight background refresh of the quota cache. Callers read `cached_usage`
+    /// right away instead of waiting up to the bridge RPC timeout on the request path.
+    pub fn request_usage_refresh(self: &Arc<Self>) {
+        struct Clear(Arc<AtomicBool>);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if self.usage_refreshing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let clear = Clear(Arc::clone(&self.usage_refreshing));
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let _clear = clear;
+            this.refresh_usage().await;
+        });
     }
     pub fn config(&self) -> &ClaudeBridgeConfig {
         &self.config

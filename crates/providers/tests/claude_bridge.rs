@@ -275,6 +275,65 @@ async fn interactive_channel_does_not_resume_an_sdk_native_reference() {
     assert_eq!(runner.spawn_env.lock().unwrap().len(),1);
 }
 
+#[tokio::test]
+async fn usage_refresh_runs_in_background_and_is_single_flight() {
+    // 桥接的 usage 一直不回包：请求方不能被它拖住，重复触发也只发一次。
+    // The bridge never answers `usage`: callers must not wait on it, and repeated kicks share one RPC.
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
+        let id = &req["id"];
+        match req["op"].as_str() {
+            Some("initialize") => emit(json!({"type":"response","id":id,"ok":true,"result":{
+                "preferred_transport":"sdk","selfcheck":{"sdk":{"available":true,"resume_session_at_supported":true}}
+            }})),
+            Some("send_turn") => {
+                emit(json!({"type":"response","id":id,"ok":true,"result":{"accepted":true}}));
+                emit(json!({"type":"event","event":"quota","data":{"stale":false,"observed_at_ms":100,"windows":[
+                    {"id":"five_hour","used_percent":35.0,"reset_at_ms":200,"observed_at_ms":100,"source":"claude:usage"}]}}));
+                emit(json!({"type":"event","event":"turn_completed","data":{"session_id":"native","is_error":false}}));
+                emit(json!({"type":"event","event":"state_changed","data":{"from":"Draining","to":"Idle"}}));
+            }
+            Some("usage") => {}
+            _ => emit(json!({"type":"response","id":id,"ok":true,"result":{}})),
+        }
+    })));
+    let bridge = Arc::new(ClaudeBridge::with_runner(ClaudeBridgeConfig {
+        bridge_script: Some(PathBuf::from("fake_main.mjs")), auto_strip_tail_on_idle: false, ..Default::default()
+    }, runner.clone()));
+    let mut turn = bridge.run_turn("session","first","claude-haiku-5-5",".",vec![],"hello",None,ThinkingLevel::Low,CancellationToken::new()).await.unwrap();
+    while let Some(frame) = std::future::poll_fn(|cx| turn.as_mut().poll_next(cx)).await {
+        assert!(frame.is_ok(), "unexpected fake stream error: {frame:?}");
+    }
+    drop(turn);
+    let usage_calls = || runner.recorded_rpcs.lock().unwrap().iter().filter(|r| r["op"] == "usage").count();
+    assert_eq!(bridge.cached_usage()["windows"][0]["used_percent"], 35.0);
+
+    let started = std::time::Instant::now();
+    bridge.request_usage_refresh();
+    bridge.request_usage_refresh();
+    // 缓存立即可读，不等 2 秒的桥接超时 / The cache is readable at once, not after the 2s bridge timeout.
+    assert_eq!(bridge.cached_usage()["stale"], false);
+    assert!(started.elapsed() < std::time::Duration::from_millis(200), "{:?}", started.elapsed());
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while usage_calls() == 0 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+    }).await.expect("background refresh reaches the bridge");
+    bridge.request_usage_refresh();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(usage_calls(), 1, "an in-flight refresh must absorb later requests");
+
+    // 超时后标记过期并保留旧读数，下一次触发才会再问桥接 / After the timeout the reading is kept but stale, and the next kick asks again.
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while bridge.cached_usage()["stale"] != true { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+    }).await.expect("timed-out refresh marks the cache stale");
+    assert_eq!(bridge.cached_usage()["windows"][0]["used_percent"], 35.0);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            bridge.request_usage_refresh();
+            if usage_calls() == 2 { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("a finished refresh releases the single-flight slot");
+}
+
 #[test]
 fn parses_sanitized_fixtures_including_tools_thinking_usage_and_safe_anchors() {
     // 1. Simple text turn fixture (07-rw-t1.jsonl)
