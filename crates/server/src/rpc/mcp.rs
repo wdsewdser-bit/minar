@@ -17,7 +17,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         McpSet,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.registry.mcp_set(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -25,7 +25,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         McpReconnect,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.registry.mcp_reconnect(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),

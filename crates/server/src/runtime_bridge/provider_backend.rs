@@ -940,6 +940,8 @@ impl ProviderRegistry {
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
+                    pending_event: None,
+                    stream_open: Arc::new(AtomicBool::new(true)),
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
             }
@@ -1039,6 +1041,8 @@ impl ProviderRegistry {
                     clamped: gw_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
+                    pending_event: None,
+                    stream_open: Arc::new(AtomicBool::new(true)),
                 });
                 return Ok(with_request_backend(wrapped, gw_identity));
             }
@@ -1265,6 +1269,8 @@ impl ProviderRegistry {
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
+                    pending_event: None,
+                    stream_open: Arc::new(AtomicBool::new(true)),
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
             }
@@ -1343,6 +1349,8 @@ impl ProviderRegistry {
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                 run_id: run_id_ev.clone(),
                 has_context_snapshot: false,
+                pending_event: None,
+                stream_open: Arc::new(AtomicBool::new(true)),
             });
             Ok(with_request_backend(wrapped, cache_identity))
         })

@@ -6,9 +6,12 @@ impl Stream for LiveBridgeStream {
     type Item = std::result::Result<ModelEvent, ProviderError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.pending_event.is_some() {
+            return self.poll_persisted(cx);
+        }
         let poll = Pin::new(&mut self.inner).poll_next(cx);
-        if let Poll::Ready(Some(Ok(ref event))) = poll {
-            let context_tokens = match event {
+        if let Poll::Ready(Some(Ok(event))) = poll {
+            let context_tokens = match &event {
                 ModelEvent::ContextSnapshot { input_tokens } if *input_tokens > 0 => {
                     self.has_context_snapshot = true;
                     Some(*input_tokens)
@@ -19,23 +22,15 @@ impl Stream for LiveBridgeStream {
                 }
                 _ => None,
             };
-            if let Some(tokens) = context_tokens.filter(|tokens| *tokens > 0) {
-                append_observed_event(
-                    &self.dispatcher,
-                    &self.session_id,
-                    "context.usage",
-                    Some(&self.run_id),
-                    json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"context_window_source":self.context_window_source,"physical_window":self.physical_window,"clamped":self.clamped,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()}),
-                    None,
-                    auth::now_ms(),
-                );
-            }
-            let chunk = match event {
+            let usage = context_tokens.filter(|tokens| *tokens > 0).map(|tokens|
+                json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"context_window_source":self.context_window_source,"physical_window":self.physical_window,"clamped":self.clamped,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()})
+            );
+            let chunk = match &event {
                 ModelEvent::TextDelta { text } => Some((text, false)),
                 ModelEvent::ReasoningDelta { text } => Some((text, true)),
                 _ => None,
             };
-            if let Some((text, reasoning)) = chunk {
+            let part = chunk.map(|(text, reasoning)| {
                 let snapshot = {
                     let mut st = self.live_state.lock().expect("live_state");
                     if st.last_step_id != self.step_id {
@@ -62,20 +57,54 @@ impl Stream for LiveBridgeStream {
                         reasoning: st.reasoning.clone(),
                     }
                 };
-                // Durable deltas share the same seq clock as tool.state; live/replay order is identical.
-                append_observed_event(
-                    &self.dispatcher,
-                    &self.session_id,
-                    "message.part",
-                    Some(&self.run_id),
-                    json!({"message_id":snapshot.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text}),
-                    None,
-                    auth::now_ms(),
-                );
-                let _ = self.dispatcher.set_live(snapshot);
+                let payload = json!({"message_id":snapshot.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text});
+                (snapshot, payload)
+            });
+            if usage.is_none() && part.is_none() {
+                return Poll::Ready(Some(Ok(event)));
             }
+            let dispatcher = self.dispatcher.clone();
+            let sid = self.session_id.clone();
+            let run = self.run_id.clone();
+            let stream_open = self.stream_open.clone();
+            let at = auth::now_ms();
+            self.pending_event = Some(tokio::task::spawn_blocking(move || {
+                if let Some(usage) = usage {
+                    persistence::append_stream_event(&dispatcher, &sid, "context.usage", &run, usage, at, &stream_open);
+                }
+                if let Some((snapshot, payload)) = part {
+                    // Await durable persistence before sending the delta to the actor.
+                    // Otherwise the next tool state or terminal could overtake it.
+                    persistence::append_stream_event(&dispatcher, &sid, "message.part", &run, payload, at, &stream_open);
+                    if stream_open.load(Ordering::Acquire) {
+                        let _ = dispatcher.set_live(snapshot);
+                    }
+                }
+                event
+            }));
+            return self.poll_persisted(cx);
         }
         poll
+    }
+}
+
+impl LiveBridgeStream {
+    fn poll_persisted(&mut self, cx: &mut Context<'_>) -> Poll<Option<std::result::Result<ModelEvent, ProviderError>>> {
+        use std::future::Future;
+        let job = self.pending_event.as_mut().expect("pending stream event");
+        let event = std::task::ready!(Pin::new(job).poll(cx));
+        self.pending_event = None;
+        Poll::Ready(Some(event.map_err(|error| ProviderError::Transport {
+            message: format!("live persistence task failed: {error}"),
+            retryable: false,
+        })))
+    }
+}
+
+impl Drop for LiveBridgeStream {
+    fn drop(&mut self) {
+        self.stream_open.store(false, Ordering::Release);
+        if let Some(job) = &self.pending_event { job.abort(); }
     }
 }
 

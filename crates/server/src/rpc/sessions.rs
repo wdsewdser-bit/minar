@@ -7,7 +7,7 @@ use crate::{auth, Error};
 use serde_json::Value;
 
 const SESSION_REVERT: super::registry::Handler =
-    handler!(|server, device, method, params| match &server.runtime {
+    handler!(async |server, device, method, params| match &server.runtime {
         Some(rt) => rt.session_context_mutate(device, method, params).await,
         None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     });
@@ -76,7 +76,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         SessionUpdate,
         Send,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.session_update(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -84,7 +84,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         SessionArchive,
         Send,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.session_archive(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -92,7 +92,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         SessionDelete,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.session_delete(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),

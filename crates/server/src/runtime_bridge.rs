@@ -14,7 +14,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
 };
@@ -170,6 +170,8 @@ struct LiveBridgeStream {
     clamped: bool,
     run_id: String,
     has_context_snapshot: bool,
+    pending_event: Option<tokio::task::JoinHandle<ModelEvent>>,
+    stream_open: Arc<AtomicBool>,
 }
 
 /// 把后端原生会话引用写回 store，供重启后按会话续接。
@@ -401,13 +403,14 @@ struct ActiveSessionState {
 }
 
 /// 已装配的运行时服务（挂载于 Server）/ Wired runtime service attached to Server.
+#[derive(Clone)]
 pub struct RuntimeService {
     pub store: Store,
     pub dispatcher: Dispatcher,
     pub registry: Arc<ProviderRegistry>,
     pub permissions: Arc<PermissionManager>,
-    pub default_bindings: Mutex<Vec<TierBindingInfo>>,
-    sessions: Mutex<HashMap<String, ActiveSessionState>>,
+    pub default_bindings: Arc<Mutex<Vec<TierBindingInfo>>>,
+    sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
     workspaces_base_dir: PathBuf,
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     update_gate: Arc<tokio::sync::Mutex<()>>,
@@ -462,8 +465,8 @@ impl RuntimeService {
             dispatcher,
             registry,
             permissions,
-            default_bindings: Mutex::new(default_bindings),
-            sessions: Mutex::new(HashMap::new()),
+            default_bindings: Arc::new(Mutex::new(default_bindings)),
+            sessions: Arc::default(),
             workspaces_base_dir,
             prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             update_gate: Arc::new(tokio::sync::Mutex::new(())),

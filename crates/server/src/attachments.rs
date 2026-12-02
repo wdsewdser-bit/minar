@@ -176,9 +176,10 @@ pub async fn validate_model(
         .active;
     let (mut provider, mut id) = (active.provider_id.to_string(), active.model_id);
     if let Some(tier) = tier {
-        let router = harness_runtime::tier_router::TierRouter::new(
-            service.load_tier_config(session, tier, None)?,
-        )
+        let service = service.clone();
+        let session = session.to_owned();
+        let config = crate::blocking(move || service.load_tier_config(&session, tier, None)).await?;
+        let router = harness_runtime::tier_router::TierRouter::new(config)
         .map_err(|_| Error::invalid())?;
         provider = router.active().provider_id.to_string();
         id = router.active().model_id.clone();

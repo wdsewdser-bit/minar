@@ -1551,6 +1551,48 @@ async fn websocket_resubscribe_replaces_pending_replay() {
     running.stop().await;
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_handshake_waiting_for_read_pool_does_not_block_worker() {
+    let f = Fixture::new();
+    let running = Running::start(&f).await;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    let mut readers = Vec::new();
+    for _ in 0..f.server.auth.store.read_pool_size() {
+        let store = f.server.auth.store.clone();
+        let held = held.clone();
+        let (ready, ready_rx) = tokio::sync::oneshot::channel();
+        readers.push(std::thread::spawn(move || store.read_with(|_| {
+            ready.send(()).unwrap();
+            // Give a regressed single-threaded runtime a way out so the test fails rather than hangs.
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(4));
+            Ok(())
+        }).unwrap()));
+        ready_rx.await.unwrap();
+    }
+
+    let mut ws = {
+        let start = std::time::Instant::now();
+        let connection = running.connect(Some(&f.token), None, true);
+        tokio::pin!(connection);
+        let pending = tokio::time::timeout(Duration::from_millis(150), &mut connection).await;
+        // While the upgrade is pending, the only Tokio worker can still serve other work.
+        let health = f.server.clone().router().oneshot(Request::builder().uri("/healthz")
+            .header("host", "127.0.0.1:8787").body(Body::empty()).unwrap()).await.unwrap();
+        let elapsed = start.elapsed();
+        drop(release);
+        for reader in readers { reader.join().unwrap(); }
+        assert!(pending.is_err() && elapsed < Duration::from_secs(3),
+            "the upgrade should wait for a connection without blocking the runtime ({elapsed:?})");
+        assert_eq!(health.status(), StatusCode::OK);
+        tokio::time::timeout(Duration::from_secs(3), connection).await.unwrap().unwrap()
+    };
+    assert_eq!(initialize(&mut ws).await["id"], "init");
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
+}
+
 fn enable_parallel_read_test_runtime(f: &mut Fixture) {
     use harness_providers::claude_bridge::{ClaudeBridge, ClaudeBridgeConfig};
     use harness_server::runtime_bridge::{ProviderEntry, ProviderRegistry, RuntimeService};

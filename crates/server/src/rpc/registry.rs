@@ -7,12 +7,18 @@ use serde_json::Value;
 
 use crate::{auth::Device, Error, Result, Server};
 
-pub(super) type Handler = for<'a> fn(
+type AsyncHandler = for<'a> fn(
     &'a Server,
     &'a Device,
     &'static str,
     Value,
 ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
+
+#[derive(Clone, Copy)]
+pub(super) enum Handler {
+    Blocking(fn(&Server, &Device, &'static str, Value) -> Result<Value>),
+    Async(AsyncHandler),
+}
 
 #[derive(Clone, Copy)]
 enum Availability {
@@ -122,19 +128,33 @@ pub(super) fn advertised_methods(runtime_available: bool) -> Vec<&'static str> {
         .collect()
 }
 
-pub(crate) async fn dispatch(
-    server: &Server,
-    device: &Device,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
+fn authorized_route(device: &Device, method: &str) -> Result<&'static Route> {
     let route = routes()
         .find(|route| route.method.as_str() == method)
         .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
     // Known but unwired methods still require their original scope before rejection.
     device.require(route.scope)?;
+    Ok(route)
+}
+
+pub(super) fn dispatch_blocking(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
+    let route = authorized_route(device, method)?;
     match route.handler {
-        Some(handler) => handler(server, device, route.method.as_str(), params).await,
+        Some(Handler::Blocking(handler)) => handler(server, device, route.method.as_str(), params),
+        _ => Err(Error::internal()),
+    }
+}
+
+pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
+    let route = authorized_route(device, method)?;
+    let method = route.method.as_str();
+    match route.handler {
+        Some(Handler::Blocking(handler)) => {
+            let server = server.clone();
+            let device = device.clone();
+            crate::blocking(move || handler(&server, &device, method, params)).await
+        }
+        Some(Handler::Async(handler)) => handler(server, device, method, params).await,
         None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     }
 }

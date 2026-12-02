@@ -15,10 +15,14 @@ pub(super) const ROUTES: &[Route] = &[
     ),
     Route::runtime(
         ClaudeChannelSet, Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => {
-                let before = rt.registry.claude_channel_get();
-                let saved = rt.registry.claude_channel_set(device, params)?;
+                let registry = rt.registry.clone();
+                let device = device.clone();
+                let (before, saved) = crate::blocking(move || {
+                    let before = registry.claude_channel_get();
+                    Ok((before, registry.claude_channel_set(&device, params)?))
+                }).await?;
                 if saved != before { rt.registry.refresh_claude_catalog().await; }
                 Ok(saved)
             },
@@ -36,7 +40,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         TierSet,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.tier_set(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -52,7 +56,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         FeaturesSet,
         Send,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.features_set(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),

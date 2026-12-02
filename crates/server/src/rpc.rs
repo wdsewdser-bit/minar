@@ -29,7 +29,10 @@ use tokio::sync::mpsc;
 
 macro_rules! handler {
     (|$server:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
-        |$server, $device, $method, $params| Box::pin(async move { $body })
+        crate::rpc::registry::Handler::Blocking(|$server, $device, $method, $params| $body)
+    };
+    (async |$server:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
+        crate::rpc::registry::Handler::Async(|$server, $device, $method, $params| Box::pin(async move { $body }))
     };
 }
 
@@ -76,9 +79,9 @@ pub async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response> {
     let origin = server.allowlist.check(&headers)?;
-    let device = server
-        .auth
-        .authenticate(&headers, origin.as_deref(), auth::now_ms())?;
+    let auth = server.auth.clone();
+    let auth_headers = headers.clone();
+    let device = crate::blocking(move || auth.authenticate(&auth_headers, origin.as_deref(), auth::now_ms())).await?;
     let protocols = auth::single(&headers, "sec-websocket-protocol")?.ok_or_else(Error::invalid)?;
     if !protocols.split(',').any(|s| s.trim() == RPC_SUBPROTOCOL) {
         return Err(Error::invalid());
@@ -100,10 +103,14 @@ pub(crate) async fn interrupt_http(
     if origin.is_none() || headers.contains_key(axum::http::header::AUTHORIZATION) {
         return Err(Error::forbidden());
     }
-    let device = server.auth.cookie_session(&headers, auth::now_ms())?;
-    if auth::single(&headers, "x-harness-csrf")? != Some(server.auth.csrf(&device).as_str()) {
-        return Err(Error::forbidden());
-    }
+    let auth = server.auth.clone();
+    let device = crate::blocking(move || {
+        let device = auth.cookie_session(&headers, auth::now_ms())?;
+        if auth::single(&headers, "x-harness-csrf")? != Some(auth.csrf(&device).as_str()) {
+            return Err(Error::forbidden());
+        }
+        Ok(device)
+    }).await?;
     Ok(Json(dispatch(&server, &device, "turn.interrupt", params).await?))
 }
 
@@ -286,6 +293,18 @@ fn is_parallel_read(method: &str) -> bool {
     matches!(method, "session.list" | "session.subagents" | "usage.get" | "session.events" | "tool.content" | "message.content")
 }
 
+async fn check_current(server: &Server, device: &Device) -> Result<()> {
+    let auth = server.auth.clone();
+    let device = device.clone();
+    crate::blocking(move || auth.current(&device, auth::now_ms())).await
+}
+
+async fn check_initial_auth(server: &Server, device: &Device, deadline: tokio::time::Instant) -> std::result::Result<(), CloseReason> {
+    tokio::time::timeout_at(deadline, check_current(server, device)).await
+        .map_err(|_| CloseReason::InitTimeout)?
+        .map_err(|_| CloseReason::Unauthenticated)
+}
+
 async fn dispatch_parallel_read(
     server: Server,
     device: Device,
@@ -293,20 +312,21 @@ async fn dispatch_parallel_read(
     method: String,
     params: Value,
     received_at: Instant,
-) -> Value {
+) -> std::result::Result<Value, CloseReason> {
     let Ok(permit) = server.rpc_read_slots.clone().acquire_owned().await else {
-        return response(json!(id), Err(Error::internal()));
+        return Ok(response(json!(id), Err(Error::internal())));
     };
     let request_id = id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        // Hold the slot even if the connection drops the JoinHandle.
+        // The job owns the slot even if the connection drops its JoinHandle.
         let _permit = permit;
+        server.auth.current(&device, auth::now_ms()).map_err(|_| CloseReason::Unauthenticated)?;
         let started_at = Instant::now();
-        let result = tokio::runtime::Handle::current().block_on(dispatch(&server, &device, &method, params));
+        let result = registry::dispatch_blocking(&server, &device, &method, params);
         log_slow_request(&method, &request_id, &device, received_at, started_at);
-        result
-    }).await.unwrap_or_else(|_| Err(Error::internal()));
-    response(json!(id), result)
+        Ok(response(json!(request_id), result))
+    }).await;
+    result.unwrap_or_else(|_| Ok(response(json!(id), Err(Error::internal()))))
 }
 
 async fn run(socket: WebSocket, server: Server, device: Device) {
@@ -372,7 +392,7 @@ async fn receive_requests(
                     if initialized.load(Ordering::Acquire) {
                         if let Ok((id, method, params)) = parse(text) {
                             if method == "turn.interrupt" && stops.len() < 4 {
-                                if server.auth.current(device, auth::now_ms()).is_err() {
+                                if check_current(server, device).await.is_err() {
                                     return Err(CloseReason::Unauthenticated);
                                 }
                                 stops.push(async move {
@@ -402,10 +422,9 @@ async fn serve(
     interrupts: &mut mpsc::Receiver<Value>,
 ) -> std::result::Result<(), CloseReason> {
     let device = conn.device;
-    if server.auth.current(device, auth::now_ms()).is_err() || conn.is_revoked() {
-        return Err(CloseReason::Unauthenticated);
-    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    check_initial_auth(server, device, deadline).await?;
+    if conn.is_revoked() { return Err(CloseReason::Unauthenticated); }
     let mut initialized = false;
     let mut live_deltas = false;
     let mut timeline_v1 = false;
@@ -448,22 +467,28 @@ async fn serve(
                     return Err(CloseReason::Unauthenticated);
                 }
                 if last_auth_check.elapsed() >= Duration::from_secs(2) {
-                    if server.auth.current(device, now).is_err() {
+                    if check_current(server, device).await.is_err() {
                         return Err(CloseReason::Unauthenticated);
                     }
                     last_auth_check = tokio::time::Instant::now();
                 }
                 drain = false;
-                if let Some(sub) = subscription.as_mut() {
-                    let messages = server.dispatcher.poll(sub).map_err(|error| CloseReason::SubscriptionPollError { error, through: sub.through })?;
+                if let Some(mut sub) = subscription.take() {
+                    let through = sub.through;
+                    let dispatcher = server.dispatcher.clone();
+                    let (sub, messages) = crate::blocking(move || {
+                        let messages = dispatcher.poll(&mut sub)?;
+                        Ok((sub, messages))
+                    }).await.map_err(|error| CloseReason::SubscriptionPollError { error, through })?;
                     drain = !messages.is_empty() && sub.replay_pending();
+                    subscription = Some(sub);
                     for message in messages {
                         conn.send(message).await?;
                     }
                 }
             },
             Some(reply) = interrupts.recv() => conn.send(reply).await?,
-            Some(reply) = reads.next(), if !reads.is_empty() => conn.send(reply).await?,
+            Some(reply) = reads.next(), if !reads.is_empty() => conn.send(reply?).await?,
             reply = async { normal.as_mut().expect("pending RPC").await }, if normal.is_some() => {
                 normal = None;
                 conn.send(reply).await?;
@@ -481,10 +506,16 @@ async fn serve(
                         continue;
                     }
                 };
-                // The shared read pool can block this check when all connections are borrowed.
-                if server.auth.current(device, auth::now_ms()).is_err() {
+                if initialized && is_parallel_read(&method) {
+                    reads.push(dispatch_parallel_read(server.clone(), device.clone(), id, method, params, received_at));
+                    continue;
+                }
+                if !initialized {
+                    check_initial_auth(server, device, deadline).await?;
+                } else if check_current(server, device).await.is_err() {
                     return Err(CloseReason::Unauthenticated);
                 }
+                if conn.is_revoked() { return Err(CloseReason::Unauthenticated); }
                 let started_at = Instant::now();
                 let result=if !initialized {
                     if method!="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}else if params.as_object().is_some_and(|p|p.keys().any(|k|!matches!(k.as_str(),"client"|"protocol"|"features"|"client_instance_id"))) {Err(Error::invalid())}else{
@@ -510,7 +541,9 @@ async fn serve(
                             rt.registry.decision.warm();
                         }
                     }
-                    let replay = (|| {
+                    let dispatcher = server.dispatcher.clone();
+                    let replay_device = device.clone();
+                    let replay = crate::blocking(move || {
                         let resume = if baseline_resumable {
                             let checkpoint = params.as_object_mut().and_then(|params| params.remove("baseline_checkpoint")).map(|value| {
                                 let token = value.as_str().filter(|s| s.len() <= 512).ok_or_else(Error::invalid)?;
@@ -519,8 +552,8 @@ async fn serve(
                             Some(crate::replay::BaselineResume { checkpoint })
                         } else { None };
                         let request = serde_json::from_value::<Subscribe>(params)?;
-                        server.dispatcher.begin_with_timeline(device, request, live_deltas, timeline_v1, compact_baseline, resume)
-                    })();
+                        dispatcher.begin_with_timeline(&replay_device, request, live_deltas, timeline_v1, compact_baseline, resume)
+                    }).await;
                     match replay {
                         Ok(replay) => {
                             log_slow_request(&method, &id, device, received_at, started_at);
@@ -534,9 +567,6 @@ async fn serve(
                         }
                         Err(e) => Err(e),
                     }
-                } else if is_parallel_read(&method) {
-                    reads.push(dispatch_parallel_read(server.clone(), device.clone(), id, method, params, received_at));
-                    continue;
                 } else {
                     normal = Some(Box::pin(async move {
                         let started_at = Instant::now();

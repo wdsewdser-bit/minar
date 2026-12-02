@@ -120,13 +120,18 @@ pub struct Server {
     pub web_dist: Option<PathBuf>,
     lan_entries: Arc<std::sync::RwLock<Vec<Option<String>>>>,
 }
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| Error::internal())?
+}
+
 impl Server {
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
         store.expire_attachments(auth::now_ms())?;
         let auth = Auth::new(store.clone());
         let dispatcher = Dispatcher::new(store.clone())?;
-        // 逐请求鉴权、握手和回放分页也用同一个读池：并发读最多占到“读池减一”，始终留一个连接给它们。
-        // Auth checks, handshakes and replay pages share the read pool, so parallel reads leave one connection free.
+        // Cap the six parallel routes below the pool size; other traffic shares the pool.
         let rpc_read_slots = Arc::new(tokio::sync::Semaphore::new(Self::rpc_read_slot_count(&store)));
         Ok(Self {
             store,
@@ -319,7 +324,9 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     let mut response = next.run(request).await;
     if response.status().is_success() || response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(headers) = renew_headers {
-            if let Ok(Some(token)) = server.auth.renew_cookie(&headers, auth::now_ms()) {
+            let auth = server.auth.clone();
+            let renewal_headers = headers.clone();
+            if let Ok(Some(token)) = blocking(move || auth.renew_cookie(&renewal_headers, auth::now_ms())).await {
                 if let Ok(value) = session_cookie(&headers, &token, headers.get("origin").or_else(|| headers.get("referer")).and_then(|o| o.to_str().ok()).is_some_and(|o| o.starts_with("https://"))) {
                     response.headers_mut().insert(header::SET_COOKIE, value);
                 }
@@ -550,10 +557,10 @@ async fn consume(
 }
 async fn session(State(server): State<Server>, headers: HeaderMap) -> Result<Json<Value>> {
     server.allowlist.check_session_get(&headers)?;
-    let device = server.auth.cookie_session(&headers, auth::now_ms())?;
-    Ok(Json(
-        json!({"device_id":device.id,"scopes":device.scopes,"csrf_token":server.auth.csrf(&device)}),
-    ))
+    blocking(move || {
+        let device = server.auth.cookie_session(&headers, auth::now_ms())?;
+        Ok(Json(json!({"device_id":device.id,"scopes":device.scopes,"csrf_token":server.auth.csrf(&device)})))
+    }).await
 }
 async fn logout(
     State(server): State<Server>,

@@ -190,7 +190,14 @@ impl RuntimeService {
     }
     pub(crate) async fn validate_selected_provider(&self, handle:&harness_runtime::actor::SessionActorHandle, sid:&str, tier:Option<Tier>, model:Option<&str>)->Result<()> {
         let mut provider=handle.snapshot().await.map_err(runtime_rpc_error)?.active.provider_id.to_string();
-        if let Some(tier)=tier {if let Some(b)=self.load_tier_config(sid,tier,None)?.tier_bindings.iter().find(|b|b.tier==tier){provider=b.primary.provider_id.to_string();}}
+        if let Some(tier) = tier {
+            let service = self.clone();
+            let sid = sid.to_owned();
+            let config = crate::blocking(move || service.load_tier_config(&sid, tier, None)).await?;
+            if let Some(binding) = config.tier_bindings.iter().find(|binding| binding.tier == tier) {
+                provider = binding.primary.provider_id.to_string();
+            }
+        }
         if let Some((p,_))=model.and_then(|m|m.split_once('/')) {provider=p.into();}
         if self.registry.provider_deleted(&provider) {return Err(Error::rpc(-32019,"PROVIDER_DELETED_RESELECT"));}
         Ok(())

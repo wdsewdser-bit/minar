@@ -6,7 +6,7 @@ use super::registry::Route;
 use crate::Error;
 
 const CHATGPT_STATUS: super::registry::Handler =
-    handler!(|server, device, method, params| match &server.runtime {
+    handler!(async |server, device, method, params| match &server.runtime {
         Some(rt) => rt.chatgpt_command(device, method, params).await,
         None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     });
@@ -27,7 +27,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         ProviderSave,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.provider_save(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -35,7 +35,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         ProviderCheck,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.provider_check(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -43,7 +43,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         ProviderDelete,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.provider_delete(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -59,7 +59,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         ModelSetEnabled,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.model_set_enabled(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -67,7 +67,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         ProviderSetContextWindow,
         Manage,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.provider_set_context_window(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),

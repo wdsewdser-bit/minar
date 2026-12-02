@@ -9,7 +9,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         TurnSend,
         Send,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.turn_send(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
@@ -17,7 +17,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         TurnInterrupt,
         Send,
-        handler!(|server, device, _, params| match &server.runtime {
+        handler!(async |server, device, _, params| match &server.runtime {
             Some(rt) => rt.turn_interrupt(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),

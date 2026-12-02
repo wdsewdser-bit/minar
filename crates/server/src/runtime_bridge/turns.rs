@@ -1,6 +1,7 @@
 //! Turn submission, prefetch orchestration, execution, and interruption.
 
 use super::*;
+use super::persistence::lookup_dedupe_async;
 
 // 预取期间的已接收输入也阻止回退，Drop 在所有失败路径归还计数。
 // Accepted inputs awaiting prefetch also block rewinds; Drop releases every failure path.
@@ -32,9 +33,9 @@ impl Drop for PendingSubmission {
 
 impl RuntimeService {
     pub async fn turn_send(&self, device: &Device, params: Value) -> Result<Value> {
-        let _update_guard = self.update_gate.lock().await;
+        let update_guard = self.update_gate.clone().lock_owned().await;
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;
-        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+        if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
 
@@ -44,40 +45,45 @@ impl RuntimeService {
             .ok_or_else(Error::invalid)?
             .to_owned();
         self.reject_while_rewinding(&session_id)?;
-        let (blocks, attachments) =
-            crate::attachments::resolve(&self.store, &session_id, &params, auth::now_ms())?;
-        let display_blocks: Vec<Block> = serde_json::from_value(params["content"].clone())?;
-        let user_text = crate::attachments::plain_text(&display_blocks);
-        let skip_prefetch = params
-            .get("skip_prefetch")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let delivery = params
-            .get("delivery")
-            .and_then(Value::as_str)
-            .unwrap_or("queue")
-            .to_owned();
-        if !matches!(delivery.as_str(), "queue" | "steer") { return Err(Error::invalid()); }
+        let service = self.clone();
+        let sid = session_id.clone();
+        let (blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
+             delivery, tier_ov, model_ov, thinking_ov, update_guard) = crate::blocking(move || {
+            let (blocks, attachments) = crate::attachments::resolve(&service.store, &sid, &params, auth::now_ms())?;
+            let display_blocks: Vec<Block> = serde_json::from_value(params["content"].clone())?;
+            let user_text = crate::attachments::plain_text(&display_blocks);
+            let skip_prefetch = params
+                .get("skip_prefetch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let delivery = params
+                .get("delivery")
+                .and_then(Value::as_str)
+                .unwrap_or("queue")
+                .to_owned();
+            if !matches!(delivery.as_str(), "queue" | "steer") { return Err(Error::invalid()); }
 
-        let tier_ov = params
-            .get("tier_override")
-            .and_then(Value::as_str)
-            .map(parse_tier)
-            .transpose()?;
-        let model_ov = params
-            .get("model_override")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let thinking_ov = params
-            .get("thinking_override")
-            .and_then(Value::as_str)
-            .map(parse_thinking)
-            .transpose()?;
-
-        if sessions::is_api_child(&self.store, &session_id)? {
-            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
-        }
-        let handle = self.ensure_session(&session_id)?;
+            let tier_ov = params
+                .get("tier_override")
+                .and_then(Value::as_str)
+                .map(parse_tier)
+                .transpose()?;
+            let model_ov = params
+                .get("model_override")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let thinking_ov = params
+                .get("thinking_override")
+                .and_then(Value::as_str)
+                .map(parse_thinking)
+                .transpose()?;
+            if sessions::is_api_child(&service.store, &sid)? {
+                return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
+            }
+            let handle = service.ensure_session(&sid)?;
+            Ok((blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
+                delivery, tier_ov, model_ov, thinking_ov, update_guard))
+        }).await?;
         self.validate_selected_provider(&handle, &session_id, tier_ov, model_ov.as_deref())
             .await?;
         let attachment_delivery = crate::attachments::validate_model(
@@ -90,157 +96,163 @@ impl RuntimeService {
         )
         .await?;
 
-        let input_id = format!("inp_{}", auth::random_secret()?);
-        let now = auth::now_ms();
-        let content_ref = self
-            .store
-            .put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
-        let display_content_ref = self
-            .store
-            .put_blob(&serde_json::to_vec(&display_blocks)?, "application/json")?;
-        let attachment_ids: Vec<String> = attachments.iter().map(|a| a.id.clone()).collect();
-        let evt_id = format!("evt_{}", auth::random_secret()?);
-        let user_msg_id = format!("umsg_{}", auth::random_secret()?);
+        let service = self.clone();
+        let device = device.clone();
+        crate::blocking(move || {
+            // Keep the gate and admission together with the durable write even if the socket closes.
+            let _update_guard = update_guard;
+            let input_id = format!("inp_{}", auth::random_secret()?);
+            let now = auth::now_ms();
+            let content_ref = service
+                .store
+                .put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
+            let display_content_ref = service
+                .store
+                .put_blob(&serde_json::to_vec(&display_blocks)?, "application/json")?;
+            let attachment_ids: Vec<String> = attachments.iter().map(|a| a.id.clone()).collect();
+            let evt_id = format!("evt_{}", auth::random_secret()?);
+            let user_msg_id = format!("umsg_{}", auth::random_secret()?);
 
-        // 在单写事务中写入 input.enqueued、user message 与 command_dedupe（含完整 acceptance）
-        // Commit input.enqueued, user message row, and full acceptance in command_dedupe atomically.
-        let sid_tx = session_id.clone();
-        let inp_tx = input_id.clone();
-        let dev_tx = device.id.clone();
-        let auto_title_text = user_text.clone();
-        let title_evt_id = format!("evt_{}", auth::random_secret()?);
-        let override_sel = if tier_ov.is_some() || model_ov.is_some() || thinking_ov.is_some() {
-            Some(harness_types::ModelSelector {
-                tier: tier_ov,
-                explicit_model: model_ov,
-                thinking: thinking_ov,
-                duration: harness_types::OverrideDuration::Turn,
-            })
-        } else {
-            None
-        };
-        let payload_str = serde_json::to_string(&json!({
-            "input_id": inp_tx,
-            "message_id": user_msg_id,
-            "text": user_text.chars().take(4000).collect::<String>(),
-            "content_deferred": user_text.chars().count()>4000,
-            "content_ref": content_ref,
-            "model_content_ref": content_ref,
-            "display_content_ref": display_content_ref,
-            "requested_delivery": delivery,
-            "admission_version": 1,
-            "skip_prefetch": skip_prefetch,
-            "override_selector": override_sel,
-            "device_id": dev_tx,
-            "attachments": attachments,
-            "attachment_delivery": attachment_delivery,
-        }))?;
-        let body_hash = content_ref.blake3.clone();
-        let accepted_message_id = harness_types::MessageId::new(&user_msg_id);
-        let u_summary: String = user_text.chars().take(160).collect();
-        let cmd_clone = cmd.clone();
+            // 在单写事务中写入 input.enqueued、user message 与 command_dedupe（含完整 acceptance）
+            // Commit input.enqueued, user message row, and full acceptance in command_dedupe atomically.
+            let sid_tx = session_id.clone();
+            let inp_tx = input_id.clone();
+            let dev_tx = device.id.clone();
+            let auto_title_text = user_text.clone();
+            let title_evt_id = format!("evt_{}", auth::random_secret()?);
+            let override_sel = if tier_ov.is_some() || model_ov.is_some() || thinking_ov.is_some() {
+                Some(harness_types::ModelSelector {
+                    tier: tier_ov,
+                    explicit_model: model_ov,
+                    thinking: thinking_ov,
+                    duration: harness_types::OverrideDuration::Turn,
+                })
+            } else {
+                None
+            };
+            let payload_str = serde_json::to_string(&json!({
+                "input_id": inp_tx,
+                "message_id": user_msg_id,
+                "text": user_text.chars().take(4000).collect::<String>(),
+                "content_deferred": user_text.chars().count()>4000,
+                "content_ref": content_ref,
+                "model_content_ref": content_ref,
+                "display_content_ref": display_content_ref,
+                "requested_delivery": delivery,
+                "admission_version": 1,
+                "skip_prefetch": skip_prefetch,
+                "override_selector": override_sel,
+                "device_id": dev_tx,
+                "attachments": attachments,
+                "attachment_delivery": attachment_delivery,
+            }))?;
+            let body_hash = content_ref.blake3.clone();
+            let accepted_message_id = harness_types::MessageId::new(&user_msg_id);
+            let u_summary: String = user_text.chars().take(160).collect();
+            let cmd_clone = cmd.clone();
 
-        let (acceptance, was_replayed) = self.dispatcher.commit(move |store| {
-            store
-                .write_with(move |tx, _| {
-                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
-                        return Ok((prev, true));
-                    }
-                    harness_store::attachments::claim_in_tx(tx, &sid_tx, &attachment_ids)?;
-                    let current_seq: i64 = tx.query_row(
-                        "SELECT last_seq FROM stream WHERE id = ?1",
-                        [&sid_tx],
-                        |r| r.get(0),
-                    )?;
-                    let next_seq = current_seq + 1;
-                    tx.execute(
-                        "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                        (next_seq, &sid_tx),
-                    )?;
-                    tx.execute(
-                        "INSERT INTO event (
-                            event_id, stream_id, seq, type, event_version, at_ms, payload_json
-                         ) VALUES (?1, ?2, ?3, 'input.enqueued', 1, ?4, ?5)",
-                        (&evt_id, &sid_tx, next_seq, now, &payload_str),
-                    )?;
-                    let gseq = tx.last_insert_rowid() as u64;
-                    tx.execute(
-                        "INSERT INTO message (
-                            id, session_id, run_id, role, finalized_seq, body_hash,
-                            skeletal_summary, is_pinned, complete, source_event_id
-                         ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
-                        (
-                            &user_msg_id,
-                            &sid_tx,
-                            next_seq,
-                            &body_hash,
-                            &u_summary,
-                            &evt_id,
-                        ),
-                    )?;
-                    // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
-                    // The first user message replaces a placeholder title; only the server decides titles.
-                    let prev_title: String =
-                        tx.query_row("SELECT title FROM session WHERE id=?1", [&sid_tx], |r| {
-                            r.get(0)
-                        })?;
-                    let auto_title = if is_placeholder_session_title(&prev_title) {
-                        derive_session_title(&auto_title_text)
-                    } else {
-                        None
-                    };
-                    let mut final_seq = next_seq;
-                    if let Some(title) = auto_title {
-                        final_seq = next_seq + 1;
-                        tx.execute(
-                            "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
-                            (&title, now, &sid_tx),
+            let (acceptance, was_replayed) = service.dispatcher.commit(move |store| {
+                store
+                    .write_with(move |tx, _| {
+                        if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                            return Ok((prev, true));
+                        }
+                        harness_store::attachments::claim_in_tx(tx, &sid_tx, &attachment_ids)?;
+                        let current_seq: i64 = tx.query_row(
+                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            [&sid_tx],
+                            |r| r.get(0),
                         )?;
+                        let next_seq = current_seq + 1;
                         tx.execute(
-                            "UPDATE stream SET last_seq=?1 WHERE id=?2",
-                            (final_seq, &sid_tx),
+                            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                            (next_seq, &sid_tx),
                         )?;
-                        let payload = serde_json::to_string(&json!({
-                            "session_id": sid_tx,
-                            "patch": { "title": title },
-                            "revision_reason": "first_user_message",
-                        }))?;
                         tx.execute(
                             "INSERT INTO event (
                                 event_id, stream_id, seq, type, event_version, at_ms, payload_json
-                             ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
-                            (&title_evt_id, &sid_tx, final_seq, now, &payload),
+                             ) VALUES (?1, ?2, ?3, 'input.enqueued', 1, ?4, ?5)",
+                            (&evt_id, &sid_tx, next_seq, now, &payload_str),
                         )?;
-                    }
-                    let acc = json!({
-                        "input_id": inp_tx,
-                        "seq": final_seq.to_string(),
-                        "status": "queued",
-                        "effective_at": "next_turn",
-                    });
-                    let acc_str = serde_json::to_string(&acc)?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acc_str)?;
-                    Ok((acc, false))
-                })
-                .map_err(Error::from)
-        })?;
+                        let gseq = tx.last_insert_rowid() as u64;
+                        tx.execute(
+                            "INSERT INTO message (
+                                id, session_id, run_id, role, finalized_seq, body_hash,
+                                skeletal_summary, is_pinned, complete, source_event_id
+                             ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
+                            (
+                                &user_msg_id,
+                                &sid_tx,
+                                next_seq,
+                                &body_hash,
+                                &u_summary,
+                                &evt_id,
+                            ),
+                        )?;
+                        // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
+                        // The first user message replaces a placeholder title; only the server decides titles.
+                        let prev_title: String =
+                            tx.query_row("SELECT title FROM session WHERE id=?1", [&sid_tx], |r| {
+                                r.get(0)
+                            })?;
+                        let auto_title = if is_placeholder_session_title(&prev_title) {
+                            derive_session_title(&auto_title_text)
+                        } else {
+                            None
+                        };
+                        let mut final_seq = next_seq;
+                        if let Some(title) = auto_title {
+                            final_seq = next_seq + 1;
+                            tx.execute(
+                                "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
+                                (&title, now, &sid_tx),
+                            )?;
+                            tx.execute(
+                                "UPDATE stream SET last_seq=?1 WHERE id=?2",
+                                (final_seq, &sid_tx),
+                            )?;
+                            let payload = serde_json::to_string(&json!({
+                                "session_id": sid_tx,
+                                "patch": { "title": title },
+                                "revision_reason": "first_user_message",
+                            }))?;
+                            tx.execute(
+                                "INSERT INTO event (
+                                    event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                                 ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
+                                (&title_evt_id, &sid_tx, final_seq, now, &payload),
+                            )?;
+                        }
+                        let acc = json!({
+                            "input_id": inp_tx,
+                            "seq": final_seq.to_string(),
+                            "status": "queued",
+                            "effective_at": "next_turn",
+                        });
+                        let acc_str = serde_json::to_string(&acc)?;
+                        insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acc_str)?;
+                        Ok((acc, false))
+                    })
+                    .map_err(Error::from)
+            })?;
 
-        if !was_replayed {
-            let mut request = TurnRequest::new(crate::attachments::plain_text(&blocks))
-                .with_input_id(input_id.clone()).with_content(blocks);
-            request.accepted_message_id = Some(accepted_message_id);
-            request.override_selector = override_sel;
-            let policy = if delivery == "steer" { harness_runtime::InputPolicy::Steer }
-                else if request.override_selector.is_none() && attachments.is_empty() { harness_runtime::InputPolicy::Queue }
-                else { harness_runtime::InputPolicy::NextTurn };
-            if let Err(error) = self.schedule_accepted_input(&session_id, handle, request, policy, DeviceId::new(&device.id), skip_prefetch) {
-                append_observed_event(&self.dispatcher, &session_id, "input.cancelled", None,
-                    json!({"input_id":input_id,"reason":error.to_string()}), None, auth::now_ms());
+            if !was_replayed {
+                let mut request = TurnRequest::new(crate::attachments::plain_text(&blocks))
+                    .with_input_id(input_id.clone()).with_content(blocks);
+                request.accepted_message_id = Some(accepted_message_id);
+                request.override_selector = override_sel;
+                let policy = if delivery == "steer" { harness_runtime::InputPolicy::Steer }
+                    else if request.override_selector.is_none() && attachments.is_empty() { harness_runtime::InputPolicy::Queue }
+                    else { harness_runtime::InputPolicy::NextTurn };
+                if let Err(error) = service.schedule_accepted_input(&session_id, handle, request, policy, DeviceId::new(&device.id), skip_prefetch) {
+                    append_observed_event(&service.dispatcher, &session_id, "input.cancelled", None,
+                        json!({"input_id":input_id,"reason":error.to_string()}), None, auth::now_ms());
+                }
             }
-        }
 
-        self.registry.agy_mcp.wake_jobs(&session_id);
-        Ok(acceptance)
+            service.registry.agy_mcp.wake_jobs(&session_id);
+            Ok(acceptance)
+        }).await
     }
 
     pub(super) fn schedule_accepted_input(&self, session_id: &str, handle: SessionActorHandle, request: TurnRequest,
@@ -683,20 +695,22 @@ impl RuntimeService {
                 })
                 .await;
             }
-            if let Err(error) = finalize_turn_outcome(
-                &dispatcher,
-                &store,
-                &registry,
-                &sid,
-                &run_id_str,
-                &features,
-                &mut outcome,
-                pending,
-                false,
-                None,
-            ) {
-                record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
-            } else {
+            let finalized = {
+                let (dispatcher, store, registry, sid, run_id) =
+                    (dispatcher.clone(), store.clone(), registry.clone(), sid.clone(), run_id_str.clone());
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) = finalize_turn_outcome(
+                        &dispatcher, &store, &registry, &sid, &run_id, &features,
+                        &mut outcome, pending, false, None,
+                    ) {
+                        record_runtime_error(&dispatcher, &sid, Some(&run_id), "run.terminal", &error.to_string());
+                        None
+                    } else {
+                        Some(outcome)
+                    }
+                }).await
+            };
+            if let Ok(Some(outcome)) = finalized {
                 if let Some(quota) = quota {
                     quota.persist(store.clone(), sid.clone(), run_id_str.clone());
                 }
@@ -1012,7 +1026,7 @@ fn finish_turn(
 impl RuntimeService {
     pub async fn turn_interrupt(&self, device: &Device, params: Value) -> Result<Value> {
         let cmd = parse_idempotent_command(device, "turn.interrupt", &params)?;
-        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+        if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
 
@@ -1039,30 +1053,27 @@ impl RuntimeService {
         // A matched resident uses the actor's own cancellation token. Do not
         // hold its acknowledgement behind settings or an actor round trip.
         let resident_fast_stop = signalled_early && !was_cancelling;
-        let _update_guard = if resident_fast_stop { None } else { Some(self.update_gate.lock().await) };
+        let mut update_guard = if resident_fast_stop { None } else { Some(self.update_gate.clone().lock_owned().await) };
         // An HTTP retry can queue behind the first execution before its reply
         // is stored. Never treat the same command as a second (force) stop.
-        if _update_guard.is_some() {
-            if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+        if update_guard.is_some() {
+            if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
                 return Ok(replayed);
             }
         }
-        let exists: bool = self.store.read_with(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
-                [&session_id],
-                |r| r.get(0),
-            )?)
-        })?;
-        if !exists {
-            return Err(Error::not_found());
-        }
-        let live = self
-            .sessions
-            .lock()
-            .expect("sessions")
-            .get(&session_id)
-            .map(|s| s.handle.clone());
+        let service = self.clone();
+        let sid = session_id.clone();
+        let live = crate::blocking(move || {
+            let exists: bool = service.store.read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
+                    [&sid],
+                    |r| r.get(0),
+                )?)
+            })?;
+            if !exists { return Err(Error::not_found()); }
+            Ok(service.sessions.lock().expect("sessions").get(&sid).map(|s| s.handle.clone()))
+        }).await?;
         let (actor_cancelled, provider_signalled) = if resident_fast_stop {
             (false, false)
         } else {
@@ -1085,18 +1096,22 @@ impl RuntimeService {
         };
         let cancelled = signalled_early || actor_cancelled || provider_signalled;
         if cancelled {
-            let ids: Vec<String> = self
-                .permissions
-                .entries
-                .lock()
-                .expect("permissions")
-                .iter()
-                .filter(|(_, p)| p.session_id == session_id && p.background_child.is_none() && p.resolved_decision.is_none())
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in ids {
-                self.permissions.resolve_cancelled(&id);
-            }
+            let permissions = self.permissions.clone();
+            let sid = session_id.clone();
+            crate::blocking(move || {
+                let ids: Vec<String> = permissions
+                    .entries
+                    .lock()
+                    .expect("permissions")
+                    .iter()
+                    .filter(|(_, p)| p.session_id == sid && p.background_child.is_none() && p.resolved_decision.is_none())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in ids {
+                    permissions.resolve_cancelled(&id);
+                }
+                Ok(())
+            }).await?;
         }
         if !cancelled {
             if let Some(claude) = self.registry.claude_bridge() {
@@ -1123,7 +1138,12 @@ impl RuntimeService {
                 .copied()
                 .unwrap_or(0);
             if idle && pending == 0 {
-                self.recover_interrupted(Some(&session_id))?;
+                let service = self.clone();
+                let guard = update_guard.take();
+                update_guard = crate::blocking(move || {
+                    service.recover_interrupted(Some(&session_id))?;
+                    Ok(guard)
+                }).await?;
             }
         }
         let op_id = format!("op_{}", auth::random_secret()?);
@@ -1138,19 +1158,22 @@ impl RuntimeService {
         });
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
-        let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
-                return Ok(prev);
-            }
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
-            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
-            Ok(acceptance)
-        })?;
-        Ok(out)
+        let store = self.store.clone();
+        crate::blocking(move || {
+            let _update_guard = update_guard;
+            Ok(store.write_with(move |tx, _| {
+                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        return Ok(prev);
+                    }
+                    let gseq: u64 = tx.query_row(
+                        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    Ok(acceptance)
+            })?)
+        }).await
     }
 }
 

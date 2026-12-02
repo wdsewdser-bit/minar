@@ -112,6 +112,12 @@ pub(super) fn lookup_dedupe(store: &Store, cmd: &IdempotentCommand) -> Result<Op
     }
 }
 
+pub(super) async fn lookup_dedupe_async(store: &Store, cmd: &IdempotentCommand) -> Result<Option<Value>> {
+    let store = store.clone();
+    let cmd = cmd.clone();
+    crate::blocking(move || lookup_dedupe(&store, &cmd)).await
+}
+
 // Best-effort events must still leave a diagnostic when persistence fails.
 pub(crate) fn append_observed_event(
     dispatcher: &Dispatcher,
@@ -138,13 +144,25 @@ pub(crate) fn append_internal_event(
     event_id: Option<String>,
     at_ms: i64,
 ) -> Result<u64> {
-    append_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms, false)
+    append_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms, false, None)
+}
+
+// The stream can be dropped while the blocking job is queued. Check inside the
+// writer transaction so a cancelled job cannot append past later terminal writes.
+pub(super) fn append_stream_event(
+    dispatcher: &Dispatcher, sid: &str, kind: &str, run: &str, payload: Value, at_ms: i64,
+    stream_open: &Arc<AtomicBool>,
+) {
+    if let Err(error) = append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, false, Some(stream_open)) {
+        record_runtime_error(dispatcher, sid, Some(run), kind, &error.to_string());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn append_event(
     dispatcher: &Dispatcher, stream_id: &str, event_type: &str, run_id: Option<&str>,
     payload: Value, event_id: Option<String>, at_ms: i64, compact_finished: bool,
+    stream_open: Option<&Arc<AtomicBool>>,
 ) -> Result<u64> {
     let evt_id = match event_id {
         Some(id) => id,
@@ -168,8 +186,12 @@ fn append_event(
         payload,
     };
     dispatcher.commit(move |store| {
-        let write = |event: PreparedEvent, compaction_rolled_back: Option<Arc<AtomicBool>>| store
-            .write_with(move |tx, _| {
+        let write = |event: PreparedEvent, compaction_rolled_back: Option<Arc<AtomicBool>>| {
+            let stream_open = stream_open.cloned();
+            store.write_with(move |tx, _| {
+                if stream_open.as_ref().is_some_and(|open| !open.load(Ordering::Acquire)) {
+                    return Ok(0);
+                }
                 let PreparedEvent { evt_id, sid, etype, rid, payload, payload_str } = event;
                 let current_seq: i64 = tx.query_row(
                     "SELECT last_seq FROM stream WHERE id = ?1",
@@ -228,7 +250,8 @@ fn append_event(
                 }
                 Ok(next_seq as u64)
             })
-            .map_err(Error::from);
+            .map_err(Error::from)
+        };
         if !compact_finished {
             return write(event, None);
         }
@@ -260,7 +283,7 @@ pub(super) fn append_finished_event(
     payload: Value,
     at_ms: i64,
 ) -> Result<()> {
-    append_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms, true)?;
+    append_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms, true, None)?;
     Ok(())
 }
 
@@ -274,7 +297,7 @@ pub(super) fn persist_terminal(
         return Ok(());
     };
     let payload = serde_json::to_value(event)?["data"].take();
-    append_event(dispatcher, sid, "run.finished", Some(run), payload, None, auth::now_ms(), true)?;
+    append_event(dispatcher, sid, "run.finished", Some(run), payload, None, auth::now_ms(), true, None)?;
     Ok(())
 }
 
