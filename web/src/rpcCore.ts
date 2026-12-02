@@ -1153,16 +1153,20 @@ export async function readSessionEventsSince(
   id: string,
   afterSeq: string,
   stillOpen: () => boolean,
+  options: { limit?: number; onPage?: (collected: DurableEvent[]) => void } = {},
 ): Promise<DurableEvent[]> {
   let after = afterSeq;
   const collected: DurableEvent[] = [];
+  // 服务端单页上限 500；子会话大多是流式增量，逐页 100 条在手机上要几十次往返 / Server caps pages at 500; 100-per-page needs dozens of round trips on phones.
+  const limit = options.limit ?? 100;
   while (stillOpen()) {
     const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
       "session.events",
-      { session_id: id, after_seq: after, limit: 100, bounded: true },
+      { session_id: id, after_seq: after, limit, bounded: true },
     );
     if (!stillOpen()) return collected;
     collected.push(...page.events);
+    options.onPage?.(collected);
     if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after)) {
       return collected;
     }

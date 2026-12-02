@@ -125,7 +125,7 @@ export function App() {
     // Refs can be assigned before Solid inserts this subtree into the document.
     if (container && content) onCleanup(followTimeline(container, content));
   });
-  const [childView, setChildView] = createSignal<{ id: string; parentId?: string; loading: boolean; events: DurableEvent[]; error?: string }>();
+  const [childView, setChildView] = createSignal<{ id: string; parentId?: string; loading: boolean; loadingMore?: boolean; events: DurableEvent[]; error?: string }>();
   const [stoppingChild, setStoppingChild] = createSignal<string>();
   const [subagentsBySession, setSubagentsBySession] = createSignal<Record<string, SubagentItem[]>>({});
   const [subagentCountsBySession, setSubagentCountsBySession] = createSignal<Record<string, number>>({});
@@ -859,7 +859,13 @@ export function App() {
     const gen = childPollGen;
     setChildView({ id, parentId, loading: true, events: [] });
     try {
-      const events = await readSessionEventsSince(client, id, "0", () => childPollGen === gen && childView()?.id === id);
+      // 首页到达就先显示，其余分页在后台继续补齐 / Show the first page at once; later pages stream in.
+      const events = await readSessionEventsSince(client, id, "0", () => childPollGen === gen && childView()?.id === id, {
+        limit: 500,
+        onPage: collected => {
+          if (childPollGen === gen && childView()?.id === id) setChildView({ id, parentId, loading: false, loadingMore: true, events: mergeChildEvents([], collected) });
+        },
+      });
       if (childPollGen !== gen || childView()?.id !== id) return;
       const merged = mergeChildEvents([], events);
       setChildView({ id, parentId, loading: false, events: merged });
@@ -1779,6 +1785,7 @@ export function App() {
                   <span>{status() === "running" ? "运行中 · 自动更新中" : subagentStateLabel(status())}</span>
                 </span>
                 <Show when={data().modelLabel}><span class="subagent-model mono">{data().modelLabel}</span></Show>
+                <Show when={view().loadingMore}><span class="muted">正在补载更早内容…</span></Show>
               </div>
               <Show when={!view().loading} fallback={<p class="muted">正在读取…</p>}>
                 <Show when={!view().error} fallback={<p role="alert">{view().error}</p>}>
