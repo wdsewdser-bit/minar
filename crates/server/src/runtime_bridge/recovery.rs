@@ -1,6 +1,40 @@
 //! Process-local actors and approval waiters cannot survive a host restart.
 use super::*;
 
+// 恢复语句在唯一的写线程里执行，期间所有会话的写入都在排队。全库版本只在启动时跑一次；
+// 运行中只恢复单个会话，必须用按会话走 event_stream_type_seq 索引的版本。写成
+// `?1 IS NULL OR stream_id=?1` 时规划器用不上索引，一次要扫完整张事件表（线上库实测 3–4 秒）。
+// 计划由 recovery_tests::session_recovery_statements_use_the_stream_index 守住。
+// Recovery statements run on the single writer thread while every session's writes queue behind
+// them. The store-wide forms run once at startup; a running host recovers one session and must use
+// the forms that go through event_stream_type_seq. Written as `?1 IS NULL OR stream_id=?1` the
+// planner cannot use the index and scans the whole event table (3-4 s on the live database).
+// recovery_tests::session_recovery_statements_use_the_stream_index guards the plans.
+const ALL_OPEN_PERMISSIONS_SQL: &str = "SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
+    WHERE e.type='permission.requested' AND ?1 IS NULL
+    AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='permission.resolved'
+      AND json_extract(r.payload_json,'$.permission_id')=json_extract(e.payload_json,'$.permission_id'))";
+pub(super) const SESSION_OPEN_PERMISSIONS_SQL: &str = "SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
+    WHERE e.stream_id=?1 AND e.type='permission.requested' AND json_extract(e.payload_json,'$.background_child_id') IS NULL
+    AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='permission.resolved'
+      AND json_extract(r.payload_json,'$.permission_id')=json_extract(e.payload_json,'$.permission_id'))";
+const ALL_OPEN_RUNS_SQL: &str = "SELECT stream_id,run_id FROM event e WHERE type='run.started' AND run_id IS NOT NULL AND ?1 IS NULL
+    AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='run.finished' AND r.run_id=e.run_id)
+    UNION SELECT session_id,id FROM run WHERE state IN ('starting','running','gated','stopping')";
+pub(super) const SESSION_OPEN_RUNS_SQL: &str = "SELECT stream_id,run_id FROM event e WHERE stream_id=?1 AND type='run.started' AND run_id IS NOT NULL
+    AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='run.finished' AND r.run_id=e.run_id)
+    UNION SELECT session_id,id FROM run WHERE state IN ('starting','running','gated','stopping') AND session_id=?1";
+const ALL_OPEN_INPUTS_SQL: &str = "SELECT e.stream_id,e.run_id,e.event_id,e.payload_json FROM event e
+    WHERE e.type='input.dispatching' AND ?1 IS NULL
+      AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id
+      AND r.type IN ('input.delivered','input.uncertain')
+      AND json_extract(r.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))";
+pub(super) const SESSION_OPEN_INPUTS_SQL: &str = "SELECT e.stream_id,e.run_id,e.event_id,e.payload_json FROM event e
+    WHERE e.stream_id=?1 AND e.type='input.dispatching'
+      AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id
+      AND r.type IN ('input.delivered','input.uncertain')
+      AND json_extract(r.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))";
+
 impl RuntimeService {
     /// Restore only previously accepted inputs for which no run or dispatch was started.
     pub(super) fn resume_pending_inputs(&self) -> Result<()> {
@@ -43,16 +77,14 @@ impl RuntimeService {
     /// Only call for the whole store at startup, or a session known to have no live work.
     pub(super) fn recover_interrupted(&self, session: Option<&str>) -> Result<()> {
         let session = session.map(str::to_owned);
+        let scoped = session.is_some();
         let memory_session = session.clone();
         self.dispatcher.commit(move |store| store.write_with(move |tx, _| {
             let now = auth::now_ms();
             let reason = "宿主重启中断，可重试";
             let mut events: Vec<(String, String, Option<String>, Value, String)> = Vec::new();
             {
-                let mut q = tx.prepare("SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
-                    WHERE e.type='permission.requested' AND (?1 IS NULL OR (e.stream_id=?1 AND json_extract(e.payload_json,'$.background_child_id') IS NULL))
-                    AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='permission.resolved'
-                      AND json_extract(r.payload_json,'$.permission_id')=json_extract(e.payload_json,'$.permission_id'))")?;
+                let mut q = tx.prepare(if scoped { SESSION_OPEN_PERMISSIONS_SQL } else { ALL_OPEN_PERMISSIONS_SQL })?;
                 let rows = q.query_map([&session], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
                 for row in rows {
                     let (sid, id, source) = row?;
@@ -60,9 +92,7 @@ impl RuntimeService {
                 }
             }
             {
-                let mut q = tx.prepare("SELECT stream_id,run_id FROM event e WHERE type='run.started' AND run_id IS NOT NULL
-                    AND (?1 IS NULL OR stream_id=?1) AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='run.finished' AND r.run_id=e.run_id)
-                    UNION SELECT session_id,id FROM run WHERE state IN ('starting','running','gated','stopping') AND (?1 IS NULL OR session_id=?1)")?;
+                let mut q = tx.prepare(if scoped { SESSION_OPEN_RUNS_SQL } else { ALL_OPEN_RUNS_SQL })?;
                 let rows = q.query_map([&session], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
                 for row in rows {
                     let (sid, rid) = row?;
@@ -73,11 +103,7 @@ impl RuntimeService {
                 }
             }
             {
-                let mut q = tx.prepare("SELECT e.stream_id,e.run_id,e.event_id,e.payload_json FROM event e
-                    WHERE e.type='input.dispatching' AND (?1 IS NULL OR e.stream_id=?1)
-                      AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id
-                      AND r.type IN ('input.delivered','input.uncertain')
-                      AND json_extract(r.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))")?;
+                let mut q = tx.prepare(if scoped { SESSION_OPEN_INPUTS_SQL } else { ALL_OPEN_INPUTS_SQL })?;
                 let rows = q.query_map([&session], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
                 for row in rows {
                     let (sid, rid, source, body) = row?;

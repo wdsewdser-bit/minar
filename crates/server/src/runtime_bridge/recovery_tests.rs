@@ -333,3 +333,28 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     let (tiny, _) = read_all(true, 7);
     assert_eq!(tiny.iter().map(|e| e["seq"].clone()).collect::<Vec<_>>(), child.iter().map(|e| e["seq"].clone()).collect::<Vec<_>>());
 }
+
+/// 单会话恢复在写线程里跑，不能扫整张事件表 / Single-session recovery runs on the writer thread and must not scan the event table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_recovery_statements_use_the_stream_index() {
+    let f = Fixture::new();
+    use super::recovery::{SESSION_OPEN_INPUTS_SQL, SESSION_OPEN_PERMISSIONS_SQL, SESSION_OPEN_RUNS_SQL};
+    let plans = f.service.store.read_with(|c| {
+        let mut plans = Vec::new();
+        for sql in [SESSION_OPEN_PERMISSIONS_SQL, SESSION_OPEN_RUNS_SQL, SESSION_OPEN_INPUTS_SQL] {
+            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let mut rows = q.query(["s"])?;
+            let mut plan = Vec::<String>::new();
+            while let Some(r) = rows.next()? { plan.push(r.get(3)?); }
+            plans.push(plan);
+        }
+        Ok(plans)
+    }).unwrap();
+    for plan in &plans {
+        let event_steps: Vec<&String> = plan.iter().filter(|step| step.contains(" e ") || step.contains(" r ") || step.ends_with(" e") || step.ends_with(" r")).collect();
+        assert!(event_steps.len() >= 2, "{plan:#?}");
+        for step in event_steps {
+            assert!(step.contains("USING INDEX event_stream_type_seq (stream_id=? AND type=?"), "must search by stream and type: {plan:#?}");
+        }
+    }
+}
