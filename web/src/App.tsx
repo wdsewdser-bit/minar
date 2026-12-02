@@ -795,6 +795,8 @@ export function App() {
   });
 
   const subagentGroups = createMemo(() => splitSubagents(activeSubagents()));
+  // 用户手动展开/收起“已结束”分组后记住选择，列表更新时不再被默认值覆盖 / Remember the user's toggle so list updates don't reset it.
+  const [subagentDoneOpen, setSubagentDoneOpen] = createSignal<boolean | null>(null);
   /** 徽标与列表同一口径：运行中数量 / Badge and list share one source: running children. */
   const runningSubagents = () => subagentGroups().running.length;
   /** 服务端记录的总数，列表没取全时用于提示 / Server-side total, used to flag an incomplete list. */
@@ -1830,7 +1832,7 @@ export function App() {
                     <Show when={serverSubagentTotal() > activeSubagents().length}><p class="muted">服务端记录了 {serverSubagentTotal()} 个子代理，这里只拿到 {activeSubagents().length} 个，请点“刷新”。</p></Show>
                     <Show when={subagentGroups().running.length > 0}><div class="subagent-list subagent-running"><For each={subagentGroups().running}>{row}</For></div></Show>
                     <Show when={subagentGroups().finished.length > 0}>
-                      <details class="fold subagent-done" open={subagentGroups().running.length === 0}>
+                      <details class="fold subagent-done" open={subagentDoneOpen() ?? subagentGroups().running.length === 0} onToggle={event => setSubagentDoneOpen(event.currentTarget.open)}>
                         <summary><span class="chev" aria-hidden="true" /><span class="k">已结束 {subagentGroups().finished.length} 个</span></summary>
                         <div class="subagent-list"><For each={subagentGroups().finished}>{row}</For></div>
                       </details>
