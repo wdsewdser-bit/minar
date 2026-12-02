@@ -14,6 +14,7 @@ import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSu
 import { Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 import { formatMessageTime } from "./messageTime.ts";
 import { showTimePref } from "./prefs.ts";
+import { squashInfo, squashLabel } from "./squashCore.ts";
 
 const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
 export const roleLabel = (role: string | undefined) => ROLE_LABELS[role ?? "assistant"] ?? role ?? "助手";
@@ -556,7 +557,16 @@ function MessageItem(props: {
         <Show when={modelMismatch(m().selectedModel, m().actualModel)}>
           <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>所选模型与实际模型不一致：{m().selectedModel} → {m().actualModel}</div></div>
         </Show>
-        <Show when={!props.footer}><div class="msg-body"><Markdown text={m().text} /></div></Show>
+        <Show when={!props.footer}>
+          <Show when={squashInfo(m())} fallback={<div class="msg-body"><Markdown text={m().text} /></div>}>
+            {(info) => (
+              <details class="fold squash-summary" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
+                <summary><span class="chev" aria-hidden="true" /><span class="k">{squashLabel(info())}</span></summary>
+                <pre class="fold-body">{toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
+              </details>
+            )}
+          </Show>
+        </Show>
       </Show>
       <Show when={m().contentDeferred}>
         <button type="button" class="btn-link" onClick={() => props.onLoadFull(m())}>加载完整正文</button>

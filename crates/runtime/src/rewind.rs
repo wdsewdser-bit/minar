@@ -1903,7 +1903,7 @@ fn execute_store_rewind_squash_inner(
                 pre_rev_short: change.before_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
                 post_rev_short: change.after_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
                 lines_added: after.lines().count() as u32, lines_removed: before.lines().count() as u32,
-                unified_diff_excerpt: format!("--- snapshot before\n{}\n+++ snapshot after\n{}",before.chars().take(1000).collect::<String>(),after.chars().take(1000).collect::<String>()),
+                unified_diff_excerpt: format!("--- snapshot before\n{}\n+++ snapshot after\n{}",before.chars().take(harness_context::SQUASH_EXCERPT_SIDE_CHARS).collect::<String>(),after.chars().take(harness_context::SQUASH_EXCERPT_SIDE_CHARS).collect::<String>()),
             });
         }
     }

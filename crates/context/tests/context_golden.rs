@@ -9,6 +9,7 @@ use harness_context::{
     strip_historical_thinking, validate_rationale, ChapterCard, HandoffAction, HandoffReason,
     HotFileEntry, LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput,
     SandwichInput, SkeletalTowerInput, SquashOutcome, SquashedFileDiff, TowerBudget,
+    SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
     DEFAULT_IMAGE_TTL_TURNS,
 };
 use harness_types::backend::{BackendCommand, RequestCapabilities};
@@ -1685,4 +1686,68 @@ fn handoff_input_usage_includes_cache_read_and_known_write_excludes_output() {
     assert!(h2.cache_write_known);
     let d2 = evaluate_handoff(&limits, &caps, &features, 100_000, 0, h2.total_input_tokens, 0);
     assert_eq!(d2.action, HandoffAction::None);
+}
+
+#[test]
+fn rewind_squash_summary_merges_rewrites_and_caps_size() {
+    let long = |tag: &str| format!("# {tag} heading\n{}", "x = 1  # comment line\n".repeat(300));
+    let excerpt = |b: &str, a: &str| format!("--- snapshot before\n{}\n+++ snapshot after\n{}", b, a);
+    let diff = |path: &str, op: &str, pre: &str, post: &str, add: u32, rm: u32, ex: String| SquashedFileDiff {
+        path: path.into(), operation: op.into(), pre_rev_short: pre.into(), post_rev_short: post.into(),
+        lines_added: add, lines_removed: rm, unified_diff_excerpt: ex,
+    };
+    let mut diffs = vec![
+        // a.py: create -> replace -> replace (3 versions)
+        diff("a.py", "create", "absent", "a1", 10, 0, excerpt("", &format!("FIRST_BEFORE{}", long("a1")))),
+        diff("a.py", "replace", "a1", "a2", 12, 10, excerpt(&long("a1"), &long("a2"))),
+        diff("a.py", "replace", "a2", "a3", 14, 12, excerpt(&long("a2"), "LAST_AFTER v3")),
+        // b.py: A -> B -> A (returns to original content)
+        diff("b.py", "replace", "bA", "bB", 2, 1, excerpt("orig", "mid")),
+        diff("b.py", "replace", "bB", "bA", 1, 2, excerpt("mid", "orig")),
+    ];
+    for i in 0..40 {
+        diffs.push(diff(&format!("many/f{i:02}.rs"), "replace", &format!("p{i}"), &format!("q{i}"), 1, 1, excerpt(&long("old"), &long("new"))));
+    }
+    let mut input = RewindSquashInput {
+        features: HarnessFeatures { enable_rewind_squash: true, ..HarnessFeatures::default() },
+        capabilities: RequestCapabilities::native_api(300),
+        tx_start_checkpoint_id: Some(CheckpointId::new("ckpt-start")),
+        tx_start_through_seq: 2,
+        tx_start_native_ref: None,
+        from_seq: 3,
+        through_seq: 5,
+        has_applied_file_writes: true,
+        explicit_squash_requested: true,
+        preflight_status: PreflightGateStatus::Passed,
+        rationales: vec!["r".into()],
+        file_diffs: diffs.clone(),
+        window_messages: vec![make_assistant_msg(4, vec![Block::Text { text: "x".into() }], true)],
+    };
+    let summarize = |input: &RewindSquashInput| match assemble_rewind_squash(input) {
+        SquashOutcome::Executed { summary, .. } => summary,
+        other => panic!("expected squash, got {other:?}"),
+    };
+    let s1 = summarize(&input);
+    diffs.reverse();
+    input.file_diffs = diffs;
+    assert_eq!(s1, summarize(&input), "summary must not depend on input order");
+
+    let entry = |p: &str| s1.lines().filter(|l| l.contains("(Snapshot Diff)") && l.contains(&format!(" {p} "))).collect::<Vec<_>>();
+    let a = entry("a.py");
+    assert_eq!(a.len(), 1, "{s1}");
+    assert!(a[0].contains("create a.py (+36/-22, pre_rev: absent -> post_rev: a3, 3 次变更"), "{}", a[0]);
+    let b = entry("b.py");
+    assert_eq!(b.len(), 1);
+    assert!(b[0].contains("(+3/-3, pre_rev: bA -> post_rev: bA, 2 次变更"), "{}", b[0]);
+    assert!(s1.contains("LAST_AFTER v3") && !s1.contains("FIRST_BEFORE"), "excerpt must span first before .. last after");
+
+    let listed = s1.lines().filter(|l| l.starts_with("- 快照变更摘要")).count();
+    assert_eq!(listed, SQUASH_MAX_FILE_ENTRIES);
+    assert!(s1.contains("- 另有 12 个文件变更未逐条列出 (共 42 个文件)"), "{s1}");
+    for l in s1.lines().filter(|l| l.starts_with("  diff: ")) {
+        assert!(l.chars().count() <= 2 * SQUASH_EXCERPT_SIDE_CHARS + 40, "excerpt too long: {}", l.chars().count());
+    }
+    assert!(!s1.lines().any(|l| l.starts_with('#')), "no raw code lines may start a summary line");
+    assert!(s1.chars().count() <= SQUASH_SUMMARY_MAX_CHARS + 64);
+    assert!(s1.chars().count() < 20_000, "len={}", s1.chars().count());
 }
