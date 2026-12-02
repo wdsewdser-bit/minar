@@ -423,6 +423,8 @@ export class ClaudeBridgeSession {
   }
 
   #quota = {windows:[],observed_at_ms:null,stale:true};
+  // Counts fresh readings, so a sample can tell whether a newer one landed while it waited.
+  #quotaVersion = 0;
   #quotaPromise = null;
   #turnQuotaSamples = new Map();
   #quotaDrains = new Set();
@@ -447,7 +449,7 @@ export class ClaudeBridgeSession {
       try {
         const data=await Promise.race([method.call(this.#activeQuery,{skipBehaviors:true}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('quota timeout')),1500);})]);
         const windows=usageWindows(data);
-        if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.#quotaFailures=0;}
+        if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.#quotaVersion++;this.#quotaFailures=0;}
         else {this.#quota={...this.#quota,stale:true};this.#quotaFailures++;}
       } catch { this.#quota={...this.#quota,stale:true}; this.#quotaFailures++; }
       finally {clearTimeout(timer);}
@@ -505,6 +507,7 @@ export class ClaudeBridgeSession {
     };
     const timer = setTimeout(close, 1500);
     this.#quotaDrains.add(close);
+    const requested = this.#quotaVersion;
     const sample = (async () => {
       const key = { run_id: runId, boundary_at_ms: boundary };
       try {
@@ -515,9 +518,14 @@ export class ClaudeBridgeSession {
         const windows = usageWindows(data, observed);
         if (windows.length && this.#quotaDrains.has(close)) {
           const reading = { windows, observed_at_ms: observed, stale: false };
-          this.#quota = reading;
-          this.#quotaFailures = 0;
-          this.emit('quota', reading);
+          // The answer can arrive after a later turn has already reported. It is still this
+          // run's sample, but it no longer says anything newer about the account.
+          if (this.#quotaVersion === requested) {
+            this.#quota = reading;
+            this.#quotaVersion++;
+            this.#quotaFailures = 0;
+            this.emit('quota', reading);
+          }
           return { ...key, ...reading };
         }
       } catch { /* usage is best effort, never a turn error */ }
@@ -1354,7 +1362,7 @@ export class ClaudeBridgeSession {
           const rate = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.();
           const windows = usageWindows(rate,resultAt);
           const reading = {windows, observed_at_ms: windows.length ? resultAt : null, stale: !windows.length};
-          if (windows.length) { this.#quota = reading; this.emit('quota',reading); }
+          if (windows.length) { this.#quota = reading; this.#quotaVersion++; this.emit('quota',reading); }
           if (p.quotaRunId) {
             this.#turnQuotaSamples.set(p.quotaRunId,{...reading,run_id:p.quotaRunId,boundary_at_ms:resultAt});
             if (this.#turnQuotaSamples.size > 32) this.#turnQuotaSamples.delete(this.#turnQuotaSamples.keys().next().value);
@@ -1592,7 +1600,7 @@ export class ClaudeBridgeSession {
         const reset = windows.find(window => window.id === info.rateLimitType)?.reset_at_ms;
         if (Number.isSafeInteger(reset) && reset > Date.now()) this.activeTurn.quotaResetAtMs = reset;
       }
-      if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.emit('quota',this.#quota);}
+      if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.#quotaVersion++;this.emit('quota',this.#quota);}
       return; // Raw SDK data must never enter persisted native items.
     }
     if (msg.type === 'result' && msg.is_error && this.activeTurn?.quotaResetAtMs) {

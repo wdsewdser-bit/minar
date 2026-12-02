@@ -136,7 +136,9 @@ test('final result samples belong to their old query and never wait in the next 
   const firstPending = new Promise(resolve => { releaseFirst = resolve; });
   const lastPending = new Promise(resolve => { releaseLast = resolve; });
   const transports = [];
-  const session = new ClaudeBridgeSession({ emitEvent: () => {},
+  const published = [];
+  const session = new ClaudeBridgeSession({
+    emitEvent: ev => { if (ev.event === 'quota') published.push(ev.data?.windows?.[0]?.used_percent); },
     selfCheckFn: async () => ({ sdk: { available: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] }),
     sdkQuery: ({ prompt }) => {
       const id = transports.length;
@@ -180,6 +182,7 @@ test('final result samples belong to their old query and never wait in the next 
   const reading = await pending;
   assert.equal(reading.run_id, 'old-run');
   assert.equal(reading.windows[0].used_percent, 15);
+  assert.equal(published.at(-1), 16, 'a late sample from an earlier run does not replace the newer reading');
   assert(reading.boundary_at_ms <= reading.windows[0].observed_at_ms);
   assert.equal(transports[0].finalCalls, 1);
   await transports[0].remaining;
