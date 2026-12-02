@@ -270,3 +270,20 @@ test("a message arriving mid-run does not mark the run's earlier tool as interru
   assert.ok(next > 0);
   assert.ok(html.slice(0, next).includes('class="spinner'), "the first block's tool is still running");
 });
+
+// 线上：回合运行中到达的系统通知一直停在时间线末尾，没有任何说明。
+test("a notification waiting behind a running turn says it is queued until its own run starts", () => {
+  n = 0;
+  const waiting = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("tool.state", { call_id: "c1", name: "run_code", state: "running" }),
+    ev("input.enqueued", { message_id: "jn1", input_id: "n1", role: "system_notification", text: "后台守护命令 bench 已结束" }),
+  ];
+  assert.match(getSessionTimelineProjection(waiting).inputDelivery.get("jn1")?.label ?? "", /已排队/);
+  const html = renderSession(waiting, "r1");
+  assert.match(html.slice(html.indexOf('data-message-id="jn1"')), /已排队 · 前面的回合结束后处理/);
+  const started = [...waiting, ev("run.finished", { status: "succeeded" }, "r1"), ev("run.started", { input_ids: ["n1"] }, "r2")];
+  assert.equal(getSessionTimelineProjection(started).inputDelivery.get("jn1"), undefined);
+  assert.ok(!renderSession(started, "r2").includes("已排队"));
+});

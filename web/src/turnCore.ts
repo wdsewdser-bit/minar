@@ -145,7 +145,17 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
 
   {
     const inputId = typeof d.input_id === "string" ? d.input_id : "";
-    if (e.type === "input.enqueued" && inputId && d.role !== "system_notification") {
+    if (e.type === "input.enqueued" && inputId && d.role === "system_notification") {
+      // 通知也是一条排队的输入：前面的回合没结束时它停在时间线末尾，要说明它在等什么。
+      // 轮到它的回合开始时由下面的 run.started 分支清掉。
+      // A notification is a queued input too: while an earlier run is still going it sits at the
+      // end of the timeline and has to say what it is waiting for. The run.started branch below
+      // clears it when its own run begins.
+      const id = String(d.message_id ?? inputId);
+      st.deliveryByInput.set(inputId, id);
+      st.inputDelivery = new Map(st.inputDelivery);
+      st.inputDelivery.set(id, { label: "已排队 · 前面的回合结束后处理" });
+    } else if (e.type === "input.enqueued" && inputId) {
       const id = String(d.message_id ?? inputId);
       st.deliveryByInput.set(inputId, id);
       if (d.requested_delivery === "steer") {

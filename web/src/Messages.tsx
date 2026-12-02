@@ -186,6 +186,7 @@ export function MessageList(props: MessageListProps) {
                     <article class="msg job-notification" data-message-id={id}>
                       <div class="msg-meta"><span class="role">系统通知</span><MessageTime at={msg().at_ms} /></div>
                       <div>{msg().text}</div>
+                      <Show when={inputDelivery().get(id)?.label}>{(label) => <div class="inline-note" role="status">{label()}</div>}</Show>
                     </article>
                   }>
                   <MessageItem
