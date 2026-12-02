@@ -399,16 +399,12 @@ impl SessionRunCodeHost {
         // through its approval only, because its command is what a steer hands off.
         let mut steer_fence = if is_mutating_tool(tool) { execution.map(|e| e.protect_from_steer()) } else { None };
         if let Some(execution) = execution {
-            // 转后台的脚本不能再申请审批。这类调用转后台后仍免审批时，做完它脚本照样可转；
-            // 否则脚本留在前台把活做完，不留下半截修改。
-            // A detached script cannot ask for approval. Where this kind of call would still run
-            // unapproved once detached, the script stays steerable after it; otherwise it keeps
-            // the foreground and finishes, instead of stopping halfway through its changes.
-            let unapproved_when_detached = match self.pinned_policy.as_deref() {
-                Some("auto_approve") => true,
-                Some("auto_edits") => is_file_write_tool(tool),
-                _ => false,
-            };
+            // 转后台的脚本不能再申请审批。只有全部免审批时，改过东西的脚本才照样可转；
+            // 否则它留在前台把活做完，不会因为后面某一步要审批而停在半截。
+            // A detached script cannot ask for approval. Only where nothing needs approval does a
+            // script that has changed something stay steerable; otherwise it keeps the foreground
+            // and finishes, instead of stopping halfway at a later step that would have to ask.
+            let unapproved_when_detached = self.pinned_policy.as_deref() == Some("auto_approve");
             if is_mutating_tool(tool) && name != "bash" && !unapproved_when_detached { execution.block_steer(); }
         }
         if is_mutating_tool(tool) {

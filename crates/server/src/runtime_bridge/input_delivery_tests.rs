@@ -214,13 +214,18 @@ async fn steer_refused_during_an_approval_hands_off_once_the_command_runs() {
     until(|| f.service.store.get_job_notification(&format!("notif-job-{}", jobs[0])).unwrap()).await;
 }
 
-/// A detached script cannot ask for approval. Under a policy that makes its writes ask, a
+/// A detached script cannot ask for approval. Unless everything is approved automatically, a
 /// script that has written a file therefore stays in the foreground and finishes its work.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_script_whose_writes_need_approval_is_not_handed_off() {
+/// `approvals` is how many requests the script raises before and after its command.
+async fn script_that_wrote_keeps_the_foreground(policy: Option<&str>, before: usize, after: usize) {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
+    if let Some(policy) = policy {
+        f.service.session_update(&f.admin, command("set-policy", json!({
+            "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"policy_id":policy}
+        }))).await.unwrap();
+    }
     let (shell, script) = barrier_script();
     let code = format!("await h.write('pre.txt', 'pre'); const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); await h.write('post.txt', 'post'); return r.status;", serde_json::to_string(script).unwrap());
     f.model.scripts.lock().unwrap().extend([
@@ -230,17 +235,29 @@ async fn a_script_whose_writes_need_approval_is_not_handed_off() {
         vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
     ]);
     f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
-    approve(&f, &sid, 0).await;
-    approve(&f, &sid, 1).await;
+    for nth in 0..before { approve(&f, &sid, nth).await; }
     until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
     f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(f.events(&sid,"run.finished").is_empty(), "the script keeps the foreground");
     std::fs::write(root.join("release.go"), "go").unwrap();
-    approve(&f, &sid, 2).await;
+    for nth in before..before + after { approve(&f, &sid, nth).await; }
     until(|| (f.events(&sid,"run.finished").len() == 2).then_some(())).await;
     assert_eq!(std::fs::read_to_string(root.join("post.txt")).unwrap(), "post");
     assert!(steered_jobs(&f, &sid).is_empty());
+    assert_eq!(f.events(&sid,"permission.requested").len(), before + after);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_whose_writes_need_approval_is_not_handed_off() {
+    // Both writes and the command ask.
+    script_that_wrote_keeps_the_foreground(None, 2, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_under_auto_edits_is_not_handed_off_after_a_write() {
+    // Writes pass on their own, the command asks; detached, a later command could not.
+    script_that_wrote_keeps_the_foreground(Some("auto_edits"), 1, 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
