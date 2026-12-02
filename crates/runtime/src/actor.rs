@@ -880,6 +880,9 @@ enum ActorCommand {
     Snapshot {
         reply: oneshot::Sender<Result<SessionActorSnapshot, RuntimeError>>,
     },
+    ReadyForJobWake {
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
     Shutdown {
         reply: oneshot::Sender<()>,
     },
@@ -1318,6 +1321,14 @@ impl SessionActorHandle {
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// Check for an idle actor under the caller's admission gate. If busy, keep a wake
+    /// pending so the worker snapshots the durable queue after the actor is idle again.
+    pub async fn ready_for_job_wake(&self) -> Result<bool, RuntimeError> {
+        let (reply, result) = oneshot::channel();
+        self.tx.send(ActorCommand::ReadyForJobWake { reply }).await.map_err(|_| RuntimeError::ActorClosed)?;
+        result.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 获取当前 Actor 状态快照 / Fetch a point-in-time snapshot of the actor state.
@@ -2231,6 +2242,12 @@ where
                 let _ = reply.send(res);
                 None
             }
+            ActorCommand::ReadyForJobWake { reply } => {
+                let ready = self.active_turn.is_none() && self.preparing.is_none();
+                if !ready { self.job_wake.notify_one(); }
+                let _ = reply.send(Ok(ready));
+                None
+            }
             ActorCommand::Snapshot { reply } => {
                 let prefix_blake3 = self
                     .last_assembled
@@ -2431,7 +2448,7 @@ where
             self.store.as_ref().map(|store| {
                 let mut receipts = Vec::new();
                 let mut remaining = DEFERRED_JOB_BATCH_BYTES;
-                match store.deferred_job_notifications(self.session_id.as_str(), DEFERRED_JOB_BATCH_ROWS) {
+                match store.deferred_job_notifications(self.session_id.as_str(), DEFERRED_JOB_BATCH_ROWS, now_unix_ms_actor()) {
                     Ok(results) => for row in results {
                         let text = match serde_json::from_str::<Value>(&row.payload) {
                             Ok(payload) => render_deferred_job(&row.kind, &row.id, &payload),
@@ -5003,6 +5020,9 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
             let _ = reply.send(Err(error));
         }
         ActorCommand::Snapshot { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::ReadyForJobWake { reply } => {
             let _ = reply.send(Err(error));
         }
         // Shutdown observes the shared convergence status, not this acknowledgement.

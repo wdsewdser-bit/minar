@@ -55,6 +55,28 @@ pub fn mark_job_notification_delivered_in_tx(
     Ok(changed > 0)
 }
 
+/// Settle old child results even when the newer run has not finished yet.
+fn supersede_subagent_notifications(tx: &Transaction<'_>, sid: &str, at_ms: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE job_notification AS n
+        SET delivered_at=?2, payload=json_set(payload,'$.superseded',json('true'))
+        WHERE n.session_id=?1 AND n.kind='job.subagent' AND n.delivered_at IS NULL
+          AND EXISTS (SELECT 1 FROM job AS older JOIN job AS newer ON newer.session_id=older.session_id
+            AND newer.kind='subagent' AND json_extract(newer.spec_json,'$.child_id')=json_extract(older.spec_json,'$.child_id')
+            AND (newer.created_at_ms,newer.rowid)>(older.created_at_ms,older.rowid)
+            AND NOT COALESCE(json_extract(newer.spec_json,'$.rollback_cancel'),0)
+            WHERE older.id=substr(n.id,length('notif-subagent-')+1)
+              AND n.id='notif-subagent-'||older.id AND older.session_id=n.session_id AND older.kind='subagent')",
+        params![sid, at_ms])?;
+    Ok(())
+}
+
+fn notification_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobNotificationRecord> {
+    Ok(JobNotificationRecord {
+        id: row.get(0)?, session_id: row.get(1)?, kind: row.get(2)?, payload: row.get(3)?,
+        created_at: row.get(4)?, delivered_at: row.get(5)?,
+    })
+}
+
 /// Record which user message actually received the deferred result.
 pub fn mark_deferred_job_notification_delivered(
     tx: &Transaction<'_>, sid: &str, id: &str, delivered_at: i64, message_id: &str,
@@ -210,20 +232,32 @@ impl Store {
         })
     }
 
-    /// Parked results, plus all pending results while autonomous wakes are paused.
-    pub fn deferred_job_notifications(&self, session_id: &str, limit: u32) -> Result<Vec<JobNotificationRecord>, StoreError> {
+    /// Snapshot one autonomous subagent batch after retiring superseded results.
+    pub fn pending_subagent_notifications(&self, session_id: &str, at_ms: i64) -> Result<Vec<JobNotificationRecord>, StoreError> {
         let sid = session_id.to_owned();
-        self.read_with(move |conn| {
-            let mut q = conn.prepare("SELECT id,session_id,kind,payload,created_at,delivered_at
+        self.write_with(move |tx, _| {
+            supersede_subagent_notifications(tx, &sid, at_ms)?;
+            let mut q = tx.prepare("SELECT id,session_id,kind,payload,created_at,delivered_at
+                FROM job_notification WHERE session_id=?1 AND kind='job.subagent' AND delivered_at IS NULL
+                  AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0)
+                ORDER BY created_at,rowid")?;
+            let rows = q.query_map([&sid], notification_record)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        })
+    }
+
+    /// Parked results, plus all pending results while autonomous wakes are paused.
+    pub fn deferred_job_notifications(&self, session_id: &str, limit: u32, at_ms: i64) -> Result<Vec<JobNotificationRecord>, StoreError> {
+        let sid = session_id.to_owned();
+        self.write_with(move |tx, _| {
+            supersede_subagent_notifications(tx, &sid, at_ms)?;
+            let mut q = tx.prepare("SELECT id,session_id,kind,payload,created_at,delivered_at
                 FROM job_notification WHERE session_id=?1 AND delivered_at IS NULL AND kind NOT LIKE 'quota.%'
                   AND kind<>'context.auto_handoff'
                   AND (json_extract(payload,'$.deferred_until_user')=1 OR
                        EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1))
                 ORDER BY created_at,rowid LIMIT ?2")?;
-            let rows = q.query_map((&sid, limit), |row| Ok(JobNotificationRecord {
-                id: row.get(0)?, session_id: row.get(1)?, kind: row.get(2)?, payload: row.get(3)?,
-                created_at: row.get(4)?, delivered_at: row.get(5)?,
-            }))?;
+            let rows = q.query_map((&sid, limit), notification_record)?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         })
     }

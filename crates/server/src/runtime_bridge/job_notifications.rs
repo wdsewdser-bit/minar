@@ -60,7 +60,7 @@ impl Drain {
     async fn round(&self, urgent_only: bool) -> Result<()> {
         let (store, sid) = (&self.store, &self.sid);
         if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { return Ok(()); }
-        // Briefly debounce native completions without merging legacy notifications.
+        // Briefly debounce native completions; legacy notification kinds stay separate.
         let mut rows = store.list_undelivered_job_notifications(Some(sid))?;
         if urgent_only { rows.retain(|row| notification_policy(&row.kind).is_some()); }
         if rows.iter().any(|row| row.kind == "job.bridge") {
@@ -71,15 +71,28 @@ impl Drain {
             .is_ok_and(|payload| payload["deferred_until_user"] == true));
         let mut groups = Vec::new();
         let mut native = Vec::new();
+        let mut saw_subagent = false;
         for row in rows {
-            if row.kind == "job.bridge" { native.push(row); } else { groups.push(vec![row]); }
+            match row.kind.as_str() {
+                "job.bridge" => native.push(row),
+                // Keep the position of the first subagent result, but rescan all
+                // subagent results when that batch is ready to be admitted.
+                "job.subagent" if saw_subagent => {},
+                "job.subagent" => { saw_subagent = true; groups.push(vec![row]); }
+                _ => groups.push(vec![row]),
+            }
         }
         if !native.is_empty() { groups.push(native); }
         for rows in groups {
             let gate = self.update_gate.lock().await;
             if self.rewinding.lock().unwrap().contains(sid) { break; }
-            let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
-            let rows: Vec<_> = {
+            let rows: Vec<_> = if rows[0].kind == "job.subagent" {
+                // A user turn may have won admission since the idle wake. Do not
+                // freeze a batch behind it: results may arrive or become stale.
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
+                store.pending_subagent_notifications(sid, auth::now_ms())?
+            } else {
+                let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
                 let inflight = self.inflight.lock().unwrap();
                 rows.into_iter().filter(|row| pending_ids.contains(&row.id) && !inflight.contains(&row.id)).collect()
             };
@@ -438,6 +451,90 @@ mod tests {
     fn seed_origin(f: &Fixture, sid: &str, run: &str) {
         append_internal_event(&f.service.dispatcher, sid, "run.started", Some(run), json!({"tier":"med"}), None, auth::now_ms()).unwrap();
         append_internal_event(&f.service.dispatcher, sid, "run.finished", Some(run), json!({"status":"succeeded"}), None, auth::now_ms()).unwrap();
+    }
+
+    fn insert_subagent_job(f: &Fixture, sid: &str, id: &str, child: &str, at: i64) {
+        let job = harness_store::job_notifications::BackgroundSubagentJob {
+            id: id.into(), parent: sid.into(), child: child.into(),
+            origin_run: "origin".into(), call: id.into(),
+        };
+        f.service.store.write_with(move |tx, _| { job.insert(tx, at)?; Ok(()) }).unwrap();
+    }
+
+    fn enqueue_subagent_result(f: &Fixture, sid: &str, job: &str, child: &str, output: &str, deferred: bool, at: i64) {
+        let payload = json!({"job_id":child,"job_kind":"subagent","child_id":child,
+            "status":if deferred || job == "old" { "failed" } else { "succeeded" },
+            "summary":output,"output":output,"deferred_until_user":deferred});
+        assert!(f.service.store.enqueue_job_notification(&format!("notif-subagent-{job}"),sid,"job.subagent",&payload.to_string(),at).unwrap());
+    }
+
+    #[tokio::test]
+    async fn long_turn_coalesces_fresh_subagent_results_and_skips_superseded_failure() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        script_reply(&f);
+        script_reply(&f);
+        let busy = handle.submit_turn_channel(TurnRequest::new("long turn")).await.unwrap();
+        insert_subagent_job(&f,&sid,"old","child-a",1);
+        enqueue_subagent_result(&f,&sid,"old","child-a","STALE_403",false,2);
+        jobs.wake_notifications();
+        // A continuation may be running even though it has not emitted a result.
+        insert_subagent_job(&f,&sid,"new","child-a",3);
+        for (id, child, result) in [("fresh-b","child-b","FRESH_B"),("fresh-c","child-c","FRESH_C")] {
+            insert_subagent_job(&f,&sid,id,child,3);
+            enqueue_subagent_result(&f,&sid,id,child,result,false,4);
+            jobs.wake_notifications();
+        }
+        assert!(f.events(&sid,"input.enqueued").is_empty());
+        release.notify_one();
+        assert_eq!(busy.await.unwrap().unwrap().status,RunStatus::Succeeded);
+        wait_round(&mut rounds,1).await;
+        let inputs = f.events(&sid,"input.enqueued");
+        assert_eq!(inputs.len(),1);
+        assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(),2);
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(),2);
+        let blocks = serde_json::to_string(&requests[1].messages).unwrap();
+        assert!(blocks.contains("FRESH_B") && blocks.contains("FRESH_C"));
+        assert!(!blocks.contains("STALE_403"));
+        drop(requests);
+        let old = f.service.store.get_job_notification("notif-subagent-old").unwrap().unwrap();
+        assert!(old.delivered_at.is_some());
+        assert_eq!(serde_json::from_str::<Value>(&old.payload).unwrap()["superseded"],true);
+        assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_retry_after_quota_failure_skips_superseded_cards_without_replay() {
+        let f = Fixture::new();
+        let sid = f.create();
+        for (id, child, text) in [("old","child-a","STALE_QUOTA"),("valid","child-b","CURRENT_QUOTA")] {
+            insert_subagent_job(&f,&sid,id,child,1);
+            enqueue_subagent_result(&f,&sid,id,child,text,false,2);
+            let row = f.service.store.get_job_notification(&format!("notif-subagent-{id}")).unwrap().unwrap();
+            assert!(accept_notification(&f.service.store,&f.service.dispatcher,&row).unwrap().is_some());
+        }
+        // The quota recovery path parks the previously attempted cards without a receipt.
+        let parked_sid = sid.clone();
+        f.service.store.write_with(move |tx,_| {
+            tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true')) WHERE session_id=?1",[&parked_sid])?;
+            Ok(())
+        }).unwrap();
+        insert_subagent_job(&f,&sid,"new","child-a",3);
+        submit_deferred_results_turn(&f,&sid,"post-quota").await;
+        let notes = latest_deferred_notes(&f);
+        assert_eq!(notes.len(),1);
+        assert!(notes[0].contains("CURRENT_QUOTA"));
+        submit_deferred_results_turn(&f,&sid,"after-receipt").await;
+        assert!(latest_deferred_notes(&f).is_empty());
+        assert_eq!(f.events(&sid,"input.enqueued").iter().filter(|e| e["role"]=="system_notification").count(),2);
+        assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+        f.shutdown().await;
     }
 
     #[tokio::test]
