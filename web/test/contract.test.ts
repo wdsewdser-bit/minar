@@ -1293,6 +1293,47 @@ test("rewind squash keeps a human input that interrupted an automatic wake", () 
   assert.ok(!reverted.sessions["sess-1"].messages.some(m => m.message_id === "human"));
 });
 
+test("rewind squash keeps a notification whose run produced tool calls and text", () => {
+  const event = (seq: number, type: string, data: Record<string, unknown>, run_id?: string) =>
+    ({ ...makeEvent(String(seq), String(seq), type, data), run_id, at_ms: seq * 1000 });
+  const events = [
+    event(1, "input.enqueued", { message_id: "wake", input_id: "iw", role: "system_notification", text: "Daemon finished" }),
+    event(2, "run.started", { input_ids: ["iw"] }, "auto"),
+    event(3, "message.part", { message_id: "reply", kind: "text", text: "Checking" }, "auto"),
+    event(4, "tool.state", { call_id: "call-1", name: "run_code", state: "running" }),
+    event(5, "tool.state", { call_id: "call-1", name: "run_code", state: "completed" }),
+    event(6, "message.finalized", { message_id: "wake", role: "system_notification", text: "Daemon finished" }, "auto"),
+    event(7, "message.finalized", { message_id: "reply", role: "assistant", text: "Checking" }, "auto"),
+    event(8, "run.finished", { status: "succeeded" }, "auto"),
+    event(9, "input.enqueued", { message_id: "idle-wake", input_id: "ii", role: "system_notification", text: "Nothing to do" }),
+    event(10, "run.started", { input_ids: ["ii"] }, "idle"),
+    event(11, "message.finalized", { message_id: "idle-wake", role: "system_notification", text: "Nothing to do" }, "idle"),
+    event(12, "run.finished", { status: "cancelled", reason: "cancelled" }, "idle"),
+    event(13, "input.enqueued", { message_id: "human", input_id: "ih", text: "Next request" }),
+    event(14, "run.started", { input_ids: ["ih"] }, "requested"),
+    event(15, "message.finalized", { message_id: "human", role: "user", text: "Next request" }, "requested"),
+    event(16, "message.finalized", { message_id: "summary", role: "system", text: "Squashed context" }),
+    event(17, "context.activated", { reason: "rewind_squash", through_seq: "16", active_message_ids: ["human", "summary"] }),
+  ];
+  const receive = (state: ReturnType<typeof createInitialState>, event: DurableEvent) => reduceState(state, { type: "event.received", event });
+  const replay = (timeline: DurableEvent[], historyBeforeSeq?: string) => reduceState(createInitialState(), {
+    type: "baseline.commit", logEpoch: "notif", baseline: {
+      subscriptionKey: "notif", cutGseq: timeline.at(-1)!.gseq, timeline, liveBlocks: [], sessionIds: ["sess-1"], historyBeforeSeq,
+    },
+  });
+  const online = events.reduce(receive, createInitialState());
+  const paged = replay(events.slice(8), "9");
+  const full = reduceState(paged, { type: "session.history_prepended", sessionId: "sess-1", before: "9", events: events.slice(0, 8) });
+  for (const [name, state] of [["online", online], ["replay", replay(events)], ["prepended", full]] as const) {
+    const session = state.sessions["sess-1"];
+    assert.deepEqual(session.messages.map(m => m.message_id), ["wake", "human", "summary"], name);
+    assert.equal(session.messages[0].role, "system_notification", name);
+    assert.deepEqual(turnFlow(eventsByTurn(session.events).get("wake") ?? []).map(part => part.kind), ["text", "tool"], name);
+  }
+  // 只加载了较新一页时，更早的通知回合还没读到，不该凭空出现 / With only the newer page loaded the older run is not there yet.
+  assert.deepEqual(paged.sessions["sess-1"].messages.map(m => m.message_id), ["human", "summary"]);
+});
+
 test("user finalization and context activation keep the original send timestamp", () => {
   const input = { ...makeEvent("1", "1", "input.enqueued", { input_id: "i", message_id: "u", text: "Request" }), at_ms: 1000 };
   const reply = { ...makeEvent("2", "2", "message.part", { message_id: "reply", kind: "text", text: "Response" }), at_ms: 2000 };

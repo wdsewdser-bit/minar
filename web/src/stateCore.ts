@@ -568,6 +568,31 @@ function humanInputId(event: DurableEvent): string | undefined {
   return String(event.data.message_id ?? event.data.input_id ?? "") || undefined;
 }
 
+/** 哪些通知消息开出的回合有可见产出（文字、思考或工具调用）/ Notification messages whose run produced visible output. */
+function notificationTurnsWithOutput(events: readonly DurableEvent[]): Set<string> {
+  const byInput = new Map<string, string>();
+  const byRun = new Map<string, string>();
+  const out = new Set<string>();
+  let openRun: string | undefined;
+  for (const event of events) {
+    const d = event.data;
+    if (event.type === "input.enqueued") {
+      if (d.role === "system_notification" && typeof d.input_id === "string") byInput.set(d.input_id, String(d.message_id ?? d.input_id));
+    } else if (event.type === "run.started") {
+      openRun = event.run_id ?? undefined;
+      const owner = (Array.isArray(d.input_ids) ? d.input_ids : []).map((id) => byInput.get(String(id))).find(Boolean);
+      if (owner && openRun) byRun.set(openRun, owner);
+    } else if (event.type === "run.finished") {
+      if (event.run_id === openRun) openRun = undefined;
+    } else if (event.type === "message.part" || (event.type === "tool.state" && !String(d.call_id ?? "").startsWith("prefetch"))) {
+      // 工具事件不带回合号，算在当时开着的回合上 / Tool events carry no run id; they count for the open run.
+      const owner = byRun.get(event.run_id ?? openRun ?? "");
+      if (owner) out.add(owner);
+    }
+  }
+  return out;
+}
+
 function carriesMessageText(event: DurableEvent): boolean {
   return event.type === "message.finalized" || event.type === "input.enqueued";
 }
@@ -943,9 +968,20 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         // Other activations still keep unfinalized inputs only before the revert cut.
         const messages = [...folded, ...active];
         const kept = new Set(messages.map(m => m.message_id));
+        // 通知开的回合，工具卡和回复都挂在通知这条消息下面：压缩后丢掉通知，整个回合就从历史里消失。
+        // 没有产出的通知（比如刚开始就被打断）照旧不留。
+        // A run started by a notification hangs its tool cards and reply under the notification message, so dropping
+        // the notification at a squash removes the whole run from the transcript. One with no output is still dropped.
+        let notificationsWithOutput: Set<string> | undefined;
         for (const m of next.messages) {
-          if (kept.has(m.message_id) || m.role !== "user" || m.notification) continue;
-          const preserveSquashedInput = d.reason === "rewind_squash" && userInputs.has(m.message_id);
+          if (kept.has(m.message_id)) continue;
+          const isNotification = m.role === "system_notification" || !!m.notification;
+          if (isNotification) {
+            if (d.reason !== "rewind_squash") continue;
+            notificationsWithOutput ??= notificationTurnsWithOutput(next.events);
+            if (!notificationsWithOutput.has(m.message_id)) continue;
+          } else if (m.role !== "user") continue;
+          const preserveSquashedInput = isNotification || (d.reason === "rewind_squash" && userInputs.has(m.message_id));
           const message = index.get(m.message_id);
           if (!message?.seq || (!preserveSquashedInput && (finalizedIds.has(m.message_id) || compareDecimal(message.seq, cut) > 0))) continue;
           const at = messages.findIndex((other) => !!other.seq && compareDecimal(other.seq, message.seq!) > 0);
