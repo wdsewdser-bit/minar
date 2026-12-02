@@ -2,11 +2,12 @@ import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
+import { copyText } from "./clipboard.ts";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
-import { formatTurnUsage, getSessionTimelineProjection, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
+import { callRunEnded, formatTurnUsage, getSessionTimelineProjection, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { createTurnAuxScanner } from "./stateCore.ts";
@@ -221,6 +222,7 @@ export function MessageList(props: MessageListProps) {
                       running={!!props.session?.activeRunId && (turns().runningAnchor ? turns().runningAnchor === id :
                         inputRunIds().get(id) === props.session.activeRunId || (inputRunIds().size === 0 && lastInput() === id))}
                       idle={!props.session?.activeRunId}
+                      runEnded={(callId) => callRunEnded(projection().callRuns, callId, activeRunId())}
                       fallbackUsage={(() => {
                         const rid = inputRunIds().get(id);
                         return rid && !lastAssistantByRun().has(rid) ? turnUsages().get(rid) : undefined;
@@ -301,7 +303,7 @@ function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
   );
 }
 
-/** 会话已无运行回合时，仍停在进行中的工具是被中断的 / With no active run, a still-running tool was interrupted. */
+/** 会话已无运行回合，或工具所在的回合已结束时，仍停在进行中的工具是被中断的 / With no active run, or once the tool's own run is over, a still-running tool was interrupted. */
 const settledTool = (tool: Record<string, unknown>, idle: boolean) =>
   idle && tool.background !== true && (tool.state ?? "running") === "running" ? { ...tool, state: "interrupted" } : tool;
 
@@ -319,6 +321,7 @@ function ToolGroup(props: {
   items: GroupChildSegment[];
   callData: Map<string, DurableEvent[]>;
   idle: boolean;
+  runEnded?: (callId: string) => boolean;
   now: number;
   running: boolean;
   isLast: boolean;
@@ -329,14 +332,15 @@ function ToolGroup(props: {
   const foldId = () => props.foldId;
   const open = createMemo(() => isFoldOpen(foldId()));
   const [toggled, setToggled] = createSignal(false);
+  const settled = (callId: string) => props.idle || !!props.runEnded?.(callId);
   const toolFor = (callId: string) => {
     const t = toolActivity(props.callData.get(callId) ?? [])[0];
-    return t ? settledTool(t, props.idle) : undefined;
+    return t ? settledTool(t, settled(callId)) : undefined;
   };
   const tools = createMemo(() =>
     props.items
       .filter((item): item is Extract<GroupChildSegment, { kind: "tool" }> => item.kind === "tool")
-      .map((item) => toolFor(item.callId) ?? { call_id: item.callId, state: props.idle ? "interrupted" : "running" }),
+      .map((item) => toolFor(item.callId) ?? { call_id: item.callId, state: settled(item.callId) ? "interrupted" : "running" }),
   );
   const stepCount = () => tools().length;
   const isRunning = () => tools().some((t) => (t.state ?? "running") === "running");
@@ -399,7 +403,7 @@ function ToolGroup(props: {
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
@@ -483,7 +487,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
       <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
       <Show when={parts()} fallback={<>
         <For each={events().filter(isWindowSwitch)}>{(e) => <WindowSwitchCard detail={windowSwitchDetail(e, events())} />}</For>
-        <ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />
+        <ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} settle={(tool) => settledTool(tool, !!props.idle || !!props.runEnded?.(String(tool.call_id ?? "")))} />
       </>}>
         <article class="msg msg-assistant turn-flow">
           <div class="msg-meta"><span class="role">助手</span><MessageTime at={turnAux().firstAt} /><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
@@ -493,7 +497,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
               return <Show when={seg()}>{(s) => (
                 <Switch fallback={<div class="msg-body"><Markdown text={(s() as { text: string }).text} /></div>}>
                   <Match when={s().kind === "tool"}>
-                    <Show when={toolActivity(callData().get((s() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle)} now={now()} /></div>}</Show>
+                    <Show when={toolActivity(callData().get((s() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle || !!props.runEnded?.((s() as { callId: string }).callId))} now={now()} /></div>}</Show>
                   </Match>
                   <Match when={s().kind === "report"}>
                     <ReportLine text={(s() as { text: string }).text} images={(s() as { images?: unknown[] }).images} />
@@ -504,6 +508,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
                       items={(s() as { items: GroupChildSegment[] }).items}
                       callData={callData()}
                       idle={!!props.idle}
+                      runEnded={props.runEnded}
                       now={now()}
                       running={props.running}
                       isLast={id === flowKeys().at(-1)}
@@ -559,12 +564,7 @@ function MessageItem(props: {
   const isUser = () => m().role === "user";
   const failed = () => m().status === "failed" || m().status === "uncertain";
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(m().text);
-      props.onFeedback("已复制到剪贴板");
-    } catch {
-      props.onFeedback("复制失败：浏览器未授予剪贴板权限");
-    }
+    props.onFeedback(await copyText(m().text) ? "已复制到剪贴板" : "复制失败：浏览器未授予剪贴板权限");
   };
   const revertReason = () =>
     props.unsupported("session.revert") ? "当前服务不支持回退" : props.running ? "回合运行中，请先停止" : "";

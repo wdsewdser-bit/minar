@@ -9,7 +9,7 @@ import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatus
 import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
 import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
-import { layoutTurnEvents, orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
+import { callRunEnded, getSessionTimelineProjection, layoutTurnEvents, orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
 const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true }, appType: "custom" });
@@ -216,4 +216,57 @@ test("idle main session with background children shows a status line", () => {
   const html = strip(renderToString(() => MessageList({ session: null, live: [], noProvider: false, waiting: null, idleNote: "空闲 · 9 个子代理在后台运行",
     unsupported: () => false, onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
   assert.match(html, /空闲 · 9 个子代理在后台运行/);
+});
+
+const renderSession = (events: DurableEvent[], activeRunId: string | null) => {
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  return strip(renderToString(() => MessageList({ session: { ...state.sessions.s, activeRunId }, live: [], noProvider: false, waiting: null, idleNote: null,
+    unsupported: () => false, onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
+};
+
+// 线上：部署重启打断了回合，工具没收到结束事件；会话随后开始新回合，历史里那个工具一直转圈。
+test("a tool left running by an interrupted run stops spinning once another run starts", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("tool.state", { call_id: "old", name: "run_code", state: "running" }),
+    ev("run.finished", { status: "interrupted" }, "r1"),
+    ev("input.enqueued", { message_id: "u2", input_id: "i2", text: "q2" }),
+    ev("run.started", { input_ids: ["i2"] }, "r2"),
+    ev("tool.state", { call_id: "new", name: "run_code", state: "running" }),
+  ];
+  const calls = getSessionTimelineProjection(events).callRuns;
+  assert.equal(calls.get("old"), "r1");
+  assert.equal(calls.get("new"), "r2");
+  assert.equal(callRunEnded(calls, "old", "r2"), true);
+  assert.equal(callRunEnded(calls, "new", "r2"), false);
+  assert.equal(callRunEnded(calls, "new", null), true, "an idle session has nothing running");
+  assert.equal(callRunEnded(calls, "never-seen", "r2"), false, "a call with no known run is left alone");
+  const html = renderSession(events, "r2");
+  const next = html.indexOf('data-message-id="u2"');
+  assert.ok(next > 0);
+  assert.ok(!html.slice(0, next).includes('class="spinner'), "the interrupted run's tool must not spin");
+  assert.match(html.slice(0, next), /已中断/);
+  assert.ok(html.slice(next).includes('class="spinner'), "the running run's tool still spins");
+});
+
+test("a message arriving mid-run does not mark the run's earlier tool as interrupted", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    ev("input.enqueued", { message_id: "u2", input_id: "i2", text: "还有一件事" }),
+    ev("tool.state", { call_id: "after", name: "run_code", state: "running" }),
+  ];
+  const calls = getSessionTimelineProjection(events).callRuns;
+  assert.equal(calls.get("long"), "r1");
+  assert.equal(calls.get("after"), "r1");
+  assert.equal(callRunEnded(calls, "long", "r1"), false);
+  const html = renderSession(events, "r1");
+  const next = html.indexOf('data-message-id="u2"');
+  assert.ok(next > 0);
+  assert.ok(html.slice(0, next).includes('class="spinner'), "the first block's tool is still running");
 });

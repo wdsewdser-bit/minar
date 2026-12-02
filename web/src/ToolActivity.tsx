@@ -283,8 +283,9 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
 }
 
 /** 一组工具卡（旧历史与预取区）/ A group of tool cards (legacy turns and the prefetch area). */
-export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(callId:string)=>Promise<unknown>}) {
-  const list=createMemo(()=>toolActivity(props.events));
+export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(callId:string)=>Promise<unknown>; settle?:(tool:Rec)=>Rec}) {
+  // settle：调用方把所在回合已结束却仍停在进行中的工具改成已中断 / settle lets the caller mark a tool interrupted when its run is over but it never finished.
+  const list=createMemo(()=>{const tools=toolActivity(props.events);return props.settle?tools.map(props.settle):tools;});
   const [now,setNow]=createSignal(Date.now());
   // 只有仍在进行的工具需要走表 / Only unfinished tools need the clock.
   const ticking=createMemo(()=>list().some(tool=>(tool.state??"running")==="running"&&!tool.final));

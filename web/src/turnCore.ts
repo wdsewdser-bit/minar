@@ -61,6 +61,8 @@ export interface SessionTimelineProjection {
   runOwners: Map<string, string>;
   firstPartAnchor: Map<string, string>;
   runningAnchorByRun: Map<string, string>;
+  /** 工具调用所属的回合。tool.state 自己不带回合号，取它出现时正在进行的回合 / The run each tool call belongs to; tool.state carries no run id, so it is the run open when it appeared. */
+  callRuns: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
   inputDelivery: Map<string, { label: string; runId?: string }>;
@@ -94,6 +96,7 @@ function createProjectionAcc(): ProjectionAcc {
     runOwners: new Map(),
     firstPartAnchor: new Map(),
     runningAnchorByRun: new Map(),
+    callRuns: new Map(),
     runIdsByUserTurn: new Map(),
     runStarts: new Map(),
     inputDelivery: new Map(),
@@ -236,6 +239,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   const textAnchor = inOpenRun && isText && st.textPart && st.textPart.messageId === d.message_id ? st.textPart.anchor : undefined;
   const anchor = input ?? known?.anchor ?? textAnchor ?? (inline && inOpenRun ? st.continuation : undefined) ?? who;
   if (output && inOpenRun) st.textPart = isText ? { messageId: d.message_id, anchor } : undefined;
+  if (callId && runId && e.type === "tool.state") st.callRuns.set(callId, runId);
   if (callId && !st.calls.has(callKey)) {
     const rec = { owner: who, anchor };
     st.calls.set(callKey, rec);
@@ -282,6 +286,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     runOwners: st.runOwners,
     firstPartAnchor: st.firstPartAnchor,
     runningAnchorByRun: st.runningAnchorByRun,
+    callRuns: st.callRuns,
     runIdsByUserTurn: st.runIdsByUserTurn,
     runStarts: st.runStarts,
     inputDelivery: st.inputDelivery,
@@ -334,6 +339,21 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
 /** Group events by the input that owns the run, independent of display position. */
 export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]> {
   return layoutTurnEvents(events).byOwner;
+}
+
+/**
+ * 工具所在的回合是否已经结束。回合被打断（比如服务重启）时工具收不到结束事件，
+ * 之后会话又开始新回合，旧工具不能继续按“进行中”显示。按回合判断而不按界面上的
+ * 回合块判断：回合中途插入的消息会把同一回合拆成两块，前一块里的工具可能还在跑。
+ * Whether the run a tool call belongs to is over. An interrupted run (a server restart, say)
+ * never delivers the tool's final event, and once the session starts another run the old tool
+ * must stop showing as in progress. Decided by run, not by the turn block on screen: a message
+ * arriving mid-run splits one run into two blocks, and a tool in the first may still be running.
+ */
+export function callRunEnded(callRuns: ReadonlyMap<string, string>, callId: string, activeRunId?: string | null): boolean {
+  if (!activeRunId) return true;
+  const run = callRuns.get(callId);
+  return run !== undefined && run !== activeRunId;
 }
 
 /** An input arriving mid-run breaks the display flow, not the run's ownership. */
