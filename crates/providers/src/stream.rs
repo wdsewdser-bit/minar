@@ -22,6 +22,12 @@ use crate::{BoxFuture, ModelStream};
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 默认流空闲读超时（秒）/ Default SSE stream idle read timeout.
 pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 等响应头的默认上限。上游出首个字节前可能排队或思考很久，所以取得很宽。
+/// Default limit on waiting for response headers. An upstream can queue or think for a long
+/// time before its first byte, so the limit is generous.
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
+/// 读错误响应正文的默认上限 / Default limit on reading the body of an error response.
+pub const DEFAULT_ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 单个解析后的 SSE 事件帧 / Single decoded SSE event frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +51,10 @@ struct SseFrameState {
 #[derive(Clone, Debug, Default)]
 pub struct SseParser {
     byte_buf: Vec<u8>,
+    /// 缓冲区开头已确认不含换行的字节数，长行分片到达时不必每次从头找。
+    /// Leading bytes of the buffer known to hold no newline, so a long line that arrives in
+    /// pieces is not searched from its start on every push.
+    scanned: usize,
     bom_checked: bool,
     state: SseFrameState,
 }
@@ -85,9 +95,10 @@ impl SseParser {
 
         let mut out = Vec::new();
         let mut cursor = 0usize;
+        let mut search_from = self.scanned;
 
-        while let Some(rel_nl) = self.byte_buf[cursor..].iter().position(|&b| b == b'\n') {
-            let line_end = cursor + rel_nl;
+        while let Some(rel_nl) = self.byte_buf[search_from..].iter().position(|&b| b == b'\n') {
+            let line_end = search_from + rel_nl;
             let mut line_bytes = &self.byte_buf[cursor..line_end];
             if line_bytes.last() == Some(&b'\r') {
                 line_bytes = &line_bytes[..line_bytes.len() - 1];
@@ -99,11 +110,13 @@ impl SseParser {
                 out.push(ev);
             }
             cursor = line_end + 1;
+            search_from = cursor;
         }
 
         if cursor > 0 {
             self.byte_buf.drain(..cursor);
         }
+        self.scanned = self.byte_buf.len();
 
         Ok(out)
     }
@@ -112,6 +125,7 @@ impl SseParser {
     /// Finalize at stream EOF: unclosed trailing frames are safely discarded without panicking.
     pub fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
         self.byte_buf.clear();
+        self.scanned = 0;
         self.state.data_lines.clear();
         self.state.event_type = None;
         Ok(Vec::new())
@@ -500,6 +514,8 @@ type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
 pub struct ReqwestTransport {
     client: reqwest::Client,
     header_observer: Option<HeaderObserver>,
+    response_header_timeout: Duration,
+    error_body_timeout: Duration,
 }
 impl std::fmt::Debug for ReqwestTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -525,10 +541,7 @@ impl ReqwestTransport {
             .connect_timeout(timeouts.connect_timeout)
             .build()
             .expect("reqwest rustls client builder should succeed");
-        Self {
-            client,
-            header_observer: None,
-        }
+        Self::with_client(client)
     }
 
     /// 使用自定义 `reqwest::Client` 构建传输实例 / Construct with a preconfigured `reqwest::Client`.
@@ -536,7 +549,16 @@ impl ReqwestTransport {
         Self {
             client,
             header_observer: None,
+            response_header_timeout: DEFAULT_RESPONSE_HEADER_TIMEOUT,
+            error_body_timeout: DEFAULT_ERROR_BODY_TIMEOUT,
         }
+    }
+
+    /// 覆盖等响应头与读错误正文的上限 / Override the limits on awaiting headers and on reading an error body.
+    pub fn with_response_timeouts(mut self, headers: Duration, error_body: Duration) -> Self {
+        self.response_header_timeout = headers;
+        self.error_body_timeout = error_body;
+        self
     }
 }
 
@@ -554,6 +576,7 @@ impl HttpTransport for ReqwestTransport {
     ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
         let client = self.client.clone();
         let observer = self.header_observer.clone();
+        let (header_timeout, error_body_timeout) = (self.response_header_timeout, self.error_body_timeout);
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(HttpTransportError::Cancelled);
@@ -573,6 +596,12 @@ impl HttpTransport for ReqwestTransport {
             let send_fut = builder.send();
             let resp = tokio::select! {
                 _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
+                // 连接建立后对端一直不回响应头：不再无限等。
+                // The peer accepted the connection and never answered: stop waiting.
+                _ = tokio::time::sleep(header_timeout) => return Err(HttpTransportError::Transport {
+                    message: format!("no response headers after {}ms", header_timeout.as_millis()),
+                    retryable: true,
+                }),
                 res = send_fut => res.map_err(|err| HttpTransportError::Transport {
                     message: err.to_string(),
                     retryable: err.is_timeout() || err.is_connect() || err.is_request(),
@@ -602,6 +631,9 @@ impl HttpTransport for ReqwestTransport {
                 // 错误响应体读取同样响应取消（S1）/ Make error-body read responsive to cancellation (S1).
                 let body = tokio::select! {
                     _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
+                    // 状态码已经拿到；正文读不完就按空正文上报这个状态。
+                    // The status is known; a body that never completes is reported as empty.
+                    _ = tokio::time::sleep(error_body_timeout) => String::new(),
                     text_res = resp.text() => text_res.unwrap_or_default(),
                 };
                 return Err(HttpTransportError::Status(HttpStatusFailure {

@@ -18,7 +18,7 @@ use harness_providers::{
     ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
     HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
     ImageResolver, ModelStream, NormalizedUsage, RequestProvider, ResponsesConfig,
-    ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
+    ReqwestTransport, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -1824,4 +1824,68 @@ async fn responses_error_events_report_the_message_and_code() {
         "invalid_prompt: empty input",
     );
     assert_eq!(failure("event: error\ndata: {\"type\":\"error\",\"code\":null,\"sequence_number\":1}\n\n").await, "Responses stream error");
+}
+
+/// A peer that accepts the connection and then stops answering must not hold a request forever:
+/// neither before the headers nor in the middle of an error body.
+#[tokio::test]
+async fn p1_transport_gives_up_on_missing_headers_and_on_a_stalled_error_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        // The first peer reads the request and never answers.
+        let (mut silent, _) = listener.accept().await.unwrap();
+        let _ = silent.read(&mut buf).await;
+        // The second sends a status, then a body that stops short of its declared length.
+        let (mut stalled, _) = listener.accept().await.unwrap();
+        let _ = stalled.read(&mut buf).await;
+        stalled
+            .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 100\r\nretry-after: 7\r\n\r\npartial")
+            .await
+            .unwrap();
+        stalled.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop((silent, stalled));
+    });
+    let transport = ReqwestTransport::new()
+        .with_response_timeouts(Duration::from_millis(200), Duration::from_millis(200));
+    let spec = || HttpRequestSpec { url: format!("http://{addr}/v1/messages"), headers: Vec::new(), body: json!({}) };
+    let started = std::time::Instant::now();
+
+    let silent = transport.post_sse(spec(), CancellationToken::new()).await;
+    let Err(HttpTransportError::Transport { message, retryable }) = silent else {
+        panic!("a peer that never sends headers is a transport error");
+    };
+    assert!(retryable && message.contains("no response headers"), "{message}");
+
+    let stalled = transport.post_sse(spec(), CancellationToken::new()).await;
+    let Err(HttpTransportError::Status(failure)) = stalled else {
+        panic!("a stalled error body is still reported as its status");
+    };
+    assert_eq!((failure.status, failure.retry_after_ms), (503, Some(7000)));
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    server.abort();
+}
+
+/// A long line that arrives in small pieces is parsed the same as when it arrives whole, with
+/// further lines in the same push and CRLF endings still recognised.
+#[test]
+fn p5_long_line_in_small_pieces_parses_like_one_push() {
+    let long = "x".repeat(200_000);
+    let wire = format!("event: big\r\ndata: {long}\r\n\r\ndata: tail-1\ndata: tail-2\n\nevent: last\ndata: z\n\n");
+    let whole = SseParser::new().push_bytes(wire.as_bytes()).unwrap();
+    assert_eq!(whole.len(), 3);
+    assert_eq!(whole[0].data.len(), 200_000);
+    assert_eq!(whole[1].data, "tail-1\ntail-2");
+    for size in [1usize, 7, 4096] {
+        let mut parser = SseParser::new();
+        let mut pieces = Vec::new();
+        for chunk in wire.as_bytes().chunks(size) {
+            pieces.extend(parser.push_bytes(chunk).unwrap());
+        }
+        assert_eq!(pieces, whole, "chunk size {size}");
+        assert!(!parser.has_pending_data());
+    }
 }
