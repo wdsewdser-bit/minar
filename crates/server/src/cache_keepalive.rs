@@ -41,6 +41,9 @@ pub(crate) struct State {
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
     pub children: Mutex<HashMap<String, ChildBaseline>>,
     pub child_parents: Mutex<HashMap<String, String>>,
+    /// 待随下一个工具结果交给运行中子代理的额度收尾通知。
+    /// Quota wrap-up notices waiting for a running subagent's next tool result.
+    pub child_quota_notes: Arc<Mutex<HashMap<String, String>>>,
     pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pub settings: Mutex<Settings>,
     pub native: Mutex<HashMap<String, (Arc<dyn RequestProvider>, WireRequest)>>,
@@ -60,6 +63,7 @@ impl Default for State {
             parents: Default::default(),
             children: Default::default(),
             child_parents: Default::default(),
+            child_quota_notes: Default::default(),
             child_tasks: Default::default(),
             // Haiku 5.5 acceptance 2026-11-17: original unchanged, read=43873/write=0,
             // next real read=43877. No private interface or original-session writes.
@@ -178,11 +182,17 @@ impl ProviderRegistry {
         state.children.lock().expect("children").remove(id);
         state.child_parents.lock().expect("child parents").remove(id);
         state.native.lock().expect("native").remove(id);
+        state.child_quota_notes.lock().expect("child quota notes").remove(id);
         state.parents.lock().expect("cache parents").remove(id);
         state.status.lock().expect("cache status").remove(id);
     }
 
     pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
+        // 续用的子代理由新的真实请求接管，上一轮的保活任务不能再关掉它的会话。
+        // A resumed child takes over; the previous keeper must not close its session later.
+        if let Some(task) = self.cache_keepalive.child_tasks.lock().expect("child tasks").remove(request.session_id.as_str()) {
+            task.abort();
+        }
         self.cache_keepalive
             .children
             .lock()
@@ -436,17 +446,35 @@ impl ProviderRegistry {
     /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
     /// Seconds until the session's pending subscription quota wake; always None for metered API providers.
     pub(crate) fn keeper_quota_wake(&self, req: &PreparedRequest) -> Option<u64> {
-        self.keeper_quota_wake_for(req.provider_id.as_str(), req.session_id.as_str())
+        let id = req.session_id.as_str();
+        let parent = self.cache_keepalive.child_parents.lock().expect("child parents").get(id).cloned();
+        match parent {
+            Some(parent) => self.keeper_wake_secs(
+                req.provider_id.as_str(),
+                self.child_quota_wake_at_ms(id, &parent, req.provider_id.as_str(), &req.model_id),
+                crate::runtime_bridge::CHILD_HOLD_GRACE_MS,
+            ),
+            None => self.keeper_quota_wake_for(req.provider_id.as_str(), id),
+        }
+    }
+    /// 子代理是否要为额度重置保留缓存（即使它是后台派发的）。
+    /// Whether a finished child's cache must be held for a quota reset, even for a background dispatch.
+    pub(crate) fn child_quota_held(&self, id: &str) -> bool {
+        let request = self.cache_keepalive.children.lock().expect("children").get(id).map(|b| b.request.clone());
+        request.is_some_and(|req| self.keeper_quota_wake(&req).is_some())
     }
     pub(crate) fn keeper_quota_wake_for(&self, provider: &str, sid: &str) -> Option<u64> {
+        self.keeper_wake_secs(provider, self.quota_wake_at_ms(sid), QUOTA_WAKE_GRACE_MS)
+    }
+    fn keeper_wake_secs(&self, provider: &str, wake: Option<i64>, grace_ms: i64) -> Option<u64> {
         let kind = self.get_provider(provider)?.kind;
         if !matches!(kind.as_str(), "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge" | "agy") {
             return None;
         }
-        let wake = self.quota_wake_at_ms(sid)?;
+        let wake = wake?;
         let now = self.clock.now_ms();
         // An overdue wait that was never released (account switch, paused wakes) must not exempt forever.
-        if now > wake.saturating_add(QUOTA_WAKE_GRACE_MS) { return None; }
+        if now > wake.saturating_add(grace_ms) { return None; }
         Some((wake.saturating_sub(self.clock.now_ms()).max(0) as u64).div_ceil(1000))
     }
     pub(crate) fn keeper_quota(&self, req: &PreparedRequest) -> Option<f64> {

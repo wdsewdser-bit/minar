@@ -329,6 +329,7 @@ impl SessionToolRunner {
             }
         }
         runner.api_child = Some(Arc::clone(&execution));
+        runner.quota_notes = Some(Arc::clone(&registry.cache_keepalive.child_quota_notes));
         let backend = Arc::new(SessionBackend {
             registry: Arc::clone(registry),
             session_id: child_id.clone(),

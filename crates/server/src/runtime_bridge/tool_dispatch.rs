@@ -46,6 +46,7 @@ impl SessionToolRunner {
             api_parent_id: None,
             api_child: None,
             child_event_session_id: None,
+            quota_notes: None,
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None,
             mcp_host: None,
@@ -346,7 +347,17 @@ impl ToolRunner for SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
-        self.execute_checked(call_id, name, input, cancel)
+        let execution = self.execute_checked(call_id, name, input, cancel);
+        let Some(notes) = self.quota_notes.clone() else { return execution; };
+        let child = self.child_event_session_id.clone().unwrap_or_else(|| self.session_id.clone());
+        Box::pin(async move {
+            let mut result = execution.await;
+            if let Some(note) = notes.lock().expect("child quota notes").remove(&child) {
+                result.output.push_str("\n\n");
+                result.output.push_str(&note);
+            }
+            result
+        })
     }
 }
 

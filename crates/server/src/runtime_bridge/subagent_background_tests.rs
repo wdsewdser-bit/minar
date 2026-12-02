@@ -155,6 +155,28 @@ fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
 }
 
 #[tokio::test]
+async fn running_subagent_reads_the_quota_notice_with_its_next_tool_result() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
+        tool_call_events("child-read", "read", json!({"path":"missing.txt", "rationale":"inspect a file for the quota notice test"}))));
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Events(vec![ModelEvent::TextDelta { text: "wrapped".into() }]));
+    provider.push_low(tool_call_events("bg-quota", "subagent", json!({"brief":"scan", "context":"fresh"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent continues".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent woke".into() }]);
+    send(&f, &sid, "quota-child-turn").await;
+    f.finalized(&sid).await;
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    f.service.registry.cache_keepalive.child_quota_notes.lock().unwrap().insert(child.clone(), "QUOTA_WRAP_NOW".into());
+    release.notify_one();
+    wait_for(|| notice(&f, &sid, "succeeded")).await;
+    assert!(provider.take_requests().iter().filter(|r| r.session_id.as_str() == child)
+        .any(|r| r.messages.iter().flat_map(|m| &m.blocks).any(|b|
+            matches!(b, Block::ToolResult { content, .. } if content.contains("QUOTA_WRAP_NOW")))));
+    f.shutdown().await;
+}
+
+#[tokio::test]
 async fn background_subagents_return_before_children_and_wake_parent_with_results() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let release = Arc::new(tokio::sync::Notify::new());

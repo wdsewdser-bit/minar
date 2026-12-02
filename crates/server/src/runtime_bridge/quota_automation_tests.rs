@@ -184,6 +184,54 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
+    let (f, sid, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let child = format!("{sid}-subagent-quota");
+    let (parent, id) = (sid.clone(), child.clone());
+    rt.store
+        .write_with(move |tx, _| {
+            tx.execute("INSERT INTO stream (id,kind,last_seq) VALUES (?1,'session',0)", [&id])?;
+            tx.execute("INSERT INTO session (id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,
+                    features_json,policy_json,settings_json,current_thinking,state,created_at_ms,updated_at_ms,parent_session_id)
+                SELECT ?1,workspace_id,'child',baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,
+                    '{\"subagent_name\":\"scan\"}',current_thinking,'idle',created_at_ms,updated_at_ms,id FROM session WHERE id=?2", [&id, &parent])?;
+            Ok(())
+        })
+        .unwrap();
+    rt.registry.subagent_runs.lock().unwrap().insert(child.clone(), subagent_background::LiveRun {
+        parent: sid.clone(), cancel: Default::default(), done: Default::default(), dispatch_seq: None, readonly: true,
+    });
+    rt.registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), sid.clone());
+    let request = harness_types::PreparedRequest {
+        session_id: SessionId::new(&child), run_id: RunId::new(&child), step_id: StepId::new("subagent-last"),
+        provider_id: ProviderId::new(PROVIDER), model_id: MODEL.into(), tier: Tier::Low, thinking: ThinkingLevel::Low,
+        quota_bucket_id: harness_types::QuotaBucketId::new("subagent"), system_layers: Vec::new(), messages: Vec::new(),
+        tools_schema: json!([]), max_output_tokens: 16,
+    };
+    rt.registry.child_cache_start(request.clone());
+    assert!(!rt.registry.child_quota_held(&child));
+    send(&f, rt, &sid, "cross").await;
+    finished(&f, &sid, 1).await;
+    rt.quota_tick(auth::now_ms()).unwrap();
+    let note = rt.registry.cache_keepalive.child_quota_notes.lock().unwrap().remove(&child).unwrap();
+    assert!(note.contains("立即收尾"), "{note}");
+    finished(&f, &sid, 3).await;
+    rt.quota_tick(auth::now_ms()).unwrap();
+    assert!(rt.registry.cache_keepalive.child_quota_notes.lock().unwrap().is_empty());
+    assert!(rt.store.list_undelivered_job_notifications(Some(&child)).unwrap().is_empty());
+    assert!(rt.registry.child_quota_held(&child));
+    rt.registry.subagent_runs.lock().unwrap().remove(&child);
+    rt.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    // The parent's wait is spent, yet the child's own record still covers the grace period.
+    assert!(rt.registry.keeper_quota_wake(&request).is_some());
+    finished(&f, &sid, 4).await;
+    let wake = notices(&f, &sid, "quota.resume");
+    let summary = wake[0]["notification"]["summary"].as_str().unwrap();
+    assert!(summary.contains("scan") && summary.contains("resume"), "{summary}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_turn_persists_across_restart_and_obeys_pause_and_deadline() {
     let (f, sid, _, reset, _) = fixture().await;
     send(&f, &f.service, &sid, "reject").await;

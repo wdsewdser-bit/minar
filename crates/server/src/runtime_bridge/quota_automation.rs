@@ -8,6 +8,10 @@ mod tests;
 const ACTIVE_MS: i64 = 600_000;
 const POLL: Duration = Duration::from_secs(5);
 const RESUME_SAFETY_MS: i64 = 90_000;
+/// 唤醒时间过后仍为子代理保活的时长：主会话被唤醒后要逐个续用它们。
+/// How long past the wake a child stays warm while the woken parent resumes its children one by one.
+pub(crate) const CHILD_HOLD_GRACE_MS: i64 = 900_000;
+const CHILD_WRAP: &str = "请立即收尾：只快速完成当前这一步，然后结束并提交最终报告，写清已完成并验证的结果、未完成事项和下一步。不要开始新工作。额度重置后主会话会被唤醒，再续用你继续。";
 const SETTINGS: &str =
     "SELECT COALESCE((SELECT value_json FROM meta WHERE key='quota_automation_settings'), '{}')";
 pub(super) const ENABLED: &str = "SELECT COALESCE((SELECT json_extract(value_json,'$.enabled') FROM meta WHERE key='quota_automation_settings'),1)";
@@ -62,7 +66,7 @@ impl Period {
     fn instructions(self) -> &'static str {
         match self {
             Self::Week => "请现在更新台账或交接文档；若没有，请在工作目录新建 HANDOFF.md。写清目标和授权范围、已完成并验证的结果、当前状态、下一步、关键文件和验证命令，确保新会话无需上下文也能接手。写完告诉用户文档路径，再继续手头工作，并在阶段结束时更新文档。",
-            Self::FiveHour => "请只快速完成当前这一步，保存进度并更新台账（若没有，请写一份交接说明，记下已验证结果、未完成事项和下一步）。不要开始新任务或再派子代理。请停在可恢复的检查点，等额度重置后再继续。",
+            Self::FiveHour => "请只快速完成当前这一步，保存进度并更新台账（若没有，请写一份交接说明，记下已验证结果、未完成事项和下一步）。不要开始新任务或再派子代理。请停在可恢复的检查点，等额度重置后再继续。运行中的子代理会同时收到收尾通知；重置后你会被唤醒，届时再续用它们。",
         }
     }
 }
@@ -193,6 +197,19 @@ impl ProviderRegistry {
             [sid], |r| r.get::<_, Option<i64>>(0))?)).ok().flatten()
             .map(|reset| reset.saturating_add(RESUME_SAFETY_MS))
     }
+
+    /// 子代理保活要等到的唤醒时间：父会话在同一账号上的等待，或子代理自己收到过的收尾记录。
+    /// Wake a child's keeper waits for: the parent's wait on the same account, or the child's own wrap record.
+    pub(crate) fn child_quota_wake_at_ms(&self, child: &str, parent: &str, provider: &str, model: &str) -> Option<i64> {
+        let account = current_account(self, provider, model)?;
+        let store = self.store()?;
+        let floor = self.clock.now_ms().saturating_sub(RESUME_SAFETY_MS + CHILD_HOLD_GRACE_MS);
+        store.read_with(|c| Ok(c.query_row("SELECT MAX(reset_at_ms) FROM (
+                SELECT reset_at_ms FROM quota_wait WHERE session_id=?1 AND account=?3
+                UNION ALL SELECT reset_at_ms FROM quota_notice WHERE session_id=?2 AND account=?3 AND window='five_hour' AND reset_at_ms>=?4)",
+            (parent, child, &account, floor), |r| r.get::<_, Option<i64>>(0))?)).ok().flatten()
+            .map(|reset| reset.saturating_add(RESUME_SAFETY_MS))
+    }
 }
 
 // Kept separate from job_notification until due: ordinary users and restart recovery
@@ -269,6 +286,26 @@ fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: 
     })?))
 }
 
+/// 给运行中的子代理记一次收尾，通知随它的下一个工具结果送达；子代理从不被额度自动唤醒。
+/// Marks a running child for wrap-up; the notice rides its next tool result. Children are never woken by quota.
+fn record_child_notice(registry: &ProviderRegistry, store: &Store, child: &str, account: &str, window: Window, now: i64) -> Result<()> {
+    let Window { period, used, reset } = window;
+    let (sid, account) = (child.to_owned(), account.to_owned());
+    let fresh = store.write_with(move |tx, _| {
+        if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(0); }
+        Ok(tx.execute("INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
+             SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
+             ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
+             WHERE quota_notice.reset_at_ms<=?5", (&sid, &account, period.id(), reset, now))?)
+    })?;
+    if fresh > 0 {
+        let minutes = reset.saturating_sub(now).saturating_add(59_999) / 60_000;
+        registry.cache_keepalive.child_quota_notes.lock().expect("child quota notes").insert(child.to_owned(),
+            format!("【Harness 额度自动通知】{}已用 {used:.1}%，约 {minutes} 分钟后重置。{CHILD_WRAP}", period.label()));
+    }
+    Ok(())
+}
+
 /// Called only for the terminal provider failure of an actual session turn, never for an isolated probe.
 pub(super) fn schedule_rejection(
     registry: &ProviderRegistry,
@@ -331,7 +368,19 @@ pub(super) fn schedule_rejection(
 }
 
 fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<()> {
-    let (id, payload) = notification(target, "quota.resume", reset, RESUME);
+    let paused: Vec<String> = store.read_with(|c| {
+        let mut q = c.prepare("SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
+            JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2 AND n.window='five_hour'
+            AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted' ORDER BY s.created_at_ms")?;
+        let rows = q.query_map((&target.sid, &target.account, reset.saturating_sub(3_600_000), reset.saturating_add(600_000)), |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    })?;
+    let summary = if paused.is_empty() {
+        RESUME.to_owned()
+    } else {
+        format!("{RESUME}\n以下子代理因额度收尾暂停：{}。核对它们的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、"))
+    };
+    let (id, payload) = notification(target, "quota.resume", reset, &summary);
     let target = target.clone();
     store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))?
@@ -427,6 +476,17 @@ impl RuntimeService {
                 (!windows.is_empty()).then_some((account, windows))
             })
             .collect();
+        // 运行中的子代理：(子会话, 父会话, provider, model)。
+        let children: Vec<(String, String, String, String)> = {
+            let runs: Vec<(String, String)> = self.registry.subagent_runs.lock().expect("subagent runs")
+                .iter().map(|(child, run)| (child.clone(), run.parent.clone())).collect();
+            let baselines = self.registry.cache_keepalive.children.lock().expect("children");
+            runs.into_iter().filter_map(|(child, parent)| {
+                let request = &baselines.get(&child)?.request;
+                let route = (request.provider_id.as_str().to_owned(), request.model_id.clone());
+                Some((child, parent, route.0, route.1))
+            }).collect()
+        };
         if cache.is_empty() {
             return self.quota_deliver_due(now);
         }
@@ -457,7 +517,39 @@ impl RuntimeService {
                 record_notice(&self.dispatcher, &target, *window, now)?;
             }
         }
+        for (child, parent, provider, model) in children {
+            let Some(account) = current_account(&self.registry, &provider, &model) else {
+                continue;
+            };
+            let Some(window) = cache.get(&account).and_then(|w| w.iter().find(|w| w.period == Period::FiveHour)) else {
+                continue;
+            };
+            // The parent owns the wake. It is asked to stop only when it spends the same account.
+            let parent_account = self.session_route(&parent)?.and_then(|(p, m)| current_account(&self.registry, &p, &m));
+            let target = Target { sid: parent, account: account.clone(), provider, model };
+            if parent_account.as_deref() == Some(account.as_str()) {
+                record_notice(&self.dispatcher, &target, *window, now)?;
+            } else {
+                let reset = window.reset;
+                self.store.write_with(move |tx, _| {
+                    tx.execute(WAIT, (&target.sid,&target.account,&target.provider,&target.model,reset,false))?;
+                    Ok(())
+                })?;
+            }
+            record_child_notice(&self.registry, &self.store, &child, &account, *window, now)?;
+        }
         self.quota_deliver_due(now)
+    }
+
+    /// 会话当前回合（没有则会话设置）使用的通道和模型。
+    fn session_route(&self, sid: &str) -> Result<Option<(String, String)>> {
+        Ok(self.store.read_with(|c| {
+            let mut q = c.prepare("SELECT COALESCE(r.backend_id,s.backend_id),COALESCE(r.model_id,s.model_id)
+                FROM session s LEFT JOIN run r ON r.session_id=s.id AND r.state IN ('starting','running','gated','stopping')
+                WHERE s.id=?1")?;
+            let mut rows = q.query([sid])?;
+            Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?)) } else { None })
+        })?)
     }
 
     fn quota_deliver_due(&self, now: i64) -> Result<()> {

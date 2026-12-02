@@ -233,7 +233,9 @@ impl Drop for ChildGuard {
         self.cancel.cancel();
         if let Some(permissions) = &self.approvals { permissions.cancel_background_child(&self.id); }
         if let Some(n)=self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id){*n=n.saturating_sub(1);}
-        if !self.keep_cache || !self.registry.finish_child_cache(&self.id) {
+        self.registry.cache_keepalive.child_quota_notes.lock().expect("child quota notes").remove(&self.id);
+        let keep = self.keep_cache || self.registry.child_quota_held(&self.id);
+        if !keep || !self.registry.finish_child_cache(&self.id) {
             self.registry.clear_child_cache(&self.id);
             self.registry.agy_mcp().unregister_session(&self.id);
             if let Some(b) = self.registry.claude_bridge() { b.close_session(&self.id); }
@@ -1021,6 +1023,7 @@ output,
                     } else { self.clone() };
                     child.is_subagent = true;
                     child.child_event_session_id = Some(child_id.clone());
+                    child.quota_notes = Some(Arc::clone(&registry.cache_keepalive.child_quota_notes));
                     // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
                     child.jobs = Default::default();
                     child.readonly_tool_access = readonly.then_some(true);

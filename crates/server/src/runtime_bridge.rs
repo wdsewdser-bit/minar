@@ -339,6 +339,8 @@ pub struct SessionToolRunner {
     api_parent_id: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
+    /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
+    quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
@@ -426,6 +428,7 @@ mod data_controls;
 mod data_controls_tests;
 mod job_notifications;
 mod quota_automation;
+pub(crate) use quota_automation::CHILD_HOLD_GRACE_MS;
 mod subagent_background;
 mod recovery;
 
