@@ -659,7 +659,7 @@ pub fn subagent_tool_schema() -> Value {
 pub fn report_tool_schema() -> Value {
     json!({
         "name": "report",
-        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few steps on multi-step work, never every step (tool rationale already conveys per-step intent); skip for one- or two-step tasks. When there is a visible result (screenshot, rendered page, chart, generated image), attach the image files via images so the user sees the latest state.",
+        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Write it in the user's language; when unsure (e.g. as a subagent), use Simplified Chinese. Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few steps on multi-step work, never every step (tool rationale already conveys per-step intent); skip for one- or two-step tasks. When there is a visible result (screenshot, rendered page, chart, generated image), attach the image files via images so the user sees the latest state.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1113,6 +1113,7 @@ mod report_surface_tests {
             assert_eq!(report["parameters"]["required"], json!(["text"]));
             let desc = report["description"].as_str().unwrap();
             assert!(desc.contains("images") && !desc.contains("at most") && !desc.contains("最多"), "{desc}");
+            assert!(desc.contains("user's language") && desc.contains("Simplified Chinese"), "{desc}");
         }
         // 只读桥接面（预取、自动诊断）保持精简，不含 report / Readonly bridge surfaces (prefetch, diagnostics) stay lean.
         assert!(bridge_tool_definitions(false, false, true, true, true).iter().any(|t| t["name"] == "report"));
