@@ -31,7 +31,9 @@ use crate::queries::{
 use crate::StoreError;
 
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
-pub const READ_POOL_SIZE: usize = 2;
+// 逐请求鉴权、握手、回放分页和业务读都从这里取连接；2 个时两条慢读就能让其余全部排队。
+// Auth checks, handshakes, replay pages and RPC reads all borrow from this pool; with 2, two slow reads stalled the rest.
+pub const READ_POOL_SIZE: usize = 4;
 pub const WARN_FREE_BYTES_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 pub const FAIL_CLOSED_FREE_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
 

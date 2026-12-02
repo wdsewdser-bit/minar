@@ -64,7 +64,7 @@ fn migration_idempotent_and_checksum_tamper_rejected() {
         assert!(root.join("database.sqlite").exists());
         assert!(root.join("blobs").is_dir());
         assert!(root.join("exports").is_dir());
-        assert_eq!(store.read_pool_size(), 2);
+        assert_eq!(store.read_pool_size(), 4);
 
         let (checksum, mode, fk, sync): (String, String, i64, i64) = store
             .read_with(|conn| {
