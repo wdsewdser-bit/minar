@@ -1722,7 +1722,8 @@ impl SessionToolRunner {
                         .unwrap_or_default();
                     let msg = if matches!(err, ToolsError::Store(_)) {
                         eprintln!("tool storage diagnostic: {err:?}");
-                        "文件操作未完成：本地存储暂时出错，请重试；若仍失败请保留会话并查看服务诊断 / File operation incomplete: retry, or retain the session and inspect server diagnostics".to_owned()
+                        // 文案按原因区分（磁盘不足不再让模型重试）/ The text names a full disk instead of asking for a retry.
+                        err.to_string()
                     } else {
                         format!("{code_prefix}{err}")
                     };
@@ -1838,12 +1839,14 @@ async fn execute_mcp_tool(
     let read_only = !always_confirm
         && info.and_then(|t| t.read_only_hint) == Some(true);
 
+    // 与内置工具同一口径：API 子代理的审批挂在父会话上，用户才看得到，“始终允许”也才生效 / Same as built-in tools: an API child's approval belongs to the parent session the user is watching.
+    let permission_session = runner.api_parent_id.as_ref().unwrap_or(&runner.session_id);
     if !read_only {
         let need_prompt = always_confirm
             || (policy != "auto_approve"
                 && !runner
                     .permissions
-                    .has_always_rule(&runner.session_id, qualified_name));
+                    .has_always_rule(permission_session, qualified_name));
         if need_prompt {
             if policy == "deny_unapproved" {
                 return fail(format!(
@@ -1851,7 +1854,7 @@ async fn execute_mcp_tool(
                 ));
             }
             let Ok((perm_id, rx, deadline)) = runner.permissions.request_permission_details(
-                &runner.session_id,
+                permission_session,
                 call_id.as_str(),
                 qualified_name,
                 json!([server_name, remote_tool]),
@@ -1967,6 +1970,7 @@ fn tool_error_code(err: &harness_tools::ToolsError) -> String {
         harness_tools::ToolsError::PathEscape { .. } => "PATH_ESCAPE",
         harness_tools::ToolsError::Io(_) => "IO_ERROR",
         harness_tools::ToolsError::Json(_) => "JSON_ERROR",
+        harness_tools::ToolsError::Store(harness_store::StoreError::StorageFull { .. }) => "STORAGE_FULL",
         harness_tools::ToolsError::Store(_) => "STORE_ERROR",
         _ => "TOOL_ERROR",
     }

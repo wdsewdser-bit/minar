@@ -116,7 +116,7 @@ pub enum ToolsError {
     #[error("{0}")]
     Rejection(#[from] RejectionError),
     /// 来自 harness-store 的存储层错误 / Persistence error from harness-store.
-    #[error("文件操作未完成：本地存储暂时出错，请保留会话并重试；仍失败时查看服务诊断 / File operation incomplete: local storage failed; retain the session and retry, or inspect server diagnostics")]
+    #[error("{}", store_error_text(.0))]
     Store(#[from] StoreError),
     /// 本地文件系统 I/O 错误 / Local filesystem I/O error.
     #[error("io error: {0}")]
@@ -151,6 +151,23 @@ pub enum ToolsError {
     /// run_code 执行器错误 / run_code runner error.
     #[error("{code}: {message}")]
     RunCode { code: String, message: String },
+}
+
+/// 磁盘不足时重试无效，必须直说原因和要腾出的空间 / A full disk is not transient: name it and the reserve instead of asking for a retry.
+fn store_error_text(err: &StoreError) -> String {
+    const MIB: u64 = 1024 * 1024;
+    match err {
+        StoreError::StorageFull { available_bytes, required_bytes } => format!(
+            "文件操作未完成：数据盘空间不足（剩余 {} MB，本次需写入 {} KB，且须保留 {} MB）。重试无效，请先清理磁盘 / File operation incomplete: the data drive is low on space ({} MB free, {} KB to write, {} MB reserve). Retrying will not help until space is freed",
+            available_bytes / MIB,
+            required_bytes.div_ceil(1024),
+            harness_store::blobs::DEFAULT_FAIL_CLOSED_FREE_BYTES / MIB,
+            available_bytes / MIB,
+            required_bytes.div_ceil(1024),
+            harness_store::blobs::DEFAULT_FAIL_CLOSED_FREE_BYTES / MIB,
+        ),
+        _ => "文件操作未完成：本地存储暂时出错，请保留会话并重试；仍失败时查看服务诊断 / File operation incomplete: local storage failed; retain the session and retry, or inspect server diagnostics".to_owned(),
+    }
 }
 
 impl ToolsError {

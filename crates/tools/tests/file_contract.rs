@@ -1104,6 +1104,9 @@ fn two_phase_journal_persists_prepared_uncertain_preflight_event_and_rolls_back_
         matches!(err, ToolsError::Store(_)),
         "expected store error, got {err:?}"
     );
+    // 磁盘不足要直说，不能让模型照“请重试”空转 / A full disk must be named, never reported as a transient failure.
+    let text = err.to_string();
+    assert!(text.contains("空间不足") && text.contains("1024 MB") && !text.contains("暂时出错"), "{text}");
     // 写盘后持久化失败，execute_batch 错误路径借助落盘前入列的 batch.entry_indices 回滚工作区磁盘字节。
     assert_eq!(fx.read_disk("src/small.rs"), b"orig");
 
