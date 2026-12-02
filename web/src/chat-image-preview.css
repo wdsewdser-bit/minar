@@ -9,3 +9,8 @@
 .chat-lightbox-body img { max-width: 92vw; max-height: 80vh; object-fit: contain; background: #fff; }
 .chat-lightbox-bar { display: flex; align-items: center; gap: 12px; color: #fff; justify-content: center; }
 .chat-lightbox-bar button { font-size: 20px; line-height: 1; padding: 4px 10px; background: rgba(255,255,255,.15); color: #fff; border: 0; border-radius: 4px; cursor: pointer; }
+/* report 附图：网格自适应，缩略图尺寸受控，只按需加载可见项 / Report images: adaptive grid, bounded thumbs, lazy-loaded. */
+.chat-img-strip.chat-img-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 6px; margin: 2px 0 6px 14px; max-width: min(calc(100% - 14px), 360px); }
+.chat-img-grid .chat-img-thumb { width: 100%; height: auto; aspect-ratio: 1 / 1; max-height: 96px; }
+@media (max-width: 640px) { .chat-img-strip.chat-img-grid { grid-template-columns: repeat(auto-fill, minmax(48px, 1fr)); max-width: calc(100% - 14px); } }
+.subagent-row-report, .child-session-report { min-width: 0; }

@@ -16,6 +16,7 @@ pub mod output_summary;
 pub mod preflight;
 pub mod proof_carrying_patch;
 pub mod receipt_facts;
+pub mod report_images;
 pub mod run_code;
 pub mod targeted_verify;
 pub mod trace_bundling;

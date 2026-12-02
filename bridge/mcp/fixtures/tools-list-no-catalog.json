@@ -448,13 +448,20 @@
       },
       {
         "name": "report",
-        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few to a dozen steps, never every step (tool rationale already conveys per-step intent); skip for short tasks.",
+        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few steps on multi-step work, never every step (tool rationale already conveys per-step intent); skip for one- or two-step tasks. When there is a visible result (screenshot, rendered page, chart, generated image), attach the image files via images so the user sees the latest state.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "text": {
               "type": "string",
               "description": "1-2 sentences summarizing what was completed/found and what comes next."
+            },
+            "images": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Optional image files inside the session workspace (png/jpg/webp/gif, each up to 20 MiB) showing the current visible result. They are copied when reported, so later edits to the files do not change what the user sees."
             }
           },
           "required": [

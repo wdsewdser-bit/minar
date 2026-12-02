@@ -12,7 +12,8 @@ import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./To
 import { Markdown } from "./Markdown.tsx";
 import { MessageList } from "./Messages.tsx";
 import { Thinking } from "./Thinking.tsx";
-import { ChildSessionOpener, ToolActivity, ToolContentReader, toolActivity } from "./ToolActivity.tsx";
+import { ChildSessionOpener, ReportLine, ToolActivity, ToolContentReader, toolActivity } from "./ToolActivity.tsx";
+import { ChatImageThumbs } from "./ChatImagePreview.tsx";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
@@ -786,6 +787,14 @@ export function App() {
     const s = activeSession();
     if (!s) return 0;
     return Math.max(activeSubagents().length, subagentCountsBySession()[s.session_id] ?? 0);
+  });
+
+  // 列表打开且有运行中的子代理时定期刷新，最新汇报才会更新 / Refresh while open with running children so latest reports update.
+  createEffect(() => {
+    const sid = state().activeSessionId;
+    if (!sid || !subagentListOpen() || !activeSubagents().some(item => item.state === "running")) return;
+    const id = setInterval(() => void refreshSubagents(sid), 5000);
+    onCleanup(() => clearInterval(id));
   });
 
   const [subagentListNow, setSubagentListNow] = createSignal(Date.now());
@@ -1736,7 +1745,7 @@ export function App() {
                     const modelText = () => [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
                     const durText = () => formatSubagentDuration(item, subagentListNow());
                     const summaryText = () => item.task_summary || item.trigger_reason || item.brief || "子代理任务";
-                    return (
+                    return (<>
                       <button
                         type="button"
                         class={`subagent-row${item.state === "running" ? " is-running" : ""}${item.state === "failed" ? " is-failed" : ""}`}
@@ -1754,10 +1763,14 @@ export function App() {
                           <Show when={durText()}><span class="subagent-dur mono">{durText()}</span></Show>
                         </div>
                         <div class="subagent-row-brief"><Show when={item.name}>{name => <strong>{name()} · </strong>}</Show>{summaryText()}</div>
+                        <Show when={item.latest_report?.text}>{text => <div class="subagent-row-report"><ReportLine text={text()} /></div>}</Show>
                         <Show when={item.error}><div class="subagent-row-err">{item.error}</div></Show>
                         <Show when={!item.child_session || !item.child_id}><div class="muted subagent-row-legacy">旧记录无独立子会话</div></Show>
                       </button>
-                    );
+                      <Show when={(item.latest_report?.images?.length ?? 0) > 0}>
+                        <div class="subagent-row-images"><ChatImageThumbs name={() => item.name || "子代理汇报"} images={item.latest_report?.images} grid /></div>
+                      </Show>
+                    </>);
                   }}</For>
                 </div>
               </Show>
@@ -1787,6 +1800,9 @@ export function App() {
                 <Show when={data().modelLabel}><span class="subagent-model mono">{data().modelLabel}</span></Show>
                 <Show when={view().loadingMore}><span class="muted">正在补载更早内容…</span></Show>
               </div>
+              <Show when={data().latestReport ?? item()?.latest_report ?? undefined}>{report => (
+                <div class="child-session-report" aria-label="最新汇报"><ReportLine text={report().text} images={report().images} /></div>
+              )}</Show>
               <Show when={!view().loading} fallback={<p class="muted">正在读取…</p>}>
                 <Show when={!view().error} fallback={<p role="alert">{view().error}</p>}>
                   <div class="child-session-view">

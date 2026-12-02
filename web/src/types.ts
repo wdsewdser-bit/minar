@@ -321,6 +321,14 @@ export interface SubagentItem {
   timed_out?: boolean;
   partial?: boolean;
   error?: string;
+  /** 子代理最近一条汇报（服务端从子会话取）/ Latest report of the child, computed by the server. */
+  latest_report?: LatestReport | null;
+}
+
+export interface LatestReport {
+  text: string;
+  images?: unknown[];
+  at_ms?: number;
 }
 
 export interface SessionView {

@@ -1,5 +1,5 @@
 import { compareDecimal } from "./stateCore.ts";
-import type { DurableEvent, SubagentItem } from "./types.ts";
+import type { DurableEvent, LatestReport, SubagentItem } from "./types.ts";
 
 export function restartChildPollOnDispatch(
   event: DurableEvent,
@@ -151,6 +151,7 @@ export function mergeSubagentItems(
       timed_out: typeof card.timed_out === "boolean" ? card.timed_out : existing?.timed_out,
       partial: typeof card.partial === "boolean" ? card.partial : existing?.partial,
       error: asStr(card.error) ?? existing?.error,
+      latest_report: existing?.latest_report,
     };
     if (!byKey.has(mappedKey)) keyOrder.push(mappedKey);
     byKey.set(mappedKey, merged);
@@ -194,6 +195,23 @@ export interface ChildSessionViewData {
   lastSeq: string;
   /** 续用之前的各轮，按时间顺序 / Rounds before the latest resume, oldest first. */
   earlier: ChildSessionViewData[];
+  /** 整个子会话最近一条成功汇报 / Latest completed report across all rounds. */
+  latestReport?: LatestReport;
+}
+
+/** 子会话里最近一条成功的 report（文字与附图）/ The latest completed report in a child session. */
+export function latestChildReport(events: readonly DurableEvent[]): LatestReport | undefined {
+  let best: { seq: string; report: LatestReport } | undefined;
+  for (const e of events) {
+    const d = (e.data ?? {}) as Record<string, unknown>;
+    if (e.type !== "tool.state" || d.name !== "report" || d.state !== "completed") continue;
+    const args = d.arguments && typeof d.arguments === "object" ? (d.arguments as Record<string, unknown>) : {};
+    const text = typeof args.text === "string" ? args.text.trim() : "";
+    if (!text) continue;
+    if (best && compareDecimal(e.seq ?? "0", best.seq) <= 0) continue;
+    best = { seq: e.seq ?? "0", report: { text, images: Array.isArray(d.images) ? d.images : [], at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined } };
+  }
+  return best?.report;
 }
 
 export function buildChildSessionView(events: readonly DurableEvent[]): ChildSessionViewData {
@@ -214,7 +232,7 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
   const views = rounds.map(buildRound);
   for (let i = 1; i < views.length; i++) views[i].modelLabel ??= views[i - 1].modelLabel;
   const latest = views.pop()!;
-  return { ...latest, earlier: views };
+  return { ...latest, earlier: views, latestReport: latestChildReport(sorted) };
 }
 
 function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {

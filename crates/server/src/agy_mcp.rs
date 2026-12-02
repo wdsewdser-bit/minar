@@ -536,7 +536,7 @@ async fn handle_mcp_tool(
         || (req.tool == "session_logs" && readonly != Some(true))
         || readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs))
         || (reg.disable_subagent && req.tool == "subagent")
-        || (reg.is_subagent && req.tool == "report")
+        // 子代理也可调用 report / Subagents may call report as well.
     {
         return (
             StatusCode::BAD_REQUEST,

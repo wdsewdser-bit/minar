@@ -967,8 +967,31 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                 let status = subagent_status(&ev, state, is_active);
                 let last_activity_at_ms = [Some(updated_at_ms), child_activity_at, ev["at_ms"].as_i64(), run_ended_at]
                     .into_iter().flatten().max().unwrap_or(updated_at_ms);
+                // 子代理最近一条成功汇报（文字与附图）/ The child's latest completed report, text and images.
+                let mut latest_report = Value::Null;
+                {
+                    let mut rq = c.prepare_cached(
+                        "SELECT payload_json, at_ms FROM event
+                         WHERE stream_id = ?1 AND type = 'tool.state'
+                           AND json_extract(payload_json,'$.name') = 'report'
+                           AND json_extract(payload_json,'$.state') = 'completed'
+                         ORDER BY seq DESC LIMIT 1",
+                    )?;
+                    let mut rr = rq.query([&child_id])?;
+                    if let Some(row) = rr.next()? {
+                        let raw: String = row.get(0)?;
+                        let at: i64 = row.get(1)?;
+                        if let Ok(p) = serde_json::from_str::<Value>(&raw) {
+                            if let Some(text) = p["arguments"]["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                                let images = p.get("images").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([]));
+                                latest_report = json!({ "text": text, "images": images, "at_ms": at });
+                            }
+                        }
+                    }
+                }
                 out.push(json!({
                     "child_id": child_id,
+                    "latest_report": latest_report,
                     "name": name,
                     "task_summary": task_summary,
                     "status": status,

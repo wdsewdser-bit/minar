@@ -659,13 +659,18 @@ pub fn subagent_tool_schema() -> Value {
 pub fn report_tool_schema() -> Value {
     json!({
         "name": "report",
-        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few to a dozen steps, never every step (tool rationale already conveys per-step intent); skip for short tasks.",
+        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few steps on multi-step work, never every step (tool rationale already conveys per-step intent); skip for one- or two-step tasks. When there is a visible result (screenshot, rendered page, chart, generated image), attach the image files via images so the user sees the latest state.",
         "parameters": {
             "type": "object",
             "properties": {
                 "text": {
                     "type": "string",
                     "description": "1-2 sentences summarizing what was completed/found and what comes next."
+                },
+                "images": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional image files inside the session workspace (png/jpg/webp/gif, each up to 20 MiB) showing the current visible result. They are copied when reported, so later edits to the files do not change what the user sees."
                 }
             },
             "required": ["text"],
@@ -1091,4 +1096,26 @@ mod patch_completeness_tests {
 
 pub fn default_chat_image_preview() -> bool {
     true
+}
+
+#[cfg(test)]
+mod report_surface_tests {
+    use super::*;
+
+    #[test]
+    fn main_and_child_surfaces_expose_report_with_optional_images() {
+        for mode in [ToolSurfaceMode::ClassicTools, ToolSurfaceMode::Compact2] {
+            let mut f = HarnessFeatures::ultra_saver();
+            f.tool_surface_mode = mode;
+            let surface = tool_surface_for_features(&f);
+            let report = surface["tools"].as_array().unwrap().iter().find(|t| t["name"] == "report").expect("main surface has report");
+            assert_eq!(report["parameters"]["properties"]["images"]["type"], "array");
+            assert_eq!(report["parameters"]["required"], json!(["text"]));
+            let desc = report["description"].as_str().unwrap();
+            assert!(desc.contains("images") && !desc.contains("at most") && !desc.contains("最多"), "{desc}");
+        }
+        // 只读桥接面（预取、自动诊断）保持精简，不含 report / Readonly bridge surfaces (prefetch, diagnostics) stay lean.
+        assert!(bridge_tool_definitions(false, false, true, true, true).iter().any(|t| t["name"] == "report"));
+        assert!(!bridge_tool_definitions(true, false, true, true, true).iter().any(|t| t["name"] == "report"));
+    }
 }

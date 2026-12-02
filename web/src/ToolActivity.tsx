@@ -188,8 +188,13 @@ export function reportToolText(tool:Rec):string {
   return "";
 }
 
-export function ReportLine(props:{text:string}){
-  return <p class="flow-report" role="status"><span class="flow-report-dot" aria-hidden="true"/><span>{props.text||"进度汇报"}</span></p>;
+export function reportToolImages(tool:Rec):unknown[]|undefined {
+  return Array.isArray(tool.images)?tool.images:undefined;
+}
+
+/** 进度汇报行；有附图时在下方按网格显示缩略图，点击开灯箱 / Report line with an optional thumbnail grid that opens the lightbox. */
+export function ReportLine(props:{text:string; images?:unknown}){
+  return <div class="flow-report-wrap"><p class="flow-report" role="status"><span class="flow-report-dot" aria-hidden="true"/><span>{props.text||"进度汇报"}</span></p><ChatImageThumbs name={()=>"进度汇报"} images={props.images} grid/></div>;
 }
 
 export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:string)=>Promise<unknown>}){
@@ -284,5 +289,5 @@ export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(call
   // 只有仍在进行的工具需要走表 / Only unfinished tools need the clock.
   const ticking=createMemo(()=>list().some(tool=>(tool.state??"running")==="running"&&!tool.final));
   createEffect(()=>{if(!ticking())return;setNow(Date.now());const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
-  return <section class="tool-activity" aria-label="工具调用"><For each={list()}>{tool=>tool.name==="report"?<ReportLine text={reportToolText(tool)}/>:<ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
+  return <section class="tool-activity" aria-label="工具调用"><For each={list()}>{tool=>tool.name==="report"?<ReportLine text={reportToolText(tool)} images={reportToolImages(tool)}/>:<ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
 }

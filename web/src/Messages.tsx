@@ -441,7 +441,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
                   <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle)} now={now()} /></div>}</Show>
                 </Match>
                 <Match when={seg().kind === "report"}>
-                  <ReportLine text={(seg() as { text: string }).text} />
+                  <ReportLine text={(seg() as { text: string }).text} images={(seg() as { images?: unknown[] }).images} />
                 </Match>
                 <Match when={seg().kind === "group"}>
                   <ToolGroup

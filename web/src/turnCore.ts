@@ -98,7 +98,7 @@ export type GroupChildSegment =
 export type FlowSegment =
   | GroupChildSegment
   | { kind: "text"; key: string; text: string; messageId: string }
-  | { kind: "report"; key: string; callId: string; text: string }
+  | { kind: "report"; key: string; callId: string; text: string; images?: unknown[] }
   | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
   | { kind: "window"; key: string; detail: string };
 
@@ -185,10 +185,11 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
         const existing = reports.get(d.call_id);
         if (existing) {
           if (reportText) existing.text = reportText;
+          if (Array.isArray(d.images)) existing.images = d.images;
           continue;
         }
         seen.add(d.call_id);
-        const seg: Extract<FlowSegment, { kind: "report" }> = { kind: "report", key: e.seq, callId: d.call_id, text: reportText };
+        const seg: Extract<FlowSegment, { kind: "report" }> = { kind: "report", key: e.seq, callId: d.call_id, text: reportText, ...(Array.isArray(d.images) ? { images: d.images } : {}) };
         reports.set(d.call_id, seg);
         out.push(seg);
         continue;

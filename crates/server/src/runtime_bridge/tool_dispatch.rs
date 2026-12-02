@@ -355,12 +355,13 @@ impl SessionToolRunner {
         cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
         if let Some(child) = self.api_child.clone() {
-            let allowed = !matches!(name.as_str(), "subagent" | "report" | "effort")
+            let allowed = !matches!(name.as_str(), "subagent" | "effort")
                 && (is_supported_gateway_tool(&name)
                     || name == "run_code"
+                    || name == "report"
                     || (self.readonly_tool_access.is_none()
                         && harness_tools::mcp::is_mcp_tool_name(&name)))
-                && (self.readonly_tool_access.is_none() || name == "run_code"
+                && (self.readonly_tool_access.is_none() || name == "run_code" || name == "report"
                     || harness_types::features::readonly_tool_allowed(name.strip_prefix("h.").unwrap_or(&name), true));
             if !allowed {
                 return Box::pin(async { ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("subagent tool not allowed") } });
@@ -369,7 +370,9 @@ impl SessionToolRunner {
             return Box::pin(async move {
                 let _active = child.activity.start();
                 let result = future.await;
-                child.tool_finding(&name, &input, &result);
+                if name != "report" {
+                    child.tool_finding(&name, &input, &result);
+                }
                 result
             });
         }
@@ -488,6 +491,8 @@ impl SessionToolRunner {
         let permission_session = self.api_parent_id.clone().unwrap_or_else(|| session_id.clone());
         let self_subagent = self.clone();
         let mcp_host = self.mcp_host.clone();
+        let report_workspace = self.workspace_root.clone();
+        let report_store = self.store.clone();
 
         Box::pin(async move {
             let running_job = crate::agy_mcp::jobs::RUNNING_JOB.try_with(Clone::clone).ok();
@@ -520,7 +525,7 @@ impl SessionToolRunner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
-            if self_subagent.is_subagent && matches!(name.as_str(), "report" | "subagent") {
+            if self_subagent.is_subagent && name == "subagent" {
                 return ToolExecResult {
                     images: Vec::new(),
                     output: format!("subagent tool '{name}' suppressed"),
@@ -535,6 +540,22 @@ impl SessionToolRunner {
                 hot_files: Vec::new(),
                 };
             }
+            // report 附图先校验并复制进 blob；失败时不出汇报行，错误交还模型重试。
+            // Validate and copy report images first; on failure no report row is shown and the model gets the error.
+            let report_images: Vec<Value> = if name == "report" {
+                let published = harness_tools::report_images::parse_report_image_paths(input.get("images"))
+                    .and_then(|paths| harness_tools::report_images::load_report_images(&report_workspace, &report_store, &paths))
+                    .and_then(|images| crate::runtime_bridge::tool_images::publish_report_images(&report_store, &tool_event_session, &images));
+                match published {
+                    Ok(previews) => previews,
+                    Err(error) => {
+                        let msg = format!("{error}\nThe report was not shown. Fix or drop images and call report again.");
+                        return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(msg.as_str()) };
+                    }
+                }
+            } else {
+                Vec::new()
+            };
             let rationale_valid = is_mcp
                 || name == "report"
                 || validate_rationale(rationale_opt.as_deref(), &features).is_ok();
@@ -616,7 +637,8 @@ impl SessionToolRunner {
                         "state": "completed",
                         "name": name,
                         "effect_class": effect_class,
-                        "arguments": { "text": text },
+                        "arguments": { "text": text, "images": input.get("images").cloned().unwrap_or(Value::Null) },
+                        "images": report_images,
                         "output": "ok",
                     }),
                     None,

@@ -52,7 +52,7 @@ function closeLightbox() {
 const baseName = (p: unknown) => (typeof p === "string" ? p.split(/[\\/]/).pop() ?? "" : "");
 
 /** 工具卡摘要行右侧的缩略图；悬停预览，点击开灯箱 / Summary-row thumbnails: hover preview, click opens lightbox. */
-export function ChatImageThumbs(props: {name: () => string; images: unknown}) {
+export function ChatImageThumbs(props: {name: () => string; images: unknown; grid?: boolean}) {
   const id = String(++seq);
   const previews = () => toolPreviews(props.images);
   const keyOf = (i: number) => id + "#" + i;
@@ -71,7 +71,7 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown}) {
   };
   return (
     <Show when={previews().length > 0}>
-      <span class="chat-img-strip" onClick={stopAll}>
+      <span class={props.grid ? "chat-img-strip chat-img-grid" : "chat-img-strip"} onClick={stopAll}>
         <For each={previews()}>
           {(p, i) => (
             <button

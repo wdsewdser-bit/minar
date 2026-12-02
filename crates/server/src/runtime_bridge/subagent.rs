@@ -137,7 +137,7 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
     if let Some(tools) = schema["tools"].as_array_mut() {
         tools.retain(|t| {
             t["name"].as_str().is_some_and(|n| {
-                is_supported_gateway_tool(n) && !matches!(n, "subagent" | "report" | "effort")
+                (n == "report" || is_supported_gateway_tool(n)) && !matches!(n, "subagent" | "effort")
             })
         });
         if !tools.iter().any(|t| t["name"] == "run_code") {
@@ -315,7 +315,7 @@ fn post_seal_ledger_notes(store: &Store, session_id: &str, sealed_at_ms: i64) ->
 }
 
 fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
-    const IDENTITY: &str = "你是子代理，不是主代理。系统提示中的项目背景和账本属于主代理的工作环境，仅供参考。只完成下面这一个任务，不要续做账本里的其他待办，不要写账本、笔记或记忆。完成后返回简明的发现、证据和下一步建议。";
+    const IDENTITY: &str = "你是子代理，不是主代理。系统提示中的项目背景和账本属于主代理的工作环境，仅供参考。只完成下面这一个任务，不要续做账本里的其他待办，不要写账本、笔记或记忆。每隔几步用 report 汇报一次进度（与其他工具在同一批里并发调用，不单独占一个回合）；有可视成果时在 images 里附上工作区内的图片路径。完成后返回简明的发现、证据和下一步建议。";
     if notes.is_empty() {
         format!("[子代理身份声明]
 {IDENTITY}

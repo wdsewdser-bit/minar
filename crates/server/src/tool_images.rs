@@ -105,6 +105,35 @@ TOOL_IMAGE_REJECTED: {error}"
         crate::auth::now_ms(),
     );
 }
+/// report 附图：登记为本会话已认领附件并返回预览载荷（与工具图片同形）。
+/// Report images: register as claimed attachments of the event session and return previews shaped like tool images.
+pub(crate) fn publish_report_images(
+    store: &Store,
+    session: &str,
+    images: &[harness_types::ToolImage],
+) -> Result<Vec<Value>, String> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sid = session.to_owned();
+    let refs = images.to_vec();
+    store
+        .write_with(move |tx, _| {
+            for image in refs {
+                let name = std::path::Path::new(&image.path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "report-image".to_owned());
+                tx.execute("INSERT OR IGNORE INTO attachment(id,session_id,blob_hash,name,media_type,bytes,created_at_ms,claimed) VALUES(?1,?2,?3,?4,?5,?6,?7,1)",(&id(&sid,&image),&sid,&image.blob.blake3,&name,&image.blob.media_type,image.blob.bytes as i64,crate::auth::now_ms()))?;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("REPORT_IMAGE_STORE_FAILED: {e}"))?;
+    Ok(images
+        .iter()
+        .map(|image| json!({"blob":image.blob,"path":image.path,"width":image.width,"height":image.height,"url":format!("/api/sessions/{session}/attachments/{}",id(session,image))}))
+        .collect())
+}
 pub fn mcp_content(
     store: Option<&Store>,
     result: &ToolExecResult,

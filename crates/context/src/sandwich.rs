@@ -313,6 +313,9 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
         })
         .unwrap_or_default();
     sections.push(tool_surface_mode_line(mode_name, &tool_names));
+    if tool_names.contains(&"report") {
+        sections.push("[REPORT_SPEC] 多步任务中每隔几步调用一次 report，用 1-2 句说明已完成什么、下一步做什么；与其他工具在同一批里并发调用，不单独占一个回合。有可视成果（截图、渲染页面、图表、生成的图片）时，在 images 里附上工作区内的图片路径。".to_string());
+    }
 
     // 按 HarnessFeatures 开关注入或裁剪 <note> 与 rationale 规范 / Conditional specs per feature flags.
     if input.features.enable_inline_notes {
@@ -355,6 +358,18 @@ mod bridge_surface_tests {
         let tools = serde_json::json!([{"name":"read"}, {"name":"run_code"}, {"name":"mcp__fixture__inspect"}]);
         apply_bridge_tool_surface(&mut layers, tools.as_array().unwrap());
         assert_eq!(layers[0], "[Layer 1]\n\n工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]\n\n[RATIONALE_SPEC]");
+    }
+
+    #[test]
+    fn layer1_asks_for_periodic_concurrent_reports_with_images_when_report_is_exposed() {
+        let input: SandwichInput = serde_json::from_value(serde_json::json!({
+            "epoch_no": 0, "features": HarnessFeatures::ultra_saver(), "capabilities": RequestCapabilities::native_api(0),
+            "model_window": 200000, "max_output_reserve": 8000, "core_discipline": "", "project_instructions": "", "directory_tree": ""
+        })).unwrap();
+        let with = build_layer1(&input, &serde_json::json!({"mode":"compact_2","tools":[{"name":"run_code"}, {"name":"report"}]}));
+        assert!(with.contains("[REPORT_SPEC]") && with.contains("每隔几步调用一次 report") && with.contains("并发调用") && with.contains("images"), "{with}");
+        let without = build_layer1(&input, &serde_json::json!({"mode":"compact_2","tools":[{"name":"run_code"}]}));
+        assert!(!without.contains("[REPORT_SPEC]"));
     }
 }
 

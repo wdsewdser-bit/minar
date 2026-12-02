@@ -1000,8 +1000,16 @@ async fn subagent_follows_user_config_med_over_stale_db_binding() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subagent_fork_inherits_exact_system_and_tools_and_blocks_child_report_and_subagent() {
+async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_images_but_cannot_nest() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    std::fs::create_dir_all(&ws).unwrap();
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+    ];
+    std::fs::write(ws.join("shot.png"), png).unwrap();
+    std::fs::write(ws.join("notes.txt"), "x").unwrap();
 
     // Parent dispatches subagent in default fork mode (even if tier=high is passed, fork must use parent's low model)
     provider.push_low(tool_call_events(
@@ -1009,12 +1017,18 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_blocks_child_report_a
         "subagent",
         json!({ "background": false, "brief": "check repo layout", "tier": "high", "allow_write": false }),
     ));
-    // Child attempts to call report and subagent (both must be suppressed/blocked; report must NOT enter parent tool.state)
+    // 子代理现在可以 report（含附图），但仍不能嵌套 subagent；汇报只进子会话，不进父会话 tool.state。
+    // Children may now report (with images) but still cannot nest subagents; reports stay in the child stream.
     provider.push_low(vec![
         ModelEvent::ToolCall {
             call_id: CallId::new("child-rep-1"),
             name: "report".into(),
-            input: json!({ "text": "CHILD_SECRET_REPORT" }),
+            input: json!({ "text": "CHILD_SECRET_REPORT", "images": ["shot.png"] }),
+        },
+        ModelEvent::ToolCall {
+            call_id: CallId::new("child-rep-bad"),
+            name: "report".into(),
+            input: json!({ "text": "BAD_REPORT", "images": ["notes.txt"] }),
         },
         ModelEvent::ToolCall {
             call_id: CallId::new("child-sub-1"),
@@ -1064,6 +1078,23 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_blocks_child_report_a
         .filter(|e| e["name"] == "report")
         .collect();
     assert!(parent_reports.is_empty(), "child report must not leak into parent tool.state: {parent_reports:?}");
+
+    let child = started[0]["child_id"].as_str().unwrap().to_owned();
+    let child_reports: Vec<_> = f.events(&child, "tool.state").into_iter().filter(|e| e["name"] == "report").collect();
+    let done: Vec<_> = child_reports.iter().filter(|e| e["state"] == "completed").collect();
+    assert_eq!(done.len(), 1, "only the valid report completes: {child_reports:?}");
+    assert_eq!(done[0]["arguments"]["text"], "CHILD_SECRET_REPORT");
+    let image = &done[0]["images"][0];
+    assert!(image["url"].as_str().unwrap().starts_with(&format!("/api/sessions/{child}/attachments/")), "{image}");
+    assert_eq!((image["width"].as_u64(), image["height"].as_u64()), (Some(1), Some(1)));
+    let hash = image["blob"]["blake3"].as_str().unwrap().to_owned();
+    std::fs::write(ws.join("shot.png"), b"overwritten").unwrap();
+    assert_eq!(f.service.store.get_blob(&hash).unwrap().unwrap(), png, "report shows the copied bytes");
+    assert!(!child_reports.iter().any(|e| e["call_id"] == "child-rep-bad" && e["state"] == "completed"));
+    let child_req_json = serde_json::to_string(&child_req.tools_schema).unwrap();
+    assert!(child_req_json.contains("\"report\""), "fork child inherits report");
+    let system = serde_json::to_string(&parent_req.system_layers).unwrap();
+    assert!(system.contains("REPORT_SPEC"), "main session prompt asks for periodic reports");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1257,10 +1288,13 @@ async fn api_child_provider_failure_returns_partial_and_child_lifecycle_is_priva
     assert_eq!(snapshot.features.tool_surface_mode, harness_types::ToolSurfaceMode::ClassicTools);
     let runner = f.service.sessions.lock().unwrap()[&child].session_tool_runner.clone();
     assert_eq!(runner.readonly_tool_access, Some(true));
-    for name in ["report", "subagent", "write"] {
+    for name in ["subagent", "write"] {
         let denied = runner.execute_in_turn(&RunId::new("test"), CallId::new(name), name.into(), json!({}), CancellationToken::new()).await;
         assert!(denied.is_error, "{name} must remain blocked after rebuild");
     }
+    // report 不写工作区，只读子代理也可汇报 / Readonly children may report: it never writes the workspace.
+    let reported = runner.execute_in_turn(&RunId::new("test"), CallId::new("report"), "report".into(), json!({"text":"进度"}), CancellationToken::new()).await;
+    assert!(!reported.is_error, "{}", reported.output);
     f.service.session_delete(&f.admin, command("delete-parent-and-child", json!({"session_id":sid}))).await.unwrap();
     assert!(f.service.session_get(json!({"session_id":child})).is_err());
     assert!(!f.service.sessions.lock().unwrap().contains_key(&child));
@@ -1695,13 +1729,15 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
     for expected in ["read", "write", "edit", "glob", "grep", "bash", "browser", "verify_targets", "patch_proof", "run_code", "mcp__custom__ping"] {
         assert!(writable_names.contains(&expected), "missing {expected} in {writable_names:?}");
     }
-    for forbidden in ["subagent", "report", "effort", "history"] {
+    assert!(writable_names.contains(&"report"), "subagents may report: {writable_names:?}");
+    for forbidden in ["subagent", "effort", "history"] {
         assert!(!writable_names.contains(&forbidden), "unexpected {forbidden} in {writable_names:?}");
     }
     let api_writable = super::subagent::api::ChildSettings { readonly: false, max_rollovers: 2 }.schema_with_mcp(&feat, &ext);
     let api_names: Vec<&str> = api_writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(api_names.contains(&"run_code"));
     assert!(api_names.contains(&"mcp__custom__ping"));
+    assert!(api_names.contains(&"report"), "API children may report: {api_names:?}");
 
     let f = Fixture::new();
     let ws = f._dir.path().join("data/workspaces/isolated");
