@@ -1460,6 +1460,97 @@ async fn replay_features(ws: &mut Ws, features: &[&str]) {
     }
 }
 
+#[tokio::test]
+async fn websocket_read_reply_arrives_before_replay_synced() {
+    let f = Fixture::new();
+    let rows = 4 * harness_server::replay::PAGE_ROWS;
+    history(&f, "s-a", rows, 1024);
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    ws.feed(Message::text(json!({"jsonrpc":"2.0","id":"sub","method":"event.subscribe",
+        "params":{"session_ids":["s-a"],"include_global":false,"mode":"baseline"}}).to_string())).await.unwrap();
+    ws.send(Message::text(json!({"jsonrpc":"2.0","id":"list","method":"device.list",
+        "params":{}}).to_string())).await.unwrap();
+
+    let accepted = recv(&mut ws).await;
+    assert_eq!(accepted["id"], "sub");
+    let key = accepted["result"]["subscription_key"].as_str().unwrap();
+    let mut chunks = 0;
+    let mut replied = false;
+    loop {
+        let frame = recv(&mut ws).await;
+        match frame["method"].as_str() {
+            Some("subscription.snapshot") => {
+                assert_eq!(frame["params"]["subscription_key"], key);
+                chunks += 1;
+            }
+            Some("subscription.synced") => {
+                assert_eq!(frame["params"]["subscription_key"], key);
+                assert!(chunks > 1, "expected a multi-page replay");
+                assert!(replied, "device.list reply must arrive before subscription.synced");
+                break;
+            }
+            _ => {
+                assert_eq!(frame["id"], "list", "{frame}");
+                assert!(frame["result"]["items"].is_array(), "{frame}");
+                assert!(!replied);
+                replied = true;
+            }
+        }
+    }
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn websocket_resubscribe_replaces_pending_replay() {
+    let f = Fixture::new();
+    history(&f, "s-a", 4 * harness_server::replay::PAGE_ROWS, 1024);
+    history(&f, "s-b", 2 * harness_server::replay::PAGE_ROWS, 1024);
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    ws.feed(Message::text(json!({"jsonrpc":"2.0","id":"first","method":"event.subscribe",
+        "params":{"session_ids":["s-a"],"include_global":false,"mode":"baseline"}}).to_string())).await.unwrap();
+    ws.send(Message::text(json!({"jsonrpc":"2.0","id":"second","method":"event.subscribe",
+        "params":{"session_ids":["s-b"],"include_global":false,"mode":"baseline"}}).to_string())).await.unwrap();
+
+    let first = recv(&mut ws).await;
+    assert_eq!(first["id"], "first");
+    let first_key = first["result"]["subscription_key"].as_str().unwrap();
+    let first_page = recv(&mut ws).await;
+    assert_eq!(first_page["method"], "subscription.snapshot");
+    assert_eq!(first_page["params"]["subscription_key"], first_key);
+    assert_eq!(first_page["params"]["complete"], false);
+    let second_key = loop {
+        let frame = recv(&mut ws).await;
+        if frame["id"] == "second" {
+            break frame["result"]["subscription_key"].as_str().unwrap().to_owned();
+        }
+        assert_eq!(frame["method"], "subscription.snapshot", "first replay must not sync before replacement: {frame}");
+        assert_eq!(frame["params"]["subscription_key"], first_key);
+    };
+    assert_ne!(second_key, first_key);
+    let mut chunks = 0;
+    loop {
+        let frame = recv(&mut ws).await;
+        assert_eq!(frame["params"]["subscription_key"], second_key, "old subscription frame after replacement: {frame}");
+        match frame["method"].as_str() {
+            Some("subscription.snapshot") => chunks += 1,
+            Some("subscription.synced") => {
+                assert!(chunks > 1, "expected a multi-page replacement replay");
+                break;
+            }
+            _ => panic!("unexpected replay frame: {frame}"),
+        }
+    }
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
+}
+
 async fn baseline_until_synced(ws: &mut Ws) -> (Vec<Value>, Option<String>, usize) {
     let mut events = Vec::new();
     let mut earlier = None;
@@ -2838,11 +2929,19 @@ async fn websocket_request_burst_during_replay_is_backpressured_without_reset() 
     for i in 0..128 {
         ws.send(Message::text(json!({"jsonrpc":"2.0","id":i.to_string(),"method":"device.list"}).to_string())).await.unwrap();
     }
-    while recv(&mut ws).await["method"] != "subscription.synced" {}
-    for i in 0..128 {
-        let reply = recv(&mut ws).await;
-        assert_eq!(reply["id"], i.to_string());
-        assert!(reply["result"].is_object());
+    let mut synced = false;
+    let mut replies = 0;
+    while !synced || replies < 128 {
+        let frame = recv(&mut ws).await;
+        match frame["method"].as_str() {
+            Some("subscription.synced") => synced = true,
+            Some("subscription.snapshot") => {},
+            _ => {
+                assert_eq!(frame["id"], replies.to_string(), "{frame}");
+                assert!(frame["result"].is_object(), "{frame}");
+                replies += 1;
+            }
+        }
     }
     ws.close(None).await.unwrap();
     drop(ws);

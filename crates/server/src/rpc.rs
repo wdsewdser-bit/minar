@@ -22,8 +22,8 @@ use futures_util::{
     SinkExt, StreamExt,
 };
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -119,6 +119,7 @@ fn response(id: Value, result: Result<Value>) -> Value {
 // Bound each send (axum does not expose partial write progress), while keeping a
 // terminal Close best-effort and letting revocation interrupt an ordinary send.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_millis(500);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const BASELINE_GZIP_V1: &str = "baseline_gzip_v1";
 const GZIP_THRESHOLD_BYTES: usize = 2048;
@@ -208,7 +209,7 @@ impl Connection<'_> {
         }
     }
 
-    async fn close(&mut self, reason: CloseReason) {
+    async fn close(&mut self, reason: CloseReason, frames_received: u64) {
         if let CloseReason::SubscriptionPollError { error, through } = &reason {
             eprintln!(
                 "WebSocket subscription poll failed: device_id={:?} through={through} code={} error={}",
@@ -220,6 +221,9 @@ impl Connection<'_> {
         } else {
             reason
         };
+        if matches!(reason, CloseReason::InitTimeout) {
+            eprintln!("WebSocket init timeout: device_id={:?} frames_received={frames_received}", self.device.id);
+        }
         eprintln!(
             "WebSocket close: reason={} device_id={:?} sent_bytes={}",
             reason.label(),
@@ -263,6 +267,17 @@ fn parse(text: &str) -> Result<(String, String, Value)> {
     }
     Ok((id.to_owned(), method.to_owned(), params))
 }
+fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instant, started_at: Instant) {
+    let run = started_at.elapsed();
+    let queued = started_at.duration_since(received_at);
+    if queued + run >= SLOW_REQUEST_THRESHOLD {
+        eprintln!(
+            "RPC slow: method={} id={} queued_ms={} run_ms={} device_id={:?}",
+            method.escape_debug(), id.escape_debug(), queued.as_millis(), run.as_millis(), device.id,
+        );
+    }
+}
+
 async fn run(socket: WebSocket, server: Server, device: Device) {
     let (sink, source) = socket.split();
     let mut conn = Connection {
@@ -273,9 +288,10 @@ async fn run(socket: WebSocket, server: Server, device: Device) {
         gzip: false,
     };
     let initialized = AtomicBool::new(false);
+    let frames_received = AtomicU64::new(0);
     let (incoming, mut requests) = mpsc::channel(64);
     let (outgoing, mut interrupts) = mpsc::channel(8);
-    let receive = receive_requests(source, &server, &device, &initialized, incoming, outgoing);
+    let receive = receive_requests(source, &server, &device, &initialized, &frames_received, incoming, outgoing);
     let result = {
         let serve = serve(&mut conn, &server, &initialized, &mut requests, &mut interrupts);
         tokio::pin!(receive, serve);
@@ -288,18 +304,20 @@ async fn run(socket: WebSocket, server: Server, device: Device) {
         }
     };
     if let Err(reason) = result {
-        conn.close(reason).await;
+        conn.close(reason, frames_received.load(Ordering::Relaxed)).await;
     }
 }
 
 // Read independently of the writer so replay/backpressure cannot delay an
-// authorized stop. Ordinary RPCs still dispatch in wire order.
+// authorized stop. Ordinary RPCs dispatch serially in wire order and can
+// interleave with replay pages.
 async fn receive_requests(
     mut source: SplitStream<WebSocket>,
     server: &Server,
     device: &Device,
     initialized: &AtomicBool,
-    incoming: mpsc::Sender<Message>,
+    frames_received: &AtomicU64,
+    incoming: mpsc::Sender<(Message, Instant)>,
     outgoing: mpsc::Sender<Value>,
 ) -> std::result::Result<(), CloseReason> {
     let mut stops = FuturesUnordered::new();
@@ -317,6 +335,8 @@ async fn receive_requests(
                     Message::Ping(_) | Message::Pong(_) => continue,
                     _ => {}
                 }
+                let received_at = Instant::now();
+                frames_received.fetch_add(1, Ordering::Relaxed);
                 if let Message::Text(text) = &frame {
                     if initialized.load(Ordering::Acquire) {
                         if let Ok((id, method, params)) = parse(text) {
@@ -325,7 +345,10 @@ async fn receive_requests(
                                     return Err(CloseReason::Unauthenticated);
                                 }
                                 stops.push(async move {
-                                    response(json!(id), dispatch(server, device, &method, params).await)
+                                    let started_at = Instant::now();
+                                    let result = dispatch(server, device, &method, params).await;
+                                    log_slow_request(&method, &id, device, received_at, started_at);
+                                    response(json!(id), result)
                                 });
                                 continue;
                             }
@@ -334,7 +357,7 @@ async fn receive_requests(
                 }
                 // Apply backpressure to the peer, never reset an otherwise
                 // healthy socket because the bounded request queue is full.
-                if incoming.send(frame).await.is_err() { return Ok(()); }
+                if incoming.send((frame, received_at)).await.is_err() { return Ok(()); }
             }
         }
     }
@@ -344,7 +367,7 @@ async fn serve(
     conn: &mut Connection<'_>,
     server: &Server,
     ready: &AtomicBool,
-    requests: &mut mpsc::Receiver<Message>,
+    requests: &mut mpsc::Receiver<(Message, Instant)>,
     interrupts: &mut mpsc::Receiver<Value>,
 ) -> std::result::Result<(), CloseReason> {
     let device = conn.device;
@@ -412,9 +435,9 @@ async fn serve(
                 normal = None;
                 conn.send(reply).await?;
             }
-            message = requests.recv(), if normal.is_none() && !subscription.as_ref().is_some_and(Subscription::replay_pending) => {
-                let text = match message {
-                    Some(Message::Text(t)) => t,
+            message = requests.recv(), if normal.is_none() => {
+                let (text, received_at) = match message {
+                    Some((Message::Text(t), received_at)) => (t, received_at),
                     None => return Ok(()),
                     _ => return Err(CloseReason::Protocol),
                 };
@@ -428,6 +451,7 @@ async fn serve(
                 if server.auth.current(device, auth::now_ms()).is_err() {
                     return Err(CloseReason::Unauthenticated);
                 }
+                let started_at = Instant::now();
                 let result=if !initialized {
                     if method!="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}else if params.as_object().is_some_and(|p|p.keys().any(|k|!matches!(k.as_str(),"client"|"protocol"|"features"|"client_instance_id"))) {Err(Error::invalid())}else{
                         match serde_json::from_value::<InitializeParams>(params.clone()) {
@@ -465,6 +489,7 @@ async fn serve(
                     })();
                     match replay {
                         Ok(replay) => {
+                            log_slow_request(&method, &id, device, received_at, started_at);
                             conn.send(response(json!(id), Ok(replay.acceptance))).await?;
                             drain = !replay.notifications.is_empty() && replay.subscription.replay_pending();
                             for message in replay.notifications {
@@ -477,10 +502,14 @@ async fn serve(
                     }
                 } else {
                     normal = Some(Box::pin(async move {
-                        response(json!(id), dispatch(server, device, &method, params).await)
+                        let started_at = Instant::now();
+                        let result = dispatch(server, device, &method, params).await;
+                        log_slow_request(&method, &id, device, received_at, started_at);
+                        response(json!(id), result)
                     }));
                     continue;
                 };
+                log_slow_request(&method, &id, device, received_at, started_at);
                 if initialized { ready.store(true, Ordering::Release); }
                 conn.send(response(json!(id), result)).await?;
             }
