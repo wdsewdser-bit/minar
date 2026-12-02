@@ -56,3 +56,47 @@ export function isChoiceOverrideActive(
   if (!override) return false;
   return compareSeq(sessionLastSeq, override.seq) < 0;
 }
+
+/**
+ * 账本的自动读取：同一条连接上读失败过的会话不再自动重读，否则忙碌标志一复位就会再发一次，
+ * 不停循环并刷出一串重复提示。换会话、重连或手动刷新后照常读取。
+ * Automatic ledger load: a session whose read failed on this connection is not re-read on its own,
+ * or the request would repeat forever with a stream of identical notices. Another session, a
+ * reconnect or a manual refresh reads again.
+ */
+export function towerAutoLoad(input:{open:boolean;ready:boolean;sessionId?:string;loadedSessionId?:string;failed?:{sessionId:string;connection:unknown};connection:unknown}):boolean{
+ if(!input.open||!input.ready||!input.sessionId||input.loadedSessionId===input.sessionId)return false;
+ return !(input.failed&&input.failed.sessionId===input.sessionId&&input.failed.connection===input.connection);
+}
+/** session.revert 的回包里与文件恢复有关的部分 / The file-restore part of a session.revert reply. */
+export interface RevertReply {file_report?:{restored_paths?:string[];conflicts?:Array<{path_display?:string}>;unrestored_paths?:string[];partial_io_error?:string|null;all_restored?:boolean}|null;rejection?:{reason?:string;message?:string}|null}
+/**
+ * 回退的实际结果。RPC 成功不等于回退完成：文件被别处改过时服务端跳过它们（上下文仍会回退），
+ * 中途 I/O 出错时停下且不回退上下文。
+ * What a revert actually did. A successful RPC is not a finished revert: externally modified files
+ * are skipped (the context still reverts), and an I/O error stops the restore and leaves the context.
+ */
+export function revertOutcome(mode:RevertMode,reply:RevertReply|null|undefined):{complete:boolean;contextReverted:boolean;message:string}{
+ const label={context_only:"仅上下文",files_only:"仅文件",both:"上下文和文件"}[mode],touchesContext=mode!=="files_only";
+ const report=reply?.file_report??undefined,conflicts=report?.conflicts??[],unrestored=report?.unrestored_paths??[],restored=report?.restored_paths?.length??0,ioError=report?.partial_io_error||"";
+ if(ioError)return {complete:false,contextReverted:false,message:"回退没有完成：恢复文件时出错后停止（"+ioError+"）。已恢复 "+restored+" 个文件，"+unrestored.length+" 个未处理"+(touchesContext?"；对话上下文未回退":"")+"。"};
+ if(conflicts.length){
+  const names=conflicts.slice(0,3).map(c=>c.path_display||"未知路径").join("、")+(conflicts.length>3?" 等":"");
+  return {complete:false,contextReverted:touchesContext,message:"回退只完成了一部分："+conflicts.length+" 个文件在那之后被别处改过，没有覆盖（"+names+"）；已恢复 "+restored+" 个文件"+(unrestored.length?"，另有 "+unrestored.length+" 个未处理":"")+(touchesContext?"；对话上下文已回退":"")+"。"};
+ }
+ if(report&&(unrestored.length||report.all_restored===false))return {complete:false,contextReverted:touchesContext,message:"回退只完成了一部分：已恢复 "+restored+" 个文件，"+unrestored.length+" 个未处理"+(touchesContext?"；对话上下文已回退":"")+"。"};
+ if(reply?.rejection)return {complete:false,contextReverted:false,message:"回退被拒绝："+(reply.rejection.reason??reply.rejection.message??"服务端没有说明原因")};
+ return {complete:true,contextReverted:touchesContext,message:"回退已完成："+label+(report?"，已恢复 "+restored+" 个文件":"")};
+}
+/**
+ * 复制一条消息。正文只加载了预览时先取全文；取到了但写剪贴板失败（等回包后浏览器不再认这次点击）
+ * 就请用户再点一次，那时全文已在本地，复制是同步的。
+ * Copy a message. A deferred body is loaded first; if the clipboard then refuses (the click is no
+ * longer a user gesture after the round trip) ask for one more click, which copies synchronously.
+ */
+export async function copyMessageText(input:{deferred:()=>boolean;text:()=>string;loadFull:()=>Promise<unknown>|void;write:(text:string)=>Promise<boolean>}):Promise<string>{
+ if(!input.deferred())return await input.write(input.text())?"已复制到剪贴板":"复制失败：浏览器未授予剪贴板权限";
+ try{await input.loadFull();}catch{/* 按仍未加载处理 / Treated as still deferred below. */}
+ if(input.deferred())return "复制失败：完整正文没有读到，请稍后重试";
+ return await input.write(input.text())?"已复制完整正文到剪贴板":"完整正文已加载，请再点一次“复制”";
+}

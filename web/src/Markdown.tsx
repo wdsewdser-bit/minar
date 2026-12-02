@@ -17,8 +17,8 @@ function inline(text:string,depth=0):JSX.Element {
   at=n+token.length;
  }pieces.push(text.slice(at));return pieces;
 }
-type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;lang?:string;items?:string[];level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
-const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/,QUOTE=/^ {0,3}>\s?/;
+type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;lang?:string;items?:string[];depths?:number[];orders?:boolean[];level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
+const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/,QUOTE=/^ {0,3}>\s?/,FENCE=/^\s*(\x60{3,})(.*)$/,LIST=/^(\s*)(?:([-+*])|([0-9]+)[.)])\s+(.+)$/;
 // 行内代码里的竖线和转义竖线不分列 / Pipes inside code spans or escaped pipes do not split cells.
 const cells=(line:string)=>{const parts=line.trim().match(/(?:\\\||\x60[^\x60]*\x60|[^|])+|\|/g)??[];const out:string[]=[""];for(const p of parts){if(p==="|")out.push("");else out[out.length-1]+=p;}const t=line.trim();if(t.startsWith("|"))out.shift();if(t.endsWith("|")&&!t.endsWith("\\|"))out.pop();return out.map(c=>c.trim().replace(/\\\|/g,"|"));};
 const isRule=(line:string)=>line.includes("|")&&cells(line).length>0&&cells(line).every(c=>/^:?-+:?$/.test(c));
@@ -27,13 +27,28 @@ function blocks(source:string):Block[]{
  const lines=source.replace(/\r\n?/g,"\n").split("\n"),out:Block[]=[];let n=0;
  while(n<lines.length){
   if(!lines[n].trim()){n++;continue;}
-  if(/^\s*\x60{3}/.test(lines[n])){const lang=fenceLanguage(lines[n].replace(/^\s*\x60{3,}/,""));n++;const code:string[]=[];while(n<lines.length&&!/^\s*\x60{3}/.test(lines[n]))code.push(lines[n++]);if(n<lines.length)n++;out.push({kind:"code",text:code.join("\n"),lang});continue;}
+  const fence=lines[n].match(FENCE);
+  // 闭围栏只含反引号，且不短于开围栏：四个反引号里可以放三个反引号的示例 / A closing fence is bare and at least as long as its opener.
+  if(fence){const size=fence[1].length,lang=fenceLanguage(fence[2]);n++;const code:string[]=[];while(n<lines.length){const close=lines[n].match(/^\s*(\x60{3,})\s*$/);if(close&&close[1].length>=size)break;code.push(lines[n++]);}if(n<lines.length)n++;out.push({kind:"code",text:code.join("\n"),lang});continue;}
   const heading=lines[n].match(HEADING);if(heading){out.push({kind:"heading",level:heading[1].length,text:heading[2]});n++;continue;}
   if(RULE.test(lines[n])){out.push({kind:"hr"});n++;continue;}
   if(QUOTE.test(lines[n])){const quote:string[]=[];while(n<lines.length&&QUOTE.test(lines[n]))quote.push(lines[n++].replace(QUOTE,""));out.push({kind:"quote",text:quote.join("\n")});continue;}
   if(isTable(lines,n)){const head=cells(lines[n]),align=cells(lines[n+1]).map(c=>c.endsWith(":")?(c.startsWith(":")?"center":"right"):undefined),rows:string[][]=[];n+=2;while(n<lines.length&&lines[n].trim()&&lines[n].includes("|")){const row=cells(lines[n++]);rows.push(head.map((_,i)=>row[i]??""));}out.push({kind:"table",head,align,rows});continue;}
-  const list=lines[n].match(/^\s*(?:([-+*])|([0-9]+)[.)])\s+(.+)$/);
-  if(list){const ordered=!!list[2],items:string[]=[];while(n<lines.length){const m=lines[n].match(/^\s*(?:([-+*])|([0-9]+)[.)])\s+(.+)$/);if(!m||!!m[2]!==ordered)break;items.push(m[3]);n++;}out.push({kind:ordered?"ol":"ul",items});continue;}
+  const list=lines[n].match(LIST);
+  if(list){
+   // 条目保持扁平字符串（流式复用按 === 比较），层级另存在 depths；只有顶层类型变了才断开列表。
+   // Items stay flat strings (stream reuse compares with ===) and nesting lives in depths; only a top-level type change ends the list.
+   const ordered=!!list[3],items:string[]=[],depths:number[]=[],orders:boolean[]=[];let stack:number[]=[];
+   while(n<lines.length){
+    const m=lines[n].match(LIST);if(!m)break;
+    const indent=m[1].replace(/\t/g,"    ").length,next=stack.slice();
+    while(next.length>1&&indent<next[next.length-1])next.pop();
+    if(!next.length||indent>=next[next.length-1]+2)next.push(indent);else if(next.length===1)next[0]=Math.min(next[0],indent);
+    const depth=next.length-1;if(depth===0&&!!m[3]!==ordered)break;
+    stack=next;items.push(m[4]);depths.push(depth);orders.push(!!m[3]);n++;
+   }
+   out.push(depths.some(d=>d>0)?{kind:ordered?"ol":"ul",items,depths,orders}:{kind:ordered?"ol":"ul",items});continue;
+  }
   const paragraph:string[]=[lines[n++]];while(n<lines.length&&lines[n].trim()&&!/^\s*(\x60{3}|[-+*]\s|[0-9]+[.)]\s)/.test(lines[n])&&!HEADING.test(lines[n])&&!RULE.test(lines[n])&&!QUOTE.test(lines[n])&&!isTable(lines,n))paragraph.push(lines[n++]);out.push({kind:"paragraph",text:paragraph.join("\n")});
  }return out;
 }
@@ -52,11 +67,25 @@ function CodeBlock(props:{block:Block}){
  const copy=async()=>{const ok=await copyText(props.block.text??"");setCopied(ok?"ok":"failed");clearTimeout(timer);timer=setTimeout(()=>setCopied(""),1600);};
  return <div class="md-code"><div class="md-code-head"><span class="md-code-lang">{props.block.lang||"代码"}</span><button type="button" class="md-code-copy" aria-live="polite" onClick={()=>void copy()}>{copied()==="ok"?"已复制":copied()==="failed"?"复制失败":"复制"}</button></div><pre><code>{highlight(props.block.text??"",props.block.lang).map(token=>token.kind?<span class={`tk-${token.kind}`}>{token.text}</span>:token.text)}</code></pre></div>;
 }
+type ListNode={text:string;ordered:boolean;children:ListNode[]};
+/** 把扁平条目按 depths 还原成树；depths 每次最多加深一层 / Rebuild the tree from flat items; depths deepen one level at a time. */
+function listTree(block:Block):ListNode[]{
+ const root:ListNode[]=[],levels:ListNode[][]=[root];
+ (block.items??[]).forEach((text,i)=>{
+  const depth=Math.min(block.depths?.[i]??0,levels.length-1),node:ListNode={text,ordered:block.orders?.[i]??false,children:[]};
+  levels.length=depth+1;levels[depth].push(node);levels.push(node.children);
+ });
+ return root;
+}
+function nestedList(nodes:ListNode[],ordered:boolean):JSX.Element{
+ const body=()=><For each={nodes}>{node=><li>{inline(node.text)}{node.children.length?nestedList(node.children,node.children[0].ordered):null}</li>}</For>;
+ return ordered?<ol>{body()}</ol>:<ul>{body()}</ul>;
+}
 function render(block:Block):JSX.Element{
  switch(block.kind){
   case "code":return <CodeBlock block={block}/>;
-  case "ul":return <ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>;
-  case "ol":return <ol><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
+  case "ul":return block.depths?nestedList(listTree(block),false):<ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>;
+  case "ol":return block.depths?nestedList(listTree(block),true):<ol><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
   case "heading":return <div class={`md-h md-h${block.level}`} role="heading" aria-level={block.level}>{inline(block.text??"")}</div>;
   case "hr":return <hr/>;
   case "quote":return <blockquote><Markdown text={block.text??""}/></blockquote>;
@@ -65,7 +94,7 @@ function render(block:Block):JSX.Element{
  }
 }
 const sameList=(a?:readonly unknown[],b?:readonly unknown[])=>a===b||(!!a&&!!b&&a.length===b.length&&a.every((v,i)=>v===b[i]));
-const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.lang===b.lang&&a.level===b.level&&sameList(a.items,b.items)&&sameList(a.head,b.head)&&sameList(a.align,b.align)
+const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.lang===b.lang&&a.level===b.level&&sameList(a.items,b.items)&&sameList(a.depths,b.depths)&&sameList(a.orders,b.orders)&&sameList(a.head,b.head)&&sameList(a.align,b.align)
  &&(a.rows===b.rows||(!!a.rows&&!!b.rows&&a.rows.length===b.rows.length&&a.rows.every((row,i)=>sameList(row,b.rows![i]))));
 /**
  * 同一位置内容没变的块沿用上一次的对象，<For> 就保留它的节点；流式追加时只重建变化的尾块。

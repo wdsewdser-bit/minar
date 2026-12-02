@@ -3,6 +3,7 @@ import {MessageAttachments} from "./AttachmentPicker.tsx";
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
+import { copyMessageText } from "./interactionCore.ts";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
@@ -37,7 +38,7 @@ export interface MessageListProps {
   onConfigure: () => void;
   onPin: (messageId: string, pinned: boolean) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
-  onLoadFull: (msg: TimelineMessage) => void;
+  onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
   onSkipPrefetch: (sessionId: string, callId: string) => Promise<unknown>;
   onFeedback: (text: string) => void;
 }
@@ -557,7 +558,7 @@ function MessageItem(props: {
   unsupported: (method: string) => boolean;
   onPin: (messageId: string, pinned: boolean) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
-  onLoadFull: (msg: TimelineMessage) => void;
+  onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
   onFeedback: (text: string) => void;
 }) {
   const m = () => props.msg;
@@ -565,7 +566,8 @@ function MessageItem(props: {
   const isUser = () => m().role === "user";
   const failed = () => m().status === "failed" || m().status === "uncertain";
   const copy = async () => {
-    props.onFeedback(await copyText(m().text) ? "已复制到剪贴板" : "复制失败：浏览器未授予剪贴板权限");
+    if (m().contentDeferred) props.onFeedback("正在读取完整正文…");
+    props.onFeedback(await copyMessageText({ deferred: () => !!m().contentDeferred, text: () => m().text, loadFull: () => props.onLoadFull(m()), write: copyText }));
   };
   const revertReason = () =>
     props.unsupported("session.revert") ? "当前服务不支持回退" : props.running ? "回合运行中，请先停止" : "";
@@ -625,7 +627,7 @@ function MessageItem(props: {
         </Show>
       </Show>
       <Show when={m().contentDeferred}>
-        <button type="button" class="btn-link" onClick={() => props.onLoadFull(m())}>加载完整正文</button>
+        <button type="button" class="btn-link" onClick={() => void props.onLoadFull(m())}>加载完整正文</button>
       </Show>
       <Show when={props.turnUsage || props.turnQuota}><TurnUsageLine usage={props.turnUsage} quota={props.turnQuota} /></Show>
       <div class="msg-actions" hidden={m().role === "tool"}>

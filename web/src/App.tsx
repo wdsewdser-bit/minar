@@ -5,7 +5,7 @@ import { selectContextUsage } from "./turnCore.ts";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
-import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, isChoiceOverrideActive, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert } from "./interactionCore.ts";
+import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, isChoiceOverrideActive, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
@@ -42,9 +42,13 @@ import {
   restartChildPollOnDispatch,
   hasRunningSubagent,
   SubagentRefreshGate,
+  childViewOpening,
+  childViewLoadFailed,
+  type ChildViewState,
 } from "./subagentCore.ts";
 import {
   HarnessRpcClient,
+  SESSION_DIRECTORY_LIMIT,
   RpcError,
   RpcUnconfirmedError,
   type ComposerSendParams,
@@ -140,7 +144,7 @@ export function App() {
     // Refs can be assigned before Solid inserts this subtree into the document.
     if (container && content) onCleanup(followTimeline(container, content));
   });
-  const [childView, setChildView] = createSignal<{ id: string; parentId?: string; loading: boolean; loadingMore?: boolean; events: DurableEvent[]; error?: string }>();
+  const [childView, setChildView] = createSignal<ChildViewState>();
   const [stoppingChild, setStoppingChild] = createSignal<string>();
   const [subagentsBySession, setSubagentsBySession] = createSignal<Record<string, SubagentItem[]>>({});
   const [subagentCountsBySession, setSubagentCountsBySession] = createSignal<Record<string, number>>({});
@@ -186,6 +190,7 @@ export function App() {
   const [renaming, setRenaming] = createSignal(false);
   const [tower, setTower] = createSignal<TowerSnapshot | null>(null);
   const [towerBusy, setTowerBusy] = createSignal(false);
+  const [revertProblem, setRevertProblem] = createSignal("");
   const [submittingPermissions, setSubmittingPermissions] = createSignal<Record<string, boolean>>({});
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
@@ -379,7 +384,7 @@ export function App() {
   async function refreshSessionDirectory(incremental = false): Promise<boolean> {
     const connection = client.initResult;
     const res = await safeRpc(() => client.call<SessionDirectory>("session.list",
-      incremental && directoryGseq !== undefined ? { after_gseq: directoryGseq } : {}));
+      incremental && directoryGseq !== undefined ? { after_gseq: directoryGseq, limit: SESSION_DIRECTORY_LIMIT } : { limit: SESSION_DIRECTORY_LIMIT }));
     if (!res.ok || connection !== client.initResult) return false;
     applyDirectory(res.value);
     return true;
@@ -982,7 +987,7 @@ export function App() {
   async function openChildSession(id: string, parentId = state().activeSessionId ?? undefined) {
     clearChildPoll();
     const gen = childPollGen;
-    setChildView({ id, parentId, loading: true, events: [] });
+    setChildView(prev => childViewOpening(prev, id, parentId));
     try {
       // 先显示最新一段并滚到底，更早内容往上补，补时保持视口不跳 / Newest window first (scrolled to bottom); older windows prepend without moving the viewport.
       let firstPage = true;
@@ -994,7 +999,8 @@ export function App() {
           const fromBottom = scroller ? scroller.scrollHeight - scroller.scrollTop : 0;
           const wasFirst = firstPage;
           firstPage = false;
-          setChildView(prev => ({ id, parentId, loading: false, loadingMore: true, events: carryLoadedToolContent(prev?.id === id ? prev.events : [], mergeChildEvents([], collected)) }));
+          // 刷新时已有的内容留着，新读到的页并进去 / On a refresh the content already shown stays and new pages merge in.
+          setChildView(prev => { const kept = prev?.id === id ? prev.events : []; return { id, parentId, loading: false, loadingMore: true, events: carryLoadedToolContent(kept, mergeChildEvents(kept, collected)) }; });
           requestAnimationFrame(() => {
             const el = document.querySelector<HTMLElement>(".child-session-head")?.closest<HTMLElement>(".dialog");
             if (!el) return;
@@ -1008,7 +1014,9 @@ export function App() {
       scheduleChildPoll(id, gen);
     } catch (error) {
       if (childPollGen === gen && childView()?.id === id) {
-        setChildView({ id, parentId, loading: false, events: [], error: String(error) });
+        setChildView(prev => childViewLoadFailed(prev, id, parentId, error instanceof Error ? error.message : String(error)));
+        // 已显示的部分仍然有效，继续跟进新事件 / What is shown is still valid; keep following new events.
+        if ((childView()?.events.length ?? 0) > 0) scheduleChildPoll(id, gen);
       }
     }
   }
@@ -1070,11 +1078,17 @@ export function App() {
       await confirmedRevert(mode,"所选轮之前",()=>true,async()=>{
         // 回退后原消息会折叠，先取全文用于回填 / Read the full text before the message is folded away.
         const original=mode==="files_only"?undefined:await fullMessageText(s.session_id,messageId);
-        const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,before_message_id:messageId,mode}));
+        const res=await safeRpc(()=>client.mutate<RevertReply>("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,before_message_id:messageId,mode}));
         if(res.ok){
-          setActionFeedback("回退已完成："+({context_only:"仅上下文",files_only:"仅文件",both:"上下文和文件"}[mode]));setRevertTarget(null);
+          const outcome=revertOutcome(mode,res.value);
+          if(outcome.complete){setActionFeedback(outcome.message);setRevertProblem("");setRevertTarget(null);}
+          else if(outcome.contextReverted){
+            // 上下文已回退，目标消息不在了，弹窗留着没用；原因用不会自动消失的提示说明。
+            // The context is reverted and the target is gone, so the dialog closes; a notice that stays explains.
+            setActionFeedback("");setRevertProblem("");setRevertTarget(null);dispatch({type:"notice.push",message:outcome.message});
+          }else{setActionFeedback("");setRevertProblem(outcome.message);}
           // 不覆盖已有草稿 / Never overwrite a draft.
-          if(original&&state().activeSessionId===s.session_id&&!composerText().trim()){setComposerText(original);refilled={sessionId:s.session_id,text:original};}
+          if(outcome.contextReverted&&original&&state().activeSessionId===s.session_id&&!composerText().trim()){setComposerText(original);refilled={sessionId:s.session_id,text:original};}
         }
       });
     } finally { setReverting(false); }
@@ -1362,12 +1376,16 @@ export function App() {
     setSheet(null);
   };
 
+  // 账本读失败的会话记在这里（连同当时的连接）；不用 signal，免得被下面的 effect 追踪。
+  // The session whose ledger read failed, with its connection; a plain variable so the effect below does not track it.
+  let towerFailed: { sessionId: string; connection: unknown } | undefined;
   const refreshTower = async () => {
     const s = activeSession();
     if (!s || towerBusy()) return;
     setTowerBusy(true);
+    const connection = client.initResult;
     try {
-      await safeRpc(async () => {
+      const res = await safeRpc(async () => {
         const sessionId = s.session_id;
         const result = await client.call<{ summary?: { subagent_count?: number }; tower_summary: unknown; view_revision: string }>("session.get", { session_id: sessionId, include: "tower" });
         if (typeof result.summary?.subagent_count === "number") {
@@ -1375,6 +1393,7 @@ export function App() {
         }
         setTower({ sessionId, revision: result.view_revision, raw: result.tower_summary, text: JSON.stringify(result.tower_summary, null, 2) });
       });
+      towerFailed = res.ok ? undefined : { sessionId: s.session_id, connection };
     } finally {
       setTowerBusy(false);
     }
@@ -1383,7 +1402,9 @@ export function App() {
   createEffect(() => {
     const open = ledgerOpen() || sheet() === "ledger";
     const s = activeSession();
-    if (open && s && tower()?.sessionId !== s.session_id && ready()) void refreshTower();
+    // 读失败后忙碌标志复位会让这里重跑；失败过的会话不再自动重读，否则请求和提示会无限重复。
+    // The busy flag resetting reruns this effect; a failed session is not re-read, or the request and its notice repeat forever.
+    if (towerAutoLoad({ open, ready: ready(), sessionId: s?.session_id, loadedSessionId: tower()?.sessionId, failed: towerFailed, connection: client.initResult })) void refreshTower();
   });
 
   const requestRename = (sess: SessionView) => {
@@ -1820,8 +1841,8 @@ export function App() {
                       unsupported={isUnsupported}
                       onConfigure={() => openSettings("providers")}
                       onPin={(id, pinned) => void handleTogglePin("message", id, pinned)}
-                      onRevert={(msg, turn) => { setRevertMode("context_only"); setRevertTarget({ messageId: msg.message_id, turn, text: msg.text }); }}
-                      onLoadFull={(msg) => void loadMessageContent(msg.session_id, msg.message_id)}
+                      onRevert={(msg, turn) => { setRevertMode("context_only"); setRevertProblem(""); setRevertTarget({ messageId: msg.message_id, turn, text: msg.text }); }}
+                      onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
                       onFeedback={setActionFeedback}
                     />
@@ -2014,7 +2035,8 @@ export function App() {
                 <div class="child-session-report" aria-label="最新汇报"><ReportLine text={report().text} images={report().images} /></div>
               )}</Show>
               <Show when={!view().loading} fallback={<p class="muted">正在读取…</p>}>
-                <Show when={!view().error} fallback={<p role="alert">{view().error}</p>}>
+                <Show when={!(view().error && view().events.length === 0)} fallback={<p role="alert">{view().error}</p>}>
+                  <Show when={view().error}><p class="inline-alert" role="alert">更早的内容没有读完（{view().error}）。下面是已读到的部分，点“刷新”重试。</p></Show>
                   <div class="child-session-view">
                     <For each={data().earlier}>{(round, index) => (
                       <details class="child-session-section">
@@ -2161,6 +2183,7 @@ export function App() {
             >
               <p class="row-d">目标：撤销这条消息及之后的回合。</p>
               <blockquote class="quote">{target().text.length > 160 ? target().text.slice(0, 160) + "…" : target().text}</blockquote>
+              <Show when={revertProblem()}><p class="inline-alert" role="alert">{revertProblem()}</p></Show>
               <Show when={running()}><p class="inline-alert">回合运行中，请先停止再回退。</p></Show>
               <Show when={isUnsupported("session.revert")}><p class="inline-alert">当前服务不支持回退。</p></Show>
               <Show when={!canRestoreFiles()}><p class="inline-alert">当前配对设备没有文件恢复（exec）权限，只能回退上下文。文件恢复需在电脑本机用管理员登录。</p></Show>

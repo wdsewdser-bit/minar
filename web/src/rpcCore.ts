@@ -1115,6 +1115,12 @@ export async function refreshProviderCatalog(client: HarnessRpcClient, targets: 
   }
 }
 
+/**
+ * 目录一次取的会话数，取服务端允许的上限；默认只有 100，超过后旧会话会在列表里消失。
+ * Sessions per directory request, the server's maximum; the default of 100 makes older sessions vanish.
+ */
+export const SESSION_DIRECTORY_LIMIT = 500;
+
 export async function bootstrapSessionSubscription(client: HarnessRpcClient, options: CatalogTargets & {
   applyDirectory: (directory: SessionDirectory) => void;
   activeSession: () => string | null;
@@ -1128,7 +1134,7 @@ export async function bootstrapSessionSubscription(client: HarnessRpcClient, opt
   // Pipeline independent reads, but keep the subscription behind catalog and directory application.
   const [, directory] = await Promise.all([
     refreshProviderCatalog(client, options).catch(report),
-    client.call<SessionDirectory>("session.list", {}).catch(err => { report(err); return undefined; }),
+    client.call<SessionDirectory>("session.list", { limit: SESSION_DIRECTORY_LIMIT }).catch(err => { report(err); return undefined; }),
   ]);
   if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
   const items = Array.isArray(directory?.items) ? directory.items : [];

@@ -32,3 +32,13 @@ export function uploadFile(session:string,file:File,csrf:string,onProgress:(n:nu
   xhr.send(file);
  });return {promise,abort:()=>xhr.abort()};
 }
+
+/**
+ * 粘贴：带文件就加为附件；同时带纯文本时不拦默认行为，让浏览器照常把文本插进输入框
+ * （保住光标、选区和撤销）。只有纯文件才拦，免得浏览器把文件名当文本贴进去。
+ * Paste: files become attachments; when plain text comes with them the default is kept so the
+ * browser inserts the text (caret, selection and undo intact). Only a file-only paste is prevented.
+ */
+export function pasteHandling(fileCount:number,plainText:string):{attach:boolean;keepDefault:boolean}{
+ return {attach:fileCount>0,keepDefault:fileCount===0||plainText.length>0};
+}

@@ -1425,6 +1425,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         notices: [...state.notices,"这个审批已失效"] };
     }
     case "notice.push": {
+      // 同一条提示只留一份：断线重连期间每次失败的调用都会再推一次，会刷出一整屏相同的提示。
+      // One copy per message: while reconnecting every failed call pushes it again and floods the page.
+      if (state.notices.includes(action.message)) return state;
       return {
         ...state,
         notices: [...state.notices, action.message],

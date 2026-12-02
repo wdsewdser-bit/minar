@@ -379,6 +379,7 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .markdown-body p { margin: 0 0 10px; white-space: pre-wrap; }
 .markdown-body ul, .markdown-body ol { margin: 0 0 10px; padding-left: 1.4em; }
 .markdown-body li { margin: 2px 0; }
+.markdown-body li > ul, .markdown-body li > ol { margin: 2px 0 0; }
 .markdown-body pre { white-space: pre; }
 /* 代码块：顶栏放语言名和复制按钮，正文横向滚动 */
 .md-code { margin: var(--s2) 0 10px; border: 1px solid var(--line); border-radius: var(--r1); background: var(--panel); overflow: hidden; max-width: 100%; }

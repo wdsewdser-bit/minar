@@ -199,3 +199,7 @@ export function towerDigest(raw: unknown): TowerDigest {
   const summary = typeof t.core_ledger_summary === "string" ? t.core_ledger_summary.trim() : "";
   return { rows, summary };
 }
+
+/** 方向键在菜单和列表里能走到的项 / Item roles the arrow keys move between in menus and listboxes. */
+export const MENU_NAV_ROLES = ["menuitem", "menuitemradio", "menuitemcheckbox", "option"] as const;
+export const MENU_NAV_SELECTOR = MENU_NAV_ROLES.map((role) => "[role=" + role + "]:not([disabled])").join(",");

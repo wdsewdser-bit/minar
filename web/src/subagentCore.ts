@@ -554,3 +554,22 @@ export class SubagentRefreshGate {
     return this.inFlight.has(sessionId);
   }
 }
+
+/** 子会话记录弹窗的状态 / State of the child session dialog. */
+export interface ChildViewState { id: string; parentId?: string; loading: boolean; loadingMore?: boolean; events: DurableEvent[]; error?: string }
+
+/**
+ * 打开或刷新子会话。同一个子会话已有内容时保留它、只标记正在补载；不能先清空再读，
+ * 否则读失败就什么都不剩。
+ * Open or refresh a child session. Content already shown for the same child stays and is only
+ * marked as loading more; clearing first would leave nothing when the read fails.
+ */
+export function childViewOpening(previous: ChildViewState | undefined, id: string, parentId?: string): ChildViewState {
+  if (previous?.id === id && previous.events.length > 0) return { id, parentId, loading: false, loadingMore: true, events: previous.events };
+  return { id, parentId, loading: true, events: [] };
+}
+
+/** 读取失败：已显示的部分留着，只记下错误 / A failed read keeps what is shown and records the error. */
+export function childViewLoadFailed(previous: ChildViewState | undefined, id: string, parentId: string | undefined, error: string): ChildViewState {
+  return { id, parentId, loading: false, events: previous?.id === id ? previous.events : [], error };
+}

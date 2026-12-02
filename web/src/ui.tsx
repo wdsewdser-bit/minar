@@ -1,5 +1,5 @@
 import { For, Show, createSignal, onCleanup, type JSX } from "solid-js";
-import { dialogBackdropInteractions, popoverInteractions } from "./uiCore.ts";
+import { dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR } from "./uiCore.ts";
 
 /** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
 const ICONS: Record<string, string> = {
@@ -122,7 +122,7 @@ export function Popover(props: {
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape" && interactions.escape()) { e.stopPropagation(); return; }
     if ((props.role === "menu" || props.role === "listbox") && (e.key === "ArrowDown" || e.key === "ArrowUp") && panel) {
-      const items = Array.from(panel.querySelectorAll<HTMLElement>("[role=menuitem]:not([disabled]),[role=option]:not([disabled])"));
+      const items = Array.from(panel.querySelectorAll<HTMLElement>(MENU_NAV_SELECTOR));
       if (items.length === 0) return;
       e.preventDefault();
       const at = items.indexOf(document.activeElement as HTMLElement);

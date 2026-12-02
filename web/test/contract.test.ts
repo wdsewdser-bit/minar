@@ -905,6 +905,7 @@ test("bootstrap and automatic reconnect load both catalogs before subscribing to
   };
   const drive = async (ws: MockWebSocket, id: string | null) => {
     assert.deepEqual(ws.sent.map((req) => JSON.parse(req).method), ["initialize", "provider.list", "tier.list", "session.list"]);
+    assert.deepEqual(JSON.parse(ws.sent[3]).params, { limit: 500 });
     reply(ws, 3, { items: [
       { session_id: "archived", archived: true }, { session_id: "other" },
       { session_id: "open" }, { session_id: "legacy-archived", state: "archived" },

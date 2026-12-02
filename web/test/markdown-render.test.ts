@@ -33,3 +33,23 @@ test("code blocks show their language, a copy button and coloured tokens as text
  assert.equal(reuseBlocks(first,parseBlocks("\x60\x60\x60js\nx\n\x60\x60\x60"))[0],first[0]);
  assert.notEqual(reuseBlocks(first,parseBlocks("\x60\x60\x60py\nx\n\x60\x60\x60"))[0],first[0],"a changed language rebuilds the block");
 });
+test("a longer fence keeps shorter fences inside it; only a bare fence closes",async()=>{
+ const {parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");const F="\x60\x60\x60";
+ const nested=parseBlocks(F+"\x60md\n"+F+"js\nx\n"+F+"\n"+F+"\x60\n\nafter");
+ assert.equal(nested.length,2);assert.equal(nested[0].kind,"code");assert.equal(nested[0].lang,"md");assert.equal(nested[0].text,F+"js\nx\n"+F);assert.equal(nested[1].text,"after");
+ const info=parseBlocks(F+"\na\n"+F+"js\nb\n"+F+"\n\nafter");
+ assert.equal(info.length,2);assert.equal(info[0].text,"a\n"+F+"js\nb");
+ assert.equal(parseBlocks(F+"js\nopen while streaming")[0].text,"open while streaming");
+});
+test("indented list items nest instead of flattening or splitting the list",async()=>{
+ const {parseBlocks,reuseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");
+ const src="1. a\n   - x\n   - y\n2. b";const list=parseBlocks(src);
+ assert.equal(list.length,1);assert.equal(list[0].kind,"ol");assert.deepEqual(list[0].items,["a","x","y","b"]);assert.deepEqual(list[0].depths,[0,1,1,0]);
+ const html=renderToString(()=>Markdown({text:src}));
+ assert.equal((html.match(/<ol/g)||[]).length,1);assert.equal((html.match(/<ul/g)||[]).length,1);
+ assert.match(html,/<ol[\s\S]*a[\s\S]*<ul[\s\S]*x[\s\S]*y[\s\S]*<\/ul>[\s\S]*<\/li>[\s\S]*b[\s\S]*<\/ol>/);
+ assert.equal(parseBlocks("- a\n- b")[0].depths,undefined);
+ assert.deepEqual(parseBlocks("- a\n  - b\n    - c\n  - d\n- e")[0].depths,[0,1,2,1,0]);
+ const first=reuseBlocks([],list);assert.equal(reuseBlocks(first,parseBlocks(src))[0],first[0]);
+ const split=parseBlocks("1. a\n- x\n2. b");assert.deepEqual(split.map((b:{kind:string})=>b.kind),["ol","ul","ol"]);
+});
