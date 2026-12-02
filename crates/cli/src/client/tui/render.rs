@@ -145,7 +145,7 @@ pub fn draw(frame: &mut Frame, state: &State) {
     if state.chooser.is_none()
         && !state.help_open
         && state.settings.is_none()
-        && state.current().is_none_or(|s| s.approvals.is_empty())
+        && !state.approval_focused()
     {
         frame.set_cursor_position((
             vertical[1].x + 1 + last_width.min(input_width.saturating_sub(1)) as u16,
@@ -202,9 +202,14 @@ pub fn draw(frame: &mut Frame, state: &State) {
         frame.render_widget(Clear, popup);
         frame.render_widget(
             Paragraph::new(format!(
-                "{}\n{}\n\n1 Allow once   2 Always allow   3 Reject",
+                "{}\n{}\n\n1 Allow once   2 Always allow   3 Reject\n{}",
                 safe(approval["action"].as_str().unwrap_or("Permission")),
-                safe(&approval["resources"].to_string())
+                safe(&approval["resources"].to_string()),
+                if state.approval_focused() {
+                    "Answering: press 1, 2 or 3. Esc returns to the input."
+                } else {
+                    "Press Tab to answer. Typing still goes to the input."
+                }
             ))
             .wrap(Wrap { trim: false })
             .block(

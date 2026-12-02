@@ -11,7 +11,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use futures_util::StreamExt;
-use model::{Choice, State};
+use model::{Choice, PendingStop, State};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::time::Duration;
 /// Transport/controller shared by the real terminal and TestBackend integration tests.
@@ -23,7 +23,40 @@ pub struct Driver {
     dirty: bool,
     cwd: PathBuf,
     interrupted: bool,
-    pending_stop: Option<String>,
+    pending_stop: PendingStop,
+}
+#[derive(Debug, PartialEq)]
+enum ApprovalKey {
+    Pass,
+    Consumed,
+    Decide(&'static str),
+}
+/// Keys reach a pending approval only after Tab focuses its card, so a digit typed into the
+/// input as a request arrives is never taken as the answer.
+fn approval_key(state: &mut State, code: KeyCode) -> ApprovalKey {
+    let Some(pending) = state.current().and_then(|s| s.approvals.keys().next()).cloned() else {
+        state.approval_focus = None;
+        return ApprovalKey::Pass;
+    };
+    if state.approval_focus.as_ref() != Some(&pending) {
+        state.approval_focus = None;
+        if code != KeyCode::Tab {
+            return ApprovalKey::Pass;
+        }
+        state.approval_focus = Some(pending);
+        return ApprovalKey::Consumed;
+    }
+    match code {
+        KeyCode::Esc => state.approval_focus = None,
+        KeyCode::Char(c) => {
+            if let Some(choice) = decision(&c.to_string()) {
+                state.approval_focus = None;
+                return ApprovalKey::Decide(choice);
+            }
+        }
+        _ => {}
+    }
+    ApprovalKey::Consumed
 }
 impl Driver {
     pub async fn connect(url: &str, token: &str, cwd: PathBuf) -> std::result::Result<Self, Error> {
@@ -42,7 +75,7 @@ impl Driver {
             dirty: false,
             cwd: cwd.unwrap_or(std::env::current_dir()?),
             interrupted: false,
-            pending_stop: None,
+            pending_stop: PendingStop::default(),
         };
         driver.refresh().await?;
         Ok(driver)
@@ -101,7 +134,7 @@ impl Driver {
             .call("session.get", json!({"session_id":id}))
             .await?;
         let result=self.rpc.mutate("turn.send",json!({"session_id":id,"expected_seq":summary["view_revision"],"delivery":"queue","content":[{"type":"text","text":text}]})).await?;
-        self.pending_stop = Some(string(&result, "input_id"));
+        self.pending_stop.sent(&id, &string(&result, "input_id"));
         self.interrupted = false;
         self.state.scroll = 0;
         self.state.notice = "Sent / queued (Ctrl+C interrupts selected turn)".into();
@@ -147,24 +180,31 @@ impl Driver {
         }
         self.interrupted = true;
         if let Some(run) = self.state.current().and_then(|s| s.run.clone()) {
-            self.pending_stop = None; // Interrupt the current run, not later queued prompts.
             let id = self.state.selected.clone().unwrap();
+            self.pending_stop.forget(&id); // Interrupt the current run, not later queued prompts.
             self.rpc
                 .mutate("turn.interrupt", json!({"session_id":id,"run_id":run}))
                 .await?;
             self.state.notice = "Stopping; Ctrl+C again exits".into();
-        } else {
+        } else if self.pending_stop.arm(self.state.selected.as_deref()) {
             self.state.notice = "Ctrl+C again exits; queued input will stop when it starts".into();
+        } else {
+            self.state.notice = "Nothing is running here; Ctrl+C again exits".into();
         }
         Ok(false)
     }
-    async fn hydrate(&mut self, event: &mut Value) -> Result<()> {
+    /// A full-text read that fails leaves the preview in place: one unreadable message must
+    /// not keep the events after it off the screen.
+    async fn hydrate(&mut self, event: &mut Value) {
         if event["data"]["content_deferred"] == true {
             let sid = string(event, "stream_id");
-            let text = full_message(&mut self.rpc, &sid, &event["data"]).await?;
-            event["data"]["text"] = json!(text);
+            match full_message(&mut self.rpc, &sid, &event["data"]).await {
+                Ok(text) => event["data"]["text"] = json!(text),
+                Err(error) => {
+                    self.state.notice = format!("Showing a preview; the full message could not be read: {error}")
+                }
+            }
         }
-        Ok(())
     }
     pub async fn receive(&mut self) -> Result<()> {
         let notification = self.rpc.events.recv().await.ok_or_else(|| {
@@ -177,7 +217,7 @@ impl Driver {
         match notification["method"].as_str().unwrap_or("") {
             "subscription.snapshot" => {
                 for mut event in params["timeline"].as_array().cloned().unwrap_or_default() {
-                    self.hydrate(&mut event).await?;
+                    self.hydrate(&mut event).await;
                     self.state.event(&event);
                 }
                 for block in params["live_blocks"].as_array().into_iter().flatten() {
@@ -190,7 +230,7 @@ impl Driver {
             }
             "event" => {
                 let mut event = params.clone();
-                self.hydrate(&mut event).await?;
+                self.hydrate(&mut event).await;
                 if event["type"] == "message.finalized" {
                     if let Some(id) = event["data"]["message_id"].as_str() {
                         self.live_blocks.retire(id);
@@ -198,19 +238,8 @@ impl Driver {
                 }
                 self.state.event(&event);
                 self.dirty = true;
-                let direct_receipt = self.pending_stop.as_ref().is_some_and(|wanted| event["data"]["input_id"] == *wanted);
-                if direct_receipt && matches!(event["type"].as_str(), Some("input.cancelled" | "input.uncertain")) {
-                    self.pending_stop = None;
-                }
-                if (event["type"] == "input.delivered" && direct_receipt)
-                    || (event["type"] == "run.started" && self.pending_stop.as_ref().is_some_and(|wanted| {
-                        event["data"]["input_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id == wanted))
-                    }))
-                {
-                    self.pending_stop = None;
-                    if self.interrupted {
-                        self.rpc.mutate("turn.interrupt",json!({"session_id":event["stream_id"],"run_id":event["data"]["run_id"]})).await?;
-                    }
+                if let Some((session, run)) = self.pending_stop.on_event(&event) {
+                    self.rpc.mutate("turn.interrupt", json!({"session_id":session,"run_id":run})).await?;
                 }
             }
             "stream.snapshot" => {
@@ -308,17 +337,13 @@ impl Driver {
             }
             return Ok(false);
         }
-        if self
-            .state
-            .current()
-            .is_some_and(|s| !s.approvals.is_empty())
-        {
-            if let KeyCode::Char(c) = key.code {
-                if let Some(choice) = decision(&c.to_string()) {
-                    self.approve(choice).await?;
-                }
+        match approval_key(&mut self.state, key.code) {
+            ApprovalKey::Decide(choice) => {
+                self.approve(choice).await?;
+                return Ok(false);
             }
-            return Ok(false);
+            ApprovalKey::Consumed => return Ok(false),
+            ApprovalKey::Pass => {}
         }
         if self.state.help_open {
             match key.code {

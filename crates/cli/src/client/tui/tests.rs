@@ -154,3 +154,63 @@ fn settings_scroll_stops_at_last_line() {
     overlay.next_section();
     assert_eq!(overlay.scroll, 0);
 }
+
+fn start_of(session: &str, input: &str, run: &str) -> Value {
+    json!({"stream_id":session,"type":"run.started","data":{"run_id":run,"input_ids":[input]}})
+}
+
+#[test]
+fn stop_pressed_in_another_session_leaves_the_queued_input_alone() {
+    let mut pending = super::model::PendingStop::default();
+    pending.sent("a", "input-a");
+    // The user moved to session B, which has no run, and pressed Ctrl+C there.
+    assert!(!pending.arm(Some("b")));
+    assert_eq!(pending.on_event(&start_of("a", "input-a", "run-a")), None);
+
+    // Pressed in the session that holds the queued input, the same key stops it on start.
+    pending.sent("a", "input-a2");
+    assert!(pending.arm(Some("a")));
+    assert_eq!(pending.on_event(&start_of("b", "input-a2", "run-b")), None, "another session's event");
+    assert_eq!(
+        pending.on_event(&start_of("a", "input-a2", "run-a2")),
+        Some(("a".to_owned(), "run-a2".to_owned()))
+    );
+    assert_eq!(pending.on_event(&start_of("a", "input-a2", "run-a3")), None, "one stop per input");
+
+    // Interrupting B's current run does not drop the input queued in A.
+    pending.sent("a", "input-a3");
+    pending.forget("b");
+    assert!(pending.arm(Some("a")));
+    pending.forget("a");
+    assert_eq!(pending.on_event(&start_of("a", "input-a3", "run-a4")), None);
+}
+
+#[test]
+fn approval_takes_keys_only_after_tab_focuses_it() {
+    let mut state = fixture();
+    state.input.clear();
+    let request = |id: &str| json!({"event_id":format!("req-{id}"),"stream_id":"s","type":"permission.requested","data":{"permission_id":id,"action":"write","resources":["a.txt"]}});
+    state.event(&request("p1"));
+    // A digit typed as the request arrives belongs to the input.
+    assert_eq!(approval_key(&mut state, KeyCode::Char('2')), ApprovalKey::Pass);
+    let unfocused = snapshot(&state, 110, 24);
+    assert!(unfocused.contains("1 Allow once") && unfocused.contains("Press Tab to answer"), "{unfocused}");
+
+    assert_eq!(approval_key(&mut state, KeyCode::Tab), ApprovalKey::Consumed);
+    assert!(snapshot(&state, 110, 24).contains("Esc returns to the input"));
+    assert_eq!(approval_key(&mut state, KeyCode::Char('x')), ApprovalKey::Consumed);
+    assert_eq!(approval_key(&mut state, KeyCode::Esc), ApprovalKey::Consumed);
+    assert_eq!(approval_key(&mut state, KeyCode::Char('2')), ApprovalKey::Pass);
+
+    assert_eq!(approval_key(&mut state, KeyCode::Tab), ApprovalKey::Consumed);
+    assert_eq!(approval_key(&mut state, KeyCode::Char('2')), ApprovalKey::Decide("always"));
+    // The answer is sent once; the card stays until the server resolves it.
+    assert_eq!(approval_key(&mut state, KeyCode::Char('2')), ApprovalKey::Pass);
+
+    // Focus belongs to one card: the next request does not inherit it.
+    assert_eq!(approval_key(&mut state, KeyCode::Tab), ApprovalKey::Consumed);
+    state.event(&json!({"event_id":"res-p1","stream_id":"s","type":"permission.resolved","data":{"permission_id":"p1","decision":"once"}}));
+    state.event(&request("p2"));
+    assert_eq!(approval_key(&mut state, KeyCode::Char('1')), ApprovalKey::Pass);
+    assert!(!state.approval_focused());
+}

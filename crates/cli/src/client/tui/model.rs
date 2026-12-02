@@ -37,6 +37,60 @@ pub struct State {
     pub settings: Option<SettingsOverlay>,
     pub seen: HashSet<String>,
     pub synced: bool,
+    /// The approval card that Tab focused; its keys answer that card only.
+    pub approval_focus: Option<String>,
+}
+/// The input this client sent last, and whether Ctrl+C asked to stop it once it starts.
+/// It names its session, so a stop pressed while another session is selected leaves it alone.
+#[derive(Default)]
+pub struct PendingStop {
+    target: Option<(String, String)>,
+    armed: bool,
+}
+impl PendingStop {
+    pub fn sent(&mut self, session: &str, input: &str) {
+        self.target = Some((session.to_owned(), input.to_owned()));
+        self.armed = false;
+    }
+    /// Ctrl+C with no run in the selected session. Returns whether an input is queued there.
+    pub fn arm(&mut self, selected: Option<&str>) -> bool {
+        let here = self
+            .target
+            .as_ref()
+            .is_some_and(|(session, _)| Some(session.as_str()) == selected);
+        self.armed |= here;
+        here
+    }
+    /// The session's current run is being interrupted; an input queued behind it keeps going.
+    pub fn forget(&mut self, session: &str) {
+        if self.target.as_ref().is_some_and(|(owner, _)| owner == session) {
+            self.target = None;
+            self.armed = false;
+        }
+    }
+    /// Returns the session and run to interrupt when the armed input has just started.
+    pub fn on_event(&mut self, event: &Value) -> Option<(String, String)> {
+        let (session, input) = self.target.as_ref()?;
+        if event["stream_id"] != session.as_str() {
+            return None;
+        }
+        let direct = event["data"]["input_id"] == input.as_str();
+        let kind = event["type"].as_str().unwrap_or("");
+        let started = (kind == "input.delivered" && direct)
+            || (kind == "run.started"
+                && event["data"]["input_ids"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == input.as_str())));
+        if started {
+            let (session, _) = self.target.take()?;
+            return std::mem::take(&mut self.armed).then(|| (session, s(&event["data"], "run_id")));
+        }
+        if direct && matches!(kind, "input.cancelled" | "input.uncertain") {
+            self.target = None;
+            self.armed = false;
+        }
+        None
+    }
 }
 #[derive(Clone)]
 pub struct SettingsOverlay {
@@ -81,6 +135,11 @@ pub struct Choice {
 impl State {
     pub fn current(&self) -> Option<&Session> {
         self.selected.as_ref().and_then(|id| self.sessions.get(id))
+    }
+    /// Whether the approval card on screen is the one Tab focused.
+    pub fn approval_focused(&self) -> bool {
+        self.approval_focus.is_some()
+            && self.current().and_then(|s| s.approvals.keys().next()) == self.approval_focus.as_ref()
     }
     pub fn directory(&mut self, list: &Value) {
         self.order.clear();
