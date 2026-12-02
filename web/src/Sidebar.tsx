@@ -27,8 +27,14 @@ export interface SessionPanelProps {
  * Session list with search, archive filter and a per-row ⋯ menu.
  * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
  */
+// 静态列表：会话列表每次更新时筛选按钮不重建，只更新计数文字。
+// Static list: a session-list update refreshes the counts, not the filter buttons themselves.
+const FILTERS: readonly (readonly [SessionFilter, string])[] = [["active", "未归档"], ["archived", "已归档"], ["all", "全部"]];
+
 export function SessionPanel(props: SessionPanelProps) {
   const [query, setQuery] = createSignal("");
+  const filterCount = (key: SessionFilter) =>
+    key === "active" ? props.parts.active.length : key === "archived" ? props.parts.archived.length : props.parts.active.length + props.parts.archived.length;
   const list = createMemo(() => filterSessions(props.parts, props.filter, query()));
   const byId = createMemo(() => new Map(list().map((s) => [s.session_id, s])));
   const ids = createMemo(() => list().map((s) => s.session_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
@@ -78,10 +84,10 @@ export function SessionPanel(props: SessionPanelProps) {
         <input type="search" aria-label="搜索会话" placeholder="搜索标题或目录" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
       </label>
       <div class="filters" role="tablist" aria-label="会话筛选">
-        <For each={[["active", "未归档", props.parts.active.length], ["archived", "已归档", props.parts.archived.length], ["all", "全部", props.parts.active.length + props.parts.archived.length]] as const}>
-          {([key, label, count]) => (
+        <For each={FILTERS}>
+          {([key, label]) => (
             <button type="button" role="tab" aria-selected={props.filter === key} class={props.filter === key ? "chip on" : "chip"} onClick={() => props.onFilter(key)}>
-              {label} <span class="count">{count}</span>
+              {label} <span class="count">{filterCount(key)}</span>
             </button>
           )}
         </For>

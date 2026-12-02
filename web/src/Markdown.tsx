@@ -1,4 +1,4 @@
-import {For} from "solid-js";
+import {For,createMemo} from "solid-js";
 import type {JSX} from "solid-js";
 function safeLink(href:string):string|undefined {
  if(/[\u0000-\u0020\u007f]/.test(href))return;
@@ -51,7 +51,22 @@ function render(block:Block):JSX.Element{
   default:return <p>{inline(block.text??"")}</p>;
  }
 }
+const sameList=(a?:readonly unknown[],b?:readonly unknown[])=>a===b||(!!a&&!!b&&a.length===b.length&&a.every((v,i)=>v===b[i]));
+const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.level===b.level&&sameList(a.items,b.items)&&sameList(a.head,b.head)&&sameList(a.align,b.align)
+ &&(a.rows===b.rows||(!!a.rows&&!!b.rows&&a.rows.length===b.rows.length&&a.rows.every((row,i)=>sameList(row,b.rows![i]))));
+/**
+ * 同一位置内容没变的块沿用上一次的对象，<For> 就保留它的节点；流式追加时只重建变化的尾块。
+ * 按位置比对而不按内容查表：两段相同的文字不能拿到同一个对象。
+ * Keep the previous object for a block whose content at that position is unchanged, so <For>
+ * keeps its DOM node and a streamed append rebuilds only the changed tail. Matching is by
+ * position, never by content lookup: two identical paragraphs must stay two objects.
+ */
+export function reuseBlocks(previous:readonly Block[],next:Block[]):Block[]{
+ return next.map((block,i)=>previous[i]&&sameBlock(previous[i],block)?previous[i]:block);
+}
+export const parseBlocks=blocks;
 /** Raw HTML is always a text node; never use innerHTML for model/user output. */
 export function Markdown(props:{text:string}){
- return <div class="markdown-body"><For each={blocks(props.text)}>{render}</For></div>;
+ const list=createMemo<Block[]>(previous=>reuseBlocks(previous,blocks(props.text)),[]);
+ return <div class="markdown-body"><For each={list()}>{render}</For></div>;
 }

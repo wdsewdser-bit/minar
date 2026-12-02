@@ -4,3 +4,17 @@ test("real Markdown rendering supports bold, lists, code blocks and safe links",
 test("raw HTML, script tags, event attributes, javascript/data URLs are inert",()=>{const html=renderToString(()=>Markdown({text:'<script>window.INJECTED=true</script>\n<img src=x onerror=alert(1)>\n\n[x](javascript:alert) [x](data:text/html,bad) [ok](/relative)'}));assert(!html.includes('<script>'));assert(!html.includes('<img'));assert.match(html,/&lt;script/);assert(!/href="(?:javascript|data):/i.test(html));assert.match(html,/href="\/relative"/);});
 test("headings, GFM tables, rules and quotes render; code pipes stay in one cell",()=>{const html=renderToString(()=>Markdown({text:"## Title\ntext\n|a|b|\n|---|--:|\n|\x60x|y\x60|2|\n\n---\n> quoted"}));for(const pattern of [/md-h2[^>]*>(<!--[^>]*-->)*Title/,/<table/,/<th[^>]*>(<!--[^>]*-->)*a/,/x\|y/,/text-align:right/,/<hr/,/<blockquote/])assert.match(html,pattern);assert.equal((html.match(/<td/g)||[]).length,2);assert(!html.includes("##"));});
 test("inline notes are hidden, quoted ones are kept",()=>{assert.equal(stripNotes('done\n\n<note kind="progress" evidence="1">a \x60b\x60</note>'),"done");assert.equal(stripNotes('tail <note kind="progress">half'),"tail");assert.equal(stripNotes('use \x60<note kind="x">y</note>\x60'),'use \x60<note kind="x">y</note>\x60');assert.equal(stripNotes("a < b <notes>"),"a < b <notes>");});
+test("streamed appends keep earlier blocks and rebuild only the changed tail",async()=>{
+ const {reuseBlocks,parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");
+ const first=reuseBlocks([],parseBlocks("# T\n\nsame\n\nsame\n\n- a\n- b\n\ntail"));
+ assert.notEqual(first[1],first[2],"identical paragraphs stay distinct objects");
+ const second=reuseBlocks(first,parseBlocks("# T\n\nsame\n\nsame\n\n- a\n- b\n\ntail grows\n\nnew"));
+ assert.equal(second.length,6);
+ for(const i of [0,1,2,3])assert.equal(second[i],first[i],"block "+i+" is reused");
+ assert.notEqual(second[4],first[4]);assert.equal(second[4].text,"tail grows");
+ const third=reuseBlocks(second,parseBlocks("# T\n\nsame\n\nsame\n\n- a\n- c\n\ntail grows\n\nnew"));
+ assert.notEqual(third[3],second[3],"a changed list item rebuilds that list");assert.equal(third[4],second[4]);assert.equal(third[5],second[5]);
+ const table=reuseBlocks([],parseBlocks("|a|b|\n|---|--:|\n|1|2|"));
+ assert.equal(reuseBlocks(table,parseBlocks("|a|b|\n|---|--:|\n|1|2|"))[0],table[0]);
+ assert.notEqual(reuseBlocks(table,parseBlocks("|a|b|\n|---|--:|\n|1|3|"))[0],table[0]);
+});
