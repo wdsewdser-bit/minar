@@ -89,6 +89,10 @@ pub struct Dispatcher {
 #[derive(Default, Debug)]
 pub struct ReplayMetrics {
     pub rows_read: u64,
+    /// 各次查询 LIMIT 之和：语句要排序，选出多少行就投影多少行。远大于 rows_read 说明每页都在白扫。
+    /// Sum of the LIMITs asked of the statement, which sorts and so projects every row it selects.
+    /// Far above rows_read means each page scans rows it throws away.
+    pub rows_requested: u64,
     pub decoded_bytes: u64,
     pub peak_page_bytes: usize,
     pub peak_batch_bytes: usize,
@@ -746,7 +750,7 @@ impl Dispatcher {
         // partially overlap a client's cached aggregate at either edge.
         let merge = pending.mode == Mode::Baseline;
         let scan = if merge { (row_limit * PART_SCAN_FACTOR).min(MAX_SCAN_ROWS).max(row_limit) } else { row_limit };
-        let (events,last,done,read,decoded,floor)=self.store.read_with(move |c| {
+        let (events,last,done,read,decoded,requested,floor)=self.store.read_with(move |c| {
             let snapshot=c.unchecked_transaction()?;
             let floor=part_compaction::floor(&snapshot,h+1)?;
             // 先用 stream 索引限制行和切点，再构造有大小上限的 JSON；SQL LIMIT 也限制排序缓冲 / Index-filter rows/cut before size-limited JSON construction; LIMIT also bounds the sorter.
@@ -786,42 +790,64 @@ impl Dispatcher {
                      ELSE e.payload_json END AS data
                  FROM selected JOIN event e ON e.gseq=selected.gseq)
                  SELECT CASE WHEN length(CAST(e.data AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
-                 THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(e.data)) END, e.part_boundaries
+                 THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(e.data)) END, e.part_boundaries, e.gseq
                  FROM projected e ORDER BY e.gseq")?;
-            let mut rows=q.query((streams,after,h,manage,scan as u64,ROW_BYTES as u64,window_gseq,timeline_v1,TOOL_INLINE_BYTES as u64,older_history,compact,excluded,child_view))?;
             let mut out: Vec<Value>=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;let mut full=false;
-            'physical: while let Some(r)=rows.next()? {
-                let raw:Option<String>=r.get(0)?;
-                let Some(raw)=raw else {return Ok((None,last,false,read+1,decoded,floor));};
-                if raw.len()>PAGE_BYTES-2048 {return Ok((None,last,false,read+1,decoded,floor));}
-                let meta:Option<Vec<u8>>=r.get(1)?;
-                let event=serde_json::from_str::<Value>(&raw)?;
-                let bounds=EventBounds {after_gseq:after,through_gseq:Some(h),..Default::default()};
-                let logical=slice_event(event,meta.as_deref(),bounds,exact_page || !merge)?;
-                for event in logical {
-                    // History's row/byte budgets are defined over the original rows.
-                    if read == scan as u64 { full=true; break 'physical; }
-                    let event=event?;
-                    let size=if meta.is_some() {serde_json::to_vec(&event)?.len()} else {raw.len()};
-                    if bytes+size>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read+1,decoded,floor));}
-                    let gseq=event["gseq"].as_str().and_then(|s|s.parse::<u64>().ok()).ok_or_else(|| harness_store::StoreError::InvalidArgument("invalid stored gseq".into()))?;
-                    let added=event["data"]["text"].as_str().map_or(0,str::len);
-                    if merge && out.last_mut().is_some_and(|previous|coalesce_part(previous,&event)) {
-                        bytes+=added;
-                    } else {
-                        if out.len()>=row_limit {full=true;break 'physical;}
-                        bytes+=size;out.push(event);
+            // 语句要排序，取多少行就先投影多少行。一页常常只用得上 row_limit 行，所以按需分块取：
+            // 先取两倍页大小，分块合并吃掉了整块仍没装满才放大，总量仍以 scan 为上限。
+            // 一次按 scan 取满时，窗口前的稀疏控制事件会让每一页都把整条流重走一遍。
+            // The statement sorts, so it projects every row it selects before returning the first.
+            // A page usually needs about row_limit rows, so fetch in chunks: two pages' worth first,
+            // growing only when merged parts swallowed a whole chunk, still capped by scan overall.
+            // Fetching scan rows at once made every page rewalk the stream for sparse control events.
+            let mut cursor=after;let mut fetched=0usize;let mut requested=0u64;let mut step=row_limit.saturating_mul(2).min(scan);let mut exhausted=false;
+            'chunks: while fetched<scan {
+                let take=step.min(scan-fetched);
+                requested+=take as u64;
+                let mut rows=q.query((&streams,cursor,h,manage,take as u64,ROW_BYTES as u64,window_gseq,timeline_v1,TOOL_INLINE_BYTES as u64,older_history,compact,&excluded,child_view))?;
+                let mut got=0usize;
+                'physical: while let Some(r)=rows.next()? {
+                    got+=1;fetched+=1;
+                    let raw:Option<String>=r.get(0)?;
+                    let Some(raw)=raw else {return Ok((None,last,false,read+1,decoded,requested,floor));};
+                    if raw.len()>PAGE_BYTES-2048 {return Ok((None,last,false,read+1,decoded,requested,floor));}
+                    let meta:Option<Vec<u8>>=r.get(1)?;
+                    // 下一块从物理行自己的 gseq 接着取；切片边界始终是本页起点 / The next chunk resumes after this physical row; slicing stays bounded by the page start.
+                    let physical:i64=r.get(2)?;
+                    let event=serde_json::from_str::<Value>(&raw)?;
+                    let bounds=EventBounds {after_gseq:after,through_gseq:Some(h),..Default::default()};
+                    let logical=slice_event(event,meta.as_deref(),bounds,exact_page || !merge)?;
+                    for event in logical {
+                        // History's row/byte budgets are defined over the original rows.
+                        if read == scan as u64 { full=true; break 'physical; }
+                        let event=event?;
+                        let size=if meta.is_some() {serde_json::to_vec(&event)?.len()} else {raw.len()};
+                        if bytes+size>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read+1,decoded,requested,floor));}
+                        let gseq=event["gseq"].as_str().and_then(|s|s.parse::<u64>().ok()).ok_or_else(|| harness_store::StoreError::InvalidArgument("invalid stored gseq".into()))?;
+                        let added=event["data"]["text"].as_str().map_or(0,str::len);
+                        if merge && out.last_mut().is_some_and(|previous|coalesce_part(previous,&event)) {
+                            bytes+=added;
+                        } else {
+                            if out.len()>=row_limit {full=true;break 'physical;}
+                            bytes+=size;out.push(event);
+                        }
+                        read+=1;decoded+=size as u64;last=gseq;
                     }
-                    read+=1;decoded+=size as u64;last=gseq;
+                    cursor=physical as u64;
                 }
+                if full {break 'chunks;}
+                if got<take {exhausted=true;break 'chunks;}
+                step=step.saturating_mul(4);
             }
-            let done=(!full&&read<(scan as u64)&&out.len()<row_limit)||last==h;
-            Ok((Some(out),last,done,read,decoded,floor))
+            // 没取满 scan 就停下，只可能是语句没有更多行 / Stopping short of scan without filling the page means the statement ran dry.
+            let done=(!full&&exhausted&&read<(scan as u64)&&out.len()<row_limit)||last==h;
+            Ok((Some(out),last,done,read,decoded,requested,floor))
         })?;
         if (pending.mode != Mode::Baseline || pending.continued_baseline) && after < floor.saturating_sub(1) {
             return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
         }
         sub.metrics.rows_read += read;
+        sub.metrics.rows_requested += requested;
         sub.metrics.decoded_bytes += decoded;
         let candidates = events.ok_or_else(budget)?;
         let candidate_count = candidates.len();

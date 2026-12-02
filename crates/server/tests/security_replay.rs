@@ -2782,6 +2782,35 @@ fn filtered_pages_and_pending_messages_have_fixed_budgets() {
     assert_eq!(seen, (257..=336).collect::<Vec<_>>());
     assert!(resumed.metrics.rows_read < 100);
 }
+/// 行不合并时一页只用得上约一页的行；语句不能每页都按扫描上限取满再丢掉。
+/// When rows do not merge a page uses about a page of rows; the statement must not fetch the
+/// whole scan allowance for every page and throw it away.
+#[test]
+fn baseline_pages_fetch_about_what_they_deliver() {
+    let f = Fixture::new();
+    history(&f, "s-a", 600, 64);
+    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let mut sub = b.subscription;
+    let mut all = b.notifications;
+    while sub.replay_pending() {
+        all.extend(f.server.dispatcher.poll(&mut sub).unwrap());
+    }
+    let seqs: Vec<_> = all
+        .iter()
+        .filter(|v| v["method"] == "subscription.snapshot")
+        .flat_map(|v| v["params"]["timeline"].as_array().unwrap())
+        .filter(|e| e["stream_id"] == "s-a")
+        .map(|e| e["seq"].as_str().unwrap().parse::<u64>().unwrap())
+        .collect();
+    assert_eq!(seqs, (1..=600).collect::<Vec<_>>());
+    assert!(sub.metrics.rows_read >= 600);
+    assert!(
+        sub.metrics.rows_requested <= 3 * sub.metrics.rows_read,
+        "asked the statement for {} rows to deliver {}",
+        sub.metrics.rows_requested,
+        sub.metrics.rows_read
+    );
+}
 #[tokio::test]
 async fn websocket_bootstrap_payload_for_45_sessions() {
     use harness_server::runtime_bridge::{ProviderEntry, ProviderRegistry, RuntimeService};
