@@ -249,7 +249,9 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
   for (const e of events) if (e.type === "run.started" && e.run_id && !starts.has(e.run_id)) starts.set(e.run_id, e.seq);
   let out: M[] | undefined;
   for (const m of messages) {
-    if ((m.role !== "assistant" && m.role !== "tool") || !m.run_id) continue;
+    // 迟到的 user 消息只在它不是窗口内已映射的回合输入时挪动 / Late user rows move only when not a mapped input here.
+    const late = m.role === "assistant" || m.role === "tool" || ((m.role === "user" || m.role === "system_notification") && !inputRuns.has(m.message_id));
+    if (!late || !m.run_id) continue;
     const start = starts.get(m.run_id);
     if (!start) continue;
     const list: M[] = out ?? messages;

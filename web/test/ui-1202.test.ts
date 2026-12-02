@@ -6,7 +6,7 @@ import solid from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
-import { splitSubagents } from "../src/subagentCore.ts";
+import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
 import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
 import { orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
@@ -122,6 +122,26 @@ test("late-finalized message of the previous run stays above the next turn", () 
   assert.match(html, /回合已运行 28 分 25 秒/);
   assert.match(html, /class="run-activity">思考中/);
   assert.match(html, /最后输出 3 秒前/);
+});
+
+test("late user row of an earlier run (input outside the window) also moves up", () => {
+  n = 0;
+  const events = [
+    ev("run.started", { input_ids: ["i26"] }, "r26"),
+    ev("input.enqueued", { message_id: "u27", input_id: "i27", text: "q27" }),
+    ev("message.finalized", { message_id: "u26", role: "user", text: "q26" }, "r26"),
+    ev("message.finalized", { message_id: "a26", role: "assistant", text: "answer 26" }, "r26"),
+    ev("run.started", { input_ids: ["i27"] }, "r27"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const s = state.sessions.s;
+  assert.deepEqual(orderMessagesByRun(s.messages, s.events, runIdsByUserTurn(s.events)).map((m) => m.message_id), ["u26", "a26", "u27"]);
+});
+
+test("idle session keeps server-reported background children running", () => {
+  const items = mergeSubagentItems([{ child_id: "c1", call_id: "k1", state: "running", background: true, child_session: true } as SubagentItem], [], true);
+  assert.equal(splitSubagents(items).running.length, 1);
 });
 
 test("idle main session with background children shows a status line", () => {
