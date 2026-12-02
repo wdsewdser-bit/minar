@@ -1751,3 +1751,40 @@ fn rewind_squash_summary_merges_rewrites_and_caps_size() {
     assert!(s1.chars().count() <= SQUASH_SUMMARY_MAX_CHARS + 64);
     assert!(s1.chars().count() < 20_000, "len={}", s1.chars().count());
 }
+
+#[test]
+fn rewind_squash_hard_cap_keeps_notes() {
+    let input = RewindSquashInput {
+        features: HarnessFeatures { enable_rewind_squash: true, ..HarnessFeatures::default() },
+        capabilities: RequestCapabilities::native_api(300),
+        tx_start_checkpoint_id: Some(CheckpointId::new("ckpt-start")),
+        tx_start_through_seq: 2,
+        tx_start_native_ref: None,
+        from_seq: 3,
+        through_seq: 5,
+        has_applied_file_writes: true,
+        explicit_squash_requested: true,
+        preflight_status: PreflightGateStatus::Passed,
+        rationales: vec!["r".repeat(50_000)],
+        file_diffs: vec![],
+        window_messages: vec![{
+            let mut m = make_assistant_msg(4, vec![Block::Text { text: "x".into() }], true);
+            m.extracted_notes.push(NoteTag {
+                kind: "progress".to_string(),
+                task_key: Some("keep-me".to_string()),
+                status: Some("active".to_string()),
+                evidence_seq: None,
+                evidence_status: None,
+                content: "n".repeat(3_000),
+            });
+            m
+        }],
+    };
+    let summary = match assemble_rewind_squash(&input) {
+        SquashOutcome::Executed { summary, .. } => summary,
+        other => panic!("expected squash, got {other:?}"),
+    };
+    assert!(summary.chars().count() <= SQUASH_SUMMARY_MAX_CHARS + 64, "len={}", summary.chars().count());
+    assert!(summary.starts_with("已完成微事务 [#3~#5]:"));
+    assert!(summary.contains("keep-me"), "notes must survive the hard cap");
+}

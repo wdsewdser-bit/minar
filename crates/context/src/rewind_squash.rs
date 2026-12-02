@@ -620,6 +620,7 @@ fn format_system_squash_summary(
         lines.extend(format_file_diff_lines(sorted_diffs, preflight_tag));
     }
 
+    let notes_start = lines.len();
     for note in squashed_notes {
         let task = note
             .task_key
@@ -645,12 +646,15 @@ fn format_system_squash_summary(
         ));
     }
 
-    let summary = lines.join("\n");
-    if summary.chars().count() > SQUASH_SUMMARY_MAX_CHARS {
-        format!("{}\n…(摘要超出 {} 字符上限，已截断)", summary.chars().take(SQUASH_SUMMARY_MAX_CHARS).collect::<String>(), SQUASH_SUMMARY_MAX_CHARS)
-    } else {
-        summary
+    // 兜底只截前面的说明与文件段，事务笔记完整保留 / The hard cap trims the head only; notes stay whole.
+    let notes = lines.split_off(notes_start);
+    let mut head = lines.join("\n");
+    let notes_chars: usize = notes.iter().map(|n| n.chars().count() + 1).sum();
+    let head_budget = SQUASH_SUMMARY_MAX_CHARS.saturating_sub(notes_chars).max(1_000);
+    if head.chars().count() > head_budget {
+        head = format!("{}\n…(摘要超出 {} 字符上限，已截断)", head.chars().take(head_budget).collect::<String>(), SQUASH_SUMMARY_MAX_CHARS);
     }
+    std::iter::once(head).chain(notes).collect::<Vec<_>>().join("\n")
 }
 
 /// 摘要中最多逐条列出的文件数 / Max file entries listed in a squash summary.

@@ -14,9 +14,9 @@ test("识别 rewind_squash 系统摘要并生成折叠标题", () => {
 test("非系统或普通系统消息不折叠；仅 id 匹配时仍折叠", () => {
   assert.equal(squashInfo({ role: "assistant", text }), undefined);
   assert.equal(squashInfo({ role: "system", message_id: "m1", text: "hello" }), undefined);
-  const byId = squashInfo({ role: "system", message_id: "squash_1_2", text: "legacy" });
-  assert.ok(byId);
-  assert.equal(squashLabel(byId!), "已折叠 #?~#? 的操作");
+  const byId = squashInfo({ role: "system", message_id: "squash_1_2", text: "[ref:abc]" });
+  assert.equal(squashLabel(byId!), "已折叠 #1~#2 的 2 步操作");
+  assert.equal(squashLabel(squashInfo({ role: "system", message_id: "squash_x", text: "" })!), "已折叠 #?~#? 的操作");
 });
 
 test("摘要消息走默认折叠的 <pre>，不走 Markdown", () => {
