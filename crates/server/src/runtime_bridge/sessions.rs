@@ -803,6 +803,18 @@ impl RuntimeService {
     }
 }
 
+/// 一个会话里和子代理有关的事件，按 seq 排。两支分开写，各自走 (stream_id,type,seq) 索引；
+/// 写成一个 OR 条件时会把整条流逐行读一遍，而界面每 5 秒取一次。
+/// Subagent events of one session in seq order. Two branches, each on the (stream_id,type,seq)
+/// index; a single OR condition reads every row of the stream, and the UI asks every 5 seconds.
+pub(super) const SUBAGENT_EVENTS_SQL: &str = "SELECT type, payload_json, at_ms FROM (
+     SELECT type, payload_json, at_ms, seq FROM event
+     WHERE stream_id = ?1 AND type IN ('subagent.started','subagent.completed','subagent.failed')
+     UNION ALL
+     SELECT type, payload_json, at_ms, seq FROM event
+     WHERE stream_id = ?1 AND type = 'tool.state' AND json_extract(payload_json,'$.name') = 'subagent')
+     ORDER BY seq ASC";
+
 /// One session-scoped projection for both the UI and the parent tool.
 /// The UI keeps its paged session rows; the tool also sees pre-upgrade event-only children.
 pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>, session_id: &str, limit: Option<i64>) -> Result<Vec<Value>> {
@@ -819,14 +831,7 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                 });
             }
 
-            let mut ev_q = c.prepare(
-                "SELECT type, payload_json, at_ms
-                 FROM event
-                 WHERE stream_id = ?1
-                   AND (type IN ('subagent.started','subagent.completed','subagent.failed')
-                        OR (type = 'tool.state' AND json_extract(payload_json,'$.name') = 'subagent'))
-                 ORDER BY seq ASC",
-            )?;
+            let mut ev_q = c.prepare(SUBAGENT_EVENTS_SQL)?;
             let mut by_child: HashMap<String, Value> = HashMap::new();
             let mut by_call: HashMap<String, Value> = HashMap::new();
             let mut ev_rows = ev_q.query([&session_id])?;

@@ -813,3 +813,23 @@ async fn directory_queries_use_event_indexes() {
         assert!(event_steps.iter().any(|step| step.contains("event_stream_activity_at")), "{plan:#?}");
     }
 }
+
+/// 子代理列表每 5 秒取一次；它的事件查询只能按类型走索引，不能把整条流读一遍。
+/// The subagent list is fetched every 5 seconds; its event query must go through the type index
+/// and never read the whole stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_event_query_uses_the_type_index() {
+    let f = Fixture::new();
+    let plan = f.service.store.read_with(|c| {
+        let mut steps = Vec::<String>::new();
+        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", super::sessions::SUBAGENT_EVENTS_SQL))?;
+        let mut rows = q.query(["s"])?;
+        while let Some(r) = rows.next()? { steps.push(r.get(3)?); }
+        Ok(steps)
+    }).unwrap();
+    let event_steps: Vec<&String> = plan.iter().filter(|step| step.contains(" event")).collect();
+    assert_eq!(event_steps.len(), 2, "{plan:#?}");
+    for step in event_steps {
+        assert!(step.starts_with("SEARCH event USING INDEX event_stream_type_seq (stream_id=? AND type=?"), "{plan:#?}");
+    }
+}
