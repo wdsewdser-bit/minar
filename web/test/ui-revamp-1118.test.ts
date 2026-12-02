@@ -17,7 +17,7 @@ test("replay associates injected input without duplicating the owning turn", () 
   const delivered = event(5, "input.delivered", {input_id: "b", message_id: "u2", run_id: "run", effective_at: "next_step"});
   const history = [delivered, queued, first, steer, started];
   assert.deepEqual(inputDeliveryByMessage(history).get("u2"), {label: "已注入当前回合", runId: "run"});
-  assert.match(inputDeliveryByMessage(history).get("u3")!.label, /等待当前回合到安全边界/);
+  assert.match(inputDeliveryByMessage(history).get("u3")!.label, /打断当前输出后送达/);
   assert.deepEqual([...runIdsByUserTurn(history)], [["u1", "run"]]);
 });
 

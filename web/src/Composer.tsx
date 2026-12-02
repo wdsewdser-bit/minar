@@ -109,7 +109,7 @@ export function SessionControls(props: SessionControlsProps) {
       </Show>
       {row("运行中发送",
         <Select ariaLabel="运行中发送方式" placement="bottom-end" width={240} value={props.delivery} onChange={(v) => props.onDelivery(v as "queue" | "steer")}
-          options={[{ value: "queue", label: "排队", hint: "等当前回合结束再处理" }, { value: "steer", label: "插话", hint: "立即插入并影响当前回合" }]} />,
+          options={[{ value: "queue", label: "排队", hint: "等当前工具结束后送达" }, { value: "steer", label: "插话", hint: "打断当前输出立即送达，运行中的工具转入后台" }]} />,
       )}
     </>
   );
@@ -149,8 +149,8 @@ export function PermissionTag(props: { policyId?: string; disabled?: boolean; on
 export function DeliveryToggle(props: { value: "queue" | "steer"; onChange: (v: "queue" | "steer") => void }) {
   return (
     <div class="segmented mini" role="radiogroup" aria-label="运行中发送方式">
-      <button type="button" role="radio" aria-checked={props.value === "queue"} class={props.value === "queue" ? "on" : ""} title="等当前回合结束再处理" onClick={() => props.onChange("queue")}>排队</button>
-      <button type="button" role="radio" aria-checked={props.value === "steer"} class={props.value === "steer" ? "on" : ""} title="立即插入并影响当前回合" onClick={() => props.onChange("steer")}>插话</button>
+      <button type="button" role="radio" aria-checked={props.value === "queue"} class={props.value === "queue" ? "on" : ""} title="等当前工具结束后送达" onClick={() => props.onChange("queue")}>排队</button>
+      <button type="button" role="radio" aria-checked={props.value === "steer"} class={props.value === "steer" ? "on" : ""} title="打断当前输出立即送达，运行中的工具转入后台" onClick={() => props.onChange("steer")}>插话</button>
     </div>
   );
 }
@@ -237,7 +237,7 @@ export function Composer(props: {
         ref={area}
         rows={1}
         aria-label="消息输入框"
-        placeholder={props.running ? props.delivery === "steer" ? "回合运行中，发送的消息会插话到当前回合" : "回合运行中，发送的消息会排队到下一回合" : coarse ? "输入消息" : "输入消息，Enter 发送，Shift+Enter 换行"}
+        placeholder={props.running ? props.delivery === "steer" ? "回合运行中，发送的消息会打断当前输出并立即送达" : "回合运行中，发送的消息会在当前工具结束后送达" : coarse ? "输入消息" : "输入消息，Enter 发送，Shift+Enter 换行"}
         value={props.text}
         onInput={(e) => { props.onText(e.currentTarget.value); grow(); }}
         onFocus={props.onFocus}

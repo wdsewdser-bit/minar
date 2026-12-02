@@ -1,25 +1,41 @@
-//! Short admission fence owned by one run, not by the session or tool catalog.
-use std::sync::Mutex;
+//! Linearizes foreground tool admission with the end of the run that issued it.
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TurnInputState { pub waiting: bool, pub steer: bool, pub hard_stopped: bool }
 
+#[derive(Debug)]
 pub struct TurnInputControl {
-    fence: Mutex<()>,
+    /// Guards admission and counts the tool calls the native run still has open.
+    fence: Mutex<usize>,
     state: watch::Sender<TurnInputState>,
 }
 
 impl Default for TurnInputControl {
-    fn default() -> Self { Self { fence: Mutex::new(()), state: watch::channel(TurnInputState::default()).0 } }
+    fn default() -> Self { Self { fence: Mutex::new(0), state: watch::channel(TurnInputState::default()).0 } }
+}
+
+/// One tool call of a native run, from its arrival at the host until its result is returned.
+#[derive(Debug)]
+pub struct OpenToolCall(Arc<TurnInputControl>);
+
+impl Drop for OpenToolCall {
+    fn drop(&mut self) {
+        let mut open = self.0.fence.lock().expect("run admission fence");
+        *open = open.saturating_sub(1);
+    }
 }
 
 impl TurnInputControl {
     pub fn state(&self) -> TurnInputState { *self.state.borrow() }
     pub fn subscribe(&self) -> watch::Receiver<TurnInputState> { self.state.subscribe() }
-    pub(crate) fn enqueue(&self, steer: bool) {
-        let _fence = self.fence.lock().expect("run admission fence");
+    /// Marks an input as waiting and returns how many tool calls are open at that instant.
+    /// After a steer no further call is admitted, so the count can only fall.
+    pub(crate) fn enqueue(&self, steer: bool) -> usize {
+        let open = self.fence.lock().expect("run admission fence");
         self.state.send_modify(|s| { if !s.hard_stopped { s.waiting = true; s.steer |= steer; } });
+        *open
     }
     pub(crate) fn hard_stop(&self) {
         let _fence = self.fence.lock().expect("run admission fence");
@@ -29,6 +45,14 @@ impl TurnInputControl {
         let _fence = self.fence.lock().expect("run admission fence");
         let state = self.state();
         (!state.steer && !state.hard_stopped).then(admit)
+    }
+    /// Admits one tool call of a native run and keeps it counted until the guard is dropped.
+    pub fn open_tool_call(self: &Arc<Self>) -> Option<OpenToolCall> {
+        let mut open = self.fence.lock().expect("run admission fence");
+        let state = self.state();
+        if state.steer || state.hard_stopped { return None; }
+        *open += 1;
+        Some(OpenToolCall(Arc::clone(self)))
     }
     pub fn promote<T>(&self, promote: impl FnOnce() -> T) -> Option<T> {
         let _fence = self.fence.lock().expect("run admission fence");

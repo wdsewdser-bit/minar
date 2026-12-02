@@ -517,9 +517,14 @@ async fn handle_mcp_tool(
         Err(reply) => return reply,
     };
 
-    if reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()).is_some_and(|control| control.admit(|| ()).is_none()) {
-        return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"})));
-    }
+    // Counted while open, so a steer can tell a run that is only generating from one that is running tools.
+    let _open_call = match reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()) {
+        Some(control) => match control.open_tool_call() {
+            Some(open) => Some(open),
+            None => return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"}))),
+        },
+        None => None,
+    };
     let readonly = reg.tool_runner.readonly_tool_access();
     let external_tool = readonly.is_none() && harness_tools::mcp::is_mcp_tool_name(&req.tool)
         && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);

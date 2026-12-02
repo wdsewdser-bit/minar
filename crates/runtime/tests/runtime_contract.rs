@@ -2821,6 +2821,170 @@ async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
     assert_ne!(next.await.unwrap().unwrap().run_id, old.run_id);
 }
 
+/// A native tool loop (Claude SDK) only yields at a tool boundary when the run is marked waiting.
+#[tokio::test]
+async fn a_notice_queued_behind_a_native_run_marks_it_waiting_for_the_tool_boundary() {
+    use harness_runtime::InputBoundary;
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    backend.push_scripts([
+        FakeStepScript::text("long native run").with_barriers(started.clone(), release.clone()),
+        FakeStepScript::text("notice handled"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("native-notice"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let first = actor.submit_turn_channel(TurnRequest::new("work")).await.unwrap();
+    entered.await;
+    assert!(!backend.input_controls()[0].state().waiting);
+    // A job notice is a plain queued turn: it has no deferred user-input channels.
+    let notice = actor.submit_turn_channel(TurnRequest::new("job finished")).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
+    assert!(backend.input_controls()[0].state().waiting, "the bridge must stop at its next completed tool batch");
+    assert!(!backend.input_controls()[0].state().steer, "a queued notice must not detach running tools");
+    release.notify_one();
+    first.await.unwrap().unwrap();
+    notice.await.unwrap().unwrap();
+}
+
+/// While the model is only thinking or writing there is no tool boundary to wait for.
+#[tokio::test]
+async fn steer_interrupts_a_native_run_that_has_no_open_tool_call() {
+    use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
+    let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    backend.push_scripts([
+        FakeStepScript::text("a long answer").with_barriers(started.clone(), never_released),
+        FakeStepScript::text("steered run"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("native-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
+    entered.await;
+    let (disposition, prepare, next) = actor.admit_turn(TurnRequest::new("stop, do this instead"), InputPolicy::Steer).await.unwrap();
+    let old = tokio::time::timeout(Duration::from_secs(3), old).await.expect("the steer must not wait for the generation to finish").unwrap().unwrap();
+    assert_eq!(old.status, RunStatus::Cancelled);
+    assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
+    assert_eq!(disposition.await.unwrap(), InputDisposition::Prepare);
+    prepare.send(TurnRequest::new("stop, do this instead")).unwrap();
+    assert_ne!(next.await.unwrap().unwrap().run_id, old.run_id);
+}
+
+/// An open tool call is handed to the background by the fence; cancelling the run would kill it.
+#[tokio::test]
+async fn steer_leaves_a_native_run_alone_while_a_tool_call_is_open() {
+    use harness_runtime::{InputBoundary, InputPolicy};
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    backend.push_scripts([
+        FakeStepScript::text("native run with a tool").with_barriers(started.clone(), release.clone()),
+        FakeStepScript::text("steered run"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("native-steer-tool"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let old = actor.submit_turn_channel(TurnRequest::new("run the build")).await.unwrap();
+    entered.await;
+    let control = backend.input_controls()[0].clone();
+    let open_call = control.open_tool_call().expect("a running native run admits its tool calls");
+    let (_disposition, _prepare, _next) = actor.admit_turn(TurnRequest::new("also check this"), InputPolicy::Steer).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().state, SessionActorState::Running);
+    assert!(control.state().steer, "the open call is detached through the fence");
+    assert!(control.open_tool_call().is_none(), "no further call may start in the steered run");
+    drop(open_call);
+    release.notify_one();
+    let old = old.await.unwrap().unwrap();
+    assert_eq!(old.status, RunStatus::Succeeded, "the run was not cancelled under its open tool call");
+}
+
+#[tokio::test]
+async fn steer_cancels_an_api_step_that_is_still_generating() {
+    use harness_runtime::{InputDisposition, InputPolicy};
+    let (started, never_released) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::text("a long answer").with_barriers(started.clone(), never_released),
+        FakeStepScript::text("steered run"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("api-steer"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
+    entered.await;
+    let (disposition, prepare, next) = actor.admit_turn(TurnRequest::new("stop"), InputPolicy::Steer).await.unwrap();
+    let old = tokio::time::timeout(Duration::from_secs(3), old).await.expect("the steer must not wait for the step").unwrap().unwrap();
+    assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
+    assert_eq!(disposition.await.unwrap(), InputDisposition::Prepare);
+    prepare.send(TurnRequest::new("stop")).unwrap();
+    assert_ne!(next.await.unwrap().unwrap().run_id, old.run_id);
+}
+
+/// A job notice cannot be injected into the next step, so the run yields once its tool batch is complete.
+#[tokio::test]
+async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("tool output")));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("a"), "read".into(), json!({}))]),
+        FakeStepScript::text("notice handled"),
+        FakeStepScript::text("this step of the first run must not be requested"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("api-notice"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
+    let tool_started = started.notified();
+    let first = actor.submit_turn_channel(TurnRequest::new("long task")).await.unwrap();
+    tool_started.await;
+    let notice = actor.submit_turn_channel(TurnRequest::new("JOB_FINISHED_NOTICE")).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
+    release.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(3), first).await.expect("the run must yield after its tool batch").unwrap().unwrap();
+    assert_eq!(first.status, RunStatus::Succeeded);
+    assert!(first.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
+    assert_eq!(first.tool_outputs[0].output, "tool output");
+    let notice = notice.await.unwrap().unwrap();
+    assert_ne!(notice.run_id, first.run_id);
+    let requests = backend.recorded_requests();
+    assert_eq!(requests.len(), 2, "the first run made no further model request");
+    // This actor has no context store; the server test checks that the tool results precede the notice.
+    assert!(serde_json::to_string(&requests[1].messages).unwrap().contains("JOB_FINISHED_NOTICE"));
+}
+
+#[tokio::test]
+async fn an_input_accepted_before_a_run_starts_marks_that_run_waiting() {
+    use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (second_started, second_release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    backend.push_scripts([
+        FakeStepScript::text("first").with_barriers(started.clone(), release.clone()),
+        FakeStepScript::text("second").with_barriers(second_started.clone(), second_release.clone()),
+        FakeStepScript::text("third"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("queued-early"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let first = actor.submit_turn_channel(TurnRequest::new("one")).await.unwrap();
+    entered.await;
+    let (a, prepare_a, reply_a) = actor.admit_turn(TurnRequest::new("two"), InputPolicy::Queue).await.unwrap();
+    let (b, prepare_b, reply_b) = actor.admit_turn(TurnRequest::new("three"), InputPolicy::Queue).await.unwrap();
+    let second_entered = second_started.notified();
+    release.notify_one();
+    first.await.unwrap().unwrap();
+    assert_eq!(a.await.unwrap(), InputDisposition::Prepare);
+    prepare_a.send(TurnRequest::new("two")).unwrap();
+    second_entered.await;
+    // "three" was accepted while the first run was active, so nothing told the second run about it.
+    assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
+    assert!(backend.input_controls()[1].state().waiting, "the second run must yield at its next tool boundary");
+    second_release.notify_one();
+    reply_a.await.unwrap().unwrap();
+    assert_eq!(b.await.unwrap(), InputDisposition::Prepare);
+    prepare_b.send(TurnRequest::new("three")).unwrap();
+    reply_b.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
     use harness_runtime::{InputDisposition, InputPolicy};

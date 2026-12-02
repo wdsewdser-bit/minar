@@ -405,6 +405,7 @@ pub struct SessionActorConfig {
     clock: Arc<dyn Clock>,
     job_wake: Arc<Notify>,
     idle_wake_tx: Option<mpsc::Sender<()>>,
+    busy_wake_tx: Option<mpsc::Sender<()>>,
 }
 
 impl std::fmt::Debug for SessionActorConfig {
@@ -451,6 +452,7 @@ impl SessionActorConfig {
             clock: Arc::new(SystemClock),
             job_wake: Arc::new(Notify::new()),
             idle_wake_tx: None,
+            busy_wake_tx: None,
         }
     }
 
@@ -483,6 +485,13 @@ impl SessionActorConfig {
     /// 绑定空闲唤醒通知通道（由宿主接收并投递 job_notification）/ Attach idle-wake sender channel.
     pub fn with_idle_wake_tx(mut self, tx: mpsc::Sender<()>) -> Self {
         self.idle_wake_tx = Some(tx);
+        self
+    }
+
+    /// 回合进行中有后台作业结束时的唤醒通道：宿主据此把结束通知排进队列，在当前工具批结束后送达。
+    /// Wake channel for jobs that finish while a turn runs, so the host can queue their notices now.
+    pub fn with_busy_wake_tx(mut self, tx: mpsc::Sender<()>) -> Self {
+        self.busy_wake_tx = Some(tx);
         self
     }
 
@@ -1101,6 +1110,8 @@ impl SessionActorHandle {
             cache_keeper:Default::default(), cache_request:None, cache_policy:None,
             job_wake: config.job_wake,
             idle_wake_tx: config.idle_wake_tx,
+            busy_wake_tx: config.busy_wake_tx,
+            job_wake_deferred: false,
         };
         tokio::spawn(actor.run_loop(rx));
         Ok(Self {
@@ -1657,6 +1668,9 @@ struct SessionActor<B, T> {
     cache_policy:Option<crate::cache_keepalive::Policy>,
     job_wake: Arc<Notify>,
     idle_wake_tx: Option<mpsc::Sender<()>>,
+    busy_wake_tx: Option<mpsc::Sender<()>>,
+    /// A wake was consumed while a turn ran; repeat it once the turn ends.
+    job_wake_deferred: bool,
 }
 
 impl<B, T> SessionActor<B, T>
@@ -1721,6 +1735,13 @@ where
                                 }
                                 None => break,
                             }
+                        }
+                        // A job finished while this turn runs. The host queues its notice now so it
+                        // is delivered at the next tool boundary; the idle wake is repeated at turn end.
+                        _ = self.job_wake.notified(), if self.busy_wake_tx.is_some() => {
+                            if let Some(tx) = &self.busy_wake_tx { let _ = tx.try_send(()); }
+                            self.job_wake_deferred = true;
+                            self.active_turn = Some(turn);
                         }
                         observation = recv_cache_observation(&mut turn.cache_observations) => {
                             if let Some(observation) = observation {
@@ -1934,14 +1955,23 @@ where
                     let _ = reply.send(Err(RuntimeError::QueueFull { capacity: self.max_pending_turns }));
                     return None;
                 }
-                if let (Some(input), Some(turn)) = (deferred.as_mut(), self.active_turn.as_mut()) {
-                    input.route = turn.last_executed_target.clone();
-                    input.origin_run = Some(turn.run_id.clone());
-                    let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id);
-                    if boundary != InputBoundary::NextTurn {
-                        turn.input_control.enqueue(input.policy == InputPolicy::Steer);
+                if let Some(turn) = self.active_turn.as_mut() {
+                    if let Some(input) = deferred.as_mut() {
+                        input.route = turn.last_executed_target.clone();
+                        input.origin_run = Some(turn.run_id.clone());
                     }
-                    if input.policy == InputPolicy::Steer && boundary == InputBoundary::Api && !turn.cancel.is_cancelled() {
+                    let steer = deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer);
+                    let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id);
+                    // Anything queued behind this run, a job notice included, waits for its next tool boundary.
+                    let open_tool_calls = if boundary != InputBoundary::NextTurn { turn.input_control.enqueue(steer) } else { 0 };
+                    // A steer does not wait for the model. A native run is interrupted only while it has
+                    // no tool call open: open calls are detached by the fence and its batch hook ends the run.
+                    let interrupt = steer && !turn.cancel.is_cancelled() && match boundary {
+                        InputBoundary::Api => true,
+                        InputBoundary::ClaudeSdk => open_tool_calls == 0,
+                        InputBoundary::NextTurn => false,
+                    };
+                    if interrupt {
                         turn.end_reason = Some("user_steered");
                         // In-flight tools get the fence, not the hard stop token.
                         if !matches!(turn.phase, InFlightPhase::RunningTools(_)) { turn.cancel.cancel(); }
@@ -2538,6 +2568,12 @@ where
             early_stop_resumed: false,
         };
 
+        // Inputs accepted before this run started must not wait for its natural end either.
+        if !self.pending_turns.is_empty()
+            && self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::NextTurn
+        {
+            turn.input_control.enqueue(false);
+        }
         if let Err(error) = self.backend.on_turn_start(
             &self.session_id, &turn.run_id, &turn.events, turn.request.job_notification_meta.is_none(),
         ) {
@@ -2867,6 +2903,22 @@ where
         Some(plan)
     }
 
+    /// At a completed tool batch: whether the next queued input cannot join this run's next step
+    /// (a job notice, an input with attachments or its own model, one accepted before this run).
+    /// Such an input must not wait for the whole run, so the run ends here and it starts the next one.
+    fn queued_input_needs_its_own_run(&self, turn: &ActiveTurn) -> bool {
+        let Some(head) = self.pending_turns.front() else { return false; };
+        if turn.cancel.is_cancelled() || self.in_turn_rollover_limit.is_some()
+            || self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::Api { return false; }
+        let joins_next_step = head.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Queue
+                && input.origin_run.as_ref() == Some(&turn.run_id) && input.route == turn.last_executed_target)
+            && head.request.override_selector.is_none() && !head.request.user_input.trim().is_empty()
+            && turn.request.job_notification_meta.is_none()
+            && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
+            && (self.store.is_none() || self.tower_engine.is_some());
+        !joins_next_step
+    }
+
     fn settle_step_input(&mut self, turn: &mut ActiveTurn) {
         use crate::input_dispatch::DispatchState;
         let Some((plan, selected)) = turn.dispatching.take() else { return; };
@@ -3111,6 +3163,12 @@ where
                     turn.closed_for_steer = true;
                     turn.cancel.cancel();
                     self.finish_turn(turn, RunStatus::Cancelled, None);
+                    return;
+                }
+                if self.queued_input_needs_its_own_run(&turn) {
+                    // The tool results are complete; the queued input follows them in the next run.
+                    turn.end_reason = Some("batch_boundary");
+                    self.finish_turn(turn, RunStatus::Succeeded, None);
                     return;
                 }
                 if turn.steps_executed >= self.max_steps_per_turn {
@@ -3651,6 +3709,7 @@ where
 
     fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
         turn.input_control.hard_stop(); // Retire this native lease even if the next run changes providers.
+        if std::mem::take(&mut self.job_wake_deferred) { self.job_wake.notify_one(); }
         // 回合结束前的有效目标（用于核对借调确实发生过）/ Effective target before Idle revert.
         let end_active = self.tier_router.active().clone();
 

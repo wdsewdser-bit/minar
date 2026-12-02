@@ -188,6 +188,7 @@ impl RuntimeService {
         let initial_run_seq = self.next_run_seq_for_session(session_id)?;
         let job_wake = Arc::new(tokio::sync::Notify::new());
         let (idle_wake_tx, idle_wake_rx) = tokio::sync::mpsc::channel(1);
+        let (busy_wake_tx, busy_wake_rx) = tokio::sync::mpsc::channel(1);
         let mut cfg =
             SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
                 .with_initial_run_seq(initial_run_seq)
@@ -197,6 +198,7 @@ impl RuntimeService {
                 .with_context_config(ContextAssemblyConfig::default())
                 .with_job_wake(Arc::clone(&job_wake))
                 .with_idle_wake_tx(idle_wake_tx)
+                .with_busy_wake_tx(busy_wake_tx)
                 .with_reconstructed_context(
                     reconstruct_session_context_from_events(
                         &self.store,
@@ -269,7 +271,7 @@ impl RuntimeService {
             self.registry.agy_mcp().set_is_subagent(session_id, true);
         }
         let job_notifications = job_notifications::NotificationWorker::spawn(
-            self, session_id.to_owned(), handle.clone(), Arc::clone(&features_arc), idle_wake_rx,
+            self, session_id.to_owned(), handle.clone(), Arc::clone(&features_arc), idle_wake_rx, busy_wake_rx,
         );
         sessions.insert(
             session_id.to_owned(),

@@ -146,24 +146,24 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   {
     const inputId = typeof d.input_id === "string" ? d.input_id : "";
     if (e.type === "input.enqueued" && inputId && d.role === "system_notification") {
-      // 通知也是一条排队的输入：前面的回合没结束时它停在时间线末尾，要说明它在等什么。
-      // 轮到它的回合开始时由下面的 run.started 分支清掉。
+      // 通知也是一条排队的输入：前面的回合还在跑时它停在时间线末尾，要说明它在等什么。
+      // 服务端在当前工具批结束后就让出回合，不等整个回合跑完；轮到它时由下面的 run.started 分支清掉。
       // A notification is a queued input too: while an earlier run is still going it sits at the
-      // end of the timeline and has to say what it is waiting for. The run.started branch below
-      // clears it when its own run begins.
+      // end of the timeline and has to say what it is waiting for. The server yields the run after
+      // its current tool batch, not at its end. The run.started branch below clears the label.
       const id = String(d.message_id ?? inputId);
       st.deliveryByInput.set(inputId, id);
       st.inputDelivery = new Map(st.inputDelivery);
-      st.inputDelivery.set(id, { label: "已排队 · 前面的回合结束后处理" });
+      st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后处理" });
     } else if (e.type === "input.enqueued" && inputId) {
       const id = String(d.message_id ?? inputId);
       st.deliveryByInput.set(inputId, id);
       if (d.requested_delivery === "steer") {
         st.inputDelivery = new Map(st.inputDelivery);
-        st.inputDelivery.set(id, { label: "插话 · 等待当前回合到安全边界，不停止工具" });
+        st.inputDelivery.set(id, { label: "插话 · 打断当前输出后送达，运行中的工具转入后台" });
       } else if (d.requested_delivery === "queue") {
         st.inputDelivery = new Map(st.inputDelivery);
-        st.inputDelivery.set(id, { label: "已排队" });
+        st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后送达" });
       }
     } else if (e.type === "run.started" && Array.isArray(d.input_ids)) {
       let cloned = false;

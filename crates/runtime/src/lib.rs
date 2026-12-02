@@ -8,7 +8,7 @@ pub mod actor;
 mod input_dispatch;
 pub use input_dispatch::StepDispatch;
 mod turn_control;
-pub use turn_control::{TurnInputControl, TurnInputState};
+pub use turn_control::{OpenToolCall, TurnInputControl, TurnInputState};
 pub mod behavior_gate;
 mod user_content;
 pub mod early_stop;

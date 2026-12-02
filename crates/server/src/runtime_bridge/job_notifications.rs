@@ -55,17 +55,41 @@ struct Drain {
     inflight: Mutex<BTreeSet<String>>,
 }
 
+/// Which pending notices one delivery round may admit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The actor reported idle: everything pending.
+    All,
+    /// Steer-delivered notices (quota.wrap), also while a turn is running.
+    Urgent,
+    /// A job finished while a turn is running: only notices that follow its next tool boundary.
+    Running,
+}
+
+const MID_WORK_NOTICE_HINT: &str = "If this arrived while other work was in progress, take it into account and continue that work.\n";
+
+/// 命令和守护进程的结束通知不等整个回合：排进队列，当前工具批结束后送达。
+/// Finished commands and daemons are queued at once and delivered after the current tool batch.
+pub(super) fn delivers_at_tool_boundary(kind: &str) -> bool {
+    kind == "daemon" || (kind.starts_with("job.") && kind != "job.subagent")
+}
+
 impl Drain {
-    /// urgent_only: only steer-delivered notices, also while a turn is running.
-    async fn round(&self, urgent_only: bool) -> Result<()> {
+    async fn round(&self, scope: Scope) -> Result<()> {
         let (store, sid) = (&self.store, &self.sid);
         if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { return Ok(()); }
         // Briefly debounce native completions; legacy notification kinds stay separate.
         let mut rows = store.list_undelivered_job_notifications(Some(sid))?;
-        if urgent_only { rows.retain(|row| notification_policy(&row.kind).is_some()); }
+        let admitted = |kind: &str| match scope {
+            Scope::All => true,
+            Scope::Urgent => notification_policy(kind).is_some(),
+            Scope::Running => delivers_at_tool_boundary(kind),
+        };
+        rows.retain(|row| admitted(&row.kind));
         if rows.iter().any(|row| row.kind == "job.bridge") {
             tokio::time::sleep(Duration::from_millis(120)).await;
             rows = store.list_undelivered_job_notifications(Some(sid))?;
+            rows.retain(|row| admitted(&row.kind));
         }
         rows.retain(|row| !serde_json::from_str::<Value>(&row.payload)
             .is_ok_and(|payload| payload["deferred_until_user"] == true));
@@ -148,6 +172,7 @@ impl NotificationWorker {
         handle: SessionActorHandle,
         features: Arc<Mutex<HarnessFeatures>>,
         mut wake: mpsc::Receiver<()>,
+        mut busy_wake: mpsc::Receiver<()>,
     ) -> Self {
         let drain = Arc::new(Drain {
             store: svc.store.clone(),
@@ -166,18 +191,24 @@ impl NotificationWorker {
         let (round_tx, rounds) = tokio::sync::watch::channel(0);
         let main = Arc::clone(&drain);
         let task = tokio::spawn(async move {
-            while wake.recv().await.is_some() {
-                if let Err(error) = main.round(false).await {
+            loop {
+                let scope = tokio::select! {
+                    biased;
+                    idle = wake.recv() => if idle.is_some() { Scope::All } else { break },
+                    busy = busy_wake.recv() => if busy.is_some() { Scope::Running } else { break },
+                };
+                if let Err(error) = main.round(scope).await {
                     eprintln!("job notification delivery for {} failed: {error}", main.sid);
                 }
+                // Tests count completed idle drains; a mid-turn round only queues notices.
                 #[cfg(test)]
-                round_tx.send_modify(|n| *n += 1);
+                if scope == Scope::All { round_tx.send_modify(|n| *n += 1); }
             }
         });
         let (urgent, mut urgent_rx) = mpsc::channel(1);
         let urgent_task = tokio::spawn(async move {
             while urgent_rx.recv().await.is_some() {
-                if let Err(error) = drain.round(true).await {
+                if let Err(error) = drain.round(Scope::Urgent).await {
                     eprintln!("urgent notification delivery for {} failed: {error}", drain.sid);
                 }
             }
@@ -296,6 +327,8 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     summaries.push(summary);
     notifications.push(raw);
     }
+    // Such a notice may arrive at a tool boundary of unfinished work rather than after it.
+    if delivers_at_tool_boundary(&row.kind) { prompt.push_str(MID_WORK_NOTICE_HINT); }
     let auto_handoff = (row.kind == AUTO_WAKE_KIND).then(|| serde_json::from_str::<AutoHandoff>(&row.payload)).transpose()?;
     if auto_handoff.is_some() { prompt = AUTO_WAKE_PROMPT.to_owned(); }
     let summary = summaries.join(" · ");
@@ -576,8 +609,9 @@ mod tests {
         f.shutdown().await;
     }
 
+    /// A command that ends while a turn runs is queued at once; it does not wait for an idle actor.
     #[tokio::test]
-    async fn native_completion_queues_behind_busy_turn() {
+    async fn native_completion_is_queued_while_the_turn_runs() {
         let f = Fixture::new();
         let sid = f.create();
         let handle = f.service.ensure_session(&sid).unwrap();
@@ -591,17 +625,71 @@ mod tests {
         let id = jobs.register_bridge_job(JobKind::Exec,"busy completion".into(),CancelToken::new(),"detached-origin");
         assert!(jobs.promote(&id).unwrap());
         jobs.finish_job(&id,JobState::Succeeded,Some(0),vec![],None);
-        let pending = f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap();
-        assert!(pending.iter().any(|row| row.id == format!("notif-job-{id}")));
-        assert!(f.events(&sid, "input.enqueued").is_empty());
+        let queued = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let inputs = f.events(&sid, "input.enqueued");
+                if !inputs.is_empty() && handle.snapshot().await.unwrap().pending_turns == 1 { return inputs; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the completion notice was not queued while the turn was running");
+        assert_eq!(queued[0]["role"], "system_notification");
         assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
         assert_eq!(f.model.requests.lock().unwrap().len(), 1);
-        assert_eq!(*rounds.borrow(), 0);
         release.notify_one();
         assert_eq!(busy.await.unwrap().unwrap().status, RunStatus::Succeeded);
         wait_round(&mut rounds, 1).await;
         assert_eq!(f.model.requests.lock().unwrap().len(), 2);
+        assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
         f.shutdown().await;
+    }
+
+    /// The run does not go on to its next model step with a finished command still waiting behind it.
+    #[tokio::test]
+    async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "detached-origin");
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        f.model.scripts.lock().unwrap().extend([
+            vec![ModelEvent::ToolCall { call_id: CallId::new("read-missing"), name: "read".into(), input: json!({"path":"missing-file"}) }],
+            vec![ModelEvent::TextDelta { text: "notice handled".into() }],
+            vec![ModelEvent::TextDelta { text: "LATER_STEP_OF_THE_FIRST_RUN".into() }],
+        ]);
+        let first = handle.submit_turn_channel(TurnRequest::new("a long task")).await.unwrap();
+        let id = jobs.register_bridge_job(JobKind::Exec,"mid-run completion".into(),CancelToken::new(),"detached-origin");
+        assert!(jobs.promote(&id).unwrap());
+        jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("MID_RUN_COMMAND_OUTPUT".into()), 0);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.events(&sid, "input.enqueued").is_empty() || handle.snapshot().await.unwrap().pending_turns != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the notice was not queued while the run was active");
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        release.notify_one();
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(first.status, RunStatus::Succeeded);
+        assert_eq!(first.tool_outputs.len(), 1, "the tool batch in flight was completed first");
+        assert!(first.events.iter().any(|event| matches!(event,
+            harness_types::events::PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
+        wait_round(&mut rounds, 1).await;
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "the first run must not request another model step before the notice");
+        let sent = serde_json::to_string(&requests[1].messages).unwrap();
+        let (tool_at, notice_at) = (sent.find("read-missing").expect("tool batch kept in context"), sent.find("MID_RUN_COMMAND_OUTPUT").expect("notice delivered"));
+        assert!(tool_at < notice_at, "the notice follows the finished tool batch");
+        assert!(sent.contains("continue that work"), "the model is told it may be mid-task");
+        drop(requests);
+        f.shutdown().await;
+    }
+
+    /// Subagent results keep waiting for an idle actor: only command and daemon notices are queued mid-turn.
+    #[test]
+    fn only_command_and_daemon_notices_follow_the_tool_boundary() {
+        for kind in ["job.bridge", "job.exec", "job.run_code", "daemon"] { assert!(delivers_at_tool_boundary(kind), "{kind}"); }
+        for kind in ["job.subagent", "quota.wrap", "quota.resume", AUTO_WAKE_KIND] { assert!(!delivers_at_tool_boundary(kind), "{kind}"); }
     }
 
     #[tokio::test]
@@ -663,6 +751,12 @@ mod tests {
         let withdrawn=f.service.store.get_job_notification(already_queued).unwrap().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"],true);
         assert!(f.events(&sid,"input.enqueued").iter().all(|event| event["role"]!="system_notification"));
+        // The independent session's turn is settled by a detached task; let it release the store first.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.service.pending_submissions.lock().unwrap().get(&other).is_some_and(|count| *count > 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the independent turn did not settle");
         f.shutdown().await;
     }
 
@@ -1450,7 +1544,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_actor_delivers_only_after_the_active_turn() {
+    async fn busy_actor_queues_the_notice_and_delivers_it_after_the_active_turn() {
         let f = Fixture::new();
         let sid = f.create();
         let handle = f.service.ensure_session(&sid).unwrap();
@@ -1463,8 +1557,14 @@ mod tests {
         assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
         let job = jobs.register_job(JobKind::Exec, "finish during the turn", CancelToken::default());
         jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
+        // The notice is queued behind the running turn at once, so its card and tool-boundary delivery do not wait for idle.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.events(&sid, "input.enqueued").is_empty() || handle.snapshot().await.unwrap().pending_turns != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("the notice was not queued while the turn was running");
         assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
-        assert!(f.events(&sid, "input.enqueued").is_empty());
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
         assert_eq!(*rounds.borrow(), 0);
         release.notify_one();
         assert_eq!(active.await.unwrap().unwrap().status, RunStatus::Succeeded);

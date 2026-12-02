@@ -158,6 +158,8 @@ pub struct FakeBackend {
     capabilities: RequestCapabilities,
     scripts: Arc<Mutex<VecDeque<FakeStepScript>>>,
     recorded_requests: Arc<Mutex<Vec<PreparedRequest>>>,
+    input_boundary: crate::InputBoundary,
+    input_controls: Arc<Mutex<Vec<Arc<crate::TurnInputControl>>>>,
 }
 
 impl Default for FakeBackend {
@@ -173,7 +175,20 @@ impl FakeBackend {
             capabilities,
             scripts: Arc::new(Mutex::new(VecDeque::new())),
             recorded_requests: Arc::new(Mutex::new(Vec::new())),
+            input_boundary: crate::InputBoundary::Api,
+            input_controls: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// 指定回合中途输入的边界类型（默认由 actor 持有工具循环）/ Choose who owns the tool loop.
+    pub fn with_input_boundary(mut self, boundary: crate::InputBoundary) -> Self {
+        self.input_boundary = boundary;
+        self
+    }
+
+    /// 每个模型步收到的输入控制句柄，按请求顺序 / The input control handed to each step, in request order.
+    pub fn input_controls(&self) -> Vec<Arc<crate::TurnInputControl>> {
+        self.input_controls.lock().expect("controls lock").clone()
     }
 
     /// 入队一个模型步骤脚本 / Push a scripted step onto the FIFO queue.
@@ -196,6 +211,18 @@ impl FakeBackend {
 impl RuntimeBackend for FakeBackend {
     fn capabilities(&self) -> RequestCapabilities {
         self.capabilities.clone()
+    }
+
+    fn input_boundary(&self, _session: &harness_types::SessionId, _provider: &harness_types::ProviderId, _run: &harness_types::RunId) -> crate::InputBoundary {
+        self.input_boundary
+    }
+
+    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, input_control: Arc<crate::TurnInputControl>) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.input_controls.lock().expect("controls lock").push(input_control);
+        if let Some(dispatch) = dispatch {
+            if let Err(error) = dispatch.begin() { return Box::pin(async { Err(error) }); }
+        }
+        self.run_step(request, cancel)
     }
 
     fn run_step(

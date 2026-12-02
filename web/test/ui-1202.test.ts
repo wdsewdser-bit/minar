@@ -282,7 +282,7 @@ test("a notification waiting behind a running turn says it is queued until its o
   ];
   assert.match(getSessionTimelineProjection(waiting).inputDelivery.get("jn1")?.label ?? "", /已排队/);
   const html = renderSession(waiting, "r1");
-  assert.match(html.slice(html.indexOf('data-message-id="jn1"')), /已排队 · 前面的回合结束后处理/);
+  assert.match(html.slice(html.indexOf('data-message-id="jn1"')), /已排队 · 当前工具结束后处理/);
   const started = [...waiting, ev("run.finished", { status: "succeeded" }, "r1"), ev("run.started", { input_ids: ["n1"] }, "r2")];
   assert.equal(getSessionTimelineProjection(started).inputDelivery.get("jn1"), undefined);
   assert.ok(!renderSession(started, "r2").includes("已排队"));
