@@ -82,6 +82,8 @@ interface ProjectionAcc extends SessionTimelineProjection {
   inputs: Map<string, string>;
   calls: Map<string, { owner: string; anchor: string }>;
   latestCallById: Map<string, { owner: string; anchor: string }>;
+  /** 有工具被转入后台的回合 / Runs that handed a tool to the background. */
+  backgroundRuns: Set<string>;
   owner: string;
   openRun: string | undefined;
   continuation: string | undefined;
@@ -114,6 +116,7 @@ function createProjectionAcc(): ProjectionAcc {
     inputs: new Map(),
     calls: new Map(),
     latestCallById: new Map(),
+    backgroundRuns: new Set(),
     owner: "",
     openRun: undefined,
     continuation: undefined,
@@ -233,9 +236,12 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   if (e.type === "run.finished" && explicitRun === st.openRun) {
     st.openRun = st.continuation = st.textPart = undefined;
   }
-  if (e.type === "job.changed" && d.background === true && typeof d.call_id === "string") {
-    st.backgroundCalls = new Map(st.backgroundCalls);
-    st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
+  if (e.type === "job.changed" && d.background === true) {
+    if (typeof d.call_id === "string") {
+      st.backgroundCalls = new Map(st.backgroundCalls);
+      st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
+    }
+    if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
   }
   if (!TURN_TYPES(e.type)) return;
 
@@ -244,7 +250,16 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   const byCallInput = callId?.startsWith("prefetch-") ? st.inputs.get(callId.slice(9)) : undefined;
   const inlineTool = e.type === "tool.state" && callId && !callId.startsWith("prefetch");
   const inline = e.type === "message.part" || inlineTool || e.type === "context.activated" || e.type === "context.bridge_handoff" || e.type.startsWith("subagent.");
-  const runId = explicitRun ?? (inline ? st.openRun : undefined);
+  // 转入后台的工具可能在后面的回合进行中才拿到结果：结果仍属于发起它的那次调用，不算当前回合的新工具。
+  // 旧记录的作业事件不带 call_id，只按“发起回合转过后台、当前回合没见过这个调用、且不是开始事件”来认。
+  // A tool handed to the background may get its result while a later run is open: the result belongs to the call
+  // that started it, not to the open run. Older job events carry no call_id, so those are recognized only when the
+  // starting run handed something off, the open run has not seen this call, and the event is not a start.
+  const startRun = callId ? st.callRuns.get(callId) : undefined;
+  const handedOff = !!inlineTool && callId !== undefined && !explicitRun && !!st.openRun && startRun !== undefined && startRun !== st.openRun
+    && (st.backgroundCalls.has(callId)
+      || (d.state !== "running" && st.backgroundRuns.has(startRun) && !st.calls.has(st.openRun + "\u0001" + callId)));
+  const runId = explicitRun ?? (inline && !handedOff ? st.openRun : undefined);
   const byRun = runId ? st.runOwners.get(runId) : undefined;
   const callKey = (runId ?? "") + "\u0001" + callId;
   const known = callId ? st.calls.get(callKey) ?? (runId ? undefined : st.latestCallById.get(callId)) : undefined;

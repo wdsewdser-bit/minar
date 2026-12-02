@@ -280,6 +280,37 @@ test("a tool handed to the background by a steer shows as running in the backgro
     ev("job.changed", { job_id: "j1", kind: "run_code", state: "succeeded", background: true, call_id: "long" })];
   const finished = renderSession(done, "r2");
   assert.doesNotMatch(finished, /已中断|后台运行中/);
+  // 结果在下一回合进行中才到：仍记在原来那次调用上，下一回合结束后也不会变回“已中断”。
+  // The result lands while the next run is open: it stays on the original call, and the tool is not interrupted once that run ends.
+  const toolStates = (owner: string, list: DurableEvent[]) => (layoutTurnEvents(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+  assert.equal(toolStates("u1", done), 2);
+  assert.equal(toolStates("u2", done), 0);
+  assert.equal(getSessionTimelineProjection(done).callRuns.get("long"), "r1");
+  assert.doesNotMatch(renderSession([...done, ev("run.finished", { status: "succeeded" }, "r2")], null), /已中断|后台运行中/);
+});
+
+test("an older handoff whose job event has no call id still gets its result on the original call", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    ev("job.changed", { job_id: "j1", kind: "run_code", state: "running", background: true, origin_run_id: "r1" }),
+    ev("run.finished", { status: "succeeded" }, "r1"),
+    ev("input.enqueued", { message_id: "u2", input_id: "i2", text: "插话" }),
+    ev("run.started", { input_ids: ["i2"] }, "r2"),
+    ev("tool.state", { call_id: "long", name: "run_code", state: "completed" }),
+    ev("job.changed", { job_id: "j1", kind: "run_code", state: "succeeded", background: true, origin_run_id: "r1" }),
+    ev("run.finished", { status: "succeeded" }, "r2"),
+  ];
+  const toolStates = (owner: string, list: DurableEvent[]) => (layoutTurnEvents(list).byOwner.get(owner) ?? []).filter((e) => e.type === "tool.state").length;
+  assert.equal(toolStates("u1", events), 2);
+  assert.equal(toolStates("u2", events), 0);
+  assert.doesNotMatch(renderSession(events, null), /已中断/);
+  // 下一回合里重新开始的同名调用是新的一次调用，留在下一回合。 / A call that starts again under the same id in the next run is a new call and stays there.
+  const reused = [...events.slice(0, 7), ev("tool.state", { call_id: "long", name: "run_code", state: "running" }), ev("tool.state", { call_id: "long", name: "run_code", state: "completed" })];
+  assert.equal(toolStates("u1", reused), 1);
+  assert.equal(toolStates("u2", reused), 2);
 });
 
 test("a message arriving mid-run does not mark the run's earlier tool as interrupted", () => {

@@ -805,7 +805,7 @@ impl Dispatcher {
                          THEN json_object('cache_ttl_remaining_ms',json_extract(e.payload_json,'$.cache_ttl_remaining_ms')) ELSE '{}' END
                      WHEN ?11 AND e.type='job.changed' THEN CASE WHEN json_type(e.payload_json,'$.background')='true'
                          THEN (SELECT json_group_object(key,json(e.payload_json -> key)) FROM json_each(e.payload_json)
-                             WHERE key IN ('job_id','background','kind','state','command_summary','output_summary','call_id')) ELSE '{}' END
+                             WHERE key IN ('job_id','background','kind','state','command_summary','output_summary','call_id','origin_run_id')) ELSE '{}' END
                      WHEN ?13 AND e.type='tool.state' AND COALESCE(json_extract(e.payload_json,'$.name'),'') NOT IN ('report','prefetch')
                          AND (json_type(e.payload_json,'$.output') IS NOT NULL OR json_type(e.payload_json,'$.display') IS NOT NULL
                              OR json_type(e.payload_json,'$.error') IS NOT NULL)
