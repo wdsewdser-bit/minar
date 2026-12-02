@@ -1793,3 +1793,35 @@ fn d4_native_history_restore_stable_after_soft_reject_and_hint() {
     assert_eq!(tool_use_ids, vec!["call_soft_1".to_owned(), "call_hint_2".to_owned()]);
     assert_eq!(tool_result_ids, tool_use_ids, "tool_result must not duplicate or orphan");
 }
+
+#[tokio::test]
+async fn responses_error_events_report_the_message_and_code() {
+    async fn failure(raw: &str) -> String {
+        let events = collect_model_events(sse_bytes_to_model_stream(
+            chunked_byte_stream(raw.as_bytes().to_vec(), 16),
+            harness_providers::ResponsesStreamDecoder::new(QuotaBucketId::new("openai:api")),
+            CancellationToken::new(),
+        ))
+        .await;
+        match events.iter().find_map(|r| r.as_ref().err()) {
+            Some(ProviderError::Protocol { message }) => message.clone(),
+            other => panic!("expected a protocol error, got {other:?}"),
+        }
+    }
+    // Top-level error event: message and code sit on the event itself.
+    assert_eq!(
+        failure("event: error\ndata: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit reached for requests\",\"param\":null,\"sequence_number\":3}\n\n").await,
+        "Rate limit reached for requests (rate_limit_exceeded)",
+    );
+    // response.failed: the error is nested under response.error.
+    assert_eq!(
+        failure("event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":5,\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"The model failed to generate a response\"}}}\n\n").await,
+        "The model failed to generate a response (server_error)",
+    );
+    // A code already named in the message is not repeated; a bare event still fails with a generic reason.
+    assert_eq!(
+        failure("event: error\ndata: {\"type\":\"error\",\"code\":\"invalid_prompt\",\"message\":\"invalid_prompt: empty input\",\"sequence_number\":1}\n\n").await,
+        "invalid_prompt: empty input",
+    );
+    assert_eq!(failure("event: error\ndata: {\"type\":\"error\",\"code\":null,\"sequence_number\":1}\n\n").await, "Responses stream error");
+}

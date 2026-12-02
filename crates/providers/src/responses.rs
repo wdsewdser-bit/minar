@@ -724,14 +724,21 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                 });
             }
             "response.failed" | "error" => {
-                let msg = val
-                    .pointer("/response/error/message")
-                    .or_else(|| val.pointer("/error/message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Responses stream error");
-                return Err(ProviderError::Protocol {
-                    message: msg.to_owned(),
-                });
+                // response.failed 把错误放在 response.error；顶层 error 事件的 message、code 直接在事件上。
+                // response.failed nests the error under response.error; a top-level error event carries message and code itself.
+                let field = |name: &str| {
+                    [val.pointer("/response/error"), val.get("error"), Some(&val)]
+                        .into_iter()
+                        .flatten()
+                        .find_map(|node| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()))
+                };
+                let message = match (field("message"), field("code")) {
+                    (Some(msg), Some(code)) if !msg.contains(code) => format!("{msg} ({code})"),
+                    (Some(msg), _) => msg.to_owned(),
+                    (None, Some(code)) => format!("Responses stream error ({code})"),
+                    (None, None) => "Responses stream error".to_owned(),
+                };
+                return Err(ProviderError::Protocol { message });
             }
             _ => {}
         }
