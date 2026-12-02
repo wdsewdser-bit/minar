@@ -14,6 +14,10 @@ async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion(
     let user=view["messages"].as_array().unwrap().iter().find(|m|m["role"]=="user").unwrap();assert_eq!(user["text"],"用户原文\n");assert_eq!(user["attachments"][0]["name"],"notes.txt");
     let mid=user["message_id"].as_str().unwrap();
     assert_eq!(f.service.dispatcher.message_content(json!({"session_id":sid,"message_id":mid})).unwrap()["text"],"用户原文\n");
+    // 旧缓存里的重复消息 id 经别名表仍能取到正文，且只在本会话内生效 / A stale duplicate id resolves through message_alias, scoped to its session.
+    f.service.store.write_with({let (mid,sid)=(mid.to_owned(),sid.clone());move|tx,_|{tx.execute("INSERT INTO message_alias VALUES ('stale-duplicate',?1,?2)",(&mid,&sid))?;Ok(())}}).unwrap();
+    assert_eq!(f.service.dispatcher.message_content(json!({"session_id":sid,"message_id":"stale-duplicate"})).unwrap()["text"],"用户原文\n");
+    assert!(f.service.dispatcher.message_content(json!({"session_id":"other","message_id":"stale-duplicate"})).is_err());
     for e in f.service.store.list_events(&sid,0,1000).unwrap().into_iter().filter(|e|e.event_type=="input.enqueued" || e.event_type=="message.finalized") {
         let mut event=json!({"type":e.event_type,"stream_id":sid,"seq":e.seq.to_string(),"data":e.payload_json});f.service.dispatcher.project_event(&mut event).unwrap();assert!(!event["data"]["text"].as_str().unwrap_or("").contains("[User file attachment:"));
     }

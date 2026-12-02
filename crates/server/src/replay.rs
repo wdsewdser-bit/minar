@@ -528,6 +528,13 @@ impl Dispatcher {
         let offset = params.get("offset").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(0);
         let limit = params.get("limit").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(32768).clamp(1, 32768);
         let raw: Option<(String,u64)> = self.store.read_with(|c| {
+            // 去重清理把重复消息的事件改写成了规范 id；客户端旧缓存里可能还拿着重复 id / Cleanup rewrote duplicates to the canonical id; stale client caches may still hold the duplicate.
+            let canonical: Option<String> = {
+                let mut q = c.prepare("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1 AND session_id=?2")?;
+                let mut rows = q.query((id,sid))?;
+                if let Some(row) = rows.next()? { Some(row.get(0)?) } else { None }
+            };
+            let id = canonical.as_deref().unwrap_or(id);
             let mut q = c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type IN ('message.finalized','input.enqueued') AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
             let mut rows = q.query((sid,id))?;
             Ok(if let Some(row) = rows.next()? { Some((row.get(0)?,row.get(1)?)) } else { None })
@@ -832,7 +839,8 @@ impl Dispatcher {
             }
             let size = serde_json::to_vec(&event)?.len() + 1;
             if size > PAGE_BYTES - 1024 { return Err(budget()); }
-            if projected_bytes + size > PAGE_BYTES - 1024 { break; }
+            // 首条事件必须放行：上面已保证单条不超限，空页会让游标原地不动、回放卡死 / Always admit the first event; an empty page would never advance the cursor.
+            if !events.is_empty() && projected_bytes + size > PAGE_BYTES - 1024 { break; }
             projected_bytes += size;
             delivered = event["gseq"].as_str().ok_or_else(Error::internal)?.parse().map_err(|_| Error::internal())?;
             events.push(event);

@@ -736,6 +736,11 @@ fn resolve_target_from_store(
                         });
                     };
 
+                    // 注意：目前没有生产调用方构造 Turn 目标（session.revert 只用 Seq/Checkpoint）。
+                    // 这里取 through_seq >= 回合结束 的第一个检查点；若该回合结束后没建检查点，
+                    // 会拿到后面回合的，文件切点随之偏后。接入前先确认检查点相对 run.finished 的位置并补测试。
+                    // No production caller builds a Turn target yet. This picks the first checkpoint at or after
+                    // the turn's end, which may belong to a later turn; verify and test before wiring it up.
                     let mut cp_stmt = conn.prepare(
                         "SELECT id, file_change_cut, through_gseq
                          FROM checkpoint

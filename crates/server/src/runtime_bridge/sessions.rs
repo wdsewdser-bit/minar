@@ -403,6 +403,7 @@ impl RuntimeService {
                         COUNT(s.id) AS session_count
                  FROM workspace w
                  LEFT JOIN session s ON s.workspace_id = w.id AND s.state <> 'deleted'
+                      AND s.parent_session_id IS NULL
                  GROUP BY w.id, w.path_display, w.created_at_ms
                  HAVING COUNT(s.id) > 0 OR w.id = 'default'
                  ORDER BY last_active_at_ms DESC,

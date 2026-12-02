@@ -574,6 +574,46 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
     assert_eq!(custom_item["session_count"], 1, "archived sessions still count");
     assert_eq!(custom_item["exists"], true);
 
+    // 子会话不在列表里，也不能计入目录的会话数 / Child sessions are not listed, so the directory must not count them either.
+    let child = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ws-recent-child",
+                json!({
+                    "workspace_id": custom.to_string_lossy(),
+                    "workspace_path": custom.to_string_lossy(),
+                    "title": "Child"
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let count_of = |listed: &Value| {
+        listed["workspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["workspace_id"] == custom_id)
+            .unwrap()["session_count"]
+            .clone()
+    };
+    assert_eq!(count_of(&f.service.session_list(json!({})).unwrap()), 2);
+    f.service
+        .store
+        .write_with({
+            let (child, parent) = (child.clone(), newer.clone());
+            move |tx, _| {
+                tx.execute("UPDATE session SET parent_session_id=?2 WHERE id=?1", (&child, &parent))?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert_eq!(count_of(&f.service.session_list(json!({})).unwrap()), 1, "child sessions are not counted");
+
     // A directory that disappeared is kept but marked, never silently hidden.
     std::fs::remove_dir_all(&custom).unwrap();
     let after = f.service.session_list(json!({})).unwrap();
