@@ -1128,6 +1128,9 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
                 regression_init(req, emit);
             } else if req["op"] == "send_turn" {
                 regression_ack(req, emit);
+                for (id, model, parent) in [("child", "haiku", Some("tool")), ("synthetic", "<synthetic>", None), ("m1", "haiku", None)] {
+                    emit(json!({"type":"event","event":"stream_message","data":{"type":"stream_event","parent_tool_use_id":parent,"event":{"type":"message_start","message":{"id":id,"model":model,"usage":{"input_tokens":10,"cache_read_input_tokens":4000,"cache_creation_input_tokens":8000}}}}}));
+                }
                 for (id, input, output, parent) in [("m1", 10, 1, None), ("m1", 10, 5, None), ("m1", 10, 5, None), ("m2", 20, 7, None), ("child", 99, 99, Some("tool"))] {
                     emit(json!({"type":"event","event":"stream_message","data":{"type":"assistant","parent_tool_use_id":parent,"message":{"id":id,"usage":{"input_tokens":input,"output_tokens":output}}}}));
                 }
@@ -1161,6 +1164,11 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
             _ => None,
         }).collect();
         assert_eq!(snapshots, [10, 20]);
+        let cache_requests: Vec<_> = items.iter().filter_map(|item| match item {
+            Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens })) => Some((*cache_read_tokens, *cache_write_tokens)),
+            _ => None,
+        }).collect();
+        assert_eq!(cache_requests, [(4000, 8000), (0, 0)]);
         assert!(matches!(items.last(), Some(Err(ProviderError::Transport { message, .. })) if message.contains("timed out")));
     }
 }

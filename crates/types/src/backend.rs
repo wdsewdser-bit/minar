@@ -309,6 +309,11 @@ pub enum ModelEvent {
     ContextSnapshot {
         input_tokens: u64,
     },
+    /// Cache usage of one real request inside a native turn, not cumulative metering.
+    RequestCacheUsage {
+        cache_read_tokens: u64,
+        cache_write_tokens: u64,
+    },
     /// Cumulative snapshot of reported usage so far; replaced by final Usage, not a context-window sample.
     PartialUsage {
         usage: TokenUsage,

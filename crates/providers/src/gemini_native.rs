@@ -1609,7 +1609,7 @@ mod tests {
                     finish_reason,
                     native_finish_reason,
                 } => finish = Some((finish_reason, native_finish_reason)),
-                ModelEvent::PartialUsage { .. } | ModelEvent::ContextSnapshot { .. } => {}
+                ModelEvent::PartialUsage { .. } | ModelEvent::ContextSnapshot { .. } | ModelEvent::RequestCacheUsage { .. } => {}
             }
         }
 

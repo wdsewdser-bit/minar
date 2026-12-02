@@ -169,8 +169,11 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
         let line = json!({"type":"event","event":"stream_message","data":data}).to_string();
         for event in parser.feed_line(&line) {
             match event.unwrap() {
-                // The gated test provider appends its own Finished event.
-                harness_types::BackendEvent::Model(ModelEvent::Finished { .. }) => (),
+                // This API fixture gates observable events and appends its own Finished.
+                // The native cache signal has no context or metering event to release the gate.
+                harness_types::BackendEvent::Model(
+                    ModelEvent::Finished { .. } | ModelEvent::RequestCacheUsage { .. },
+                ) => (),
                 harness_types::BackendEvent::Model(event) => script.push(event),
                 event => panic!("unexpected bridge event: {event:?}"),
             }
@@ -221,8 +224,16 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_claude_publishes_context_before_result_without_extra_metering() {
-    let f = Fixture::new();
+async fn native_claude_cache_keepalive_refreshes_during_a_single_long_step() {
+    use harness_types::{Clock, ManualClock};
+
+    const TTL_MS: i64 = 3_600_000;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let f = Fixture::with_clock(clock.clone());
+    let sid = f.create();
+    // A service restart leaves this session without an in-memory keeper or cached baseline.
+    f.service.shutdown().await;
+    let service = f.restart();
     let script = f._dir.path().join("claude-context.mjs");
     std::fs::write(&script, r#"
 import { existsSync } from 'node:fs';
@@ -251,15 +262,24 @@ createInterface({input:process.stdin}).on('line', async line => {
             preferred_transport:'sdk', warnings:[]}});
         return;
     }
+    if (req.op === 'cache_keepalive') {
+        reply({usage:{cache_read_input_tokens:5428, output_tokens:1}, max_output_tokens:4});
+        return;
+    }
     reply({accepted:true});
     if (req.op !== 'send_turn') return;
-    assistant('msg_1', 3854, 0, 'first');
+    await waitFor('./allow-start');
+    stream({type:'stream_event', event:{type:'message_start', message:{id:'msg_1',
+        model:'claude-haiku-4-5-20251001', usage:{input_tokens:3854,
+            cache_read_input_tokens:0, cache_creation_input_tokens:2048}}}});
+    await waitFor('./allow-assistant');
+    assistant('msg_1', 3854, 2048, 'first');
     await waitFor('./allow-second');
-    assistant('msg_1', 3854, 0, 'first');
+    assistant('msg_1', 3854, 2048, 'first');
     assistant('msg_2', 8, 5428, 'second');
     await waitFor('./allow-result');
     stream({type:'result', usage:{input_tokens:3862, output_tokens:20,
-        cache_read_input_tokens:0, cache_creation_input_tokens:5428}});
+        cache_read_input_tokens:0, cache_creation_input_tokens:7476}});
     emit({type:'event', event:'state_changed', data:{to:'Idle'}});
 });
 "#).unwrap();
@@ -274,16 +294,37 @@ createInterface({input:process.stdin}).on('line', async line => {
         id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
         models: vec!["one".into()], has_key: true, provider: None,
     });
-    let sid = f.create();
-    f.service.turn_send(&f.admin, command("native-claude-context", json!({
+    let cache_status = || service.registry.cache_keepalive.status.lock().unwrap()
+        .get(&sid).cloned().unwrap_or_default();
+    assert!(cache_status()["expires_at_ms"].is_null());
+    service.turn_send(&f.admin, command("native-claude-context", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]
     }))).await.unwrap();
 
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache_status()["reason"] != "awaiting_baseline" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("cold keeper before first model request");
+    clock.advance_ms(60_000);
+    std::fs::write(f._dir.path().join("allow-start"), b"").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cache_status()["expires_at_ms"] != clock.now_ms() + TTL_MS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("first request establishes baseline before assistant or final usage");
+    assert!(f.events(&sid, "usage.recorded").is_empty());
+    std::fs::write(f._dir.path().join("allow-assistant"), b"").unwrap();
+
+    let mut last_expiry = 0;
     for (index, gate) in ["allow-second", "allow-result"].into_iter().enumerate() {
+        last_expiry = clock.now_ms() + TTL_MS;
         let usage_events = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let events = f.events(&sid, "usage.recorded");
-                if events.len() > index { break events; }
+                if events.len() > index && cache_status()["expires_at_ms"] == last_expiry {
+                    break events;
+                }
                 assert!(f.events(&sid, "run.finished").is_empty(), "run ended before {gate}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -293,14 +334,55 @@ createInterface({input:process.stdin}).on('line', async line => {
         // The native wrapper publishes the sample before forwarding PartialUsage to the actor.
         let samples = f.events(&sid, "context.usage");
         let tokens: Vec<_> = samples.iter().map(|e| e["context_tokens"].as_u64().unwrap()).collect();
-        assert_eq!(tokens, [3854, 5436][..=index]);
+        assert_eq!(tokens, [5902, 5436][..=index]);
         assert!(samples.iter().all(|e| e["source"] == "reported_canonical"));
         assert!(f.events(&sid, "run.finished").is_empty());
+        let status = cache_status();
+        assert_eq!(status["reason"], "turn_running", "{status}");
+        assert!(status["next_at_ms"].is_null());
+        assert_eq!(status["count"], 0);
+        // Step start is over a TTL ago before the second request. Finishing the turn
+        // later must not treat the final aggregate Usage as a new request either.
+        if index == 1 {
+            // Simulate a background subagent still running when the main turn finishes.
+            service.registry.cache_keepalive.subagents.lock().unwrap().insert(sid.clone(), 1);
+        }
+        clock.advance_ms(if index == 0 { TTL_MS + 60_000 } else { 120_000 });
         std::fs::write(f._dir.path().join(gate), b"").unwrap();
     }
     f.finalized(&sid).await;
     let usage_events = f.events(&sid, "usage.recorded");
-    assert!(f.events(&sid, "context.usage").iter().all(|sample| sample["context_tokens"] != 9290));
+    assert!(f.events(&sid, "context.usage").iter().all(|sample| sample["context_tokens"] != 11338));
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = cache_status();
+            if status["reason"] != "turn_running" { break status; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("finished keeper status");
+    assert_eq!(status["state"], "keeping_alive", "{status}");
+    assert_eq!(status["background_active"], true);
+    assert_eq!(status["max_idle_keepalives"], 1);
+    assert_eq!(status["expires_at_ms"], last_expiry);
+    assert_eq!(last_expiry - clock.now_ms(), TTL_MS - 120_000);
+    assert!(status["next_at_ms"].as_i64().unwrap() > clock.now_ms());
+    assert_eq!(f.events(&sid, "run.started").len(), 1);
+    for count in 1..=2 {
+        let next_at = cache_status()["next_at_ms"].as_i64().unwrap();
+        clock.advance_ms(next_at - clock.now_ms());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while cache_status()["count"] != count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                // Wake the idle timer even if it was armed just after the clock jump.
+                if clock.now_ms() < next_at + 5_000 { clock.advance_ms(1_000); }
+            }
+        }).await.expect("background keeper probe");
+    }
+    let probes = f.events(&sid, "cache.keepalive");
+    assert_eq!(probes.len(), 2);
+    assert!(probes.iter().all(|probe| probe["hit"] == true));
+    service.registry.cache_keepalive.subagents.lock().unwrap().remove(&sid);
+
     let usage = f.restart().usage_get(json!({"session_id":sid})).unwrap();
     assert_eq!(usage["context_usage"]["context_tokens"], 5436);
     assert_eq!(usage_events.len(), 3); // Two existing partial checkpoints and the result.
@@ -309,8 +391,8 @@ createInterface({input:process.stdin}).on('line', async line => {
         "SELECT count(*) OVER (),input_uncached,cache_read,cache_write_total,output_total FROM usage WHERE purpose='main'",
         [], |r| Ok((r.get::<_, u64>(0)?,r.get::<_, u64>(1)?,r.get::<_, u64>(2)?,r.get::<_, u64>(3)?,r.get::<_, u64>(4)?)),
     )?)).unwrap();
-    assert_eq!(ledger, (1, 3862, 0, 5428, 20));
-    bridge.shutdown(Duration::from_millis(100)).await;
+    assert_eq!(ledger, (1, 3862, 0, 7476, 20));
+    f.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

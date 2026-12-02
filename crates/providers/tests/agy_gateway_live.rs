@@ -41,7 +41,7 @@ async fn drain_stream(
             ModelEvent::NativeItemCaptured { item } => native_items.push(item),
             ModelEvent::Usage { usage } => usage_out = Some(usage),
             ModelEvent::PartialUsage { .. }
-            | ModelEvent::ContextSnapshot { .. }
+            | ModelEvent::ContextSnapshot { .. } | ModelEvent::RequestCacheUsage { .. }
             | ModelEvent::Finished { .. } => {}
         }
     }

@@ -690,6 +690,7 @@ pub struct ClaudeStreamParser {
     tail_strip_degrade_reason: Option<String>,
     usage_by_message_id: HashMap<String, TokenUsage>,
     context_snapshot_ids: HashSet<String>,
+    cache_request_ids: HashSet<String>,
 }
 
 impl Default for ClaudeStreamParser {
@@ -724,6 +725,7 @@ impl ClaudeStreamParser {
             tail_strip_degrade_reason: None,
             usage_by_message_id: HashMap::new(),
             context_snapshot_ids: HashSet::new(),
+            cache_request_ids: HashSet::new(),
         }
     }
 
@@ -991,6 +993,23 @@ impl ClaudeStreamParser {
         }
     }
 
+    fn observe_cache_request(
+        &mut self,
+        message: &Value,
+        usage: &TokenUsage,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        if message["model"] == "<synthetic>" { return; }
+        if let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) {
+            if self.cache_request_ids.insert(id.to_owned()) {
+                out.push(Ok(BackendEvent::Model(ModelEvent::RequestCacheUsage {
+                    cache_read_tokens: usage.cache_read_tokens,
+                    cache_write_tokens: usage.cache_write_tokens,
+                })));
+            }
+        }
+    }
+
     fn parse_stream_message(
         &mut self,
         v: &Value,
@@ -1012,7 +1031,24 @@ impl ClaudeStreamParser {
         match msg_type {
             "stream_event" => {
                 let event=&v["event"];
-                if event["type"]=="message_start" {self.partial_text_blocks.clear();self.partial_thinking_blocks.clear();self.stream_message_id=event["message"]["id"].as_str().map(str::to_owned).unwrap_or_else(||format!("anonymous-{}",self.streamed_text.len()));}
+                if event["type"] == "message_start" {
+                    self.partial_text_blocks.clear();
+                    self.partial_thinking_blocks.clear();
+                    let message = &event["message"];
+                    self.stream_message_id = message["id"].as_str().map(str::to_owned)
+                        .unwrap_or_else(|| format!("anonymous-{}", self.streamed_text.len()));
+                    let raw = &message["usage"];
+                    // Prefer input-side usage on the start frame. If the transport omits
+                    // cache counters there, the assistant snapshot is the fallback.
+                    if !self.emitted_usage_any && v["parent_tool_use_id"].is_null()
+                        && raw["input_tokens"].is_u64()
+                        && (raw["cache_read_input_tokens"].is_u64()
+                            || raw["cache_creation_input_tokens"].is_u64())
+                    {
+                        let usage = parse_claude_usage(raw, &self.quota_bucket_id);
+                        self.observe_cache_request(message, &usage, out);
+                    }
+                }
                 if event["type"]=="content_block_delta" {
                     let index=event["index"].as_u64().unwrap_or(0);
                     if let Some(text)=event["delta"]["text"].as_str(){self.partial_text_blocks.insert(index);self.streamed_text.entry(self.stream_message_id.clone()).or_default().entry(index).or_default().push_str(text);self.emitted_text_any=true;out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta{text:text.into()})));}
@@ -1119,6 +1155,7 @@ impl ClaudeStreamParser {
                         message.get("usage").filter(|u| u["input_tokens"].is_u64()),
                     ) {
                         let usage = parse_claude_usage(raw_usage, &self.quota_bucket_id);
+                        self.observe_cache_request(message, &usage, out);
                         // A context sample describes one request, not the whole turn.
                         if self.context_snapshot_ids.insert(mid.to_owned()) {
                             out.push(Ok(BackendEvent::Model(ModelEvent::ContextSnapshot {

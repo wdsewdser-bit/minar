@@ -1489,6 +1489,7 @@ struct StepModelOutput {
     reasoning_text: String,
     tool_calls: Vec<CollectedToolCall>,
     last_usage: Option<TokenUsage>,
+    observed_request_usage: bool,
     finished_normally: bool,
     batch_boundary_end: bool,
 }
@@ -1498,6 +1499,13 @@ struct CollectedToolCall {
     call_id: CallId,
     name: String,
     input: Value,
+}
+
+struct CacheRequestObservation {
+    at: tokio::time::Instant,
+    read: u64,
+    write: u64,
+    identity: Option<harness_types::NativeItem>,
 }
 
 enum InFlightPhase {
@@ -1554,6 +1562,7 @@ struct ActiveTurn {
     reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
     cancel: CancellationToken,
     phase: InFlightPhase,
+    cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
     messages: Vec<Message>,
     assistant_text: String,
     reasoning_text: String,
@@ -1702,7 +1711,22 @@ where
                                 None => break,
                             }
                         }
+                        observation = recv_cache_observation(&mut turn.cache_observations) => {
+                            if let Some(observation) = observation {
+                                self.observe_cache_request(observation);
+                            } else {
+                                turn.cache_observations = None;
+                            }
+                            self.active_turn = Some(turn);
+                        }
                         res = poll_inflight(&mut turn.phase) => {
+                            // A terminating step may enqueue its last observation after the receive
+                            // was polled. Apply it before handling the final result.
+                            if let Some(mut observations) = turn.cache_observations.take() {
+                                while let Ok(observation) = observations.try_recv() {
+                                    self.observe_cache_request(observation);
+                                }
+                            }
                             self.on_inflight_completed(turn, res).await;
                         }
                     }
@@ -1721,6 +1745,32 @@ where
         if let Some(tx) = shutdown_reply {
             let _ = tx.send(());
         }
+    }
+
+    fn update_cache_request_identity(&mut self, identity: &harness_types::NativeItem) {
+        let Some((request, _)) = self.cache_request.as_mut() else { return; };
+        if let Some(provider) = identity.payload["provider_id"].as_str() {
+            if provider != request.provider_id.as_str() {
+                self.cache_keeper.pause("backend_changed");
+                request.provider_id = ProviderId::new(provider);
+            }
+        }
+        if let Some(model) = identity.payload["model_id"].as_str() {
+            request.model_id = model.into();
+        }
+        if let Ok(thinking) = serde_json::from_value(identity.payload["thinking"].clone()) {
+            request.thinking = thinking;
+        }
+        self.cache_policy = self.backend.cache_keepalive_policy(request);
+    }
+
+    fn observe_cache_request(&mut self, observation: CacheRequestObservation) {
+        if self.cache_request.is_none() { return; }
+        if let Some(identity) = observation.identity.as_ref() {
+            self.update_cache_request_identity(identity);
+        }
+        self.cache_keeper.baseline(observation.at, observation.read, observation.write);
+        self.publish_cache_status(true);
     }
 
     fn publish_cache_status(&self,running:bool) {
@@ -2438,6 +2488,7 @@ where
                     message: "uninitialized".to_string(),
                 })
             })),
+            cache_observations: None,
             messages: initial_turn_messages,
             assistant_text: String::new(),
             reasoning_text: String::new(),
@@ -2746,7 +2797,12 @@ where
         let context_sample = Arc::clone(&turn.context_sample);
         // The parent subagent event owns the aggregate usage of a private delegation.
         let meter_store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
-        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink, context_sample, dispatch, turn.input_control.clone()));
+        let (observations, receiver) = mpsc::channel(8);
+        turn.cache_observations = Some(receiver);
+        let handle = tokio::spawn(execute_backend_step(
+            backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink,
+            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations,
+        ));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
@@ -2899,18 +2955,20 @@ where
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
-                        if let Some(identity)=output.native_items.iter().find(|i|i.kind=="request_backend") {
-                            if let Some((request,_))=self.cache_request.as_mut() {
-                                if let Some(provider)=identity.payload["provider_id"].as_str(){
-                                    if provider!=request.provider_id.as_str(){self.cache_keeper.pause("backend_changed");request.provider_id=ProviderId::new(provider);}
-                                }
-                                if let Some(model)=identity.payload["model_id"].as_str(){request.model_id=model.into();}
-                                if let Ok(thinking)=serde_json::from_value(identity.payload["thinking"].clone()){request.thinking=thinking;}
-                                self.cache_policy=self.backend.cache_keepalive_policy(request);
+                        // A native turn can issue several requests. Its aggregate Usage is
+                        // for metering, not a new cache access or a per-request prefix.
+                        if !output.observed_request_usage {
+                            if let Some(identity) = output.native_items.iter().find(|i| i.kind == "request_backend") {
+                                self.update_cache_request_identity(identity);
                             }
-                        }
-                        if let (Some((_,started)),Some(usage))=(&self.cache_request,&output.last_usage) {
-                            self.cache_keeper.baseline(*started,usage.cache_read_tokens,if self.backend.tier_cache_provider_kind(&self.cache_request.as_ref().expect("request").0.provider_id)=="agy" {usage.cache_write_tokens.max(usage.input_tokens)}else{usage.cache_write_tokens});
+                            if let (Some((request, started)), Some(usage)) = (&self.cache_request, &output.last_usage) {
+                                let write = if self.backend.tier_cache_provider_kind(&request.provider_id) == "agy" {
+                                    usage.cache_write_tokens.max(usage.input_tokens)
+                                } else {
+                                    usage.cache_write_tokens
+                                };
+                                self.cache_keeper.baseline(*started, usage.cache_read_tokens, write);
+                            }
                         }
                         self.last_cache_activity_ms = Some(self.clock.now_ms());
                         turn.last_usage = output.last_usage.clone().or(turn.last_usage.take());
@@ -4871,6 +4929,15 @@ enum InFlightDone {
     ToolsPanicked(String),
 }
 
+async fn recv_cache_observation(
+    observations: &mut Option<mpsc::Receiver<CacheRequestObservation>>,
+) -> Option<CacheRequestObservation> {
+    match observations {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
     match phase {
         InFlightPhase::DecidingEarlyStop(handle) => match handle.await {
@@ -4955,6 +5022,8 @@ async fn execute_backend_step<B: RuntimeBackend>(
     context_sample: Arc<std::sync::atomic::AtomicU64>,
     dispatch: Option<Arc<crate::StepDispatch>>,
     input_control: Arc<crate::TurnInputControl>,
+    clock: Arc<dyn Clock>,
+    cache_observations: mpsc::Sender<CacheRequestObservation>,
 ) -> Result<StepModelOutput, ProviderError> {
     let mut meter = harness_store::metering::RequestMeter::new(store, &req, epoch);
     if cancel.is_cancelled() {
@@ -4975,6 +5044,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     let mut tool_calls = Vec::new();
     let mut last_usage: Option<TokenUsage> = None;
     let mut has_usage_checkpoints = false;
+    let mut observed_request_usage = false;
     let mut finished_normally = false;
     let mut batch_boundary_end = false;
 
@@ -5040,6 +5110,20 @@ async fn execute_backend_step<B: RuntimeBackend>(
                     context_sample.store(input_tokens, std::sync::atomic::Ordering::Relaxed);
                 }
             }
+            Some(Ok(ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens })) => {
+                // Timestamp the per-request sample before handing it back to the actor.
+                let at = crate::clock_util::now(clock.as_ref());
+                let identity = if observed_request_usage {
+                    None
+                } else {
+                    native_items.iter().find(|item| item.kind == "request_backend").cloned()
+                };
+                observed_request_usage = true;
+                let observation = CacheRequestObservation {
+                    at, read: cache_read_tokens, write: cache_write_tokens, identity,
+                };
+                let _ = cache_observations.send(observation).await;
+            }
             Some(Ok(ModelEvent::PartialUsage { usage })) => {
                 if let Some(sink) = &bg_context_sink {
                     sink.store(
@@ -5084,6 +5168,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
         reasoning_text,
         tool_calls,
         last_usage,
+        observed_request_usage,
         finished_normally,
         batch_boundary_end,
     })
