@@ -951,14 +951,14 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .code-input { width: 100%; font-family: var(--mono); font-size: 12px; }
 
 @media (max-width: 767px) {
-  .composer-bar { padding: 2px 6px 6px; }
-  .mt-pill { max-width: 150px; height: 36px; }
+  .composer-bar { padding: 2px 6px 6px; flex-wrap: wrap; row-gap: 6px; }
+  .mt-pill { max-width: 150px; min-width: 0; height: 36px; }
   .perm-tag { height: 32px; }
   .perm-tag > span { display: none; }
   .perm-tag { width: 32px; padding: 0; justify-content: center; }
   .perm-tag .select-caret { display: none; }
-  .bar-left { flex: none; }
-  .composer-actions { flex: 1; justify-content: flex-end; }
+  .bar-left { flex: 0 1 auto; min-width: 0; }
+  .composer-actions { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; min-width: 0; }
   .send-btn { width: 40px; height: 40px; border-radius: 50%; }
   .stop-btn.active { height: 36px; padding: 0 10px; }
   .stop-btn.active .stop-text { display: none; }

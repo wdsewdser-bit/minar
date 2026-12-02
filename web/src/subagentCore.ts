@@ -531,3 +531,26 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
     earlier: [],
   };
 }
+
+export function hasRunningSubagent(items: readonly SubagentItem[]): boolean {
+  return items.some((item) => item.state === "running");
+}
+
+export function shouldPollSubagents(open: boolean, items: readonly SubagentItem[]): boolean {
+  return open && hasRunningSubagent(items);
+}
+
+export class SubagentRefreshGate {
+  private readonly inFlight = new Set<string>();
+  tryEnter(sessionId: string): boolean {
+    if (!sessionId || this.inFlight.has(sessionId)) return false;
+    this.inFlight.add(sessionId);
+    return true;
+  }
+  leave(sessionId: string): void {
+    this.inFlight.delete(sessionId);
+  }
+  isInFlight(sessionId: string): boolean {
+    return this.inFlight.has(sessionId);
+  }
+}

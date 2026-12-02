@@ -37,3 +37,22 @@ export class SessionRevisions {
 }
 export function permissionReplyFeedback(decision:string){return decision==="reject"?"拒绝已提交":"批准已提交；若再次出现，请核对新请求 ID 和文件内容";}
 export function requireCookie<T>(session:T|null):T{if(!session)throw new Error("配对凭据已提交，但登录 Cookie 未生效。请确认使用同一地址并允许本站 Cookie，再重新配对");return session;}
+
+export interface SessionChoiceOverride {
+  target: import("./types.ts").TierBindingTarget;
+  seq: string;
+}
+
+export function compareSeq(a: string | undefined, b: string | undefined): number {
+  const ba = BigInt(a && /^\d+$/.test(a) ? a : "0");
+  const bb = BigInt(b && /^\d+$/.test(b) ? b : "0");
+  return ba < bb ? -1 : ba > bb ? 1 : 0;
+}
+
+export function isChoiceOverrideActive(
+  override: SessionChoiceOverride | undefined,
+  sessionLastSeq: string | undefined,
+): override is SessionChoiceOverride {
+  if (!override) return false;
+  return compareSeq(sessionLastSeq, override.seq) < 0;
+}

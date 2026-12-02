@@ -1,0 +1,165 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { HarnessRpcClient } from "../src/rpcCore.ts";
+import { hasRunningSubagent, shouldPollSubagents, SubagentRefreshGate } from "../src/subagentCore.ts";
+import { compareSeq, isChoiceOverrideActive } from "../src/interactionCore.ts";
+import type { SubagentItem, TierBindingTarget } from "../src/types.ts";
+
+// W1: 断线期间主区不禁用，Composer 仍可输入，按发送/Enter 走已断开提示且不发 RPC
+test("W1: disconnected main region keeps composer editable and blocks send/stop RPCs", () => {
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const composer = readFileSync(new URL("../src/Composer.tsx", import.meta.url), "utf8");
+
+  assert.ok(app.includes('<fieldset class="auth-controls" data-region="main">'));
+  assert.ok(!app.includes('<fieldset class="auth-controls" disabled={!ready()} data-region="main"'));
+  assert.ok(app.includes('disconnected={!ready()}'));
+  assert.ok(app.includes('sendUnsupported={!ready() || isUnsupported("turn.send")}'));
+  assert.ok(app.includes('onBlockedSend={(reason) => setActionFeedback(blockedSendMessage(reason))}'));
+
+  assert.match(composer, /if \(props\.sendUnsupported\) \{\s*props\.onBlockedSend\?\.\(props\.disconnected \? "disconnected" : "unsupported"\);\s*return;\s*\}/);
+  assert.ok(composer.includes('disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}'));
+});
+
+// W2: 子代理轮询依赖布尔 memo，且按 session 在途去重
+test("W2: subagent polling helpers and per-session in-flight gate", () => {
+  const runningItem = { subagent_id: "s1", state: "running" } as SubagentItem;
+  const doneItem = { subagent_id: "s2", state: "completed" } as SubagentItem;
+
+  assert.equal(hasRunningSubagent([]), false);
+  assert.equal(hasRunningSubagent([doneItem]), false);
+  assert.equal(hasRunningSubagent([doneItem, runningItem]), true);
+
+  assert.equal(shouldPollSubagents(false, [runningItem]), false);
+  assert.equal(shouldPollSubagents(true, [doneItem]), false);
+  assert.equal(shouldPollSubagents(true, [runningItem]), true);
+
+  const gate = new SubagentRefreshGate();
+  assert.equal(gate.tryEnter(""), false);
+  assert.equal(gate.tryEnter("sess-1"), true);
+  assert.equal(gate.isInFlight("sess-1"), true);
+  assert.equal(gate.tryEnter("sess-1"), false);
+  assert.equal(gate.tryEnter("sess-2"), true);
+  gate.leave("sess-1");
+  assert.equal(gate.isInFlight("sess-1"), false);
+  assert.equal(gate.tryEnter("sess-1"), true);
+
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.ok(app.includes('const hasRunningSubagentInList = createMemo('));
+  assert.ok(app.includes('const subagentTimerNeeded = createMemo('));
+  assert.ok(app.includes('if (!sid || !hasRunningSubagentInList()) return;'));
+  assert.ok(app.includes('if (!subagentTimerNeeded()) return;'));
+});
+
+// W3: 模型选择覆盖仅在视图 lastSeq 追上本次修改前有效
+test("W3: session choice override expires once view lastSeq catches up", () => {
+  const target: TierBindingTarget = {
+    provider_id: "openai",
+    model_id: "gpt-5",
+    default_thinking: "high",
+  };
+  const override = { target, seq: "9007199254740995" }; // > Number.MAX_SAFE_INTEGER
+
+  assert.equal(compareSeq("9007199254740994", "9007199254740995"), -1);
+  assert.equal(compareSeq("9007199254740995", "9007199254740995"), 0);
+  assert.equal(compareSeq("9007199254740996", "9007199254740995"), 1);
+
+  assert.equal(isChoiceOverrideActive(undefined, "10"), false);
+  assert.equal(isChoiceOverrideActive(override, undefined), true);
+  assert.equal(isChoiceOverrideActive(override, "9007199254740994"), true);
+  assert.equal(isChoiceOverrideActive(override, "9007199254740995"), false);
+  assert.equal(isChoiceOverrideActive(override, "9007199254740996"), false);
+});
+
+// W4: 375px 窄屏媒体段允许 composer-bar 换行且保持按钮尺寸
+test("W4: mobile media query wraps composer-bar and composer-actions without shrinking buttons", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const mobileIdx = css.lastIndexOf("@media (max-width: 767px)");
+  assert.ok(mobileIdx !== -1, "mobile media query missing");
+  const mobileBlock = css.slice(mobileIdx, mobileIdx + 900);
+
+  assert.match(mobileBlock, /\.composer-bar\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(mobileBlock, /\.composer-actions\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(mobileBlock, /\.send-btn\s*\{[^}]*width:\s*40px;\s*height:\s*40px/);
+  assert.match(mobileBlock, /\.stop-btn\.active\s*\{[^}]*height:\s*36px/);
+});
+
+// W5: initialize 失败后主动关闭 socket 并安排重连
+test("W5: initialize failure closes socket with 4003 and schedules reconnect", async () => {
+  class FakeWebSocket {
+    static instances: FakeWebSocket[] = [];
+    readyState = 0;
+    binaryType = "blob";
+    sent: string[] = [];
+    closedWith: Array<{ code?: number; reason?: string }> = [];
+    private listeners = new Map<string, Array<(ev: any) => void>>();
+
+    url: string;
+    protocols?: string[];
+    constructor(url: string, protocols?: string[]) {
+      this.url = url;
+      this.protocols = protocols;
+      FakeWebSocket.instances.push(this);
+    }
+
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = this.listeners.get(type) ?? [];
+      list.push(fn);
+      this.listeners.set(type, list);
+    }
+
+    send(data: string) {
+      this.sent.push(data);
+    }
+
+    open() {
+      this.readyState = 1;
+      for (const fn of this.listeners.get("open") ?? []) fn({});
+    }
+
+    receive(obj: unknown) {
+      const data = JSON.stringify(obj);
+      for (const fn of this.listeners.get("message") ?? []) fn({ data });
+    }
+
+    close(code?: number, reason?: string) {
+      this.closedWith.push({ code, reason });
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      for (const fn of this.listeners.get("close") ?? []) fn({ code, reason });
+    }
+  }
+
+  FakeWebSocket.instances = [];
+  const statuses: string[] = [];
+  const client = new HarnessRpcClient({
+    url: "ws://127.0.0.1:8787/rpc",
+    WebSocketImpl: FakeWebSocket as any,
+    reconnectDelayMs: 15,
+    maxReconnectDelayMs: 15,
+    onStatusChange: (status) => statuses.push(status),
+  });
+
+  const connectP = client.connect();
+  const ws1 = FakeWebSocket.instances[0];
+  ws1.open();
+  const initReq = JSON.parse(ws1.sent[0]);
+  assert.equal(initReq.method, "initialize");
+
+  ws1.receive({
+    jsonrpc: "2.0",
+    id: initReq.id,
+    error: { code: -32600, message: "bad protocol", data: { code: "BAD_PROTOCOL" } },
+  });
+
+  await assert.rejects(connectP, /bad protocol/);
+  assert.deepEqual(ws1.closedWith, [{ code: 4003, reason: "initialize failed" }]);
+  assert.ok(statuses.includes("error"));
+  assert.ok(statuses.includes("disconnected"));
+
+  // Wait for scheduled reconnect to create a second WebSocket instance
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(FakeWebSocket.instances.length >= 2, "expected reconnect to open a new socket");
+
+  client.disconnect();
+});

@@ -5,7 +5,7 @@ import { selectContextUsage } from "./turnCore.ts";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
-import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert } from "./interactionCore.ts";
+import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, isChoiceOverrideActive, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
@@ -40,6 +40,8 @@ import {
   splitSubagents,
   subagentStateLabel,
   restartChildPollOnDispatch,
+  hasRunningSubagent,
+  SubagentRefreshGate,
 } from "./subagentCore.ts";
 import {
   HarnessRpcClient,
@@ -199,7 +201,7 @@ export function App() {
   const [sending, setSending] = createSignal(false);
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
-  const [sessionChoices,setSessionChoices]=createSignal<Record<string,TierBindingTarget>>({});
+  const [sessionChoices,setSessionChoices]=createSignal<Record<string,SessionChoiceOverride>>({});
   const providerReady=(id:string)=>providers().some(p=>p.provider_id===id && p.available);
   const tierReady=(tier:Tier)=>{const t=state().tiers.find(t=>t.tier===tier);return !!t && (providerReady(t.primary.provider_id)||!!t.fallback&&providerReady(t.fallback.provider_id));};
   const catalogTargets: Parameters<typeof refreshProviderCatalog>[1] = {
@@ -849,7 +851,9 @@ export function App() {
     }
   };
 
+  const subagentRefreshGate = new SubagentRefreshGate();
   async function refreshSubagents(sessionId: string) {
+    if (!subagentRefreshGate.tryEnter(sessionId)) return;
     try {
       const res = await client.call<{ items: SubagentItem[] }>("session.subagents", { session_id: sessionId, limit: 200 });
       setSubagentsBySession(prev => ({ ...prev, [sessionId]: res.items ?? [] }));
@@ -859,6 +863,8 @@ export function App() {
       if (error instanceof RpcError && (error.code === -32601 || error.code === -32007)) return;
       // 以前静默吞掉：列表退回到已加载事件拼出的部分卡片，徽标却是服务端总数 / No longer silent.
       setSubagentListErrors(prev => ({ ...prev, [sessionId]: error instanceof Error ? error.message : String(error) }));
+    } finally {
+      subagentRefreshGate.leave(sessionId);
     }
   }
 
@@ -891,19 +897,24 @@ export function App() {
     return Math.max(activeSubagents().length, serverSubagentTotal());
   });
 
+  const hasRunningSubagentInList = createMemo(() => subagentListOpen() && hasRunningSubagent(activeSubagents()));
+  const childViewUnfinished = createMemo(() => {
+    const cv = childView();
+    return !!cv && !buildChildSessionView(cv.events).finished;
+  });
+  const subagentTimerNeeded = createMemo(() => hasRunningSubagentInList() || childViewUnfinished());
+
   // 列表打开且有运行中的子代理时定期刷新，最新汇报才会更新 / Refresh while open with running children so latest reports update.
   createEffect(() => {
     const sid = state().activeSessionId;
-    if (!sid || !subagentListOpen() || !activeSubagents().some(item => item.state === "running")) return;
+    if (!sid || !hasRunningSubagentInList()) return;
     const id = setInterval(() => void refreshSubagents(sid), 5000);
     onCleanup(() => clearInterval(id));
   });
 
   const [subagentListNow, setSubagentListNow] = createSignal(Date.now());
   createEffect(() => {
-    const hasRunning = (subagentListOpen() && activeSubagents().some(item => item.state === "running"))
-      || (!!childView() && !buildChildSessionView(childView()!.events).finished);
-    if (!hasRunning) return;
+    if (!subagentTimerNeeded()) return;
     setSubagentListNow(Date.now());
     const id = setInterval(() => setSubagentListNow(Date.now()), 1000);
     onCleanup(() => clearInterval(id));
@@ -1265,10 +1276,10 @@ export function App() {
 
   const currentTarget=():TierBindingTarget=>{
     const s=activeSession();const override=sessionChoices()[s?.session_id??""];
-    if(override)return override;
+    if(isChoiceOverrideActive(override,s?.lastSeq))return override.target;
     if(s?.explicit_model){const slash=s.explicit_model.indexOf("/");return {provider_id:s.explicit_model.slice(0,slash),model_id:s.explicit_model.slice(slash+1),default_thinking:s.thinking??"off"};}
     const binding=state().tiers.find(t=>t.tier===s?.baseline_tier)??state().tiers[0];
-    if(binding?.fallback && !providerReady(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return binding.fallback;
+    if(binding?.fallback && !providerReady(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return {...binding.fallback,default_thinking:s?.thinking??binding.fallback.default_thinking};
     const target=binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off" as const};
     return {...target,default_thinking:s?.thinking??target.default_thinking};
   };
@@ -1276,10 +1287,22 @@ export function App() {
     const kind = providers().find(p => p.provider_id === currentTarget().provider_id)?.kind;
     return !!kind && !["claude", "claude-bridge", "agy"].includes(kind);
   };
+  createEffect(() => {
+    const s = activeSession();
+    if (!s) return;
+    const override = sessionChoices()[s.session_id];
+    if (override && !isChoiceOverrideActive(override, s.lastSeq)) {
+      setSessionChoices((prev) => {
+        const next = { ...prev };
+        delete next[s.session_id];
+        return next;
+      });
+    }
+  });
   const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
     const s=activeSession();if(!s||updatingSession())return;setUpdatingSession(true);
     try {const res=await safeRpc(()=>client.mutate<{seq:string}>("session.update",{session_id:s.session_id,expected_seq:sessionRevisions.next(s.session_id,s.lastSeq),patch}));
-    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);if (!Object.hasOwn(patch, "ultra")) setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setUsageRefreshPending(true);setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
+    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);if (!Object.hasOwn(patch, "ultra")) setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]={target,seq:res.value.seq};else delete next[s.session_id];return next;});setUsageRefreshPending(true);setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
   };
   const waitingSince = createMemo(() => {
     const sid = activeSessionId();
@@ -1487,7 +1510,7 @@ export function App() {
     thinkingAuto: effortAutoMode() && selection().effort_auto,
     thinkingAutoEnabled: effortAutoMode(),
     thinkingBaseline: selection().baseline_effort,
-    disabled: updatingSession() || running() || !activeSession(),
+    disabled: !ready() || updatingSession() || running() || !activeSession(),
     invalid: targetInvalid(),
     summary: mobileSummary(),
     onModel: controlsProps().onModel,
@@ -1558,7 +1581,7 @@ export function App() {
   );
 
   const stopButton = (extraClass = "") => (
-    <button type="button" class={`stop-btn ${running() ? "active" : ""} ${extraClass}`} disabled={stopping() || !running() || isUnsupported("turn.interrupt")} title={isUnsupported("turn.interrupt") ? "当前服务不支持停止" : running() ? "停止当前回合（后台子代理继续运行）" : "当前没有运行中的回合"} onClick={handleStopRun}>
+    <button type="button" class={`stop-btn ${running() ? "active" : ""} ${extraClass}`} disabled={!ready() || stopping() || !running() || isUnsupported("turn.interrupt")} title={!ready() ? "连接已断开，等待重新连接" : isUnsupported("turn.interrupt") ? "当前服务不支持停止" : running() ? "停止当前回合（后台子代理继续运行）" : "当前没有运行中的回合"} onClick={handleStopRun}>
       <Icon name="stop" size={14} /><span class="stop-text">{stopping() ? "正在停止…" : isUnsupported("turn.interrupt") ? "停止不可用" : "停止"}</span>
     </button>
   );
@@ -1650,7 +1673,7 @@ export function App() {
           </aside>
         </fieldset>
 
-        <fieldset class="auth-controls" disabled={!ready()} data-region="main" title={!ready() ? "先配对或等待重新连接" : ""}>
+        <fieldset class="auth-controls" data-region="main">
           <header class="topbar">
             <button
               type="button"
@@ -1685,6 +1708,7 @@ export function App() {
           <Show
             when={view() === "chat"}
             fallback={
+              <fieldset class="auth-controls" disabled={!ready()} title={!ready() ? "连接已断开，等待重新连接" : ""}>
               <Settings
                 section={settingsSection()}
                 onSection={setSettingsSection}
@@ -1756,6 +1780,7 @@ export function App() {
                   </Show>
                 }
               />
+              </fieldset>
             }
           >
             <div class="chat-area">
@@ -1774,7 +1799,7 @@ export function App() {
                       </details>
                     </Show>
                     <Show when={activeSession()?.historyBeforeSeq}>
-                      <button type="button" class="btn-secondary" disabled={olderLoading()} onClick={() => void loadOlderHistory()}>
+                      <button type="button" class="btn-secondary" disabled={!ready() || olderLoading()} onClick={() => void loadOlderHistory()}>
                         {olderLoading() ? "正在加载更早的回合…" : "加载更早的回合"}
                       </button>
                     </Show>
@@ -1794,7 +1819,7 @@ export function App() {
                       onPin={(id, pinned) => void handleTogglePin("message", id, pinned)}
                       onRevert={(msg, turn) => { setRevertMode("context_only"); setRevertTarget({ messageId: msg.message_id, turn, text: msg.text }); }}
                       onLoadFull={(msg) => void loadMessageContent(msg.session_id, msg.message_id)}
-                      onSkipPrefetch={(sessionId, callId) => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId })}
+                      onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
                       onFeedback={setActionFeedback}
                     />
                     </ChildSessionOpener.Provider>
@@ -1806,7 +1831,7 @@ export function App() {
                   <Show when={canUndoRevert()}>
                     <div class="revert-undo" role="status">
                       <span>已回退对话上下文，发送下一条消息前可以撤销。</span>
-                      <button type="button" class="btn-secondary" disabled={reverting()} onClick={() => void handleUndoRevert()}>{reverting() ? "撤销中…" : "撤销回退"}</button>
+                      <button type="button" class="btn-secondary" disabled={!ready() || reverting()} onClick={() => void handleUndoRevert()}>{reverting() ? "撤销中…" : "撤销回退"}</button>
                     </div>
                   </Show>
                   <Composer
@@ -1835,7 +1860,7 @@ export function App() {
                       disabled: !ready() || updatingSession() || isUnsupported("session.update"),
                       onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
                     } : undefined}
-                    left={<Show when={activeSession()}><PermissionTag policyId={activeSession()?.policyId} disabled={updatingSession()} onPolicy={controlsProps().onPolicy} /></Show>}
+                    left={<Show when={activeSession()}><PermissionTag policyId={activeSession()?.policyId} disabled={!ready() || updatingSession()} onPolicy={controlsProps().onPolicy} /></Show>}
                     right={<Show when={activeSession()}><ModelThinkingPill {...pillProps()} /><ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} /></Show>}
                   />
                   <div class="composer-status" role="status">{statusLine()}</div>

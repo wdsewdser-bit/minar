@@ -468,6 +468,11 @@ export class HarnessRpcClient {
               settled = true;
               reject(err);
             }
+            try {
+              ws.close(4003, "initialize failed");
+            } catch {
+              // ignore
+            }
           });
       };
 

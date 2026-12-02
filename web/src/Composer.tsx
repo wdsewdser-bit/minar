@@ -259,9 +259,9 @@ export function Composer(props: {
             <button
               type="button"
               class="stop-btn active"
-              disabled={props.stopping || !props.running || props.stopUnsupported}
+              disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}
               aria-label={props.stopping ? "正在停止" : "停止"}
-              title={stopTitle()}
+              title={props.disconnected ? "连接已断开，等待重新连接" : stopTitle()}
               onClick={props.onStop}
             >
               <Icon name="stop" size={14} />
@@ -272,7 +272,7 @@ export function Composer(props: {
             type="submit"
             class={`send-btn${props.sending ? " is-sending" : ""}`}
             aria-label={sendLabel()}
-            title={props.sendUnsupported ? "当前服务不支持发送" : sendLabel()}
+            title={props.disconnected ? "连接已断开，等待重新连接" : props.sendUnsupported ? "当前服务不支持发送" : sendLabel()}
             disabled={props.sending || props.sendUnsupported || (!props.retrySend && ((!props.text.trim() && !props.hasAttachments) || props.attachmentsReady === false))}
           >
             <Show when={props.sending} fallback={props.retrySend ? <span class="send-text">重试确认</span> : <Icon name="send" size={16} />}>
