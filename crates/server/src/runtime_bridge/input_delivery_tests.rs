@@ -61,6 +61,43 @@ async fn steer_hands_off_the_same_shell_and_does_not_start_the_unopened_call() {
     assert!(!root.join("unopened.txt").exists());
 }
 
+/// The usual shape on the scripted tool surface: the shell command runs inside run_code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    f.service.session_update(&f.admin, command("allow-exec", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"policy_id":"auto_approve"}
+    }))).await.unwrap();
+    let (shell, script) = if cfg!(windows) {
+        ("power_shell", "$PID | Out-File -Encoding ascii started.pid; while (!(Test-Path release.go)) { Start-Sleep -Milliseconds 20 }; Write-Output SCRIPT_DONE")
+    } else {
+        ("sh", "echo $$ > started.pid; while test ! -f release.go; do sleep 0.02; done; echo SCRIPT_DONE")
+    };
+    let code = format!("const r = await h.bash({}, {{ shell: '{shell}', timeout_ms: 60000 }}); return r.status;", serde_json::to_string(script).unwrap());
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("script"), name:"run_code".into(), input:json!({
+            "code":code,"timeout_ms":90000,"rationale":"Run a barrier-driven script for the handover test"
+        }) }],
+        vec![ModelEvent::TextDelta { text:"replacement finished".into() }],
+    ]);
+    f.service.turn_send(&f.admin, input(&sid, "initial", "start script", "queue")).await.unwrap();
+    until(|| std::fs::read_to_string(root.join("started.pid")).ok()?.trim().parse::<u32>().ok()).await;
+    f.service.turn_send(&f.admin, input(&sid, "interrupt-input", "follow-up", "steer")).await.unwrap();
+    until(|| (f.events(&sid,"run.finished").len() == 2).then_some(())).await;
+    assert_eq!(f.events(&sid,"run.finished")[0]["reason"], "user_steered");
+    let job = f.service.store.read_with(|c| {
+        Ok(c.query_row("SELECT id FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.detach_reason')='user_steer' AND json_extract(spec_json,'$.call_id')='script'", [&sid], |r| r.get::<_,String>(0))?)
+    }).unwrap();
+    std::fs::write(root.join("release.go"), "go").unwrap();
+    until(|| f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap()).await;
+    let state = f.service.store.read_with(|c| {
+        Ok(c.query_row("SELECT result_json FROM job WHERE id=?1", [&job], |r| r.get::<_,String>(0))?)
+    }).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&state).unwrap()["status"], "succeeded", "{state}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_claim_failure_falls_back_but_post_dispatch_failure_is_uncertain() {
     use tokio::sync::Notify;
