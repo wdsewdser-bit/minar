@@ -270,6 +270,37 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_rules_follow_the_switch_on_a_resumed_prefix_on_every_channel() {
+    use harness_context::sandwich::ULTRA_ORCHESTRATION_RULES as RULES;
+    let f = Fixture::new();
+    let sid = f.create();
+    let request = |layers: Vec<String>| harness_types::PreparedRequest {
+        session_id: SessionId::new(&sid), run_id: RunId::new("r"), step_id: StepId::new("s"),
+        provider_id: ProviderId::new("claude"), model_id: "m".into(), tier: Tier::Med, thinking: ThinkingLevel::Low,
+        quota_bucket_id: harness_types::QuotaBucketId::new("q"), system_layers: layers, messages: Vec::new(),
+        tools_schema: json!([]), max_output_tokens: 16,
+    };
+    let set = |on: &str| {
+        let (sid, on) = (sid.clone(), on.to_owned());
+        f.service.store.write_with(move |tx, _| {
+            tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json(?1)) WHERE id=?2", (on, sid))?;
+            Ok(())
+        }).unwrap();
+    };
+    set("true");
+    // A handoff prefix saved while Ultra was on already carries the rules.
+    let saved = format!("base\n\n{RULES}");
+    let mut on = request(vec![saved.clone()]);
+    provider_backend::append_ultra_rules(&mut on, Some(&f.service.store));
+    assert_eq!(on.system_layers, ["base".to_owned(), RULES.to_owned()]);
+    assert_eq!(on.system_layers.join("\n\n"), saved);
+    set("false");
+    let mut off = request(vec![saved]);
+    provider_backend::append_ultra_rules(&mut off, Some(&f.service.store));
+    assert_eq!(off.system_layers, ["base".to_owned()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_advice_is_durable_once_per_level_and_prompts_next_request() {
     use harness_types::TokenUsage;
     let f=Fixture::new();

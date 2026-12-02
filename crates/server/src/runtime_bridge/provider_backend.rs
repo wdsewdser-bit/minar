@@ -25,11 +25,16 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     }
 }
 
-fn append_ultra_rules(request: &mut PreparedRequest, kind: &str, store: Option<&Store>) {
-    // AGY Gateway still uses the AGY tool path, not the API child-session mechanism.
-    if matches!(kind, "claude" | "claude-bridge" | "agy") {
-        return;
+/// 按会话开关把 Ultra 编排规则放在系统层末尾；可重复调用，续用的原生会话前缀里已有的规则先去掉。
+/// Puts the session's Ultra rules last in the system layers. Safe to repeat: a copy inside a resumed prefix is removed first.
+pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&Store>) {
+    use harness_context::sandwich::ULTRA_ORCHESTRATION_RULES as RULES;
+    for layer in &mut request.system_layers {
+        if layer.contains(RULES) {
+            *layer = layer.replace(&format!("\n\n{RULES}"), "").replace(RULES, "");
+        }
     }
+    request.system_layers.retain(|layer| !layer.is_empty());
     let enabled = store.is_some_and(|store| {
         store
             .read_with(|c| {
@@ -42,7 +47,7 @@ fn append_ultra_rules(request: &mut PreparedRequest, kind: &str, store: Option<&
             .unwrap_or(false)
     });
     if enabled {
-        request.system_layers.push(harness_context::sandwich::ULTRA_ORCHESTRATION_RULES.into());
+        request.system_layers.push(RULES.into());
     }
 }
 
@@ -533,7 +538,7 @@ impl ProviderRegistry {
             })?;
             // Append at the wire boundary, after routing and the epoch-locked system layers.
             if !api_child {
-                append_ultra_rules(&mut request, &entry.kind, resume_store.as_ref());
+                append_ultra_rules(&mut request, resume_store.as_ref());
             }
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
@@ -860,6 +865,9 @@ impl ProviderRegistry {
                         if live_ref.as_deref().is_none_or(|id| id == native_ref) {
                             if let Some(prefix) = super::checkpoints::load_claude_resume_system_prompt(store, &entry.kind, &session_id, native_ref) {
                                 request.system_layers = vec![prefix];
+                                if !api_child {
+                                    append_ultra_rules(&mut request, Some(store));
+                                }
                             }
                         }
                     }

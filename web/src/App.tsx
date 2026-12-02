@@ -1304,10 +1304,6 @@ export function App() {
     const target=binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off" as const};
     return {...target,default_thinking:s?.thinking??target.default_thinking};
   };
-  const showUltra = () => {
-    const kind = providers().find(p => p.provider_id === currentTarget().provider_id)?.kind;
-    return !!kind && !["claude", "claude-bridge", "agy"].includes(kind);
-  };
   createEffect(() => {
     const s = activeSession();
     if (!s) return;
@@ -1883,7 +1879,7 @@ export function App() {
                     stopping={stopping()}
                     stopUnsupported={isUnsupported("turn.interrupt")}
                     onStop={() => void handleStopRun()}
-                    ultra={activeSession() && showUltra() ? {
+                    ultra={activeSession() ? {
                       enabled: activeSession()?.ultra === true,
                       disabled: !ready() || updatingSession() || isUnsupported("session.update"),
                       onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
