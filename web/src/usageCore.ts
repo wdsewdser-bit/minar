@@ -8,6 +8,19 @@ export function formatCountdown(ms: number | null): string {
   return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
 }
 
+/** 本回合最近一次真实请求（context.usage / usage.recorded）的时间 / Last real request in the run. */
+export function lastRealRequestAtMs(events: readonly { type: string; run_id?: string | null; at_ms?: number }[], runId: string | null | undefined): number | null {
+  if (!runId) return null;
+  let last: number | null = null;
+  for (const e of events) {
+    if ((e.type === "context.usage" || e.type === "usage.recorded") && e.run_id === runId && typeof e.at_ms === "number") last = Math.max(last ?? 0, e.at_ms);
+  }
+  return last;
+}
+export function runCacheRemainingMs(lastAtMs: number | null, ttlSecs: number, nowMs: number): number | null {
+  return lastAtMs === null ? null : Math.max(0, lastAtMs + ttlSecs * 1000 - nowMs);
+}
+
 /** Claude 订阅窗口没有 window_minutes，按已知 id 给中文名 / Chinese names for Claude window ids. */
 const WINDOW_NAMES: Record<string, string> = { five_hour: "5 小时", seven_day: "7 天", seven_day_opus: "7 天 · Opus", seven_day_sonnet: "7 天 · Sonnet", seven_day_oauth_apps: "7 天 · 第三方应用" };
 export function quotaWindowLabel(window: QuotaWindow): string {

@@ -5,7 +5,8 @@ import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
-import { eventsByTurn, formatTurnUsage, hasDurableParts, inputDeliveryByMessage, isWindowSwitch, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
+import { formatElapsed } from "./runStatusCore.ts";
+import { eventsByTurn, formatTurnUsage, hasDurableParts, inputDeliveryByMessage, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
@@ -27,7 +28,9 @@ export interface MessageListProps {
   live: LiveBlock[];
   loading?: boolean;
   noProvider: boolean;
-  waiting: { seconds: number; phase: string | null } | null;
+  waiting: { seconds: number; phase: string | null; activity?: string; lastOutputSeconds?: number | null } | null;
+  /** 主会话空闲但子代理在后台运行时的说明 / Idle note while background children run. */
+  idleNote?: string | null;
   unsupported: (method: string) => boolean;
   onConfigure: () => void;
   onPin: (messageId: string, pinned: boolean) => void;
@@ -50,7 +53,10 @@ export function hasVisibleContent(m: TimelineMessage): boolean {
 
 /** 消息时间线：按 message_id 渲染，流式更新不重建已有节点 / Timeline keyed by message_id. */
 export function MessageList(props: MessageListProps) {
-  const messages = () => props.session?.messages ?? [];
+  const messages = createMemo(() => {
+    const events = props.session?.events ?? [];
+    return orderMessagesByRun(props.session?.messages ?? [], events, runIdsByUserTurn(events));
+  });
   // Live, durable and legacy-final cards can use different layouts but share a fold viewport.
   const thinkingScroll = new Map<string, number>();
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));
@@ -204,10 +210,14 @@ export function MessageList(props: MessageListProps) {
         {(w) => (
           <div class="run-status" role="status">
             <span class="spinner" aria-hidden="true" />
-            <span>正在思考{w().phase ? ` · ${zhOnly(w().phase!)}` : ""}</span>
-            <span class="t">已等待 {w().seconds} 秒</span>
+            <span class="run-elapsed">回合已运行 {formatElapsed(w().seconds)}</span>
+            <span class="run-activity">{w().activity ?? "思考中"}{w().phase ? ` · ${zhOnly(w().phase!)}` : ""}</span>
+            <Show when={typeof w().lastOutputSeconds === "number"}><span class="t run-last">最后输出 {w().lastOutputSeconds} 秒前</span></Show>
           </div>
         )}
+      </Show>
+      <Show when={!props.waiting && props.idleNote}>
+        <div class="run-status run-idle" role="status"><span class="run-activity">{props.idleNote}</span></div>
       </Show>
     </>
   );
@@ -376,7 +386,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
     for (const fid of seenOutside) {
       if (isFoldOpen(fid)) pinnedOutside.add(fid);
     }
-    const base = turnFlow(props.events);
+    const base = turnFlow(props.events, { liveTail: props.running });
     const allKeys = new Set<string>();
     for (const seg of base) {
       if (seg.kind === "group") {
@@ -391,6 +401,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
       }
     }
     const segments = turnFlow(props.events, {
+      liveTail: props.running,
       isPinnedOutside: (seg) => pinnedOutside.has(childFoldId(seg, allKeys)),
     });
     return new Map(segments.map((seg) => {

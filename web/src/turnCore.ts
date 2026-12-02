@@ -134,6 +134,8 @@ function extractReportText(d: Record<string, unknown>): string {
 
 export interface TurnFlowOptions {
   isPinnedOutside?: (seg: GroupChildSegment) => boolean;
+  /** 运行中：最后一段思考留在分组外，实时可见 / While running keep the trailing reasoning outside groups. */
+  liveTail?: boolean;
 }
 
 export function resolveGroupFoldKey(callIds: readonly string[], liveGroupKeys: Map<string, string>): string {
@@ -227,8 +229,39 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
       grouped.push(seg);
     }
   }
+  const tail = options?.liveTail && run.at(-1)?.kind === "reasoning" ? run.pop() : undefined;
   flushRun();
+  if (tail) grouped.push(tail);
   return grouped;
+}
+
+/**
+ * 迟到的上一回合消息（finalized 晚于下一条输入）挪回下一条输入之前，
+ * 否则它会被算进新回合、显示在新回合的工具行下方 / Move a late-finalized message of an
+ * earlier run back before the next turn's input so it is not owned by the newer turn.
+ */
+export function orderMessagesByRun<M extends { message_id: string; role?: string; run_id?: string; seq?: string }>(
+  messages: M[],
+  events: readonly DurableEvent[],
+  inputRuns: Map<string, string>,
+): M[] {
+  const starts = new Map<string, string>();
+  for (const e of events) if (e.type === "run.started" && e.run_id && !starts.has(e.run_id)) starts.set(e.run_id, e.seq);
+  let out: M[] | undefined;
+  for (const m of messages) {
+    if ((m.role !== "assistant" && m.role !== "tool") || !m.run_id) continue;
+    const start = starts.get(m.run_id);
+    if (!start) continue;
+    const list: M[] = out ?? messages;
+    const at = list.indexOf(m);
+    const target = list.findIndex((u, i) => i < at && (u.role === "user" || u.role === "system_notification") && !!u.seq
+      && compareDecimal(u.seq, start) > 0 && inputRuns.has(u.message_id) && inputRuns.get(u.message_id) !== m.run_id);
+    if (target < 0) continue;
+    out = [...list];
+    out.splice(at, 1);
+    out.splice(target, 0, m);
+  }
+  return out ?? messages;
 }
 
 export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");

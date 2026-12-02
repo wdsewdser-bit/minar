@@ -76,6 +76,14 @@ export function formatSubagentDuration(item: Pick<SubagentItem, "state" | "durat
   return "";
 }
 
+/** 列表与徽标共用的口径 / One source for the list header and the badge. */
+export function splitSubagents(items: readonly SubagentItem[]): { running: SubagentItem[]; finished: SubagentItem[] } {
+  const running: SubagentItem[] = [];
+  const finished: SubagentItem[] = [];
+  for (const item of items) (item.state === "running" ? running : finished).push(item);
+  return { running, finished };
+}
+
 function asStr(v: unknown): string | undefined {
   return typeof v === "string" && v.length > 0 ? v : undefined;
 }

@@ -434,7 +434,14 @@ pre.fold-body { margin-left: 30px; }
 .subagent-section { margin: var(--s2) 0; }
 .subagent-section strong { display: block; color: var(--text); font-size: var(--fs-xs); font-weight: 600; }
 .subagent-meta { color: var(--mute); font-size: var(--fs-xs); }
-.subagent-mobile-btn { height: 32px; padding: 0 8px; flex: none; white-space: nowrap; }
+.subagent-mobile-btn { position: relative; height: 32px; padding: 0 6px; gap: 3px; flex: none; white-space: nowrap; }
+.subagent-pill {
+  display: inline-block; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+  background: var(--ac); color: var(--ac-on); font-size: 10px; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
+}
+.subagent-summary { margin: 0; color: var(--sub); font-size: var(--fs-sm); }
+.subagent-done > summary { cursor: pointer; }
+.subagent-done .subagent-list { margin-top: var(--s2); }
 .subagent-list { display: flex; flex-direction: column; gap: var(--s2); }
 .subagent-row {
   display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left;
@@ -465,7 +472,7 @@ pre.fold-body { margin-left: 30px; }
 details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .thinking-fold { margin: 2px 0 var(--s1); }
 
-.run-status { display: flex; align-items: center; gap: var(--s2); padding: 6px 10px; color: var(--sub); font-size: var(--fs-sm); }
+.run-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); padding: 6px 10px; color: var(--sub); font-size: var(--fs-sm); }
 .run-status .t { margin-left: auto; color: var(--mute); font-size: var(--fs-xs); }
 
 /* 输入区 */
@@ -727,6 +734,8 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .desktop-only { display: none !important; }
   .mobile-only { display: inline-grid !important; }
   span.mobile-only { display: inline-block !important; }
+  /* 子代理按钮要横排：通用 mobile-only 的 inline-grid 会把图标、徽标排成多行 / Keep the subagent button in one row. */
+  .subagent-mobile-btn.mobile-only { display: inline-flex !important; }
   .topbar { padding: 0 2px; gap: 2px; }
   .topbar .top-title, .topbar .top-title.as-button { flex: 1; max-width: none; justify-content: center; text-align: center; margin: 0; }
   .topbar > .status-dot { margin-left: 2px; }

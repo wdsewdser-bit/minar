@@ -9,6 +9,9 @@ import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
+import { SubagentButtons } from "./SubagentButton.tsx";
+import { idleBackgroundNote, runActivity } from "./runStatusCore.ts";
+import { lastRealRequestAtMs, runCacheRemainingMs } from "./usageCore.ts";
 import { Markdown } from "./Markdown.tsx";
 import { MessageList } from "./Messages.tsx";
 import { Thinking } from "./Thinking.tsx";
@@ -32,6 +35,7 @@ import {
   applyChildToolContent,
   carryLoadedToolContent,
   mergeSubagentItems,
+  splitSubagents,
   subagentStateLabel,
   restartChildPollOnDispatch,
 } from "./subagentCore.ts";
@@ -135,6 +139,7 @@ export function App() {
   const [subagentCountsBySession, setSubagentCountsBySession] = createSignal<Record<string, number>>({});
   const [subagentListOpen, setSubagentListOpen] = createSignal(false);
   const [subagentListLoading, setSubagentListLoading] = createSignal(false);
+  const [subagentListErrors, setSubagentListErrors] = createSignal<Record<string, string>>({});
   let childPollTimer: ReturnType<typeof setTimeout> | undefined;
   let childPollGen = 0;
   const clearChildPoll = () => {
@@ -765,8 +770,11 @@ export function App() {
       const res = await client.call<{ items: SubagentItem[] }>("session.subagents", { session_id: sessionId, limit: 200 });
       setSubagentsBySession(prev => ({ ...prev, [sessionId]: res.items ?? [] }));
       setSubagentCountsBySession(prev => ({ ...prev, [sessionId]: (res.items ?? []).length }));
+      setSubagentListErrors(prev => { const next = { ...prev }; delete next[sessionId]; return next; });
     } catch (error) {
       if (error instanceof RpcError && (error.code === -32601 || error.code === -32007)) return;
+      // 以前静默吞掉：列表退回到已加载事件拼出的部分卡片，徽标却是服务端总数 / No longer silent.
+      setSubagentListErrors(prev => ({ ...prev, [sessionId]: error instanceof Error ? error.message : String(error) }));
     }
   }
 
@@ -786,10 +794,15 @@ export function App() {
     return mergeSubagentItems(subagentsBySession()[s.session_id] ?? [], s.events, !s.activeRunId);
   });
 
+  const subagentGroups = createMemo(() => splitSubagents(activeSubagents()));
+  /** 徽标与列表同一口径：运行中数量 / Badge and list share one source: running children. */
+  const runningSubagents = () => subagentGroups().running.length;
+  /** 服务端记录的总数，列表没取全时用于提示 / Server-side total, used to flag an incomplete list. */
+  const serverSubagentTotal = () => subagentCountsBySession()[activeSession()?.session_id ?? ""] ?? 0;
   const subagentCount = createMemo(() => {
     const s = activeSession();
     if (!s) return 0;
-    return Math.max(activeSubagents().length, subagentCountsBySession()[s.session_id] ?? 0);
+    return Math.max(activeSubagents().length, serverSubagentTotal());
   });
 
   // 列表打开且有运行中的子代理时定期刷新，最新汇报才会更新 / Refresh while open with running children so latest reports update.
@@ -1278,8 +1291,16 @@ export function App() {
   const waiting = createMemo(() => {
     const since = waitingSince();
     if (!since) return null;
-    const phase = liveBlockList().length > 0 ? null : runPhaseLabel(activeSession()?.events ?? [], activeSession()?.activeRunId ?? null);
-    return { seconds: Math.max(0, Math.floor((nowMs() - since) / 1000)), phase };
+    const s = activeSession();
+    const phase = liveBlockList().length > 0 ? null : runPhaseLabel(s?.events ?? [], s?.activeRunId ?? null);
+    const now = nowMs();
+    const act = runActivity(s?.events ?? [], s?.activeRunId ?? null, runningSubagents());
+    return {
+      seconds: Math.max(0, Math.floor((now - since) / 1000)),
+      phase,
+      activity: act.activity,
+      lastOutputSeconds: act.lastOutputAtMs === null ? null : Math.max(0, Math.floor((now - act.lastOutputAtMs) / 1000)),
+    };
   });
 
   const statusLine = () => {
@@ -1369,14 +1390,23 @@ export function App() {
     onConfigure: () => openSettings("providers"),
   });
 
+  /** 回合进行中按最近一次真实请求和 TTL 计算缓存剩余 / During a run count from the last real request. */
+  const panelCacheMs = () => {
+    const s = activeSession();
+    if (!running() || !s?.activeRunId) return remainingCacheMs();
+    const last = lastRealRequestAtMs(s.events, s.activeRunId);
+    return last === null ? remainingCacheMs() : runCacheRemainingMs(last, cacheKeepalive()?.ttl_secs ?? 300, nowMs());
+  };
+
   const quotaProps = () => ({
     // While a selection changes, do not label the new target with the old
     // provider's last usage sample. During a run show actual attribution.
     current: running() || currentProvider()?.provider_id === currentTarget().provider_id ? currentProvider() : null,
     order: quotaOrder,
     buckets: state().quotaBuckets,
-    cacheMs: remainingCacheMs(),
+    cacheMs: panelCacheMs(),
     cacheKeepalive:cacheKeepalive(),
+    turnRunning: running(),
     connection: state().connection.status,
     deviceId: state().connection.device?.id,
   });
@@ -1525,12 +1555,7 @@ export function App() {
             <div class="desktop-only"><QuotaIndicator {...quotaProps()} /></div>
             <Show when={view() === "chat"}>
               <Show when={subagentCount() > 0}>
-                <button type="button" class="ledger-btn desktop-only" aria-label="子代理" title="查看当前会话子代理列表" onClick={() => void openSubagentList()}>
-                  <Icon name="cpu" /><span>子代理</span><span class="count">{subagentCount()}</span>
-                </button>
-                <button type="button" class="ledger-btn mobile-only subagent-mobile-btn" aria-label="子代理" onClick={() => void openSubagentList()}>
-                  <Icon name="cpu" size={15} /><span>子代理</span><span class="count">{subagentCount()}</span>
-                </button>
+                <SubagentButtons running={runningSubagents()} total={subagentCount()} onOpen={() => void openSubagentList()} />
               </Show>
               <button type="button" class={`ledger-btn desktop-only${ledgerOpen() ? " on" : ""}`} aria-pressed={ledgerOpen()} aria-label="账本" title="账本：记忆塔、已钉住、笔记" onClick={() => setLedgerOpen((v) => !v)}>
                 <Icon name="ledger" /><span>账本</span><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show>
@@ -1649,6 +1674,7 @@ export function App() {
                       loading={historyLoading()}
                       noProvider={ready() && !state().tiers.some((t) => tierReady(t.tier))}
                       waiting={waiting()}
+                      idleNote={idleBackgroundNote(running(), runningSubagents())}
                       unsupported={isUnsupported}
                       onConfigure={() => openSettings("providers")}
                       onPin={(id, pinned) => void handleTogglePin("message", id, pinned)}
@@ -1724,7 +1750,7 @@ export function App() {
               </div>
               <Show when={subagentCount() > 0}>
                 <button type="button" class="sheet-row link" onClick={() => { setSheet(null); void openSubagentList(); }}>
-                  <span class="sheet-k">子代理</span><span class="sheet-v muted">{subagentCount()} 个 <Icon name="chevron" size={15} /></span>
+                  <span class="sheet-k">子代理</span><span class="sheet-v muted">{runningSubagents()} 个运行中 · 共 {subagentCount()} 个 <Icon name="chevron" size={15} /></span>
                 </button>
               </Show>
               <button type="button" class="sheet-row link" onClick={() => setSheet("ledger")}>
@@ -1766,8 +1792,8 @@ export function App() {
             </>}>
             <Show when={!subagentListLoading() || activeSubagents().length > 0} fallback={<p class="muted">正在加载子代理列表…</p>}>
               <Show when={activeSubagents().length > 0} fallback={<p class="muted">当前会话暂无子代理记录。</p>}>
-                <div class="subagent-list">
-                  <For each={activeSubagents()}>{item => {
+                {(() => {
+                  const row = (item: SubagentItem) => {
                     const modelText = () => [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
                     const durText = () => formatSubagentDuration(item, subagentListNow());
                     const summaryText = () => item.task_summary || item.trigger_reason || item.brief || "子代理任务";
@@ -1797,8 +1823,20 @@ export function App() {
                         <div class="subagent-row-images"><ChatImageThumbs name={() => item.name || "子代理汇报"} images={item.latest_report?.images} grid /></div>
                       </Show>
                     </>);
-                  }}</For>
-                </div>
+                  };
+                  return (<>
+                    <p class="subagent-summary">运行中 {subagentGroups().running.length} · 已结束 {subagentGroups().finished.length} · 共 {activeSubagents().length}</p>
+                    <Show when={subagentListErrors()[state().activeSessionId ?? ""]}>{err => <p class="inline-note" role="alert">列表加载失败，下面只显示本地已知的子代理：{err()}</p>}</Show>
+                    <Show when={serverSubagentTotal() > activeSubagents().length}><p class="muted">服务端记录了 {serverSubagentTotal()} 个子代理，这里只拿到 {activeSubagents().length} 个，请点“刷新”。</p></Show>
+                    <Show when={subagentGroups().running.length > 0}><div class="subagent-list subagent-running"><For each={subagentGroups().running}>{row}</For></div></Show>
+                    <Show when={subagentGroups().finished.length > 0}>
+                      <details class="fold subagent-done" open={subagentGroups().running.length === 0}>
+                        <summary><span class="chev" aria-hidden="true" /><span class="k">已结束 {subagentGroups().finished.length} 个</span></summary>
+                        <div class="subagent-list"><For each={subagentGroups().finished}>{row}</For></div>
+                      </details>
+                    </Show>
+                  </>);
+                })()}
               </Show>
             </Show>
           </Dialog>

@@ -71,8 +71,12 @@ export function parseKeepaliveCountInput(raw: string): { ok: true; value: number
   return { ok: true, value: n };
 }
 const reasons: Record<string,string> = {disabled:'已关闭',awaiting_baseline:'等待真实请求建立基线',turn_running:'回合运行中',prefix_too_small:'缓存前缀不足',idle_limit:'已达次数上限',failure_limit:'连续失败或未命中',quota_limit:'额度达到停止阈值',ttl_expired:'缓存已过期',backend_changed:'备用供应商已变化，等待真实请求命中',configuration_changed:'配置变化，等待真实请求命中',ttl_configuration_changed:'TTL 变化，等待真实请求',context_changed:'上下文已变更',model_or_effort_changed:'模型或思考强度已变更'};
-export function cacheKeepaliveText(s: CacheKeepaliveStatus | null | undefined): string {
+export function cacheKeepaliveText(s: CacheKeepaliveStatus | null | undefined, ctx: { turnRunning?: boolean } = {}): string {
+  const ttlNote = s?.ttl_secs ? ' · TTL '+s.ttl_secs+'s' : '';
+  // 回合进行中保活本来就不发请求，真实请求在续缓存 / During a run real requests refresh the cache.
+  if (ctx.turnRunning || s?.reason === 'turn_running') return '回合进行中，缓存由真实请求维持'+ttlNote;
   if (!s) return '保活：等待状态';
+  if (s.reason === 'awaiting_baseline') return '保活尚未开始：服务重启后还没有完成过真实请求，下一次请求结束后自动建立基线'+ttlNote;
   const count='已保活 '+(s.count??0)+'/'+(s.max_idle_keepalives??1)+' 次';
   const metrics=s.cache_metrics_note ? ' · '+s.cache_metrics_note : '';
   const ttl=s.ttl_secs ? ' · TTL '+s.ttl_secs+'s（'+({model:'模型覆盖',provider:'供应商设置',default:'默认值'}[s.ttl_source??'default']??s.ttl_source)+'）'+metrics : metrics;

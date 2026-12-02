@@ -1,0 +1,131 @@
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createServer } from "vite";
+import solid from "vite-plugin-solid";
+import { renderToString } from "solid-js/web";
+import { createInitialState, reduceState } from "../src/stateCore.ts";
+import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatusCore.ts";
+import { splitSubagents } from "../src/subagentCore.ts";
+import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
+import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
+import { orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
+import type { DurableEvent, SubagentItem } from "../src/types.ts";
+
+const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true }, appType: "custom" });
+after(() => vite.close());
+const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+const { SubagentButtons } = await vite.ssrLoadModule("/src/SubagentButton.tsx");
+const { Thinking } = await vite.ssrLoadModule("/src/Thinking.tsx");
+
+let n = 0;
+const ev = (type: string, data: Record<string, unknown>, run_id?: string, at = 1000 + n): DurableEvent => {
+  n += 1;
+  return { event_id: "e" + n, stream_id: "s", seq: String(n), gseq: String(n), event_version: 1, at_ms: at, type, data, ...(run_id ? { run_id } : {}) } as DurableEvent;
+};
+const strip = (html: string) => html.replace(/<!--[^>]*-->/g, "");
+
+test("run activity reads tool events without run_id after run.started", () => {
+  n = 0;
+  const base = [ev("run.started", { input_ids: [] }, "r1", 100)];
+  const tool = ev("tool.state", { call_id: "c1", name: "run_code", state: "running" }, undefined, 200);
+  assert.match(runActivity([...base, tool], "r1").activity, /^执行工具（/);
+  const sub = ev("tool.state", { call_id: "c2", name: "subagent", state: "running" }, undefined, 210);
+  assert.equal(runActivity([...base, sub], "r1").activity, "等待子代理");
+  const settled = ev("tool.state", { call_id: "c1", name: "run_code", state: "completed" }, undefined, 300);
+  const think = ev("message.part", { message_id: "m", kind: "reasoning", text: "嗯" }, "r1", 400);
+  const r = runActivity([...base, tool, settled, think], "r1");
+  assert.equal(r.activity, "思考中");
+  assert.equal(r.lastOutputAtMs, 400);
+  assert.equal(runActivity([...base, tool, settled], "r1", 3).activity, "等待3 个子代理");
+  assert.equal(runActivity([], "r1").lastOutputAtMs, null);
+  assert.equal(formatElapsed(1705), "28 分 25 秒");
+  assert.equal(idleBackgroundNote(false, 9), "空闲 · 9 个子代理在后台运行");
+  assert.equal(idleBackgroundNote(true, 9), null);
+});
+
+test("subagent badge and list share one source", () => {
+  const items = [{ state: "running" }, { state: "completed" }, { state: "running" }, { state: "interrupted" }] as SubagentItem[];
+  const g = splitSubagents(items);
+  assert.equal(g.running.length, 2);
+  assert.equal(g.finished.length, 2);
+  const mobile = (running: number) => strip(renderToString(() => SubagentButtons({ running, total: 22, onOpen() {} })));
+  const html = mobile(9);
+  const btn = html.slice(html.indexOf("subagent-mobile-btn"));
+  assert.match(btn, /class="subagent-pill">9</);
+  assert.doesNotMatch(btn.slice(0, btn.indexOf("</button>")), />子代理</, "mobile button shows icon + badge only");
+  assert.match(html, /aria-label="子代理：9 个运行中，共 22 个"/);
+  assert.doesNotMatch(mobile(0), /subagent-pill/);
+});
+
+test("narrow layout: the mobile subagent button stays one row", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  const media = css.slice(css.indexOf(".mobile-only { display: inline-grid !important; }"));
+  assert.match(media.slice(0, 2000), /\.subagent-mobile-btn\.mobile-only \{ display: inline-flex !important; \}/);
+  assert.match(css, /\.subagent-mobile-btn \{[^}]*white-space: nowrap;[^}]*\}/);
+  assert.match(css, /\.subagent-pill \{[^}]*height: 16px;/);
+});
+
+test("keepalive panel explains running turns and missing baselines", () => {
+  assert.equal(cacheKeepaliveText({ reason: "turn_running", ttl_secs: 300 }), "回合进行中，缓存由真实请求维持 · TTL 300s");
+  assert.match(cacheKeepaliveText({ reason: "awaiting_baseline" }, { turnRunning: true }), /回合进行中，缓存由真实请求维持/);
+  const idle = cacheKeepaliveText({ reason: "awaiting_baseline", count: 0 });
+  assert.doesNotMatch(idle, /已停止/);
+  assert.match(idle, /服务重启后/);
+  n = 0;
+  const events = [ev("context.usage", {}, "r1", 1000), ev("usage.recorded", {}, "r1", 5000), ev("usage.recorded", {}, "r0", 9000)];
+  assert.equal(lastRealRequestAtMs(events, "r1"), 5000);
+  assert.equal(runCacheRemainingMs(5000, 300, 65000), 240000);
+  assert.equal(runCacheRemainingMs(null, 300, 1), null);
+});
+
+test("running turn keeps the newest reasoning outside the tool group", () => {
+  n = 0;
+  const events = [
+    ev("message.part", { message_id: "m", kind: "reasoning", text: "a" }),
+    ev("tool.state", { call_id: "t1", name: "run_code", state: "completed" }),
+    ev("tool.state", { call_id: "t2", name: "run_code", state: "completed" }),
+    ev("message.part", { message_id: "m", kind: "reasoning", text: "newest" }),
+  ];
+  assert.deepEqual(turnFlow(events).map((s) => s.kind), ["group"]);
+  const live = turnFlow(events, { liveTail: true });
+  assert.deepEqual(live.map((s) => s.kind), ["group", "reasoning"]);
+  assert.equal((live[1] as { text: string }).text, "newest");
+  const html = strip(renderToString(() => Thinking({ reasoning: "新的思考内容", live: true })));
+  assert.match(html, /6 字/);
+});
+
+test("late-finalized message of the previous run stays above the next turn", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u26", input_id: "i26", text: "q26" }),
+    ev("run.started", { input_ids: ["i26"] }, "r26"),
+    ev("run.finished", { status: "succeeded" }, "r26"),
+    ev("input.enqueued", { message_id: "u27", input_id: "i27", text: "q27" }),
+    ev("message.finalized", { message_id: "a26", role: "assistant", text: "answer 26", reasoning: "old thinking", raw_thinking_tokens: 784 }, "r26"),
+    ev("run.started", { input_ids: ["i27"] }, "r27"),
+    ev("tool.state", { call_id: "t1", name: "run_code", state: "running" }),
+    ev("message.part", { message_id: "m27", kind: "reasoning", text: "live thinking" }, "r27"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const session = state.sessions.s;
+  const order = orderMessagesByRun(session.messages, session.events, runIdsByUserTurn(session.events)).map((m) => m.message_id);
+  assert.ok(order.indexOf("a26") < order.indexOf("u27"), order.join(","));
+  const html = strip(renderToString(() => MessageList({ session: { ...session, activeRunId: "r27" }, live: [], noProvider: false,
+    waiting: { seconds: 1705, phase: null, activity: "思考中", lastOutputSeconds: 3 }, idleNote: null, unsupported: () => false,
+    onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
+  const a26 = html.indexOf('data-message-id="a26"');
+  const u27 = html.indexOf('data-message-id="u27"');
+  assert.ok(a26 >= 0 && u27 > a26, "previous answer renders before the next input");
+  assert.ok(html.indexOf("live thinking") > u27, "the running turn's thinking renders under its own input");
+  assert.match(html, /回合已运行 28 分 25 秒/);
+  assert.match(html, /class="run-activity">思考中/);
+  assert.match(html, /最后输出 3 秒前/);
+});
+
+test("idle main session with background children shows a status line", () => {
+  const html = strip(renderToString(() => MessageList({ session: null, live: [], noProvider: false, waiting: null, idleNote: "空闲 · 9 个子代理在后台运行",
+    unsupported: () => false, onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
+  assert.match(html, /空闲 · 9 个子代理在后台运行/);
+});

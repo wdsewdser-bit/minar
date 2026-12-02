@@ -22,6 +22,8 @@ export interface QuotaProps {
   cacheKeepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;
   connection: string;
   deviceId?: string;
+  /** 主会话回合进行中 / A main-session turn is running. */
+  turnRunning?: boolean;
   /** usage.get 的当前供应商归属；缺省时（旧后端）按全部额度显示 / Current provider attribution from usage.get. */
   current?: CurrentProvider | null;
 }
@@ -77,8 +79,8 @@ export function QuotaDetails(props: QuotaProps) {
         )}
       </Show>
       <div class="pop-h">缓存</div>
-      <div class="kv"><span>提示缓存剩余</span><b class="mono">{formatCountdown(props.cacheMs)}</b></div>
-      <div class="kv"><span class="wrap">{cacheKeepaliveText(props.cacheKeepalive)}</span></div>
+      <div class="kv"><span>提示缓存剩余</span><b class="mono">{props.turnRunning && props.cacheMs === null ? "回合进行中，等待首个请求" : formatCountdown(props.cacheMs)}</b></div>
+      <div class="kv"><span class="wrap">{cacheKeepaliveText(props.cacheKeepalive, { turnRunning: props.turnRunning })}</span></div>
       <div class="pop-h">连接</div>
       <div class="kv">
         <span>服务端</span>
