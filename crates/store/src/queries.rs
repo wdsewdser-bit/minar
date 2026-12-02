@@ -321,3 +321,65 @@ pub fn list_event_range(conn: &Connection, stream_id: &str, bounds: EventBounds,
     }
     Ok(events)
 }
+
+/// Read only context-reconstruction events up to `bounds`, plus the exact `last_seq` at `bounds`.
+/// Skips high-volume streaming/telemetry rows (`message.part`, `tool.state`, `job.changed`, etc.)
+/// that runtime context reconstruction never consumes.
+pub fn list_context_events_up_to(
+    conn: &Connection,
+    stream_id: &str,
+    bounds: EventBounds,
+) -> Result<(u64, Vec<EventRecord>), StoreError> {
+    let clamp = |n| i64::try_from(n).unwrap_or(i64::MAX);
+    let seq_cap = clamp(bounds.through_seq.unwrap_or(u64::MAX));
+    let gseq_cap = clamp(bounds.through_gseq.unwrap_or(u64::MAX));
+    let mut last_seq = 0u64;
+    {
+        let mut tail_stmt = conn.prepare_cached(&format!(
+            "SELECT {EVENT_COLS} FROM event
+             WHERE stream_id=?1 AND seq>?2 AND gseq>?3
+               AND (seq<=?4 OR seq=(SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4))
+               AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5))
+             ORDER BY gseq DESC LIMIT 2"
+        ))?;
+        let mut tail_rows = tail_stmt.query((
+            stream_id,
+            clamp(bounds.after_seq),
+            clamp(bounds.after_gseq),
+            seq_cap,
+            gseq_cap,
+        ))?;
+        while let Some(row) = tail_rows.next()? {
+            let (event, meta) = read_event(row)?;
+            for logical in slice_event(event, meta.as_deref(), bounds, false)? {
+                let rec = record(logical?)?;
+                last_seq = last_seq.max(rec.seq);
+            }
+        }
+    }
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {EVENT_COLS} FROM event
+         WHERE stream_id=?1 AND seq>?2 AND gseq>?3
+           AND (seq<=?4 OR seq=(SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4))
+           AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5))
+           AND type NOT IN ('message.part','tool.state','job.changed','context.usage','usage.recorded','context.bridge_action','file.preflight')
+         ORDER BY seq"
+    ))?;
+    let mut rows = stmt.query((
+        stream_id,
+        clamp(bounds.after_seq),
+        clamp(bounds.after_gseq),
+        seq_cap,
+        gseq_cap,
+    ))?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (event, meta) = read_event(row)?;
+        for logical in slice_event(event, meta.as_deref(), bounds, false)? {
+            let rec = record(logical?)?;
+            last_seq = last_seq.max(rec.seq);
+            events.push(rec);
+        }
+    }
+    Ok((last_seq, events))
+}

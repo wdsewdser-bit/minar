@@ -359,8 +359,10 @@ async fn serve(
     let mut baseline_resumable = false;
     let mut subscription: Option<Subscription> = None;
     let mut normal: Option<BoxFuture<'_, Value>> = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(30));
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut changes = server.dispatcher.subscribe_changes();
+    let mut last_auth_check = tokio::time::Instant::now();
     // 上一页发出过消息且回放未完时立即取下一页；无进展则退回节拍，避免空转。
     // Drain a pending replay without waiting for the tick, but only while pages make progress.
     let mut drain = false;
@@ -370,9 +372,31 @@ async fn serve(
             _ = tokio::time::sleep_until(deadline), if !initialized => return Err(CloseReason::InitTimeout),
             // 每次只推一页就回到 select!，撤销、中断和普通回复仍能插入。
             // One page per iteration so revocation, interrupts and replies still interleave.
-            _ = async { if drain { tokio::task::yield_now().await } else { tick.tick().await; } } => {
-                if server.auth.current(device, auth::now_ms()).is_err() {
+            _ = async {
+                if drain {
+                    tokio::task::yield_now().await;
+                } else if subscription.is_some() {
+                    tokio::select! {
+                        _ = tick.tick() => {},
+                        res = changes.changed() => {
+                            if res.is_err() {
+                                tick.tick().await;
+                            }
+                        }
+                    }
+                } else {
+                    tick.tick().await;
+                }
+            } => {
+                let now = auth::now_ms();
+                if device.expires_at_ms.is_some_and(|e| e <= now) {
                     return Err(CloseReason::Unauthenticated);
+                }
+                if last_auth_check.elapsed() >= Duration::from_secs(2) {
+                    if server.auth.current(device, now).is_err() {
+                        return Err(CloseReason::Unauthenticated);
+                    }
+                    last_auth_check = tokio::time::Instant::now();
                 }
                 drain = false;
                 if let Some(sub) = subscription.as_mut() {

@@ -332,10 +332,13 @@ impl RuntimeService {
                 "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
                 [], |r| r.get(0),
             )?;
+            // Backfilled events can advance the delta cursor without being recent activity.
             let mut q = c.prepare(
                 "SELECT s.id, s.workspace_id, w.path_display, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
                         s.created_at_ms, s.updated_at_ms, st.last_seq,
-                        COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
+                        COALESCE((SELECT COALESCE(e.part_max_at_ms,e.at_ms) FROM event e
+                                  WHERE e.stream_id = s.id ORDER BY COALESCE(e.part_max_at_ms,e.at_ms) DESC LIMIT 1),
+                                 s.updated_at_ms) AS last_active_at_ms,
                         COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq,
                         (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id,
                         COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra
@@ -393,7 +396,8 @@ impl RuntimeService {
             let mut wq = c.prepare(
                 "SELECT w.id, w.path_display, w.created_at_ms,
                         COALESCE(MAX(COALESCE(
-                            (SELECT MAX(COALESCE(e.part_max_at_ms,e.at_ms)) FROM event e WHERE e.stream_id = s.id),
+                            (SELECT COALESCE(e.part_max_at_ms,e.at_ms) FROM event e
+                             WHERE e.stream_id = s.id ORDER BY COALESCE(e.part_max_at_ms,e.at_ms) DESC LIMIT 1),
                             s.updated_at_ms
                         )), 0) AS last_active_at_ms,
                         COUNT(s.id) AS session_count
@@ -457,6 +461,10 @@ impl RuntimeService {
     }
 
     pub fn session_get(&self, params: Value) -> Result<Value> {
+        Ok(self.session_get_with_cache_activity(params)?.0)
+    }
+
+    pub(super) fn session_get_with_cache_activity(&self, params: Value) -> Result<(Value, Option<i64>)> {
         let session_id = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -604,7 +612,7 @@ impl RuntimeService {
         }
         resp["auto_tier_selection"] = json!(auto_selection::load(&self.store, &session_id));
         resp["summary"]["auto_tier_selection"] = resp["auto_tier_selection"].clone();
-        Ok(resp)
+        Ok((resp, context.last_cache_activity_ms))
     }
 
     pub async fn session_archive(&self, device: &Device, params: Value) -> Result<Value> {

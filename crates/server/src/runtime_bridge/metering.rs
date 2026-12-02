@@ -33,7 +33,7 @@ impl RuntimeService {
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             result["cache_keepalive_subagents"]=json!(children.into_iter().map(|id|json!({"child_session_id":id,"status":self.registry.cache_keepalive.status.lock().expect("cache status").get(&id).cloned()})).collect::<Vec<_>>());
-            let session = self.session_get(json!({"session_id":sid}))?;
+            let (session, last_cache_activity_ms) = self.session_get_with_cache_activity(json!({"session_id":sid}))?;
             let provider = session["summary"]["backend"].as_str().unwrap_or("");
             let kind = self
                 .registry
@@ -68,11 +68,6 @@ impl RuntimeService {
                 result["evidence_read"] = ev_meter;
             }
 
-            let context = harness_runtime::reconstruct_session_context_from_events(
-                &self.store,
-                &SessionId::new(sid),
-            )
-            .map_err(runtime_rpc_error)?;
             let record: Option<String> = self.store.read_with(|c| {
                 let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
                 let mut rows = q.query([format!("cache_activity:{sid}")])?;
@@ -85,8 +80,8 @@ impl RuntimeService {
             if let Some(record) = record
                 .and_then(|r| serde_json::from_str::<Value>(&r).ok())
                 .filter(|r| {
-                    r["at_ms"].as_i64() == context.last_cache_activity_ms
-                        && context.last_cache_activity_ms.is_some()
+                    r["at_ms"].as_i64() == last_cache_activity_ms
+                        && last_cache_activity_ms.is_some()
                 })
             {
                 if let Some(expires) = record["expires_at_ms"].as_i64() {

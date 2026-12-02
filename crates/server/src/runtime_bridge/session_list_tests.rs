@@ -2,6 +2,41 @@ use super::*;
 use super::w11_review_tests::{command, Fixture};
 use harness_types::DeviceScope;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
+    let f = Fixture::new();
+    let other = create_named(&f, "activity-other", "Other");
+    let path = f._dir.path().join("activity-workspace");
+    std::fs::create_dir_all(&path).unwrap();
+    let created = f.service.session_create(&f.admin, command("activity-new", json!({
+        "workspace_id": path.to_string_lossy(), "workspace_path": path.to_string_lossy(), "title": "Recent"
+    }))).unwrap();
+    let sid = created["session_id"].as_str().unwrap();
+    let workspace_id = &created["workspace_id"];
+    let recent = auth::now_ms() + 60_000;
+    append_internal_event(&f.service.dispatcher, sid, "message.part", Some("activity-run"), json!({"text":"latest"}), None, recent - 100).unwrap();
+    let sid_owned = sid.to_owned();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("UPDATE event SET part_max_at_ms=?2 WHERE stream_id=?1 AND type='message.part'", (&sid_owned, recent))?;
+        Ok(())
+    }).unwrap();
+    let before = f.service.session_list(json!({})).unwrap();
+    append_internal_event(&f.service.dispatcher, sid, "job.changed", None, json!({"job_id":"old-job","status":"succeeded"}), None, 1).unwrap();
+    let full = f.service.session_list(json!({"limit":1})).unwrap();
+    let delta = f.service.session_list(json!({"after_gseq":before["directory_gseq"]})).unwrap();
+    assert_eq!(delta["items"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["items"][0]["session_id"], sid);
+    assert_eq!(delta["items"][0]["last_event_gseq"], delta["directory_gseq"]);
+    assert_eq!(delta["items"][0]["last_active_at_ms"], recent);
+    assert_eq!(full["items"][0]["session_id"], sid, "must not drop behind {other}");
+    let workspaces = full["workspaces"].as_array().unwrap();
+    let custom = workspaces.iter().position(|ws| ws["workspace_id"] == *workspace_id).unwrap();
+    let isolated = workspaces.iter().position(|ws| ws["workspace_id"] == "isolated").unwrap();
+    // The synthetic default workspace can be prepended when there is no default workspace row.
+    assert!(custom < isolated, "the backfill must not regress workspace order");
+    assert_eq!(workspaces[custom]["last_active_at_ms"], recent);
+}
+
 fn create_named(f: &Fixture, cmd_id: &str, title: &str) -> String {
     f.service
         .session_create(

@@ -1,6 +1,7 @@
 import type { AssembledBaseline } from "./rpcCore.ts";
 import { PRESET_FEATURES, detectPreset, normalizeFeatures } from "./settingsCore.ts";
 import type {
+
   AppState,
   Cursor,
   DeviceScope,
@@ -31,6 +32,56 @@ function markRunResult(messages:TimelineMessage[], runId:string|undefined, statu
   return messages.map(m=>m.run_id!==runId?m:{...m,status:m.role==="user"&&hasReply?undefined:status==="failed"&&hasReply?"partial":status,failureReason:reason});
 }
 
+// Event arrays and their entries are published immutably. Matching endpoints
+// alone is insufficient when deferred content replaces an interior event.
+function hasEventPrefix(events: readonly DurableEvent[], prefix: readonly DurableEvent[], len: number): boolean {
+  if (events.length < len) return false;
+  if (events === prefix) return true;
+  for (let i = 0; i < len; i++) if (events[i] !== prefix[i]) return false;
+  return true;
+}
+
+export function createTurnAuxScanner(isPre: (type: string) => boolean) {
+  // Incremental turn-level index: message.part updates keep pre, callData, and earlier flow segments reference-identical.
+  let turnScanEvents: readonly DurableEvent[] = [];
+  let turnScanLen = 0;
+  let turnPre: DurableEvent[] = [];
+  let turnHasParts = false;
+  let turnCallData = new Map<string, DurableEvent[]>();
+  let turnFirstRestAt: number | undefined;
+  return (list: readonly DurableEvent[]) => {
+    const isAppend = turnScanLen > 0 && hasEventPrefix(list, turnScanEvents, turnScanLen);
+    const start = isAppend ? turnScanLen : 0;
+    if (!isAppend) {
+      turnPre = [];
+      turnHasParts = false;
+      turnCallData = new Map();
+      turnFirstRestAt = undefined;
+    }
+    let preChanged = !isAppend;
+    let callChanged = !isAppend;
+    for (let i = start; i < list.length; i++) {
+      const e = list[i];
+      if (isPre(e.type)) {
+        if (!preChanged) { turnPre = [...turnPre]; preChanged = true; }
+        turnPre.push(e);
+      } else if (turnFirstRestAt === undefined && e.at_ms) {
+        turnFirstRestAt = e.at_ms;
+      }
+      if (!turnHasParts && e.type === "message.part") turnHasParts = true;
+      const cid = e.data?.call_id;
+      if (typeof cid === "string" && (e.type === "tool.state" || e.type.startsWith("subagent."))) {
+        if (!callChanged) { turnCallData = new Map(turnCallData); callChanged = true; }
+        const prev = turnCallData.get(cid);
+        turnCallData.set(cid, prev ? [...prev, e] : [e]);
+      }
+    }
+    turnScanEvents = list;
+    turnScanLen = list.length;
+    return { pre: turnPre, parts: turnHasParts, callData: turnCallData, firstAt: turnFirstRestAt };
+  };
+}
+
 export function isMethodUnsupported(
   advertisedMethods: string[],
   unsupportedMethods: Record<string, boolean>,
@@ -49,15 +100,83 @@ export function orderedTurnParts(events:DurableEvent[]):Array<{seq:string;kind:"
   }
   return result;
 }
-/** The background panel merges partial job transitions in durable order. */
-export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
-  const jobs = new Map<string, Record<string, unknown>>();
-  for (const { type, data } of events) {
-    if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
-      jobs.set(data.job_id, { ...jobs.get(data.job_id), ...data });
+export interface AppendCacheEntry<S> {
+  events: readonly DurableEvent[];
+  len: number;
+  first: DurableEvent | undefined;
+  last: DurableEvent | undefined;
+  state: S;
+}
+
+export function runAppendCache<S>(
+  cache: AppendCacheEntry<S>[],
+  events: readonly DurableEvent[],
+  maxEntries: number,
+  init: () => S,
+  step: (state: S, event: DurableEvent, index: number) => void,
+): S {
+  const n = events.length;
+  if (n === 0) return init();
+  const first = events[0];
+  const last = events[n - 1];
+  for (let i = 0; i < cache.length; i++) {
+    const entry = cache[i];
+    if (entry.events === events && entry.len === n) {
+      if (i > 0) {
+        cache.splice(i, 1);
+        cache.unshift(entry);
+      }
+      return entry.state;
     }
   }
-  return [...jobs.values()].reverse();
+  let bestIdx = -1;
+  let bestLen = 0;
+  for (let i = 0; i < cache.length; i++) {
+    const entry = cache[i];
+    if (entry.len > bestLen && entry.len < n && entry.first === first && events[entry.len - 1] === entry.last
+      && hasEventPrefix(events, entry.events, entry.len)) {
+      bestIdx = i;
+      bestLen = entry.len;
+    }
+  }
+  if (bestIdx >= 0) {
+    const entry = cache[bestIdx];
+    for (let i = entry.len; i < n; i++) step(entry.state, events[i], i);
+    entry.events = events;
+    entry.len = n;
+    entry.last = last;
+    if (bestIdx > 0) {
+      cache.splice(bestIdx, 1);
+      cache.unshift(entry);
+    }
+    return entry.state;
+  }
+  const state = init();
+  for (let i = 0; i < n; i++) step(state, events[i], i);
+  cache.unshift({ events, len: n, first, last, state });
+  if (cache.length > maxEntries) cache.length = maxEntries;
+  return state;
+}
+
+const backgroundJobsCache: AppendCacheEntry<{
+  jobs: Map<string, Record<string, unknown>>;
+  out: Record<string, unknown>[];
+}>[] = [];
+
+/** The background panel merges partial job transitions in durable order. */
+export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
+  return runAppendCache(
+    backgroundJobsCache,
+    events,
+    4,
+    () => ({ jobs: new Map(), out: [] }),
+    (st, { type, data }) => {
+      if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
+        st.jobs.set(data.job_id, { ...st.jobs.get(data.job_id), ...data });
+        st.out = [...st.jobs.values()].reverse();
+      }
+    },
+  ).out;
 }
 
 export function currentQuotaBuckets(usage:import("./types.ts").UsageResult) {const ids=new Set(usage.current_provider?.quota_bucket_ids??[]);return usage.quota_buckets.filter(b=>ids.has(b.quota_bucket_id));}
@@ -73,9 +192,28 @@ export function canApplyContextUsage(current: ContextUsage | null | undefined, i
   return isReportedContextUsage(incoming) && incoming.context_tokens! >= current.context_tokens!;
 }
 
+function isCanonicalUnsignedDecimal(s: string): boolean {
+  const len = s.length;
+  if (len === 0) return false;
+  if (len === 1) return s.charCodeAt(0) >= 48 && s.charCodeAt(0) <= 57;
+  if (s.charCodeAt(0) < 49 || s.charCodeAt(0) > 57) return false;
+  for (let i = 1; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
 export function compareDecimal(a: string, b: string): number {
-  const ba = BigInt(a || "0");
-  const bb = BigInt(b || "0");
+  const sa = a || "0";
+  const sb = b || "0";
+  if (sa === sb) return 0;
+  if (isCanonicalUnsignedDecimal(sa) && isCanonicalUnsignedDecimal(sb)) {
+    if (sa.length !== sb.length) return sa.length < sb.length ? -1 : 1;
+    return sa < sb ? -1 : 1;
+  }
+  const ba = BigInt(sa);
+  const bb = BigInt(sb);
   if (ba < bb) return -1;
   if (ba > bb) return 1;
   return 0;
@@ -84,44 +222,72 @@ export function compareDecimal(a: string, b: string): number {
 /** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
 export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING"]);
 
+const backendNoticesCache: AppendCacheEntry<{
+  fixed: string[];
+  pendingAutoHandoff: DurableEvent | undefined;
+  out: string[];
+}>[] = [];
+
+function eventFixedNotice(event: DurableEvent): string | null {
+  const data = event.data ?? {};
+  // 桥接换窗提示是给模型看的；界面只显示换窗卡片 / Bridge advice targets the model; the UI shows only the switch card.
+  if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return String(data.message ?? `Context handoff: ${data.level}`);
+  if (event.type === "context.bridge_handoff_failed") return `换窗失败：${String(data.message ?? "未知错误")}`;
+  if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return String(data.message ?? "Claude 回合内换窗未启用");
+  if (event.type === "provider.warning") {
+    if (INFO_PROVIDER_CODES.has(String(data.code ?? ""))) return null;
+    return String(data.message ?? data.code ?? "Provider warning");
+  }
+  if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
+    return String(data.reason ?? "Backend request failed");
+  }
+  return null;
+}
+
 /** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条 / Real warnings and failures stay visible live and on replay; normal-flow info is excluded. */
 export function backendNotices(events: DurableEvent[]): string[] {
-  let pendingAutoHandoff: DurableEvent | undefined;
-  for (const event of events) {
-    if (event.type === "context.bridge_auto_handoff_planned") pendingAutoHandoff = event;
-    if (event.type === "run.started" || event.type === "input.enqueued" ||
-      (event.type === "context.bridge_auto_handoff_cancelled" && event.run_id === pendingAutoHandoff?.run_id)) {
-      pendingAutoHandoff = undefined;
-    }
-  }
-  return events.flatMap((event) => {
-    const data = event.data ?? {};
-  // 桥接换窗提示是给模型看的；界面只显示换窗卡片 / Bridge advice targets the model; the UI shows only the switch card.
-    if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return [String(data.message ?? `Context handoff: ${data.level}`)];
-    if (event === pendingAutoHandoff) return [String(data.message ?? "将自动换窗；5 秒内发送消息可取消。")];
-  if (event.type === "context.bridge_handoff_failed") return [`换窗失败：${String(data.message ?? "未知错误")}`];
-  if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return [String(data.message ?? "Claude 回合内换窗未启用")];
-    if (event.type === "provider.warning") {
-      if (INFO_PROVIDER_CODES.has(String(data.code ?? ""))) return [];
-      return [String(data.message ?? data.code ?? "Provider warning")];
-    }
-    if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
-      return [String(data.reason ?? "Backend request failed")];
-    }
-    return [];
-  });
+  return runAppendCache(
+    backendNoticesCache,
+    events,
+    4,
+    () => ({ fixed: [], pendingAutoHandoff: undefined, out: [] }),
+    (st, event) => {
+      let dirty = false;
+      const notice = eventFixedNotice(event);
+      if (notice !== null) {
+        st.fixed.push(notice);
+        dirty = true;
+      }
+      if (event.type === "context.bridge_auto_handoff_planned") {
+        st.pendingAutoHandoff = event;
+        dirty = true;
+      } else if (
+        st.pendingAutoHandoff &&
+        (event.type === "run.started" || event.type === "input.enqueued" ||
+          (event.type === "context.bridge_auto_handoff_cancelled" && event.run_id === st.pendingAutoHandoff.run_id))
+      ) {
+        st.pendingAutoHandoff = undefined;
+        dirty = true;
+      }
+      if (dirty) {
+        st.out = st.pendingAutoHandoff
+          ? [...st.fixed, String(st.pendingAutoHandoff.data?.message ?? "将自动换窗；5 秒内发送消息可取消。")]
+          : [...st.fixed];
+      }
+    },
+  ).out;
 }
 
 /** 活动回合的阶段说明，并入“正在思考”状态行；回合结束即消失 / Phase label for the active run, shown in the thinking status line and gone when the run ends. */
 export function runPhaseLabel(events: DurableEvent[], activeRunId: string | null): string | null {
   if (!activeRunId) return null;
-  let label: string | null = null;
-  for (const event of events) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
     if (event.run_id !== activeRunId) continue;
-    if (event.type === "provider.warning" && event.data?.code === "AGY_STARTING") label = "AGY 启动中 / AGY starting";
-    if ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user") label = null;
+    if ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user") return null;
+    if (event.type === "provider.warning" && event.data?.code === "AGY_STARTING") return "AGY 启动中 / AGY starting";
   }
-  return label;
+  return null;
 }
 
 export function createEmptySession(sessionId: string, title?: string): SessionView {

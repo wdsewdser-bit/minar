@@ -1,5 +1,5 @@
 import type { ContextUsage, DurableEvent, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
-import { canApplyContextUsage, compareDecimal } from "./stateCore.ts";
+import { canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
@@ -46,83 +46,307 @@ const TURN_TYPES = (t: string) =>
   t === "tool.state" || t === "message.part" || t === "context.activated" || t === "context.bridge_handoff" || t === "tier.decision" || t.startsWith("prefetch.") || t.startsWith("subagent.");
 
 /** Group events by the input that owns the run, independent of display position. */
+function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEvent[] {
+  for (let i = 1; i < events.length; i++) {
+    if (compareDecimal(events[i - 1].seq ?? "0", events[i].seq ?? "0") > 0) {
+      return [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    }
+  }
+  return events;
+}
+
+export interface SessionTimelineProjection {
+  byOwner: Map<string, DurableEvent[]>;
+  byAnchor: Map<string, DurableEvent[]>;
+  runOwners: Map<string, string>;
+  firstPartAnchor: Map<string, string>;
+  runningAnchorByRun: Map<string, string>;
+  runIdsByUserTurn: Map<string, string>;
+  runStarts: Map<string, string>;
+  inputDelivery: Map<string, { label: string; runId?: string }>;
+  turnUsages: Map<string, TurnUsageSummary>;
+  quotaTerminal: Map<string, DurableEvent>;
+  quotaStarts: Map<string, DurableEvent>;
+  quotaDefaultBox: { value: Map<string, string[]> | null };
+  partTurns: Set<string>;
+  partMessageIds: Set<string>;
+}
+
+interface ProjectionAcc extends SessionTimelineProjection {
+  lastSeq: string;
+  outOfOrder: boolean;
+  inputs: Map<string, string>;
+  calls: Map<string, { owner: string; anchor: string }>;
+  latestCallById: Map<string, { owner: string; anchor: string }>;
+  owner: string;
+  openRun: string | undefined;
+  continuation: string | undefined;
+  textPart: { messageId: unknown; anchor: string } | undefined;
+  runIdsInputs: Map<string, string>;
+  runIdsOwner: string;
+  deliveryByInput: Map<string, string>;
+}
+
+function createProjectionAcc(): ProjectionAcc {
+  return {
+    byOwner: new Map(),
+    byAnchor: new Map(),
+    runOwners: new Map(),
+    firstPartAnchor: new Map(),
+    runningAnchorByRun: new Map(),
+    runIdsByUserTurn: new Map(),
+    runStarts: new Map(),
+    inputDelivery: new Map(),
+    turnUsages: new Map(),
+    quotaTerminal: new Map(),
+    quotaStarts: new Map(),
+    quotaDefaultBox: { value: new Map() },
+    partTurns: new Set(),
+    partMessageIds: new Set(),
+    lastSeq: "0",
+    outOfOrder: false,
+    inputs: new Map(),
+    calls: new Map(),
+    latestCallById: new Map(),
+    owner: "",
+    openRun: undefined,
+    continuation: undefined,
+    textPart: undefined,
+    runIdsInputs: new Map(),
+    runIdsOwner: "",
+    deliveryByInput: new Map(),
+  };
+}
+
+function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
+  const d = (e.data ?? {}) as Record<string, unknown>;
+  const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
+
+  if (e.type === "run.started" && e.run_id && !st.runStarts.has(e.run_id)) {
+    st.runStarts = new Map(st.runStarts);
+    st.runStarts.set(e.run_id, e.seq);
+  }
+
+  if (e.type === "input.enqueued") {
+    st.runIdsOwner = String(d.message_id ?? d.input_id ?? "");
+    if (typeof d.input_id === "string") st.runIdsInputs.set(d.input_id, st.runIdsOwner);
+  } else if (e.type === "run.started") {
+    const ids = Array.isArray(d.input_ids) ? (d.input_ids as unknown[]).map(String) : [];
+    const runOwner = ids.map((i) => st.runIdsInputs.get(i)).find(Boolean) ?? st.runIdsOwner;
+    const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : "");
+    if (runOwner && runId) {
+      st.runIdsByUserTurn = new Map(st.runIdsByUserTurn);
+      st.runIdsByUserTurn.set(runOwner, runId);
+    }
+  }
+
+  {
+    const inputId = typeof d.input_id === "string" ? d.input_id : "";
+    if (e.type === "input.enqueued" && inputId && d.role !== "system_notification") {
+      const id = String(d.message_id ?? inputId);
+      st.deliveryByInput.set(inputId, id);
+      if (d.requested_delivery === "steer") {
+        st.inputDelivery = new Map(st.inputDelivery);
+        st.inputDelivery.set(id, { label: "插话 · 等待当前回合到安全边界，不停止工具" });
+      } else if (d.requested_delivery === "queue") {
+        st.inputDelivery = new Map(st.inputDelivery);
+        st.inputDelivery.set(id, { label: "已排队" });
+      }
+    } else if (e.type === "run.started" && Array.isArray(d.input_ids)) {
+      let cloned = false;
+      for (const input of d.input_ids) {
+        const id = st.deliveryByInput.get(String(input));
+        if (id && st.inputDelivery.has(id)) {
+          if (!cloned) { st.inputDelivery = new Map(st.inputDelivery); cloned = true; }
+          st.inputDelivery.delete(id);
+        }
+      }
+    } else if (e.type === "input.delivered" || e.type === "input.uncertain" || e.type === "input.cancelled") {
+      const id = st.deliveryByInput.get(inputId) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
+      if (id) {
+        if (e.type === "input.cancelled") {
+          st.inputDelivery = new Map(st.inputDelivery);
+          st.inputDelivery.set(id, { label: "未投递" });
+        } else if (e.type === "input.uncertain") {
+          st.inputDelivery = new Map(st.inputDelivery);
+          st.inputDelivery.set(id, { label: "投递未确认 · 不会自动重发", runId: e.run_id });
+        } else if (d.effective_at === "next_step") {
+          st.inputDelivery = new Map(st.inputDelivery);
+          st.inputDelivery.set(id, { label: "已注入当前回合", runId: e.run_id });
+        } else if (st.inputDelivery.has(id)) {
+          st.inputDelivery = new Map(st.inputDelivery);
+          st.inputDelivery.delete(id);
+        }
+      }
+    }
+  }
+
+  if (e.type === "run.finished") {
+    const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : "");
+    if (runId) {
+      const usage = parseTurnUsage(e.data);
+      if (usage) {
+        st.turnUsages = new Map(st.turnUsages);
+        st.turnUsages.set(runId, usage);
+      }
+    }
+  }
+  if (e.run_id && (e.type === "run.finished" || e.type === "run.quota.started")) {
+    if (e.type === "run.finished") st.quotaTerminal.set(e.run_id, e);
+    else st.quotaStarts.set(e.run_id, e);
+    st.quotaDefaultBox.value = null;
+  }
+
+  if (e.type === "input.enqueued") {
+    st.owner = String(d.message_id ?? d.input_id ?? "");
+    if (typeof d.input_id === "string") st.inputs.set(d.input_id, st.owner);
+    if (st.openRun && st.owner) st.continuation = st.owner;
+    return;
+  }
+  if (e.type === "run.started") {
+    const ids = Array.isArray(d.input_ids) ? d.input_ids.map(String) : [];
+    const runOwner = ids.map((i) => st.inputs.get(i)).find(Boolean) ?? st.owner;
+    st.openRun = explicitRun;
+    st.continuation = st.textPart = undefined;
+    if (st.openRun && runOwner) {
+      st.runOwners = new Map(st.runOwners);
+      st.runOwners.set(st.openRun, runOwner);
+    }
+    return;
+  }
+  if (e.type === "run.finished" && explicitRun === st.openRun) {
+    st.openRun = st.continuation = st.textPart = undefined;
+  }
+  if (!TURN_TYPES(e.type)) return;
+
+  const byInput = typeof d.input_id === "string" ? st.inputs.get(d.input_id) : undefined;
+  const callId = typeof d.call_id === "string" ? d.call_id : undefined;
+  const byCallInput = callId?.startsWith("prefetch-") ? st.inputs.get(callId.slice(9)) : undefined;
+  const inlineTool = e.type === "tool.state" && callId && !callId.startsWith("prefetch");
+  const inline = e.type === "message.part" || inlineTool || e.type === "context.activated" || e.type === "context.bridge_handoff" || e.type.startsWith("subagent.");
+  const runId = explicitRun ?? (inline ? st.openRun : undefined);
+  const byRun = runId ? st.runOwners.get(runId) : undefined;
+  const callKey = (runId ?? "") + "\u0001" + callId;
+  const known = callId ? st.calls.get(callKey) ?? (runId ? undefined : st.latestCallById.get(callId)) : undefined;
+  const input = byInput ?? byCallInput;
+  const who = input ?? byRun ?? known?.owner ?? (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ?? st.owner;
+  const output = e.type === "message.part" || (inlineTool && !known && !d.parent_call_id && !d.subagent_call_id) || isWindowSwitch(e);
+  const inOpenRun = !!st.openRun && runId === st.openRun;
+  const isText = e.type === "message.part" && d.kind !== "reasoning";
+  const textAnchor = inOpenRun && isText && st.textPart && st.textPart.messageId === d.message_id ? st.textPart.anchor : undefined;
+  const anchor = input ?? known?.anchor ?? textAnchor ?? (inline && inOpenRun ? st.continuation : undefined) ?? who;
+  if (output && inOpenRun) st.textPart = isText ? { messageId: d.message_id, anchor } : undefined;
+  if (callId && !st.calls.has(callKey)) {
+    const rec = { owner: who, anchor };
+    st.calls.set(callKey, rec);
+    st.latestCallById.set(callId, rec);
+  }
+  if (who) {
+    const prev = st.byOwner.get(who);
+    const next = prev ? [...prev, e] : [e];
+    st.byOwner = new Map(st.byOwner);
+    st.byOwner.set(who, next);
+  }
+  if (anchor) {
+    const prev = st.byAnchor.get(anchor);
+    const next = prev ? [...prev, e] : [e];
+    st.byAnchor = new Map(st.byAnchor);
+    st.byAnchor.set(anchor, next);
+  }
+  if (e.type === "message.part") {
+    const mid = String(d.message_id ?? "");
+    if (!st.partMessageIds.has(mid)) {
+      st.partMessageIds = new Set(st.partMessageIds);
+      st.partMessageIds.add(mid);
+    }
+    if (who && !st.partTurns.has(who)) {
+      st.partTurns = new Set(st.partTurns);
+      st.partTurns.add(who);
+    }
+    if (anchor && typeof d.message_id === "string" && !st.firstPartAnchor.has(d.message_id)) {
+      st.firstPartAnchor = new Map(st.firstPartAnchor);
+      st.firstPartAnchor.set(d.message_id, anchor);
+    }
+  }
+  if (output && anchor && runId) {
+    st.runningAnchorByRun.set(runId, anchor);
+  }
+}
+
+const sessionProjectionCache: AppendCacheEntry<ProjectionAcc>[] = [];
+
+function projectionView(st: ProjectionAcc): SessionTimelineProjection {
+  return {
+    byOwner: st.byOwner,
+    byAnchor: st.byAnchor,
+    runOwners: st.runOwners,
+    firstPartAnchor: st.firstPartAnchor,
+    runningAnchorByRun: st.runningAnchorByRun,
+    runIdsByUserTurn: st.runIdsByUserTurn,
+    runStarts: st.runStarts,
+    inputDelivery: st.inputDelivery,
+    turnUsages: st.turnUsages,
+    quotaTerminal: st.quotaTerminal,
+    quotaStarts: st.quotaStarts,
+    quotaDefaultBox: st.quotaDefaultBox,
+    partTurns: st.partTurns,
+    partMessageIds: st.partMessageIds,
+  };
+}
+
+export function getSessionTimelineProjection(events: readonly DurableEvent[]): SessionTimelineProjection {
+  if (events.length === 0) return createProjectionAcc();
+  let st = runAppendCache(
+    sessionProjectionCache,
+    events,
+    4,
+    createProjectionAcc,
+    (acc, e) => {
+      if (acc.outOfOrder) return;
+      const seq = e.seq ?? "0";
+      if (compareDecimal(seq, acc.lastSeq) < 0) {
+        acc.outOfOrder = true;
+        return;
+      }
+      acc.lastSeq = seq;
+      stepProjection(acc, e);
+    },
+  );
+  if (st.outOfOrder) {
+    const sorted = ensureSortedBySeq(events);
+    const rebuilt = createProjectionAcc();
+    for (const e of sorted) {
+      rebuilt.lastSeq = e.seq ?? "0";
+      stepProjection(rebuilt, e);
+    }
+    sessionProjectionCache[0] = {
+      events,
+      len: events.length,
+      first: events[0],
+      last: events[events.length - 1],
+      state: rebuilt,
+    };
+    st = rebuilt;
+  }
+  return projectionView(st);
+}
+
+/** Group events by the input that owns the run, independent of display position. */
 export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]> {
   return layoutTurnEvents(events).byOwner;
 }
 
 /** An input arriving mid-run breaks the display flow, not the run's ownership. */
 export function layoutTurnEvents(events: DurableEvent[], activeRunId?: string | null) {
-  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
-  const inputs = new Map<string, string>();
-  const runOwners = new Map<string, string>();
-  const calls = new Map<string, { owner: string; anchor: string }>();
-  const byOwner = new Map<string, DurableEvent[]>();
-  const byAnchor = new Map<string, DurableEvent[]>();
-  const firstPartAnchor = new Map<string, string>();
-  let owner = "";
-  let openRun: string | undefined;
-  let continuation: string | undefined;
-  let textPart: { messageId: unknown; anchor: string } | undefined;
-  let runningAnchor: string | undefined;
-  const push = (map: Map<string, DurableEvent[]>, id: string, e: DurableEvent) => {
-    if (!id) return;
-    const list = map.get(id);
-    if (list) list.push(e);
-    else map.set(id, [e]);
+  const proj = getSessionTimelineProjection(events);
+  return {
+    byOwner: proj.byOwner,
+    byAnchor: proj.byAnchor,
+    runOwners: proj.runOwners,
+    firstPartAnchor: proj.firstPartAnchor,
+    runningAnchor: activeRunId ? proj.runningAnchorByRun.get(activeRunId) : undefined,
   };
-  for (const e of sorted) {
-    const d = (e.data ?? {}) as Record<string, unknown>;
-    const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
-    if (e.type === "input.enqueued") {
-      owner = String(d.message_id ?? d.input_id ?? "");
-      if (typeof d.input_id === "string") inputs.set(d.input_id, owner);
-      if (openRun && owner) continuation = owner;
-      continue;
-    }
-    if (e.type === "run.started") {
-      const ids = Array.isArray(d.input_ids) ? d.input_ids.map(String) : [];
-      const runOwner = ids.map((i) => inputs.get(i)).find(Boolean) ?? owner;
-      openRun = explicitRun;
-      continuation = textPart = undefined;
-      if (openRun && runOwner) runOwners.set(openRun, runOwner);
-      continue;
-    }
-    if (e.type === "run.finished" && explicitRun === openRun) {
-      openRun = continuation = textPart = undefined;
-    }
-    if (!TURN_TYPES(e.type)) continue;
-    const byInput = typeof d.input_id === "string" ? inputs.get(d.input_id) : undefined;
-    const callId = typeof d.call_id === "string" ? d.call_id : undefined;
-    const byCallInput = callId?.startsWith("prefetch-") ? inputs.get(callId.slice(9)) : undefined;
-    const inlineTool = e.type === "tool.state" && callId && !callId.startsWith("prefetch");
-    const inline = e.type === "message.part" || inlineTool || e.type === "context.activated" || e.type === "context.bridge_handoff" || e.type.startsWith("subagent.");
-    // Some bridge tool events omit run_id. Treat them as part of the run that is open at their seq.
-    const runId = explicitRun ?? (inline ? openRun : undefined);
-    const byRun = runId ? runOwners.get(runId) : undefined;
-    // Call IDs can be reused across runs. Keep a call's lifecycle in its first display segment.
-    const callSuffix = "\u0001" + callId;
-    const callKey = (runId ?? "") + callSuffix;
-    const known = callId ? calls.get(callKey) ?? (runId ? undefined : [...calls.entries()].reverse().find(([k]) => k.endsWith(callSuffix))?.[1]) : undefined;
-    const input = byInput ?? byCallInput;
-    const who = input ?? byRun ?? known?.owner ?? (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ?? owner;
-    const output = e.type === "message.part" || (inlineTool && !known && !d.parent_call_id && !d.subagent_call_id) || isWindowSwitch(e);
-    const inOpenRun = !!openRun && runId === openRun;
-    const isText = e.type === "message.part" && d.kind !== "reasoning";
-    // Keep consecutive answer chunks together so Markdown and inline notes can span chunks.
-    const textAnchor = inOpenRun && isText && textPart && textPart.messageId === d.message_id ? textPart.anchor : undefined;
-    const anchor = input ?? known?.anchor ?? textAnchor ?? (inline && inOpenRun ? continuation : undefined) ?? who;
-    if (output && inOpenRun) textPart = isText ? { messageId: d.message_id, anchor } : undefined;
-    if (callId && !calls.has(callKey)) calls.set(callKey, { owner: who, anchor });
-    push(byOwner, who, e);
-    push(byAnchor, anchor, e);
-    if (anchor && e.type === "message.part" && typeof d.message_id === "string" && !firstPartAnchor.has(d.message_id)) {
-      firstPartAnchor.set(d.message_id, anchor);
-    }
-    if (output && anchor && runId && runId === activeRunId) runningAnchor = anchor;
-  }
-  return { byOwner, byAnchor, runOwners, firstPartAnchor, runningAnchor };
 }
-
 export type GroupChildSegment =
   | { kind: "reasoning"; key: string; text: string; messageId: string }
   | { kind: "tool"; key: string; callId: string };
@@ -190,55 +414,206 @@ export function resolveGroupFoldKey(callIds: readonly string[], liveGroupKeys: M
   return key ?? "group:";
 }
 
-export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): FlowSegment[] {
-  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
-  const out: FlowSegment[] = [];
-  const seen = new Set<string>();
-  const reports = new Map<string, Extract<FlowSegment, { kind: "report" }>>();
-  for (const e of sorted) {
-    const d = (e.data ?? {}) as Record<string, unknown>;
-    if (isWindowSwitch(e)) {
-      out.push({ kind: "window", key: e.seq, detail: windowSwitchDetail(e, sorted) });
-      continue;
-    }
-    if (e.type === "message.part") {
-      const kind = d.kind === "reasoning" ? "reasoning" : "text";
-      const text = String(d.text ?? "");
-      const last = out.at(-1);
-      const messageId = String(d.message_id ?? "");
-      if (last && last.kind === kind && last.messageId === messageId) last.text += text;
-      else out.push({ kind, key: e.seq, text, messageId });
-      continue;
-    }
-    if (e.type === "tool.state" && typeof d.call_id === "string" && !String(d.call_id).startsWith("prefetch")) {
-      if ((typeof d.parent_call_id === "string" && d.parent_call_id) || (typeof d.subagent_call_id === "string" && d.subagent_call_id)) {
-        continue;
-      }
-      if (d.name === "report") {
-        const reportText = extractReportText(d);
-        const existing = reports.get(d.call_id);
-        if (existing) {
-          if (reportText) existing.text = reportText;
-          if (Array.isArray(d.images)) existing.images = d.images;
-          continue;
+interface TurnFlowAcc {
+  lastSeq: string;
+  outOfOrder: boolean;
+  seen: Set<string>;
+  reports: Map<string, number>; // callId -> index in rawOut
+  handoffsByEpoch: Map<string, DurableEvent>;
+  rawOut: FlowSegment[];
+  // Cleaned segments mapped 1:1 from rawOut (null if empty stripped text)
+  cleanedByRaw: (FlowSegment | null)[];
+  cleanedOut: FlowSegment[];
+  dirtyCleaned: boolean;
+  // Stabilized grouped cache by mode key
+  groupedCache: Map<string, FlowSegment[]>;
+}
+
+function createTurnFlowAcc(): TurnFlowAcc {
+  return {
+    lastSeq: "0",
+    outOfOrder: false,
+    seen: new Set(),
+    reports: new Map(),
+    handoffsByEpoch: new Map(),
+    rawOut: [],
+    cleanedByRaw: [],
+    cleanedOut: [],
+    dirtyCleaned: false,
+    groupedCache: new Map(),
+  };
+}
+
+function windowDetailFromHandoff(bridge: DurableEvent | undefined): string {
+  if (!bridge) return "";
+  const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
+  const tokens = Number(bridge.data.input_tokens);
+  return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${Math.round(tokens / 1000)}k tokens` : why;
+}
+
+function stepTurnFlowAcc(st: TurnFlowAcc, e: DurableEvent): void {
+  const d = (e.data ?? {}) as Record<string, unknown>;
+  if (e.type === "context.bridge_handoff" && typeof d.epoch_id === "string") {
+    st.handoffsByEpoch.set(d.epoch_id, e);
+    // Update any earlier window switch card referencing this epoch
+    for (let i = 0; i < st.rawOut.length; i++) {
+      const seg = st.rawOut[i];
+      if (seg.kind === "window") {
+        // Recompute detail if it was empty
+        if (!seg.detail) {
+          const detail = windowDetailFromHandoff(e);
+          if (detail) {
+            const updated: FlowSegment = { ...seg, detail };
+            st.rawOut[i] = updated;
+            st.cleanedByRaw[i] = updated;
+            st.dirtyCleaned = true;
+          }
         }
-        seen.add(d.call_id);
-        const seg: Extract<FlowSegment, { kind: "report" }> = { kind: "report", key: e.seq, callId: d.call_id, text: reportText, ...(Array.isArray(d.images) ? { images: d.images } : {}) };
-        reports.set(d.call_id, seg);
-        out.push(seg);
-        continue;
       }
-      if (seen.has(d.call_id)) continue;
-      seen.add(d.call_id);
-      out.push({ kind: "tool", key: e.seq, callId: d.call_id });
     }
+    return;
   }
-  // 分块合并完再剥离，标签可能跨块 / Strip after merging; a tag can span parts.
-  const cleaned = out.flatMap<FlowSegment>((seg) => {
-    if (seg.kind !== "text") return [seg];
-    const text = stripNotes(seg.text);
-    return text ? [{ ...seg, text }] : [];
-  });
+  if (isWindowSwitch(e)) {
+    const epochId = typeof d.epoch_id === "string" ? d.epoch_id : undefined;
+    const detail = epochId ? windowDetailFromHandoff(st.handoffsByEpoch.get(epochId)) : "";
+    const seg: FlowSegment = { kind: "window", key: e.seq, detail };
+    st.rawOut.push(seg);
+    st.cleanedByRaw.push(seg);
+    st.dirtyCleaned = true;
+    return;
+  }
+  if (e.type === "message.part") {
+    const kind = d.kind === "reasoning" ? "reasoning" : "text";
+    const text = String(d.text ?? "");
+    const lastIdx = st.rawOut.length - 1;
+    const last = lastIdx >= 0 ? st.rawOut[lastIdx] : undefined;
+    const messageId = String(d.message_id ?? "");
+    if (last && (last.kind === "reasoning" || last.kind === "text") && last.kind === kind && last.messageId === messageId) {
+      const nextText = last.text + text;
+      if (last.kind === "text") {
+        const updated: Extract<FlowSegment, { kind: "text" }> = { kind: "text", key: last.key, text: nextText, messageId };
+        st.rawOut[lastIdx] = updated;
+        const stripped = stripNotes(nextText);
+        st.cleanedByRaw[lastIdx] = stripped ? { kind: "text", key: last.key, text: stripped, messageId } : null;
+      } else {
+        const updated: Extract<FlowSegment, { kind: "reasoning" }> = { kind: "reasoning", key: last.key, text: nextText, messageId };
+        st.rawOut[lastIdx] = updated;
+        st.cleanedByRaw[lastIdx] = updated;
+      }
+    } else {
+      if (kind === "text") {
+        const seg: Extract<FlowSegment, { kind: "text" }> = { kind: "text", key: e.seq, text, messageId };
+        st.rawOut.push(seg);
+        const stripped = stripNotes(text);
+        st.cleanedByRaw.push(stripped ? { kind: "text", key: e.seq, text: stripped, messageId } : null);
+      } else {
+        const seg: Extract<FlowSegment, { kind: "reasoning" }> = { kind: "reasoning", key: e.seq, text, messageId };
+        st.rawOut.push(seg);
+        st.cleanedByRaw.push(seg);
+      }
+    }
+    st.dirtyCleaned = true;
+    return;
+  }
+  if (e.type === "tool.state" && typeof d.call_id === "string" && !String(d.call_id).startsWith("prefetch")) {
+    if ((typeof d.parent_call_id === "string" && d.parent_call_id) || (typeof d.subagent_call_id === "string" && d.subagent_call_id)) {
+      return;
+    }
+    if (d.name === "report") {
+      const reportText = extractReportText(d);
+      const existingIdx = st.reports.get(d.call_id);
+      if (existingIdx !== undefined) {
+        const existing = st.rawOut[existingIdx] as Extract<FlowSegment, { kind: "report" }>;
+        const updated: Extract<FlowSegment, { kind: "report" }> = {
+          ...existing,
+          ...(reportText ? { text: reportText } : {}),
+          ...(Array.isArray(d.images) ? { images: d.images } : {}),
+        };
+        st.rawOut[existingIdx] = updated;
+        st.cleanedByRaw[existingIdx] = updated;
+        st.dirtyCleaned = true;
+        return;
+      }
+      st.seen.add(d.call_id);
+      const seg: Extract<FlowSegment, { kind: "report" }> = { kind: "report", key: e.seq, callId: d.call_id, text: reportText, ...(Array.isArray(d.images) ? { images: d.images } : {}) };
+      st.reports.set(d.call_id, st.rawOut.length);
+      st.rawOut.push(seg);
+      st.cleanedByRaw.push(seg);
+      st.dirtyCleaned = true;
+      return;
+    }
+    if (st.seen.has(d.call_id)) return;
+    st.seen.add(d.call_id);
+    const seg: FlowSegment = { kind: "tool", key: e.seq, callId: d.call_id };
+    st.rawOut.push(seg);
+    st.cleanedByRaw.push(seg);
+    st.dirtyCleaned = true;
+  }
+}
+
+function sameSegment(a: FlowSegment, b: FlowSegment): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.key !== b.key) return false;
+  if (a.kind === "text" && b.kind === "text") return a.text === b.text && a.messageId === b.messageId;
+  if (a.kind === "reasoning" && b.kind === "reasoning") return a.text === b.text && a.messageId === b.messageId;
+  if (a.kind === "tool" && b.kind === "tool") return a.callId === b.callId;
+  if (a.kind === "report" && b.kind === "report") return a.callId === b.callId && a.text === b.text && a.images === b.images;
+  if (a.kind === "window" && b.kind === "window") return a.detail === b.detail;
+  if (a.kind === "group" && b.kind === "group") {
+    return a.callId === b.callId && a.items.length === b.items.length && a.items.every((item, i) => sameSegment(item, b.items[i]));
+  }
+  return false;
+}
+
+const turnFlowCache: AppendCacheEntry<TurnFlowAcc>[] = [];
+
+export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): FlowSegment[] {
+  if (events.length === 0) return [];
+  let st = runAppendCache(
+    turnFlowCache,
+    events,
+    16,
+    createTurnFlowAcc,
+    (acc, e) => {
+      if (acc.outOfOrder) return;
+      const seq = e.seq ?? "0";
+      if (compareDecimal(seq, acc.lastSeq) < 0) {
+        acc.outOfOrder = true;
+        return;
+      }
+      acc.lastSeq = seq;
+      stepTurnFlowAcc(acc, e);
+    },
+  );
+  if (st.outOfOrder) {
+    const sorted = ensureSortedBySeq(events);
+    st = createTurnFlowAcc();
+    for (const e of sorted) {
+      st.lastSeq = e.seq ?? "0";
+      stepTurnFlowAcc(st, e);
+    }
+    turnFlowCache[0] = {
+      events,
+      len: events.length,
+      first: events[0],
+      last: events[events.length - 1],
+      state: st,
+    };
+  }
+  if (st.dirtyCleaned) {
+    const cleaned: FlowSegment[] = [];
+    for (const seg of st.cleanedByRaw) {
+      if (seg) cleaned.push(seg);
+    }
+    st.cleanedOut = cleaned;
+    st.dirtyCleaned = false;
+    st.groupedCache.clear();
+  }
+  const cacheKey = options?.isPinnedOutside ? "" : (options?.liveTail ? "live" : "settled");
+  if (cacheKey) {
+    const cached = st.groupedCache.get(cacheKey);
+    if (cached) return cached;
+  }
   // 连续的思考+工具调用（至少含2个工具）折叠为一组；report、正文和换窗作为分隔点。
   const grouped: FlowSegment[] = [];
   let run: GroupChildSegment[] = [];
@@ -253,7 +628,7 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     run = [];
   };
   const isPinned = options?.isPinnedOutside;
-  for (const seg of cleaned) {
+  for (const seg of st.cleanedOut) {
     if ((seg.kind === "tool" || seg.kind === "reasoning") && !isPinned?.(seg)) {
       run.push(seg);
     } else {
@@ -264,9 +639,20 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
   const tail = options?.liveTail && run.at(-1)?.kind === "reasoning" ? run.pop() : undefined;
   flushRun();
   if (tail) grouped.push(tail);
+  // Stabilize segment identities against previous grouped result so unchanged segments keep === identity.
+  const prevKey = options?.liveTail ? "prev:live" : "prev:settled";
+  const prev = st.groupedCache.get(prevKey);
+  if (prev) {
+    for (let i = 0; i < grouped.length; i++) {
+      if (i < prev.length && sameSegment(grouped[i], prev[i])) {
+        grouped[i] = prev[i];
+      }
+    }
+  }
+  st.groupedCache.set(prevKey, grouped);
+  if (cacheKey) st.groupedCache.set(cacheKey, grouped);
   return grouped;
 }
-
 /**
  * 迟到的上一回合消息（finalized 晚于下一条输入）挪回下一条输入之前，
  * 否则它会被算进新回合、显示在新回合的工具行下方 / Move a late-finalized message of an
@@ -277,8 +663,7 @@ export function orderMessagesByRun<M extends { message_id: string; role?: string
   events: readonly DurableEvent[],
   inputRuns: Map<string, string>,
 ): M[] {
-  const starts = new Map<string, string>();
-  for (const e of events) if (e.type === "run.started" && e.run_id && !starts.has(e.run_id)) starts.set(e.run_id, e.seq);
+  const starts = getSessionTimelineProjection(events).runStarts;
   let out: M[] | undefined;
   for (const m of messages) {
     // 迟到的 user 消息只在它不是窗口内已映射的回合输入时挪动 / Late user rows move only when not a mapped input here.
@@ -324,15 +709,7 @@ export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnU
 }
 
 export function turnUsageByRun(events: DurableEvent[]): Map<string, TurnUsageSummary> {
-  const map = new Map<string, TurnUsageSummary>();
-  for (const e of events) {
-    if (e.type !== "run.finished") continue;
-    const runId = e.run_id ?? (typeof e.data?.run_id === "string" ? e.data.run_id : "");
-    if (!runId) continue;
-    const usage = parseTurnUsage(e.data);
-    if (usage) map.set(runId, usage);
-  }
-  return map;
+  return getSessionTimelineProjection(events).turnUsages;
 }
 
 export const TURN_QUOTA_HINT = "这是账号级读数，包含同时段其他会话的消耗，不等于本回合单独扣除的额度。";
@@ -350,17 +727,13 @@ function quotaPercent(value: unknown): string {
 
 /** Terminal history includes settled readings; usage.get can fill them after live delivery. */
 export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings = {}): Map<string, string[]> {
-  const terminal = new Map<string, DurableEvent>();
-  const starts = new Map<string, DurableEvent>();
-  for (const e of events) {
-    if (!e.run_id) continue;
-    if (e.type === "run.finished") terminal.set(e.run_id, e);
-    if (e.type === "run.quota.started") starts.set(e.run_id, e);
-  }
+  const proj = getSessionTimelineProjection(events);
+  const hasLatest = Object.keys(latest).length > 0;
+  if (!hasLatest && proj.quotaDefaultBox.value) return proj.quotaDefaultBox.value;
   const result = new Map<string, string[]>();
-  for (const [id, finished] of terminal) {
+  for (const [id, finished] of proj.quotaTerminal) {
     const end = latest[id] ?? (finished.data.quota_reading as Record<string, unknown> | undefined);
-    const start = starts.get(id)?.data;
+    const start = proj.quotaStarts.get(id)?.data;
     if (!end && !start) continue;
     const data = end ?? start;
     const windows = Array.isArray(data?.windows) ? data.windows : [];
@@ -376,55 +749,17 @@ export function turnQuotaByRun(events: DurableEvent[], latest: TurnQuotaReadings
     });
     result.set(id, lines.length ? lines : ["订阅额度：未取得读数"]);
   }
+  if (!hasLatest) proj.quotaDefaultBox.value = result;
   return result;
 }
 
 export function runIdsByUserTurn(events: DurableEvent[]): Map<string, string> {
-  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
-  const inputs = new Map<string, string>();
-  const map = new Map<string, string>();
-  let owner = "";
-  for (const e of sorted) {
-    const d = (e.data ?? {}) as Record<string, unknown>;
-    if (e.type === "input.enqueued") {
-      owner = String(d.message_id ?? d.input_id ?? "");
-      if (typeof d.input_id === "string") inputs.set(d.input_id, owner);
-      continue;
-    }
-    if (e.type === "run.started") {
-      const ids = Array.isArray(d.input_ids) ? (d.input_ids as unknown[]).map(String) : [];
-      const runOwner = ids.map((i) => inputs.get(i)).find(Boolean) ?? owner;
-      const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : "");
-      if (runOwner && runId) map.set(runOwner, runId);
-    }
-  }
-  return map;
+  return getSessionTimelineProjection(events).runIdsByUserTurn;
 }
 
 /** Delivery belongs to the input card, not ownership of the assistant, tools or usage. */
 export function inputDeliveryByMessage(events: DurableEvent[]): Map<string, { label: string; runId?: string }> {
-  const byInput = new Map<string, string>();
-  const status = new Map<string, { label: string; runId?: string }>();
-  for (const event of [...events].sort((a, b) => compareDecimal(a.seq, b.seq))) {
-    const data = event.data;
-    const inputId = typeof data.input_id === "string" ? data.input_id : "";
-    if (event.type === "input.enqueued" && inputId && data.role !== "system_notification") {
-      const id = String(data.message_id ?? inputId);
-      byInput.set(inputId, id);
-      if (data.requested_delivery === "steer") status.set(id, { label: "插话 · 等待当前回合到安全边界，不停止工具" });
-      else if (data.requested_delivery === "queue") status.set(id, { label: "已排队" });
-    } else if (event.type === "run.started" && Array.isArray(data.input_ids)) {
-      for (const input of data.input_ids) { const id = byInput.get(String(input)); if (id) status.delete(id); }
-    } else if (["input.delivered", "input.uncertain", "input.cancelled"].includes(event.type)) {
-      const id = byInput.get(inputId) ?? (typeof data.message_id === "string" ? data.message_id : undefined);
-      if (!id) continue;
-      if (event.type === "input.cancelled") status.set(id, { label: "未投递" });
-      else if (event.type === "input.uncertain") status.set(id, { label: "投递未确认 · 不会自动重发", runId: event.run_id });
-      else if (data.effective_at === "next_step") status.set(id, { label: "已注入当前回合", runId: event.run_id });
-      else status.delete(id);
-    }
-  }
-  return status;
+  return getSessionTimelineProjection(events).inputDelivery;
 }
 
 /** 12300 → 12.3k；800 → 800；1.2M 同理 / Compact token counts with one decimal under 100k. */

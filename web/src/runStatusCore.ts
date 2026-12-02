@@ -1,4 +1,4 @@
-import { compareDecimal } from "./stateCore.ts";
+import { compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import type { DurableEvent } from "./types.ts";
 
@@ -26,42 +26,117 @@ const isChildTool = (d: Record<string, unknown>) =>
  * 所以按 seq 截取而不是按 run_id 过滤 / Infer the run's current activity from events after
  * its run.started; tool and job events often lack run_id, so slice by seq.
  */
-export function runActivity(events: readonly DurableEvent[], runId: string | null | undefined, backgroundSubagents = 0): RunActivity {
-  const start = runId ? [...events].reverse().find((e) => e.type === "run.started" && e.run_id === runId) : undefined;
-  if (!start) return { activity: "等待模型响应", lastOutputAtMs: null };
-  const after = events
-    .filter((e) => compareDecimal(e.seq ?? "0", start.seq ?? "0") > 0)
-    .sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
-  const tools = new Map<string, { data: Record<string, unknown>; seq: string }>();
-  const jobs = new Map<string, Record<string, unknown>>();
-  let lastPart: DurableEvent | undefined;
-  let lastToolSeq = "0";
-  let lastAt: number | null = null;
-  for (const e of after) {
-    if (typeof e.at_ms === "number") lastAt = Math.max(lastAt ?? 0, e.at_ms);
-    const d = (e.data ?? {}) as Record<string, unknown>;
-    if (e.type === "message.part") lastPart = e;
-    else if (e.type === "tool.state" && typeof d.call_id === "string" && !isChildTool(d)) {
-      tools.set(d.call_id, { data: { ...(tools.get(d.call_id)?.data ?? {}), ...d }, seq: e.seq });
-      lastToolSeq = e.seq;
-    } else if (e.type === "job.changed" && typeof d.job_id === "string") {
-      jobs.set(d.job_id, { ...(jobs.get(d.job_id) ?? {}), ...d });
-    }
+interface RunActivityState {
+  startSeq: string | null;
+  lastSeq: string;
+  outOfOrder: boolean;
+  tools: Map<string, { data: Record<string, unknown>; seq: string }>;
+  jobs: Map<string, Record<string, unknown>>;
+  lastPart: DurableEvent | undefined;
+  lastToolSeq: string;
+  lastAt: number | null;
+}
+
+const runActivityCaches = new Map<string, AppendCacheEntry<RunActivityState>[]>();
+
+function applyRunActivityEvent(st: RunActivityState, e: DurableEvent): void {
+  if (st.startSeq === null || compareDecimal(e.seq ?? "0", st.startSeq) <= 0) return;
+  if (typeof e.at_ms === "number") st.lastAt = Math.max(st.lastAt ?? 0, e.at_ms);
+  const d = (e.data ?? {}) as Record<string, unknown>;
+  if (e.type === "message.part") st.lastPart = e;
+  else if (e.type === "tool.state" && typeof d.call_id === "string" && !isChildTool(d)) {
+    st.tools.set(d.call_id, { data: { ...(st.tools.get(d.call_id)?.data ?? {}), ...d }, seq: e.seq });
+    st.lastToolSeq = e.seq;
+  } else if (e.type === "job.changed" && typeof d.job_id === "string") {
+    st.jobs.set(d.job_id, { ...(st.jobs.get(d.job_id) ?? {}), ...d });
   }
-  const foreground = [...tools.values()].filter((t) => t.data.state === "running" && t.data.background !== true);
+}
+
+export function runActivity(events: readonly DurableEvent[], runId: string | null | undefined, backgroundSubagents = 0): RunActivity {
+  if (!runId) return { activity: "等待模型响应", lastOutputAtMs: null };
+  let cache = runActivityCaches.get(runId);
+  if (!cache) {
+    if (runActivityCaches.size >= 8) {
+      const firstKey = runActivityCaches.keys().next().value;
+      if (firstKey !== undefined) runActivityCaches.delete(firstKey);
+    }
+    cache = [];
+    runActivityCaches.set(runId, cache);
+  }
+  const st = runAppendCache(
+    cache,
+    events,
+    2,
+    (): RunActivityState => {
+      let start: DurableEvent | undefined;
+      for (let i = events.length - 1; i >= 0; i--) {
+        const e = events[i];
+        if (e.type === "run.started" && e.run_id === runId) { start = e; break; }
+      }
+      return {
+        startSeq: start ? (start.seq ?? "0") : null,
+        lastSeq: start ? (start.seq ?? "0") : "0",
+        outOfOrder: false,
+        tools: new Map(),
+        jobs: new Map(),
+        lastPart: undefined,
+        lastToolSeq: "0",
+        lastAt: null,
+      };
+    },
+    (state, e) => {
+      if (state.outOfOrder) return;
+      if (e.type === "run.started" && e.run_id === runId) {
+        state.startSeq = e.seq ?? "0";
+        state.lastSeq = state.startSeq;
+        state.tools.clear();
+        state.jobs.clear();
+        state.lastPart = undefined;
+        state.lastToolSeq = "0";
+        state.lastAt = null;
+        return;
+      }
+      const seq = e.seq ?? "0";
+      if (state.startSeq !== null && compareDecimal(seq, state.lastSeq) < 0) {
+        state.outOfOrder = true;
+        return;
+      }
+      if (compareDecimal(seq, state.lastSeq) > 0) state.lastSeq = seq;
+      applyRunActivityEvent(state, e);
+    },
+  );
+  if (st.outOfOrder && st.startSeq !== null) {
+    // Fallback for out-of-order seq relative to gseq
+    const after = events
+      .filter((e) => compareDecimal(e.seq ?? "0", st.startSeq!) > 0)
+      .sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    st.tools.clear();
+    st.jobs.clear();
+    st.lastPart = undefined;
+    st.lastToolSeq = "0";
+    st.lastAt = null;
+    for (const e of after) applyRunActivityEvent(st, e);
+    st.outOfOrder = false;
+  }
+  if (st.startSeq === null) return { activity: "等待模型响应", lastOutputAtMs: null };
+  const foreground: { data: Record<string, unknown>; seq: string }[] = [];
+  for (const t of st.tools.values()) {
+    if (t.data.state === "running" && t.data.background !== true) foreground.push(t);
+  }
   let activity: string;
   if (foreground.some((t) => t.data.name === "subagent")) activity = "等待子代理";
   else if (foreground.length > 0) {
     const name = String(foreground.at(-1)!.data.name ?? "");
     activity = `执行工具（${name ? toolDisplayName(name) : "工具"}）`;
-  } else if (lastPart && compareDecimal(lastPart.seq, lastToolSeq) > 0) {
-    activity = lastPart.data?.kind === "reasoning" ? "思考中" : "输出正文";
+  } else if (st.lastPart && compareDecimal(st.lastPart.seq, st.lastToolSeq) > 0) {
+    activity = st.lastPart.data?.kind === "reasoning" ? "思考中" : "输出正文";
   } else {
-    const runningJobs = [...jobs.values()].filter((j) => j.state === "running").length;
+    let runningJobs = 0;
+    for (const j of st.jobs.values()) if (j.state === "running") runningJobs++;
     const waits = [backgroundSubagents > 0 ? `${backgroundSubagents} 个子代理` : "", runningJobs > 0 ? `${runningJobs} 个后台作业` : ""].filter(Boolean);
     activity = waits.length > 0 ? `等待${waits.join("、")}` : "思考中";
   }
-  return { activity, lastOutputAtMs: lastAt };
+  return { activity, lastOutputAtMs: st.lastAt };
 }
 
 /** 主会话空闲但子代理还在跑 / Idle main session with background children. */

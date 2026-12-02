@@ -83,6 +83,7 @@ pub struct Dispatcher {
     state: Arc<Mutex<State>>,
     pub log_epoch: String,
     baseline_signing_key: [u8; 32],
+    changes: tokio::sync::watch::Sender<u64>,
 }
 /// 实际解码/读取计数与峰值预算，用于有界性回归 / Actual decode/read counts and peak budgets for boundedness regression.
 #[derive(Default, Debug)]
@@ -214,6 +215,7 @@ impl Dispatcher {
             )?;
             Ok(serde_json::from_str(&s)?)
         })?;
+        let (changes, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             store,
             state: Arc::new(Mutex::new(State {
@@ -221,7 +223,14 @@ impl Dispatcher {
             })),
             log_epoch,
             baseline_signing_key: blake3::derive_key("minar baseline resume v1", random_secret()?.as_bytes()),
+            changes,
         })
+    }
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+    fn notify_change(&self) {
+        self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
     /// 活块和持久完成提交使用同一闸门 / Live updates and durable finalization use the same gate.
     pub fn set_live(&self, block: LiveBlock) -> Result<()> {
@@ -231,7 +240,14 @@ impl Dispatcher {
         {
             return Err(Error::invalid());
         }
-        if serde_json::to_vec(&block)?.len() > ROW_BYTES {
+        let raw_len = block.session_id.len()
+            + block.message_id.len()
+            + block.rev.len()
+            + block.text.len()
+            + block.reasoning.len();
+        if raw_len.saturating_mul(6).saturating_add(256) > ROW_BYTES
+            && serde_json::to_vec(&block)?.len() > ROW_BYTES
+        {
             return Err(budget());
         }
         let rev = decimal(&block.rev)?;
@@ -244,11 +260,16 @@ impl Dispatcher {
         // 只查询完成存在性，不物化历史载荷或永久积累完成 ID / Query only finalization existence, without payload history or a permanent ID cache.
         let id = block.message_id.clone();
         let stream = block.session_id.clone();
-        let finalized:bool=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?2)",(stream,id),|r|r.get(0))?))?;
+        let finalized: bool = self.store.read_with(|c| {
+            let mut q = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?2)")?;
+            Ok(q.query_row((stream, id), |r| r.get(0))?)
+        })?;
         if finalized {
             return Err(Error::invalid());
         }
         state.live.insert(block.message_id.clone(), Arc::new(block));
+        drop(state);
+        self.notify_change();
         Ok(())
     }
     /// 只清除指定回合消息的活块；同一会话里已自动启动的下一排队回合的活块必须保留。
@@ -259,6 +280,7 @@ impl Dispatcher {
             .expect("dispatcher")
             .live
             .retain(|_, b| !(b.session_id == session_id && b.message_id == message_id));
+        self.notify_change();
         Ok(())
     }
     /// 某会话当前活块的消息 ID（诊断与测试用）/ Message ids of a session's live blocks (diagnostics and tests).
@@ -280,6 +302,8 @@ impl Dispatcher {
         let mut state = self.state.lock().expect("dispatcher");
         let result = operation(&self.store)?;
         self.cut(&mut state)?;
+        drop(state);
+        self.notify_change();
         Ok(result)
     }
     /// 会话目录变更：在新会话自己的 stream 之外，再往 global 里放一条 session.listed，
@@ -289,6 +313,8 @@ impl Dispatcher {
     pub fn remove_session_live(&self, session_id: &str) {
         let mut state = self.state.lock().expect("dispatcher");
         state.live.retain(|_, b| b.session_id != session_id);
+        drop(state);
+        self.notify_change();
     }
     pub fn publish_session_listed(&self, session_id: &str, title: &str, at_ms: i64) -> Result<()> {
         if session_id.is_empty() || session_id == "global" {
@@ -324,14 +350,25 @@ impl Dispatcher {
             .values()
             .map(|b| (b.session_id.clone(), b.message_id.clone()))
             .collect();
-        // H 与退役存在性判断在同一单写事务；只返回 bool/ID，无历史 JSON / H and retirement share a writer transaction; return only bool/IDs, never history JSON.
-        let (h,floor,retired)=self.store.write_with(move |tx,_| {
-            let h:u64=tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",[],|r|r.get(0))?;
-            let floor:u64=part_compaction::floor(tx,h+1)?;
-            let mut retired=Vec::new();
-            let mut q=tx.prepare("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND gseq<=?2 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?3)")?;
-            for (stream,id) in active {if q.query_row((&stream,h,&id),|r|r.get::<_,bool>(0))? {retired.push(id);}}
-            Ok((h,floor,retired))
+        // Read-only consistent snapshot avoids taking an IMMEDIATE write lock on every poll/commit.
+        let (h, floor, retired) = self.store.read_with(move |c| {
+            let snapshot = c.unchecked_transaction()?;
+            let h: u64 = snapshot.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                [],
+                |r| r.get(0),
+            )?;
+            let floor: u64 = part_compaction::floor(&snapshot, h + 1)?;
+            let mut retired = Vec::new();
+            if !active.is_empty() {
+                let mut q = snapshot.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND gseq<=?2 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?3)")?;
+                for (stream, id) in active {
+                    if q.query_row((&stream, h, &id), |r| r.get::<_, bool>(0))? {
+                        retired.push(id);
+                    }
+                }
+            }
+            Ok((h, floor, retired))
         })?;
         for id in retired {
             state.live.remove(&id);
@@ -846,7 +883,9 @@ impl Dispatcher {
                     // Echo an opaque string: JS Numbers cannot represent all sequence numbers.
                     chunk["baseline_checkpoint"] = json!(serde_json::to_string(&cp)?);
                 }
-                out.push(notify("subscription.snapshot", chunk));
+                let frame = notify("subscription.snapshot", chunk);
+                bytes += frame.to_string().len();
+                out.push(frame);
                 pending.part += 1;
                 pending.empty_baseline = false;
             }
@@ -886,16 +925,20 @@ impl Dispatcher {
                 sub.live_bases.retain(|id, _| state.live.contains_key(id));
             }
             if pending.mode != Mode::Tail {
-                out.push(notify("subscription.synced",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch})));
+                let m = notify("subscription.synced",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch}));
+                bytes += m.to_string().len();
+                out.push(m);
             } else if pending.cut != sub.through {
-                out.push(notify("subscription.watermark",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch})));
+                let m = notify("subscription.watermark",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch}));
+                bytes += m.to_string().len();
+                out.push(m);
             }
             sub.through = pending.cut;
             sub.baseline_parts = None;
         } else {
             sub.pending = Some(pending);
         }
-        let batch_bytes: usize = out.iter().map(|v| v.to_string().len()).sum();
+        let batch_bytes = bytes;
         if batch_bytes > BATCH_BYTES {
             return Err(budget());
         }

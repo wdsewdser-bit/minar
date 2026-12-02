@@ -1,4 +1,4 @@
-import { compareDecimal } from "./stateCore.ts";
+import { compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 import type { DurableEvent, LatestReport, SubagentItem } from "./types.ts";
 
 export function restartChildPollOnDispatch(
@@ -24,26 +24,57 @@ export function subagentEventState(previous: Record<string, unknown>, event: Dur
   return {};
 }
 
-function collectSubagentCards(events: readonly DurableEvent[]): Record<string, unknown>[] {
-  const calls = new Map<string, Record<string, unknown>>();
-  for (const e of events) {
-    if (
-      (e.type === "tool.state" || e.type === "subagent.started" || e.type === "subagent.completed" || e.type === "subagent.failed")
-      && typeof e.data?.call_id === "string"
-    ) {
-      const previous = calls.get(e.data.call_id) ?? {};
-      calls.set(e.data.call_id, { ...previous, ...e.data, ...subagentEventState(previous, e) });
+interface SubagentEventsIndex {
+  calls: Map<string, Record<string, unknown>>;
+  startedAtByCall: Map<string, number>;
+  cards: Record<string, unknown>[];
+  dirtyCards: boolean;
+}
+
+const subagentIndexCache: AppendCacheEntry<SubagentEventsIndex>[] = [];
+
+function getSubagentEventsIndex(events: readonly DurableEvent[]): {
+  cards: Record<string, unknown>[];
+  startedAtByCall: Map<string, number>;
+} {
+  const st = runAppendCache(
+    subagentIndexCache,
+    events,
+    4,
+    (): SubagentEventsIndex => ({
+      calls: new Map(),
+      startedAtByCall: new Map(),
+      cards: [],
+      dirtyCards: false,
+    }),
+    (idx, e) => {
+      const et = e.type;
+      if (et !== "tool.state" && et !== "subagent.started" && et !== "subagent.completed" && et !== "subagent.failed") {
+        return;
+      }
+      const cid = asStr(e.data?.call_id);
+      if (cid) {
+        if (typeof e.at_ms === "number" && (et === "subagent.started" || (et === "tool.state" && e.data?.name === "subagent" && e.data?.state === "running"))) {
+          if (!idx.startedAtByCall.has(cid)) idx.startedAtByCall.set(cid, e.at_ms);
+        }
+        const previous = idx.calls.get(cid) ?? {};
+        idx.calls.set(cid, { ...previous, ...e.data, ...subagentEventState(previous, e) });
+        idx.dirtyCards = true;
+      }
+    },
+  );
+  if (st.dirtyCards) {
+    const latest = new Map<unknown, Record<string, unknown>>();
+    for (const [callId, card] of st.calls) {
+      if (card.name !== "subagent") continue;
+      const key = asStr(card.child_id) ?? callId;
+      latest.delete(key);
+      latest.set(key, card);
     }
+    st.cards = [...latest.values()];
+    st.dirtyCards = false;
   }
-  // 续用会让同一子会话出现多次派发，只有最后一次代表当前状态 / A resumed child has several calls; only the latest one is current.
-  const latest = new Map<unknown, Record<string, unknown>>();
-  for (const [callId, card] of calls) {
-    if (card.name !== "subagent") continue;
-    const key = asStr(card.child_id) ?? callId;
-    latest.delete(key);
-    latest.set(key, card);
-  }
-  return [...latest.values()];
+  return { cards: st.cards, startedAtByCall: st.startedAtByCall };
 }
 
 export function isChildToolEvent(e: DurableEvent): boolean {
@@ -106,15 +137,7 @@ export function mergeSubagentItems(
     if (item.call_id) callToKey.set(item.call_id, key);
   }
 
-  const cards = collectSubagentCards(sessionEvents);
-  const startedAtByCall = new Map<string, number>();
-  for (const e of sessionEvents) {
-    if (typeof e.at_ms !== "number") continue;
-    const cid = asStr(e.data?.call_id);
-    if (cid && (e.type === "subagent.started" || (e.type === "tool.state" && e.data?.name === "subagent" && e.data?.state === "running"))) {
-      if (!startedAtByCall.has(cid)) startedAtByCall.set(cid, e.at_ms);
-    }
-  }
+  const { cards, startedAtByCall } = getSubagentEventsIndex(sessionEvents);
 
   for (const card of cards) {
     const callId = asStr(card.call_id);
@@ -178,6 +201,20 @@ export function mergeChildEvents(
   incoming: readonly DurableEvent[],
 ): DurableEvent[] {
   if (incoming.length === 0) return [...existing];
+  // Fast path: existing and incoming are disjoint and sorted in ascending seq order.
+  if (existing.length > 0) {
+    const lastExistingSeq = existing[existing.length - 1].seq ?? "0";
+    if (compareDecimal(incoming[0].seq ?? "0", lastExistingSeq) > 0) {
+      let sorted = true;
+      for (let i = 1; i < incoming.length; i++) {
+        if (compareDecimal(incoming[i - 1].seq ?? "0", incoming[i].seq ?? "0") >= 0) {
+          sorted = false;
+          break;
+        }
+      }
+      if (sorted) return [...existing, ...incoming];
+    }
+  }
   const byKey = new Map<string, DurableEvent>();
   for (const e of existing) {
     const k = e.event_id || `seq:${e.seq}`;
@@ -187,7 +224,13 @@ export function mergeChildEvents(
     const k = e.event_id || `seq:${e.seq}`;
     byKey.set(k, e);
   }
-  return [...byKey.values()].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+  const values = [...byKey.values()];
+  for (let i = 1; i < values.length; i++) {
+    if (compareDecimal(values[i - 1].seq ?? "0", values[i].seq ?? "0") > 0) {
+      return values.sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    }
+  }
+  return values;
 }
 
 /** 子会话里点开的工具：把按需取回的完整字段合回对应事件 / Merge on-demand tool content into the child view's events. */
@@ -240,8 +283,163 @@ export function latestChildReport(events: readonly DurableEvent[]): LatestReport
   return best?.report;
 }
 
+function ensureChildSorted(events: readonly DurableEvent[]): readonly DurableEvent[] {
+  for (let i = 1; i < events.length; i++) {
+    if (compareDecimal(events[i - 1].seq ?? "0", events[i].seq ?? "0") > 0) {
+      return [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+    }
+  }
+  return events;
+}
+
+interface ChildRoundAcc {
+  taskText: string;
+  toolEvents: DurableEvent[];
+  partText: string;
+  partReasoning: string;
+  finalizedAssistant: string;
+  finalizedReasoning: string;
+  notes: string[];
+  finished: boolean;
+  terminalStatus?: string;
+  terminalReason?: string;
+  modelLabel?: string;
+  lastSeq: string;
+}
+
+function createChildRoundAcc(): ChildRoundAcc {
+  return {
+    taskText: "",
+    toolEvents: [],
+    partText: "",
+    partReasoning: "",
+    finalizedAssistant: "",
+    finalizedReasoning: "",
+    notes: [],
+    finished: false,
+    lastSeq: "0",
+  };
+}
+
+function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
+  if (e.seq && compareDecimal(e.seq, acc.lastSeq) > 0) acc.lastSeq = e.seq;
+  const d = (e.data ?? {}) as Record<string, unknown>;
+  if (e.type === "session.created" || e.type === "run.started") {
+    const tier = asStr(d.active_tier) ?? asStr(d.tier);
+    const model = asStr(d.model);
+    if (tier || model) acc.modelLabel = [tier, model].filter(Boolean).join(" · ");
+  } else if (e.type === "input.enqueued") {
+    if (!acc.taskText && typeof d.text === "string" && d.text.trim()) acc.taskText = d.text;
+  } else if (e.type === "message.finalized") {
+    if (d.role === "user") {
+      if (typeof d.text === "string" && d.text.trim()) acc.taskText = d.text;
+    } else if (d.role === "assistant") {
+      if (typeof d.text === "string") acc.finalizedAssistant = d.text;
+      if (typeof d.reasoning === "string" && d.reasoning.trim()) acc.finalizedReasoning = d.reasoning;
+      const actual = asStr(d.actual_model);
+      if (actual) acc.modelLabel = actual;
+    }
+  } else if (e.type === "message.part") {
+    if (typeof d.text === "string") {
+      if (d.kind === "reasoning") acc.partReasoning += d.text;
+      else acc.partText += d.text;
+    }
+  } else if (e.type === "tool.state") {
+    acc.toolEvents.push(e);
+  } else if (e.type === "note.recorded") {
+    if (typeof d.content === "string" && d.content.trim()) acc.notes.push(d.content.trim());
+  } else if (e.type === "error.recorded") {
+    const msg = asStr(d.message_key) ?? asStr(d.message);
+    if (msg) acc.terminalReason = msg;
+  } else if (e.type === "run.finished") {
+    acc.finished = true;
+    acc.terminalStatus = asStr(d.status) ?? acc.terminalStatus;
+    const reason = asStr(d.reason);
+    if (reason && !acc.terminalReason && reason !== "completed") acc.terminalReason = reason;
+  }
+}
+
+function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
+  const settledTools = acc.finished
+    ? acc.toolEvents.map(e => (e.data?.state ?? "running") === "running" ? { ...e, data: { ...e.data, state: "interrupted" } } : e)
+    : [...acc.toolEvents];
+  return {
+    taskText: acc.taskText,
+    toolEvents: settledTools,
+    reasoningText: acc.finalizedReasoning || acc.partReasoning,
+    assistantText: acc.finalizedAssistant || acc.partText,
+    notes: [...acc.notes],
+    finished: acc.finished,
+    terminalStatus: acc.terminalStatus,
+    terminalReason: acc.terminalReason,
+    modelLabel: acc.modelLabel,
+    lastSeq: acc.lastSeq,
+    earlier: [],
+  };
+}
+
+interface ChildViewAcc {
+  ended: boolean;
+  lastSeq: string;
+  outOfOrder: boolean;
+  earlierViews: ChildSessionViewData[];
+  currentAcc: ChildRoundAcc;
+  bestReport: { seq: string; report: LatestReport } | undefined;
+}
+
+const childViewCache: AppendCacheEntry<ChildViewAcc>[] = [];
+
 export function buildChildSessionView(events: readonly DurableEvent[]): ChildSessionViewData {
-  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+  if (events.length === 0) {
+    return { ...finalizeChildRound(createChildRoundAcc()), earlier: [], latestReport: undefined };
+  }
+  const st = runAppendCache(
+    childViewCache,
+    events,
+    2,
+    (): ChildViewAcc => ({
+      ended: false,
+      lastSeq: "0",
+      outOfOrder: false,
+      earlierViews: [],
+      currentAcc: createChildRoundAcc(),
+      bestReport: undefined,
+    }),
+    (acc, e) => {
+      if (acc.outOfOrder) return;
+      const seq = e.seq ?? "0";
+      if (compareDecimal(seq, acc.lastSeq) < 0) {
+        acc.outOfOrder = true;
+        return;
+      }
+      acc.lastSeq = seq;
+      const opens = e.type === "run.started" || e.type === "input.enqueued"
+        || (e.type === "message.finalized" && e.data?.role === "user");
+      if (acc.ended && opens) {
+        const sealed = finalizeChildRound(acc.currentAcc);
+        if (acc.earlierViews.length > 0) sealed.modelLabel ??= acc.earlierViews[acc.earlierViews.length - 1].modelLabel;
+        acc.earlierViews.push(sealed);
+        acc.currentAcc = createChildRoundAcc();
+        acc.ended = false;
+      }
+      applyChildRoundEvent(acc.currentAcc, e);
+      if (e.type === "run.finished") acc.ended = true;
+      const d = (e.data ?? {}) as Record<string, unknown>;
+      if (e.type === "tool.state" && d.name === "report" && d.state === "completed") {
+        const args = d.arguments && typeof d.arguments === "object" ? (d.arguments as Record<string, unknown>) : {};
+        const text = typeof args.text === "string" ? args.text.trim() : "";
+        if (text && (!acc.bestReport || compareDecimal(seq, acc.bestReport.seq) > 0)) {
+          acc.bestReport = { seq, report: { text, images: Array.isArray(d.images) ? d.images : [], at_ms: typeof e.at_ms === "number" ? e.at_ms : undefined } };
+        }
+      }
+    },
+  );
+  if (!st.outOfOrder) {
+    const latest = finalizeChildRound(st.currentAcc);
+    if (st.earlierViews.length > 0) latest.modelLabel ??= st.earlierViews[st.earlierViews.length - 1].modelLabel;
+    return { ...latest, earlier: st.earlierViews, latestReport: st.bestReport?.report };
+  }
+  const sorted = ensureChildSorted(events);
   // 每次续用都以结束后的一条新任务开头；顶层字段只描述最新一轮 / Each resume opens with a new task after a finished run.
   const rounds: DurableEvent[][] = [[]];
   let ended = false;

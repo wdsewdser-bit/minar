@@ -1279,3 +1279,42 @@ fn evidence_handle_contract_tail_utf8_bare_blake3_rejected_quota_metering_and_fa
     assert!(!missing_res.available);
     assert_eq!(missing_res.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
 }
+
+#[test]
+fn periodic_checkpoint_retries_when_reader_releases_during_idle() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
+    let (_d, _w, sess) = setup_base(&store);
+    let wal_path = tmp.path().join("database.sqlite-wal");
+
+    // Pin the WAL before crossing the periodic threshold. No writes follow reader release.
+    let reader = Connection::open(tmp.path().join("database.sqlite")).unwrap();
+    reader.execute_batch("BEGIN; SELECT count(*) FROM event;").unwrap();
+    let payload = json!({"message_id":"m-wal","kind":"text","text":"x".repeat(20_000)}).to_string();
+    for i in 0..260 {
+        let sid = sess.as_str().to_owned();
+        let p = payload.clone();
+        store
+            .write_with(move |tx, _| {
+                let seq: i64 = tx.query_row("SELECT last_seq + 1 FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
+                tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (seq, &sid))?;
+                tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                     VALUES (?1,?2,?3,'message.part',1,?4,'run-wal',?5)",
+                    (format!("ev-wal-{i}"), &sid, seq, 1000 + i as i64, &p),
+                )?;
+                Ok(())
+            })
+            .expect("append");
+    }
+
+    let wal_len = || std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert!(wal_len() >= 2 * 1024 * 1024, "pinned reader must prevent truncation");
+    reader.execute_batch("ROLLBACK").unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while wal_len() >= 512 * 1024 && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(wal_len() < 512 * 1024, "idle truncation did not run: {} bytes", wal_len());
+    store.shutdown().expect("shutdown");
+}

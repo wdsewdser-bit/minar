@@ -186,6 +186,10 @@ export function Composer(props: {
   onText: (v: string) => void;
   onSubmit: (e: Event) => void;
   onFocus: () => void;
+  sending?: boolean;
+  retrySend?: boolean;
+  disconnected?: boolean;
+  onBlockedSend?: (reason: "sending" | "disconnected" | "unsupported") => void;
   sendUnsupported: boolean;
   running: boolean;
   delivery: "queue" | "steer";
@@ -212,9 +216,18 @@ export function Composer(props: {
     if (e.key !== "Enter" || e.shiftKey || e.isComposing || (e as KeyboardEvent & { keyCode?: number }).keyCode === 229) return;
     if (typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches) return;
     e.preventDefault();
+    if (props.sending) {
+      props.onBlockedSend?.("sending");
+      return;
+    }
+    if (props.sendUnsupported) {
+      props.onBlockedSend?.(props.disconnected ? "disconnected" : "unsupported");
+      return;
+    }
     form?.requestSubmit();
   };
   const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+  const sendLabel = () => props.sending ? "发送中" : props.retrySend ? "重试确认上一条" : "发送";
   const stopTitle = () => (props.stopUnsupported ? "当前服务不支持停止" : props.running ? "停止当前回合" : "当前没有运行中的回合");
   return (
     <form ref={form} class="composer" onSubmit={props.onSubmit} onDragOver={e=>{if(e.dataTransfer?.types.includes("Files"))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer?.files.length){e.preventDefault();props.onFiles?.(Array.from(e.dataTransfer.files));}}}>
@@ -255,8 +268,17 @@ export function Composer(props: {
               <span class="stop-text">{props.stopping ? "正在停止…" : props.stopUnsupported ? "停止不可用" : "停止"}</span>
             </button>
           </Show>
-          <button type="submit" class="send-btn" aria-label="发送" title={props.sendUnsupported ? "当前服务不支持发送" : "发送"} disabled={props.sendUnsupported || (!props.text.trim() && !props.hasAttachments) || props.attachmentsReady===false}>
-            <Icon name="send" size={16} />
+          <button
+            type="submit"
+            class={`send-btn${props.sending ? " is-sending" : ""}`}
+            aria-label={sendLabel()}
+            title={props.sendUnsupported ? "当前服务不支持发送" : sendLabel()}
+            disabled={props.sending || props.sendUnsupported || (!props.retrySend && ((!props.text.trim() && !props.hasAttachments) || props.attachmentsReady === false))}
+          >
+            <Show when={props.sending} fallback={props.retrySend ? <span class="send-text">重试确认</span> : <Icon name="send" size={16} />}>
+              <span class="spinner sm" aria-hidden="true" />
+              <span class="send-text">发送中</span>
+            </Show>
           </button>
         </div>
       </div>

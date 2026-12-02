@@ -3536,7 +3536,7 @@ pub fn reconstruct_session_context_up_to(
         through_seq: if max_gseq.is_none() { max_seq } else { None },
         ..Default::default()
     };
-    let (cp_writes_map, events) = store.read_with(|conn| {
+    let (cp_writes_map, mut last_seq, events) = store.read_with(|conn| {
         let snapshot = conn.unchecked_transaction()?;
         let mut stmt = snapshot.prepare("SELECT id, has_applied_writes FROM checkpoint WHERE session_id = ?1")?;
         let mut rows = stmt.query([session_id.as_str()])?;
@@ -3544,10 +3544,9 @@ pub fn reconstruct_session_context_up_to(
         while let Some(row) = rows.next()? {
             writes.insert(row.get(0)?, row.get::<_, i64>(1)? != 0);
         }
-        let events = harness_store::queries::list_event_range(&snapshot,session_id.as_str(),bounds,u32::MAX,false)?;
-        Ok((writes, events))
+        let (last_seq, events) = harness_store::queries::list_context_events_up_to(&snapshot, session_id.as_str(), bounds)?;
+        Ok((writes, last_seq, events))
     })?;
-    let mut last_seq = 0u64;
     let mut completed_turns = 0u64;
     let mut tower_state = TowerStateSnapshot::default();
     let mut window_messages: Vec<Message> = Vec::new();

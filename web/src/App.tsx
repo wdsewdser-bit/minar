@@ -1,6 +1,8 @@
 import { backgroundJobsFromEvents } from "./stateCore.ts";
+import { ComposerDrafts, type SubmittedDraft } from "./composerDraftCore.ts";
+import { randomUuid } from "./uuid.ts";
 import { selectContextUsage } from "./turnCore.ts";
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert } from "./interactionCore.ts";
@@ -42,6 +44,8 @@ import {
 import {
   HarnessRpcClient,
   RpcError,
+  RpcUnconfirmedError,
+  type ComposerSendParams,
   bootstrapSessionSubscription,
   refreshProviderCatalog,
   readArchivedSession,
@@ -155,7 +159,14 @@ export function App() {
   const [updatingSession,setUpdatingSession]=createSignal(false);
   // React to the connection transition, not every durable part or live delta.
   const ready = createMemo(() => !!authSession() && state().connection.status === "connected");
-  const [composerText, setComposerText] = createSignal("");
+  const composerDrafts = new ComposerDrafts();
+  const draftSession = createMemo(() => state().activeSessionId ?? undefined);
+  const composerText = () => composerDrafts.get(draftSession());
+  const setComposerText = (text: string) => composerDrafts.set(draftSession(), text);
+  createEffect(() => {
+    const sid = draftSession();
+    if (sid) untrack(() => composerDrafts.moveUnassigned(sid));
+  });
   const [autoConfig,setAutoConfig]=createSignal<DecisionSettings>();
   createEffect(()=>{if(ready())void client.call<DecisionSettings>("decision.get",{}).then(setAutoConfig).catch(()=>{});});
   const selection=()=>activeSession()?.auto_tier_selection??{tier_auto:false,effort_auto:false,baseline_tier:activeSession()?.baseline_tier??"med",baseline_effort:activeSession()?.thinking??"medium"};
@@ -185,6 +196,7 @@ export function App() {
   const [archivingId, setArchivingId] = createSignal<string | null>(null);
   const [deleteTarget, setDeleteTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
   const [deletingSession, setDeletingSession] = createSignal(false);
+  const [sending, setSending] = createSignal(false);
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,TierBindingTarget>>({});
@@ -585,9 +597,13 @@ export function App() {
     const sid = state().activeSessionId;
     return sid ? state().sessions[sid] ?? null : null;
   });
+  const activeSessionId = createMemo(() => activeSession()?.session_id ?? null);
+  const activeEvents = createMemo(() => activeSession()?.events ?? []);
+  const activeRunId = createMemo(() => activeSession()?.activeRunId ?? null);
+  const activeArchived = createMemo(() => Boolean(activeSession()?.archived));
 
   const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
-  const backgroundJobs = createMemo(() => backgroundJobsFromEvents(activeSession()?.events ?? []));
+  const backgroundJobs = createMemo(() => backgroundJobsFromEvents(activeEvents()));
   const backgroundJobState = (status: string) => ({ running: "正在运行", succeeded: "已完成", failed: "失败", timed_out: "超时", cancelled: "已取消", interrupted: "重启中断" } as Record<string, string>)[status] ?? status;
   const activeSessions = createMemo(() => partitionedSessions().active);
   const archivedSessions = createMemo(() => partitionedSessions().archived);
@@ -678,35 +694,103 @@ export function App() {
 
   const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
   const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
+  const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported"): string => {
+    if (reason === "sending") return "上一条消息仍在发送中，请等待服务端确认后再发";
+    if (reason === "disconnected") {
+      return state().connection.status === "connecting"
+        ? "正在连接服务，当前消息未发出，请连接恢复后重试"
+        : "连接已断开，当前消息未发出，请等待重连后重试";
+    }
+    return "当前服务不支持发送消息，未发出";
+  };
+
+  type PendingSend = { draft: SubmittedDraft; params: ComposerSendParams; commandId: string; deviceId: string };
+  const [unconfirmedSends, setUnconfirmedSends] = createSignal(new Map<string, PendingSend>());
+  const currentUnconfirmedSend = createMemo(() => {
+    const pending = unconfirmedSends().get(draftSession() ?? "");
+    return pending?.deviceId === state().connection.device?.id ? pending : undefined;
+  });
+  const unconfirmedHint = "送达未确认；连接恢复后可重试确认上一条，当前草稿会保留";
+
   const handleSendTurn = async (e: Event) => {
     e.preventDefault();
-    if (!ready()) return;
+    if (sending()) {
+      setActionFeedback(blockedSendMessage("sending"));
+      return;
+    }
+    if (!ready()) {
+      setActionFeedback(blockedSendMessage("disconnected"));
+      return;
+    }
+    if (isUnsupported("turn.send")) {
+      setActionFeedback(blockedSendMessage("unsupported"));
+      return;
+    }
     const s = activeSession();
-    if (!composerText().trim()&&!attachmentDrafts.items().length) return;
-    if(!attachmentDrafts.ready()){setActionFeedback("请等待上传完成，或重试失败的附件");return;}
-    if(attachmentDrafts.items().some(a=>a.file.type.startsWith("image/"))&&imageNotice()&&!imageNotice()?.startsWith("图片未送达")){setActionFeedback(imageNotice()!);return;}
-    if(!s){await createDefaultSession();return;}
-    const sid = s.session_id;
-    // The server resolves the current target and fallback; a stale catalog snapshot
-    // must not swallow a draft after stopping a run or changing models.
-    setActionFeedback("");
-    setSendingSince(v=>({...v,[sid]:Date.now()}));
-    const sent=await safeRpc(() =>
-      sendComposerDraft(
-        client,
-        {
-          session_id: sid,
-          expected_seq: s?.lastSeq ?? "0",
-          text: composerText(),
-          attachments: attachmentDrafts.ids(),
-          delivery: delivery(),
-
-
-        },
-        () => {setComposerText("");attachmentDrafts.clear();},
-      ),
-    );
-    if(!sent.ok)setSendingSince(v=>{const n={...v};delete n[sid];return n;});
+    const retry = currentUnconfirmedSend();
+    const attachments = attachmentDrafts.items();
+    if (!retry) {
+      if (!composerText().trim() && !attachments.length) {
+        setActionFeedback("请输入消息或添加附件后再发送");
+        return;
+      }
+      if (!attachmentDrafts.ready()) { setActionFeedback("请等待上传完成，或重试失败的附件"); return; }
+      if (attachments.some(a => a.file.type.startsWith("image/")) && imageNotice() && !imageNotice()?.startsWith("图片未送达")) {
+        setActionFeedback(imageNotice()!); return;
+      }
+    }
+    setSending(true);
+    const SLOW_SEND_HINT = "正在等待服务端确认发送（若正在同步历史会稍候），请勿重复提交…";
+    const slowTimer = setTimeout(() => {
+      if (sending()) setActionFeedback(SLOW_SEND_HINT);
+    }, 3000);
+    try {
+      if (!s) {
+        await createDefaultSession();
+        if (composerText().trim() || attachmentDrafts.items().length) {
+          setActionFeedback("已创建新会话，消息尚未发出，请再次点击发送");
+        }
+        return;
+      }
+      const sid = s.session_id;
+      const deviceId = client.initResult?.device.id;
+      if (!deviceId) return;
+      const draft = retry?.draft ?? composerDrafts.capture(sid, attachments.map(a => a.key));
+      // Retry the same request body: expected_seq is part of the server's dedupe hash.
+      const attempt: PendingSend = retry ?? {
+        draft, deviceId, commandId: randomUuid(),
+        params: { session_id: sid, expected_seq: s.lastSeq, text: draft.text,
+          attachments: attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []), delivery: delivery() },
+      };
+      const remember = (pending: boolean) => setUnconfirmedSends(old => {
+        const next = new Map(old);
+        if (pending) next.set(sid, attempt);
+        else next.delete(sid);
+        return next;
+      });
+      setActionFeedback("");
+      setSendingSince(v => ({ ...v, [sid]: Date.now() }));
+      try {
+        await sendComposerDraft(client, attempt.params, () => composerDrafts.confirm(draft, attachmentDrafts.remove), attempt.commandId);
+        remember(false);
+        setActionFeedback(prev => prev === SLOW_SEND_HINT || prev === blockedSendMessage("sending") ? "" : prev);
+      } catch (err) {
+        setSendingSince(v => { const n = { ...v }; delete n[sid]; return n; });
+        if (err instanceof RpcUnconfirmedError || (retry && !(err instanceof RpcError))) {
+          remember(true);
+          setActionFeedback(unconfirmedHint);
+        } else {
+          remember(false);
+          if (!(err instanceof RpcError && err.isCapabilityUnsupported)) {
+            dispatch({ type: "notice.push", message: err instanceof RpcError ? `${err.method}: ${err.message}` : String(err) });
+          }
+          setActionFeedback(retry ? "无法确认上一条消息，请查看错误提示" : "发送失败，请查看错误提示后重试");
+        }
+      }
+    } finally {
+      clearTimeout(slowTimer);
+      setSending(false);
+    }
   };
 
   const handleStopRun = async () => {
@@ -789,9 +873,9 @@ export function App() {
   });
 
   const activeSubagents = createMemo(() => {
-    const s = activeSession();
-    if (!s) return [] as SubagentItem[];
-    return mergeSubagentItems(subagentsBySession()[s.session_id] ?? [], s.events, !s.activeRunId);
+    const sid = activeSessionId();
+    if (!sid) return [] as SubagentItem[];
+    return mergeSubagentItems(subagentsBySession()[sid] ?? [], activeEvents(), !activeRunId());
   });
 
   const subagentGroups = createMemo(() => splitSubagents(activeSubagents()));
@@ -982,7 +1066,7 @@ export function App() {
     } finally { setReverting(false); }
   };
 
-  const canUndoRevert = createMemo(() => { const s = activeSession(); return !!s && !s.archived && !s.activeRunId && undoableRevert(s.events); });
+  const canUndoRevert = createMemo(() => !!activeSessionId() && !activeArchived() && !activeRunId() && undoableRevert(activeEvents()));
   const handleUndoRevert = async () => {
     const s=activeSession();if(!s)return;
     setReverting(true);
@@ -1197,7 +1281,22 @@ export function App() {
     try {const res=await safeRpc(()=>client.mutate<{seq:string}>("session.update",{session_id:s.session_id,expected_seq:sessionRevisions.next(s.session_id,s.lastSeq),patch}));
     if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);if (!Object.hasOwn(patch, "ultra")) setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setUsageRefreshPending(true);setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
   };
-  const waitingSince=()=>{const s=activeSession();if(!s)return null;const started=s.events.filter(e=>e.type==="run.started"&&e.run_id===s.activeRunId).at(-1);const optimistic=sendingSince()[s.session_id];const ended=s.events.filter(e=>e.type==="run.finished").at(-1)?.at_ms??0;return started?.at_ms??(optimistic && optimistic>ended?optimistic:null);};
+  const waitingSince = createMemo(() => {
+    const sid = activeSessionId();
+    if (!sid) return null;
+    const evs = activeEvents();
+    const rid = activeRunId();
+    let startedAt: number | undefined;
+    let endedAt = 0;
+    for (let i = evs.length - 1; i >= 0; i--) {
+      const e = evs[i];
+      if (startedAt === undefined && rid && e.type === "run.started" && e.run_id === rid) startedAt = e.at_ms;
+      if (endedAt === 0 && e.type === "run.finished") endedAt = e.at_ms ?? 0;
+      if ((startedAt !== undefined || !rid) && endedAt !== 0) break;
+    }
+    const optimistic = sendingSince()[sid];
+    return startedAt ?? (optimistic && optimistic > endedAt ? optimistic : null);
+  });
 
   const isUnsupported = (method: string) =>
     isMethodUnsupported(
@@ -1290,23 +1389,36 @@ export function App() {
     }
   };
 
-  const waiting = createMemo(() => {
+  const waitingMeta = createMemo(() => {
     const since = waitingSince();
     if (!since) return null;
-    const s = activeSession();
-    const phase = liveBlockList().length > 0 ? null : runPhaseLabel(s?.events ?? [], s?.activeRunId ?? null);
+    const evs = activeEvents();
+    const rid = activeRunId();
+    const phase = liveBlockList().length > 0 ? null : runPhaseLabel(evs, rid);
+    const act = runActivity(evs, rid, runningSubagents());
+    return { since, phase, activity: act.activity, lastOutputAtMs: act.lastOutputAtMs };
+  });
+
+  const waiting = createMemo(() => {
+    const meta = waitingMeta();
+    if (!meta) return null;
     const now = nowMs();
-    const act = runActivity(s?.events ?? [], s?.activeRunId ?? null, runningSubagents());
     return {
-      seconds: Math.max(0, Math.floor((now - since) / 1000)),
-      phase,
-      activity: act.activity,
-      lastOutputSeconds: act.lastOutputAtMs === null ? null : Math.max(0, Math.floor((now - act.lastOutputAtMs) / 1000)),
+      seconds: Math.max(0, Math.floor((now - meta.since) / 1000)),
+      phase: meta.phase,
+      activity: meta.activity,
+      lastOutputSeconds: meta.lastOutputAtMs === null ? null : Math.max(0, Math.floor((now - meta.lastOutputAtMs) / 1000)),
     };
   });
 
   const statusLine = () => {
     if (actionFeedback()) return zhOnly(actionFeedback());
+    if (sending()) return "正在发送消息，等待服务端确认…";
+    if (!ready()) {
+      return state().connection.status === "connecting"
+        ? "正在连接服务，连接就绪前无法发送"
+        : "连接已断开，正在自动重连，重连前无法发送";
+    }
     const parts = [running() ? "回合运行中" : "没有运行中的回合", pendingPermissions().length > 0 ? `${pendingPermissions().length} 个待审批权限` : "无待审批权限"];
     return parts.join(" · ");
   };
@@ -1707,6 +1819,10 @@ export function App() {
                     onText={setComposerText}
                     onSubmit={handleSendTurn}
                     onFocus={() => warmDecision()}
+                    sending={sending()}
+                    retrySend={!!currentUnconfirmedSend()}
+                    disconnected={!ready()}
+                    onBlockedSend={(reason) => setActionFeedback(blockedSendMessage(reason))}
                     sendUnsupported={!ready() || isUnsupported("turn.send")}
                     running={running()}
                     delivery={delivery()}

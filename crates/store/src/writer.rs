@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness_types::{
     BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, JobId,
@@ -252,6 +253,10 @@ fn run_write_tx(
     Ok(())
 }
 
+const PERIODIC_CHECKPOINT_WRITES: u64 = 256;
+const PERIODIC_TRUNCATE_WAL_BYTES: u64 = 2 * 1024 * 1024;
+const CHECKPOINT_IDLE: Duration = Duration::from_millis(250);
+
 fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
     let (busy, _, _): (i64, i64, i64) =
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
@@ -264,6 +269,47 @@ fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
         )));
     }
     Ok(())
+}
+
+/// Wait for a quiet period before using the separate connection for best-effort truncation.
+fn run_periodic_checkpoint(
+    conn: Connection,
+    wal_path: &Path,
+    activity: Receiver<()>,
+    committed: &AtomicU64,
+) {
+    let mut last_checked = 0;
+    while activity.recv().is_ok() {
+        loop {
+            match activity.recv_timeout(CHECKPOINT_IDLE) {
+                Ok(()) => continue,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let count = committed.load(Ordering::Relaxed);
+            if count.wrapping_sub(last_checked) < PERIODIC_CHECKPOINT_WRITES {
+                break;
+            }
+            let wal_bytes = fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
+            if wal_bytes >= PERIODIC_TRUNCATE_WAL_BYTES {
+                // A reader can pin the WAL across the threshold. Retry after
+                // another quiet interval, even if no further commits arrive.
+                // Touch the schema here, not during startup while other clients can be writing.
+                let result = conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                    .map_err(StoreError::from)
+                    .and_then(|_| checkpoint_truncate(&conn));
+                if let Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _))) = result {
+                    if err.code == rusqlite::ErrorCode::DatabaseBusy
+                        || err.code == rusqlite::ErrorCode::DatabaseLocked
+                    {
+                        continue;
+                    }
+                }
+            }
+            last_checked = count;
+            break;
+        }
+    }
 }
 
 struct ReadPool {
@@ -372,6 +418,7 @@ impl Store {
         cleanup_stale_tmp_files(&blobs_dir);
 
         let db_path = config.root_dir.join("database.sqlite");
+        let wal_path = config.root_dir.join("database.sqlite-wal");
         let mut write_conn = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -390,16 +437,38 @@ impl Store {
         let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
         let (tx, rx) = sync_channel::<StoreCommand>(config.queue_capacity);
         let config_for_thread = config.clone();
+        let (checkpoint_tx, checkpoint_rx) = sync_channel(1);
+        let committed = Arc::new(AtomicU64::new(0));
+        let checkpoint_committed = committed.clone();
+        let checkpoint_handle = thread::Builder::new()
+            .name("harness-store-checkpoint".to_owned())
+            .spawn(move || {
+                // Do not create a database here, or wait for locks held by a writer or reader.
+                let Ok(conn) = Connection::open_with_flags(
+                    &db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) else { return };
+                if conn.busy_timeout(Duration::ZERO).is_ok() {
+                    run_periodic_checkpoint(conn, &wal_path, checkpoint_rx, &checkpoint_committed);
+                }
+            })?;
 
         let handle = thread::Builder::new()
             .name("harness-store-writer".to_owned())
             .spawn(move || {
                 let mut conn = write_conn;
+                let mut checkpoint_worker = Some((checkpoint_tx, checkpoint_handle));
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         StoreCommand::WriteTx { op, ack } => {
                             let res = run_write_tx(&mut conn, &config_for_thread, op);
+                            let committed_ok = res.is_ok();
                             let _ = ack.send(res);
+                            if committed_ok {
+                                committed.fetch_add(1, Ordering::Relaxed);
+                                if let Some((wake, _)) = &checkpoint_worker {
+                                    let _ = wake.try_send(());
+                                }
+                            }
                         }
                         StoreCommand::Flush { ack } => {
                             let res = conn
@@ -425,6 +494,10 @@ impl Store {
                                         extra_acks.push(ack);
                                     }
                                 }
+                            }
+                            if let Some((wake, worker)) = checkpoint_worker.take() {
+                                drop(wake);
+                                let _ = worker.join();
                             }
                             let res = checkpoint_truncate(&conn);
                             let _ = ack.send(res);

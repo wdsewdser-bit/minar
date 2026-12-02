@@ -6,9 +6,10 @@ import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
-import { formatTurnUsage, hasDurableParts, inputDeliveryByMessage, isWindowSwitch, layoutTurnEvents, orderMessagesByRun, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
+import { formatTurnUsage, getSessionTimelineProjection, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
+import { createTurnAuxScanner } from "./stateCore.ts";
 import { zhOnly } from "./prefs.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSummary } from "./types.ts";
@@ -52,58 +53,90 @@ export function hasVisibleContent(m: TimelineMessage): boolean {
 }
 
 /** 消息时间线：按 message_id 渲染，流式更新不重建已有节点 / Timeline keyed by message_id. */
+const EMPTY_EVENTS: DurableEvent[] = [];
+const EMPTY_MESSAGES: TimelineMessage[] = [];
+
 export function MessageList(props: MessageListProps) {
-  const messages = createMemo(() => {
-    const events = props.session?.events ?? [];
-    return orderMessagesByRun(props.session?.messages ?? [], events, runIdsByUserTurn(events));
-  });
+  const events = createMemo(() => props.session?.events ?? EMPTY_EVENTS);
+  const rawMessages = createMemo(() => props.session?.messages ?? EMPTY_MESSAGES);
+  const activeRunId = createMemo(() => props.session?.activeRunId ?? null);
+  const pinnedItems = createMemo(() => props.session?.pinnedItems);
+  const projection = createMemo(() => getSessionTimelineProjection(events()));
+  const inputRunIds = createMemo(() => projection().runIdsByUserTurn);
+  const messages = createMemo(() => orderMessagesByRun(rawMessages(), events(), inputRunIds()));
   // Live, durable and legacy-final cards can use different layouts but share a fold viewport.
   const thinkingScroll = new Map<string, number>();
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));
-  const turns = createMemo(() => layoutTurnEvents(props.session?.events ?? [], props.session?.activeRunId));
+  const turns = createMemo(() => {
+    const p = projection();
+    const rid = activeRunId();
+    return {
+      byOwner: p.byOwner,
+      byAnchor: p.byAnchor,
+      runOwners: p.runOwners,
+      firstPartAnchor: p.firstPartAnchor,
+      runningAnchor: rid ? p.runningAnchorByRun.get(rid) : undefined,
+    };
+  });
   /** 助手和工具消息归属的回合输入 / Turn input owning each assistant or tool message. */
   const owners = createMemo(() => {
     const map = new Map<string, string>();
+    const runOwners = turns().runOwners;
+    const idMap = byId();
     let owner = "";
     for (const m of messages()) {
       if (isTurnInput(m)) owner = m.message_id;
       else {
-        const input = (m.run_id ? turns().runOwners.get(m.run_id) : undefined) ?? owner;
-        if (input && byId().has(input)) map.set(m.message_id, input);
+        const input = (m.run_id ? runOwners.get(m.run_id) : undefined) ?? owner;
+        if (input && idMap.has(input)) map.set(m.message_id, input);
       }
     }
     return map;
   });
   /** 有持久分块的回合：正文由分块按 seq 穿插渲染，聚合消息只留页脚 / Turns rendered from durable parts. */
-  const partTurns = createMemo(() => {
-    const set = new Set<string>();
-    for (const [id, evs] of turns().byOwner) if (hasDurableParts(evs)) set.add(id);
-    return set;
-  });
+  const partTurns = createMemo(() => projection().partTurns);
   const footers = createMemo(() => {
     const map = new Map<string, string>();
-    for (const m of messages()) { const o = owners().get(m.message_id); if (o && partTurns().has(o) && m.role === "assistant") map.set(o, m.message_id); }
+    const ownerMap = owners();
+    const pTurns = partTurns();
+    for (const m of messages()) { const o = ownerMap.get(m.message_id); if (o && pTurns.has(o) && m.role === "assistant") map.set(o, m.message_id); }
     return new Set(map.values());
   });
-  const partMessageIds = createMemo(() => new Set((props.session?.events ?? []).filter((e) => e.type === "message.part").map((e) => String(e.data.message_id ?? ""))));
-  const ids = createMemo(() => messages().filter((m) => {
-    const o = owners().get(m.message_id);
-    if (o && partTurns().has(o)) return footers().has(m.message_id);
-    return hasVisibleContent(m);
-  }).map((m) => m.message_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
-  const live = createMemo(() => new Map(props.live.filter((b) => !partMessageIds().has(b.message_id)).map((b) => [b.message_id, b])));
-  const inputDelivery = createMemo(() => inputDeliveryByMessage(props.session?.events ?? []));
-  const lastInput = createMemo(() => [...messages()].reverse().find(m => isTurnInput(m) && !inputDelivery().has(m.message_id))?.message_id);
-  const userTurn = createMemo(() => {
-    const turns = new Map<string, number>();
-    let n = 0;
-    for (const m of messages()) if (m.role === "user") turns.set(m.message_id, ++n);
-    return turns;
+  const partMessageIds = createMemo(() => projection().partMessageIds);
+  const ids = createMemo(() => {
+    const ownerMap = owners();
+    const pTurns = partTurns();
+    const footerSet = footers();
+    return messages().filter((m) => {
+      const o = ownerMap.get(m.message_id);
+      if (o && pTurns.has(o)) return footerSet.has(m.message_id);
+      return hasVisibleContent(m);
+    }).map((m) => m.message_id);
+  }, [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
+  const live = createMemo(() => {
+    const partIds = partMessageIds();
+    return new Map(props.live.filter((b) => !partIds.has(b.message_id)).map((b) => [b.message_id, b]));
   });
-  const pinned = createMemo(() => new Set((props.session?.pinnedItems ?? []).filter((p) => p.target_kind === "message").map((p) => p.target_id)));
-  const turnUsages = createMemo(() => turnUsageByRun(props.session?.events ?? []));
-  const turnQuotas = createMemo(() => props.showTurnQuota === false ? new Map<string, string[]>() : turnQuotaByRun(props.session?.events ?? [], props.turnQuotaReadings));
-  const inputRunIds = createMemo(() => runIdsByUserTurn(props.session?.events ?? []));
+  const inputDelivery = createMemo(() => projection().inputDelivery);
+  const lastInput = createMemo(() => {
+    const list = messages();
+    const delivery = inputDelivery();
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (isTurnInput(m) && !delivery.has(m.message_id)) return m.message_id;
+    }
+    return undefined;
+  });
+  const userTurn = createMemo(() => {
+    const turnsMap = new Map<string, number>();
+    let n = 0;
+    for (const m of messages()) if (m.role === "user") turnsMap.set(m.message_id, ++n);
+    return turnsMap;
+  });
+  const pinned = createMemo(() => new Set((pinnedItems() ?? []).filter((p) => p.target_kind === "message").map((p) => p.target_id)));
+  const turnUsages = createMemo(() => projection().turnUsages);
+  const turnQuotas = createMemo(() => props.showTurnQuota === false ? new Map<string, string[]>() : turnQuotaByRun(events(), props.turnQuotaReadings));
+  const notices = createMemo(() => backendNotices(events()));
   const lastAssistantByRun = createMemo(() => {
     const map = new Map<string, string>();
     for (const id of ids()) {
@@ -122,7 +155,7 @@ export function MessageList(props: MessageListProps) {
           <button type="button" class="btn-primary" onClick={props.onConfigure}>去配置供应商</button>
         </div>
       </Show>
-      <For each={backendNotices(props.session?.events ?? [])}>
+      <For each={notices()}>
         {(message) => (
           <div class="inline-alert" role="alert">
             <Icon name="alert" size={15} />
@@ -178,7 +211,7 @@ export function MessageList(props: MessageListProps) {
                   </Show>
                   <Show when={isTurnInput(msg())}>
                     <TurnBody
-                      events={turns().byAnchor.get(id) ?? []}
+                      events={turns().byAnchor.get(id) ?? EMPTY_EVENTS}
                       thinkingScroll={thinkingScroll}
                       thinkingFoldId={(messageId) => {
                         const first = turns().firstPartAnchor.get(messageId);
@@ -374,8 +407,12 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
     setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id));
   });
-  const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
-  const parts = createMemo(() => hasDurableParts(props.events));
+  const events = createMemo(() => props.events);
+  const scanTurnAux = createTurnAuxScanner(PRE_TYPES);
+  const turnAux = createMemo(() => scanTurnAux(events()));
+  const pre = createMemo(() => turnAux().pre);
+  const parts = createMemo(() => turnAux().parts);
+  const callData = createMemo(() => turnAux().callData);
   const liveFoldParts = new Map<string, string>();
   const liveGroupKeys = new Map<string, string>();
   const seenOutside = new Set<string>();
@@ -393,11 +430,12 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
   const childFoldId = (seg: GroupChildSegment, allKeys?: Set<string>) =>
     seg.kind === "tool" ? "tool:" + seg.callId : reasoningKeyFor(seg.messageId, seg.key, allKeys);
   const flow = createMemo(() => {
-    if (!parts()) return new Map();
+    if (!parts()) return new Map<string, FlowSegment>();
     for (const fid of seenOutside) {
       if (isFoldOpen(fid)) pinnedOutside.add(fid);
     }
-    const base = turnFlow(props.events, { liveTail: props.running });
+    const evs = events();
+    const base = turnFlow(evs, { liveTail: props.running });
     const allKeys = new Set<string>();
     for (const seg of base) {
       if (seg.kind === "group") {
@@ -411,7 +449,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
         reasoningKeyFor(seg.messageId, seg.key, allKeys);
       }
     }
-    const segments = turnFlow(props.events, {
+    const segments = pinnedOutside.size === 0 ? base : turnFlow(evs, {
       liveTail: props.running,
       isPinnedOutside: (seg) => pinnedOutside.has(childFoldId(seg, allKeys)),
     });
@@ -439,64 +477,59 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
   const flowKeys = createMemo(() => [...flow().keys()], [], {
     equals: (a, b) => a.length === b.length && a.every((id, i) => id === b[i]),
   });
-  const callData = createMemo(() => {
-    const byCall = new Map<string, DurableEvent[]>();
-    for (const e of props.events) {
-      const id = e.data?.call_id;
-      if (typeof id === "string" && (e.type === "tool.state" || e.type.startsWith("subagent."))) (byCall.get(id) ?? byCall.set(id, []).get(id)!).push(e);
-    }
-    return byCall;
-  });
-  const rest = createMemo(() => props.events.filter((e) => !PRE_TYPES(e.type)));
+  const rest = createMemo(() => events().filter((e) => !PRE_TYPES(e.type)));
   return (
     <>
       <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
       <Show when={parts()} fallback={<>
-        <For each={props.events.filter(isWindowSwitch)}>{(e) => <WindowSwitchCard detail={windowSwitchDetail(e, props.events)} />}</For>
+        <For each={events().filter(isWindowSwitch)}>{(e) => <WindowSwitchCard detail={windowSwitchDetail(e, events())} />}</For>
         <ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />
       </>}>
         <article class="msg msg-assistant turn-flow">
-          <div class="msg-meta"><span class="role">助手</span><MessageTime at={rest().find((e) => e.at_ms)?.at_ms} /><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
+          <div class="msg-meta"><span class="role">助手</span><MessageTime at={turnAux().firstAt} /><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
           <For each={flowKeys()}>
-            {(id) => <Show when={flow().get(id)}>{(seg) => (
-              <Switch fallback={<div class="msg-body"><Markdown text={(seg() as { text: string }).text} /></div>}>
-                <Match when={seg().kind === "tool"}>
-                  <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle)} now={now()} /></div>}</Show>
-                </Match>
-                <Match when={seg().kind === "report"}>
-                  <ReportLine text={(seg() as { text: string }).text} images={(seg() as { images?: unknown[] }).images} />
-                </Match>
-                <Match when={seg().kind === "group"}>
-                  <ToolGroup
-                    foldId={id}
-                    items={(seg() as { items: GroupChildSegment[] }).items}
-                    callData={callData()}
-                    idle={!!props.idle}
-                    now={now()}
-                    running={props.running}
-                    isLast={id === flowKeys().at(-1)}
-                    thinkingScroll={props.thinkingScroll}
-                    layoutOrder={flowKeys()}
-                    reasoningFoldId={(item) => {
-                      if (!item.messageId) return "part:" + item.key;
-                      const fold = props.thinkingFoldId(item.messageId);
-                      const livePart = liveFoldParts.get(item.messageId);
-                      if (livePart === undefined) {
-                        liveFoldParts.set(item.messageId, item.key);
-                        return fold;
-                      }
-                      return livePart === item.key ? fold : fold + ":" + item.key;
-                    }}
-                  />
-                </Match>
-                <Match when={seg().kind === "window"}>
-                  <WindowSwitchCard detail={(seg() as { detail: string }).detail} />
-                </Match>
-                <Match when={seg().kind === "reasoning"}>
-                  <Thinking reasoning={(seg() as { text: string }).text} live={props.running && id === flowKeys().at(-1)} foldId={id} scrollPositions={props.thinkingScroll} layoutOrder={flowKeys()} />
-                </Match>
-              </Switch>
-            )}</Show>}
+            {(id) => {
+              const seg = createMemo(() => flow().get(id));
+              return <Show when={seg()}>{(s) => (
+                <Switch fallback={<div class="msg-body"><Markdown text={(s() as { text: string }).text} /></div>}>
+                  <Match when={s().kind === "tool"}>
+                    <Show when={toolActivity(callData().get((s() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle)} now={now()} /></div>}</Show>
+                  </Match>
+                  <Match when={s().kind === "report"}>
+                    <ReportLine text={(s() as { text: string }).text} images={(s() as { images?: unknown[] }).images} />
+                  </Match>
+                  <Match when={s().kind === "group"}>
+                    <ToolGroup
+                      foldId={id}
+                      items={(s() as { items: GroupChildSegment[] }).items}
+                      callData={callData()}
+                      idle={!!props.idle}
+                      now={now()}
+                      running={props.running}
+                      isLast={id === flowKeys().at(-1)}
+                      thinkingScroll={props.thinkingScroll}
+                      layoutOrder={flowKeys()}
+                      reasoningFoldId={(item) => {
+                        if (!item.messageId) return "part:" + item.key;
+                        const fold = props.thinkingFoldId(item.messageId);
+                        const livePart = liveFoldParts.get(item.messageId);
+                        if (livePart === undefined) {
+                          liveFoldParts.set(item.messageId, item.key);
+                          return fold;
+                        }
+                        return livePart === item.key ? fold : fold + ":" + item.key;
+                      }}
+                    />
+                  </Match>
+                  <Match when={s().kind === "window"}>
+                    <WindowSwitchCard detail={(s() as { detail: string }).detail} />
+                  </Match>
+                  <Match when={s().kind === "reasoning"}>
+                    <Thinking reasoning={(s() as { text: string }).text} live={props.running && id === flowKeys().at(-1)} foldId={id} scrollPositions={props.thinkingScroll} layoutOrder={flowKeys()} />
+                  </Match>
+                </Switch>
+              )}</Show>;
+            }}
           </For>
         </article>
       </Show>

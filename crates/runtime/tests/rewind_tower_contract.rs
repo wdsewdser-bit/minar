@@ -327,6 +327,37 @@ fn init_store_and_session(
 }
 
 #[test]
+fn rebuild_preserves_failed_preflight_on_sealed_checkpoint() {
+    use harness_runtime::rewind::{persist_turn_commit, StoreTurnCommitRequest};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("preflight-rebuild");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("preflight-ws"));
+    let online = persist_turn_commit(&store, &mut StoreTurnCommitRequest {
+        session_id: sid.clone(),
+        run_id: harness_types::RunId::new("pf-run"),
+        messages: vec![],
+        prior_window_messages: vec![],
+        extracted_notes: vec![],
+        checkpoint_id: harness_types::CheckpointId::new("pf-checkpoint"),
+        is_tx_start: true,
+        has_applied_writes: true,
+        preflight_status: Some(PreflightCompileStatus::Failed),
+        mark_tx_start_checkpoint_id: None,
+        last_cache_activity_ms: None,
+        last_canonical_input_usage: None,
+        tower_state: Default::default(),
+        context_hash: String::new(),
+        at_ms: 100,
+    }).unwrap();
+    let rebuilt = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    let restored = rebuilt.checkpoints.iter().find(|cp| cp.checkpoint_id == online.checkpoint.checkpoint_id).unwrap();
+    assert_eq!(online.checkpoint.preflight_status, Some(PreflightCompileStatus::Failed));
+    assert_eq!(restored.preflight_status, online.checkpoint.preflight_status);
+}
+
+#[test]
 fn part_compaction_rewind_rebuild_matches_every_original_cut() {
     use harness_runtime::rewind::reconstruct_session_context_up_to;
     use harness_store::part_compaction::{compact_run, gseq_at_seq};

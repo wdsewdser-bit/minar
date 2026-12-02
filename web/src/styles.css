@@ -499,6 +499,9 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .send-btn {
   width: 32px; height: 32px; border-radius: 50%; background: var(--text); color: var(--bg); display: grid; place-items: center; flex: none;
 }
+.send-btn.is-sending {
+  width: auto; padding: 0 12px; border-radius: 999px; display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); white-space: nowrap;
+}
 .send-btn:hover:not(:disabled) { filter: brightness(0.9); }
 .send-btn:disabled { background: var(--line-strong); opacity: 1; color: var(--mute); }
 .stop-btn {

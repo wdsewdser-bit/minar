@@ -296,6 +296,7 @@ export interface RpcClientOptions {
   clientInstanceId?: string;
   reconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
+  requestTimeoutMs?: number;
   onStatusChange?: (status: "disconnected" | "connecting" | "connected" | "error", detail?: string) => void;
   onInitialized?: (init: InitializeResult) => void;
   onReconnect?: () => Promise<void>;
@@ -324,6 +325,19 @@ export async function probeAuthSession(baseUrl = ""): Promise<AuthProbeResult> {
     return "unknown";
   }
 }
+
+/** The request was queued on the socket, but no reply confirmed the result. */
+export class RpcUnconfirmedError extends Error {
+  readonly method: string;
+
+  constructor(method: string, detail: string) {
+    super(detail);
+    this.name = "RpcUnconfirmedError";
+    this.method = method;
+  }
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 interface PendingRequest {
   method: string;
@@ -503,7 +517,7 @@ export class HarnessRpcClient {
         this.timelineSync?.reject(new Error("WebSocket closed during subscription"));
         this.initResult = null;
         for (const [, p] of this.pending) {
-          p.reject(new Error(`WebSocket closed (${ev?.code ?? 1006})`));
+          p.reject(new RpcUnconfirmedError(p.method, `WebSocket closed (${ev?.code ?? 1006})`));
         }
         this.pending.clear();
         this.ws = null;
@@ -546,7 +560,7 @@ export class HarnessRpcClient {
     this.discardPartialBaseline();
     this.subscribePhase = "idle";
     this.timelineSync?.reject(new Error("Connection disconnected"));
-    for (const [, pending] of this.pending) pending.reject(new Error("Connection disconnected"));
+    for (const pending of this.pending.values()) pending.reject(new RpcUnconfirmedError(pending.method, "Connection disconnected"));
     this.pending.clear();
     this.inFlightMutations.clear();
     this.liveBases.clear();
@@ -786,15 +800,20 @@ export class HarnessRpcClient {
       params,
     });
     return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new RpcUnconfirmedError(method, `${method}: request deadline exceeded`));
+      }, this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
       this.pending.set(id, {
         method,
-        resolve: resolve as (v: unknown) => void,
-        reject,
+        resolve: value => { clearTimeout(timer); resolve(value as T); },
+        reject: err => { clearTimeout(timer); reject(err); },
       });
       try {
         this.ws!.send(payload);
       } catch (err) {
         this.pending.delete(id);
+        clearTimeout(timer);
         reject(err);
       }
     });
@@ -1238,18 +1257,21 @@ export async function readArchivedSession(client: HarnessRpcClient, id: string, 
   }
 }
 
+export interface ComposerSendParams {
+  session_id: string;
+  expected_seq: string;
+  text: string;
+  attachments?: string[];
+  delivery: "queue" | "steer";
+  tier_override?: import("./types.ts").Tier;
+  model_override?: string;
+}
+
 export async function sendComposerDraft(
   client: HarnessRpcClient,
-  params: {
-    session_id: string;
-    expected_seq: string;
-    text: string;
-    attachments?: string[];
-    delivery: "queue" | "steer";
-    tier_override?: import("./types.ts").Tier;
-    model_override?: string;
-  },
+  params: ComposerSendParams,
   onClear: () => void,
+  commandId = randomUuid(),
 ): Promise<boolean> {
   const trimmed = params.text.trim();
   if (!trimmed && !params.attachments?.length) return false;
@@ -1261,7 +1283,7 @@ export async function sendComposerDraft(
     delivery: params.delivery,
     ...(params.tier_override ? {tier_override:params.tier_override} : {}),
     ...(params.model_override ? {model_override:params.model_override} : {}),
-  });
+  }, { dedupeKey: `turn.send:${commandId}`, commandId });
   onClear();
   return true;
 }
