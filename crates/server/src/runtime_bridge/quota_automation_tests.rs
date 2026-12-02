@@ -301,3 +301,70 @@ async fn settings_are_enabled_by_default_and_patch_persisted() {
     );
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeper_quota_wake_only_for_subscription_waits_and_expires() {
+    let (f, sid, _, reset, _) = fixture().await;
+    let reg = &f.service.registry;
+    assert_eq!(reg.keeper_quota_wake_for(PROVIDER, &sid), None);
+    let s = sid.clone();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO quota_wait(session_id,account,provider_id,model_id,reset_at_ms,rejected) VALUES (?1,'claude:x',?2,?3,?4,0)",
+            (&s, PROVIDER, MODEL, reset))?;
+        Ok(())
+    }).unwrap();
+    let wake = reg.keeper_quota_wake_for(PROVIDER, &sid).unwrap() as i64;
+    let expected = (reset + RESUME_SAFETY_MS - auth::now_ms()) / 1000;
+    assert!((expected - 2..=expected + 2).contains(&wake), "{wake} vs {expected}");
+    // Metered API providers keep their behaviour.
+    assert_eq!(reg.keeper_quota_wake_for("test", &sid), None);
+    // A wait long overdue no longer exempts the keeper.
+    let s = sid.clone();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("UPDATE quota_wait SET reset_at_ms=?2 WHERE session_id=?1", (&s, auth::now_ms() - 3_600_000))?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(reg.keeper_quota_wake_for(PROVIDER, &sid), None);
+}
+
+/// The 90% wrap-up notice must not wait for a long turn to finish: quota_deliver_due wakes the
+/// worker urgently, which steers the notice in at the next step boundary and delivers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
+    use crate::runtime_bridge::job_notifications::notification_policy;
+    let (f, _, _, reset, _) = fixture().await;
+    let sid = f.create();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("a"), name:"read".into(), input:json!({"path":"missing-a"}) }],
+        vec![ModelEvent::ToolCall { call_id: CallId::new("b"), name:"read".into(), input:json!({"path":"missing-b"}) }],
+        vec![ModelEvent::TextDelta { text:"long turn done".into() }],
+    ]);
+    f.service.turn_send(&f.admin, command("long", json!({"session_id":sid,"skip_prefetch":true,
+        "content":[{"type":"text","text":"long work"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.model.started_requests.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let payload = json!({"job_id":"quota.wrap:t","job_kind":"quota.wrap","status":"ready","summary":"QUOTA wrap up",
+        "quota_account":"claude:sdk","provider_id":PROVIDER,"model_id":MODEL,"reset_at_ms":reset}).to_string();
+    let s2 = sid.clone();
+    f.service.store.write_with(move |tx,_| { harness_store::enqueue_job_notification_in_tx(tx,"wrap-1",&s2,"quota.wrap",&payload,auth::now_ms())?; Ok(()) }).unwrap();
+    f.service.quota_deliver_due(auth::now_ms()).unwrap();
+    let drive = async { loop { gate.notify_waiters(); tokio::time::sleep(Duration::from_millis(5)).await; } };
+    let verify = async {
+        let runs = finished(&f, &sid, 2).await;
+        assert_eq!(runs[0]["reason"], "user_steered", "{runs:?}");
+        assert_eq!(runs[1]["status"], "succeeded", "{runs:?}");
+        // The long turn's later steps never ran.
+        assert!(f.model.scripts.lock().unwrap().len() >= 2);
+        let delivered: Option<i64> = f.service.store.read_with(|c| Ok(c.query_row(
+            "SELECT delivered_at FROM job_notification WHERE id='wrap-1'", [], |r| r.get(0))?)).unwrap();
+        assert!(delivered.is_some());
+        assert_eq!(notices(&f, &sid, "quota.wrap")[0]["requested_delivery"], "steer");
+    };
+    tokio::select! { _ = drive => unreachable!(), _ = verify => {} }
+    assert_eq!(notification_policy("quota.wrap"), Some(harness_runtime::InputPolicy::Steer));
+    assert_eq!(notification_policy("job.bridge"), None);
+    assert_eq!(notification_policy("quota.resume"), None);
+}

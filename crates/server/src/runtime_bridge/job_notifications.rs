@@ -26,6 +26,8 @@ impl RuntimeService {
 /// Dropping the session stops delivery; uncommitted rows survive shutdown/restart.
 pub(super) struct NotificationWorker {
     task: tokio::task::JoinHandle<()>,
+    urgent_task: tokio::task::JoinHandle<()>,
+    urgent: mpsc::Sender<()>,
     #[cfg(test)]
     rounds: tokio::sync::watch::Receiver<u64>,
 }
@@ -33,6 +35,83 @@ pub(super) struct NotificationWorker {
 impl Drop for NotificationWorker {
     fn drop(&mut self) {
         self.task.abort();
+        self.urgent_task.abort();
+    }
+}
+
+/// Shared delivery state of one session's notification worker.
+struct Drain {
+    store: Store,
+    dispatcher: Dispatcher,
+    registry: Arc<ProviderRegistry>,
+    submissions: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    update_gate: Arc<tokio::sync::Mutex<()>>,
+    rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
+    max_wakes: u64,
+    sid: String,
+    handle: SessionActorHandle,
+    features: Arc<Mutex<HarnessFeatures>>,
+    /// Notification IDs admitted by either loop and not yet settled.
+    inflight: Mutex<BTreeSet<String>>,
+}
+
+impl Drain {
+    /// urgent_only: only steer-delivered notices, also while a turn is running.
+    async fn round(&self, urgent_only: bool) -> Result<()> {
+        let (store, sid) = (&self.store, &self.sid);
+        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { return Ok(()); }
+        // Briefly debounce native completions without merging legacy notifications.
+        let mut rows = store.list_undelivered_job_notifications(Some(sid))?;
+        if urgent_only { rows.retain(|row| notification_policy(&row.kind).is_some()); }
+        if rows.iter().any(|row| row.kind == "job.bridge") {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            rows = store.list_undelivered_job_notifications(Some(sid))?;
+        }
+        rows.retain(|row| !serde_json::from_str::<Value>(&row.payload)
+            .is_ok_and(|payload| payload["deferred_until_user"] == true));
+        let mut groups = Vec::new();
+        let mut native = Vec::new();
+        for row in rows {
+            if row.kind == "job.bridge" { native.push(row); } else { groups.push(vec![row]); }
+        }
+        if !native.is_empty() { groups.push(native); }
+        for rows in groups {
+            let gate = self.update_gate.lock().await;
+            if self.rewinding.lock().unwrap().contains(sid) { break; }
+            let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
+            let rows: Vec<_> = {
+                let inflight = self.inflight.lock().unwrap();
+                rows.into_iter().filter(|row| pending_ids.contains(&row.id) && !inflight.contains(&row.id)).collect()
+            };
+            if rows.is_empty() { continue; }
+            if rows[0].kind.starts_with("quota.") {
+                let payload: Value = serde_json::from_str(&rows[0].payload)?;
+                if !quota_automation::route_matches(&self.registry, &payload) { continue; }
+            }
+            let available = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",[sid],|r| r.get::<_,bool>(0))?))?;
+            if !available { break; }
+            let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
+            let Some(request) = accept_notifications(store, &self.dispatcher, &rows, self.max_wakes)? else {
+                continue;
+            };
+            let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+            self.inflight.lock().unwrap().extend(ids.iter().cloned());
+            let kind = rows[0].kind.clone();
+            let submitted = submit_notification(&self.handle, request, &kind, gate).await;
+            let settled = async {
+                let Some(mut outcome) = submitted? else { return Ok(()); };
+                let run_id = outcome.run_id.as_str().to_owned();
+                let features = self.features.lock().expect("features").clone();
+                turns::finalize_turn_outcome(
+                    &self.dispatcher, store, &self.registry, sid, &run_id, &features,
+                    &mut outcome, pending, true, None,
+                )
+            }.await;
+            { let mut inflight = self.inflight.lock().unwrap(); for id in &ids { inflight.remove(id); } }
+            settled?;
+            if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { break; }
+        }
+        Ok(())
     }
 }
 
@@ -40,7 +119,14 @@ impl NotificationWorker {
     /// Wait for cancellation to release the worker's store and actor references.
     pub(super) async fn shutdown(mut self) {
         self.task.abort();
+        self.urgent_task.abort();
         let _ = (&mut self.task).await;
+        let _ = (&mut self.urgent_task).await;
+    }
+
+    /// Deliver steer-policy notices (quota.wrap) now, even while a long turn is running.
+    pub(super) fn wake_urgent(&self) {
+        let _ = self.urgent.try_send(());
     }
 
     pub(super) fn spawn(
@@ -50,70 +136,40 @@ impl NotificationWorker {
         features: Arc<Mutex<HarnessFeatures>>,
         mut wake: mpsc::Receiver<()>,
     ) -> Self {
-        let store = svc.store.clone();
-        let dispatcher = svc.dispatcher.clone();
-        let registry = Arc::clone(&svc.registry);
-        let submissions = Arc::clone(&svc.pending_submissions);
-        let update_gate = Arc::clone(&svc.update_gate);
-        let rewinding = Arc::clone(&svc.rewinding);
-        let max_wakes = std::env::var("HARNESS_MAX_JOB_WAKES_PER_INPUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20);
+        let drain = Arc::new(Drain {
+            store: svc.store.clone(),
+            dispatcher: svc.dispatcher.clone(),
+            registry: Arc::clone(&svc.registry),
+            submissions: Arc::clone(&svc.pending_submissions),
+            update_gate: Arc::clone(&svc.update_gate),
+            rewinding: Arc::clone(&svc.rewinding),
+            max_wakes: std::env::var("HARNESS_MAX_JOB_WAKES_PER_INPUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20),
+            sid,
+            handle,
+            features,
+            inflight: Mutex::new(BTreeSet::new()),
+        });
         #[cfg(test)]
         let (round_tx, rounds) = tokio::sync::watch::channel(0);
+        let main = Arc::clone(&drain);
         let task = tokio::spawn(async move {
             while wake.recv().await.is_some() {
-                let result: Result<()> = async {
-                    if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, &sid))? { return Ok(()); }
-                    // Briefly debounce native completions without merging legacy notifications.
-                    let mut rows = store.list_undelivered_job_notifications(Some(&sid))?;
-                    if rows.iter().any(|row| row.kind == "job.bridge") {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                        rows = store.list_undelivered_job_notifications(Some(&sid))?;
-                    }
-                    rows.retain(|row| !serde_json::from_str::<Value>(&row.payload)
-                        .is_ok_and(|payload| payload["deferred_until_user"] == true));
-                    let mut groups = Vec::new();
-                    let mut native = Vec::new();
-                    for row in rows {
-                        if row.kind == "job.bridge" { native.push(row); } else { groups.push(vec![row]); }
-                    }
-                    if !native.is_empty() { groups.push(native); }
-                    for rows in groups {
-
-                        let gate = update_gate.lock().await;
-                        if rewinding.lock().unwrap().contains(&sid) { break; }
-                        let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(&sid))?.into_iter().map(|row| row.id).collect();
-                        let rows: Vec<_> = rows.into_iter().filter(|row| pending_ids.contains(&row.id)).collect();
-                        if rows.is_empty() { continue; }
-                        if rows[0].kind.starts_with("quota.") {
-                            let payload: Value = serde_json::from_str(&rows[0].payload)?;
-                            if !quota_automation::route_matches(&registry, &payload) { continue; }
-                        }
-                        let available = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",[&sid],|r| r.get::<_,bool>(0))?))?;
-                        if !available { break; }
-                        let pending = turns::PendingSubmission::new(Arc::clone(&submissions), sid.clone());
-                        let Some(request) = accept_notifications(&store, &dispatcher, &rows, max_wakes)? else {
-                            continue;
-                        };
-                        let kind = rows[0].kind.clone();
-                        let Some(mut outcome) = submit_notification(&handle, request, &kind, gate).await? else { continue; };
-                        let run_id = outcome.run_id.as_str().to_owned();
-                        let features = features.lock().expect("features").clone();
-                        turns::finalize_turn_outcome(
-                            &dispatcher, &store, &registry, &sid, &run_id, &features,
-                            &mut outcome, pending, true, None,
-                        )?;
-                        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, &sid))? { break; }
-                    }
-                    Ok(())
-                }.await;
-                if let Err(error) = result {
-                    eprintln!("job notification delivery for {sid} failed: {error}");
+                if let Err(error) = main.round(false).await {
+                    eprintln!("job notification delivery for {} failed: {error}", main.sid);
                 }
                 #[cfg(test)]
                 round_tx.send_modify(|n| *n += 1);
             }
         });
-        Self { task, #[cfg(test)] rounds }
+        let (urgent, mut urgent_rx) = mpsc::channel(1);
+        let urgent_task = tokio::spawn(async move {
+            while urgent_rx.recv().await.is_some() {
+                if let Err(error) = drain.round(true).await {
+                    eprintln!("urgent notification delivery for {} failed: {error}", drain.sid);
+                }
+            }
+        });
+        Self { task, urgent_task, urgent, #[cfg(test)] rounds }
     }
 }
 
@@ -341,51 +397,6 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
 #[cfg(test)]
 mod tests {
     use super::*;
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn quota_wrap_notice_steers_in_at_the_next_step_boundary() {
-    use super::w11_review_tests::Fixture;
-    let f = Fixture::new();
-    let sid = f.create();
-    let gate = Arc::new(tokio::sync::Notify::new());
-    *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
-    f.model.scripts.lock().unwrap().extend([
-        vec![ModelEvent::ToolCall { call_id: CallId::new("a"), name:"read".into(), input:json!({"path":"missing-a"}) }],
-        vec![ModelEvent::ToolCall { call_id: CallId::new("b"), name:"read".into(), input:json!({"path":"missing-b"}) }],
-        vec![ModelEvent::TextDelta { text:"long turn done".into() }],
-        vec![ModelEvent::TextDelta { text:"wrapped up".into() }],
-    ]);
-    let handle = f.service.ensure_session(&sid).unwrap();
-    let first = handle.submit_turn_channel(TurnRequest::new("long work")).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.model.started_requests.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
-    }).await.unwrap();
-    let payload = json!({"job_id":"quota.wrap:t","job_kind":"quota.wrap","status":"ready","summary":"QUOTA wrap up",
-        "quota_account":"claude:x","provider_id":"test","model_id":"one","reset_at_ms":auth::now_ms()+3_600_000}).to_string();
-    let s2 = sid.clone();
-    f.service.store.write_with(move |tx,_| { harness_store::enqueue_job_notification_in_tx(tx,"wrap-1",&s2,"quota.wrap",&payload,auth::now_ms())?; Ok(()) }).unwrap();
-    let row = f.service.store.get_job_notification("wrap-1").unwrap().unwrap();
-    let request = accept_notification(&f.service.store, &f.service.dispatcher, &row).unwrap().unwrap();
-    let h2 = handle.clone();
-    let wrap = tokio::spawn(async move { submit_notification(&h2, request, "quota.wrap", ()).await });
-    let drive = async { loop { gate.notify_waiters(); tokio::time::sleep(Duration::from_millis(5)).await; } };
-    let verify = async {
-        let old = first.await.unwrap().unwrap();
-        assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")),
-            "quota wrap must end the long turn at a step boundary");
-        let o = wrap.await.unwrap().unwrap().expect("notification turn");
-        // The steered notice opens the very next run. This fixture has no subscription account, so the
-        // provider route guard (not the queue) is what stops it; delivered_at needs a real route.
-        assert!(o.events.iter().any(|e| matches!(e, PersistentEvent::RunStarted { input_ids, .. }
-            if input_ids.iter().any(|id| id.0 == "jinp_wrap-1"))));
-        assert!(o.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason.contains("额度通知"))));
-        let enq = f.events(&sid, "input.enqueued");
-        assert!(enq.iter().any(|e| e["role"] == "system_notification" && e["requested_delivery"] == "steer"), "{enq:?}");
-    };
-    tokio::select! { _ = drive => unreachable!(), _ = verify => {} }
-    assert_eq!(notification_policy("job.bridge"), None);
-    assert_eq!(notification_policy("quota.resume"), None);
-}
     use crate::runtime_bridge::w11_review_tests::Fixture;
     use harness_runtime::actor::SessionActorState;
     use harness_tools::{JobKind, JobRegistry, JobState};

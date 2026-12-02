@@ -512,6 +512,8 @@ impl RuntimeService {
             }
             if let Some(st) = self.sessions.lock().expect("sessions").get(&sid) {
                 st.session_tool_runner.jobs.wake_notifications();
+                st._job_notifications.wake_urgent();
+                // The idle wake only fires between turns; a wrap-up notice must reach a long turn.
             }
         }
         Ok(())

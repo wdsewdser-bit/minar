@@ -13,6 +13,9 @@ use std::{
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
+
+/// How long past a quota wake the keeper still treats the session as waiting.
+const QUOTA_WAKE_GRACE_MS: i64 = 300_000;
 #[derive(Clone)]
 pub(crate) struct ParentTurnSnapshot {
     pub provider_id: String,
@@ -433,11 +436,17 @@ impl ProviderRegistry {
     /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
     /// Seconds until the session's pending subscription quota wake; always None for metered API providers.
     pub(crate) fn keeper_quota_wake(&self, req: &PreparedRequest) -> Option<u64> {
-        let kind = self.get_provider(req.provider_id.as_str())?.kind;
+        self.keeper_quota_wake_for(req.provider_id.as_str(), req.session_id.as_str())
+    }
+    pub(crate) fn keeper_quota_wake_for(&self, provider: &str, sid: &str) -> Option<u64> {
+        let kind = self.get_provider(provider)?.kind;
         if !matches!(kind.as_str(), "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge" | "agy") {
             return None;
         }
-        let wake = self.quota_wake_at_ms(req.session_id.as_str())?;
+        let wake = self.quota_wake_at_ms(sid)?;
+        let now = self.clock.now_ms();
+        // An overdue wait that was never released (account switch, paused wakes) must not exempt forever.
+        if now > wake.saturating_add(QUOTA_WAKE_GRACE_MS) { return None; }
         Some((wake.saturating_sub(self.clock.now_ms()).max(0) as u64).div_ceil(1000))
     }
     pub(crate) fn keeper_quota(&self, req: &PreparedRequest) -> Option<f64> {
