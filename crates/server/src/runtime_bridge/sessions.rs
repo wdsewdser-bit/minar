@@ -1518,14 +1518,18 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
             let oldest = recent.first().map(|r| r.0);
             let lead = first.filter(|f| oldest.is_none_or(|seq| f.0 < seq));
             gap_after_first = dropped.is_some_and(|seq| lead.as_ref().is_none_or(|l| l.0 != seq));
-            for (_, etype, raw) in lead.into_iter().chain(recent) {
+            // 首条是派给子代理的任务，实际常有几千字，给它预算的一半；其余消息仍按 1000 字截。
+            // The first message is the brief, often several thousand characters: it may take half the budget; later messages keep the 1000 cap.
+            let lead_seq = lead.as_ref().map(|l| l.0);
+            for (seq, etype, raw) in lead.into_iter().chain(recent) {
                 let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
                 match etype.as_str() {
                     "message.finalized" => {
                         let role = v["role"].as_str().unwrap_or("unknown");
                         let text = v["text"].as_str().unwrap_or("");
+                        let cap = if lead_seq == Some(seq) { FALLBACK_SUMMARY_CHARS / 2 } else { 1000 };
                         if !text.trim().is_empty() {
-                            parts.push(format!("[{role}] {}", text.chars().take(1000).collect::<String>()));
+                            parts.push(format!("[{role}] {}", text.chars().take(cap).collect::<String>()));
                         }
                     }
                     "tool.state" if v["state"] != "running" => {
@@ -1548,8 +1552,9 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
     fit_fallback_summary(&parts, gap_after_first, FALLBACK_SUMMARY_CHARS)
 }
 
-/// 兜底摘要的字符预算 / Character budget of the fallback summary.
-const FALLBACK_SUMMARY_CHARS: usize = 4000;
+/// 兜底摘要的字符预算：一半留给原任务，一半留给最近的进展。
+/// Character budget of the fallback summary: half for the original task, half for the latest progress.
+const FALLBACK_SUMMARY_CHARS: usize = 8000;
 /// 兜底摘要读取的最近事件条数 / How many recent events the fallback summary reads.
 const FALLBACK_RECENT_EVENTS: usize = 48;
 const FALLBACK_GAP_MARKER: &str = "[… earlier entries omitted …]";

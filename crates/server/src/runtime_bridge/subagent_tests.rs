@@ -2212,15 +2212,16 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     let ev = |kind: &str, payload: Value| {
         append_internal_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     };
-    ev("message.finalized", json!({"message_id": "m-task", "role": "user", "text": format!("原始任务：修复渲染管线。{}", "细节".repeat(300))}));
+    ev("message.finalized", json!({"message_id": "m-task", "role": "user", "text": format!("原始任务：修复渲染管线。{}任务结尾", "细节".repeat(1500))}));
     for i in 0..80 {
         ev("tool.state", json!({"state": "running", "name": "run_code", "call_id": format!("c{i}")}));
         ev("tool.state", json!({"state": "completed", "name": "run_code", "call_id": format!("c{i}"), "output": format!("第{i}步输出 {}", "结果".repeat(200))}));
     }
     ev("error.recorded", json!({"code": "TIMEOUT", "message_key": "最后一次失败：渲染超时"}));
     let summary = sessions::build_child_history_fallback_summary(&f.service.store, &sid, &[]);
-    assert!(chars(&summary) <= 4000, "{}", chars(&summary));
+    assert!(chars(&summary) <= 8000, "{}", chars(&summary));
     assert!(summary.starts_with("[user] 原始任务：修复渲染管线"), "{summary}");
+    assert!(summary.contains("任务结尾\n[… earlier entries omitted …]"), "a 3000-character brief is kept whole");
     assert!(summary.ends_with("[error] 最后一次失败：渲染超时"), "{summary}");
     let gap = summary.find("earlier entries omitted").expect("the cut must be marked");
     let (s78, s79) = (summary.find("第78步输出").unwrap(), summary.find("第79步输出").unwrap());
@@ -2252,7 +2253,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     }
     legacy.push(("subagent.failed".to_owned(), json!({"error": "最近失败"}).to_string(), 99));
     let summary = sessions::build_child_history_fallback_summary(&f.service.store, "missing-child", &legacy);
-    assert!(chars(&summary) <= 4000, "{}", chars(&summary));
+    assert!(chars(&summary) <= 8000, "{}", chars(&summary));
     assert!(summary.starts_with("Trigger reason: 首个原因"), "{summary}");
     assert!(summary.ends_with("Previous failure: 最近失败"), "{summary}");
     assert!(summary.contains("earlier entries omitted") && summary.contains("第11轮任务") && !summary.contains("第0轮任务"), "{summary}");
