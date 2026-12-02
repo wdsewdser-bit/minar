@@ -1091,6 +1091,13 @@ pub(super) fn is_api_child(store: &Store, sid: &str) -> Result<bool> {
     is_child_session(store, sid)
 }
 
+pub(super) fn is_archived(store: &Store, sid: &str) -> Result<bool> {
+    let sid = sid.to_owned();
+    Ok(store.read_with(move |c| {
+        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state='archived')", [&sid], |r| r.get::<_, bool>(0))?)
+    })?)
+}
+
 pub(super) fn legacy_child_name(child_id: &str) -> String {
     let short: String = child_id.chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
     format!("旧子代理#{short}")
@@ -1451,6 +1458,7 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
     legacy_events: &[(String, String, i64)],
 ) -> String {
     let mut parts = Vec::new();
+    let mut gap_after_first = false;
     if !legacy_events.is_empty() {
         for (etype, raw, _) in legacy_events {
             let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
@@ -1483,18 +1491,34 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
         }
     } else {
         let sid = child_id.to_owned();
-        if let Ok(rows) = store.read_with(move |c| {
-            let mut q = c.prepare(
-                "SELECT type, payload_json FROM event WHERE stream_id=?1 AND type IN ('message.finalized','tool.state','error.recorded') ORDER BY seq ASC",
-            )?;
+        // 只读首条消息（原任务）和最近若干条：子会话可能有上万条工具事件。
+        // Read only the first message (the original task) and the newest entries: a child can hold tens of thousands of tool events.
+        if let Ok((first, mut recent)) = store.read_with(move |c| {
+            let mut first: Option<(i64, String, String)> = None;
+            let mut q = c.prepare("SELECT seq, type, payload_json FROM event WHERE stream_id=?1 AND type='message.finalized' ORDER BY seq ASC LIMIT 1")?;
             let mut rs = q.query([&sid])?;
-            let mut items = Vec::new();
-            while let Some(r) = rs.next()? {
-                items.push((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+            if let Some(r) = rs.next()? {
+                first = Some((r.get(0)?, r.get(1)?, r.get(2)?));
             }
-            Ok(items)
+            let mut recent: Vec<(i64, String, String)> = Vec::new();
+            let mut q = c.prepare(
+                "SELECT seq, type, payload_json FROM event WHERE stream_id=?1 AND type IN ('message.finalized','tool.state','error.recorded')
+                 AND NOT (type='tool.state' AND COALESCE(json_extract(payload_json,'$.state'),'')='running')
+                 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let mut rs = q.query((&sid, FALLBACK_RECENT_EVENTS as i64 + 1))?;
+            while let Some(r) = rs.next()? {
+                recent.push((r.get(0)?, r.get(1)?, r.get(2)?));
+            }
+            Ok((first, recent))
         }) {
-            for (etype, raw) in rows {
+            // 多取的一条只用来判断更早处是否还有内容 / The extra row only tells whether anything older exists.
+            let dropped: Option<i64> = if recent.len() > FALLBACK_RECENT_EVENTS { recent.pop().map(|r| r.0) } else { None };
+            recent.reverse();
+            let oldest = recent.first().map(|r| r.0);
+            let lead = first.filter(|f| oldest.is_none_or(|seq| f.0 < seq));
+            gap_after_first = dropped.is_some_and(|seq| lead.as_ref().is_none_or(|l| l.0 != seq));
+            for (_, etype, raw) in lead.into_iter().chain(recent) {
                 let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
                 match etype.as_str() {
                     "message.finalized" => {
@@ -1521,9 +1545,48 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
             }
         }
     }
-    let joined = parts.join("
-");
-    joined.chars().take(4000).collect()
+    fit_fallback_summary(&parts, gap_after_first, FALLBACK_SUMMARY_CHARS)
+}
+
+/// 兜底摘要的字符预算 / Character budget of the fallback summary.
+const FALLBACK_SUMMARY_CHARS: usize = 4000;
+/// 兜底摘要读取的最近事件条数 / How many recent events the fallback summary reads.
+const FALLBACK_RECENT_EVENTS: usize = 48;
+const FALLBACK_GAP_MARKER: &str = "[… earlier entries omitted …]";
+
+/// 超出预算时保留首条（原任务）并从最新的往回装，中间标出省略：重开的子代理最需要知道任务是什么、上次停在哪。
+/// Over budget, keep the first entry (the original task) and fill backwards from the newest, marking the cut:
+/// a resumed subagent most needs the task and where the last attempt stopped.
+fn fit_fallback_summary(parts: &[String], gap_after_first: bool, budget: usize) -> String {
+    let chars = |s: &str| s.chars().count();
+    let marker = chars(FALLBACK_GAP_MARKER) + 1;
+    let Some((first, rest)) = parts.split_first() else { return String::new() };
+    let gap_after_first = gap_after_first && !rest.is_empty();
+    let total = parts.iter().map(|p| chars(p) + 1).sum::<usize>() - 1 + if gap_after_first { marker } else { 0 };
+    let (head, tail, cut) = if total <= budget {
+        (first.clone(), rest.iter().collect::<Vec<_>>(), gap_after_first)
+    } else {
+        let head: String = first.chars().take(budget / 2).collect();
+        let mut used = chars(&head) + marker;
+        let mut tail = Vec::new();
+        for part in rest.iter().rev() {
+            let need = chars(part) + 1;
+            if used + need > budget {
+                break;
+            }
+            used += need;
+            tail.push(part);
+        }
+        tail.reverse();
+        let cut = gap_after_first || tail.len() < rest.len();
+        (head, tail, cut)
+    };
+    let mut out = vec![head.as_str()];
+    if cut {
+        out.push(FALLBACK_GAP_MARKER);
+    }
+    out.extend(tail.into_iter().map(String::as_str));
+    out.join("\n")
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -156,6 +156,8 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
   const fallback = highest ?? (defaultLevel && levels.includes(defaultLevel) ? defaultLevel : levels[0] ?? "off");
   return {...t, model_id:model, default_thinking:levels.includes(level) ? level : fallback};
 }
+/** 已归档会话不能发送：发送前的本地提示和服务端拒绝用同一句话 / One wording for the local pre-check and the server's rejection. */
+export const ARCHIVED_SEND_HINT = "会话已归档，请先取消归档再发送";
 /** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */
 export function explainError(raw: string): string {
   // 交互式通道的 PTY_* 错误自带可操作的说明，不能归成网络超时 / PTY_* errors carry actionable text; never report them as network timeouts.
@@ -175,6 +177,7 @@ export function explainError(raw: string): string {
   if (/FILE_REVERT_EXEC_REQUIRED|session\.revert.*FORBIDDEN/.test(raw)) return "当前设备没有文件恢复（exec）权限。请在电脑本机通过管理员登录链接或主密钥登录后再回退文件；普通配对码不授予此权限";
   if (/FORBIDDEN/.test(raw)) return "当前设备没有执行此操作所需的权限，请使用有相应权限的电脑本机管理员登录";
   if (/WORKSPACE_PATH_INVALID/.test(raw)) return "工作目录不存在或不是有效文件夹，请检查路径后重试";
+  if (/SESSION_ARCHIVED/.test(raw)) return ARCHIVED_SEND_HINT;
   if (/SESSION_BUSY|\bBUSY\b/.test(raw)) return "会话仍在运行或收尾，请先停止并等待完成后重试";
   if (/REVISION_CONFLICT/.test(raw)) return "会话刚有更新，请等待同步后重试；不要重复发送";
   if (/密钥无效或过期/.test(raw)) return raw;

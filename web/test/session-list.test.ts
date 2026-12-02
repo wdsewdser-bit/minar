@@ -234,6 +234,7 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
   );
   assert.deepEqual(listed, ["s-live"]);
   assert.match(explainError("SESSION_BUSY"), /先停止/);
+  assert.match(explainError("turn.send: SESSION_ARCHIVED"), /取消归档/);
 });
 
 import { buildCreateSessionParams, shortWorkspaceLabel, workspaceOptionLabel } from "../src/stateCore.ts";

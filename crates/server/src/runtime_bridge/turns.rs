@@ -49,6 +49,11 @@ impl RuntimeService {
         let sid = session_id.clone();
         let (blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
              delivery, tier_ov, model_ov, thinking_ov, update_guard) = crate::blocking(move || {
+            // 已归档会话不接收新输入，也不为它启动执行体；取消归档由用户显式操作。
+            // An archived session takes no new input and gets no actor; unarchiving stays an explicit user action.
+            if sessions::is_archived(&service.store, &sid)? {
+                return Err(Error::rpc(-32019, "SESSION_ARCHIVED"));
+            }
             let (blocks, attachments) = crate::attachments::resolve(&service.store, &sid, &params, auth::now_ms())?;
             let display_blocks: Vec<Block> = serde_json::from_value(params["content"].clone())?;
             let user_text = crate::attachments::plain_text(&display_blocks);

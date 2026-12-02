@@ -358,3 +358,26 @@ async fn session_recovery_statements_use_the_stream_index() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_returns_an_interrupted_session_to_its_baseline_tier() {
+    let f = Fixture::new();
+    let sid = f.create();
+    abandon(&f, &sid, "boosted-run");
+    let tiers = |svc: &RuntimeService| {
+        let items = svc.session_list(json!({})).unwrap()["items"].as_array().unwrap().clone();
+        let item = items.into_iter().find(|i| i["session_id"] == sid.as_str()).unwrap();
+        (item["baseline_tier"].as_str().unwrap().to_owned(), item["active_tier"].as_str().unwrap().to_owned(), item["state"].as_str().unwrap().to_owned())
+    };
+    let (baseline, _, _) = tiers(&f.service);
+    let boosted = if baseline == "high" { "low" } else { "high" };
+    let sid_w = sid.clone();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET state='running',active_tier=?2 WHERE id=?1", (&sid_w, boosted))?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(tiers(&f.service), (baseline.clone(), boosted.to_owned(), "running".to_owned()));
+
+    let restored = f.restart();
+    assert_eq!(tiers(&restored), (baseline.clone(), baseline, "idle".to_owned()), "a run cut off by a restart must not leave its temporary tier behind");
+}

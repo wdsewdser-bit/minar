@@ -833,3 +833,28 @@ async fn subagent_event_query_uses_the_type_index() {
         assert!(step.starts_with("SEARCH event USING INDEX event_stream_type_seq (stream_id=? AND type=?"), "{plan:#?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archived_session_rejects_new_input_until_unarchived() {
+    let f = Fixture::new();
+    let sid = create_named(&f, "arch-send-create", "Archived");
+    f.service
+        .session_archive(&f.admin, command("arch-send-on", json!({"session_id": sid, "expected_seq": f.seq(&sid), "archived": true})))
+        .await
+        .unwrap();
+    let before = f.seq(&sid);
+    let send = |id: &str| command(id, json!({"session_id": sid, "content": [{"type": "text", "text": "hello"}], "skip_prefetch": true}));
+
+    let err = f.service.turn_send(&f.admin, send("arch-send-denied")).await.unwrap_err();
+    assert_eq!(err.message, "SESSION_ARCHIVED");
+    assert_eq!(f.seq(&sid), before, "a rejected send must not write events");
+    assert!(f.events(&sid, "input.enqueued").is_empty());
+    assert_eq!(list_ids(&f.service, json!({"archived": true})), vec![sid.clone()], "the session stays archived");
+
+    f.service
+        .session_archive(&f.admin, command("arch-send-off", json!({"session_id": sid, "expected_seq": f.seq(&sid), "archived": false})))
+        .await
+        .unwrap();
+    f.service.turn_send(&f.admin, send("arch-send-ok")).await.unwrap();
+    f.finalized(&sid).await;
+}

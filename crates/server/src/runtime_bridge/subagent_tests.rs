@@ -2202,4 +2202,58 @@ async fn subagent_resume_api_history_and_errors() {
     f.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
+    let f = Fixture::new();
+    let chars = |s: &str| s.chars().count();
 
+    // 1. Session events: a long history keeps the first task and the newest entries, in order.
+    let sid = f.create();
+    let ev = |kind: &str, payload: Value| {
+        append_internal_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
+    };
+    ev("message.finalized", json!({"message_id": "m-task", "role": "user", "text": format!("原始任务：修复渲染管线。{}", "细节".repeat(300))}));
+    for i in 0..80 {
+        ev("tool.state", json!({"state": "running", "name": "run_code", "call_id": format!("c{i}")}));
+        ev("tool.state", json!({"state": "completed", "name": "run_code", "call_id": format!("c{i}"), "output": format!("第{i}步输出 {}", "结果".repeat(200))}));
+    }
+    ev("error.recorded", json!({"code": "TIMEOUT", "message_key": "最后一次失败：渲染超时"}));
+    let summary = sessions::build_child_history_fallback_summary(&f.service.store, &sid, &[]);
+    assert!(chars(&summary) <= 4000, "{}", chars(&summary));
+    assert!(summary.starts_with("[user] 原始任务：修复渲染管线"), "{summary}");
+    assert!(summary.ends_with("[error] 最后一次失败：渲染超时"), "{summary}");
+    let gap = summary.find("earlier entries omitted").expect("the cut must be marked");
+    let (s78, s79) = (summary.find("第78步输出").unwrap(), summary.find("第79步输出").unwrap());
+    assert!(gap < s78 && s78 < s79, "entries stay in time order: {summary}");
+    assert!(!summary.contains("第0步输出"));
+    assert_eq!(summary.matches("原始任务").count(), 1);
+
+    // 2. A short history is returned whole, without a marker or a repeated first entry.
+    let short = f.service.session_create(&f.admin, command("create-short", json!({"workspace_id": "isolated"}))).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (kind, payload) in [
+        ("message.finalized", json!({"message_id": "m1", "role": "user", "text": "小任务"})),
+        ("tool.state", json!({"state": "failed", "name": "bash", "call_id": "c", "error": "命令失败"})),
+        ("message.finalized", json!({"message_id": "m2", "role": "assistant", "text": "已处理"})),
+    ] {
+        append_internal_event(&f.service.dispatcher, &short, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
+    }
+    assert_eq!(
+        sessions::build_child_history_fallback_summary(&f.service.store, &short, &[]),
+        "[user] 小任务\n[tool:bash] 命令失败\n[assistant] 已处理",
+    );
+
+    // 3. Legacy parent-stream events go through the same budget.
+    let mut legacy = vec![("subagent.started".to_owned(), json!({"trigger_reason": "首个原因"}).to_string(), 1)];
+    for i in 0..12 {
+        legacy.push(("tool.state".to_owned(), json!({"brief": format!("第{i}轮任务"), "output": "输出".repeat(900)}).to_string(), 2 + i));
+    }
+    legacy.push(("subagent.failed".to_owned(), json!({"error": "最近失败"}).to_string(), 99));
+    let summary = sessions::build_child_history_fallback_summary(&f.service.store, "missing-child", &legacy);
+    assert!(chars(&summary) <= 4000, "{}", chars(&summary));
+    assert!(summary.starts_with("Trigger reason: 首个原因"), "{summary}");
+    assert!(summary.ends_with("Previous failure: 最近失败"), "{summary}");
+    assert!(summary.contains("earlier entries omitted") && summary.contains("第11轮任务") && !summary.contains("第0轮任务"), "{summary}");
+}

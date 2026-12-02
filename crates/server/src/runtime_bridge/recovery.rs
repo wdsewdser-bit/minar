@@ -119,7 +119,7 @@ impl RuntimeService {
             }
             tx.execute("UPDATE run SET state='cancelled',ended_at_ms=?1 WHERE state IN ('starting','running','gated','stopping') AND (?2 IS NULL OR session_id=?2)",(now,&session))?;
             tx.execute("UPDATE inbox SET state='cancelled' WHERE state='pending' AND (?1 IS NULL OR session_id=?1)",[&session])?;
-            tx.execute("UPDATE session SET state='idle',updated_at_ms=?1 WHERE state='running' AND (?2 IS NULL OR id=?2)",(now,&session))?;
+            tx.execute("UPDATE session SET state='idle',active_tier=baseline_tier,updated_at_ms=?1 WHERE state='running' AND (?2 IS NULL OR id=?2)",(now,&session))?;
             Ok(())
         }).map_err(Error::from))?;
         if let Some(sid) = memory_session.as_deref() {

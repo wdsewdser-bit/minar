@@ -8,7 +8,7 @@ import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, isChoiceOverrideActive, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
-import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
+import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
@@ -740,6 +740,10 @@ export function App() {
     const retry = currentUnconfirmedSend();
     const attachments = attachmentDrafts.items();
     if (!retry) {
+      if (s?.archived) {
+        setActionFeedback(ARCHIVED_SEND_HINT);
+        return;
+      }
       if (!composerText().trim() && !attachments.length) {
         setActionFeedback("请输入消息或添加附件后再发送");
         return;
