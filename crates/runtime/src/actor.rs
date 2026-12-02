@@ -1504,6 +1504,10 @@ struct QueuedTurn {
     reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
 }
 
+impl QueuedTurn {
+    fn steers(&self) -> bool { self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer) }
+}
+
 #[derive(Debug)]
 struct StepModelOutput {
     native_items: Vec<harness_types::NativeItem>,
@@ -1966,9 +1970,10 @@ where
                     let open_tool_calls = if boundary != InputBoundary::NextTurn { turn.input_control.enqueue(steer) } else { 0 };
                     // A steer does not wait for the model. A native run is interrupted only while it has
                     // no tool call open: open calls are detached by the fence and its batch hook ends the run.
+                    // A steer-policy notice (quota wrap-up) still waits for the native run's own boundary.
                     let interrupt = steer && !turn.cancel.is_cancelled() && match boundary {
                         InputBoundary::Api => true,
-                        InputBoundary::ClaudeSdk => open_tool_calls == 0,
+                        InputBoundary::ClaudeSdk => open_tool_calls == 0 && request.job_notification_meta.is_none(),
                         InputBoundary::NextTurn => false,
                     };
                     if interrupt {
@@ -3710,6 +3715,14 @@ where
     fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
         turn.input_control.hard_stop(); // Retire this native lease even if the next run changes providers.
         if std::mem::take(&mut self.job_wake_deferred) { self.job_wake.notify_one(); }
+        // A job notice that directly follows this run continues its work, so it keeps the tier or
+        // model the user chose for this turn only.
+        if let Some(selector) = turn.request.override_selector.as_ref().filter(|selector| selector.duration == OverrideDuration::Turn) {
+            if let Some(next) = self.pending_turns.front_mut().filter(|next| next.request.job_notification_meta.is_some()
+                && !next.steers() && next.request.override_selector.is_none()) {
+                next.request.override_selector = Some(selector.clone());
+            }
+        }
         // 回合结束前的有效目标（用于核对借调确实发生过）/ Effective target before Idle revert.
         let end_active = self.tier_router.active().clone();
 

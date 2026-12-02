@@ -575,7 +575,8 @@ async fn handle_mcp_tool(
         Some((window.execute(&reg, &req.tool, args.clone()).await, true))
     } else if req.tool == "job" {
         let result = match reg.tool_runner.bridge_job_registry() {
-            Some(registry) => jobs::control(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone()).await,
+            Some(registry) => jobs::control_in_turn(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone(),
+                reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_deref())).await,
             None => jobs::failure("Background jobs are unavailable"),
         };
         Some((result, true))

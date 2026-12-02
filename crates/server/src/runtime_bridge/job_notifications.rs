@@ -91,6 +91,10 @@ impl Drain {
             rows = store.list_undelivered_job_notifications(Some(sid))?;
             rows.retain(|row| admitted(&row.kind));
         }
+        // A result the running turn already read with job wait does not cut that turn short.
+        if scope == Scope::Running {
+            rows.retain(|row| !serde_json::from_str::<Value>(&row.payload).is_ok_and(|payload| payload["result_read"] == true));
+        }
         rows.retain(|row| !serde_json::from_str::<Value>(&row.payload)
             .is_ok_and(|payload| payload["deferred_until_user"] == true));
         let mut groups = Vec::new();
@@ -685,6 +689,43 @@ mod tests {
         f.shutdown().await;
     }
 
+    /// The turn that read a job's result with job wait is not cut short by that job's notice.
+    #[tokio::test]
+    async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "detached-origin");
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        f.model.scripts.lock().unwrap().extend([
+            vec![ModelEvent::ToolCall { call_id: CallId::new("read-missing"), name: "read".into(), input: json!({"path":"missing-file"}) }],
+            vec![ModelEvent::TextDelta { text: "FIRST_RUN_WENT_ON".into() }],
+            vec![ModelEvent::TextDelta { text: "notice handled".into() }],
+        ]);
+        let first = handle.submit_turn_channel(TurnRequest::new("a long task")).await.unwrap();
+        let id = jobs.register_bridge_job(JobKind::Exec,"read mid-run".into(),CancelToken::new(),"detached-origin");
+        assert!(jobs.promote(&id).unwrap());
+        jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("READ_COMMAND_OUTPUT".into()), 0);
+        let read = crate::agy_mcp::jobs::control(Some(&f.service.store), &sid, &jobs, &json!({"job_id":id,"action":"wait"}), CancellationToken::new()).await;
+        assert!(read.output.contains("READ_COMMAND_OUTPUT"), "{}", read.output);
+        // Longer than the delivery round's debounce.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(f.events(&sid, "input.enqueued").is_empty(), "a read result must not be queued behind the running turn");
+        release.notify_one();
+        let first = tokio::time::timeout(Duration::from_secs(10), first).await.expect("first run").unwrap().unwrap();
+        assert!(!first.events.iter().any(|event| matches!(event,
+            harness_types::events::PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")), "{:?}", first.events);
+        wait_round(&mut rounds, 1).await;
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "the first run went on to its next step, then the notice ran");
+        assert!(!serde_json::to_string(&requests[1].messages).unwrap().contains("READ_COMMAND_OUTPUT"));
+        assert!(serde_json::to_string(&requests[2].messages).unwrap().contains("READ_COMMAND_OUTPUT"), "the idle delivery still happens");
+        drop(requests);
+        f.shutdown().await;
+    }
+
     /// Subagent results keep waiting for an idle actor: only command and daemon notices are queued mid-turn.
     #[test]
     fn only_command_and_daemon_notices_follow_the_tool_boundary() {
@@ -1004,6 +1045,48 @@ mod tests {
         assert_eq!(payload["origin_run_id"], later.run_id.as_str());
         assert!(payload["withdrawn"].is_null());
         assert!(f.events(&sid, "input.enqueued").iter().any(|e| e["role"] == "system_notification"));
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_job_wait_ends_when_the_user_steers_and_marks_a_result_it_returns_as_read() {
+        let f = Fixture::new();
+        let sid = f.create();
+        seed_origin(&f, &sid, "wait-origin");
+        let store = &f.service.store;
+        let jobs = JobRegistry::new(Some(store.clone()));
+        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        let id = jobs.register_bridge_job(JobKind::Exec, "long build".into(), CancelToken::new(), "wait-origin");
+        assert!(jobs.promote(&id).unwrap());
+        let args = json!({"job_id":id,"action":"wait"});
+        let control = harness_runtime::TurnInputControl::default();
+        let wait = crate::agy_mcp::jobs::control_in_turn(Some(store), &sid, &jobs, &args, CancellationToken::new(), Some(&control));
+        tokio::pin!(wait);
+        // A queued input leaves the wait alone; a steer ends it and the job keeps running.
+        control.enqueue(false);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("a queued input must not end the wait"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+        }
+        control.enqueue(true);
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut wait).await.expect("the steer ends the wait");
+        let data: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(data["wait_interrupted"], true, "{data}");
+        assert!(!jobs.get(&id).unwrap().state.is_terminal());
+        let notice = format!("notif-job-{id}");
+        assert!(store.get_job_notification(&notice).unwrap().is_none());
+
+        jobs.finish_job_with_result(&id, JobState::Succeeded, Some(0), vec![], None, Some("build ok".into()), 0);
+        let pending = store.get_job_notification(&notice).unwrap().unwrap();
+        assert_ne!(serde_json::from_str::<Value>(&pending.payload).unwrap()["result_read"], true);
+        let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
+        assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["output"], "build ok");
+        // Still pending for the idle delivery, which checkpoints the job's file changes.
+        let read = store.get_job_notification(&notice).unwrap().unwrap();
+        assert!(read.delivered_at.is_none());
+        assert_eq!(serde_json::from_str::<Value>(&read.payload).unwrap()["result_read"], true,
+            "a result the model has read must not cut its turn short");
         f.shutdown().await;
     }
 

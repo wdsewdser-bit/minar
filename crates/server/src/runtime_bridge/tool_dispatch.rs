@@ -380,6 +380,11 @@ impl SessionToolRunner {
             let execution = self.execute(call_id, name, input, cancel);
             return Box::pin(SUBAGENT_ORIGIN.scope(run.clone(), execution));
         }
+        if name == "job" && self.bridge_job_registry().is_some() {
+            // Same as the checked path, but a wait can see this turn's steer.
+            let (store, sid, jobs_registry) = (self.store.clone(), self.session_id.clone(), self.jobs.clone());
+            return Box::pin(async move { jobs::control_in_turn(Some(&store), &sid, &jobs_registry, &input, cancel, control.as_deref()).await });
+        }
         if !matches!(name.as_str(), "bash" | "run_code") || self.readonly_tool_access.is_some() {
             return self.execute(call_id, name, input, cancel);
         }

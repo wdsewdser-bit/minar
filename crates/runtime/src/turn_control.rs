@@ -32,7 +32,7 @@ impl TurnInputControl {
     pub fn subscribe(&self) -> watch::Receiver<TurnInputState> { self.state.subscribe() }
     /// Marks an input as waiting and returns how many tool calls are open at that instant.
     /// After a steer no further call is admitted, so the count can only fall.
-    pub(crate) fn enqueue(&self, steer: bool) -> usize {
+    pub fn enqueue(&self, steer: bool) -> usize {
         let open = self.fence.lock().expect("run admission fence");
         self.state.send_modify(|s| { if !s.hard_stopped { s.waiting = true; s.steer |= steer; } });
         *open

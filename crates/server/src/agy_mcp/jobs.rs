@@ -90,6 +90,7 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
     }).ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let Some(mut data) = data else { return failure("Unknown background job in this session"); };
     if action == "cancel" { return ToolExecResult::ok_readonly(json!({"job_id":id,"cancellation_requested":false}).to_string()); }
+    if action == "wait" { result_was_read(Some(store), sid, id); }
     if data.get("job").is_none() {
         data["job"] = json!({"job_id":id,"kind":data["job_kind"],"state":data["status"],"command":data["command"]});
     }
@@ -99,7 +100,25 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
     ToolExecResult::ok_readonly(data.to_string())
 }
 
+/// The model now has this job's output, so its finished-job notice must not cut the running turn short.
+/// The notice is still delivered once the session is idle, where it checkpoints the job's file changes.
+fn result_was_read(store: Option<&harness_store::Store>, sid: &str, id: &JobId) {
+    let Some(store) = store else { return; };
+    let (sid, notice) = (sid.to_owned(), format!("notif-job-{id}"));
+    if let Err(error) = store.write_with(move |tx, _| {
+        tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.result_read',json('true'))
+            WHERE id=?1 AND session_id=?2 AND kind='job.bridge' AND delivered_at IS NULL", (&notice, &sid))?;
+        Ok(())
+    }) { eprintln!("could not mark the notice of read job {id}: {error}"); }
+}
+
 pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value, cancel: CancellationToken) -> ToolExecResult {
+    control_in_turn(store, sid, jobs, args, cancel, None).await
+}
+
+/// `input` is the running turn's input control: a wait ends early on a steer, the job keeps running.
+pub(crate) async fn control_in_turn(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value,
+    cancel: CancellationToken, input: Option<&harness_runtime::TurnInputControl>) -> ToolExecResult {
     let Some(id) = args["job_id"].as_str().map(JobId::new) else { return failure("job_id is required"); };
     let action = args["action"].as_str().unwrap_or("");
     if !matches!(action, "status" | "wait" | "cancel") { return failure("Use action status, wait, or cancel"); }
@@ -116,6 +135,15 @@ pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, job
         return ToolExecResult::ok_readonly(json!({"job_id":id,"cancellation_requested":jobs.cancel(&id)}).to_string());
     }
     let mut updates = jobs.subscribe();
+    let mut inputs = input.map(|control| control.subscribe());
+    let steered = async {
+        let Some(events) = inputs.as_mut() else { return std::future::pending::<()>().await; };
+        loop {
+            if events.borrow_and_update().steer { return; }
+            if events.changed().await.is_err() { return std::future::pending::<()>().await; }
+        }
+    };
+    tokio::pin!(steered);
     loop {
         // A job may be evicted after the initial lookup, including while wait is asleep.
         if action == "status" {
@@ -126,13 +154,24 @@ pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, job
         }
         if jobs.is_settled(&id) {
             return match jobs.result(&id) {
-                Some((record, output)) => ToolExecResult::ok_readonly(json!({"job":record,"output":output}).to_string()),
+                Some((record, output)) => {
+                    result_was_read(store, sid, &id);
+                    ToolExecResult::ok_readonly(json!({"job":record,"output":output}).to_string())
+                }
                 None => durable_control(store, sid, &id, action),
             };
         }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return failure("Turn cancelled"),
+            _ = &mut steered => {
+                if jobs.is_settled(&id) { continue; }
+                return match jobs.get(&id) {
+                    Some(record) => ToolExecResult::ok_readonly(json!({"job":record,"output":null,"wait_interrupted":true,
+                        "reason":"A new input is waiting. The job is still running and will report when it finishes."}).to_string()),
+                    None => durable_control(store, sid, &id, action),
+                };
+            },
             _ = async {
                 match deadline {
                     Some(at) => tokio::time::sleep_until(at).await,

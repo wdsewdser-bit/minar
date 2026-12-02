@@ -2951,6 +2951,62 @@ async fn a_notice_queued_behind_an_api_run_follows_its_current_tool_batch() {
     assert!(serde_json::to_string(&requests[1].messages).unwrap().contains("JOB_FINISHED_NOTICE"));
 }
 
+/// A steer-policy notice (the quota wrap-up) is not a person waiting: a native run reaches its own boundary.
+#[tokio::test]
+async fn a_steering_notice_does_not_interrupt_a_generating_native_run() {
+    use harness_runtime::{InputBoundary, InputPolicy};
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()).with_input_boundary(InputBoundary::ClaudeSdk));
+    backend.push_scripts([
+        FakeStepScript::text("a long answer").with_barriers(started.clone(), release.clone()),
+        FakeStepScript::text("wrap-up run"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("native-wrap"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let entered = started.notified();
+    let old = actor.submit_turn_channel(TurnRequest::new("write a lot")).await.unwrap();
+    entered.await;
+    let mut notice = TurnRequest::new("quota wrap-up");
+    notice.job_notification_meta = Some(json!({}));
+    let (_disposition, _prepare, _next) = actor.admit_turn(notice, InputPolicy::Steer).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().state, SessionActorState::Running);
+    assert!(backend.input_controls()[0].state().steer, "the run still ends at its next boundary");
+    release.notify_one();
+    let old = old.await.unwrap().unwrap();
+    assert_eq!(old.status, RunStatus::Succeeded, "the generation was not cut off");
+}
+
+/// Cut short by a notice, the work of a run on a tier chosen for this turn only must not fall back to the baseline.
+#[tokio::test]
+async fn a_notice_that_follows_a_run_keeps_its_turn_scoped_tier() {
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("tool output")));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("a"), "read".into(), json!({}))]),
+        FakeStepScript::text("notice handled on the same tier"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("api-notice-tier"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
+    let tool_started = started.notified();
+    let selector = ModelSelector { tier: Some(Tier::Med), explicit_model: None, thinking: None, duration: OverrideDuration::Turn };
+    let first = actor.submit_turn_channel(TurnRequest::new("long task").with_override(selector)).await.unwrap();
+    tool_started.await;
+    let mut notice = TurnRequest::new("JOB_FINISHED_NOTICE");
+    notice.job_notification_meta = Some(json!({}));
+    let notice = actor.submit_turn_channel(notice).await.unwrap();
+    release.notify_one();
+    let first = tokio::time::timeout(Duration::from_secs(3), first).await.expect("first run").unwrap().unwrap();
+    assert!(first.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
+    let notice = notice.await.unwrap().unwrap();
+    assert_ne!(notice.run_id, first.run_id);
+    let requests = backend.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].model_id, "4h", "the first run used the tier chosen for it");
+    assert_eq!(requests[1].model_id, "4h", "the notice run continues on that tier, not on the baseline");
+    assert!(serde_json::to_string(&requests[1].messages).unwrap().contains("JOB_FINISHED_NOTICE"));
+}
+
 #[tokio::test]
 async fn an_input_accepted_before_a_run_starts_marks_that_run_waiting() {
     use harness_runtime::{InputBoundary, InputDisposition, InputPolicy};
