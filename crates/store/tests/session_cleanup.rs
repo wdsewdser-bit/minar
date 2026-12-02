@@ -32,6 +32,14 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
     let exclusive_file = store.put_blob(&exclusive_file_bytes, "text/plain").unwrap();
     let shared_file_bytes = vec![b'S'; INLINE_BLOB_THRESHOLD + 256];
     let shared_file = store.put_blob(&shared_file_bytes, "text/plain").unwrap();
+    // 4) 只被 sess-a 证据句柄引用的外部 blob；5) 两个会话的证据句柄共用；6) sess-a 的证据句柄与 sess-b 的工作集共用
+    let evidence_only_bytes = vec![b'E'; INLINE_BLOB_THRESHOLD + 64];
+    let evidence_only = store.put_blob(&evidence_only_bytes, "text/plain").unwrap();
+    let evidence_shared = store.put_blob(b"evidence-shared-ab", "text/plain").unwrap();
+    let workset_shared = store.put_blob(b"workset-shared-ab", "text/plain").unwrap();
+    let evidence_only_path = dir.path().join("blobs").join(&evidence_only.blake3);
+    assert!(evidence_only_path.exists());
+    let (eo_hash, es_hash, ws_hash) = (evidence_only.blake3.clone(), evidence_shared.blake3.clone(), workset_shared.blake3.clone());
 
     let excl_path = dir.path().join("blobs").join(&exclusive_file.blake3);
     let shared_path = dir.path().join("blobs").join(&shared_file.blake3);
@@ -201,6 +209,22 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                  VALUES ('sess-a',3,1,?1)",
                 [&ei_hash],
             )?;
+            for (handle, session, hash) in [("evh-a1", "sess-a", &eo_hash), ("evh-a2", "sess-a", &es_hash), ("evh-a3", "sess-a", &ws_hash), ("evh-b1", "sess-b", &es_hash)] {
+                tx.execute(
+                    "INSERT INTO evidence_handle(handle,session_id,blob_hash,captured_bytes,created_at_ms) VALUES (?1,?2,?3,1,1000)",
+                    (handle, session, hash),
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO evidence_read_log(session_id,handle,caller,anchor,slice_start,slice_end,bytes_read,created_at_ms)
+                 VALUES ('sess-a','evh-a1','main','head',0,1,1,1000)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO file_workset(workspace_id,session_id,path_key,path_display,current_blob_hash,rev_short,last_touched_seq,updated_at_ms)
+                 VALUES ('ws-1','sess-b','shared.rs','shared.rs',?1,'abcd1234',1,1001)",
+                [&ws_hash],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -216,8 +240,9 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
         .write_with(|tx, root| delete_session_in_tx(tx, root, "sess-a", Some(3)))
         .unwrap();
     assert_eq!(res.prior_seq, 3);
-    assert_eq!(res.deleted_blobs, 2); // exclusive_inline + exclusive_file
+    assert_eq!(res.deleted_blobs, 3); // exclusive_inline + exclusive_file + evidence_only
     remove_blob_files(&res.blob_files_to_delete);
+    assert!(!evidence_only_path.exists(), "blob referenced only by the deleted session's evidence handle must be deleted");
 
     assert!(!excl_path.exists(), "exclusive external blob file must be deleted");
     assert!(shared_path.exists(), "shared external blob file must be preserved");
@@ -254,6 +279,8 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 ("usage", "SELECT COUNT(*) FROM usage WHERE id='usg-a1'"),
                 ("config_entry", "SELECT COUNT(*) FROM config_entry WHERE owner_id='sess-a'"),
                 ("projection_checkpoint", "SELECT COUNT(*) FROM projection_checkpoint WHERE stream_id='sess-a'"),
+                ("evidence_handle", "SELECT COUNT(*) FROM evidence_handle WHERE session_id='sess-a'"),
+                ("evidence_read_log", "SELECT COUNT(*) FROM evidence_read_log WHERE session_id='sess-a'"),
             ];
             for (name, sql) in checks {
                 let cnt: i64 = c.query_row(sql, [], |r| r.get(0))?;
@@ -271,6 +298,15 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
                 |r| r.get(0),
             )?;
             assert_eq!(shared_blobs, 1, "shared blob row must survive");
+            // 另一个会话的证据句柄或工作集仍引用的 blob 不能被删 / Blobs still referenced by another session's evidence handle or workset must survive.
+            let still_referenced: i64 = c.query_row(
+                "SELECT COUNT(*) FROM blob WHERE hash IN (?1, ?2)",
+                (&evidence_shared.blake3, &workset_shared.blake3),
+                |r| r.get(0),
+            )?;
+            assert_eq!(still_referenced, 2);
+            let b_handles: i64 = c.query_row("SELECT COUNT(*) FROM evidence_handle WHERE session_id='sess-b'", [], |r| r.get(0))?;
+            assert_eq!(b_handles, 1);
             let b_sessions: i64 = c.query_row("SELECT COUNT(*) FROM session WHERE id='sess-b'", [], |r| r.get(0))?;
             assert_eq!(b_sessions, 1, "other session must remain intact");
             Ok(())

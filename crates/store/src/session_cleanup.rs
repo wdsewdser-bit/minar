@@ -89,6 +89,10 @@ pub(crate) fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<boo
             SELECT 1 FROM file_change WHERE before_blob_hash = ?1 OR after_blob_hash = ?1
             UNION ALL
             SELECT 1 FROM projection_checkpoint WHERE state_hash = ?1
+            UNION ALL
+            SELECT 1 FROM evidence_handle WHERE blob_hash = ?1
+            UNION ALL
+            SELECT 1 FROM file_workset WHERE current_blob_hash = ?1
         )",
         [hash],
         |r| r.get(0),
@@ -281,6 +285,12 @@ pub fn delete_session_in_tx(
         session_id,
         &mut candidate_blobs,
     )?;
+    collect_hashes(
+        tx,
+        "SELECT blob_hash FROM evidence_handle WHERE session_id = ?1",
+        session_id,
+        &mut candidate_blobs,
+    )?;
 
     // 2. Break circular and self-referential foreign keys.
     tx.execute(
@@ -369,6 +379,9 @@ pub fn delete_session_in_tx(
         [session_id],
     )?;
     tx.execute("DELETE FROM file_workset WHERE session_id = ?1", [session_id])?;
+    // 证据表没有外键：不删就永久残留，只被它引用的大输出 blob 也留在盘上 / No FK on the evidence tables: without this they and their blobs outlive the session.
+    tx.execute("DELETE FROM evidence_read_log WHERE session_id = ?1", [session_id])?;
+    tx.execute("DELETE FROM evidence_handle WHERE session_id = ?1", [session_id])?;
     tx.execute(
         "DELETE FROM config_entry
          WHERE (scope = 'session' AND owner_id = ?1)
