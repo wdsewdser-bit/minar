@@ -1032,8 +1032,8 @@ pub fn resolve_edit_args(
         }
         let p = positions[0];
         let start = hay[..p].matches('\n').count() + 1;
-        let last = p + needle.len() - 1;
-        let end = hay[..last].matches('\n').count() + 1;
+        // 末行 = 片段最后一个字符所在行；按字节减一会切进多字节字符中间 / End line is the line of the needle's last char; byte-minus-one would split a multi-byte char.
+        let end = hay[..p + needle.len()].matches('\n').count() + 1 - usize::from(needle.ends_with('\n'));
         hunks.push(EditHunk { start, end, old_anchor: old, new_text: new });
     }
     Ok((hunks, expected_rev.unwrap_or(rev_short)))
@@ -2109,6 +2109,16 @@ mod tests {
         let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
         assert!(out.starts_with(b"a\r\n") && out.ends_with(b"e\r\n"), "{:?}", String::from_utf8_lossy(&out));
         assert_eq!(fs::read(tmp.path().join("e.py")).unwrap(), mixed);
+
+        // 4. old 以多字节字符结尾（中文、全角标点）不能崩，末行仍按最后一个字符所在行算。
+        fs::write(tmp.path().join("z.md"), "标题\n第一行。\n第二行”\n尾\n").unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。", "new": "改过。"}]), None, true).unwrap();
+        assert_eq!((h[0].start, h[0].end), (2, 2));
+        assert_eq!(prepare_edit(tmp.path(), "z.md", h, &r).unwrap().after_bytes, "标题\n改过。\n第二行”\n尾\n".as_bytes());
+        let (h, _) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n第二行”", "new": "x"}]), None, true).unwrap();
+        assert_eq!((h[0].start, h[0].end), (2, 3));
+        let (h, _) = resolve_edit_args(tmp.path(), "z.md", json!([{"old": "第一行。\n", "new": "x\n"}]), None, true).unwrap();
+        assert_eq!((h[0].start, h[0].end), (2, 2));
     }
 
     #[test]
