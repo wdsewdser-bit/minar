@@ -29,6 +29,8 @@ import {
   buildChildSessionView,
   formatSubagentDuration,
   mergeChildEvents,
+  applyChildToolContent,
+  carryLoadedToolContent,
   mergeSubagentItems,
   subagentStateLabel,
   restartChildPollOnDispatch,
@@ -841,7 +843,7 @@ export function App() {
       const current = childView();
       if (!current) return;
       const lastSeq = buildChildSessionView(current.events).lastSeq;
-      const incoming = await readSessionEventsSince(client, id, lastSeq, () => childPollGen === gen && childView()?.id === id);
+      const incoming = await readSessionEventsSince(client, id, lastSeq, () => childPollGen === gen && childView()?.id === id, { view: "child" });
       if (childPollGen !== gen || childView()?.id !== id) return;
       if (incoming.length > 0) {
         setChildView(prev => prev && prev.id === id ? { ...prev, events: mergeChildEvents(prev.events, incoming) } : prev);
@@ -872,13 +874,14 @@ export function App() {
       // 先显示最新一段并滚到底，更早内容往上补，补时保持视口不跳 / Newest window first (scrolled to bottom); older windows prepend without moving the viewport.
       let firstPage = true;
       const events = await readSessionEventsNewestFirst(client, id, () => childPollGen === gen && childView()?.id === id, {
+        view: "child",
         onPage: collected => {
           if (childPollGen !== gen || childView()?.id !== id) return;
           const scroller = typeof document !== "undefined" ? document.querySelector<HTMLElement>(".child-session-head")?.closest<HTMLElement>(".dialog") : null;
           const fromBottom = scroller ? scroller.scrollHeight - scroller.scrollTop : 0;
           const wasFirst = firstPage;
           firstPage = false;
-          setChildView({ id, parentId, loading: false, loadingMore: true, events: mergeChildEvents([], collected) });
+          setChildView(prev => ({ id, parentId, loading: false, loadingMore: true, events: carryLoadedToolContent(prev?.id === id ? prev.events : [], mergeChildEvents([], collected)) }));
           requestAnimationFrame(() => {
             const el = document.querySelector<HTMLElement>(".child-session-head")?.closest<HTMLElement>(".dialog");
             if (!el) return;
@@ -888,7 +891,7 @@ export function App() {
       });
       if (childPollGen !== gen || childView()?.id !== id) return;
       const merged = mergeChildEvents([], events);
-      setChildView({ id, parentId, loading: false, events: merged });
+      setChildView(prev => ({ id, parentId, loading: false, events: carryLoadedToolContent(prev?.id === id ? prev.events : [], merged) }));
       scheduleChildPoll(id, gen);
     } catch (error) {
       if (childPollGen === gen && childView()?.id === id) {
@@ -905,6 +908,18 @@ export function App() {
     const connection = client.initResult;
     const request = readToolContent(client, sessionId, seq).then(fields => {
       if (connection === client.initResult) dispatch({ type: "tool.content.loaded", sessionId, seq, fields });
+    }).finally(() => toolReads.delete(key));
+    toolReads.set(key, request);
+    return request;
+  };
+
+  // 子会话的事件不在主状态里，点开工具时把完整内容合回子会话视图 / Child events live in childView, so merge loaded tool content there.
+  const loadChildToolContent = (sessionId: string, seq: string): Promise<void> => {
+    const key = JSON.stringify(["child", sessionId, seq]);
+    const existing = toolReads.get(key);
+    if (existing) return existing;
+    const request = readToolContent(client, sessionId, seq).then(fields => {
+      setChildView(prev => prev && prev.id === sessionId ? { ...prev, events: applyChildToolContent(prev.events, seq, fields) } : prev);
     }).finally(() => toolReads.delete(key));
     toolReads.set(key, request);
     return request;
@@ -1822,7 +1837,7 @@ export function App() {
                         <summary>之前第 {index() + 1} 轮 · {subagentStateLabel(round.terminalStatus === "succeeded" ? "completed" : round.terminalStatus ?? "failed")}</summary>
                         <pre class="child-session-pre">{round.taskText}</pre>
                         <Show when={round.toolEvents.length > 0}>
-                          <ToolContentReader.Provider value={loadToolContent}>
+                          <ToolContentReader.Provider value={loadChildToolContent}>
                             <ToolActivity events={round.toolEvents} />
                           </ToolContentReader.Provider>
                         </Show>
@@ -1838,7 +1853,7 @@ export function App() {
                     <Show when={data().toolEvents.length > 0}>
                       <div class="child-session-section">
                         <strong>工具调用（{toolActivity(data().toolEvents).length}）</strong>
-                        <ToolContentReader.Provider value={loadToolContent}>
+                        <ToolContentReader.Provider value={loadChildToolContent}>
                           <ToolActivity events={data().toolEvents} />
                         </ToolContentReader.Provider>
                       </div>

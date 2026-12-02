@@ -5,7 +5,7 @@ import { createComponent, renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
 import { turnFlow } from "../src/turnCore.ts";
-import { buildChildSessionView, mergeChildEvents, mergeSubagentItems, restartChildPollOnDispatch, subagentStateLabel } from "../src/subagentCore.ts";
+import { applyChildToolContent, carryLoadedToolContent, buildChildSessionView, mergeChildEvents, mergeSubagentItems, restartChildPollOnDispatch, subagentStateLabel } from "../src/subagentCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
 const vite = await createServer({
@@ -207,4 +207,24 @@ test("tools left running by a finished child run show as interrupted", () => {
   assert.equal(buildChildSessionView(events).toolEvents[0].data?.state, "running");
   const done = buildChildSessionView([...events, ev(3, "run.finished", { status: "failed", reason: "宿主重启中断，可重试" })]);
   assert.equal(done.toolEvents[0].data?.state, "interrupted");
+});
+
+test("child view merges on-demand tool content back into the deferred tool event", async () => {
+  const deferred = { event_id: "e2", stream_id: "child", seq: "2", gseq: "2", type: "tool.state", event_version: 1, at_ms: 1,
+    data: { call_id: "c1", name: "read", state: "completed", h_summary: "sum", replay_content_deferred: true } } as unknown as DurableEvent;
+  const other = { ...deferred, event_id: "e3", seq: "3", gseq: "3", data: { call_id: "c2", name: "read", state: "completed", replay_content_deferred: true } } as unknown as DurableEvent;
+  const events = applyChildToolContent([deferred, other], "2", { output: "FULL", display: { kind: "text", text: "D" } });
+  assert.equal(events[0].data.output, "FULL");
+  assert.equal(events[0].data.replay_content_deferred, false);
+  assert.equal(events[0].data.h_summary, "sum");
+  assert.equal(events[1], other);
+  assert.deepEqual(buildChildSessionView(events).toolEvents.map((e) => e.seq), ["2", "3"]);
+  const [loaded, pending] = toolActivity(events);
+  assert.equal(loaded.replayContent, undefined);
+  assert.equal(loaded.output, "FULL");
+  assert.deepEqual(pending.replayContent, { sessionId: "child", seq: "3" });
+  // 补载更早窗口时整体替换 events，已点开的内容要保留 / Older-window refills keep content already loaded.
+  const refilled = carryLoadedToolContent(events, [deferred, other]);
+  assert.equal(refilled[0].data.output, "FULL");
+  assert.equal(refilled[1], other);
 });

@@ -13,7 +13,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// 实时订阅 baseline 每页行数；它在 poll 中推送并与实时块交错，保持小页 / Live baseline rows per page; pushed from poll and interleaved with live blocks, so it stays small.
 pub const PAGE_ROWS: usize = 32;
+/// 只读历史（bounded session.events）每页行数上限；字节上限仍为 PAGE_BYTES / Read-only history row cap; PAGE_BYTES still bounds each page.
+pub const HISTORY_PAGE_ROWS: usize = 500;
+/// 合并扫描的绝对行数上限，限制 SQL 排序缓冲 / Absolute merged scan cap, bounding the SQL sorter.
+const MAX_SCAN_ROWS: usize = 8192;
+/// 子会话视图不显示的事件类型 / Event types the child session view never renders.
+pub const CHILD_VIEW_EXCLUDED_TYPES: [&str; 4] = ["job.changed", "file.change", "file.preflight", "preflight.checked"];
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const BATCH_BYTES: usize = 512 * 1024;
 const ROW_BYTES: usize = part_compaction::REPLAY_ROW_BYTES;
@@ -150,6 +157,8 @@ pub struct Subscription {
     live_deltas: bool,
     timeline_v1: bool,
     baseline_resumable: bool,
+    /// 子会话视图：跳过不显示的类型，工具输出按需取 / Child view: skip unrendered types, defer tool content.
+    child_view: bool,
     baseline_parts: Option<BaselineParts>,
     live_bases: BTreeMap<String, LiveBase>,
     pending: Option<Pending>,
@@ -398,6 +407,7 @@ impl Dispatcher {
             live_deltas,
             timeline_v1,
             baseline_resumable,
+            child_view: false,
             baseline_parts: (compact_baseline && request.mode == "baseline").then(BaselineParts::default),
             live_bases: BTreeMap::new(),
             pending: None,
@@ -603,7 +613,7 @@ impl Dispatcher {
 
     #[cfg(test)]
     pub(crate) fn history_page(&self, session: &str, after: u64, before: Option<u64>, limit: usize) -> Result<Value> {
-        self.history_page_with_window(session, after, before, limit, false, false)
+        self.history_page_with_window(session, after, before, limit, false, false, false)
     }
 
     /// A read-only timeline page with the same byte budget and projections as baseline replay.
@@ -615,6 +625,7 @@ impl Dispatcher {
         limit: usize,
         timeline_v1: bool,
         recent: bool,
+        child_view: bool,
     ) -> Result<Value> {
         let (through, after, cut, earlier) = self.store.read_with(|c| {
             let snapshot = c.unchecked_transaction()?;
@@ -633,6 +644,7 @@ impl Dispatcher {
             live_deltas: false,
             timeline_v1,
             baseline_resumable: false,
+            child_view,
             baseline_parts: None,
             live_bases: BTreeMap::new(),
             pending: None,
@@ -650,7 +662,7 @@ impl Dispatcher {
             empty_baseline: false,
             continued_baseline: false,
         };
-        let events = self.page(&mut sub, &mut page, limit.min(PAGE_ROWS))?;
+        let events = self.page(&mut sub, &mut page, limit.min(HISTORY_PAGE_ROWS))?;
         let next = if page.events_done {
             None
         } else {
@@ -684,10 +696,12 @@ impl Dispatcher {
         // Control events before the window already traveled in the first screen.
         let older_history = timeline_v1 && exact_page;
         let compact = sub.baseline_parts.is_some();
+        let child_view = sub.child_view;
+        let excluded = if child_view { serde_json::to_string(&CHILD_VIEW_EXCLUDED_TYPES)? } else { "[]".to_owned() };
         // Only baselines aggregate. Original incremental envelopes cannot
         // partially overlap a client's cached aggregate at either edge.
         let merge = pending.mode == Mode::Baseline;
-        let scan = if merge { row_limit * PART_SCAN_FACTOR } else { row_limit };
+        let scan = if merge { (row_limit * PART_SCAN_FACTOR).min(MAX_SCAN_ROWS).max(row_limit) } else { row_limit };
         let (events,last,done,read,decoded,floor)=self.store.read_with(move |c| {
             let snapshot=c.unchecked_transaction()?;
             let floor=part_compaction::floor(&snapshot,h+1)?;
@@ -696,7 +710,7 @@ impl Dispatcher {
                 SELECT gseq FROM event INDEXED BY event_stream_gseq
                 WHERE stream_id IN (SELECT value FROM json_each(?1)) AND gseq>?2 AND gseq<=COALESCE((SELECT gseq FROM
                     (SELECT gseq,part_boundaries IS NOT NULL AS packed FROM event WHERE gseq>?3 ORDER BY gseq LIMIT 1)
-                     WHERE packed),?3) AND (?4 OR type<>'device.changed')
+                     WHERE packed),?3) AND (?4 OR type<>'device.changed') AND type NOT IN (SELECT value FROM json_each(?12))
                      AND CASE WHEN stream_id='global' THEN 1 WHEN type IN (
                          'session.created','session.changed','tier.decision','effort.changed','context.usage',
                          'permission.requested','permission.resolved','context.bridge_handoff_mode',
@@ -714,6 +728,10 @@ impl Dispatcher {
                      WHEN ?11 AND e.type='job.changed' THEN CASE WHEN json_type(e.payload_json,'$.background')='true'
                          THEN (SELECT json_group_object(key,json(e.payload_json -> key)) FROM json_each(e.payload_json)
                              WHERE key IN ('job_id','background','kind','state','command_summary','output_summary')) ELSE '{}' END
+                     WHEN ?13 AND e.type='tool.state' AND COALESCE(json_extract(e.payload_json,'$.name'),'') NOT IN ('report','prefetch')
+                         AND (json_type(e.payload_json,'$.output') IS NOT NULL OR json_type(e.payload_json,'$.display') IS NOT NULL
+                             OR json_type(e.payload_json,'$.error') IS NOT NULL)
+                     THEN json_set(json_remove(e.payload_json,'$.output','$.display','$.error'),'$.replay_content_deferred',json('true'))
                      WHEN (?8 OR ?11) AND e.type='tool.state' AND COALESCE(json_extract(e.payload_json,'$.name'),'') NOT IN ('report','prefetch')
                          AND (COALESCE(length(CAST(json_extract(e.payload_json,'$.output') AS BLOB)),0)
                              +COALESCE(length(CAST(json_extract(e.payload_json,'$.display') AS BLOB)),0)
@@ -726,7 +744,7 @@ impl Dispatcher {
                  SELECT CASE WHEN length(CAST(e.data AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
                  THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(e.data)) END, e.part_boundaries
                  FROM projected e ORDER BY e.gseq")?;
-            let mut rows=q.query((streams,after,h,manage,scan as u64,ROW_BYTES as u64,window_gseq,timeline_v1,TOOL_INLINE_BYTES as u64,older_history,compact))?;
+            let mut rows=q.query((streams,after,h,manage,scan as u64,ROW_BYTES as u64,window_gseq,timeline_v1,TOOL_INLINE_BYTES as u64,older_history,compact,excluded,child_view))?;
             let mut out: Vec<Value>=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;let mut full=false;
             'physical: while let Some(r)=rows.next()? {
                 let raw:Option<String>=r.get(0)?;

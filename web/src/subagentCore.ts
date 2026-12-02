@@ -182,6 +182,24 @@ export function mergeChildEvents(
   return [...byKey.values()].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
 }
 
+/** 子会话里点开的工具：把按需取回的完整字段合回对应事件 / Merge on-demand tool content into the child view's events. */
+export function applyChildToolContent(
+  events: readonly DurableEvent[],
+  seq: string,
+  fields: Record<string, unknown>,
+): DurableEvent[] {
+  return events.map((event) => event.type === "tool.state" && event.seq === seq && event.data?.replay_content_deferred === true
+    ? { ...event, data: { ...event.data, ...fields, replay_content_deferred: false } } : event);
+}
+
+/** 整体替换子会话事件时，沿用已取回完整内容的工具事件 / Keep loaded tool content when replacing the child view's events. */
+export function carryLoadedToolContent(previous: readonly DurableEvent[], next: DurableEvent[]): DurableEvent[] {
+  const loaded = new Map<string, DurableEvent>();
+  for (const e of previous) if (e.type === "tool.state" && e.data?.replay_content_deferred === false && e.event_id) loaded.set(e.event_id, e);
+  if (loaded.size === 0) return next;
+  return next.map((e) => e.type === "tool.state" && e.data?.replay_content_deferred === true ? loaded.get(e.event_id) ?? e : e);
+}
+
 export interface ChildSessionViewData {
   taskText: string;
   toolEvents: DurableEvent[];

@@ -46,8 +46,14 @@ pub(super) const ROUTES: &[Route] = &[
             if params.get("bounded") == Some(&Value::Bool(true)) {
                 let timeline_v1 = params["timeline_v1"] == true;
                 let recent = timeline_v1 && params["recent"] == true;
+                // 可选 view:"child"；旧客户端不传时行为不变 / Optional view:"child"; absent keeps old behaviour.
+                let child_view = match params.get("view") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::String(v)) if v == "child" => true,
+                    Some(_) => return Err(Error::invalid()),
+                };
                 if recent && (after != 0 || before.is_none_or(|seq| seq == 0)) { return Err(Error::invalid()); }
-                return server.dispatcher.history_page_with_window(session, after, before, limit as usize, timeline_v1, recent);
+                return server.dispatcher.history_page_with_window(session, after, before, limit as usize, timeline_v1, recent, child_view);
             }
             let bounds = harness_store::part_compaction::EventBounds {
                 after_seq: after, through_seq: before.map(|n| n.saturating_sub(1)), ..Default::default()

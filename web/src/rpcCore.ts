@@ -1155,10 +1155,13 @@ export async function readSessionEventsNewestFirst(
   client: Pick<HarnessRpcClient, "call">,
   id: string,
   stillOpen: () => boolean,
-  options: { window?: number; onPage?: (collected: DurableEvent[]) => void } = {},
+  options: { window?: number; olderWindow?: number; view?: "child"; onPage?: (collected: DurableEvent[]) => void } = {},
 ): Promise<DurableEvent[]> {
   type Page = { events: DurableEvent[]; through_seq: string; next_cursor: string | null };
-  const span = BigInt(options.window ?? 500);
+  // 首窗小、先出最新内容；投影后事件稀疏，更早的窗口放大以减少往返 / Small first window for the newest content; projected history is sparse, so older windows are wider.
+  let span = BigInt(options.window ?? 500);
+  const olderSpan = BigInt(options.olderWindow ?? options.window ?? 5000);
+  const view = options.view ? { view: options.view } : {};
   const probe = await client.call<Page>("session.events", { session_id: id, after_seq: "0", limit: 1, bounded: true });
   if (!stillOpen()) return [];
   let upper = BigInt(probe.through_seq) + 1n; // exclusive
@@ -1169,7 +1172,7 @@ export async function readSessionEventsNewestFirst(
     let after = lower;
     for (;;) {
       const page = await client.call<Page>("session.events",
-        { session_id: id, after_seq: after.toString(), before_seq: upper.toString(), limit: 500, bounded: true });
+        { session_id: id, after_seq: after.toString(), before_seq: upper.toString(), limit: 500, bounded: true, ...view });
       if (!stillOpen()) return collected;
       chunk.push(...page.events);
       if (!page.next_cursor) break;
@@ -1180,6 +1183,7 @@ export async function readSessionEventsNewestFirst(
     collected = [...chunk, ...collected];
     options.onPage?.(collected);
     upper = lower + 1n;
+    span = olderSpan;
   }
   return collected;
 }
@@ -1190,16 +1194,17 @@ export async function readSessionEventsSince(
   id: string,
   afterSeq: string,
   stillOpen: () => boolean,
-  options: { limit?: number; onPage?: (collected: DurableEvent[]) => void } = {},
+  options: { limit?: number; view?: "child"; onPage?: (collected: DurableEvent[]) => void } = {},
 ): Promise<DurableEvent[]> {
   let after = afterSeq;
+  const view = options.view ? { view: options.view } : {};
   const collected: DurableEvent[] = [];
   // 服务端单页上限 500；子会话大多是流式增量，逐页 100 条在手机上要几十次往返 / Server caps pages at 500; 100-per-page needs dozens of round trips on phones.
   const limit = options.limit ?? 100;
   while (stillOpen()) {
     const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
       "session.events",
-      { session_id: id, after_seq: after, limit, bounded: true },
+      { session_id: id, after_seq: after, limit, bounded: true, ...view },
     );
     if (!stillOpen()) return collected;
     collected.push(...page.events);

@@ -254,3 +254,82 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     assert_eq!(physical, (2, 0));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
+    use crate::replay::{HISTORY_PAGE_ROWS, PAGE_BYTES};
+    let f = Fixture::new();
+    let sid = f.create();
+    let dispatcher = &f.service.dispatcher;
+    let append = |kind: &str, data: Value| append_internal_event(dispatcher, &sid, kind, Some("r"), data, None, auth::now_ms()).unwrap();
+    let read_all = |child: bool, limit: usize| {
+        let (mut after, mut pages, mut out) = (0u64, 0, Vec::new());
+        loop {
+            let page = dispatcher.history_page_with_window(&sid, after, None, limit, false, false, child).unwrap();
+            pages += 1;
+            assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES);
+            let events = page["events"].as_array().unwrap().clone();
+            assert!(events.len() <= limit.min(HISTORY_PAGE_ROWS));
+            out.extend(events);
+            match page["next_cursor"].as_str() {
+                Some(next) => { let next: u64 = next.parse().unwrap(); assert!(next > after); after = next; }
+                None => return (out, pages),
+            }
+        }
+    };
+    append("run.started", json!({"run_id":"r"}));
+    // 一段超过行数上限的连续排除行 / A run of excluded rows longer than the row cap.
+    for i in 0..(HISTORY_PAGE_ROWS + 40) { append(if i % 2 == 0 { "job.changed" } else { "file.change" }, json!({"job_id":format!("j{i}"),"path":"a"})); }
+    let big = "x".repeat(4 * 1024);
+    for i in 0..120 {
+        append("tool.state", json!({"call_id":format!("c{i}"),"name":"read","state":"completed","h_summary":"sum","command_summary":"cmd","output":big,"display":{"kind":"text","text":"d"}}));
+    }
+    append("tool.state", json!({"call_id":"rep","name":"report","state":"completed","arguments":{"text":"done"},"output":"ok"}));
+    append("file.preflight", json!({"path":"a"}));
+    append("preflight.checked", json!({"ok":true}));
+    append("run.finished", json!({"status":"succeeded"}));
+
+    // A: 行数上限放宽后，字节上限仍让页提前结束 / Byte cap still ends pages under the wider row cap.
+    let first = dispatcher.history_page_with_window(&sid, 0, None, 500, false, false, false).unwrap();
+    let n = first["events"].as_array().unwrap().len();
+    assert!(n > 32, "row cap widened beyond the baseline page: {n}");
+    let (full, full_pages) = read_all(false, 500);
+    assert!(full_pages >= 3, "120 x 4KB outputs must span several 256KB pages");
+    // session.created + run.started + 排除行 + 工具 + 预检 + run.finished
+    assert_eq!(full.len(), 2 + HISTORY_PAGE_ROWS + 40 + 121 + 2 + 1);
+    let mut seqs: Vec<u64> = full.iter().map(|e| e["seq"].as_str().unwrap().parse().unwrap()).collect();
+    let sorted = { let mut s = seqs.clone(); s.dedup(); s };
+    assert_eq!(seqs.len(), sorted.len());
+    seqs.sort();
+
+    // B + C: 子会话视图过滤类型、游标连续，工具输出不下发 / Child view filters types, keeps cursors, defers tool output.
+    let (child, child_pages) = read_all(true, 500);
+    assert!(child_pages < full_pages);
+    let types: Vec<&str> = child.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    for t in crate::replay::CHILD_VIEW_EXCLUDED_TYPES { assert!(!types.contains(&t), "{t} leaked"); }
+    assert_eq!(child.len(), 2 + 121 + 1, "filtered run must not stop the cursor early");
+    assert_eq!(types.last(), Some(&"run.finished"));
+    for e in child.iter().filter(|e| e["type"] == "tool.state" && e["data"]["name"] == "read") {
+        let d = &e["data"];
+        assert!(d.get("output").is_none() && d.get("display").is_none() && d.get("error").is_none());
+        assert_eq!(d["replay_content_deferred"], true);
+        assert_eq!(d["h_summary"], "sum");
+        assert_eq!(d["command_summary"], "cmd");
+        assert_eq!(d["state"], "completed");
+    }
+    let report = child.iter().find(|e| e["data"]["call_id"] == "rep").unwrap();
+    assert_eq!(report["data"]["arguments"]["text"], "done");
+    // 点开时 tool.content 取回完整输出 / tool.content still returns the full fields on demand.
+    let tool = child.iter().find(|e| e["data"]["call_id"] == "c3").unwrap();
+    let mut offset = 0u64; let mut text = String::new();
+    loop {
+        let chunk = dispatcher.tool_content(json!({"session_id":sid,"seq":tool["seq"],"offset":offset})).unwrap();
+        text.push_str(chunk["text"].as_str().unwrap());
+        match chunk["next_offset"].as_u64() { Some(n) => offset = n, None => break }
+    }
+    let fields: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(fields["output"], big);
+    assert_eq!(fields["display"]["text"], "d");
+    // 小 limit 下游标仍正确 / Cursors stay correct with tiny limits too.
+    let (tiny, _) = read_all(true, 7);
+    assert_eq!(tiny.iter().map(|e| e["seq"].clone()).collect::<Vec<_>>(), child.iter().map(|e| e["seq"].clone()).collect::<Vec<_>>());
+}

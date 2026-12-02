@@ -1007,6 +1007,34 @@ test("child session history loads newest window first, then prepends older windo
   } finally { client.disconnect(); }
 });
 
+test("child view history sends view:child, keeps a small first window and widens older windows", async () => {
+  const { client, ws } = await connectMockClient();
+  try {
+    const reading = readSessionEventsNewestFirst(client, "child", () => true, { view: "child" });
+    const probe = JSON.parse(ws.sent[1]);
+    assert.equal(probe.params.view, undefined);
+    reply(ws, 1, { events: [], through_seq: "12000", next_cursor: "1" });
+    await turn();
+    const newest = JSON.parse(ws.sent[2]).params;
+    assert.equal(newest.view, "child");
+    assert.equal(newest.after_seq, "11500"); assert.equal(newest.before_seq, "12001");
+    reply(ws, 2, { events: [makeEvent("11990", "11990", "tool.state", {})], through_seq: "12000", next_cursor: null });
+    await turn();
+    const older = JSON.parse(ws.sent[3]).params;
+    assert.equal(older.view, "child");
+    assert.equal(older.after_seq, "6500"); assert.equal(older.before_seq, "11501");
+    reply(ws, 3, { events: [], through_seq: "12000", next_cursor: null });
+    await turn();
+    const third = JSON.parse(ws.sent[4]).params;
+    assert.equal(third.after_seq, "1500"); assert.equal(third.before_seq, "6501");
+    reply(ws, 4, { events: [], through_seq: "12000", next_cursor: null });
+    await turn();
+    reply(ws, 5, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "12000", next_cursor: null });
+    const all = await reading;
+    assert.deepEqual(all.map((e) => e.seq), ["1", "11990"]);
+  } finally { client.disconnect(); }
+});
+
 test("opening an archive pages read-only history without sending a subscription", async () => {
   const { client, ws } = await connectMockClient();
   try {
