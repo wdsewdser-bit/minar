@@ -115,6 +115,7 @@ pub struct Server {
     pub dispatcher: Dispatcher,
     pub allowlist: Allowlist,
     pub rpc: Arc<rpc::RpcService>,
+    rpc_read_slots: Arc<tokio::sync::Semaphore>,
     pub runtime: Option<Arc<runtime_bridge::RuntimeService>>,
     pub web_dist: Option<PathBuf>,
     lan_entries: Arc<std::sync::RwLock<Vec<Option<String>>>>,
@@ -124,9 +125,13 @@ impl Server {
         store.expire_attachments(auth::now_ms())?;
         let auth = Auth::new(store.clone());
         let dispatcher = Dispatcher::new(store.clone())?;
+        // 逐请求鉴权、握手和回放分页也用同一个读池：并发读最多占到“读池减一”，始终留一个连接给它们。
+        // Auth checks, handshakes and replay pages share the read pool, so parallel reads leave one connection free.
+        let rpc_read_slots = Arc::new(tokio::sync::Semaphore::new(Self::rpc_read_slot_count(&store)));
         Ok(Self {
             store,
             rpc: Arc::new(rpc::RpcService::new()),
+            rpc_read_slots,
             auth,
             dispatcher,
             allowlist,
@@ -135,6 +140,14 @@ impl Server {
             lan_entries: Arc::new(std::sync::RwLock::new(Vec::new())),
         })
     }
+    /// The read concurrency budget shared by all WebSocket connections.
+    pub fn rpc_read_slots(&self) -> &tokio::sync::Semaphore {
+        &self.rpc_read_slots
+    }
+    fn rpc_read_slot_count(store: &Store) -> usize {
+        store.read_pool_size().saturating_sub(1).max(1)
+    }
+
     /// 仅从已绑定监听器生成手机链接，保留配置顺序 / Build phone links only from bound listeners, in configuration order.
     fn phone_pair_info(&self, code: &str, expires: i64) -> serde_json::Value {
         let entries = self.lan_entries.read().expect("LAN entry lock");

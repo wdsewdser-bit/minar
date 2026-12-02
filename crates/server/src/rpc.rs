@@ -120,6 +120,8 @@ fn response(id: Value, result: Result<Value>) -> Value {
 // terminal Close best-effort and letting revocation interrupt an ordinary send.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const SLOW_REQUEST_THRESHOLD: Duration = Duration::from_millis(500);
+// 在途（含等许可的）只读请求上限；到顶后暂不取后续请求 / In-flight reads (queued for a slot included); later requests wait once it is reached.
+const PARALLEL_READ_CAP: usize = 16;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) const BASELINE_GZIP_V1: &str = "baseline_gzip_v1";
 const GZIP_THRESHOLD_BYTES: usize = 2048;
@@ -278,6 +280,35 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
     }
 }
 
+// Read scope alone does not rule out connection state or side effects.
+// In particular session.get can enqueue a decision warm-up audit write.
+fn is_parallel_read(method: &str) -> bool {
+    matches!(method, "session.list" | "session.subagents" | "usage.get" | "session.events" | "tool.content" | "message.content")
+}
+
+async fn dispatch_parallel_read(
+    server: Server,
+    device: Device,
+    id: String,
+    method: String,
+    params: Value,
+    received_at: Instant,
+) -> Value {
+    let Ok(permit) = server.rpc_read_slots.clone().acquire_owned().await else {
+        return response(json!(id), Err(Error::internal()));
+    };
+    let request_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        // Hold the slot even if the connection drops the JoinHandle.
+        let _permit = permit;
+        let started_at = Instant::now();
+        let result = tokio::runtime::Handle::current().block_on(dispatch(&server, &device, &method, params));
+        log_slow_request(&method, &request_id, &device, received_at, started_at);
+        result
+    }).await.unwrap_or_else(|_| Err(Error::internal()));
+    response(json!(id), result)
+}
+
 async fn run(socket: WebSocket, server: Server, device: Device) {
     let (sink, source) = socket.split();
     let mut conn = Connection {
@@ -309,8 +340,8 @@ async fn run(socket: WebSocket, server: Server, device: Device) {
 }
 
 // Read independently of the writer so replay/backpressure cannot delay an
-// authorized stop. Ordinary RPCs dispatch serially in wire order and can
-// interleave with replay pages.
+// authorized stop. Requests are admitted in wire order; allowlisted reads
+// can finish out of order and interleave with replay pages.
 async fn receive_requests(
     mut source: SplitStream<WebSocket>,
     server: &Server,
@@ -382,6 +413,7 @@ async fn serve(
     let mut baseline_resumable = false;
     let mut subscription: Option<Subscription> = None;
     let mut normal: Option<BoxFuture<'_, Value>> = None;
+    let mut reads = FuturesUnordered::new();
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut changes = server.dispatcher.subscribe_changes();
@@ -431,11 +463,12 @@ async fn serve(
                 }
             },
             Some(reply) = interrupts.recv() => conn.send(reply).await?,
+            Some(reply) = reads.next(), if !reads.is_empty() => conn.send(reply).await?,
             reply = async { normal.as_mut().expect("pending RPC").await }, if normal.is_some() => {
                 normal = None;
                 conn.send(reply).await?;
             }
-            message = requests.recv(), if normal.is_none() => {
+            message = requests.recv(), if normal.is_none() && reads.len() < PARALLEL_READ_CAP => {
                 let (text, received_at) = match message {
                     Some((Message::Text(t), received_at)) => (t, received_at),
                     None => return Ok(()),
@@ -448,6 +481,7 @@ async fn serve(
                         continue;
                     }
                 };
+                // The shared read pool can block this check when all connections are borrowed.
                 if server.auth.current(device, auth::now_ms()).is_err() {
                     return Err(CloseReason::Unauthenticated);
                 }
@@ -500,6 +534,9 @@ async fn serve(
                         }
                         Err(e) => Err(e),
                     }
+                } else if is_parallel_read(&method) {
+                    reads.push(dispatch_parallel_read(server.clone(), device.clone(), id, method, params, received_at));
+                    continue;
                 } else {
                     normal = Some(Box::pin(async move {
                         let started_at = Instant::now();
