@@ -181,6 +181,32 @@ test("mid-run inputs only split display, preserving tool lifecycles and adjacent
   assert.equal(layout.runningAnchor, "u2");
 });
 
+test("a notification queued before run.started does not take the run's tools, which carry no run_id", () => {
+  // 线上回放（run-51）：思考分片带 run_id，tool.state 不带；回合开始前排队的通知不能把工具领走。
+  n = 0;
+  const events = [
+    ev("input.enqueued", { input_id: "i1", message_id: "u1", requested_delivery: "steer" }),
+    ev("run.finished", { run_id: "r0", status: "completed" }, "r0"),
+    ev("input.enqueued", { input_id: "j1", message_id: "notice", role: "system_notification" }),
+    ev("run.started", { input_ids: ["i1"], run_id: "r1" }, "r1"),
+    ev("message.part", { message_id: "m", kind: "reasoning", text: "先看代码" }, "r1"),
+    ev("tool.state", { call_id: "c", name: "run_code", state: "running" }),
+    ev("tool.state", { call_id: "c", name: "run_code", state: "completed" }),
+    ev("message.part", { message_id: "m", kind: "reasoning", text: "再跑测试" }, "r1"),
+    ev("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
+    ev("message.part", { message_id: "m", kind: "reasoning", text: "正在想下一步" }, "r1"),
+  ];
+  const layout = layoutTurnEvents(events, "r1");
+  assert.deepEqual([...layout.byAnchor.keys()], ["u1"]);
+  assert.deepEqual(layout.byAnchor.get("u1"), events.slice(4));
+  assert.equal(layout.runningAnchor, "u1");
+  const flow = turnFlow(layout.byAnchor.get("u1")!, { liveTail: true });
+  assert.deepEqual(flow.map((s) => s.kind), ["group", "reasoning"]);
+  assert.deepEqual(flow.at(-1), { kind: "reasoning", key: "10", text: "正在想下一步", messageId: "m" });
+  const group = flow[0] as Extract<typeof flow[number], { kind: "group" }>;
+  assert.deepEqual(group.items.map((s) => s.kind), ["reasoning", "tool", "reasoning", "tool"]);
+});
+
 test("idle session keeps server-reported background children running", () => {
   const items = mergeSubagentItems([{ child_id: "c1", call_id: "k1", state: "running", background: true, child_session: true } as SubagentItem], [], true);
   assert.equal(splitSubagents(items).running.length, 1);
