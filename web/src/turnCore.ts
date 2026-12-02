@@ -45,50 +45,82 @@ export function prefetchReasonLabel(data: Record<string, unknown> | undefined): 
 const TURN_TYPES = (t: string) =>
   t === "tool.state" || t === "message.part" || t === "context.activated" || t === "context.bridge_handoff" || t === "tier.decision" || t.startsWith("prefetch.") || t.startsWith("subagent.");
 
-/**
- * 把会话事件按所属用户消息分组：输入 → 运行（run.started.input_ids）→ 事件 run_id。
- * 没有 run_id 的预取/调用按 input_id、call_id 回到发起它的那条用户消息 /
- * Group session events by the user message that owns them, via input ids and run ids.
- */
+/** Group events by the input that owns the run, independent of display position. */
 export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]> {
+  return layoutTurnEvents(events).byOwner;
+}
+
+/** An input arriving mid-run breaks the display flow, not the run's ownership. */
+export function layoutTurnEvents(events: DurableEvent[], activeRunId?: string | null) {
   const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
   const inputs = new Map<string, string>();
-  const runs = new Map<string, string>();
-  const calls = new Map<string, string>();
-  const out = new Map<string, DurableEvent[]>();
+  const runOwners = new Map<string, string>();
+  const calls = new Map<string, { owner: string; anchor: string }>();
+  const byOwner = new Map<string, DurableEvent[]>();
+  const byAnchor = new Map<string, DurableEvent[]>();
+  const firstPartAnchor = new Map<string, string>();
   let owner = "";
-  const push = (id: string, e: DurableEvent) => {
+  let openRun: string | undefined;
+  let continuation: string | undefined;
+  let textPart: { messageId: unknown; anchor: string } | undefined;
+  let runningAnchor: string | undefined;
+  const push = (map: Map<string, DurableEvent[]>, id: string, e: DurableEvent) => {
     if (!id) return;
-    const list = out.get(id);
+    const list = map.get(id);
     if (list) list.push(e);
-    else out.set(id, [e]);
+    else map.set(id, [e]);
   };
   for (const e of sorted) {
     const d = (e.data ?? {}) as Record<string, unknown>;
+    const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
     if (e.type === "input.enqueued") {
       owner = String(d.message_id ?? d.input_id ?? "");
       if (typeof d.input_id === "string") inputs.set(d.input_id, owner);
+      if (openRun && owner) continuation = owner;
       continue;
     }
     if (e.type === "run.started") {
-      const ids = Array.isArray(d.input_ids) ? (d.input_ids as unknown[]).map(String) : [];
+      const ids = Array.isArray(d.input_ids) ? d.input_ids.map(String) : [];
       const runOwner = ids.map((i) => inputs.get(i)).find(Boolean) ?? owner;
-      if (e.run_id) runs.set(e.run_id, runOwner);
+      openRun = explicitRun;
+      continuation = textPart = undefined;
+      if (openRun && runOwner) runOwners.set(openRun, runOwner);
       continue;
+    }
+    if (e.type === "run.finished" && explicitRun === openRun) {
+      openRun = continuation = textPart = undefined;
     }
     if (!TURN_TYPES(e.type)) continue;
     const byInput = typeof d.input_id === "string" ? inputs.get(d.input_id) : undefined;
     const callId = typeof d.call_id === "string" ? d.call_id : undefined;
     const byCallInput = callId?.startsWith("prefetch-") ? inputs.get(callId.slice(9)) : undefined;
-    const byRun = e.run_id ? runs.get(e.run_id) : undefined;
-    // 同一 call_id 可能在不同回合复用，按 run 区分；没有 run_id 的生命周期事件沿用首次归属 / Call ids may repeat across runs.
-    const callKey = callId ? `${e.run_id ?? ""}\u0001${callId}` : "";
-    const known = callId ? calls.get(callKey) ?? (e.run_id ? undefined : calls.get(`\u0001${callId}`) ?? [...calls.entries()].reverse().find(([k]) => k.endsWith(`\u0001${callId}`))?.[1]) : undefined;
-    const who = byInput ?? byCallInput ?? byRun ?? known ?? (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ?? owner;
-    if (callId && !calls.has(callKey)) calls.set(callKey, who);
-    push(who, e);
+    const inlineTool = e.type === "tool.state" && callId && !callId.startsWith("prefetch");
+    const inline = e.type === "message.part" || inlineTool || e.type === "context.activated" || e.type === "context.bridge_handoff" || e.type.startsWith("subagent.");
+    // Some bridge tool events omit run_id. Treat them as part of the run that is open at their seq.
+    const runId = explicitRun ?? (inline ? openRun : undefined);
+    const byRun = runId ? runOwners.get(runId) : undefined;
+    // Call IDs can be reused across runs. Keep a call's lifecycle in its first display segment.
+    const callSuffix = "\u0001" + callId;
+    const callKey = (runId ?? "") + callSuffix;
+    const known = callId ? calls.get(callKey) ?? (runId ? undefined : [...calls.entries()].reverse().find(([k]) => k.endsWith(callSuffix))?.[1]) : undefined;
+    const input = byInput ?? byCallInput;
+    const who = input ?? byRun ?? known?.owner ?? (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ?? owner;
+    const output = e.type === "message.part" || (inlineTool && !known && !d.parent_call_id && !d.subagent_call_id) || isWindowSwitch(e);
+    const inOpenRun = !!openRun && runId === openRun;
+    const isText = e.type === "message.part" && d.kind !== "reasoning";
+    // Keep consecutive answer chunks together so Markdown and inline notes can span chunks.
+    const textAnchor = inOpenRun && isText && textPart && textPart.messageId === d.message_id ? textPart.anchor : undefined;
+    const anchor = input ?? known?.anchor ?? textAnchor ?? (inline && inOpenRun ? continuation : undefined) ?? who;
+    if (output && inOpenRun) textPart = isText ? { messageId: d.message_id, anchor } : undefined;
+    if (callId && !calls.has(callKey)) calls.set(callKey, { owner: who, anchor });
+    push(byOwner, who, e);
+    push(byAnchor, anchor, e);
+    if (anchor && e.type === "message.part" && typeof d.message_id === "string" && !firstPartAnchor.has(d.message_id)) {
+      firstPartAnchor.set(d.message_id, anchor);
+    }
+    if (output && anchor && runId && runId === activeRunId) runningAnchor = anchor;
   }
-  return out;
+  return { byOwner, byAnchor, runOwners, firstPartAnchor, runningAnchor };
 }
 
 export type GroupChildSegment =

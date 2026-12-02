@@ -9,7 +9,7 @@ import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatus
 import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
 import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
-import { orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
+import { layoutTurnEvents, orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
 const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true }, appType: "custom" });
@@ -137,6 +137,48 @@ test("late user row of an earlier run (input outside the window) also moves up",
   for (const event of events) state = reduceState(state, { type: "event.received", event });
   const s = state.sessions.s;
   assert.deepEqual(orderMessagesByRun(s.messages, s.events, runIdsByUserTurn(s.events)).map((m) => m.message_id), ["u26", "a26", "u27"]);
+});
+
+test("run-33 replay renders live reasoning after a tool that followed a queued input", () => {
+  // Minimal SQLite replay: original seq/gseq and relationships, anonymized IDs and display text.
+  const timeline: DurableEvent[] = JSON.parse(readFileSync(new URL("./fixtures/streaming-reasoning-run-33.json", import.meta.url), "utf8"));
+  const state = reduceState(createInitialState(), { type: "baseline.commit", logEpoch: "test", baseline: {
+    subscriptionKey: "session", sessionIds: ["session"], cutGseq: timeline.at(-1)!.gseq, timeline, liveBlocks: [],
+  }});
+  const session = state.sessions.session;
+  assert.equal(session.activeRunId, "run-33");
+  const html = strip(renderToString(() => MessageList({ session, live: [], noProvider: false,
+    waiting: { seconds: 632, phase: null, lastOutputSeconds: 3 }, unsupported: () => false,
+    onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
+  const first = html.indexOf("first tool</span>");
+  const queued = html.indexOf('data-message-id="queued"');
+  const second = html.indexOf("second tool</span>");
+  const thinking = html.indexOf("进行中 · After second tool: streaming reasoning.");
+  const status = html.indexOf('class="run-status"');
+  assert.match(html, /已排队/);
+  assert.ok(first >= 0 && first < queued && queued < second, `the queued card stays between the tools: ${first}, ${queued}, ${second}`);
+  assert.ok(second < thinking && thinking < status, `the live thinking summary follows the second tool, before the status bar: ${second}, ${thinking}, ${status}`);
+});
+
+test("mid-run inputs only split display, preserving tool lifecycles and adjacent answer chunks", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { input_id: "i1", message_id: "u1" }),
+    ev("run.started", { input_ids: ["i1"], run_id: "r1" }),
+    ev("tool.state", { call_id: "c", name: "run_code", state: "running" }),
+    ev("message.part", { message_id: "m", kind: "text", text: '正文<note kind="fact">内部' }, "r1"),
+    ev("input.enqueued", { input_id: "i2", message_id: "u2", requested_delivery: "steer" }),
+    ev("tool.state", { call_id: "c", name: "run_code", state: "completed" }),
+    ev("message.part", { message_id: "m", kind: "text", text: "记录</note>" }, "r1"),
+    ev("tool.state", { call_id: "d", name: "run_code", state: "completed" }),
+    ev("message.part", { message_id: "m", kind: "reasoning", text: "继续分析" }, "r1"),
+  ];
+  const layout = layoutTurnEvents([...events].reverse(), "r1");
+  assert.deepEqual([...layout.byOwner.keys()], ["u1"]);
+  assert.deepEqual(layout.byAnchor.get("u1"), [events[2], events[3], events[5], events[6]]);
+  assert.deepEqual(layout.byAnchor.get("u2"), events.slice(7));
+  assert.deepEqual(turnFlow(layout.byAnchor.get("u1")!).at(-1), { kind: "text", key: "4", text: "正文", messageId: "m" });
+  assert.equal(layout.runningAnchor, "u2");
 });
 
 test("idle session keeps server-reported background children running", () => {

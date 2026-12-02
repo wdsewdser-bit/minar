@@ -6,7 +6,7 @@ import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
-import { eventsByTurn, formatTurnUsage, hasDurableParts, inputDeliveryByMessage, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
+import { formatTurnUsage, hasDurableParts, inputDeliveryByMessage, isWindowSwitch, layoutTurnEvents, orderMessagesByRun, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
@@ -60,18 +60,24 @@ export function MessageList(props: MessageListProps) {
   // Live, durable and legacy-final cards can use different layouts but share a fold viewport.
   const thinkingScroll = new Map<string, number>();
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));
-  const turns = createMemo(() => eventsByTurn(props.session?.events ?? []));
+  const turns = createMemo(() => layoutTurnEvents(props.session?.events ?? [], props.session?.activeRunId));
   /** 助手和工具消息归属的回合输入 / Turn input owning each assistant or tool message. */
   const owners = createMemo(() => {
     const map = new Map<string, string>();
     let owner = "";
-    for (const m of messages()) { if (isTurnInput(m)) owner = m.message_id; else if (owner) map.set(m.message_id, owner); }
+    for (const m of messages()) {
+      if (isTurnInput(m)) owner = m.message_id;
+      else {
+        const input = (m.run_id ? turns().runOwners.get(m.run_id) : undefined) ?? owner;
+        if (input && byId().has(input)) map.set(m.message_id, input);
+      }
+    }
     return map;
   });
   /** 有持久分块的回合：正文由分块按 seq 穿插渲染，聚合消息只留页脚 / Turns rendered from durable parts. */
   const partTurns = createMemo(() => {
     const set = new Set<string>();
-    for (const [id, evs] of turns()) if (hasDurableParts(evs)) set.add(id);
+    for (const [id, evs] of turns().byOwner) if (hasDurableParts(evs)) set.add(id);
     return set;
   });
   const footers = createMemo(() => {
@@ -172,10 +178,15 @@ export function MessageList(props: MessageListProps) {
                   </Show>
                   <Show when={isTurnInput(msg())}>
                     <TurnBody
-                      events={turns().get(id) ?? []}
+                      events={turns().byAnchor.get(id) ?? []}
                       thinkingScroll={thinkingScroll}
-                      running={!!props.session?.activeRunId && (inputRunIds().get(id) === props.session.activeRunId ||
-                        (!inputDelivery().has(id) && inputRunIds().size === 0 && lastInput() === id))}
+                      thinkingFoldId={(messageId) => {
+                        const first = turns().firstPartAnchor.get(messageId);
+                        const fold = thinkingFoldId(messageId);
+                        return first && first !== id ? `${fold}:continuation:${id}` : fold;
+                      }}
+                      running={!!props.session?.activeRunId && (turns().runningAnchor ? turns().runningAnchor === id :
+                        inputRunIds().get(id) === props.session.activeRunId || (inputRunIds().size === 0 && lastInput() === id))}
                       idle={!props.session?.activeRunId}
                       fallbackUsage={(() => {
                         const rid = inputRunIds().get(id);
@@ -355,7 +366,7 @@ function ToolGroup(props: {
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
@@ -376,7 +387,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
       livePart = partKey;
       liveFoldParts.set(messageId, livePart);
     }
-    const fold = thinkingFoldId(messageId);
+    const fold = props.thinkingFoldId(messageId);
     return livePart === partKey ? fold : fold + ":" + partKey;
   };
   const childFoldId = (seg: GroupChildSegment, allKeys?: Set<string>) =>
@@ -468,7 +479,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
                     layoutOrder={flowKeys()}
                     reasoningFoldId={(item) => {
                       if (!item.messageId) return "part:" + item.key;
-                      const fold = thinkingFoldId(item.messageId);
+                      const fold = props.thinkingFoldId(item.messageId);
                       const livePart = liveFoldParts.get(item.messageId);
                       if (livePart === undefined) {
                         liveFoldParts.set(item.messageId, item.key);
