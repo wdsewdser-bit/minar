@@ -1147,6 +1147,43 @@ export async function readToolContent(client: Pick<HarnessRpcClient, "call">, se
   }
 }
 
+/**
+ * Read a session newest-first: the latest window arrives first, older windows are prepended afterwards.
+ * 倒序读取：先拿最新一段，再逐段往前补旧内容 / Newest window first, then older windows.
+ */
+export async function readSessionEventsNewestFirst(
+  client: Pick<HarnessRpcClient, "call">,
+  id: string,
+  stillOpen: () => boolean,
+  options: { window?: number; onPage?: (collected: DurableEvent[]) => void } = {},
+): Promise<DurableEvent[]> {
+  type Page = { events: DurableEvent[]; through_seq: string; next_cursor: string | null };
+  const span = BigInt(options.window ?? 500);
+  const probe = await client.call<Page>("session.events", { session_id: id, after_seq: "0", limit: 1, bounded: true });
+  if (!stillOpen()) return [];
+  let upper = BigInt(probe.through_seq) + 1n; // exclusive
+  let collected: DurableEvent[] = [];
+  while (upper > 1n && stillOpen()) {
+    const lower = upper - 1n - span > 0n ? upper - 1n - span : 0n; // exclusive
+    const chunk: DurableEvent[] = [];
+    let after = lower;
+    for (;;) {
+      const page = await client.call<Page>("session.events",
+        { session_id: id, after_seq: after.toString(), before_seq: upper.toString(), limit: 500, bounded: true });
+      if (!stillOpen()) return collected;
+      chunk.push(...page.events);
+      if (!page.next_cursor) break;
+      const next = BigInt(page.next_cursor);
+      if (next <= after || next >= upper - 1n) break;
+      after = next;
+    }
+    collected = [...chunk, ...collected];
+    options.onPage?.(collected);
+    upper = lower + 1n;
+  }
+  return collected;
+}
+
 /** Incremental read-only event fetch for a session (used by live-updating child session viewer). */
 export async function readSessionEventsSince(
   client: HarnessRpcClient,

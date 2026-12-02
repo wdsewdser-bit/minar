@@ -40,6 +40,7 @@ import {
   refreshProviderCatalog,
   readArchivedSession,
   readSessionEventsSince,
+  readSessionEventsNewestFirst,
   readOlderTimeline,
   readToolContent,
   type SessionDirectory,
@@ -868,11 +869,21 @@ export function App() {
     const gen = childPollGen;
     setChildView({ id, parentId, loading: true, events: [] });
     try {
-      // 首页到达就先显示，其余分页在后台继续补齐 / Show the first page at once; later pages stream in.
-      const events = await readSessionEventsSince(client, id, "0", () => childPollGen === gen && childView()?.id === id, {
-        limit: 500,
+      // 先显示最新一段并滚到底，更早内容往上补，补时保持视口不跳 / Newest window first (scrolled to bottom); older windows prepend without moving the viewport.
+      let firstPage = true;
+      const events = await readSessionEventsNewestFirst(client, id, () => childPollGen === gen && childView()?.id === id, {
         onPage: collected => {
-          if (childPollGen === gen && childView()?.id === id) setChildView({ id, parentId, loading: false, loadingMore: true, events: mergeChildEvents([], collected) });
+          if (childPollGen !== gen || childView()?.id !== id) return;
+          const scroller = typeof document !== "undefined" ? document.querySelector<HTMLElement>(".child-session-head")?.closest<HTMLElement>(".dialog") : null;
+          const fromBottom = scroller ? scroller.scrollHeight - scroller.scrollTop : 0;
+          const wasFirst = firstPage;
+          firstPage = false;
+          setChildView({ id, parentId, loading: false, loadingMore: true, events: mergeChildEvents([], collected) });
+          requestAnimationFrame(() => {
+            const el = document.querySelector<HTMLElement>(".child-session-head")?.closest<HTMLElement>(".dialog");
+            if (!el) return;
+            el.scrollTop = wasFirst ? el.scrollHeight : el.scrollHeight - fromBottom;
+          });
         },
       });
       if (childPollGen !== gen || childView()?.id !== id) return;

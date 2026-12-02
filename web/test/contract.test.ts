@@ -523,6 +523,7 @@ import {
   bootstrapSessionSubscription,
   readArchivedSession,
   readOlderTimeline,
+  readSessionEventsNewestFirst,
   readToolContent,
   sendComposerDraft,
 } from "../src/rpcCore.ts";
@@ -976,6 +977,33 @@ test("an overlap repair waits for the current barrier, then requests the same ti
     reply(ws, 2, { subscription_key: "s", mode: "baseline", cut_gseq: "12" });
     syncBaseline(ws, "s");
     await pending;
+  } finally { client.disconnect(); }
+});
+
+test("child session history loads newest window first, then prepends older windows", async () => {
+  const { client, ws } = await connectMockClient();
+  try {
+    const pages: string[][] = [];
+    const reading = readSessionEventsNewestFirst(client, "child", () => true, { window: 2, onPage: (events) => pages.push(events.map((e) => e.seq)) });
+    const probe = JSON.parse(ws.sent[1]);
+    assert.deepEqual(probe.params, { session_id: "child", after_seq: "0", limit: 1, bounded: true });
+    reply(ws, 1, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "5", next_cursor: "1" });
+    await turn();
+    const newest = JSON.parse(ws.sent[2]).params;
+    assert.equal(newest.after_seq, "3"); assert.equal(newest.before_seq, "6");
+    reply(ws, 2, { events: [makeEvent("4", "4", "session.changed", {}), makeEvent("5", "5", "session.changed", {})], through_seq: "5", next_cursor: null });
+    await turn();
+    assert.deepEqual(pages, [["4", "5"]]);
+    const older = JSON.parse(ws.sent[3]).params;
+    assert.equal(older.after_seq, "1"); assert.equal(older.before_seq, "4");
+    reply(ws, 3, { events: [makeEvent("2", "2", "session.changed", {}), makeEvent("3", "3", "session.changed", {})], through_seq: "5", next_cursor: null });
+    await turn();
+    const oldest = JSON.parse(ws.sent[4]).params;
+    assert.equal(oldest.after_seq, "0"); assert.equal(oldest.before_seq, "2");
+    reply(ws, 4, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "5", next_cursor: null });
+    const all = await reading;
+    assert.deepEqual(all.map((e) => e.seq), ["1", "2", "3", "4", "5"]);
+    assert.deepEqual(pages.map((p) => p[0]), ["4", "2", "1"]);
   } finally { client.disconnect(); }
 });
 
