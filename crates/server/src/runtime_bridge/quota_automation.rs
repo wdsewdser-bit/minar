@@ -185,6 +185,16 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
     windows
 }
 
+impl ProviderRegistry {
+    /// Earliest pending quota wake (reset + resume delay) for a session, if any.
+    pub(crate) fn quota_wake_at_ms(&self, sid: &str) -> Option<i64> {
+        let store = self.store()?;
+        store.read_with(|c| Ok(c.query_row("SELECT MIN(reset_at_ms) FROM quota_wait WHERE session_id=?1",
+            [sid], |r| r.get::<_, Option<i64>>(0))?)).ok().flatten()
+            .map(|reset| reset.saturating_add(RESUME_SAFETY_MS))
+    }
+}
+
 // Kept separate from job_notification until due: ordinary users and restart recovery
 // must not consume or deliver a future quota wake early.
 const WAIT: &str =

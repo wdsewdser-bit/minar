@@ -267,6 +267,7 @@ impl ProviderRegistry {
                     .unwrap_or(settings.subagent_max_idle_keepalives);
                 let clock = Arc::clone(&registry.clock);
                 let elapsed = |t| harness_runtime::clock_util::elapsed(clock.as_ref(), t);
+                keeper.set_quota_wake(registry.keeper_quota_wake(&b.request));
                 let reason = keeper.reason_with(&p, false, registry.keeper_quota(&b.request), elapsed);
                 let interval=p.effective_interval_secs();
                 registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|clock.now_ms()+(interval as i64*1000)-(elapsed(t).as_millis() as i64))}else{None}}));
@@ -428,6 +429,16 @@ impl ProviderRegistry {
             .lock()
             .expect("cache status")
             .insert(session.as_str().into(), status);
+    }
+    /// 订阅通道且会话有待唤醒 quota_wait 时，返回距唤醒（重置+90s）的秒数；按量通道恒为 None。
+    /// Seconds until the session's pending subscription quota wake; always None for metered API providers.
+    pub(crate) fn keeper_quota_wake(&self, req: &PreparedRequest) -> Option<u64> {
+        let kind = self.get_provider(req.provider_id.as_str())?.kind;
+        if !matches!(kind.as_str(), "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge" | "agy") {
+            return None;
+        }
+        let wake = self.quota_wake_at_ms(req.session_id.as_str())?;
+        Some((wake.saturating_sub(self.clock.now_ms()).max(0) as u64).div_ceil(1000))
     }
     pub(crate) fn keeper_quota(&self, req: &PreparedRequest) -> Option<f64> {
         let kind = self.get_provider(req.provider_id.as_str())?.kind;

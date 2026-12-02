@@ -61,6 +61,9 @@ impl RuntimeBackend for SessionBackend {
     fn cache_keepalive_quota(&self, r: &PreparedRequest) -> Option<f64> {
         self.registry.keeper_quota(r)
     }
+    fn cache_keepalive_quota_wake(&self, r: &PreparedRequest) -> Option<u64> {
+        self.registry.keeper_quota_wake(r)
+    }
     fn cache_keepalive(
         &self,
         r: PreparedRequest,

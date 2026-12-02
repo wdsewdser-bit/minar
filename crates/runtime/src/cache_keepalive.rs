@@ -234,6 +234,8 @@ pub struct Probe {
     pub cost_usd: Option<f64>,
     pub hit: Option<bool>,
 }
+/// 额度唤醒前的缓存余量 / Cache margin required before a quota wake request.
+pub const QUOTA_WAKE_SAFETY_SECS: u64 = 120;
 #[derive(Default, Debug)]
 pub struct Keeper {
     pub started: Option<Instant>,
@@ -244,6 +246,9 @@ pub struct Keeper {
     pub require_hit: bool,
     pub background_active: bool,
     pub last_attempt: Option<Instant>,
+    /// 订阅额度等待：距 quota_wait 唤醒（重置+90s）的剩余秒数；None 表示无待唤醒。
+    /// Seconds until a pending subscription quota wake (reset + 90s); None when not waiting.
+    pub quota_wake_in_secs: Option<u64>,
 }
 impl Keeper {
     pub fn background(&mut self, active: bool) {
@@ -251,6 +256,9 @@ impl Keeper {
             self.count = 0;
         }
         self.background_active = active;
+    }
+    pub fn set_quota_wake(&mut self, wake_in_secs: Option<u64>) {
+        self.quota_wake_in_secs = wake_in_secs;
     }
     pub fn pause(&mut self, reason: &str) {
         self.paused = Some(reason.into());
@@ -300,10 +308,12 @@ impl Keeper {
         if self.failures >= p.max_failures {
             return Some("failure_limit".into());
         }
-        if p.max_idle == 0 || (!self.background_active && self.count >= p.max_idle) {
+        // 订阅额度待唤醒期间保活持续到唤醒，不受空闲次数与额度阈值限制。
+        let waiting = self.quota_wake_in_secs.is_some();
+        if p.max_idle == 0 || (!waiting && !self.background_active && self.count >= p.max_idle) {
             return Some("idle_limit".into());
         }
-        if quota.is_some_and(|q| q >= p.quota_limit as f64) {
+        if !waiting && quota.is_some_and(|q| q >= p.quota_limit as f64) {
             return Some("quota_limit".into());
         }
         if elapsed(start).as_secs() >= p.ttl_secs {
@@ -329,6 +339,13 @@ impl Keeper {
                 || self
                     .last_attempt
                     .is_some_and(|t| elapsed(t).as_secs() >= 5))
+            && self.quota_wake_in_secs.is_none_or(|wake| {
+                // 唤醒请求本身会续期缓存：缓存能撑到唤醒（含余量）就不 ping。
+                self.started.is_some_and(|t| {
+                    elapsed(t).as_secs().saturating_add(wake).saturating_add(QUOTA_WAKE_SAFETY_SECS)
+                        >= p.ttl_secs
+                })
+            })
     }
     pub fn probe_finished(&mut self, started: Instant, hit: bool) {
         self.count += 1;
@@ -583,5 +600,35 @@ mod tests {
         assert!(!k.due(&p, false, None));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(k.due(&p, false, None));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn quota_wait_keeps_alive_until_wake_and_pings_only_if_cache_expires_first() {
+        let mut s = Settings::default();
+        s.providers.insert("claude".into(), 3600);
+        let p = s.resolve("claude", "m", "claude", None);
+        assert_eq!(p.ttl_secs, 3600);
+        let mut k = Keeper::default();
+        k.baseline(Instant::now(), 5000, 0);
+        // 90% 且无待唤醒：保持原有 quota_limit 停止。
+        assert_eq!(k.reason(&p, false, Some(90.0)).as_deref(), Some("quota_limit"));
+        k.set_quota_wake(Some(4 * 3600));
+        assert_eq!(k.reason(&p, false, Some(95.0)), None);
+        tokio::time::advance(Duration::from_secs(3120)).await;
+        // 缓存会在唤醒前过期：需要 ping。
+        assert!(k.due(&p, false, Some(95.0)));
+        k.probe_finished(Instant::now(), true);
+        // 超过 max_idle(=1) 仍持续保活直到唤醒。
+        assert_eq!(k.reason(&p, false, Some(95.0)), None);
+        tokio::time::advance(Duration::from_secs(3120)).await;
+        // 唤醒在 60s 后：缓存足以撑到唤醒请求，无需 ping，但不停止。
+        k.set_quota_wake(Some(60));
+        assert!(!k.due(&p, false, Some(95.0)));
+        assert_eq!(k.reason(&p, false, Some(95.0)), None);
+        // 唤醒在 20 分钟后：缓存会先过期，需要 ping。
+        k.set_quota_wake(Some(1200));
+        assert!(k.due(&p, false, Some(95.0)));
+        // 等待结束后恢复原有限制。
+        k.set_quota_wake(None);
+        assert_eq!(k.reason(&p, false, Some(95.0)).as_deref(), Some("idle_limit"));
     }
 }

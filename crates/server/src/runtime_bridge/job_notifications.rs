@@ -94,9 +94,8 @@ impl NotificationWorker {
                         let Some(request) = accept_notifications(&store, &dispatcher, &rows, max_wakes)? else {
                             continue;
                         };
-                        let reply = handle.submit_turn_channel(request).await.map_err(runtime_rpc_error)?;
-                        drop(gate);
-                        let mut outcome = reply.await.map_err(|_| Error::internal())?.map_err(runtime_rpc_error)?;
+                        let kind = rows[0].kind.clone();
+                        let Some(mut outcome) = submit_notification(&handle, request, &kind, gate).await? else { continue; };
                         let run_id = outcome.run_id.as_str().to_owned();
                         let features = features.lock().expect("features").clone();
                         turns::finalize_turn_outcome(
@@ -158,6 +157,33 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
         }), Some(format!("ev-job-recovered-{id}")), at_ms);
     }
     Ok(())
+}
+
+/// 额度收尾通知以插话（Steer）送达：在当前回合的步边界结束后立即开新回合，而不是等长回合自然结束。
+/// The quota wrap-up notice is delivered as a steer at the next step boundary, not after the turn ends.
+pub(super) fn notification_policy(kind: &str) -> Option<harness_runtime::InputPolicy> {
+    (kind == "quota.wrap").then_some(harness_runtime::InputPolicy::Steer)
+}
+
+/// Admits a notification turn, releases the admission gate, then waits for its outcome.
+/// Returns None when the input was injected into another run and has no turn of its own.
+pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request: TurnRequest, kind: &str, gate: G)
+    -> Result<Option<harness_runtime::TurnOutcome>> {
+    use harness_runtime::InputDisposition;
+    let Some(policy) = notification_policy(kind) else {
+        let reply = handle.submit_turn_channel(request).await.map_err(runtime_rpc_error)?;
+        drop(gate);
+        return Ok(Some(reply.await.map_err(|_| Error::internal())?.map_err(runtime_rpc_error)?));
+    };
+    let prepared = request.clone();
+    let (disposition, prepare, reply) = handle.admit_turn(request, policy).await.map_err(runtime_rpc_error)?;
+    drop(gate);
+    match disposition.await {
+        Ok(InputDisposition::Prepare) => { if prepare.send(prepared).is_err() { return Err(Error::internal()); } }
+        Ok(InputDisposition::Injected | InputDisposition::Uncertain) => return Ok(None),
+        Err(_) => {}
+    }
+    Ok(Some(reply.await.map_err(|_| Error::internal())?.map_err(runtime_rpc_error)?))
 }
 
 #[cfg(test)]
@@ -223,7 +249,7 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
         "display_text": summary,
         "content_ref": content_ref,
         "model_content_ref": content_ref,
-        "requested_delivery": "queue",
+        "requested_delivery": if notification_policy(&row.kind) == Some(harness_runtime::InputPolicy::Steer) { "steer" } else { "queue" },
         "notification": notification,
     });
     let sid = row.session_id.clone();
@@ -315,6 +341,51 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
 #[cfg(test)]
 mod tests {
     use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_wrap_notice_steers_in_at_the_next_step_boundary() {
+    use super::w11_review_tests::Fixture;
+    let f = Fixture::new();
+    let sid = f.create();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("a"), name:"read".into(), input:json!({"path":"missing-a"}) }],
+        vec![ModelEvent::ToolCall { call_id: CallId::new("b"), name:"read".into(), input:json!({"path":"missing-b"}) }],
+        vec![ModelEvent::TextDelta { text:"long turn done".into() }],
+        vec![ModelEvent::TextDelta { text:"wrapped up".into() }],
+    ]);
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let first = handle.submit_turn_channel(TurnRequest::new("long work")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.model.started_requests.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let payload = json!({"job_id":"quota.wrap:t","job_kind":"quota.wrap","status":"ready","summary":"QUOTA wrap up",
+        "quota_account":"claude:x","provider_id":"test","model_id":"one","reset_at_ms":auth::now_ms()+3_600_000}).to_string();
+    let s2 = sid.clone();
+    f.service.store.write_with(move |tx,_| { harness_store::enqueue_job_notification_in_tx(tx,"wrap-1",&s2,"quota.wrap",&payload,auth::now_ms())?; Ok(()) }).unwrap();
+    let row = f.service.store.get_job_notification("wrap-1").unwrap().unwrap();
+    let request = accept_notification(&f.service.store, &f.service.dispatcher, &row).unwrap().unwrap();
+    let h2 = handle.clone();
+    let wrap = tokio::spawn(async move { submit_notification(&h2, request, "quota.wrap", ()).await });
+    let drive = async { loop { gate.notify_waiters(); tokio::time::sleep(Duration::from_millis(5)).await; } };
+    let verify = async {
+        let old = first.await.unwrap().unwrap();
+        assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")),
+            "quota wrap must end the long turn at a step boundary");
+        let o = wrap.await.unwrap().unwrap().expect("notification turn");
+        // The steered notice opens the very next run. This fixture has no subscription account, so the
+        // provider route guard (not the queue) is what stops it; delivered_at needs a real route.
+        assert!(o.events.iter().any(|e| matches!(e, PersistentEvent::RunStarted { input_ids, .. }
+            if input_ids.iter().any(|id| id.0 == "jinp_wrap-1"))));
+        assert!(o.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason.contains("额度通知"))));
+        let enq = f.events(&sid, "input.enqueued");
+        assert!(enq.iter().any(|e| e["role"] == "system_notification" && e["requested_delivery"] == "steer"), "{enq:?}");
+    };
+    tokio::select! { _ = drive => unreachable!(), _ = verify => {} }
+    assert_eq!(notification_policy("job.bridge"), None);
+    assert_eq!(notification_policy("quota.resume"), None);
+}
     use crate::runtime_bridge::w11_review_tests::Fixture;
     use harness_runtime::actor::SessionActorState;
     use harness_tools::{JobKind, JobRegistry, JobState};

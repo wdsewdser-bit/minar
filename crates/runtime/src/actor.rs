@@ -134,6 +134,8 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 
     fn cache_keepalive_policy(&self, _request:&PreparedRequest)->Option<crate::cache_keepalive::Policy> {None}
     fn cache_keepalive_quota(&self, _request:&PreparedRequest)->Option<f64> {None}
+    /// Seconds until a pending subscription quota wake for this session (reset + resume delay).
+    fn cache_keepalive_quota_wake(&self, _request:&PreparedRequest)->Option<u64> {None}
     fn cache_keepalive(&self, _request:PreparedRequest, _cancel:CancellationToken)->BoxFuture<Result<crate::cache_keepalive::Probe,ProviderError>> {
         Box::pin(async {Err(ProviderError::Protocol{message:"cache keepalive unsupported".into()})})
     }
@@ -1728,7 +1730,7 @@ where
         let elapsed = |t| crate::clock_util::elapsed(self.clock.as_ref(), t).as_millis() as i64;
         let interval=p.effective_interval_secs();
         let next=self.cache_keeper.started.map(|t|self.clock.now_ms()+((interval as i64*1000)-elapsed(t)).max(0));
-        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
+        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"quota_wake_in_secs":self.cache_keeper.quota_wake_in_secs,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
     }
     async fn tick_cache_keepalive(&mut self) {
         self.cache_keeper.background(self.tools.has_background_work());
@@ -1736,6 +1738,7 @@ where
         let Some(p)=self.backend.cache_keepalive_policy(&req) else{return;};
         if self.cache_policy.as_ref().is_some_and(|old|old.ttl_secs!=p.ttl_secs || old.enabled!=p.enabled) {self.cache_keeper.pause("ttl_configuration_changed");}
         self.cache_policy=Some(p.clone());
+        self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(&req));
         if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(&req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
             let start=crate::clock_util::now(self.clock.as_ref());
             // Actor owns this await: user commands queue; no real request can race the probe.
