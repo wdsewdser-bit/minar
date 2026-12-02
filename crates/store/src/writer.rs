@@ -1,10 +1,11 @@
 use std::fs;
+use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_types::{
     BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, JobId,
@@ -314,9 +315,43 @@ fn run_periodic_checkpoint(
     }
 }
 
+/// 读连接等了这么久才拿到就记一行 / Log a read that waited this long for a connection.
+const SLOW_READ_WAIT: Duration = Duration::from_millis(100);
+/// 读连接被占用这么久就记一行 / Log a read that held its connection this long.
+const SLOW_READ_HOLD: Duration = Duration::from_millis(250);
+/// 写入从排队到回执超过这么久就记一行 / Log a write whose queue-to-ack time exceeds this.
+const SLOW_WRITE_TOTAL: Duration = Duration::from_millis(500);
+
+/// 慢读的日志行：只有调用位置和时长，不含 SQL 与参数。等待久说明池被占满，持有久说明这次读本身慢。
+/// Log line for a slow read: call site and durations only, never SQL or parameters. A long wait
+/// means the pool was exhausted; a long hold means this read itself is slow.
+fn slow_read_line(wait: Duration, hold: Duration, pool_size: usize, at: &Location<'_>) -> Option<String> {
+    (wait >= SLOW_READ_WAIT || hold >= SLOW_READ_HOLD).then(|| {
+        format!(
+            "Store read slow: wait_ms={} hold_ms={} pool={} at={}:{}",
+            wait.as_millis(), hold.as_millis(), pool_size, at.file(), at.line()
+        )
+    })
+}
+
+#[cfg(test)]
+static SLOW_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn report_slow(line: String) {
+    #[cfg(test)]
+    SLOW_LINES.lock().unwrap_or_else(|e| e.into_inner()).push(line.clone());
+    eprintln!("{line}");
+}
+
+fn slow_write_line(total: Duration, at: &Location<'_>) -> Option<String> {
+    (total >= SLOW_WRITE_TOTAL)
+        .then(|| format!("Store write slow: total_ms={} at={}:{}", total.as_millis(), at.file(), at.line()))
+}
+
 struct ReadPool {
     conns: Mutex<Vec<Connection>>,
     cv: Condvar,
+    size: usize,
 }
 
 struct PooledConnGuard<'a> {
@@ -350,13 +385,15 @@ impl ReadPool {
         Ok(Self {
             conns: Mutex::new(conns),
             cv: Condvar::new(),
+            size,
         })
     }
 
-    fn with_conn<F, T>(&self, f: F) -> Result<T, StoreError>
+    fn with_conn<F, T>(&self, at: &'static Location<'static>, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Connection) -> Result<T, StoreError>,
     {
+        let asked = Instant::now();
         let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_empty() {
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -368,7 +405,13 @@ impl ReadPool {
             pool: self,
             conn: Some(conn),
         };
-        f(conn_guard.conn.as_ref().expect("guard holds conn"))
+        let acquired = Instant::now();
+        let out = f(conn_guard.conn.as_ref().expect("guard holds conn"));
+        drop(conn_guard);
+        if let Some(line) = slow_read_line(acquired - asked, acquired.elapsed(), self.size, at) {
+            report_slow(line);
+        }
+        out
     }
 }
 
@@ -543,13 +586,15 @@ impl Store {
         })
     }
 
+    #[track_caller]
     pub fn read_with<F, T>(&self, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Connection) -> Result<T, StoreError>,
     {
-        self.inner.read_pool.with_conn(f)
+        self.inner.read_pool.with_conn(Location::caller(), f)
     }
 
+    #[track_caller]
     pub fn write_with<F, T>(&self, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Transaction<'_>, &Path) -> Result<T, StoreError> + Send + 'static,
@@ -558,6 +603,7 @@ impl Store {
         self.write_with_config(move |tx, cfg, _created| f(tx, &cfg.root_dir))
     }
 
+    #[track_caller]
     pub(crate) fn write_with_config<F, T>(&self, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<T, StoreError>
@@ -565,6 +611,8 @@ impl Store {
             + 'static,
         T: Send + 'static,
     {
+        let at = Location::caller();
+        let asked = Instant::now();
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let slot_writer = Arc::clone(&slot);
         let (ack_tx, ack_rx) = sync_channel(1);
@@ -584,7 +632,11 @@ impl Store {
                 .map_err(|_| StoreError::ChannelClosed)?;
         }
 
-        ack_rx.recv().map_err(|_| StoreError::ChannelClosed)??;
+        let acked = ack_rx.recv().map_err(|_| StoreError::ChannelClosed);
+        if let Some(line) = slow_write_line(asked.elapsed(), at) {
+            report_slow(line);
+        }
+        acked??;
         let out = slot
             .lock()
             .expect("slot mutex poisoned")
@@ -1988,4 +2040,39 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod slow_log_tests {
+    use super::*;
+
+    #[test]
+    fn slow_read_line_reports_wait_or_hold_with_call_site() {
+        let at = Location::caller();
+        let ms = Duration::from_millis;
+        assert_eq!(slow_read_line(ms(99), ms(249), 4, at), None);
+        let waited = slow_read_line(ms(100), ms(0), 4, at).unwrap();
+        assert!(waited.starts_with("Store read slow: wait_ms=100 hold_ms=0 pool=4 at="), "{waited}");
+        assert!(waited.contains(file!()), "{waited}");
+        assert!(slow_read_line(ms(0), ms(250), 4, at).unwrap().contains("hold_ms=250"));
+        assert_eq!(slow_write_line(ms(499), at), None);
+        assert!(slow_write_line(ms(500), at).unwrap().starts_with("Store write slow: total_ms=500 at="));
+    }
+
+    #[test]
+    fn slow_read_and_write_are_reported_at_the_call_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        let read_line = line!() + 1;
+        store.read_with(|_| { thread::sleep(SLOW_READ_HOLD + Duration::from_millis(20)); Ok(()) }).unwrap();
+        let write_line = line!() + 1;
+        store.write_with(|_, _| { thread::sleep(SLOW_WRITE_TOTAL + Duration::from_millis(20)); Ok(()) }).unwrap();
+        store.read_with(|_| Ok(())).unwrap();
+        let lines = SLOW_LINES.lock().unwrap().clone();
+        let here = |line: u32| format!("at={}:{line}", file!());
+        assert!(lines.iter().any(|l| l.starts_with("Store read slow: wait_ms=0 hold_ms=") && l.ends_with(&here(read_line))), "{lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("Store write slow: total_ms=") && l.ends_with(&here(write_line))), "{lines:#?}");
+        assert_eq!(lines.iter().filter(|l| l.contains(file!())).count(), 2, "fast reads stay silent: {lines:#?}");
+        store.shutdown().unwrap();
+    }
 }

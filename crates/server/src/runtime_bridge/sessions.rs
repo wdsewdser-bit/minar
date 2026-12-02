@@ -2,6 +2,46 @@
 
 use super::*;
 
+
+/// 会话目录语句。每次目录轮询都会跑，事件表上的子查询必须走索引；计划由
+/// session_list_tests::directory_queries_use_event_indexes 守住。
+/// Directory statements run on every directory poll, so their event subqueries must stay
+/// index-only; session_list_tests::directory_queries_use_event_indexes guards the plan.
+pub(super) const SESSION_LIST_SQL: &str = "SELECT s.id, s.workspace_id, w.path_display, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
+                        s.created_at_ms, s.updated_at_ms, st.last_seq,
+                        COALESCE((SELECT COALESCE(e.part_max_at_ms,e.at_ms) FROM event e
+                                  WHERE e.stream_id = s.id ORDER BY COALESCE(e.part_max_at_ms,e.at_ms) DESC LIMIT 1),
+                                 s.updated_at_ms) AS last_active_at_ms,
+                        COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq,
+                        (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id,
+                        COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra
+                 FROM session s
+                 JOIN stream st ON st.id = s.id
+                 LEFT JOIN workspace w ON w.id = s.workspace_id
+                 WHERE s.state <> 'deleted' AND s.parent_session_id IS NULL
+                   AND (?1 IS NULL OR s.workspace_id = ?1)
+                   AND (?2 IS NULL OR (?2 = 1 AND s.state = 'archived') OR (?2 = 0 AND s.state <> 'archived'))
+                   AND (?4 IS NULL OR last_event_gseq > ?4)
+                 ORDER BY CASE WHEN ?4 IS NOT NULL THEN last_event_gseq END ASC,
+                           last_active_at_ms DESC, last_event_gseq DESC, s.id DESC
+                 LIMIT ?3";
+pub(super) const WORKSPACE_LIST_SQL: &str = "SELECT w.id, w.path_display, w.created_at_ms,
+                        COALESCE(MAX(COALESCE(
+                            (SELECT COALESCE(e.part_max_at_ms,e.at_ms) FROM event e
+                             WHERE e.stream_id = s.id ORDER BY COALESCE(e.part_max_at_ms,e.at_ms) DESC LIMIT 1),
+                            s.updated_at_ms
+                        )), 0) AS last_active_at_ms,
+                        COUNT(s.id) AS session_count
+                 FROM workspace w
+                 LEFT JOIN session s ON s.workspace_id = w.id AND s.state <> 'deleted'
+                      AND s.parent_session_id IS NULL
+                 GROUP BY w.id, w.path_display, w.created_at_ms
+                 HAVING COUNT(s.id) > 0 OR w.id = 'default'
+                 ORDER BY last_active_at_ms DESC,
+                          CASE WHEN w.id = 'default' THEN 0 ELSE 1 END,
+                          w.path_display ASC,
+                          w.id ASC";
+
 impl RuntimeService {
     /// 一次性回填 0920590 之前的旧会话标题：那时标题只由前端从 input.enqueued 推导，
     /// 服务端仍存占位标题（“会话 N / Session N”）而首条用户消息已在库里。
@@ -333,26 +373,7 @@ impl RuntimeService {
                 [], |r| r.get(0),
             )?;
             // Backfilled events can advance the delta cursor without being recent activity.
-            let mut q = c.prepare(
-                "SELECT s.id, s.workspace_id, w.path_display, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
-                        s.created_at_ms, s.updated_at_ms, st.last_seq,
-                        COALESCE((SELECT COALESCE(e.part_max_at_ms,e.at_ms) FROM event e
-                                  WHERE e.stream_id = s.id ORDER BY COALESCE(e.part_max_at_ms,e.at_ms) DESC LIMIT 1),
-                                 s.updated_at_ms) AS last_active_at_ms,
-                        COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq,
-                        (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id,
-                        COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra
-                 FROM session s
-                 JOIN stream st ON st.id = s.id
-                 LEFT JOIN workspace w ON w.id = s.workspace_id
-                 WHERE s.state <> 'deleted' AND s.parent_session_id IS NULL
-                   AND (?1 IS NULL OR s.workspace_id = ?1)
-                   AND (?2 IS NULL OR (?2 = 1 AND s.state = 'archived') OR (?2 = 0 AND s.state <> 'archived'))
-                   AND (?4 IS NULL OR last_event_gseq > ?4)
-                 ORDER BY CASE WHEN ?4 IS NOT NULL THEN last_event_gseq END ASC,
-                           last_active_at_ms DESC, last_event_gseq DESC, s.id DESC
-                 LIMIT ?3",
-            )?;
+            let mut q = c.prepare(SESSION_LIST_SQL)?;
             let arch_flag: Option<i64> = archived.map(|b| if b { 1 } else { 0 });
             let mut rows = q.query((workspace_id, arch_flag, limit as i64, after))?;
             let mut out = Vec::new();
@@ -393,24 +414,7 @@ impl RuntimeService {
             // 按最近活跃时间倒序；default 即使没有会话也保留。
             // Recent directories: dedupe workspaces of all non-deleted sessions (archived included),
             // newest activity first; default is retained even with no sessions.
-            let mut wq = c.prepare(
-                "SELECT w.id, w.path_display, w.created_at_ms,
-                        COALESCE(MAX(COALESCE(
-                            (SELECT COALESCE(e.part_max_at_ms,e.at_ms) FROM event e
-                             WHERE e.stream_id = s.id ORDER BY COALESCE(e.part_max_at_ms,e.at_ms) DESC LIMIT 1),
-                            s.updated_at_ms
-                        )), 0) AS last_active_at_ms,
-                        COUNT(s.id) AS session_count
-                 FROM workspace w
-                 LEFT JOIN session s ON s.workspace_id = w.id AND s.state <> 'deleted'
-                      AND s.parent_session_id IS NULL
-                 GROUP BY w.id, w.path_display, w.created_at_ms
-                 HAVING COUNT(s.id) > 0 OR w.id = 'default'
-                 ORDER BY last_active_at_ms DESC,
-                          CASE WHEN w.id = 'default' THEN 0 ELSE 1 END,
-                          w.path_display ASC,
-                          w.id ASC",
-            )?;
+            let mut wq = c.prepare(WORKSPACE_LIST_SQL)?;
             let mut wrows = wq.query([])?;
             let mut ws_list = Vec::new();
             let mut has_default = false;
