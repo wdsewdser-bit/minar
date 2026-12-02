@@ -36,6 +36,8 @@ $Utf8 = New-Object Text.UTF8Encoding($false)
 $Backup = $null
 $NewProcess = $null
 $Stopped = $false
+$OwnCliStartLock = $false
+$CliStartLock = $null
 $StopToHealthMs = $null
 $Previous = $null
 $Target = $null
@@ -437,6 +439,10 @@ try {
         throw
     }
     # Set before stopping: even a stop timeout/failure attempts recovery, but never kills an unknown owner.
+    # 停旧到新版健康期间占住 CLI 自动拉起锁，防止 harness CLI 发现端口空闲后按旧部署记录拉起旧版本抢端口。
+    # Hold the CLI autostart lock across stop→start so a CLI call cannot relaunch the old release into the gap.
+    $CliStartLock = Join-Path $HarnessHome "cli-start-$Port.lock"
+    if (!$DryRun) { [IO.File]::WriteAllText($CliStartLock, "deploy $PID"); $OwnCliStartLock = $true }
     $Stopped = $true
     $switchTimer = [Diagnostics.Stopwatch]::StartNew()
     StopOwned $owner
@@ -479,4 +485,7 @@ try {
         }
     }
     exit 1
-} finally { foreach ($handle in $Locks) { $handle.Dispose() } }
+} finally {
+    foreach ($handle in $Locks) { $handle.Dispose() }
+    if ($OwnCliStartLock) { Remove-Item -LiteralPath $CliStartLock -Force -ErrorAction SilentlyContinue }
+}
