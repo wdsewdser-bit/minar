@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { HarnessRpcClient } from "../src/rpcCore.ts";
+import { HarnessRpcClient, directoryReplyIsCurrent } from "../src/rpcCore.ts";
+import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { hasRunningSubagent, shouldPollSubagents, SubagentRefreshGate } from "../src/subagentCore.ts";
 import { compareSeq, isChoiceOverrideActive } from "../src/interactionCore.ts";
 import type { SubagentItem, TierBindingTarget } from "../src/types.ts";
@@ -162,4 +163,32 @@ test("W5: initialize failure closes socket with 4003 and schedules reconnect", a
   assert.ok(FakeWebSocket.instances.length >= 2, "expected reconnect to open a new socket");
 
   client.disconnect();
+});
+
+test("stale session.list reply does not replace the workspace list", () => {
+  // 首次（尚无水位）和旧服务端（不带水位）都照常应用 / First reply and watermark-less servers always apply.
+  assert.equal(directoryReplyIsCurrent("5", undefined), true);
+  assert.equal(directoryReplyIsCurrent(undefined, "9"), true);
+  assert.equal(directoryReplyIsCurrent("9", "9"), true);
+  assert.equal(directoryReplyIsCurrent("10", "9"), true);
+  // 数值比较而不是字符串比较 / Numeric, not lexical.
+  assert.equal(directoryReplyIsCurrent("9", "10"), false);
+  assert.equal(directoryReplyIsCurrent("90071992547409931", "90071992547409930"), true);
+
+  // 新建会话后的刷新先到（水位 12，含新目录），自动刷新的旧回包后到（水位 10，不含）。
+  // The post-create refresh lands first; the older automatic refresh lands later.
+  const fresh = [{ workspace_id: "default", path_display: "~" }, { workspace_id: "new", path_display: "D:/new" }];
+  const stale = [{ workspace_id: "default", path_display: "~" }];
+  let applied: string | undefined;
+  let state = createInitialState();
+  for (const reply of [{ gseq: "12", workspaces: fresh }, { gseq: "10", workspaces: stale }]) {
+    const current = directoryReplyIsCurrent(reply.gseq, applied);
+    state = reduceState(state, { type: "session.directory_synced", items: [], workspaces: current ? reply.workspaces : undefined, openedArchive: null });
+    if (current) applied = reply.gseq;
+  }
+  assert.deepEqual(state.workspaces.map((w) => w.workspace_id), ["default", "new"]);
+  assert.equal(applied, "12");
+
+  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+  assert.match(app, /workspaces: current \? directory\?\.workspaces : undefined/);
 });

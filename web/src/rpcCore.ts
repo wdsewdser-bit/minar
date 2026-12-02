@@ -1084,6 +1084,17 @@ export interface SessionDirectory {
   directory_gseq?: string;
 }
 
+/**
+ * 目录回包是否不早于已应用的那次。几次 session.list 并发时回包可能乱序，
+ * 较旧的快照不能整体覆盖工作区列表（会话条目另有逐项的新旧判断）。
+ * Whether a directory reply is at least as new as the applied one. Concurrent session.list
+ * replies can arrive out of order; an older snapshot must not replace the workspace list.
+ */
+export function directoryReplyIsCurrent(replyGseq: string | undefined, appliedGseq: string | undefined): boolean {
+  if (replyGseq === undefined || appliedGseq === undefined) return true;
+  return BigInt(replyGseq) >= BigInt(appliedGseq);
+}
+
 type CatalogTargets = {
   onProviders: (providers: ProviderStatus[]) => void;
   onTiers: (tiers: TierBindingInfo[], models: ModelPoolItem[]) => void;

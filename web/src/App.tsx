@@ -56,6 +56,7 @@ import {
   readOlderTimeline,
   readToolContent,
   type SessionDirectory,
+  directoryReplyIsCurrent,
   fetchAuthSession,
   sendComposerDraft,
   interruptTurn,
@@ -350,8 +351,10 @@ export function App() {
 
   function applyDirectory(directory: SessionDirectory) {
     const items = Array.isArray(directory?.items) ? directory.items : [];
-    dispatch({ type: "session.directory_synced", items, workspaces: directory?.workspaces, openedArchive: openedArchive() });
-    if (directory?.directory_gseq !== undefined && BigInt(directory.directory_gseq) >= BigInt(directoryGseq ?? "0")) {
+    // 晚到的旧快照只合并会话条目（逐项判新旧），不覆盖工作区列表 / A late, older snapshot merges items only; it never replaces workspaces.
+    const current = directoryReplyIsCurrent(directory?.directory_gseq, directoryGseq);
+    dispatch({ type: "session.directory_synced", items, workspaces: current ? directory?.workspaces : undefined, openedArchive: openedArchive() });
+    if (directory?.directory_gseq !== undefined && current) {
       directoryGseq = directory.directory_gseq;
     }
   }
