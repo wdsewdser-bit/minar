@@ -236,7 +236,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   });
   const elapsed=()=>isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number")?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
   const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":toolDisplayName(String(tool().name??"工具"));
-  const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[stateLabel(tool().state),isRunning()?firstLine(tool().command_summary):null,firstLine(tool().rationale)].filter(Boolean).join(" · ");
+  const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[tool().background===true&&isRunning()?"后台运行中":stateLabel(tool().state),isRunning()?firstLine(tool().command_summary):null,firstLine(tool().rationale)].filter(Boolean).join(" · ");
   const showTime=()=>typeof tool().duration_ms==="number" || isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number");
   const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:`${elapsed()} ms`;
   const pass=()=>isPrefetch()&&final()?.action==="pass";

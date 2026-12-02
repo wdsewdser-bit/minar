@@ -9,7 +9,7 @@ import { formatElapsed, idleBackgroundNote, runActivity } from "../src/runStatus
 import { mergeSubagentItems, splitSubagents } from "../src/subagentCore.ts";
 import { cacheKeepaliveText } from "../src/cacheKeepaliveCore.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs } from "../src/usageCore.ts";
-import { callRunEnded, getSessionTimelineProjection, layoutTurnEvents, orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
+import { callInBackground, callRunEnded, getSessionTimelineProjection, layoutTurnEvents, orderMessagesByRun, runIdsByUserTurn, turnFlow } from "../src/turnCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
 const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })], server: { middlewareMode: true }, appType: "custom" });
@@ -250,6 +250,36 @@ test("a tool left running by an interrupted run stops spinning once another run 
   assert.ok(!html.slice(0, next).includes('class="spinner'), "the interrupted run's tool must not spin");
   assert.match(html.slice(0, next), /已中断/);
   assert.ok(html.slice(next).includes('class="spinner'), "the running run's tool still spins");
+});
+
+test("a tool handed to the background by a steer shows as running in the background, not interrupted", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    ev("job.changed", { job_id: "j1", kind: "run_code", state: "running", background: true, call_id: "long", origin_run_id: "r1" }),
+    ev("run.finished", { status: "succeeded" }, "r1"),
+    ev("input.enqueued", { message_id: "u2", input_id: "i2", text: "插话" }),
+    ev("run.started", { input_ids: ["i2"] }, "r2"),
+  ];
+  assert.equal(callInBackground(getSessionTimelineProjection(events).backgroundCalls, "long"), true);
+  const html = renderSession(events, "r2");
+  assert.doesNotMatch(html, /已中断/);
+  assert.match(html, /后台运行中/);
+  // 会话空闲时也一样：作业还在跑。 / The same while the session is idle: the job is still running.
+  const idle = renderSession([...events, ev("run.finished", { status: "succeeded" }, "r2")], null);
+  assert.doesNotMatch(idle, /已中断/);
+  assert.match(idle, /后台运行中/);
+  // 作业没等到结果就没了（比如服务重启）：回到“已中断”。 / The job is gone without a result, as after a restart: interrupted again.
+  const lost = [...events, ev("job.changed", { job_id: "j1", kind: "run_code", state: "interrupted", background: true, call_id: "long" })];
+  assert.equal(callInBackground(getSessionTimelineProjection(lost).backgroundCalls, "long"), false);
+  assert.match(renderSession(lost, "r2"), /已中断/);
+  // 作业跑完，工具拿到结果。 / The job finishes and the tool gets its result.
+  const done = [...events, ev("tool.state", { call_id: "long", name: "run_code", state: "completed" }),
+    ev("job.changed", { job_id: "j1", kind: "run_code", state: "succeeded", background: true, call_id: "long" })];
+  const finished = renderSession(done, "r2");
+  assert.doesNotMatch(finished, /已中断|后台运行中/);
 });
 
 test("a message arriving mid-run does not mark the run's earlier tool as interrupted", () => {

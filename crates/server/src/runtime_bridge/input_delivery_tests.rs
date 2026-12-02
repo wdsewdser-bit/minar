@@ -148,6 +148,10 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
     let jobs = steered_jobs(&f, &sid);
     assert_eq!(jobs.len(), 1, "{jobs:?}");
     let job = jobs[0].clone();
+    // The hand-off names the tool call, so the UI can show it as running in the background.
+    let call = f.events(&sid,"tool.state").iter().find(|e| e["name"] == "run_code").and_then(|e| e["call_id"].as_str().map(str::to_owned)).unwrap();
+    assert!(f.events(&sid,"job.changed").iter().any(|e| e["background"] == true && e["job_id"] == job.as_str() && e["call_id"] == call.as_str()),
+        "{:?}", f.events(&sid,"job.changed"));
     // The steer's own turn is sealed; the script has not reported back yet.
     until(|| (f.events(&sid,"checkpoint.sealed").len() == 2).then_some(())).await;
     let checkpoint = f.service.session_get(json!({"session_id":sid})).unwrap()["active_checkpoint_id"].as_str().unwrap().to_owned();

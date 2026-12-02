@@ -514,7 +514,8 @@ impl JobRegistry {
         entry.background = true;
         let snapshot = entry.record.clone();
         let run = run.clone();
-        self.emit_job_changed_inner(&snapshot, Vec::new(), None, Some(&run), true, None);
+        let call = entry.call_id.clone();
+        self.emit_job_changed_inner(&snapshot, Vec::new(), None, Some(&run), true, None, call.as_ref());
         Ok(true)
     }
 
@@ -596,7 +597,8 @@ impl JobRegistry {
             }
         } else { false };
         if publish_terminal {
-            self.emit_job_changed_inner(&snapshot, output_refs, error, origin_run.as_deref(), background && origin_run.is_some(), result.as_deref());
+            let call = self.jobs.lock().unwrap().get(job_id.as_str()).and_then(|entry| entry.call_id.clone());
+            self.emit_job_changed_inner(&snapshot, output_refs, error, origin_run.as_deref(), background && origin_run.is_some(), result.as_deref(), call.as_ref());
         }
         {
             let mut jobs = self.jobs.lock().unwrap();
@@ -707,10 +709,10 @@ impl JobRegistry {
         output_refs: Vec<BlobRef>,
         error: Option<Value>,
     ) {
-        self.emit_job_changed_inner(record, output_refs, error, None, false, None);
+        self.emit_job_changed_inner(record, output_refs, error, None, false, None, None);
     }
 
-    fn emit_job_changed_inner(&self, record: &JobRecord, output_refs: Vec<BlobRef>, error: Option<Value>, origin_run: Option<&str>, detached: bool, output: Option<&str>) {
+    fn emit_job_changed_inner(&self, record: &JobRecord, output_refs: Vec<BlobRef>, error: Option<Value>, origin_run: Option<&str>, detached: bool, output: Option<&str>, call_id: Option<&CallId>) {
         let Some(store) = &self.store else {
             return;
         };
@@ -751,7 +753,10 @@ impl JobRegistry {
             kind: record.kind.as_str().to_owned(),
             state: record.state.as_str().to_owned(),
             session_id: Some(ctx.session_id.clone()),
-            call_id: None::<CallId>,
+            // 转入后台的作业带上它来自哪次工具调用，界面据此显示“后台运行”而不是“已中断”。
+            // A detached job names the tool call it came from, so the UI shows it as running in
+            // the background instead of interrupted.
+            call_id: call_id.filter(|_| detached).cloned(),
             preset: None,
             tier: None,
             model_id: None,

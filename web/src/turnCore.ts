@@ -63,6 +63,8 @@ export interface SessionTimelineProjection {
   runningAnchorByRun: Map<string, string>;
   /** 工具调用所属的回合。tool.state 自己不带回合号，取它出现时正在进行的回合 / The run each tool call belongs to; tool.state carries no run id, so it is the run open when it appeared. */
   callRuns: Map<string, string>;
+  /** 已转入后台的工具调用及其作业的最新状态 / Tool calls handed to the background, with their job's latest state. */
+  backgroundCalls: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
   inputDelivery: Map<string, { label: string; runId?: string }>;
@@ -97,6 +99,7 @@ function createProjectionAcc(): ProjectionAcc {
     firstPartAnchor: new Map(),
     runningAnchorByRun: new Map(),
     callRuns: new Map(),
+    backgroundCalls: new Map(),
     runIdsByUserTurn: new Map(),
     runStarts: new Map(),
     inputDelivery: new Map(),
@@ -230,6 +233,10 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   if (e.type === "run.finished" && explicitRun === st.openRun) {
     st.openRun = st.continuation = st.textPart = undefined;
   }
+  if (e.type === "job.changed" && d.background === true && typeof d.call_id === "string") {
+    st.backgroundCalls = new Map(st.backgroundCalls);
+    st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
+  }
   if (!TURN_TYPES(e.type)) return;
 
   const byInput = typeof d.input_id === "string" ? st.inputs.get(d.input_id) : undefined;
@@ -297,6 +304,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     firstPartAnchor: st.firstPartAnchor,
     runningAnchorByRun: st.runningAnchorByRun,
     callRuns: st.callRuns,
+    backgroundCalls: st.backgroundCalls,
     runIdsByUserTurn: st.runIdsByUserTurn,
     runStarts: st.runStarts,
     inputDelivery: st.inputDelivery,
@@ -364,6 +372,17 @@ export function callRunEnded(callRuns: ReadonlyMap<string, string>, callId: stri
   if (!activeRunId) return true;
   const run = callRuns.get(callId);
   return run !== undefined && run !== activeRunId;
+}
+
+/**
+ * 工具调用是否已转入后台、作业还在跑。插话会让运行中的工具转入后台：它所在的回合结束了，
+ * 但工具没有被中断，结果稍后送达。
+ * Whether a tool call was handed to the background and its job is still running. A steer hands
+ * the running tool off: its run is over, but the tool was not interrupted and reports back later.
+ */
+export function callInBackground(backgroundCalls: ReadonlyMap<string, string>, callId: string): boolean {
+  const state = backgroundCalls.get(callId);
+  return state === "running" || state === "queued";
 }
 
 /** An input arriving mid-run breaks the display flow, not the run's ownership. */
