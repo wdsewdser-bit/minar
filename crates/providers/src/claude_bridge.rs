@@ -23,13 +23,11 @@ use harness_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, Notify, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::{BackendControl, BackendStream, BoxFuture, SessionBackendFactory};
 
-/// 默认并发回合上限 / Default max concurrent Claude bridge sessions/turns.
-pub const DEFAULT_CLAUDE_MAX_CONCURRENT_TURNS: usize = 16;
 /// 初始化与自检超时 / Default timeout for initialize + selfcheck RPC.
 pub const DEFAULT_CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 控制 RPC 默认超时 / Default timeout for control RPCs (strip_tail, interrupt, steer, shutdown).
@@ -74,7 +72,6 @@ pub struct ClaudeBridgeConfig {
     pub claude_config_dir: Option<PathBuf>,
     pub enable_thinking_tail_strip: bool,
     pub auto_strip_tail_on_idle: bool,
-    pub max_concurrent_turns: usize,
     pub init_timeout: Duration,
     pub rpc_timeout: Duration,
     pub turn_timeout: Duration,
@@ -93,7 +90,6 @@ impl Default for ClaudeBridgeConfig {
             claude_config_dir: None,
             enable_thinking_tail_strip: true,
             auto_strip_tail_on_idle: true,
-            max_concurrent_turns: DEFAULT_CLAUDE_MAX_CONCURRENT_TURNS,
             init_timeout: DEFAULT_CLAUDE_INIT_TIMEOUT,
             rpc_timeout: DEFAULT_CLAUDE_RPC_TIMEOUT,
             turn_timeout: DEFAULT_CLAUDE_TURN_TIMEOUT,
@@ -2078,10 +2074,6 @@ pub struct ClaudeBridge {
     interactive_quota: Arc<Mutex<QuotaCache>>,
     usage_refreshing: Arc<AtomicBool>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
-    concurrency: Arc<Semaphore>,
-    /// 子代理单独计名额：主会话整轮都占着名额等子代理，共用会让用户新消息排队几十分钟
-    /// Subagents have their own slots: parents hold a slot while waiting, so a shared pool stalls new user turns.
-    child_concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
     closing: Mutex<tokio::task::JoinSet<()>>,
@@ -2093,7 +2085,6 @@ impl ClaudeBridge {
     }
 
     pub fn with_runner(config: ClaudeBridgeConfig, runner: Arc<dyn ClaudeBridgeRunner>) -> Self {
-        let permits = config.max_concurrent_turns.max(1);
         let mut caps = RequestCapabilities::claude_subscription();
         if !config.enable_thinking_tail_strip {
             caps.can_tail_strip_thinking = false;
@@ -2108,8 +2099,6 @@ impl ClaudeBridge {
             interactive_quota: Arc::default(),
             usage_refreshing: Arc::new(AtomicBool::new(false)),
             capabilities: Arc::new(Mutex::new(caps)),
-            concurrency: Arc::new(Semaphore::new(permits)),
-            child_concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             closing: Mutex::new(tokio::task::JoinSet::new()),
@@ -2734,7 +2723,6 @@ impl ClaudeBridge {
         let runner = Arc::clone(&self.runner);
         let env = self.build_spawn_env(baseline.channel);
         let entry = self.ensure_session_entry(session, "", "", &[]);
-        let concurrent = self.turn_slots(session);
         let active = Arc::clone(&self.active_turns);
         let session = session.to_owned();
         let expiry = tokio::time::Instant::now() + remaining;
@@ -2754,7 +2742,6 @@ impl ClaudeBridge {
             let transcript = resolve_claude_transcript_path(&baseline.native_id, &cwd, cfg.claude_config_dir.as_deref())
                 .filter(|p| p.is_file()).ok_or_else(mismatch)?;
             let script = cfg.bridge_script.as_deref().ok_or_else(mismatch)?;
-            let _permit = concurrent.acquire_owned().await.map_err(|_| mismatch())?;
             let client = BridgeProcessClient::start(runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?, Arc::default());
             let work = async {
                 let mut init = json!({"cwd":cwd,"model":baseline.recipe.model,"session_id":baseline.native_id});
@@ -2797,10 +2784,6 @@ impl ClaudeBridge {
         })
     }
 
-    fn turn_slots(&self, session_id: &str) -> Arc<Semaphore> {
-        Arc::clone(if session_id.contains("-subagent-") { &self.child_concurrency } else { &self.concurrency })
-    }
-
     pub fn run_turn_with_options(
         &self,
         session_id: impl Into<String>,
@@ -2821,7 +2804,6 @@ impl ClaudeBridge {
 
         let config = self.config.clone();
         let runner = Arc::clone(&self.runner);
-        let concurrency = self.turn_slots(&session_id);
         let active_turns = Arc::clone(&self.active_turns);
         let session_entry =
             self.ensure_session_entry(&session_id, &model_id, &workspace_root, &system_layers);
@@ -2879,14 +2861,6 @@ impl ClaudeBridge {
                     }
                 }
             }
-
-            let permit =
-                concurrency
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| ProviderError::Protocol {
-                        message: "claude-bridge concurrency semaphore closed".to_owned(),
-                    })?;
 
             let mut guard = session_entry.state.lock().await;
             *session_entry.cache_baseline.lock().expect("cache baseline") = None;
@@ -3181,7 +3155,6 @@ impl ClaudeBridge {
             let activity = options.mcp_env.as_ref().map(|mcp| mcp.tool_activity.clone()).unwrap_or_default();
 
             tokio::spawn(async move {
-                let _permit = permit;
                 let _turn_tool_guard = turn_tool_guard;
                 let mut reached_idle = false;
                 let mut terminal_fault = false;
@@ -3677,19 +3650,5 @@ mod review_tests {
         assert!(matches!(rx.try_recv(), Ok(BridgeOutputFrame::Event(_))));
         client.clear_turn_channel(new);
         assert!(client.install_turn_channel().is_ok());
-    }
-}
-
-#[cfg(test)]
-mod turn_slot_tests {
-    use super::*;
-
-    /// 子代理占满名额时，主会话的新回合仍能立即开始 / Busy subagents never queue a user turn.
-    #[test]
-    fn exhausted_subagent_slots_leave_main_sessions_free() {
-        let bridge = ClaudeBridge::new(ClaudeBridgeConfig { max_concurrent_turns: 1, ..Default::default() });
-        let _child = bridge.turn_slots("ses_a-subagent-1").try_acquire_owned().unwrap();
-        assert!(bridge.turn_slots("ses_b-subagent-2").try_acquire_owned().is_err());
-        assert!(bridge.turn_slots("ses_a").try_acquire_owned().is_ok());
     }
 }

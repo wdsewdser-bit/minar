@@ -47,7 +47,6 @@ pub use claude_bridge::{
     ClaudeSelfCheckReport, ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTailStripResult,
     ClaudeTurnOptions, SpawnedClaudeBridge, CLAUDE_CACHE_TTL_SECS,
     CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS, CLAUDE_RESUME_FIXED_DELTA_TOKENS,
-    DEFAULT_CLAUDE_MAX_CONCURRENT_TURNS,
 };
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder};
 pub use capabilities::{
