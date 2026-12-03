@@ -393,6 +393,39 @@ async fn subagent_keeper_uses_custom_interval() {
     registry.stop_child_keepers();
 }
 
+#[tokio::test(start_paused = true)]
+async fn subagent_cache_rollover_uses_only_the_latest_window_sample() {
+    let f = Fixture::with_clock(Arc::new(harness_types::ManualClock::new(1_000)));
+    let registry = &f.service.registry;
+    let req = PreparedRequest {
+        session_id: SessionId::new("child-iv"),
+        run_id: RunId::new("r"),
+        step_id: harness_types::StepId::new("s"),
+        provider_id: ProviderId::new("test"),
+        model_id: "one".into(),
+        tier: Tier::Low,
+        thinking: ThinkingLevel::Off,
+        quota_bucket_id: harness_types::QuotaBucketId::new("test"),
+        system_layers: vec![],
+        messages: vec![],
+        tools_schema: json!({}),
+        max_output_tokens: 1,
+    };
+    registry.child_cache_start(req);
+    registry.child_cache_usage("child-iv", &TokenUsage { cache_read_tokens: 8000, ..Default::default() });
+    // An in-turn native handoff must invalidate the old sample. Aggregate turn
+    // usage includes the old window, so only a new per-request sample may seed it.
+    registry.child_cache_new_window("child-iv");
+    registry.child_cache_usage("child-iv", &TokenUsage { cache_read_tokens: 12_000, ..Default::default() });
+    assert!(registry.cache_keepalive.children.lock().unwrap()["child-iv"].usage.is_none());
+    registry.child_cache_request_usage("child-iv", 3000, 1000);
+    registry.child_cache_usage("child-iv", &TokenUsage { cache_read_tokens: 15_000, ..Default::default() });
+    let baselines = registry.cache_keepalive.children.lock().unwrap();
+    let usage = baselines["child-iv"].usage.as_ref().unwrap();
+    assert_eq!((usage.cache_read_tokens, usage.cache_write_tokens), (3000, 1000));
+    drop(baselines);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let now = 10_000_000;

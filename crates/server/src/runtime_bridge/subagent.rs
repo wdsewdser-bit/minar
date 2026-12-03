@@ -1,4 +1,4 @@
-//! Subagent dispatch. API delegations own a durable session; native bridges keep their own loop.
+//! Subagent dispatch. API and Claude delegations own durable sessions.
 #[path = "subagent_api.rs"]
 pub(super) mod api;
 use super::*;
@@ -981,10 +981,10 @@ output,
                 dispatched_child = Some(child_id.clone());
                 let legacy_events = resumed_meta.as_ref().map(|m| m.legacy_events.clone()).unwrap_or_default();
                 let api_child = registry.get_provider(&provider_id).is_some_and(|entry| {
-                    !entry.kind.starts_with("claude")
-                        && (entry.kind != "agy" || registry.session_agy_gateway_enabled(&self.session_id))
+                    entry.kind != "agy" || registry.session_agy_gateway_enabled(&self.session_id)
                 });
                 if api_child {
+                    let registry_kind_is_claude = registry.get_provider(&provider_id).is_some_and(|entry| matches!(entry.kind.as_str(), "claude" | "claude-bridge"));
                     let result = self.run_api_child(api::Dispatch {
                         registry,
                         child_id,
@@ -999,9 +999,10 @@ output,
                         name_base: &name_base,
                         child_name: &mut child_name,
                         fork_prefix: fork_system.zip(fork_tools_schema),
+                        fork_catalog,
                         readonly,
                         max_rollovers: input.get("max_rollovers"),
-                        timeout: Duration::from_millis(self.api_child_timeout_ms(input["timeout_ms"].as_u64())),
+                        timeout: Duration::from_millis(if registry_kind_is_claude { timeout_ms } else { self.api_child_timeout_ms(input["timeout_ms"].as_u64()) }),
                         cancel: child_cancel.clone(),
                         background: background.as_deref_mut(),
                         approvals,
@@ -1160,16 +1161,11 @@ output,
                             if entry.kind == "agy" && registry.session_agy_gateway_enabled(&self.session_id) {
                                 true
                             } else {
-                                let base = crate::runtime_bridge::tool_images::visible_with_table(
+                                crate::runtime_bridge::tool_images::visible_with_table(
                                     &registry.capability_table(),
                                     &entry,
                                     &model_id,
-                                );
-                                if entry.kind.starts_with("claude") {
-                                    base && registry.claude_bridge().is_none_or(|b| b.capabilities().supports_vision)
-                                } else {
-                                    base
-                                }
+                                )
                             }
                         } else {
                             false
@@ -1225,10 +1221,8 @@ output,
                             fork_brief,
                             fork_system,
                             fork_supports_effort,
-                            fork_catalog,
                             schema,
                             child_cancel.clone(),
-                            readonly,
                             is_resume,
                             legacy_events,
                             &mut resume_fallback_reason,
@@ -1516,10 +1510,8 @@ output,
         brief: String,
         fork_system: Option<Vec<String>>,
         fork_supports_effort: bool,
-        fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
         schema: Value,
         cancel: CancellationToken,
-        readonly: bool,
         is_resume: bool,
         legacy_events: Vec<(String, String, i64)>,
         resume_fallback_reason: &mut Option<String>,
@@ -1538,155 +1530,7 @@ output,
         let child_msg_id = format!("msg_{child_run_id}");
         let cache_request=PreparedRequest{session_id:SessionId::new(&child_id),run_id:RunId::new(&child_id),step_id:StepId::new("subagent-last"),provider_id:ProviderId::new(&provider_id),model_id:model_id.clone(),tier,thinking,quota_bucket_id:QuotaBucketId::new("subagent"),system_layers:system.clone(),messages:Vec::new(),tools_schema:schema.clone(),max_output_tokens:2048};
         registry.child_cache_start(cache_request);
-        if entry.kind.starts_with("claude") {
-            let bridge = registry
-                .claude_bridge()
-                .ok_or("Claude bridge unavailable")?;
-            let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
-            let mut options = ClaudeTurnOptions::with_thinking(thinking);
-            options.effort_levels = registry.capability_table().resolve(&provider_id, &entry.kind, &model_id)
-                .map(|cap| cap.supported_thinking_levels.clone());
-            options.enable_thinking_tail_strip = Some(false);
-            let policy=registry.keeper_policy(&registry.cache_keepalive.children.lock().expect("children")[&child_id].request);
-            options.capture_cache_baseline=policy.enabled && policy.blocked_reason.is_none();
-            let ttl=policy.ttl_secs;
-            options.cache_ttl_secs=if matches!(ttl,300|3600){Some(ttl)}else{None};
-            // fork 时桥侧开关按父会话取值，只读/禁递归由回环执行层拦截。
-            // Fork keeps parent-shaped bridge flags; readonly and recursion limits are enforced by the loopback.
-            let forked = fork_catalog.is_some();
-            let catalog = match fork_catalog.clone() {
-                Some(parent) => {
-                    registry.agy_mcp().adopt_catalog(&child_id, &parent)?;
-                    parent
-                }
-                None => registry.agy_mcp().pin_tools(&child_id, &schema)?,
-            };
-            options.mcp_env = Some(ClaudeMcpSessionEnv {
-                catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
-                catalog_id: Some(catalog.id),
-                endpoint,
-                token,
-                readonly: readonly && !forked,
-                disable_subagent: !forked,
-                allow_session_logs: readonly && !forked,
-                disable_browser: if forked { !self.browser.enabled() } else { readonly || !self.browser.enabled() },
-                on_turn_tool_cancel: None,
-                tool_activity: registry.agy_mcp().tool_activity(&child_id),
-                ..Default::default()
-            });
-            let mut prompt_to_send = brief.clone();
-            if is_resume {
-                let live = bridge.claude_session_id(&child_id);
-                let persisted = crate::runtime_bridge::checkpoints::load_backend_resume(
-                    &self.store,
-                    &entry.kind,
-                    &child_id,
-                );
-                if let Some(restore_id) = live.clone().or(persisted) {
-                    if live.is_none() {
-                        options.restore_session_id = Some(restore_id);
-                    }
-                } else {
-                    let summary = sessions::build_child_history_fallback_summary(
-                        &self.store,
-                        &child_id,
-                        &legacy_events,
-                    );
-                    if !summary.is_empty() {
-                        prompt_to_send = format!(
-                            "[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{brief}"
-                        );
-                    }
-                    *resume_fallback_reason = Some(
-                        "native_claude_session_unavailable_reconstructed_from_history".to_owned(),
-                    );
-                }
-            }
-            let mut stream = bridge
-                .run_turn_with_options(
-                    &child_id,
-                    &child_id,
-                    &model_id,
-                    self.workspace_root.to_string_lossy().into_owned(),
-                    system,
-                    &prompt_to_send,
-                    options,
-                    cancel,
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut text = String::new();
-            let mut persisted_resume_ref = false;
-            while let Some(event) = stream.next().await {
-                activity.touch();
-                if !persisted_resume_ref {
-                    if let Some(csid) = bridge.claude_session_id(&child_id) {
-                        crate::runtime_bridge::checkpoints::persist_backend_resume(
-                            &self.store,
-                            &entry.kind,
-                            &child_id,
-                            &csid,
-                            &child_run_id,
-                        );
-                        persisted_resume_ref = true;
-                    }
-                }
-                match event.map_err(|e| e.to_string())? {
-                    BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
-                        if text.len() + delta.len() > 24000 {
-                            return Err("subagent output limit".into());
-                        }
-                        text.push_str(&delta);
-                        partial_state.lock().expect("partial").push_delta(&delta);
-                        append_observed_event(
-                            &self.dispatcher,
-                            &child_id,
-                            "message.part",
-                            Some(&child_run_id),
-                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "text", "text": delta}),
-                            None,
-                            auth::now_ms(),
-                        );
-                    }
-                    BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => {
-                        append_observed_event(
-                            &self.dispatcher,
-                            &child_id,
-                            "message.part",
-                            Some(&child_run_id),
-                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "reasoning", "text": delta}),
-                            None,
-                            auth::now_ms(),
-                        );
-                    }
-                    BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
-                        partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
-                    }
-                    BackendEvent::Model(ModelEvent::Usage { usage }) => {
-                        registry.child_cache_usage(&child_id,&usage);
-                        partial_state.lock().expect("partial").add_usage(usage);
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(csid) = bridge.claude_session_id(&child_id) {
-                crate::runtime_bridge::checkpoints::persist_backend_resume(
-                    &self.store,
-                    &entry.kind,
-                    &child_id,
-                    &csid,
-                    &child_run_id,
-                );
-            }
-            for (_, _, result) in registry.agy_mcp().take_completed(&child_id) {
-                *total_changes += result.applied_file_changes;
-            }
-            if text.is_empty() {
-                Err("subagent returned no public answer".into())
-            } else {
-                Ok(text)
-            }
-        } else if entry.kind == "agy" {
+        if entry.kind == "agy" {
             let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let agy_model = registry.expand_wire_model(&provider_id, &entry.kind, &model_id, thinking);

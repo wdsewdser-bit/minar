@@ -1,13 +1,13 @@
-//! Private API child-session admission and completion. Native bridge dispatch does not use this path.
+//! Private child-session admission and completion for API and Claude delegations.
 use super::*;
 use harness_providers::tool_activity::ToolActivity;
-
-pub(in crate::runtime_bridge) const DEFAULT_MAX_ROLLOVERS: u64 = 2;
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub(in crate::runtime_bridge) struct ChildSettings {
     pub readonly: bool,
     pub max_rollovers: u64,
+    #[serde(default)]
+    pub native_claude: bool,
 }
 
 impl ChildSettings {
@@ -52,7 +52,29 @@ impl ChildSettings {
 #[derive(Default)]
 pub(in crate::runtime_bridge) struct Execution {
     pub activity: ToolActivity,
+    pub claude: Option<ClaudeChild>,
     partial: Mutex<SubagentPartialState>,
+}
+
+pub(in crate::runtime_bridge) struct ClaudeChild {
+    pub max_rollovers: u64,
+    pub fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
+    pub readonly: bool,
+    pub parent_browser_enabled: bool,
+}
+
+struct ChildMcpRegistration<'a> {
+    mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    id: &'a str,
+}
+
+impl Drop for ChildMcpRegistration<'_> {
+    fn drop(&mut self) {
+        // Revoke tool execution and the WindowTurn nonce now. An in-process
+        // keeper can still need this exact tools/list catalog for its SDK fork;
+        // ChildGuard or the keeper unregisters it when the native session closes.
+        self.mcp.retire_subagent_turn(self.id);
+    }
 }
 
 impl Execution {
@@ -68,6 +90,13 @@ impl Execution {
             ModelEvent::TextDelta { text } => partial.push_delta(text),
             ModelEvent::NativeItemCaptured { item } if item.kind == "actual_model" => {
                 partial.actual_model = item.payload["model"].as_str().map(str::to_owned);
+            }
+            ModelEvent::NativeItemCaptured { item } if item.backend == "claude-bridge" && item.kind == "window_handoff" => {
+                partial.finish_step_text();
+                registry.child_cache_new_window(id);
+            }
+            ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens } if self.claude.is_some() => {
+                registry.child_cache_request_usage(id, *cache_read_tokens, *cache_write_tokens);
             }
             ModelEvent::Usage { usage } => {
                 registry.child_cache_usage(id, usage);
@@ -99,6 +128,7 @@ pub(super) struct Dispatch<'a> {
     pub name_base: &'a str,
     pub child_name: &'a mut String,
     pub fork_prefix: Option<(Vec<String>, Value)>,
+    pub fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
     pub readonly: bool,
     pub max_rollovers: Option<&'a Value>,
     pub timeout: Duration,
@@ -160,18 +190,17 @@ impl SessionToolRunner {
 
     pub(super) async fn run_api_child(&self, mut dispatch: Dispatch<'_>) -> Report {
         let max_rollovers = match dispatch.max_rollovers.filter(|v| !v.is_null()) {
-            None => DEFAULT_MAX_ROLLOVERS,
+            None => crate::agy_mcp::DEFAULT_SUBAGENT_MAX_ROLLOVERS,
             Some(value) => match value.as_u64() {
                 Some(limit) => limit,
                 None => return Report::error("max_rollovers must be a non-negative integer"),
             },
         };
-        let settings = ChildSettings {
-            readonly: dispatch.readonly,
-            max_rollovers,
-        };
         let child_id = &dispatch.child_id;
         let registry = &dispatch.registry;
+        let is_claude = registry.get_provider(&dispatch.provider_id)
+            .is_some_and(|entry| matches!(entry.kind.as_str(), "claude" | "claude-bridge"));
+        let settings = ChildSettings { readonly: dispatch.readonly, max_rollovers, native_claude: is_claude };
         let Some(submissions) = registry
             .pending_submissions
             .lock()
@@ -185,6 +214,10 @@ impl SessionToolRunner {
         let pending = turns::PendingSubmission::new(submissions, child_id.clone());
         let mut features = self.features.lock().expect("features").clone();
         settings.restrict(&mut features);
+        if is_claude {
+            features.enable_thinking_tail_strip = false;
+            features.enable_browser &= self.browser.enabled();
+        }
         if dispatch.provider_id == "agy"
             || registry
                 .get_provider(&dispatch.provider_id)
@@ -255,10 +288,16 @@ impl SessionToolRunner {
         } else {
             None
         };
-        let needs_fallback = dispatch.is_resume
-            && reconstructed
-                .as_ref()
-                .is_none_or(|c| c.window_messages.is_empty() && c.completed_turns == 0);
+        let has_native_resume = is_claude && registry.get_provider(&dispatch.provider_id).is_some_and(|entry| {
+            registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child_id)).is_some()
+                || super::checkpoints::load_backend_resume(&self.store, &entry.kind, child_id).is_some()
+        });
+        // Rebuilt Harness messages are supplied directly to API providers. An
+        // SDK turn without a native session sends only the latest user prompt,
+        // so it still needs the public history fallback even if replay succeeded.
+        let needs_fallback = dispatch.is_resume && !has_native_resume
+            && (is_claude || reconstructed.as_ref()
+                .is_none_or(|c| c.window_messages.is_empty() && c.completed_turns == 0));
         if needs_fallback {
             let summary = sessions::build_child_history_fallback_summary(
                 &self.store,
@@ -271,7 +310,11 @@ impl SessionToolRunner {
                     dispatch.brief,
                 );
             }
-            resume_fallback_reason = Some("native_api_child_history_unavailable_reconstructed_from_summary".to_owned());
+            resume_fallback_reason = Some(if is_claude {
+                "native_claude_session_unavailable_reconstructed_from_history"
+            } else {
+                "native_api_child_history_unavailable_reconstructed_from_summary"
+            }.to_owned());
         }
         let window = registry
             .resolve_context_window(&dispatch.provider_id, &dispatch.model_id)
@@ -311,7 +354,15 @@ impl SessionToolRunner {
         if let Some(ctx) = reconstructed {
             cfg = cfg.with_reconstructed_context(ctx);
         }
-        let execution = Arc::new(Execution::default());
+        let execution = Arc::new(Execution {
+            claude: is_claude.then(|| ClaudeChild {
+                max_rollovers,
+                fork_catalog: dispatch.fork_catalog.take(),
+                readonly: settings.readonly,
+                parent_browser_enabled: self.browser.enabled(),
+            }),
+            ..Execution::default()
+        });
         let mut runner = SessionToolRunner::new(
             child_id.clone(),
             self.workspace_id.clone(),
@@ -336,15 +387,33 @@ impl SessionToolRunner {
             provider: Mutex::new(dispatch.provider_id.clone()),
             api_child: Some(Arc::clone(&execution)),
         });
-        let handle = match SessionActorHandle::spawn(cfg, backend, Arc::new(runner)) {
+        let runner = Arc::new(runner);
+        let handle = match SessionActorHandle::spawn(cfg, backend, runner.clone()) {
             Ok(handle) => handle,
             Err(error) => return Report::error(error),
         };
 
-        let mut request = TurnRequest::new(format!(
-            "{}\n\n换窗前请用 <note kind=\"progress\">…</note> 保存关键发现。调查完成后只提交一份最终报告。",
-            effective_brief,
-        ));
+        let _registration = is_claude.then(|| {
+            let mcp = registry.agy_mcp();
+            mcp.unregister_session(child_id);
+            mcp.register_session(child_id, self.workspace_root.clone(), runner);
+            mcp.attach_actor(child_id, &handle);
+            mcp.set_browser_enabled(child_id, features.enable_browser);
+            mcp.set_disable_subagent(child_id, true);
+            mcp.set_is_subagent(child_id, true);
+            mcp.set_tool_activity(child_id, execution.activity.clone());
+            ChildMcpRegistration { mcp, id: child_id }
+        });
+        let guidance = if is_claude {
+            "换窗前请用 ledger_append 保存关键发现与下一步；换窗后用 ledger_read 和 history 查阅。调查完成后只提交一份最终报告。"
+        } else {
+            "换窗前请用 <note kind=\"progress\">…</note> 保存关键发现。调查完成后只提交一份最终报告。"
+        };
+        let mut request = TurnRequest::new(if is_claude && dispatch.is_resume {
+            effective_brief
+        } else {
+            format!("{effective_brief}\n\n{guidance}")
+        });
         request.max_output_tokens = registry
             .get_provider(&dispatch.provider_id)
             .and_then(|e| {
@@ -380,6 +449,11 @@ impl SessionToolRunner {
             }
         };
         let _ = handle.shutdown().await;
+        // On cancellation the actor may have stopped collecting before the MCP batch ended.
+        let remaining_changes = if is_claude {
+            registry.agy_mcp().take_completed(child_id).into_iter()
+                .map(|(_, _, result)| result.applied_file_changes).sum()
+        } else { 0 };
         let outcome = outcome
             .map_err(|e| e.to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
@@ -387,6 +461,7 @@ impl SessionToolRunner {
             Ok(outcome) => outcome,
             Err(error) => {
                 let mut report = Report::error(stopped.unwrap_or(&error));
+                report.changes = remaining_changes;
                 report.timed_out = timed_out;
                 report.cancelled = !timed_out && dispatch.cancel.is_cancelled();
                 report.child_session = true;
@@ -402,6 +477,15 @@ impl SessionToolRunner {
         } else {
             raw
         };
+        if is_claude {
+            if let Some(error) = stopped.or(outcome.error.as_deref()) {
+                let _ = append_internal_event(&self.dispatcher, child_id, "error.recorded", Some(run_id.as_str()), json!({
+                    "code": if timed_out { "TIMEOUT" } else if dispatch.cancel.is_cancelled() { "CANCELLED" } else { "SUBAGENT_FAILED" },
+                    "scope": "subagent", "session_id": child_id, "run_id": run_id,
+                    "message_key": error, "retryable": false, "terminal": true,
+                }), None, auth::now_ms());
+            }
+        }
         let finalized = turns::finalize_turn_outcome(
             &self.dispatcher,
             &self.store,
@@ -481,7 +565,7 @@ impl SessionToolRunner {
         };
         Report {
             output,
-            changes: outcome.applied_file_changes,
+            changes: outcome.applied_file_changes + remaining_changes,
             usage: partial.usage.clone(),
             actual_model: partial.actual_model.clone(),
             timed_out,

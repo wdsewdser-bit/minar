@@ -1194,6 +1194,7 @@ export class ClaudeBridgeSession {
     }
     while (active()) {
       let proposal = null;
+      let budgetExhausted = false;
       let committed = !candidate;
       let ambiguous = false;
       let observed = Promise.resolve();
@@ -1223,6 +1224,10 @@ export class ClaudeBridgeSession {
           await observed;
           try {
             const plan = await window.call('prepare', { native: request.native });
+            if (plan.budget_exhausted && active() && !this.activeTurn.windowSteered) {
+              budgetExhausted = true;
+              return { continue: false, stopReason: 'Harness delegation rollover budget exhausted' };
+            }
             if (plan.switch && active() && !this.activeTurn.windowSteered) {
               proposal = { ...plan, old: request.native };
               this.activeTurn.windowTransition = true;
@@ -1238,7 +1243,7 @@ export class ClaudeBridgeSession {
         }] }],
       };
       const control = {
-        hooks, candidate: Boolean(candidate),
+        hooks, candidate: Boolean(candidate), budgetExhausted: () => budgetExhausted,
         frame: async msg => {
           if (!committed) {
             const sample = requestSample(msg);
@@ -1364,6 +1369,10 @@ export class ClaudeBridgeSession {
       if (args[0]?.agent_id) return {};
       if (await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
       const decision = await windowBatch?.hooks[0](...args) ?? {};
+      if (decision.continue === false && control?.budgetExhausted?.()) {
+        requestedStop = true;
+        stoppedBatch = args[0] ?? {};
+      }
       if (windowBatch && decision.continue !== false && await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
       return decision;
     };

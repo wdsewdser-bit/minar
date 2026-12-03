@@ -3395,6 +3395,7 @@ where
     fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
         let Some(limit) = self.in_turn_rollover_limit else { return Ok(false); };
         let target = self.tier_router.active();
+        if self.is_claude_window(&target.provider_id) { return Ok(false); }
         let caps = self.backend.capabilities_for(&target.provider_id);
         let engine = self.tower_engine.as_mut().expect("delegation context tower");
         let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);

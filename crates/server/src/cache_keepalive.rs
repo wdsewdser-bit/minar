@@ -39,6 +39,7 @@ pub(crate) struct ChildBaseline {
     pub request: PreparedRequest,
     pub started: tokio::time::Instant,
     pub usage: Option<TokenUsage>,
+    request_usage: bool,
 }
 pub(crate) struct State {
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
@@ -309,6 +310,7 @@ impl ProviderRegistry {
                     request,
                     started: harness_runtime::clock_util::now(self.clock.as_ref()),
                     usage: None,
+                    request_usage: false,
                 },
             );
     }
@@ -320,7 +322,24 @@ impl ProviderRegistry {
             .expect("child baselines")
             .get_mut(id)
         {
-            b.usage = Some(usage.clone());
+            if !b.request_usage { b.usage = Some(usage.clone()); }
+        }
+    }
+
+    pub(crate) fn child_cache_new_window(&self, id: &str) {
+        if let Some(b) = self.cache_keepalive.children.lock().expect("child baselines").get_mut(id) {
+            b.started = harness_runtime::clock_util::now(self.clock.as_ref());
+            b.usage = None;
+            // Do not use turn-wide usage (which still includes the old prefix).
+            b.request_usage = true;
+        }
+    }
+
+    pub(crate) fn child_cache_request_usage(&self, id: &str, read: u64, write: u64) {
+        if let Some(b) = self.cache_keepalive.children.lock().expect("child baselines").get_mut(id) {
+            b.started = harness_runtime::clock_util::now(self.clock.as_ref());
+            b.request_usage = true;
+            b.usage = Some(TokenUsage { cache_read_tokens: read, cache_write_tokens: write, ..Default::default() });
         }
     }
     pub(crate) fn finish_child_cache(self: &Arc<Self>, id: &str) -> bool {

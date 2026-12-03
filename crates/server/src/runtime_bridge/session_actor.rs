@@ -141,7 +141,13 @@ impl RuntimeService {
         let child_settings = if parent_id.is_some() {
             let settings: Value = serde_json::from_str(&settings_s)?;
             match settings.get("api_child") {
-                Some(v) if !v.is_null() => Some(serde_json::from_value::<subagent::api::ChildSettings>(v.clone())?),
+                Some(v) if !v.is_null() => {
+                    let settings = serde_json::from_value::<subagent::api::ChildSettings>(v.clone())?;
+                    if settings.native_claude {
+                        return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
+                    }
+                    Some(settings)
+                }
                 _ => return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION")),
             }
         } else {

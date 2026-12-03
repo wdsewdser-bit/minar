@@ -28,6 +28,17 @@ const ALLOWED_MCP_TOOLS: &[&str] = &[
 
 pub(crate) mod window;
 
+pub(crate) const DEFAULT_SUBAGENT_MAX_ROLLOVERS: u64 = 2;
+
+pub(crate) fn advertise_subagent_rollover_budget(tools: &mut [Value], schema: &str) {
+    if let Some(subagent) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
+        subagent[schema]["properties"]["max_rollovers"] = json!({
+            "type": "integer", "minimum": 0, "default": DEFAULT_SUBAGENT_MAX_ROLLOVERS,
+            "description": "Maximum context rollovers in this subagent dispatch (default 2)."
+        });
+    }
+}
+
 type EffortHandler = Arc<dyn Fn(Value) -> BoxFuture<ToolExecResult> + Send + Sync>;
 
 #[derive(Clone)]
@@ -288,14 +299,18 @@ impl AgyMcpServer {
     }
 
     pub(crate) fn pin_tools_for_backend(&self, session_id: &str, schema: &Value, supports_effort: bool) -> Result<PinnedBridgeCatalog, String> {
-        self.pin_catalog(session_id, schema, supports_effort, false)
+        self.pin_catalog(session_id, schema, supports_effort, false, false)
     }
 
     pub(crate) fn pin_turn_tools(&self, session_id: &str, schema: &Value, supports_effort: bool) -> Result<PinnedBridgeCatalog, String> {
-        self.pin_catalog(session_id, schema, supports_effort, true)
+        self.pin_catalog(session_id, schema, supports_effort, true, false)
     }
 
-    fn pin_catalog(&self, session_id: &str, schema: &Value, supports_effort: bool, background: bool) -> Result<PinnedBridgeCatalog, String> {
+    pub(crate) fn pin_claude_turn_tools(&self, session_id: &str, schema: &Value, supports_effort: bool) -> Result<PinnedBridgeCatalog, String> {
+        self.pin_catalog(session_id, schema, supports_effort, true, true)
+    }
+
+    fn pin_catalog(&self, session_id: &str, schema: &Value, supports_effort: bool, background: bool, rollover_budget: bool) -> Result<PinnedBridgeCatalog, String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session_id)
             .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
@@ -353,6 +368,9 @@ impl AgyMcpServer {
         if background && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()) {
             jobs::extend_catalog(&mut tools, "inputSchema");
         }
+        if rollover_budget {
+            advertise_subagent_rollover_budget(&mut tools, "inputSchema");
+        }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
             .to_hex().to_string();
         let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs")
@@ -362,7 +380,10 @@ impl AgyMcpServer {
 
     pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog) -> Option<String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions.get(session).filter(|r| r.actor.is_some() && r.tool_runner.readonly_tool_access().is_none())?;
+        let reg = sessions.get(session).filter(|r| r.actor.is_some() && (r.is_subagent || r.tool_runner.readonly_tool_access().is_none()))?;
+        if base.tools.iter().any(|t| t["name"] == "ledger_append") {
+            return Some(base.id.clone()); // Fork already has the exact SDK directory.
+        }
         let mut tools = base.tools.to_vec();
         tools.extend(window::definitions());
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
@@ -392,6 +413,12 @@ impl AgyMcpServer {
         self.inner.sessions.lock().expect("mcp_sessions").get(session_id)
             .map(|r| std::mem::take(&mut *r.completed.lock().expect("completed tools")))
             .unwrap_or_default()
+    }
+
+    pub(crate) fn set_tool_activity(&self, session: &str, activity: ToolActivity) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) {
+            reg.activity = activity;
+        }
     }
 
     pub(crate) fn tool_activity(&self, session: &str) -> ToolActivity {
@@ -443,6 +470,16 @@ impl AgyMcpServer {
             return !ids.is_empty();
         }
         false
+    }
+
+    /// Keep tools/list available to an in-process keeper, but retire the run itself.
+    pub(crate) fn retire_subagent_turn(&self, session: &str) {
+        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        if let Some(reg) = sessions.get_mut(session).filter(|reg| reg.is_subagent) {
+            reg.turn_cancel.lock().expect("turn_cancel").cancel();
+            reg.window = None;
+            reg.turn_jobs = None;
+        }
     }
 
     /// 更新当前活跃回合的 `tool_cancel`（使 tools 在 Steer 宽限期内不提前被取消）。
@@ -528,7 +565,7 @@ async fn handle_mcp_tool(
     let readonly = reg.tool_runner.readonly_tool_access();
     let external_tool = readonly.is_none() && harness_tools::mcp::is_mcp_tool_name(&req.tool)
         && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);
-    let effort = reg.effort_handler.as_ref().filter(|_| req.tool == "effort" && readonly.is_none()
+    let effort = reg.effort_handler.as_ref().filter(|_| req.tool == "effort" && !reg.is_subagent && readonly.is_none()
         && headers.get("x-harness-mcp-catalog").and_then(|id| id.to_str().ok()).is_some_and(|id| {
             reg.catalogs.lock().expect("mcp catalogs").get(id)
                 .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "effort"))
@@ -539,7 +576,7 @@ async fn handle_mcp_tool(
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
-        || readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs))
+        || (window_tool.is_none() && readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs)))
         || (reg.disable_subagent && req.tool == "subagent")
         // 子代理也可调用 report / Subagents may call report as well.
     {
@@ -733,7 +770,7 @@ mod tests {
         let token = srv.register_session("jobs", PathBuf::from("."), runner.clone());
         srv.set_image_delivery("jobs", Some(store.clone()), false);
         let schema = harness_types::features::tool_surface(harness_types::features::ToolSurfaceMode::Compact2);
-        let catalog = srv.pin_catalog("jobs", &schema, false, true).unwrap();
+        let catalog = srv.pin_turn_tools("jobs", &schema, false).unwrap();
         let run_code = catalog.tools.iter().find(|tool| tool["name"] == "run_code").unwrap();
         assert_eq!(run_code["inputSchema"]["properties"]["foreground_wait_ms"]["maximum"], 600_000);
         assert!(catalog.tools.iter().any(|tool| tool["name"] == "job" && tool["inputSchema"]["properties"]["wait_ms"]["type"] == "integer"));
@@ -893,6 +930,29 @@ mod tests {
         assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
             ["read", "grep", "glob", "run_code"]);
         assert!(!tools.last().unwrap()["description"].as_str().unwrap().contains("h.session_logs"));
+    }
+
+    #[tokio::test]
+    async fn retiring_subagent_revokes_tools_but_preserves_the_pinned_keeper_catalog() {
+        let srv = AgyMcpServer::new();
+        let sid = "keep-child";
+        let token = srv.register_session(sid, PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        srv.set_is_subagent(sid, true);
+        let catalog = srv.pin_tools(sid, &json!({})).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-token", token.parse().unwrap());
+        headers.insert("x-harness-mcp-catalog", catalog.id.parse().unwrap());
+        let before = authorized_session(&srv.inner, &headers).unwrap();
+        srv.retire_subagent_turn(sid);
+        assert!(before.turn_cancel.lock().unwrap().is_cancelled());
+        let Json(list) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
+        assert_eq!(list["tools"], json!(catalog.tools.as_ref()));
+        let (_, Json(denied)) = handle_mcp_tool(State(srv.inner.clone()), headers.clone(), Json(McpToolRequest {
+            tool: "read".into(), arguments: json!({"path":"not-needed"}), call_id: None,
+        })).await;
+        assert_eq!(denied["output"], "Subagent cancelled");
+        srv.unregister_session(sid);
+        assert_eq!(handle_mcp_catalog(State(srv.inner.clone()), headers).await.unwrap_err().0, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

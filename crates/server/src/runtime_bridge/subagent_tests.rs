@@ -1733,7 +1733,7 @@ async fn subagent_image_delivery_and_writable_tools_parity() {
     for forbidden in ["subagent", "effort", "history"] {
         assert!(!writable_names.contains(&forbidden), "unexpected {forbidden} in {writable_names:?}");
     }
-    let api_writable = super::subagent::api::ChildSettings { readonly: false, max_rollovers: 2 }.schema_with_mcp(&feat, &ext);
+    let api_writable = super::subagent::api::ChildSettings { readonly: false, max_rollovers: 2, native_claude: false }.schema_with_mcp(&feat, &ext);
     let api_names: Vec<&str> = api_writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(api_names.contains(&"run_code"));
     assert!(api_names.contains(&"mcp__custom__ping"));
@@ -1898,6 +1898,188 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert_eq!(v2["hasPlaceholder"], true, "{v2}");
 
     bridge.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_latest() {
+    let f = Fixture::new();
+    let script = f._dir.path().join("claude-child-window.mjs");
+    std::fs::write(&script, r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import readline from 'node:readline';
+const catalogFile = new URL('./parent-catalog', import.meta.url);
+const emit = x => console.log(JSON.stringify(x));
+let round = 0, live;
+readline.createInterface({ input: process.stdin }).on('line', async line => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+    live = p.session_id;
+    emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});
+    return;
+  }
+  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
+  if (r.op !== 'send_turn') return;
+  const env = p.mcp_servers.harness.env, config = p.context_handoff;
+  assert.ok(config, 'Claude child must use the same SDK window controller as the parent');
+  const headers = {'content-type':'application/json','x-harness-mcp-token':env.HARNESS_MCP_TOKEN,
+    'x-harness-window-nonce':config.nonce,'x-harness-mcp-catalog':config.catalog_id};
+  const post = async (url, body) => {
+    const res = await fetch(url, {method:'POST',headers,body:JSON.stringify(body)});
+    const data = await res.json();
+    assert.ok(res.ok, JSON.stringify(data));
+    return data;
+  };
+  const control = (op, args) => post(config.endpoint, {op,...args});
+  const tool = (tool, args) => post(env.HARNESS_MCP_ENDPOINT, {tool,arguments:args});
+  const observe = (native, tokens, request) => control('observe', {native,request,tokens});
+  const ledger = async (task_id, text) => {
+    const result = await tool('ledger_append', {task_id,title:task_id,status:'in_progress',text,next_step:'continue test'});
+    assert.ok(!result.is_error, JSON.stringify(result));
+    return JSON.parse(result.output).seq;
+  };
+  const frame = (native, text, uuid) => emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:native,uuid,message:{content:[{type:'text',text}]}}});
+  let native, text, exhausted = false;
+  await control('enabled');
+  if (!/FORKED_READONLY|FOLLOW_UP/.test(String(p.prompt))) {
+    native = 'parent-native';
+    await observe(native, 1024, 'p-' + ++round);
+    const resume = String(p.prompt).match(/^RESUME:(.+)$/);
+    if (!resume) {
+      const tools = (await (await fetch(env.HARNESS_MCP_ENDPOINT, {headers})).json()).tools;
+      const budget = tools.find(t => t.name === 'subagent').inputSchema.properties.max_rollovers;
+      assert.deepEqual([budget.type, budget.minimum, budget.default, budget.maximum], ['integer', 0, 2, undefined]);
+      fs.writeFileSync(catalogFile, JSON.stringify({id:config.catalog_id, system:p.system_prompt}));
+      await ledger('parent-only', 'PARENT_LEDGER_ONLY');
+    }
+    const delegated = await tool('subagent', resume
+      ? {resume:resume[1],brief:'FOLLOW_UP',background:false}
+      : {context:'fork',brief:'FORKED_READONLY',allow_write:false,background:false});
+    text = delegated.output;
+  } else if (String(p.prompt).includes('FOLLOW_UP')) {
+    // Only the persisted restore ID is available when no keeper owns a process.
+    assert.equal(live, 'child-native-3');
+    native = live;
+    await observe(native, 1024, 'child-resume');
+    const notes = await tool('ledger_read', {task_id:'child-only'});
+    assert.match(notes.output, /CHILD_LEDGER_3/);
+    assert.equal(JSON.parse((await tool('context', {action:'status'})).output).rollovers, 0);
+    await ledger('child-only', 'CHILD_LEDGER_FOLLOWUP');
+    frame(native, 'STALE_RESUME_WINDOW', 'old-resume-text');
+    assert.match((await tool('context', {action:'new'})).output, /requested/);
+    const plan = await control('prepare', {native});
+    assert.equal(plan.switch, true, JSON.stringify(plan));
+    const previous_session_id = native;
+    native = 'child-native-4';
+    assert.equal((await control('commit', {native, token:plan.token, system_prompt:p.system_prompt})).committed, true);
+    emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id}});
+    await observe(native, 1024, 'follow-up-new-window');
+    text = 'RESUMED_FROM_LATEST_WINDOW';
+  } else {
+    const parent = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
+    assert.equal(config.catalog_id, parent.id, 'fork pins the parent SDK catalog verbatim');
+    assert.equal(p.system_prompt, parent.system, 'fork preserves the parent system prefix');
+    const notes = await tool('ledger_read', {});
+    assert.doesNotMatch(notes.output, /PARENT_LEDGER_ONLY/);
+    assert.equal((await fetch(env.HARNESS_MCP_ENDPOINT, {method:'POST',headers,
+      body:JSON.stringify({tool:'write',arguments:{path:'blocked.txt',content:'no'}})})).status, 400);
+    native = 'child-native-1';
+    for (let n = 1; n <= 3; ++n) {
+      await observe(native, 1024, 'start-' + n);
+      const status = JSON.parse((await tool('context', {action:'status'})).output);
+      assert.equal(status.rollovers, n - 1);
+      assert.equal(status.max_rollovers, 2);
+      const seq = await ledger('child-only', 'CHILD_LEDGER_' + n);
+      const history = await tool('history', {action:'read',seq});
+      assert.equal(JSON.parse(history.output).records[0].original.task_id, 'child-only');
+      frame(native, n === 3 ? 'LATEST_WINDOW_TEXT' : 'STALE_WINDOW_' + n, 'child-text-' + n);
+      if (n < 3) {
+        assert.match((await tool('context', {action:'new'})).output, /requested/);
+        const plan = await control('prepare', {native});
+        assert.equal(plan.switch, true, JSON.stringify(plan));
+        assert.match(plan.prompt, /FORKED_READONLY/);
+        const previous_session_id = native;
+        native = 'child-native-' + (n + 1);
+        assert.equal((await control('commit', {native, token:plan.token, system_prompt:p.system_prompt})).committed, true);
+        emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id}});
+      } else {
+        assert.equal((await control('prepare', {native})).budget_exhausted, undefined);
+        await observe(native, 10_000_000, 'force-after-budget');
+        const plan = await control('prepare', {native});
+        assert.equal(plan.switch, false);
+        assert.equal(plan.budget_exhausted, true);
+        exhausted = true;
+      }
+    }
+  }
+  if (text) frame(native, text, 'final-' + round);
+  await control('complete', {normal:!exhausted});
+  emit({type:'event',event:'turn_completed',data:{session_id:native,is_error:false,batch_boundary_end:exhausted}});
+  emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+});
+"#).unwrap();
+    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+    }));
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "cb".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec!["claude-low".into(), "claude-med".into()], has_key: true, provider: None,
+    });
+    for (tier, model) in [("low", "claude-low"), ("med", "claude-med")] {
+        f.service.tier_set(&f.admin, command(&format!("claude-window-{tier}"), json!({
+            "scope":"machine","tier":tier,"primary":{"provider_id":"cb","model_id":model,"default_thinking":"off"}
+        }))).await.unwrap();
+    }
+    let sid = f.service.session_create(&f.admin, command("claude-window-create", json!({
+        "workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve",
+        "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true,"enable_rationale":false,"tool_surface_mode":"classic_tools"}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.service.turn_send(&f.admin, command("claude-window-first", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate test"}]
+    }))).await.unwrap();
+    let reply = f.finalized(&sid).await;
+    let text = reply["text"].as_str().unwrap();
+    assert!(text.contains("子代理换窗预算已用尽（2 次）") && text.contains("LATEST_WINDOW_TEXT") && text.contains("CHILD_LEDGER_3"), "{text}");
+    assert!(!text.contains("STALE_WINDOW_") && !text.contains("PARENT_LEDGER_ONLY"), "{text}");
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    let notes = |id: &str| f.service.store.read_with(|c| {
+        let mut q = c.prepare("SELECT content FROM ledger_note WHERE session_id=?1 ORDER BY created_at_ms,rowid")?;
+        let rows = q.query_map([id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }).unwrap();
+    let parent_notes = notes(&sid);
+    assert_eq!(parent_notes.len(), 1);
+    assert!(parent_notes[0].contains("PARENT_LEDGER_ONLY"));
+    let child_notes = notes(&child);
+    assert_eq!(child_notes.len(), 3, "{child_notes:?}");
+    assert!(child_notes.iter().all(|n| n.contains("CHILD_LEDGER_") && !n.contains("PARENT_LEDGER_ONLY")));
+    assert!(f.events(&sid, "context.bridge_handoff").is_empty());
+    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 2);
+    let budget_events = f.events(&child, "context.bridge_handoff_budget_exhausted");
+    assert_eq!(budget_events.len(), 1);
+    assert_eq!(budget_events[0]["request"], "force-after-budget");
+    assert_eq!(budget_events[0]["native"], "child-native-3");
+    assert_eq!(budget_events[0]["rollovers"], 2);
+    assert!(f.service.registry.agy_mcp().session_env(&child).is_err());
+    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-3"));
+
+    f.service.turn_send(&f.admin, command("claude-window-resume", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{child}")}]
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"].as_str().is_some_and(|s|
+        s.starts_with("RESUMED_FROM_LATEST_WINDOW") && s.contains(&child)
+            && !s.contains("STALE_RESUME_WINDOW") && !s.contains("subagent_resume_fallback"))));
+    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 3);
+    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-4"));
+    assert_eq!(notes(&sid), parent_notes);
+    bridge.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2086,6 +2268,66 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
 
     let subs_after_legacy = service2.session_subagents(json!({"session_id": sid})).unwrap();
     assert_eq!(subs_after_legacy["items"].as_array().unwrap().len(), 2, "legacy backfill should create child session row");
+
+    // Production pre-upgrade Claude children had a real bridge-mode row, no
+    // api_child settings, and ordinary message/run events on their own stream.
+    for (idx, native) in [(4, Some("old-direct-native-ref")), (5, None)] {
+        let old_id = format!("{sid}-subagent-old-direct-{idx}");
+        let old_run = format!("{old_id}-run-1");
+        let settings = || f.service.store.read_with(|c| Ok(c.query_row(
+            "SELECT settings_json FROM session WHERE id=?1", [&old_id], |r| r.get::<_, String>(0),
+        )?)).map(|raw| serde_json::from_str::<Value>(&raw).unwrap()).unwrap();
+        super::sessions::insert_bridge_child_session(
+            &f.service.dispatcher, &sid, &old_id, "cb", "claude-med", Tier::Med, ThinkingLevel::Medium,
+            &HarnessFeatures::default(), super::sessions::ChildSessionMeta {
+                name_base: "old-bridge", task_summary: "Old direct body", call_id: "old-direct-call",
+                trigger: "manual", trigger_reason: None, brief: "OLD_DIRECT_BRIEF", readonly: true, automatic: false,
+            }, None,
+        ).unwrap();
+        assert_eq!(settings()["child_mode"], "bridge");
+        assert!(settings().get("api_child").is_none());
+        for (role, text, run) in [("user", "OLD_DIRECT_BRIEF", None), ("assistant", "OLD_DIRECT_REPORT", Some(old_run.as_str()))] {
+            if run.is_some() {
+                append_internal_event(&f.service.dispatcher, &old_id, "run.started", run,
+                    json!({"run_id":old_run,"tier":"med","backend":"cb","model":"claude-med","thinking":"medium"}),
+                    None, now).unwrap();
+            }
+            let blob = f.service.store.put_blob(text.as_bytes(), "text/plain").unwrap();
+            append_internal_event(&f.service.dispatcher, &old_id, "message.finalized", run,
+                json!({"message_id":format!("{old_id}-{role}"),"role":role,"content_ref":blob,"text":text,
+                    "extracted_notes":[],"finish":"stop","complete":true}), None, now).unwrap();
+        }
+        super::persistence::append_finished_event(&f.service.dispatcher, &old_id, &old_run,
+            json!({"run_id":old_run,"status":"succeeded","reason":"completed","pending_input_ids":[]}), now).unwrap();
+        let replay = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&old_id)).unwrap();
+        assert!(replay.completed_turns > 0 || !replay.window_messages.is_empty(), "must exercise old rows with recoverable events");
+        if let Some(native) = native {
+            super::checkpoints::persist_backend_resume(&f.service.store, "claude-bridge", &old_id, native, &old_run);
+        }
+        service2.turn_send(&f.admin, command(&format!("res-old-direct-{idx}"), json!({
+            "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{old_id}:FOLLOWUP_OLD_DIRECT")}]
+        }))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.events(&sid,"run.finished").len() < idx { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.unwrap();
+        let text = f.events(&sid,"message.finalized").into_iter().rfind(|m|m["role"] == "assistant" && m["complete"] == true)
+            .unwrap()["text"].as_str().unwrap().to_owned();
+        assert!(text.ends_with(&format!("[subagent_id: {old_id}]")), "{text}");
+        let body: Value = serde_json::from_str(text.split("\n[subagent_resume_fallback:").next().unwrap()
+            .split("\n\n[subagent_dispatch: ").next().unwrap()).unwrap();
+        assert_eq!(body["initSessionId"], json!(native));
+        if native.is_some() {
+            assert_eq!(body["prompt"], "FOLLOWUP_OLD_DIRECT");
+            assert!(!text.contains("subagent_resume_fallback"));
+        } else {
+            let prompt = body["prompt"].as_str().unwrap();
+            assert!(prompt.contains("OLD_DIRECT_BRIEF") && prompt.contains("OLD_DIRECT_REPORT")
+                && prompt.contains("FOLLOWUP_OLD_DIRECT"), "{prompt}");
+            assert!(text.contains("native_claude_session_unavailable_reconstructed_from_history"));
+        }
+        assert_eq!(settings()["api_child"]["native_claude"], true);
+        assert_eq!(f.events(&old_id,"run.finished").len(), 2);
+    }
 
     service2.shutdown().await;
     bridge2.shutdown(Duration::from_secs(2)).await;

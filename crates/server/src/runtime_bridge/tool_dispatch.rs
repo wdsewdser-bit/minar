@@ -347,11 +347,16 @@ impl ToolRunner for SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
+        let evidence = self.api_child.as_ref().filter(|child| child.claude.is_some() && name != "report")
+            .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
         let Some(notes) = self.quota_notes.clone() else { return execution; };
         let child = self.child_event_session_id.clone().unwrap_or_else(|| self.session_id.clone());
         Box::pin(async move {
             let mut result = execution.await;
+            if let Some((child, name, input)) = evidence {
+                child.tool_finding(&name, &input, &result);
+            }
             if let Some(note) = notes.lock().expect("child quota notes").remove(&child) {
                 result.output.push_str("\n\n");
                 result.output.push_str(&note);

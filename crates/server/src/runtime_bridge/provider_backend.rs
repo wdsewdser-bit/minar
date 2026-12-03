@@ -12,13 +12,7 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
                     || harness_tools::mcp::is_mcp_tool_name(name)
             }));
         }
-        // Advertise the new option only to API callers; native bridge catalogs retain their shapes.
-        if let Some(subagent) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
-            subagent["parameters"]["properties"]["max_rollovers"] = json!({
-                "type": "integer", "minimum": 0, "default": subagent::api::DEFAULT_MAX_ROLLOVERS,
-                "description": "Maximum skeletal context rollovers for an API subagent dispatch (default 2). Ignored by the Claude and AGY native bridges."
-            });
-        }
+        crate::agy_mcp::advertise_subagent_rollover_budget(tools, "parameters");
         if jobs_available {
             crate::agy_mcp::jobs::extend_catalog(tools, "parameters");
         }
@@ -401,13 +395,13 @@ impl RuntimeBackend for SessionBackend {
         input_control: Arc<harness_runtime::TurnInputControl>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         *self.provider.lock().expect("provider") = request.provider_id.as_str().to_owned();
-        let Some(child) = &self.api_child else { return self.registry.run_step_with_origin(request, cancel, false, dispatch, input_control); };
+        let Some(child) = &self.api_child else { return self.registry.run_step_with_origin(request, cancel, None, dispatch, input_control); };
         let child = Arc::clone(child);
         let registry = Arc::clone(&self.registry);
         let id = self.session_id.clone();
         child.begin_step();
         registry.child_cache_start(request.clone());
-        let stream = registry.run_step_with_origin(request, cancel, true, None, Default::default());
+        let stream = registry.run_step_with_origin(request, cancel, Some(Arc::clone(&child)), None, Default::default());
         Box::pin(async move {
             let stream = stream.await?;
             Ok(Box::pin(stream.inspect(move |event| {
@@ -445,7 +439,7 @@ impl RuntimeBackend for ProviderRegistry {
         request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        self.run_step_with_origin(request, cancel, false, None, Default::default())
+        self.run_step_with_origin(request, cancel, None, None, Default::default())
     }
 }
 
@@ -454,10 +448,11 @@ impl ProviderRegistry {
         &self,
         mut request: PreparedRequest,
         cancel: CancellationToken,
-        api_child: bool,
+        child: Option<Arc<subagent::api::Execution>>,
         dispatch: Option<Arc<harness_runtime::StepDispatch>>,
         input_control: Arc<harness_runtime::TurnInputControl>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        let api_child = child.is_some();
         if self.provider_deleted(request.provider_id.as_str()) {
             return Box::pin(async {
                 Err(ProviderError::Transport {
@@ -610,6 +605,8 @@ impl ProviderRegistry {
                     &request.model_id,
                 )
             };
+            let vision = vision && (child.as_ref().is_none_or(|child| child.claude.is_none())
+                || claude_bridge.as_ref().is_none_or(|bridge| bridge.capabilities().supports_vision));
             if !vision {
                 crate::runtime_bridge::tool_images::downgrade(&mut request);
             }
@@ -688,8 +685,17 @@ impl ProviderRegistry {
                 let sid_cb = session_id.clone();
                 let run_cb = run_id_ev.clone();
                 let turn_cancel_cb = cancel.clone();
-                let catalog = agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
-                    .map_err(|message| ProviderError::Protocol { message })?;
+                let claude_child = child.as_ref().and_then(|child| child.claude.as_ref());
+                let fork_catalog = claude_child.and_then(|child| child.fork_catalog.as_ref());
+                let catalog = if let Some(parent) = fork_catalog {
+                    agy_mcp.adopt_catalog(&session_id, parent).map(|()| parent.clone())
+                } else if claude_child.is_some() {
+                    agy_mcp.pin_tools(&session_id, &request.tools_schema)
+                } else if !interactive {
+                    agy_mcp.pin_claude_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
+                } else {
+                    agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
+                }.map_err(|message| ProviderError::Protocol { message })?;
                 let features = resume_store.as_ref().map(|store| -> std::result::Result<HarnessFeatures, ProviderError> {
                     let serialized = store.read_with(|c| Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_, String>(0))?))
                         .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
@@ -701,7 +707,9 @@ impl ProviderRegistry {
                         window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
                             resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
-                            .map(|turn| Arc::new(turn.with_route(request.provider_id.0.clone(), request.model_id.clone(), auto_handoff.clone())))
+                            .and_then(|turn| turn.with_route(request.provider_id.0.clone(), request.model_id.clone(), auto_handoff.clone())
+                                .with_rollover_budget(claude_child.map(|child| child.max_rollovers)))
+                            .map(Arc::new)
                             .map_err(|message| ProviderError::Protocol {message})
                     }).transpose()?
                 } else { None };
@@ -709,7 +717,9 @@ impl ProviderRegistry {
                     return Err(ProviderError::Protocol { message: "Automatic handoff requires an enabled Claude SDK window".into() });
                 }
                 let window_options = window.as_ref().map(|w| harness_providers::claude_bridge::ClaudeContextHandoff(w.bridge_options(&endpoint)));
-                harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+                if fork_catalog.is_none() {
+                    harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+                }
                 keeper.parents.lock().expect("cache parents").insert(
                     session_id.clone(),
                     crate::cache_keepalive::ParentTurnSnapshot {
@@ -731,7 +741,13 @@ impl ProviderRegistry {
                 };
                 let input_boundary_endpoint = scope.as_ref().and_then(|_| endpoint.strip_suffix("/mcp/tool")).map(|base| format!("{base}/mcp/input-boundary"));
                 let token = scope.as_ref().map_or(token, |(token, _)| token.clone());
+                let window_cb = window.clone();
+                let readonly_child = claude_child.is_some_and(|child| child.readonly && fork_catalog.is_none());
                 let mcp_env = ClaudeMcpSessionEnv {
+                    readonly: readonly_child,
+                    allow_session_logs: readonly_child,
+                    disable_subagent: claude_child.is_some() && fork_catalog.is_none(),
+                    disable_browser: claude_child.is_some_and(|child| !child.parent_browser_enabled || readonly_child),
                     catalog_id: Some(catalog.id),
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
                     endpoint,
@@ -739,7 +755,7 @@ impl ProviderRegistry {
                     tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.bind_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc, scope.clone());
-                        agy_mcp_cb.set_claude_window(&sid_cb, window.clone());
+                        agy_mcp_cb.set_claude_window(&sid_cb, window_cb.clone());
                     })),
                     ..Default::default()
                 };
@@ -896,7 +912,7 @@ impl ProviderRegistry {
                 opts.poll_quota = resume_store.as_ref().is_some_and(|store| turn_quota::enabled(store, Some(&session_id)));
                 opts.effort_levels = cap_table.resolve(&entry.id, &entry.kind, &expanded_model)
                     .map(|cap| cap.supported_thinking_levels.clone());
-                opts.capture_cache_baseline = keeper_policy.enabled && keeper_policy.blocked_reason.is_none() && !api_child;
+                opts.capture_cache_baseline = keeper_policy.enabled && keeper_policy.blocked_reason.is_none();
                 opts.cache_ttl_secs = if matches!(keeper_policy.ttl_secs, 300 | 3600) {
                     Some(keeper_policy.ttl_secs)
                 } else {
@@ -972,7 +988,17 @@ impl ProviderRegistry {
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
-                return Ok(with_request_backend(wrapped, cache_identity));
+                let stream = with_request_backend(wrapped, cache_identity);
+                let stream = stream.map(move |event| {
+                    // Let the bridge capture the last prefix before reporting the delegation as incomplete.
+                    if matches!(event, Ok(ModelEvent::Finished { .. })) {
+                        if let Some(window) = window.as_ref().filter(|w| w.budget_exhausted()) {
+                            return Err(ProviderError::Protocol { message: window.budget_message() });
+                        }
+                    }
+                    event
+                });
+                return Ok(Box::pin(stream) as ModelStream);
             }
             if entry.kind == "agy" && agy_gateway_enabled {
                 let prev_route =

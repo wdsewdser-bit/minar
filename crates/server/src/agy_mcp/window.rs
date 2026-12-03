@@ -78,6 +78,7 @@ struct State {
     window: Window,
     pending: Option<Pending>,
     requested: bool,
+    rollovers: u64,
     model_requested: bool,
     observed: bool,
     terminal_normal: bool,
@@ -225,6 +226,8 @@ pub(crate) struct WindowTurn {
     thresholds: ContextThresholds,
     cooldown: u64,
     hourly: u64,
+    rollover_budget: Option<u64>,
+    budget_exhausted: std::sync::atomic::AtomicBool,
     state: tokio::sync::Mutex<State>,
 }
 
@@ -289,6 +292,8 @@ impl WindowTurn {
             thresholds: limits.thresholds,
             cooldown: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30),
             hourly: number("HARNESS_CLAUDE_HANDOFF_MAX_PER_HOUR", 4),
+            rollover_budget: None,
+            budget_exhausted: false.into(),
             state: tokio::sync::Mutex::new(State {
                 window,
                 ..State::default()
@@ -300,6 +305,28 @@ impl WindowTurn {
         self.route = Some((provider, model));
         self.after_turn = after_turn;
         self
+    }
+
+    pub(crate) fn with_rollover_budget(mut self, budget: Option<u64>) -> Result<Self, String> {
+        self.rollover_budget = budget;
+        if budget.is_some() {
+            // A provider step can be relaunched within the same actor turn. Only
+            // durable commits count; a rejected candidate consumes no budget.
+            self.state.get_mut().rollovers = self.store.read_with(|c| Ok(c.query_row(
+                "SELECT COUNT(*) FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3",
+                (&self.session, &self.run, SWITCH), |r| r.get(0),
+            )?)).map_err(|e| e.to_string())?;
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn budget_exhausted(&self) -> bool {
+        self.budget_exhausted.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn budget_message(&self) -> String {
+        let limit = self.rollover_budget.expect("child rollover budget");
+        format!("子代理换窗预算已用尽（{limit} 次）；任务未完成，由主代理决定追加、换法或停止")
     }
 
     pub(crate) fn bridge_options(&self, endpoint: &str) -> Value {
@@ -446,6 +473,7 @@ impl WindowTurn {
                 "Ledger is stale: record progress after the current request and recent edits",
             ));
         }
+        if self.rollover_budget.is_some() { return Ok(None); }
         let (was_switched, hourly_count) = self.switch_counts(&window.native)?;
         if hourly_count >= self.hourly {
             return Ok(Some("Hourly switch limit reached"));
@@ -540,6 +568,9 @@ impl WindowTurn {
                 let action = required(&input, "action", 10)?;
                 if action == "new" {
                     state.model_requested = true;
+                    if self.rollover_budget.is_some_and(|limit| state.rollovers >= limit) {
+                        return Err(self.budget_message());
+                    }
                     if state.failed_requested_native.as_deref() == Some(state.window.native.as_str())
                         || state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
                         return Err("A switch attempt already failed in this window; the same attempt will not be repeated this run".into());
@@ -552,12 +583,18 @@ impl WindowTurn {
                         json!({"requested":true,"message":"Switch will be attempted after the complete tool batch; do not repeat completed work."}),
                     )
                 } else if action == "status" {
-                    let (_, count) = self.switch_counts(&state.window.native)?;
-                    Ok(
-                        json!({"enabled":true,"input_tokens":state.window.tokens,"limit":self.limit,"level":self.level(state.window.tokens),
-                        "requests_in_window":state.window.requests,"switches_last_hour":count,"cooldown_requests":self.cooldown,
-                        "max_switches_per_hour":self.hourly,"ledger_fresh":self.fresh(&state.window.native)?}),
-                    )
+                    let mut status = json!({"enabled":true,"input_tokens":state.window.tokens,"limit":self.limit,
+                        "level":self.level(state.window.tokens),"requests_in_window":state.window.requests,
+                        "ledger_fresh":self.fresh(&state.window.native)?});
+                    if let Some(limit) = self.rollover_budget {
+                        status["rollovers"] = json!(state.rollovers);
+                        status["max_rollovers"] = json!(limit);
+                    } else {
+                        status["switches_last_hour"] = json!(self.switch_counts(&state.window.native)?.1);
+                        status["cooldown_requests"] = json!(self.cooldown);
+                        status["max_switches_per_hour"] = json!(self.hourly);
+                    }
+                    Ok(status)
                 } else {
                     Err("Expected action status or new".into())
                 }
@@ -728,12 +765,30 @@ impl WindowTurn {
         let level = self.level(state.window.tokens);
         let requested = automatic || (state.requested && state.failed_requested_native.as_deref() != Some(old)
             && self.voluntary(&state.window)?.is_none());
-        let (_, hourly) = self.switch_counts(old)?;
+        let under_budget = if let Some(limit) = self.rollover_budget {
+            if state.rollovers >= limit {
+                if level == 3 {
+                    if !self.budget_exhausted.swap(true, Ordering::Relaxed) {
+                        if let Err(error) = self.event("context.bridge_handoff_budget_exhausted", json!({
+                            "native": old, "request": state.window.request, "input_tokens": state.window.tokens,
+                            "rollovers": state.rollovers, "max_rollovers": limit,
+                        })) {
+                            eprintln!("could not record Claude rollover budget exhaustion: {error}");
+                        }
+                    }
+                    return Ok(json!({"switch":false,"budget_exhausted":true}));
+                }
+                return Ok(json!({"switch":false}));
+            }
+            true
+        } else {
+            self.switch_counts(old)?.1 < self.hourly
+        };
         let decision = force_plan(
             level == 3,
             hard,
             state.window.force_asked || self.fresh(old)?,
-            hourly < self.hourly,
+            under_budget,
         );
         if !requested && decision == ForcePlan::AskLedger {
             state.window.force_asked = true;
@@ -843,6 +898,7 @@ impl WindowTurn {
             .await
             .map_err(|e| e.to_string())?;
         state.pending = None;
+        state.rollovers = state.rollovers.saturating_add(1);
         state.window = Window {
             native: new.into(),
             ..Window::default()

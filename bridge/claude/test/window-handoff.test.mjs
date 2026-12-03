@@ -112,7 +112,7 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 });
 
 
-async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false, automatic = false } = {}) {
+async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
@@ -121,7 +121,8 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     const args = JSON.parse(raw);
     assert.equal(req.headers['x-harness-window-nonce'], 'private');
     ops.push(args);
-    const data = args.op === 'prepare' || args.op === 'prepare_auto' ? {
+    const data = exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
+      : args.op === 'prepare' || args.op === 'prepare_auto' ? {
       switch: args.op === 'prepare_auto' || args.native === 'old-native', token: 'proposal-1', old: 'old-native',
       limit_tokens: limit, forced: retryHard && ops.some(op => op.op === 'failed'),
       prompt: automatic ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed' }
@@ -130,7 +131,7 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     res.end(JSON.stringify(data));
   });
   await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
-  const bridge = new ClaudeBridgeSession({ selfCheckFn, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
+  const bridge = new ClaudeBridgeSession({ selfCheckFn, batchTranscriptTimeoutMs: 1, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
     const idx = calls.push(options);
     const id = automatic || idx === 2 || idx === 4 ? 'new-native' : 'old-native';
     if ((automatic || idx === 2) && failCandidate) throw Error('candidate startup failed');
@@ -176,7 +177,7 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     }
     const summary = await turn.completion;
     assert.equal(summary.turn_id, 'one-run');
-    assert.equal(summary.result_text, 'DONE');
+    if (!exhausted) assert.equal(summary.result_text, 'DONE');
     assert.equal(events.filter(e => e.event === 'turn_started').length, 1);
     assert.equal(events.filter(e => e.event === 'turn_completed').length, 1);
     assert.equal(events.filter(e => e.event === 'stream_message' && e.data.type === 'result').length, 1);
@@ -188,6 +189,16 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     await new Promise(resolve => endpoint.close(resolve));
   }
 }
+
+test('exhausted delegation stops at the tool boundary and retains the latest cache baseline', async () => {
+  const { calls, ops, events, summary } = await exercise({ exhausted: true });
+  assert.equal(calls.length, 1);
+  assert.equal(ops.some(op => op.op === 'commit'), false);
+  assert.equal(events.some(e => e.event === 'window_handoff'), false);
+  assert.equal(summary.session_id, 'old-native');
+  assert.equal(summary.batch_boundary_end, true);
+  assert.equal(summary.cache_baseline_available, true);
+});
 
 test('SDK window stops after a tool batch and continues one run in a fresh native session', async () => {
   const { calls, ops, events, summary } = await exercise();
