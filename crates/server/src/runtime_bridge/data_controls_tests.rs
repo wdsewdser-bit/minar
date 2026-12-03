@@ -46,6 +46,19 @@ async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
  assert_eq!(f.service.registry.model_window("openai","gpt-6.1-sol"),Some(256_000));
 }
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn ui2_local_estimate_keeps_system_and_tool_overhead() {
+ let f=Fixture::new();let sid=f.create();
+ f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 9000 }]);
+ f.service.turn_send(&f.admin,ui2_command("ui2-overhead",json!({"session_id":sid,"content":[{"type":"text","text":"hello"}],"skip_prefetch":true}))).await.unwrap();ui2_wait(&f,&sid).await;
+ let sample=f.events(&sid,"context.usage")[0].clone();
+ let (provider,model)=(sample["provider_id"].as_str().unwrap(),sample["model_id"].as_str().unwrap());
+ // 窗口被清空后仍保留开销 / The overhead survives an emptied window.
+ let empty=super::context_usage::local_context_estimate(&f.service.store,&sid,provider,model,None,&[]).unwrap();
+ assert!(empty>8000 && empty<=9000,"{empty}");
+ assert_eq!(super::context_usage::local_context_estimate(&f.service.store,&sid,provider,"other",None,&[]).unwrap(),0);
+ f.shutdown().await;
+}
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_turn() {
  let f=Fixture::new();let sid=f.create();
  let before=f.service.usage_get(json!({"session_id":sid})).unwrap();

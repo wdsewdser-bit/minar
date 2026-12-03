@@ -261,6 +261,67 @@ impl ProviderRegistry {
     }
 }
 
+/// 本地估算某个窗口下一次请求的体积：消息块加上系统提示与工具定义的开销。开销取本会话
+/// 同一模型第一条实报与当时窗口估算之差；没有实报时只能算消息本身。
+/// Estimate the next request for a window: message blocks plus system/tool overhead,
+/// calibrated from this session's first reported sample for the same model.
+pub(super) fn local_context_estimate(
+    store: &Store,
+    sid: &str,
+    provider: &str,
+    model: &str,
+    cut: Option<u64>,
+    window: &[harness_types::Message],
+) -> Result<u64> {
+    let limit = cut.unwrap_or(i64::MAX as u64);
+    let first: Option<(u64, u64)> = store.read_with(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT seq, json_extract(payload_json,'$.context_tokens') FROM event
+             WHERE stream_id=?1 AND type='context.usage' AND seq<=?4
+               AND json_extract(payload_json,'$.provider_id')=?2 AND json_extract(payload_json,'$.model_id')=?3
+               AND json_extract(payload_json,'$.source')='reported_canonical'
+               AND json_type(payload_json,'$.context_tokens')='integer'
+               AND json_extract(payload_json,'$.context_tokens')>0
+             ORDER BY seq LIMIT 1",
+        )?;
+        let mut rows = stmt.query((sid, provider, model, limit))?;
+        Ok(match rows.next()? {
+            Some(row) => Some((row.get(0)?, row.get(1)?)),
+            None => None,
+        })
+    })?;
+    let overhead = match first {
+        Some((seq, tokens)) => {
+            let then = harness_runtime::reconstruct_session_context_up_to(
+                store,
+                &harness_types::SessionId::new(sid),
+                Some(seq),
+                None,
+            )
+            .map_err(runtime_rpc_error)?;
+            tokens.saturating_sub(window_estimate(&then.window_messages))
+        }
+        None => 0,
+    };
+    Ok(overhead + window_estimate(window))
+}
+
+/// 历史思考不随下一次请求发送，不计入 / Historical reasoning is not resent.
+fn window_estimate(window: &[harness_types::Message]) -> u64 {
+    window
+        .iter()
+        .map(|m| {
+            let reasoning: u64 = m
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, harness_types::Block::Reasoning { .. }))
+                .map(harness_context::estimate_block_tokens)
+                .sum();
+            harness_context::estimate_message_tokens(m).saturating_sub(reasoning)
+        })
+        .sum()
+}
+
 /// Read the last real sample at the same stream cut as the session summary.
 /// An unfinished or unsuccessful run may increase the reading, but cannot lower it.
 pub(super) fn last_reported_usage(

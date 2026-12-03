@@ -568,11 +568,14 @@ impl RuntimeService {
                 "reported_canonical",
             )
         } else if has_request {
-            let estimated: u64 = context
-                .window_messages
-                .iter()
-                .map(|m| harness_context::estimate_tokens(&message_text(m)))
-                .sum();
+            let estimated = super::context_usage::local_context_estimate(
+                &self.store,
+                &session_id,
+                backend,
+                model,
+                Some(cut),
+                &context.window_messages,
+            )?;
             self.registry.context_usage_value(
                 backend,
                 model,
