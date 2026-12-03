@@ -28,13 +28,13 @@ const ALLOWED_MCP_TOOLS: &[&str] = &[
 
 pub(crate) mod window;
 
-pub(crate) const DEFAULT_SUBAGENT_MAX_ROLLOVERS: u64 = 2;
+pub(crate) const DEFAULT_SUBAGENT_MAX_ROLLOVERS: u64 = 4;
 
 pub(crate) fn advertise_subagent_rollover_budget(tools: &mut [Value], schema: &str) {
     if let Some(subagent) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
         subagent[schema]["properties"]["max_rollovers"] = json!({
             "type": "integer", "minimum": 0, "default": DEFAULT_SUBAGENT_MAX_ROLLOVERS,
-            "description": "Maximum context rollovers in this subagent dispatch (default 2)."
+            "description": "Maximum context rollovers in this subagent dispatch (default 4)."
         });
     }
 }

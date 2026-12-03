@@ -1214,19 +1214,19 @@ async fn api_child_default_rollover_budget_returns_latest_text_and_private_ledge
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
     initialize_rollover_file(&f);
-    for i in 1..=3 { provider.push_med(rollover_step(i)); }
+    for i in 1..=5 { provider.push_med(rollover_step(i)); }
     let child = dispatch_rollover_test(&f, &provider, &sid,
         json!({"brief":"PINNED_CHILD_TASK", "context":"fresh", "allow_write":false})).await;
     let activations = f.events(&child, "context.activated");
-    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 2, "activations={activations:?}; usage={:?}; child result={:?}", f.events(&child, "context.usage"), f.events(&sid, "subagent.completed"));
+    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 4, "activations={activations:?}; usage={:?}; child result={:?}", f.events(&child, "context.usage"), f.events(&sid, "subagent.completed"));
     let states = f.events(&sid, "tool.state");
     let result = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap();
     assert_eq!(result["child_id"], child);
     let text = result["output"].as_str().unwrap();
-    assert!(text.contains("换窗预算已用尽（2 次）") && text.contains("Progress 3.") && text.contains("LEDGER_STEP_3"), "{text}");
+    assert!(text.contains("换窗预算已用尽（4 次）") && text.contains("Progress 5.") && text.contains("LEDGER_STEP_5"), "{text}");
     assert!(f.events(&sid, "note.recorded").is_empty());
     let stored = f.service.store.read_with(|c| Ok(c.query_row("SELECT json_extract(settings_json,'$.api_child.max_rollovers') FROM session WHERE id=?1", [&child], |r| r.get::<_, u64>(0))?)).unwrap();
-    assert_eq!(stored, 2);
+    assert_eq!(stored, 4);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1234,8 +1234,8 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-low");
     initialize_rollover_file(&f);
-    provider.push_low(tool_call_events("delegation", "subagent", json!({"background": false, "brief":"PINNED_CHILD_TASK","context":"fork","allow_write":false,"max_rollovers":4})));
-    for i in 1..=3 { provider.push_low(rollover_step(i)); }
+    provider.push_low(tool_call_events("delegation", "subagent", json!({"background": false, "brief":"PINNED_CHILD_TASK","context":"fork","allow_write":false,"max_rollovers":6})));
+    for i in 1..=5 { provider.push_low(rollover_step(i)); }
     provider.push_low(vec![ModelEvent::TextDelta { text: "ONLY_THE_FINAL_REPORT".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
     f.service.turn_send(&f.admin, command("rollover-fork", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate the fork window test"}]}))).await.unwrap();
@@ -1243,17 +1243,17 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     let started = f.events(&sid, "subagent.started");
     let child = started[0]["child_id"].as_str().unwrap();
     let activations = f.events(child, "context.activated");
-    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 3, "activations={activations:?}; usage={:?}; child result={:?}", f.events(child, "context.usage"), f.events(&sid, "subagent.completed"));
+    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 5, "activations={activations:?}; usage={:?}; child result={:?}", f.events(child, "context.usage"), f.events(&sid, "subagent.completed"));
     let completed = f.events(&sid, "subagent.completed");
     assert_eq!(completed[0]["summary"], "ONLY_THE_FINAL_REPORT");
     let requests = provider.take_requests();
     let parent = requests.iter().find(|r| r.session_id.as_str() == sid).unwrap();
     let child_requests: Vec<_> = requests.iter().filter(|r| r.session_id.as_str() == child).collect();
-    assert_eq!(child_requests.len(), 4);
+    assert_eq!(child_requests.len(), 6);
     assert_eq!(child_requests[0].system_layers, parent.system_layers);
     assert_eq!(child_requests[0].tools_schema, parent.tools_schema);
     let subagent_schema = parent.tools_schema["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "subagent").unwrap();
-    assert_eq!(subagent_schema["parameters"]["properties"]["max_rollovers"]["default"], 2);
+    assert_eq!(subagent_schema["parameters"]["properties"]["max_rollovers"]["default"], 4);
     assert!(subagent_schema["parameters"]["properties"]["max_rollovers"].get("maximum").is_none());
     let first_new_window = child_requests[1];
     assert_ne!(first_new_window.system_layers, parent.system_layers);
@@ -1948,7 +1948,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     if (!resume) {
       const tools = (await (await fetch(env.HARNESS_MCP_ENDPOINT, {headers})).json()).tools;
       const budget = tools.find(t => t.name === 'subagent').inputSchema.properties.max_rollovers;
-      assert.deepEqual([budget.type, budget.minimum, budget.default, budget.maximum], ['integer', 0, 2, undefined]);
+      assert.deepEqual([budget.type, budget.minimum, budget.default, budget.maximum], ['integer', 0, 4, undefined]);
       fs.writeFileSync(catalogFile, JSON.stringify({id:config.catalog_id, system:p.system_prompt}));
       await ledger('parent-only', 'PARENT_LEDGER_ONLY');
     }
@@ -1958,11 +1958,11 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     text = delegated.output;
   } else if (String(p.prompt).includes('FOLLOW_UP')) {
     // Only the persisted restore ID is available when no keeper owns a process.
-    assert.equal(live, 'child-native-3');
+    assert.equal(live, 'child-native-5');
     native = live;
     await observe(native, 1024, 'child-resume');
     const notes = await tool('ledger_read', {task_id:'child-only'});
-    assert.match(notes.output, /CHILD_LEDGER_3/);
+    assert.match(notes.output, /CHILD_LEDGER_5/);
     assert.equal(JSON.parse((await tool('context', {action:'status'})).output).rollovers, 0);
     await ledger('child-only', 'CHILD_LEDGER_FOLLOWUP');
     frame(native, 'STALE_RESUME_WINDOW', 'old-resume-text');
@@ -1970,7 +1970,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     const plan = await control('prepare', {native});
     assert.equal(plan.switch, true, JSON.stringify(plan));
     const previous_session_id = native;
-    native = 'child-native-4';
+    native = 'child-native-6';
     assert.equal((await control('commit', {native, token:plan.token, system_prompt:p.system_prompt})).committed, true);
     emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id}});
     await observe(native, 1024, 'follow-up-new-window');
@@ -1984,16 +1984,16 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     assert.equal((await fetch(env.HARNESS_MCP_ENDPOINT, {method:'POST',headers,
       body:JSON.stringify({tool:'write',arguments:{path:'blocked.txt',content:'no'}})})).status, 400);
     native = 'child-native-1';
-    for (let n = 1; n <= 3; ++n) {
+    for (let n = 1; n <= 5; ++n) {
       await observe(native, 1024, 'start-' + n);
       const status = JSON.parse((await tool('context', {action:'status'})).output);
       assert.equal(status.rollovers, n - 1);
-      assert.equal(status.max_rollovers, 2);
+      assert.equal(status.max_rollovers, 4);
       const seq = await ledger('child-only', 'CHILD_LEDGER_' + n);
       const history = await tool('history', {action:'read',seq});
       assert.equal(JSON.parse(history.output).records[0].original.task_id, 'child-only');
-      frame(native, n === 3 ? 'LATEST_WINDOW_TEXT' : 'STALE_WINDOW_' + n, 'child-text-' + n);
-      if (n < 3) {
+      frame(native, n === 5 ? 'LATEST_WINDOW_TEXT' : 'STALE_WINDOW_' + n, 'child-text-' + n);
+      if (n < 5) {
         assert.match((await tool('context', {action:'new'})).output, /requested/);
         const plan = await control('prepare', {native});
         assert.equal(plan.switch, true, JSON.stringify(plan));
@@ -2040,7 +2040,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     }))).await.unwrap();
     let reply = f.finalized(&sid).await;
     let text = reply["text"].as_str().unwrap();
-    assert!(text.contains("子代理换窗预算已用尽（2 次）") && text.contains("LATEST_WINDOW_TEXT") && text.contains("CHILD_LEDGER_3"), "{text}");
+    assert!(text.contains("子代理换窗预算已用尽（4 次）") && text.contains("LATEST_WINDOW_TEXT") && text.contains("CHILD_LEDGER_5"), "{text}");
     assert!(!text.contains("STALE_WINDOW_") && !text.contains("PARENT_LEDGER_ONLY"), "{text}");
     let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
     let notes = |id: &str| f.service.store.read_with(|c| {
@@ -2052,17 +2052,17 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     assert_eq!(parent_notes.len(), 1);
     assert!(parent_notes[0].contains("PARENT_LEDGER_ONLY"));
     let child_notes = notes(&child);
-    assert_eq!(child_notes.len(), 3, "{child_notes:?}");
+    assert_eq!(child_notes.len(), 5, "{child_notes:?}");
     assert!(child_notes.iter().all(|n| n.contains("CHILD_LEDGER_") && !n.contains("PARENT_LEDGER_ONLY")));
     assert!(f.events(&sid, "context.bridge_handoff").is_empty());
-    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 2);
+    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 4);
     let budget_events = f.events(&child, "context.bridge_handoff_budget_exhausted");
     assert_eq!(budget_events.len(), 1);
     assert_eq!(budget_events[0]["request"], "force-after-budget");
-    assert_eq!(budget_events[0]["native"], "child-native-3");
-    assert_eq!(budget_events[0]["rollovers"], 2);
+    assert_eq!(budget_events[0]["native"], "child-native-5");
+    assert_eq!(budget_events[0]["rollovers"], 4);
     assert!(f.service.registry.agy_mcp().session_env(&child).is_err());
-    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-3"));
+    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-5"));
 
     f.service.turn_send(&f.admin, command("claude-window-resume", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":format!("RESUME:{child}")}]
@@ -2075,8 +2075,8 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"].as_str().is_some_and(|s|
         s.starts_with("RESUMED_FROM_LATEST_WINDOW") && s.contains(&child)
             && !s.contains("STALE_RESUME_WINDOW") && !s.contains("subagent_resume_fallback"))));
-    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 3);
-    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-4"));
+    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 5);
+    assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
     assert_eq!(notes(&sid), parent_notes);
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
