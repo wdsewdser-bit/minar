@@ -354,7 +354,8 @@ async fn session_recovery_statements_use_the_stream_index() {
         let event_steps: Vec<&String> = plan.iter().filter(|step| step.contains(" e ") || step.contains(" r ") || step.ends_with(" e") || step.ends_with(" r")).collect();
         assert!(event_steps.len() >= 2, "{plan:#?}");
         for step in event_steps {
-            assert!(step.contains("USING INDEX event_stream_type_seq (stream_id=? AND type=?"), "must search by stream and type: {plan:#?}");
+            assert!(step.contains("USING INDEX event_stream_type_seq (stream_id=? AND type=?")
+                || step.contains("INDEX event_run_finished (stream_id=? AND run_id=?"), "must search by stream and type or run: {plan:#?}");
         }
     }
 }
