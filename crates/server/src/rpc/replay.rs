@@ -65,7 +65,7 @@ pub(super) const ROUTES: &[Route] = &[
                 Ok((through,events))
             })?;
             let through = through.ok_or_else(Error::not_found)?;
-            let events:Vec<_>=events.into_iter().map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
+            let events:Vec<_>=events.into_iter().map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;crate::replay::bound_message(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
             Ok(
                 json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
             )

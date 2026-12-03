@@ -2731,6 +2731,74 @@ fn w17_r1_expanded_blobs_page_and_oversized_body_remains_readable() {
     assert!(f.server.dispatcher.message_content(json!({"session_id":"other","message_id":"large-2"})).is_err());
 }
 
+// 超长思考不能让在线、冷回放和历史页报 BUDGET_EXHAUSTED / Long reasoning must not exhaust live, replay or history budgets.
+#[test]
+fn oversized_reasoning_is_deferred_and_fully_readable() {
+    let f = Fixture::new();
+    let thinking = "思".repeat(320 * 1024);
+    let long_text = "答".repeat(120 * 1024);
+    let key=f.server.dispatcher.begin(&f.admin,f.request("baseline",None)).unwrap().subscription.key;
+    let mut live=f.server.dispatcher.begin(&f.admin,f.request("resume",Some(f.cursor(&key,0)))).unwrap().subscription;
+    while live.replay_pending() { f.server.dispatcher.poll(&mut live).unwrap(); }
+    for (id,text) in [("short","可见回答"),("both",long_text.as_str())] {
+        let message = json!({"id":id,"seq":1,"role":"assistant","blocks":[{"type":"reasoning","text":thinking},{"type":"text","text":text}],
+            "extracted_notes":[],"skeletal_summary":"large","source":{"kind":"core_synthetic"},"is_pinned":false,"complete":true,"native_items":[]});
+        let blob = f.server.auth.store.put_blob(message.to_string().as_bytes(),"application/json").unwrap();
+        f.append("s-a","message.finalized",json!({"message_id":id,"role":"assistant","content_ref":blob,"complete":true}));
+    }
+    f.append("s-a","provider.warning",json!({"message":"after long reasoning"}));
+    let check=|events:&[Value]| {
+        let finals:Vec<_>=events.iter().filter(|e|e["type"]=="message.finalized").collect();
+        assert_eq!(finals.len(),2);
+        for e in &finals { assert_eq!(e["data"]["reasoning_deferred"],true); }
+        assert_eq!(finals[0]["data"]["text"],"可见回答");
+        assert_eq!(finals[1]["data"]["content_deferred"],true);
+        assert_eq!(events.last().unwrap()["type"],"provider.warning");
+    };
+    let unpack=|all:&[Value]| -> Vec<Value> { all.iter().flat_map(|v| {
+        if v["method"]=="event" {vec![v["params"].clone()]} else {v["params"]["timeline"].as_array().cloned().unwrap_or_default()}
+    }).collect() };
+    let mut online=Vec::new();
+    loop { let batch=f.server.dispatcher.poll(&mut live).unwrap(); bounded_batch(&live,&batch); online.extend(batch); if !live.replay_pending() {break;} }
+    check(&unpack(&online));
+    let begin=f.server.dispatcher.begin(&f.admin,f.request("baseline",None)).unwrap();
+    let mut sub=begin.subscription; let mut cold=begin.notifications;
+    bounded_batch(&sub,&cold);
+    let mut polls=0;
+    while sub.replay_pending() { let batch=f.server.dispatcher.poll(&mut sub).unwrap(); bounded_batch(&sub,&batch); cold.extend(batch); polls+=1; assert!(polls<20); }
+    check(&unpack(&cold));
+    for (field,expected) in [("reasoning",&thinking),("text",&long_text)] {
+        let mut offset=0; let mut restored=String::new();
+        loop {
+            let result=f.server.dispatcher.message_content(json!({"session_id":"s-a","message_id":"both","field":field,"offset":offset})).unwrap();
+            restored.push_str(result["text"].as_str().unwrap());
+            if result["next_offset"].is_null() {break;} offset=result["next_offset"].as_u64().unwrap();
+        }
+        assert_eq!(&restored,expected);
+    }
+    assert!(f.server.dispatcher.message_content(json!({"session_id":"s-a","message_id":"both","field":"native_items"})).is_err());
+}
+
+#[tokio::test]
+async fn oversized_reasoning_history_page_stays_within_frame() {
+    let f = Fixture::new();
+    let message = json!({"id":"m","seq":1,"role":"assistant","blocks":[{"type":"reasoning","text":"思".repeat(320 * 1024)},{"type":"text","text":"可见回答"}],
+        "extracted_notes":[],"skeletal_summary":"large","source":{"kind":"core_synthetic"},"is_pinned":false,"complete":true,"native_items":[]});
+    let blob = f.server.auth.store.put_blob(message.to_string().as_bytes(),"application/json").unwrap();
+    f.append("s-a","message.finalized",json!({"message_id":"m","role":"assistant","content_ref":blob,"complete":true}));
+    let (_,token)=f.child(vec![DeviceScope::Read]);let running=Running::start(&f).await;
+    let mut ws=running.connect(Some(&token),None,true).await.unwrap();
+    initialize(&mut ws).await;
+    for params in [json!({"session_id":"s-a"}),json!({"session_id":"s-a","recent":true})] {
+        let result=call(&mut ws,"events","session.events",params).await;
+        assert!(result["error"].is_null(),"{result}");
+        let event=result["result"]["events"].as_array().unwrap().iter().find(|e|e["type"]=="message.finalized").unwrap();
+        assert_eq!(event["data"]["reasoning_deferred"],true);
+        assert_eq!(event["data"]["text"],"可见回答");
+    }
+    ws.close(None).await.unwrap();drop(ws);running.stop().await;
+}
+
 #[test]
 fn filtered_pages_and_pending_messages_have_fixed_budgets() {
     use harness_server::replay::PAGE_ROWS;

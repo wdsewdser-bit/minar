@@ -186,6 +186,30 @@ pub struct Replay {
     pub notifications: Vec<Value>,
     pub subscription: Subscription,
 }
+/// 单条超大消息也必须能送达，否则游标原地不动、整个订阅报废。先截思考，再截正文，
+/// 全文由 message.content 分块读取；仍超限时丢弃可选字段。
+/// A single oversized message must still be delivered or the cursor never advances. Defer
+/// reasoning first, then text (both readable through message.content), then drop optional fields.
+pub(crate) fn bound_message(event: &mut Value) -> Result<()> {
+    const LIMIT: usize = PAGE_BYTES - 2048;
+    const PREVIEW_CHARS: usize = 1024;
+    if event["type"] != "message.finalized" || !event["data"]["content_ref"].is_object() {
+        return Ok(());
+    }
+    for (field, flag) in [("reasoning", "reasoning_deferred"), ("text", "content_deferred")] {
+        if serde_json::to_vec(event)?.len() <= LIMIT { return Ok(()); }
+        let Some(full) = event["data"][field].as_str() else { continue };
+        if full.chars().nth(PREVIEW_CHARS).is_none() { continue; }
+        let preview: String = full.chars().take(PREVIEW_CHARS).collect();
+        event["data"][field] = json!(preview);
+        event["data"][flag] = json!(true);
+    }
+    for field in ["note_diagnostics", "note_attribute_diagnostics", "parts", "notification", "attachments"] {
+        if serde_json::to_vec(event)?.len() <= LIMIT { break; }
+        if let Some(data) = event["data"].as_object_mut() { data.remove(field); }
+    }
+    Ok(())
+}
 fn notify(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","method":method,"params":params})
 }
@@ -561,7 +585,11 @@ impl Dispatcher {
         if data.get("input_id").is_some() && !data["role"].is_string() {data["role"]=json!("user");}
         let mut event = json!({"type":"message.finalized","stream_id":sid,"seq":seq.to_string(),"data":data});
         self.project_event(&mut event)?;
-        let text = event["data"]["text"].as_str().ok_or_else(Error::not_found)?;
+        let field = match params.get("field") {
+            None => "text",
+            Some(value) => value.as_str().filter(|f| matches!(*f, "text" | "reasoning")).ok_or_else(Error::invalid)?,
+        };
+        let text = event["data"][field].as_str().ok_or_else(Error::not_found)?;
         let total = text.chars().count() as u64;
         if offset > total { return Err(Error::invalid()); }
         let chunk: String = text.chars().skip(offset as usize).take(limit as usize).collect();
@@ -886,13 +914,8 @@ impl Dispatcher {
         let mut delivered = after;
         for mut event in candidates {
             self.project_event_with(&mut event,&mut sub.note_seqs)?;
-            // 大正文通过有界分块 RPC 按需读取，引用仍保留 / Defer oversized text to bounded content chunks, retaining its blob reference.
-            if serde_json::to_vec(&event)?.len() > PAGE_BYTES - 2048
-                && event["type"] == "message.finalized" && event["data"]["content_ref"].is_object() {
-                let preview: String = event["data"]["text"].as_str().unwrap_or("").chars().take(1024).collect();
-                event["data"]["text"] = json!(preview);
-                event["data"]["content_deferred"] = json!(true);
-            }
+            // 大正文和长思考通过有界分块 RPC 按需读取，引用仍保留 / Defer oversized text and reasoning to bounded content chunks, retaining the blob reference.
+            bound_message(&mut event)?;
             let size = serde_json::to_vec(&event)?.len() + 1;
             if size > PAGE_BYTES - 1024 { return Err(budget()); }
             // 首条事件必须放行：上面已保证单条不超限，空页会让游标原地不动、回放卡死 / Always admit the first event; an empty page would never advance the cursor.
