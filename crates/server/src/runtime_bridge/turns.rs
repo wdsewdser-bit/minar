@@ -168,6 +168,7 @@ impl RuntimeService {
             let payload_str = serde_json::to_string(&json!({
                 "input_id": inp_tx,
                 "message_id": user_msg_id,
+                "command_id": cmd.command_id.as_str(),
                 "text": user_text.chars().take(4000).collect::<String>(),
                 "content_deferred": user_text.chars().count()>4000,
                 "content_ref": content_ref,

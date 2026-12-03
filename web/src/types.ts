@@ -204,6 +204,8 @@ export interface TimelineMessage {
   failureReason?: string;
   /** 正文可通过有界 RPC 加载 / Full text can be loaded with bounded RPC chunks. */
   contentDeferred?: boolean;
+  /** 思考内容被截断，展开时按需分页拉取 / Reasoning was truncated and can be loaded via RPC. */
+  reasoningDeferred?: boolean;
   message_id: string;
   session_id: string;
   role: string;

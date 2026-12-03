@@ -195,13 +195,18 @@ export function Settings(props: SettingsProps) {
     return parsed;
   });
   const globalWindowDirty = createMemo(() => globalWindowParsed() !== null);
+  const [mcpDirty, setMcpDirty] = createSignal(false);
   const dirtyLabels = createMemo(() => [
     ...(decisionDirty() ? ["决策 API"] : []),
     ...dirtyTiers().map((t) => `档位 ${t}（${scopeLabel()}）`),
     ...(featureReq() ? [presetDraft() && featureReq()?.kind === "preset" ? "功能预设" : "功能开关"] : []),
     ...(globalWindowDirty() ? ["全局上下文上限"] : []),
   ]);
-  createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0));
+  createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0 || mcpDirty()));
+  const selectSection = (id: SettingsSection) => {
+    if (props.section === "mcp" && id !== "mcp" && mcpDirty() && !window.confirm("MCP 设置里有未保存的改动，切换标签会丢弃这些草稿。确定切换？")) return;
+    props.onSection(id);
+  };
 
   const discard = () => {
     setTierDrafts({});
@@ -332,9 +337,9 @@ export function Settings(props: SettingsProps) {
       <nav class="settings-nav" aria-label="设置分区">
         <For each={SETTINGS_SECTIONS}>
           {([id, label]) => (
-            <button type="button" class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
+            <button type="button" class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => selectSection(id)}>
               <span>{label}</span>
-              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && !!featureReq()) || (id === "decision" && decisionDirty())}>
+              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && !!featureReq()) || (id === "decision" && decisionDirty()) || (id === "mcp" && mcpDirty())}>
                 <span class="dirty-dot" aria-label="有未保存改动" />
               </Show>
             </button>
@@ -510,7 +515,7 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "mcp"}>
-              <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} />
+              <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} onDirtyChange={setMcpDirty} />
             </Show>
 
             <Show when={props.section === "devices"}>

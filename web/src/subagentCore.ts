@@ -255,6 +255,7 @@ export interface ChildSessionViewData {
   taskText: string;
   toolEvents: DurableEvent[];
   reasoningText: string;
+  reasoningDeferred?: boolean;
   assistantText: string;
   notes: string[];
   finished: boolean;
@@ -299,6 +300,7 @@ interface ChildRoundAcc {
   partReasoning: string;
   finalizedAssistant: string;
   finalizedReasoning: string;
+  finalizedReasoningDeferred: boolean;
   notes: string[];
   finished: boolean;
   terminalStatus?: string;
@@ -315,6 +317,7 @@ function createChildRoundAcc(): ChildRoundAcc {
     partReasoning: "",
     finalizedAssistant: "",
     finalizedReasoning: "",
+    finalizedReasoningDeferred: false,
     notes: [],
     finished: false,
     lastSeq: "0",
@@ -336,6 +339,7 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
     } else if (d.role === "assistant") {
       if (typeof d.text === "string") acc.finalizedAssistant = d.text;
       if (typeof d.reasoning === "string" && d.reasoning.trim()) acc.finalizedReasoning = d.reasoning;
+      if (d.reasoning_deferred !== undefined) acc.finalizedReasoningDeferred = d.reasoning_deferred === true;
       const actual = asStr(d.actual_model);
       if (actual) acc.modelLabel = actual;
     }
@@ -367,6 +371,7 @@ function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
     taskText: acc.taskText,
     toolEvents: settledTools,
     reasoningText: acc.finalizedReasoning || acc.partReasoning,
+    reasoningDeferred: acc.finalizedReasoningDeferred || undefined,
     assistantText: acc.finalizedAssistant || acc.partText,
     notes: [...acc.notes],
     finished: acc.finished,
@@ -466,6 +471,7 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
   let partReasoning = "";
   let finalizedAssistant = "";
   let finalizedReasoning = "";
+  let finalizedReasoningDeferred = false;
   const notes: string[] = [];
   let finished = false;
   let terminalStatus: string | undefined;
@@ -488,6 +494,7 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
       } else if (d.role === "assistant") {
         if (typeof d.text === "string") finalizedAssistant = d.text;
         if (typeof d.reasoning === "string" && d.reasoning.trim()) finalizedReasoning = d.reasoning;
+        if (d.reasoning_deferred !== undefined) finalizedReasoningDeferred = d.reasoning_deferred === true;
         const actual = asStr(d.actual_model);
         if (actual) modelLabel = actual;
       }
@@ -521,6 +528,7 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
     taskText,
     toolEvents: settledTools,
     reasoningText: finalizedReasoning || partReasoning,
+    reasoningDeferred: finalizedReasoningDeferred || undefined,
     assistantText: finalizedAssistant || partText,
     notes,
     finished,

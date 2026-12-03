@@ -502,7 +502,7 @@ export type StateAction =
   | { type: "event.received"; event: DurableEvent }
   | { type: "session.history_prepended"; sessionId: string; before: string; events: DurableEvent[]; earlier?: string }
   | { type: "tool.content.loaded"; sessionId: string; seq: string; fields: Record<string, unknown> }
-  | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string }
+  | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string; field?: "text" | "reasoning" }
   | { type: "stream.delta"; delta: StreamDelta }
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "watermark.update"; cursor: Cursor }
@@ -607,20 +607,39 @@ function carriesMessageText(event: DurableEvent): boolean {
   return event.type === "message.finalized" || event.type === "input.enqueued";
 }
 
-function loadedFinalizedText(previous: SessionView | undefined): Map<string, string> {
-  const loaded = new Map<string, string>();
+interface LoadedFinalizedContent {
+  text?: string;
+  reasoning?: string;
+}
+
+function loadedFinalizedText(previous: SessionView | undefined): Map<string, LoadedFinalizedContent> {
+  const loaded = new Map<string, LoadedFinalizedContent>();
   for (const event of previous?.events ?? []) {
+    const entry: LoadedFinalizedContent = {};
     if (carriesMessageText(event) && event.data.content_deferred === false && typeof event.data.text === "string") {
-      loaded.set(event.event_id, event.data.text);
+      entry.text = event.data.text;
+    }
+    if (event.type === "message.finalized" && event.data.reasoning_deferred === false && typeof event.data.reasoning === "string") {
+      entry.reasoning = event.data.reasoning;
+    }
+    if (entry.text !== undefined || entry.reasoning !== undefined) {
+      loaded.set(event.event_id, entry);
     }
   }
   return loaded;
 }
 
-function hydrateReplayEvent(event: DurableEvent, loaded?: Map<string, string>): DurableEvent {
-  if (!carriesMessageText(event) || event.data.content_deferred !== true) return event;
-  const text = loaded?.get(event.event_id);
-  return text === undefined ? event : { ...event, data: { ...event.data, text, content_deferred: false } };
+function hydrateReplayEvent(event: DurableEvent, loaded?: Map<string, LoadedFinalizedContent>): DurableEvent {
+  const entry = loaded?.get(event.event_id);
+  if (!entry) return event;
+  let nextData: Record<string, unknown> | undefined;
+  if (carriesMessageText(event) && event.data.content_deferred === true && entry.text !== undefined) {
+    nextData = { ...(nextData ?? event.data), text: entry.text, content_deferred: false };
+  }
+  if (event.type === "message.finalized" && event.data.reasoning_deferred === true && entry.reasoning !== undefined) {
+    nextData = { ...(nextData ?? event.data), reasoning: entry.reasoning, reasoning_deferred: false };
+  }
+  return nextData ? { ...event, data: nextData } : event;
 }
 
 function partStart(event: DurableEvent): string {
@@ -835,6 +854,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           actualModel: typeof d.actual_model === "string" ? d.actual_model : undefined,
           selectedModel: typeof d.selected_model === "string" ? d.selected_model : undefined,
           contentDeferred: d.content_deferred === true,
+          reasoningDeferred: d.reasoning_deferred === true,
           finalized: true,
           gseq: position.gseq,
           seq: position.seq,
@@ -960,7 +980,9 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
             attachments:Array.isArray(data.attachments)?data.attachments:index.get(id)?.attachments,
             attachmentDelivery:typeof data.attachment_delivery==="string"?data.attachment_delivery:index.get(id)?.attachmentDelivery,
             thinkingStatus:data.thinking_status as TimelineMessage["thinkingStatus"],parts:Array.isArray(data.parts)?data.parts:undefined,orderSource:data.order_source as TimelineMessage["orderSource"],
-            text: String(data.text ?? ""), contentDeferred: data.content_deferred === true, finalized: true,
+            text: String(data.text ?? ""), contentDeferred: data.content_deferred === true,
+            reasoning: typeof data.reasoning === "string" ? data.reasoning : index.get(id)?.reasoning,
+            reasoningDeferred: data.reasoning_deferred === true, finalized: true,
             seq: position.seq, gseq: position.gseq, at_ms: position.at_ms,
             extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });
         }
@@ -1051,7 +1073,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const replaced = new Set(baseline.sessionIds ?? []);
       for (const evt of baseline.timeline) if (evt.stream_id && evt.stream_id !== "global") replaced.add(evt.stream_id);
       for (const block of baseline.liveBlocks) replaced.add(block.session_id);
-      const loaded = new Map<string, Map<string, string>>();
+      const loaded = new Map<string, Map<string, LoadedFinalizedContent>>();
       const loadedTools = new Map<string, DurableEvent>();
       for (const sid of replaced) {
         const previous = state.sessions[sid];
@@ -1148,10 +1170,25 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "message.content.loaded": {
       const session = state.sessions[action.sessionId];
       if (!session) return state;
+      const isReasoning = action.field === "reasoning";
       const updated = { ...session,
-        messages: session.messages.map((m) => m.message_id === action.messageId ? { ...m, text: action.text, contentDeferred: false } : m),
-        events: session.events.map((event) => carriesMessageText(event) && (event.data.message_id ?? event.data.input_id) === action.messageId
-          ? { ...event, data: { ...event.data, text: action.text, content_deferred: false } } : event),
+        messages: session.messages.map((m) =>
+          m.message_id === action.messageId
+            ? isReasoning
+              ? { ...m, reasoning: action.text, reasoningDeferred: false }
+              : { ...m, text: action.text, contentDeferred: false }
+            : m,
+        ),
+        events: session.events.map((event) => {
+          if (isReasoning) {
+            return event.type === "message.finalized" && event.data.message_id === action.messageId
+              ? { ...event, data: { ...event.data, reasoning: action.text, reasoning_deferred: false } }
+              : event;
+          }
+          return carriesMessageText(event) && (event.data.message_id ?? event.data.input_id) === action.messageId
+            ? { ...event, data: { ...event.data, text: action.text, content_deferred: false } }
+            : event;
+        }),
       };
       return { ...state, sessions: { ...state.sessions, [action.sessionId]: updated } };
     }

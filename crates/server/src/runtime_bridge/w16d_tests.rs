@@ -382,7 +382,10 @@ async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
     assert_eq!(restarted.turn_send(&f.admin, params).await.unwrap(), first);
     assert_eq!(f.events(&sid, "input.enqueued").len(), 1);
     assert_eq!(f.events(&sid, "run.finished").len(), 1);
-    let accepted = f.events(&sid, "input.enqueued")[0]["message_id"].clone();
+    let enqueued = &f.events(&sid, "input.enqueued")[0];
+    assert_eq!(enqueued["command_id"], "r2-same-key");
+    assert_eq!(enqueued["device_id"], f.admin.id);
+    let accepted = enqueued["message_id"].clone();
     let (rows, dedupe): (i64, i64) = f.service.store.read_with(|c| Ok((
         c.query_row("SELECT COUNT(*) FROM message WHERE session_id=?1 AND role='user'", [&sid], |r| r.get(0))?,
         c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id='r2-same-key'", [], |r| r.get(0))?,

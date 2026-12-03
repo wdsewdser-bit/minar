@@ -144,9 +144,33 @@ export function GlobalActions(props: {
   onSettings: () => void;
   onProviders: () => void;
   onPairing: () => void;
-  onLogout: () => void;
+  onLogout: () => Promise<void> | void;
 }) {
   const [confirmLogout, setConfirmLogout] = createSignal(false);
+  const [loggingOut, setLoggingOut] = createSignal(false);
+  const [logoutError, setLogoutError] = createSignal("");
+  const openLogout = () => {
+    setLogoutError("");
+    setConfirmLogout(true);
+  };
+  const closeLogout = () => {
+    if (loggingOut()) return;
+    setLogoutError("");
+    setConfirmLogout(false);
+  };
+  const doLogout = async () => {
+    if (loggingOut()) return;
+    setLoggingOut(true);
+    setLogoutError("");
+    try {
+      await props.onLogout();
+      setConfirmLogout(false);
+    } catch (err) {
+      setLogoutError(err instanceof Error ? err.message : "注销失败，请重试");
+    } finally {
+      setLoggingOut(false);
+    }
+  };
   return (
     <nav class="global-actions" aria-label="全局">
       <button type="button" class="nav-item" onClick={props.onSettings}><Icon name="gear" /><span>设置</span></button>
@@ -156,13 +180,16 @@ export function GlobalActions(props: {
       </Show>
       <Show when={props.hasAuth}>
         <hr class="logout-divider" />
-        <button type="button" class="nav-item" disabled={!props.ready} title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"} onClick={() => setConfirmLogout(true)}><Icon name="logout" /><span>注销</span></button>
+        <button type="button" class="nav-item" disabled={!props.ready} title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"} onClick={openLogout}><Icon name="logout" /><span>注销</span></button>
         <Show when={confirmLogout()}>
-          <Dialog title="确认注销？" onClose={() => setConfirmLogout(false)} footer={<>
-            <button type="button" class="btn-ghost" onClick={() => setConfirmLogout(false)}>取消</button>
-            <button type="button" class="btn-danger" disabled={!props.ready} onClick={() => { setConfirmLogout(false); props.onLogout(); }}>确认注销</button>
+          <Dialog title="确认注销？" busy={loggingOut()} onClose={closeLogout} footer={<>
+            <button type="button" class="btn-ghost" disabled={loggingOut()} onClick={closeLogout}>取消</button>
+            <button type="button" class="btn-danger" disabled={!props.ready || loggingOut()} onClick={() => void doLogout()}>{loggingOut() ? "注销中…" : "确认注销"}</button>
           </>}>
             <p>注销会撤销当前设备的登录凭据并断开连接。再次使用需要重新登录或配对。</p>
+            <Show when={logoutError()}>
+              <p class="inline-alert" role="alert">{logoutError()}</p>
+            </Show>
           </Dialog>
         </Show>
       </Show>

@@ -16,7 +16,7 @@ function preview(text: string, live?: boolean): string {
  * 思考默认折叠成一行；流式时摘要显示最新一行 / Thinking collapses to one line by default;
  * while streaming the summary shows the latest line. 未返回正文时只报 token 数或原因，不编造内容。
  */
-export function Thinking(props: { reasoning?: string; tokens?: number; backend?: string; model?: string; live?: boolean; foldId?: string; scrollPositions?: Map<string, number>; layoutOrder?: readonly string[]; status?: ThinkingStatus }) {
+export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoadFull?: () => Promise<unknown> | void; tokens?: number; backend?: string; model?: string; live?: boolean; foldId?: string; scrollPositions?: Map<string, number>; layoutOrder?: readonly string[]; status?: ThinkingStatus }) {
   const claude = () => props.backend === "claude-bridge" || /^(claude-|haiku$|sonnet$|opus$)/.test(props.model ?? "");
   const key = () => props.foldId ?? "";
   const open = createMemo(() => isFoldOpen(key()));
@@ -24,6 +24,17 @@ export function Thinking(props: { reasoning?: string; tokens?: number; backend?:
   const [toggled, setToggled] = createSignal(false);
   // 静态渲染没有展开事件，保留正文 / Static renders get no toggle events, so keep the body.
   const shown = () => isServer || toggled() || open();
+  let requestedDeferred = false;
+  createEffect(() => {
+    if (!props.deferred) {
+      requestedDeferred = false;
+      return;
+    }
+    if (!isServer && shown() && props.onLoadFull && !requestedDeferred) {
+      requestedDeferred = true;
+      void props.onLoadFull();
+    }
+  });
   let pendingTop: number | undefined;
   let restoredTop = 0;
   const restoreScroll = (pre: HTMLPreElement) => {
@@ -64,15 +75,29 @@ export function Thinking(props: { reasoning?: string; tokens?: number; backend?:
     return props.status === undefined && claude() ? <p class="fold-line muted">此回合供应商未返回思考正文</p> : null;
   };
   return (
-    <Show when={props.reasoning} fallback={fallback()}>
-      <details class="fold thinking-fold" open={open()} onToggle={(e) => { setToggled(e.currentTarget.open); if (key()) setFoldOpen(key(), e.currentTarget.open); }}>
+    <Show when={props.reasoning || props.deferred} fallback={fallback()}>
+      <details
+        class="fold thinking-fold"
+        open={open()}
+        onToggle={(e) => {
+          const isOpen = e.currentTarget.open;
+          setToggled(isOpen);
+          if (key()) setFoldOpen(key(), isOpen);
+          if (isOpen && props.deferred) void props.onLoadFull?.();
+        }}
+      >
         <summary>
           <span class="chev" aria-hidden="true" />
           <span class="k">思考过程</span>
           <span class="s">{props.live ? "进行中 · " : ""}{preview(props.reasoning ?? "", props.live)}</span>
           <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={props.live}><span class="t thinking-len">{(props.reasoning ?? "").length} 字</span></Show>}><span class="t">{props.tokens} tok</span></Show>
         </summary>
-        <pre class="fold-body" ref={restoreScroll} onScroll={(e) => saveScroll(e.currentTarget)}>{shown() ? props.reasoning : ""}</pre>
+        <pre class="fold-body" ref={restoreScroll} onScroll={(e) => saveScroll(e.currentTarget)}>
+          {shown() ? (props.reasoning ?? "") : ""}
+          <Show when={shown() && props.deferred}>
+            {"\n"}{props.onLoadFull ? "（仅显示开头，正在加载完整思考…）" : "（仅显示开头，完整思考过长已截断）"}
+          </Show>
+        </pre>
       </details>
     </Show>
   );

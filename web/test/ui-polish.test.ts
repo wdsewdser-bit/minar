@@ -23,9 +23,9 @@ test("old Local browser records collapse by last use, without deleting or hiding
 test("logout uses the shared confirmation dialog and a separate divider", () => {
   const sidebar = source("Sidebar.tsx");
   assert.match(sidebar, /<hr class="logout-divider"/);
-  assert.ok(sidebar.includes("onClick={() => setConfirmLogout(true)}"));
+  assert.ok(sidebar.includes("onClick={openLogout}") || sidebar.includes("onClick={() => setConfirmLogout(true)}"));
   assert.match(sidebar, /<Dialog title="确认注销？"/);
-  assert.ok(sidebar.includes("setConfirmLogout(false); props.onLogout();"));
+  assert.match(sidebar, /await props\.onLogout\(\);\s*setConfirmLogout\(false\)/);
   assert.ok(!sidebar.includes("onClick={props.onLogout}"));
 });
 

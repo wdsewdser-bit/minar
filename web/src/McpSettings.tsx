@@ -1,15 +1,18 @@
-import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
+  isMcpDraftDirty,
   parseArgsText,
   parseCommaList,
   parseEnvJson,
   removeMcpServer,
   toggleMcpServer,
   upsertMcpServer,
+  validateAndBuildMcpConfig,
   validateMcpServerName,
   type McpConfig,
+  type McpRawServerDraft,
   type McpServerConfig,
   type McpServerStatus,
   type McpStateResponse,
@@ -21,11 +24,13 @@ export interface McpSettingsProps {
   save?: (config: McpConfig) => Promise<McpStateResponse>;
   reconnect?: (server?: string) => Promise<McpStateResponse>;
   canManage?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export function McpSettings(props: McpSettingsProps) {
   const [state, setState] = createSignal<McpStateResponse>();
   const [draft, setDraft] = createSignal<McpConfig>({ servers: {} });
+  const [rawDrafts, setRawDrafts] = createSignal<Record<string, McpRawServerDraft>>({});
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
   const [busy, setBusy] = createSignal(false);
@@ -36,9 +41,22 @@ export function McpSettings(props: McpSettingsProps) {
   const [newEnv, setNewEnv] = createSignal("{}");
   const [newAllow, setNewAllow] = createSignal("");
 
+  const dirty = createMemo(() =>
+    isMcpDraftDirty(state()?.config, draft(), rawDrafts(), {
+      name: newName(),
+      command: newCmd(),
+      args: newArgs(),
+      env: newEnv(),
+      allow: newAllow(),
+    }),
+  );
+  createEffect(() => props.onDirtyChange?.(dirty()));
+  onCleanup(() => props.onDirtyChange?.(false));
+
   const applyResponse = (res: McpStateResponse) => {
     setState(res);
     setDraft(structuredClone(res.config));
+    setRawDrafts({});
   };
 
   const refresh = async () => {
@@ -74,13 +92,23 @@ export function McpSettings(props: McpSettingsProps) {
     onCleanup(() => { stale = true; clearTimeout(timer); });
   });
 
-  const saveConfig = async (next: McpConfig, msg = "已保存并应用 MCP 配置") => {
+  const saveConfig = async (next: McpConfig, msg = "已保存并应用 MCP 配置", validateRaw = true) => {
     if (!props.save) return;
+    let payload = next;
+    if (validateRaw) {
+      const validated = validateAndBuildMcpConfig(next, rawDrafts());
+      if (!validated.ok) {
+        setNotice("");
+        setError(validated.error);
+        return;
+      }
+      payload = validated.config;
+    }
     setBusy(true);
     setError("");
     setNotice("");
     try {
-      const res = await props.save(next);
+      const res = await props.save(payload);
       applyResponse(res);
       setNotice(msg);
     } catch (e) {
@@ -97,7 +125,7 @@ export function McpSettings(props: McpSettingsProps) {
     setNotice("");
     try {
       const res = await props.reconnect(server);
-      applyResponse(res);
+      setState((prev) => (prev ? { ...prev, runtime: res.runtime } : res));
       setNotice(server ? "已请求重连 " + server : "已请求重连全部已启用 MCP 服务器");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -244,11 +272,13 @@ export function McpSettings(props: McpSettingsProps) {
                       <textarea
                         class="code-input"
                         rows={2}
-                        value={JSON.stringify(srv().args)}
+                        value={rawDrafts()[name]?.args ?? JSON.stringify(srv().args)}
                         disabled={props.canManage === false}
-                        onChange={(e) => {
+                        onInput={(e) => {
+                          const v = e.currentTarget.value;
+                          setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], args: v } }));
                           try {
-                            patchServer(name, { args: parseArgsText(e.currentTarget.value) });
+                            patchServer(name, { args: parseArgsText(v) });
                             setError("");
                           } catch (err) {
                             setError(err instanceof Error ? err.message : String(err));
@@ -261,11 +291,13 @@ export function McpSettings(props: McpSettingsProps) {
                       <textarea
                         class="code-input"
                         rows={3}
-                        value={JSON.stringify(srv().env, null, 2)}
+                        value={rawDrafts()[name]?.env ?? JSON.stringify(srv().env, null, 2)}
                         disabled={props.canManage === false}
-                        onChange={(e) => {
+                        onInput={(e) => {
+                          const v = e.currentTarget.value;
+                          setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], env: v } }));
                           try {
-                            patchServer(name, { env: parseEnvJson(e.currentTarget.value) });
+                            patchServer(name, { env: parseEnvJson(v) });
                             setError("");
                           } catch (err) {
                             setError(err instanceof Error ? err.message : String(err));
@@ -321,7 +353,10 @@ export function McpSettings(props: McpSettingsProps) {
                           type="button"
                           class="btn-secondary btn-sm"
                           disabled={busy() || props.canManage === false}
-                          onClick={() => setDraft(upsertMcpServer(draft(), "anode", structuredClone(ANODE_DEFAULT_SERVER)))}
+                          onClick={() => {
+                            setRawDrafts((prev) => { const n = { ...prev }; delete n.anode; return n; });
+                            setDraft(upsertMcpServer(draft(), "anode", structuredClone(ANODE_DEFAULT_SERVER)));
+                          }}
                         >
                           重置 Anode 默认示例
                         </button>
@@ -332,6 +367,7 @@ export function McpSettings(props: McpSettingsProps) {
                         class="btn-danger-ghost btn-sm"
                         disabled={busy() || props.canManage === false}
                         onClick={() => {
+                          setRawDrafts((prev) => { const n = { ...prev }; delete n[name]; return n; });
                           const next = removeMcpServer(draft(), name);
                           setDraft(next);
                           void saveConfig(next, "已移除 " + name);

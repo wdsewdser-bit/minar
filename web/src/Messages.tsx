@@ -39,6 +39,7 @@ export interface MessageListProps {
   onPin: (messageId: string, pinned: boolean) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
+  onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
   onSkipPrefetch: (sessionId: string, callId: string) => Promise<unknown>;
   onFeedback: (text: string) => void;
 }
@@ -51,7 +52,7 @@ const NOTABLE_STATUS = new Set(["failed", "uncertain", "partial", "interrupted",
  * Tool-call-only steps with no text are not rendered as empty blocks; the turn's tool rows cover them.
  */
 export function hasVisibleContent(m: TimelineMessage): boolean {
-  return isTurnInput(m) || !!m.text.trim() || !!m.reasoning || (m.rawThinkingTokens ?? 0) > 0 || !!m.contentDeferred || NOTABLE_STATUS.has(m.status ?? "") || modelMismatch(m.selectedModel, m.actualModel);
+  return isTurnInput(m) || !!m.text.trim() || !!m.reasoning || !!m.reasoningDeferred || (m.rawThinkingTokens ?? 0) > 0 || !!m.contentDeferred || NOTABLE_STATUS.has(m.status ?? "") || modelMismatch(m.selectedModel, m.actualModel);
 }
 
 /** 消息时间线：按 message_id 渲染，流式更新不重建已有节点 / Timeline keyed by message_id. */
@@ -209,6 +210,7 @@ export function MessageList(props: MessageListProps) {
                     onPin={props.onPin}
                     onRevert={props.onRevert}
                     onLoadFull={props.onLoadFull}
+                    onLoadReasoning={props.onLoadReasoning}
                     onFeedback={props.onFeedback}
                   />
                   </Show>
@@ -569,6 +571,7 @@ function MessageItem(props: {
   onPin: (messageId: string, pinned: boolean) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
+  onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
   onFeedback: (text: string) => void;
 }) {
   const m = () => props.msg;
@@ -620,7 +623,7 @@ function MessageItem(props: {
             <MessageTime at={m().at_ms} />
             <Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show>
           </div>
-          <Thinking reasoning={m().reasoning} tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus} foldId={thinkingFoldId(m().message_id)} scrollPositions={props.thinkingScroll} />
+          <Thinking reasoning={m().reasoning} deferred={m().reasoningDeferred} onLoadFull={props.onLoadReasoning ? () => props.onLoadReasoning!(m()) : undefined} tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus} foldId={thinkingFoldId(m().message_id)} scrollPositions={props.thinkingScroll} />
         </Show>
         <Show when={modelMismatch(m().selectedModel, m().actualModel)}>
           <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>所选模型与实际模型不一致：{m().selectedModel} → {m().actualModel}</div></div>

@@ -143,6 +143,68 @@ export function parseEnvJson(raw: string): Record<string, string> {
   return out;
 }
 
+export interface McpRawServerDraft {
+  args?: string;
+  env?: string;
+}
+
+export function validateAndBuildMcpConfig(
+  draft: McpConfig,
+  rawDrafts: Record<string, McpRawServerDraft>,
+): { ok: true; config: McpConfig } | { ok: false; error: string } {
+  const nextServers: Record<string, McpServerConfig> = {};
+  for (const [name, srv] of Object.entries(draft.servers)) {
+    const command = srv.command.trim();
+    if (!command) {
+      return { ok: false, error: `MCP 服务器 '${name}' 启动命令不能为空` };
+    }
+    const raw = rawDrafts[name];
+    let args = srv.args;
+    if (raw?.args !== undefined) {
+      try {
+        args = parseArgsText(raw.args);
+      } catch (err) {
+        return { ok: false, error: `${name} 参数无效：${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
+    let env = srv.env;
+    if (raw?.env !== undefined) {
+      try {
+        env = parseEnvJson(raw.env);
+      } catch (err) {
+        return { ok: false, error: `${name} 环境变量无效：${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
+    nextServers[name] = { ...srv, command, args, env };
+  }
+  return { ok: true, config: { servers: nextServers } };
+}
+
+export function isMcpDraftDirty(
+  saved: McpConfig | undefined,
+  draft: McpConfig,
+  rawDrafts: Record<string, McpRawServerDraft>,
+  addDraft?: { name: string; command: string; args: string; env: string; allow: string },
+): boolean {
+  if (!saved) return false;
+  for (const [name, raw] of Object.entries(rawDrafts)) {
+    if (!(name in draft.servers)) continue;
+    if (raw?.args !== undefined || raw?.env !== undefined) return true;
+  }
+  if (JSON.stringify(saved) !== JSON.stringify(draft)) return true;
+  if (
+    addDraft &&
+    (addDraft.name.trim() ||
+      addDraft.command.trim() ||
+      addDraft.args.trim() ||
+      (addDraft.env.trim() && addDraft.env.trim() !== "{}") ||
+      addDraft.allow.trim())
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function formatMcpStatusText(status?: McpServerStatus): string {
   if (!status || status.state === "disabled") return "未启用";
   if (status.state === "connecting") return "连接中…";

@@ -1,5 +1,5 @@
 import { For, Show, createSignal, onCleanup, type JSX } from "solid-js";
-import { dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR } from "./uiCore.ts";
+import { dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR, trapFocusTarget } from "./uiCore.ts";
 
 /** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
 const ICONS: Record<string, string> = {
@@ -221,11 +221,28 @@ export function MoreMenu(props: { items: MenuItem[]; ariaLabel: string; triggerC
   );
 }
 
-/** 模态对话框：Esc 关闭（忙时不关），打开时聚焦首个控件 / Modal dialog; Esc closes unless busy. */
+const DIALOG_FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+
+/** 模态对话框：Esc 关闭（忙时不关），Tab 焦点圈定在框内，打开时聚焦首个控件 / Modal dialog with focus trap; Esc closes unless busy. */
 export function Dialog(props: { title: string; onClose: () => void; busy?: boolean; children: JSX.Element; footer?: JSX.Element; wide?: boolean; as?: "form"; onSubmit?: (e: Event) => void }) {
   let card: HTMLElement | undefined;
   const previous = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
-  const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !props.busy) { e.stopPropagation(); props.onClose(); } };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape" && !props.busy) {
+      e.stopPropagation();
+      props.onClose();
+      return;
+    }
+    if (e.key === "Tab" && card) {
+      const focusables = Array.from(card.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE))
+        .filter((el) => !el.hasAttribute("hidden") && !el.closest("[hidden]"));
+      const target = trapFocusTarget(focusables, document.activeElement as HTMLElement | null, e.shiftKey);
+      if (target) {
+        e.preventDefault();
+        target.focus();
+      }
+    }
+  };
   if (typeof document !== "undefined") {
     document.addEventListener("keydown", onKey);
     queueMicrotask(() => card?.querySelector<HTMLElement>("input,select,textarea,button.btn-primary,button")?.focus());

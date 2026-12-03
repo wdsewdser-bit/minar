@@ -5,7 +5,7 @@ import { selectContextUsage } from "./turnCore.ts";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
-import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, isChoiceOverrideActive, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
+import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
@@ -204,7 +204,9 @@ export function App() {
   const [archivingId, setArchivingId] = createSignal<string | null>(null);
   const [deleteTarget, setDeleteTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
   const [deletingSession, setDeletingSession] = createSignal(false);
-  const [sending, setSending] = createSignal(false);
+  const [sendingSessions, setSendingSessions] = createSignal<Record<string, number>>({});
+  const isSessionSending = (sid = draftSession()) => isSendSlotActive(sendingSessions(), sid);
+  const sending = () => isSessionSending(draftSession());
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,SessionChoiceOverride>>({});
@@ -265,6 +267,7 @@ export function App() {
     onNotification: (note) => {
       switch (note.type) {
         case "baseline.commit":
+          reconcileUnconfirmedSends(note.baseline.timeline);
           dispatch({ type: "baseline.commit", baseline: note.baseline, logEpoch: note.logEpoch });
           scheduleDirectoryRefresh(note.baseline.cutGseq);
           break;
@@ -294,6 +297,7 @@ export function App() {
               };
             } catch { /* 忽略通知创建异常 / Ignore notification constructor error. */ }
           }
+          reconcileUnconfirmedSends([note.event]);
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
           dispatch({ type: "event.received", event: note.event });
@@ -721,6 +725,19 @@ export function App() {
     return pending?.deviceId === state().connection.device?.id ? pending : undefined;
   });
   const unconfirmedHint = "送达未确认；连接恢复后可重试确认上一条，当前草稿会保留";
+  const reconcileUnconfirmedSends = (events: readonly DurableEvent[]) => {
+    const current = unconfirmedSends();
+    if (current.size === 0 || events.length === 0) return;
+    const { remaining, confirmed } = reconcilePendingSends(current, events);
+    if (confirmed.length === 0) return;
+    setUnconfirmedSends(remaining);
+    for (const { sessionId, entry } of confirmed) {
+      composerDrafts.confirm(entry.draft, attachmentDrafts.remove);
+      if ((draftSession() ?? "") === sessionId && actionFeedback() === unconfirmedHint) {
+        setActionFeedback("");
+      }
+    }
+  };
 
   const handleSendTurn = async (e: Event) => {
     e.preventDefault();
@@ -753,10 +770,13 @@ export function App() {
         setActionFeedback(imageNotice()!); return;
       }
     }
-    setSending(true);
+    const sendSessionKey = s?.session_id ?? "";
+    setSendingSessions((v) => acquireSendSlot(v, sendSessionKey));
     const SLOW_SEND_HINT = "正在等待服务端确认发送（若正在同步历史会稍候），请勿重复提交…";
     const slowTimer = setTimeout(() => {
-      if (sending()) setActionFeedback(SLOW_SEND_HINT);
+      if (isSessionSending(sendSessionKey) && (draftSession() ?? "") === sendSessionKey) {
+        setActionFeedback(SLOW_SEND_HINT);
+      }
     }, 3000);
     try {
       if (!s) {
@@ -803,7 +823,7 @@ export function App() {
       }
     } finally {
       clearTimeout(slowTimer);
-      setSending(false);
+      setSendingSessions((v) => releaseSendSlot(v, sendSessionKey));
     }
   };
 
@@ -1050,14 +1070,17 @@ export function App() {
     return request;
   };
 
-  const loadMessageContent = async (sessionId: string, messageId: string) => safeRpc(async () => {
+  const loadMessageContent = async (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") => safeRpc(async () => {
     let offset: number | null = 0;
     let text = "";
     while (offset !== null) {
-      const chunk: { text: string; next_offset: number | null } = await client.call("message.content", { session_id: sessionId, message_id: messageId, offset });
+      const params = field === "reasoning"
+        ? { session_id: sessionId, message_id: messageId, offset, field: "reasoning" }
+        : { session_id: sessionId, message_id: messageId, offset };
+      const chunk: { text: string; next_offset: number | null } = await client.call("message.content", params);
       text += chunk.text; offset = chunk.next_offset;
     }
-    dispatch({ type: "message.content.loaded", sessionId, messageId, text });
+    dispatch({ type: "message.content.loaded", sessionId, messageId, text, field });
   });
 
   let refilled: { sessionId: string; text: string } | undefined;
@@ -1600,7 +1623,7 @@ export function App() {
       onSettings={() => openSettings(settingsSection() === "providers" || settingsSection() === "devices" ? "features" : settingsSection())}
       onProviders={() => openSettings("providers")}
       onPairing={() => openSettings("devices")}
-      onLogout={() => void handleLogout()}
+      onLogout={() => handleLogout()}
     />
   );
 
@@ -1843,6 +1866,7 @@ export function App() {
                       onPin={(id, pinned) => void handleTogglePin("message", id, pinned)}
                       onRevert={(msg, turn) => { setRevertMode("context_only"); setRevertProblem(""); setRevertTarget({ messageId: msg.message_id, turn, text: msg.text }); }}
                       onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
+                      onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
                       onFeedback={setActionFeedback}
                     />
@@ -2077,8 +2101,8 @@ export function App() {
                         </ToolContentReader.Provider>
                       </div>
                     </Show>
-                    <Show when={data().reasoningText}>
-                      <Thinking reasoning={data().reasoningText} live={!data().finished} foldId={`child-think:${view().id}`} />
+                    <Show when={data().reasoningText || data().reasoningDeferred}>
+                      <Thinking reasoning={data().reasoningText} deferred={data().reasoningDeferred} live={!data().finished} foldId={`child-think:${view().id}`} />
                     </Show>
                     <Show when={data().assistantText}>
                       <div class="child-session-section">
