@@ -1800,7 +1800,11 @@ where
 
     fn invalidate_cache(&mut self, reason: &str) {
         self.backend.cache_keepalive_invalidate(&self.session_id);
-        self.cache_keeper.pause(reason);
+        // 还没有任何真实请求时没有旧基线可作废；暂停会让首回合的冷写入也建不起基线。
+        // With no request yet there is nothing stale; pausing would reject the first cold write as a baseline.
+        if self.cache_request.is_some() {
+            self.cache_keeper.pause(reason);
+        }
     }
 
     fn save_cache(&self, fresh: bool) {

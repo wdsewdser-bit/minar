@@ -298,6 +298,17 @@ async fn real_request_waits_for_probe() {
     a.shutdown().await.unwrap();
 }
 #[tokio::test(start_paused = true)]
+async fn settings_changed_before_the_first_turn_still_build_a_baseline() {
+    let b = Arc::new(Mock::new(1));
+    b.fake.push_script(FakeStepScript::text_with_cache_read("OK", 0));
+    let a = spawn(b.clone());
+    a.notify_context_compacted().await.unwrap();
+    a.submit_turn(TurnRequest::new("first")).await.unwrap();
+    a.snapshot().await.unwrap();
+    assert_ne!(b.status.lock().unwrap()["reason"], "configuration_changed");
+    a.shutdown().await.unwrap();
+}
+#[tokio::test(start_paused = true)]
 async fn zero_never_sends() {
     let b = Arc::new(Mock::new(0));
     b.fake
