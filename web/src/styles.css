@@ -506,9 +506,10 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   font: var(--fs-body)/1.5 var(--font); color: var(--text);
 }
 .composer textarea::placeholder { color: var(--mute); }
-.composer-bar { display: flex; align-items: center; gap: var(--s1); padding: 2px 8px 8px; min-width: 0; }
-.bar-left { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
-.composer-actions { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; min-width: 0; }
+.composer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); padding: 2px 8px 8px; min-width: 0; }
+/* 左侧控件不被右侧挤扁，放不下时右侧整组换行 / Left controls never get crushed; the action group wraps instead. */
+.bar-left { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1 0 auto; }
+.composer-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; flex: 0 1 auto; margin-left: auto; min-width: 0; max-width: 100%; }
 .ultra-controls { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .ultra-toggle { display: inline-flex; align-items: center; gap: 4px; flex: none; border: 1px solid var(--line); border-radius: 999px; padding: 3px 7px; color: var(--sub); font-size: var(--fs-sm); }
 .ultra-toggle[aria-pressed="true"] { border-color: var(--ac); color: var(--ac); }
@@ -879,7 +880,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .mt-note { margin: 4px 8px 0; font-size: var(--fs-xs); color: var(--mute); }
 
 /* 权限小标签 */
-.perm-tag { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border-radius: 999px; font-size: var(--fs-xs); color: var(--sub); border: 1px solid var(--line); }
+.perm-tag { display: inline-flex; flex: none; white-space: nowrap; align-items: center; gap: 5px; height: 28px; padding: 0 9px; border-radius: 999px; font-size: var(--fs-xs); color: var(--sub); border: 1px solid var(--line); }
 .perm-tag:hover:not(:disabled), .perm-tag[aria-expanded="true"] { background: var(--hover); color: var(--text); }
 .perm-tag.danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
 .perm-item { align-items: flex-start; }
@@ -889,7 +890,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .perm-item.on { background: color-mix(in srgb, var(--text) 5%, transparent); }
 
 /* 运行中排队 / 插话 */
-.segmented.mini { padding: 2px; }
+.segmented.mini { padding: 2px; flex: none; flex-wrap: nowrap; white-space: nowrap; }
 .segmented.mini button { min-height: 24px; padding: 0 8px; font-size: var(--fs-xs); }
 
 /* 上下文圆环 */
