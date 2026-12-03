@@ -50,7 +50,8 @@ impl ToolActivity {
                 let _ = rx.changed().await;
                 continue;
             }
-            let base = state.last_finished.unwrap_or(start);
+            // 跟踪器按会话复用，上一轮留下的结束时间不能算进本次空闲 / The tracker outlives a run; earlier activity must not count as idle time.
+            let base = state.last_finished.map_or(start, |end| end.max(start));
             let deadline = base + timeout;
             tokio::select! {
                 biased;
@@ -88,5 +89,21 @@ impl Drop for ToolActivityGuard {
                 state.last_finished = Some(Instant::now());
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 续用子代理时，上一轮很久以前的活动不能让新一轮立即超时 / A resumed run gets its full idle window.
+    #[tokio::test(start_paused = true)]
+    async fn earlier_activity_does_not_expire_a_new_wait() {
+        let activity = ToolActivity::default();
+        drop(activity.start());
+        tokio::time::advance(Duration::from_secs(700)).await;
+        let begun = Instant::now();
+        activity.wait_idle_timeout(Duration::from_secs(600)).await;
+        assert!(begun.elapsed() >= Duration::from_secs(600), "{:?}", begun.elapsed());
     }
 }
