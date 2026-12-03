@@ -2258,3 +2258,58 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     assert!(summary.ends_with("Previous failure: 最近失败"), "{summary}");
     assert!(summary.contains("earlier entries omitted") && summary.contains("第11轮任务") && !summary.contains("第0轮任务"), "{summary}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspective() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    f.service.session_update(&f.admin, command("ultra-on", json!({
+        "session_id": sid, "expected_seq": f.seq(&sid), "patch": { "ultra": true }
+    }))).await.unwrap();
+
+    let shared_brief = "请审查 crates/server/src/usage.rs 的变更逻辑，确认不存在空值或时间解析遗漏。";
+    provider.push_low(tool_call_events(
+        "rev-sec",
+        "subagent",
+        json!({"background": false, "brief": shared_brief, "perspective": "security", "allow_write": false}),
+    ));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "security ok".into() }]);
+    provider.push_low(tool_call_events(
+        "rev-bnd",
+        "subagent",
+        json!({"background": false, "brief": shared_brief, "perspective": "边界与并发", "allow_write": false}),
+    ));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "boundary ok".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "reviews complete".into() }]);
+
+    f.service.turn_send(&f.admin, command("ultra-review-dispatch", json!({
+        "session_id": sid, "skip_prefetch": true,
+        "content": [{"type": "text", "text": "run ultra review"}]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "reviews complete");
+
+    let reqs = provider.take_requests();
+    let child_reqs: Vec<&PreparedRequest> = reqs.iter().filter(|r| r.run_id.as_str().contains("subagent")).collect();
+    assert_eq!(child_reqs.len(), 2);
+
+    // 1. Clean context: fresh system layers are identical across reviewers and exclude parent's Ultra suffix.
+    assert_eq!(child_reqs[0].system_layers, child_reqs[1].system_layers);
+    assert!(!child_reqs[0].system_layers.iter().any(|l| l.contains("Ultra 模式 · 编排规则")));
+
+    // 2. Shared brief prefix is identical; perspective difference appears only at the tail.
+    let prompt0 = match &child_reqs[0].messages[0].blocks[0] { Block::Text { text } => text.as_str(), _ => panic!("expected text") };
+    let prompt1 = match &child_reqs[1].messages[0].blocks[0] { Block::Text { text } => text.as_str(), _ => panic!("expected text") };
+    assert!(prompt0.starts_with(shared_brief));
+    assert!(prompt1.starts_with(shared_brief));
+    assert!(prompt0.contains("[审查视角：安全（security）]"));
+    assert!(prompt1.contains("[审查视角：边界与并发（boundary_concurrency）]"));
+    assert_eq!(prompt0.find(shared_brief), Some(0));
+    assert_eq!(prompt1.find(shared_brief), Some(0));
+    assert!(prompt0.find("[审查视角：").unwrap() > shared_brief.len());
+    assert!(prompt1.find("[审查视角：").unwrap() > shared_brief.len());
+
+    // 3. Recorded subagent.started events confirm fresh context.
+    let started: Vec<Value> = f.events(&sid, "subagent.started");
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0]["context"], "fresh");
+    assert_eq!(started[1]["context"], "fresh");
+}

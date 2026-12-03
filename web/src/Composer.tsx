@@ -1,5 +1,6 @@
 import { For, Show, createEffect, type JSX } from "solid-js";
 import { pasteHandling } from "./attachmentsCore.ts";
+import { formatQuotaResetClock, type ExpiringQuotaWindow } from "./usageCore.ts";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
 import { contextRingInfo } from "./turnCore.ts";
 import type { DecisionSettings } from "./decisionCore.ts";
@@ -198,7 +199,14 @@ export function Composer(props: {
   stopping: boolean;
   stopUnsupported: boolean;
   onStop: () => void;
-  ultra?: { enabled: boolean; disabled: boolean; onToggle: () => void };
+  ultra?: {
+    enabled: boolean;
+    untilMs?: number | null;
+    nowMs?: number;
+    disabled: boolean;
+    onToggle: () => void;
+    expiring?: (ExpiringQuotaWindow & { onUseUntilReset: () => void }) | null;
+  };
   left?: JSX.Element;
   right?: JSX.Element;
 }) {
@@ -249,11 +257,34 @@ export function Composer(props: {
         <div class="composer-actions">
           <Show when={props.running}><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></Show>
           <Show when={props.ultra}>{(ultra) => (
-            <button type="button" class="ultra-toggle" aria-pressed={ultra().enabled}
-              title="不计成本打磨：并发子代理审查，直到收敛（仅 API 通道生效）"
-              disabled={ultra().disabled} onClick={() => ultra().onToggle()}>
-              <Show when={ultra().enabled}><span class="ultra-mark" aria-hidden="true" /></Show>Ultra
-            </button>
+            <div class="ultra-controls">
+              <button type="button" class="ultra-toggle" aria-pressed={ultra().enabled}
+                title="不计成本打磨：并发子代理审查，直到收敛"
+                disabled={ultra().disabled} onClick={() => ultra().onToggle()}>
+                <Show when={ultra().enabled}><span class="ultra-mark" aria-hidden="true" /></Show>
+                Ultra
+                <Show when={ultra().enabled && typeof ultra().untilMs === "number"}>
+                  <span class="ultra-until-tag">至 {formatQuotaResetClock(ultra().untilMs!, ultra().nowMs)}</span>
+                </Show>
+              </button>
+              <Show when={ultra().expiring}>{(ex) => (
+                <div class="ultra-quota-shortcut">
+                  <span class="ultra-quota-info" title={`${ex().bucketLabel} · ${ex().windowLabel} 剩余 ${ex().remainingPercent}%，将于 ${formatQuotaResetClock(ex().resetAtMs, ultra().nowMs)} 重置`}>
+                    {ex().bucketLabel} · {ex().windowLabel}余 {ex().remainingPercent}% · {formatQuotaResetClock(ex().resetAtMs, ultra().nowMs)} 重置
+                  </span>
+                  <button
+                    type="button"
+                    class="ultra-until-btn"
+                    aria-pressed={ultra().enabled && ultra().untilMs === ex().resetAtMs}
+                    disabled={ultra().disabled}
+                    title={`开启 Ultra 并将预算设至 ${ex().bucketLabel}（${ex().windowLabel}）重置前`}
+                    onClick={() => ex().onUseUntilReset()}
+                  >
+                    用到重置前
+                  </button>
+                </div>
+              )}</Show>
+            </div>
           )}</Show>
           {props.right}
           <Show when={props.running || props.stopping}>

@@ -28,10 +28,18 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
 /// 按会话开关把 Ultra 编排规则放在系统层末尾；可重复调用，续用的原生会话前缀里已有的规则先去掉。
 /// Puts the session's Ultra rules last in the system layers. Safe to repeat: a copy inside a resumed prefix is removed first.
 pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&Store>) {
-    use harness_context::sandwich::ULTRA_ORCHESTRATION_RULES as RULES;
+    use harness_context::sandwich::{ultra_system_suffix, ULTRA_ORCHESTRATION_RULES};
+    let suffix = ultra_system_suffix();
     for layer in &mut request.system_layers {
-        if layer.contains(RULES) {
-            *layer = layer.replace(&format!("\n\n{RULES}"), "").replace(RULES, "");
+        if layer.contains(&suffix) {
+            *layer = layer
+                .replace(&format!("\n\n{suffix}"), "")
+                .replace(&suffix, "");
+        }
+        if layer.contains(ULTRA_ORCHESTRATION_RULES) {
+            *layer = layer
+                .replace(&format!("\n\n{ULTRA_ORCHESTRATION_RULES}"), "")
+                .replace(ULTRA_ORCHESTRATION_RULES, "");
         }
     }
     request.system_layers.retain(|layer| !layer.is_empty());
@@ -47,7 +55,7 @@ pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&S
             .unwrap_or(false)
     });
     if enabled {
-        request.system_layers.push(RULES.into());
+        request.system_layers.push(suffix);
     }
 }
 

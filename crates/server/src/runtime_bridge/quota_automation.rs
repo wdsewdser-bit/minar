@@ -454,6 +454,7 @@ impl RuntimeService {
     }
 
     fn quota_tick(&self, now: i64) -> Result<()> {
+        self.expire_due_ultra(now)?;
         let raw: String = self
             .store
             .read_with(|c| Ok(c.query_row(SETTINGS, [], |r| r.get(0))?))?;

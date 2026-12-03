@@ -35,6 +35,8 @@ pub fn get(registry: &ProviderRegistry) -> Value {
                 let window=bucket["windows"].as_array().into_iter().flatten().find(|w| {
                     if bucket["provider_id"]=="chatgpt" {
                         w["limit_id"]=="codex" && w["window_minutes"].as_u64()==Some(if field=="five_hour" {300}else{10080})
+                    } else if bucket["provider_id"]=="agy" {
+                        w["window_minutes"].as_u64()==Some(if field=="five_hour" {300}else{10080})
                     } else {w["id"]==id}
                 }).cloned();
                 bucket[field]=window.unwrap_or_else(||json!({"used_percent":null,"reset_at_ms":null,"observed_at_ms":null}));
@@ -62,10 +64,21 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
     for (id, label, quota) in [
         ("agy:gemini", "AGY Gemini", snapshot.map(|s| &s.gemini)),
     ] {
-        let windows: Vec<Value> = quota.into_iter().flat_map(|q| [q.five_hour.as_ref(), q.weekly.as_ref()]).flatten().map(|w| json!({
-            "id": w.id, "source":"agy:/usage", "observed_at_ms":crate::auth::now_ms(), "used_percent": (1.0 - w.remaining_fraction).clamp(0.0, 1.0) * 100.0,
-            "reset_at_ms": null,
-        })).collect();
+        let windows: Vec<Value> = quota.into_iter().flat_map(|q| [q.five_hour.as_ref(), q.weekly.as_ref()]).flatten().map(|w| {
+            let window_minutes = match w.window.as_str() {
+                "5h" => Some(300u64),
+                "weekly" => Some(10080u64),
+                _ => None,
+            };
+            json!({
+                "id": w.id,
+                "source": "agy:/usage",
+                "observed_at_ms": crate::auth::now_ms(),
+                "used_percent": (1.0 - w.remaining_fraction).clamp(0.0, 1.0) * 100.0,
+                "reset_at_ms": harness_providers::parse_quota_reset_time(&w.reset_time),
+                "window_minutes": window_minutes,
+            })
+        }).collect();
         buckets.push(json!({"quota_bucket_id": id, "provider_id": "agy", "label": label, "windows": windows}));
     }
     // 订阅没有可靠配额来源；空窗口明确表示未知 / No reliable subscription quota source: empty windows mean unknown.
@@ -154,6 +167,8 @@ mod tests {
         assert!(buckets.iter().all(|b| b["quota_bucket_id"] != "agy:argon"));
         assert_eq!(r["quota_buckets"][0]["quota_bucket_id"], "agy:gemini");
         assert_eq!(r["quota_buckets"][0]["windows"][0]["used_percent"], 25.0);
+        assert_eq!(r["quota_buckets"][0]["windows"][0]["reset_at_ms"], 1893456000000_i64);
+        assert_eq!(r["quota_buckets"][0]["windows"][0]["window_minutes"], 10080);
         assert_eq!(r["quota_buckets"][1]["quota_bucket_id"], "claude:weekly");
         assert_eq!(r["quota_buckets"][1]["windows"], json!([]));
     }

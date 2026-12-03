@@ -686,7 +686,14 @@ output,
             }
         };
         let automatic = input["automatic"].as_bool() == Some(true);
-        let requested_context = if automatic && input.get("context").is_none() {
+        let perspective = match input.get("perspective").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key) => match harness_context::sandwich::find_ultra_review_perspective(key) {
+                Some(p) => Some(p),
+                None => return (subagent_error(format!("INVALID_ARGUMENT: unknown ultra review perspective '{key}'")), SubagentRunMeta::default()),
+            },
+            None => None,
+        };
+        let requested_context = if (automatic || perspective.is_some()) && input.get("context").is_none() {
             "fresh"
         } else {
             match parse_context_mode(&input) {
@@ -753,10 +760,14 @@ output,
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let extra_anchors = self.file_anchors_from_input(&input);
-        let full_brief = if extra_anchors.is_empty() {
+        let shared_brief = if extra_anchors.is_empty() {
             brief_base.to_owned()
         } else {
             format!("{brief_base}{extra_anchors}")
+        };
+        let full_brief = match perspective {
+            Some(p) => harness_context::sandwich::build_review_subagent_brief(&shared_brief, p),
+            None => shared_brief,
         };
         #[allow(unused_mut)]
         let mut timeout_ms = if automatic {

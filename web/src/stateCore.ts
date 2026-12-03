@@ -554,13 +554,23 @@ function freshReplaySession(sid: string, previous?: SessionView): SessionView {
     workspaceId: previous?.workspaceId,
     workspacePath: previous?.workspacePath,
     ultra: previous?.ultra,
+    ultraUntilMs: previous?.ultraUntilMs,
     ultraSeq: previous?.ultraSeq,
   };
 }
 
-function applyUltra(session: SessionView, value: unknown, seq?: string): SessionView {
-  if (typeof value !== "boolean" || compareDecimal(seq ?? "0", session.ultraSeq ?? "0") < 0) return session;
-  return { ...session, ultra: value, ultraSeq: seq };
+function applyUltra(session: SessionView, value: unknown, untilMs: unknown, seq?: string): SessionView {
+  if (compareDecimal(seq ?? "0", session.ultraSeq ?? "0") < 0) return session;
+  const hasUltra = typeof value === "boolean";
+  const hasUntil = untilMs === null || (typeof untilMs === "number" && Number.isFinite(untilMs));
+  if (!hasUltra && !hasUntil) return session;
+  const nextUltra = hasUltra ? value : session.ultra;
+  const nextUntil = nextUltra === false
+    ? null
+    : hasUntil
+      ? untilMs
+      : session.ultraUntilMs;
+  return { ...session, ultra: nextUltra, ultraUntilMs: nextUntil, ultraSeq: seq };
 }
 
 function humanInputId(event: DurableEvent): string | undefined {
@@ -696,7 +706,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         thinking: d.thinking as SessionView["thinking"],
         policyId: typeof d.policy_id==="string"?d.policy_id:"default",
       };
-      next = applyUltra(next, d.ultra, evt.seq);
+      next = applyUltra(next, d.ultra, d.ultra_until_ms, evt.seq);
       break;
     }
     case "session.changed": {
@@ -714,7 +724,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };
-      next = applyUltra(next, patch.ultra, evt.seq);
+      next = applyUltra(next, patch.ultra, patch.ultra_until_ms, evt.seq);
       break;
     }
     case "tier.decision": {
@@ -1361,7 +1371,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           lastEventGseq,
           lastSeq,
         };
-        if (!stale) nextSessions[sid] = applyUltra(nextSessions[sid], item.ultra, item.seq);
+        if (!stale) nextSessions[sid] = applyUltra(nextSessions[sid], item.ultra, item.ultra_until_ms, item.seq);
       }
       const activePool = sortSessions(Object.values(nextSessions).filter((s) => !s.archived));
       const keepActive =

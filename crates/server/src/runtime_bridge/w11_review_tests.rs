@@ -212,7 +212,8 @@ impl Fixture {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
-    use harness_context::sandwich::ULTRA_ORCHESTRATION_RULES;
+    use harness_context::sandwich::{ultra_system_suffix, ULTRA_ORCHESTRATION_RULES};
+    let expected_suffix = ultra_system_suffix();
 
     let f = Fixture::new();
     let sid = f.create();
@@ -241,13 +242,14 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     };
 
     let off = submit(f.service.clone(), 1).await;
-    assert!(!off.system_layers.iter().any(|layer| layer.contains(ULTRA_ORCHESTRATION_RULES)));
+    assert!(!off.system_layers.iter().any(|layer| layer.contains(ULTRA_ORCHESTRATION_RULES) || layer.contains("Ultra 模式 · 审查视角库")));
     assert!(update(f.service.clone(), "ultra-invalid", json!({"ultra":"true"})).await.is_err());
     update(f.service.clone(), "ultra-on", json!({"ultra":true})).await.unwrap();
     assert_eq!(f.events(&sid, "session.changed").last().unwrap()["patch"], json!({"ultra":true}));
     let on = submit(f.service.clone(), 2).await;
     assert_eq!(&on.system_layers[..off.system_layers.len()], off.system_layers.as_slice());
-    assert_eq!(&on.system_layers[off.system_layers.len()..], &[ULTRA_ORCHESTRATION_RULES]);
+    assert_eq!(&on.system_layers[off.system_layers.len()..], &[expected_suffix.as_str()]);
+    assert!(on.system_layers.last().unwrap().contains("Ultra 模式 · 审查视角库"));
     assert_eq!((&on.provider_id, &on.model_id, on.thinking, on.tier), (&off.provider_id, &off.model_id, off.thinking, off.tier));
     assert_eq!(on.tools_schema, off.tools_schema);
     let again = submit(f.service.clone(), 3).await;
@@ -262,7 +264,7 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     assert_eq!(directory["items"][0]["session_id"], sid);
     assert_eq!(directory["items"][0]["ultra"], true);
     let after_restart = submit(restarted.clone(), 4).await;
-    assert_eq!(after_restart.system_layers.last().map(String::as_str), Some(ULTRA_ORCHESTRATION_RULES));
+    assert_eq!(after_restart.system_layers.last().map(String::as_str), Some(expected_suffix.as_str()));
     update(restarted.clone(), "ultra-off", json!({"ultra":false})).await.unwrap();
     let disabled = submit(restarted.clone(), 5).await;
     assert_eq!(disabled.system_layers, after_restart.system_layers[..after_restart.system_layers.len() - 1]);
@@ -271,7 +273,8 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_rules_follow_the_switch_on_a_resumed_prefix_on_every_channel() {
-    use harness_context::sandwich::ULTRA_ORCHESTRATION_RULES as RULES;
+    let suffix = harness_context::sandwich::ultra_system_suffix();
+    let rules = suffix.as_str();
     let f = Fixture::new();
     let sid = f.create();
     let request = |layers: Vec<String>| harness_types::PreparedRequest {
@@ -289,15 +292,109 @@ async fn ultra_rules_follow_the_switch_on_a_resumed_prefix_on_every_channel() {
     };
     set("true");
     // A handoff prefix saved while Ultra was on already carries the rules.
-    let saved = format!("base\n\n{RULES}");
+    let saved = format!("base\n\n{rules}");
     let mut on = request(vec![saved.clone()]);
     provider_backend::append_ultra_rules(&mut on, Some(&f.service.store));
-    assert_eq!(on.system_layers, ["base".to_owned(), RULES.to_owned()]);
+    assert_eq!(on.system_layers, ["base".to_owned(), rules.to_owned()]);
     assert_eq!(on.system_layers.join("\n\n"), saved);
     set("false");
     let mut off = request(vec![saved]);
     provider_backend::append_ultra_rules(&mut off, Some(&f.service.store));
     assert_eq!(off.system_layers, ["base".to_owned()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_deadline_persists_delivers_harness_note_only_and_auto_expires() {
+    use harness_context::sandwich::ultra_system_suffix;
+
+    let f = Fixture::new();
+    let sid = f.create();
+    let get = |service: &RuntimeService| service.session_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(get(&f.service)["summary"]["ultra_until_ms"], Value::Null);
+
+    let update = |service: Arc<RuntimeService>, id: &str, patch: Value| {
+        let params = command(id, json!({"session_id": sid, "expected_seq": f.seq(&sid), "patch": patch}));
+        let admin = &f.admin;
+        async move { service.session_update(admin, params).await }
+    };
+    let submit = |service: Arc<RuntimeService>, n: usize| {
+        let f = &f;
+        let sid = &sid;
+        async move {
+            f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: format!("reply {n}") }]);
+            service.turn_send(&f.admin, command(&format!("ultra-budget-turn-{n}"), json!({
+                "session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "polish"}]
+            }))).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while f.events(sid, "run.finished").len() < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            f.model.requests.lock().unwrap().last().unwrap().clone()
+        }
+    };
+
+    // Reject invalid deadlines and contradictory ultra=false + ultra_until_ms.
+    assert!(update(f.service.clone(), "bad-str", json!({"ultra": true, "ultra_until_ms": "12345"})).await.is_err());
+    assert!(update(f.service.clone(), "bad-neg", json!({"ultra": true, "ultra_until_ms": -5})).await.is_err());
+    assert!(update(f.service.clone(), "bad-mix", json!({"ultra": false, "ultra_until_ms": 9999999999999_i64})).await.is_err());
+
+    let deadline = crate::auth::now_ms() + 3_600_000;
+    update(f.service.clone(), "set-budget", json!({"ultra": true, "ultra_until_ms": deadline})).await.unwrap();
+    assert_eq!(get(&f.service)["summary"]["ultra"], true);
+    assert_eq!(get(&f.service)["summary"]["ultra_until_ms"], deadline);
+
+    // Regular settings write must preserve both ultra and ultra_until_ms.
+    update(f.service.clone(), "set-thinking", json!({"thinking": "high"})).await.unwrap();
+    f.service.shutdown().await;
+    let restarted = f.restart();
+    assert_eq!(get(&restarted)["summary"]["ultra"], true);
+    assert_eq!(get(&restarted)["summary"]["ultra_until_ms"], deadline);
+    let dir = restarted.session_list(json!({})).unwrap();
+    assert_eq!(dir["items"][0]["ultra"], true);
+    assert_eq!(dir["items"][0]["ultra_until_ms"], deadline);
+
+    // Next user turn receives the deadline via HarnessNote, never inside system_layers.
+    let req1 = submit(restarted.clone(), 1).await;
+    let expected_suffix = ultra_system_suffix();
+    assert_eq!(req1.system_layers.last().map(String::as_str), Some(expected_suffix.as_str()));
+    assert!(!req1.system_layers.iter().any(|l| l.contains(&deadline.to_string())));
+    let has_budget_note = |req: &PreparedRequest, ts: i64| {
+        req.messages.iter().any(|m| {
+            m.role == harness_types::Role::User
+                && m.blocks.iter().any(|b| matches!(b, harness_types::Block::HarnessNote { source, text } if source == "harness_runtime" && text.contains(&ts.to_string()) && text.contains("持续打磨到该时间")))
+        })
+    };
+    let count_budget_notes = |req: &PreparedRequest, ts: i64| -> usize {
+        req.messages
+            .iter()
+            .filter(|m| m.role == harness_types::Role::User)
+            .flat_map(|m| m.blocks.iter())
+            .filter(|b| matches!(b, harness_types::Block::HarnessNote { source, text } if source == "harness_runtime" && text.contains(&ts.to_string()) && text.contains("持续打磨到该时间")))
+            .count()
+    };
+    assert_eq!(count_budget_notes(&req1, deadline), 1, "first user turn after budget update must carry HarnessNote");
+
+    // Second turn reuses stable system suffix without adding a duplicate deadline note.
+    let req2 = submit(restarted.clone(), 2).await;
+    assert_eq!(req2.system_layers, req1.system_layers);
+    assert_eq!(count_budget_notes(&req2, deadline), 1, "same deadline note should not repeat on turn 2");
+    assert!(!has_budget_note(&PreparedRequest { messages: req2.messages.last().cloned().into_iter().collect(), ..req2.clone() }, deadline));
+
+    // Expiration disables ultra, clears ultra_until_ms, emits session.changed, and strips suffix on next turn.
+    let expired_count = restarted.expire_due_ultra(deadline + 1).unwrap();
+    assert_eq!(expired_count, 1);
+    assert_eq!(get(&restarted)["summary"]["ultra"], false);
+    assert_eq!(get(&restarted)["summary"]["ultra_until_ms"], Value::Null);
+    let dir_after = restarted.session_list(json!({})).unwrap();
+    assert_eq!(dir_after["items"][0]["ultra"], false);
+    assert_eq!(dir_after["items"][0]["ultra_until_ms"], Value::Null);
+    let last_changed = f.events(&sid, "session.changed").last().unwrap().clone();
+    assert_eq!(last_changed["patch"], json!({"ultra": false, "ultra_until_ms": null}));
+    assert_eq!(last_changed["revision_reason"], "ultra_budget_expired");
+
+    let req3 = submit(restarted.clone(), 3).await;
+    assert!(!req3.system_layers.iter().any(|l| l.contains("Ultra 模式 · 编排规则")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -13,7 +13,7 @@ import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { idleBackgroundNote, runActivity } from "./runStatusCore.ts";
-import { lastRealRequestAtMs, runCacheRemainingMs } from "./usageCore.ts";
+import { lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
 import { Markdown } from "./Markdown.tsx";
 import { MessageList } from "./Messages.tsx";
 import { Thinking } from "./Thinking.tsx";
@@ -1879,11 +1879,24 @@ export function App() {
                     stopping={stopping()}
                     stopUnsupported={isUnsupported("turn.interrupt")}
                     onStop={() => void handleStopRun()}
-                    ultra={activeSession() ? {
-                      enabled: activeSession()?.ultra === true,
-                      disabled: !ready() || updatingSession() || isUnsupported("session.update"),
-                      onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
-                    } : undefined}
+                    ultra={activeSession() ? (() => {
+                      const expiring = selectExpiringQuotaWindow({
+                        current: quotaProps().current,
+                        buckets: state().quotaBuckets,
+                        nowMs: nowMs(),
+                      });
+                      return {
+                        enabled: activeSession()?.ultra === true,
+                        untilMs: activeSession()?.ultraUntilMs ?? null,
+                        nowMs: nowMs(),
+                        disabled: !ready() || updatingSession() || isUnsupported("session.update"),
+                        onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
+                        expiring: expiring ? {
+                          ...expiring,
+                          onUseUntilReset: () => void changeSession({ ultra: true, ultra_until_ms: expiring.resetAtMs }),
+                        } : null,
+                      };
+                    })() : undefined}
                     left={<Show when={activeSession()}><PermissionTag policyId={activeSession()?.policyId} disabled={!ready() || updatingSession()} onPolicy={controlsProps().onPolicy} /></Show>}
                     right={<Show when={activeSession()}><ModelThinkingPill {...pillProps()} /><ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} /></Show>}
                   />
