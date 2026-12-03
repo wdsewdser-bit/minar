@@ -8,6 +8,38 @@ use serde_json::Value;
 
 use crate::{part_compaction::{read_event, record, slice_event, EventBounds, EVENT_COLS}, StoreError};
 
+/// Route and lifecycle guard for a durable Claude cache baseline.
+pub struct CacheKeeperSession {
+    pub guard: String,
+    pub native_id: Option<String>,
+    pub idle: bool,
+    pub cwd: std::path::PathBuf,
+}
+
+pub fn cache_keeper_session(db: &Connection, id: &str, backend: &str) -> Result<Option<CacheKeeperSession>, StoreError> {
+    Ok(db.query_row("SELECT s.backend_id,s.model_id,s.settings_json,s.features_json,s.policy_json,s.baseline_tier,s.current_thinking,
+           s.state,w.path_display,
+           (SELECT MAX(e.seq) FROM event e WHERE e.stream_id=s.id AND (e.type IN
+             ('run.started','context.activated','context.bridge_handoff','session.deleted') OR
+             (e.type='session.changed' AND json_type(e.payload_json,'$.patch.archived') IS NOT NULL))),
+           (SELECT json_extract(m.value_json,'$.native_ref') FROM meta m WHERE m.key=?2),
+           NOT EXISTS(SELECT 1 FROM run r WHERE r.session_id=s.id AND r.state IN ('starting','running','gated','stopping')),
+           (SELECT MAX(e.seq) FROM event e WHERE e.stream_id=p.id AND e.type='session.changed'
+             AND json_type(e.payload_json,'$.patch.archived') IS NOT NULL)
+         FROM session s JOIN workspace w ON w.id=s.workspace_id LEFT JOIN session p ON p.id=s.parent_session_id
+         WHERE s.id=?1 AND s.state NOT IN ('deleted','archived')
+           AND (s.parent_session_id IS NULL OR (p.id IS NOT NULL AND p.state NOT IN ('deleted','archived')))",
+        (id, format!("provider_resume:{backend}:{id}")), |row| {
+            let identity: Vec<String> = (0..7).map(|i| row.get(i)).collect::<rusqlite::Result<_>>()?;
+            let seq: Option<i64> = row.get(9)?;
+            let parent_archive: Option<i64> = row.get(12)?;
+            let cwd: String = row.get(8)?;
+            let guard = blake3::hash(&serde_json::to_vec(&(&identity,&cwd,seq,parent_archive)).expect("cache identity")).to_hex().to_string();
+            Ok(CacheKeeperSession { guard, idle: row.get::<_,String>(7)? == "idle" && row.get(11)?,
+                cwd: cwd.into(), native_id: row.get(10)? })
+        }).optional()?)
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
     pub gseq: u64,

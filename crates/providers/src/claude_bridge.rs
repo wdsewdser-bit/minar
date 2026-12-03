@@ -154,6 +154,7 @@ pub struct ClaudeTurnOptions {
     /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
     pub enable_thinking_tail_strip: Option<bool>,
     pub cache_ttl_secs:Option<u64>,
+    pub capture_cache_baseline: bool,
     pub context_handoff: Option<ClaudeContextHandoff>,
     pub input_boundary_endpoint: Option<String>,
 }
@@ -174,6 +175,7 @@ impl Default for ClaudeTurnOptions {
             poll_quota: false,
             enable_thinking_tail_strip: None,
             cache_ttl_secs:None,
+            capture_cache_baseline: false,
             context_handoff:None,
             input_boundary_endpoint: None,
         }
@@ -1645,7 +1647,9 @@ impl BridgeProcessClient {
                                             .get("message")
                                             .and_then(Value::as_str)
                                             .unwrap_or("Bridge RPC failed");
-                                        let mapped = if code == "REWIND_UNAVAILABLE" {
+                                        let mapped = if code == "KEEPALIVE_PREFIX_CHANGED" {
+                                            ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() }
+                                        } else if code == "REWIND_UNAVAILABLE" {
                                             ProviderError::CapabilityUnsupported {
                                                 capability: format!("rewind_to: {msg}"),
                                             }
@@ -1894,7 +1898,38 @@ struct PendingRewind {
     system_squash: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClaudeCacheBaseline {
+    pub native_id: String,
+    pub channel: ClaudeChannel,
+    recipe: CacheRecipe,
+}
+
+// Whitelist what can reach durable storage. Env, prompts, tools and RPC params
+// never pass this boundary; only hashes and scalar reconstruction inputs do.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CacheRecipe {
+    model: String,
+    effort: Option<String>,
+    max_thinking_tokens: Option<u64>,
+    ttl: Option<String>,
+    servers: Vec<CacheServer>,
+    system_digest: String,
+    options_digest: String,
+    mcp_digest: Option<String>,
+    transcript_digest: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct CacheServer {
+    name: String,
+    always_load: bool,
+}
+
+pub const CACHE_PREFIX_CHANGED: &str = "cache_prefix_changed";
+
 struct ClaudeSessionEntry {
+    cache_baseline: Mutex<Option<ClaudeCacheBaseline>>,
     state: tokio::sync::Mutex<ClaudeSessionState>,
     // Readable even while a turn holds the async state lock during RPC startup.
     tail_strip_guard: Mutex<TailStripGuard>,
@@ -2401,6 +2436,7 @@ impl ClaudeBridge {
                         mcp_config_file: None,
                     }),
                     tail_strip_guard: Mutex::new(TailStripGuard::default()),
+                    cache_baseline: Mutex::new(None),
                 })
             })
             .clone();
@@ -2622,8 +2658,61 @@ impl ClaudeBridge {
         )
     }
 
-    /// 带完整选项启动 Claude 回合（支持显式 `resume_session_at` / `use_safe_anchor` 闪回）。
-    #[allow(clippy::too_many_arguments)]
+    /// The last completed SDK prefix, without prompts or credentials.
+    pub fn cache_baseline(&self, session_id: &str) -> Option<ClaudeCacheBaseline> {
+        let entry = self.sessions.lock().expect("sessions").get(session_id).cloned()?;
+        let baseline = entry.cache_baseline.lock().expect("cache baseline").clone();
+        baseline
+    }
+
+    pub fn restored_cache_keepalive(&self, session: &str, cwd: PathBuf, baseline: ClaudeCacheBaseline, remaining: Duration, cancel: CancellationToken)
+        -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>>
+    {
+        let selected = Arc::clone(&self.channel);
+        let cfg = self.config.clone();
+        let runner = Arc::clone(&self.runner);
+        let env = self.build_spawn_env(baseline.channel);
+        let entry = self.ensure_session_entry(session, "", "", &[]);
+        let concurrent = Arc::clone(&self.concurrency);
+        let active = Arc::clone(&self.active_turns);
+        let session = session.to_owned();
+        let expiry = tokio::time::Instant::now() + remaining;
+        Box::pin(async move {
+            let mismatch = || ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() };
+            let gate = entry.state.lock().await.start_gate.clone();
+            let _gate = gate.lock().await;
+            {
+                let state = entry.state.lock().await;
+                if active.lock().expect("active turns").get(&session).is_some_and(|turn| !turn.finished.load(Ordering::Acquire)) || state.pending_rewind.is_some() || state.claude_session_id.as_ref().is_some_and(|id| id != &baseline.native_id) {
+                    return Err(mismatch());
+                }
+            }
+            if baseline.channel == ClaudeChannel::InteractiveCli || *selected.lock().expect("Claude channel") != baseline.channel {
+                return Err(mismatch());
+            }
+            let transcript = resolve_claude_transcript_path(&baseline.native_id, &cwd, cfg.claude_config_dir.as_deref())
+                .filter(|p| p.is_file()).ok_or_else(mismatch)?;
+            let script = cfg.bridge_script.as_deref().ok_or_else(mismatch)?;
+            let _permit = concurrent.acquire_owned().await.map_err(|_| mismatch())?;
+            let client = BridgeProcessClient::start(runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?, Arc::default());
+            let work = async {
+                let mut init = json!({"cwd":cwd,"model":baseline.recipe.model,"session_id":baseline.native_id});
+                if let Some(exe) = &cfg.cli_executable { init["cli_executable"] = json!(exe); }
+                client.call_rpc("initialize", init, cfg.init_timeout).await?;
+                let mcp_script = cfg.mcp_server_script.as_deref().map(|p| strip_windows_verbatim_prefix(&p.to_string_lossy()));
+                client.call_rpc("restore_cache_baseline", json!({"recipe":baseline.recipe,"transcript_path":transcript,"mcp_script":mcp_script}), cfg.rpc_timeout).await?;
+                if tokio::time::Instant::now() >= expiry {
+                    return Err(ProviderError::CapabilityUnsupported { capability: "cache_ttl_expired".into() });
+                }
+                let value = client.call_rpc("cache_keepalive", json!({"timeout_ms":60000}), Duration::from_secs(70)).await?;
+                Ok((parse_claude_usage(&value["usage"], &QuotaBucketId::new("claude:weekly")), value["cost_usd"].as_f64(), value["max_output_tokens"].as_u64()))
+            };
+            let result = tokio::select! { biased; _ = cancel.cancelled() => Err(ProviderError::Cancelled), res = work => res };
+            client.kill();
+            result
+        })
+    }
+
     /// Ephemeral SDK fork. Shares the real-turn start gate; never changes native refs or emits model messages.
     pub fn cache_keepalive(&self, session_id: &str) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
         let entry=self.sessions.lock().expect("sessions").get(session_id).cloned();
@@ -2735,6 +2824,7 @@ impl ClaudeBridge {
                     })?;
 
             let mut guard = session_entry.state.lock().await;
+            *session_entry.cache_baseline.lock().expect("cache baseline") = None;
             guard.thinking = options.thinking;
             if !model_id.is_empty() {
                 guard.model_id = model_id.clone();
@@ -3033,6 +3123,7 @@ impl ClaudeBridge {
                 let mut parser = ClaudeStreamParser::new().with_defer_finished(true);
                 let mut was_cancelled = false;
                 let mut cancel_count = 0usize;
+                let mut cache_baseline_available = false;
                 let mut turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
 
                 loop {
@@ -3125,6 +3216,9 @@ impl ClaudeBridge {
                                     Some("Failed" | "Uncertain" | "Closed")
                                 );
 
+                            if ev_name == "turn_completed" {
+                                cache_baseline_available = val["data"]["cache_baseline_available"].as_bool() == Some(true);
+                            }
                             let parsed = parser.feed_value(&val);
                             if let Some(guard) = parser.tail_strip_guard {
                                 *session_entry_bg.tail_strip_guard.lock().expect("tail_strip_guard") = guard;
@@ -3208,6 +3302,17 @@ impl ClaudeBridge {
                                     if let BridgeOutputFrame::Event(value) = frame {
                                         for item in parser.feed_value(&value) {
                                             let _ = ev_tx.send(item);
+                                        }
+                                    }
+                                }
+                                if !was_cancelled && cache_baseline_available && options.capture_cache_baseline {
+                                    if let Some(id) = parser.claude_session_id() {
+                                        if let Some(path) = resolve_claude_transcript_path(id, Path::new(&ws_root_for_strip), config.claude_config_dir.as_deref()) {
+                                            if let Ok(value) = client.call_rpc("cache_baseline", json!({"transcript_path":path}), config.rpc_timeout).await {
+                                                if let Ok(recipe) = serde_json::from_value(value) {
+                                                    *session_entry_bg.cache_baseline.lock().expect("cache baseline") = Some(ClaudeCacheBaseline { native_id:id.to_owned(), channel, recipe });
+                                                }
+                                            }
                                         }
                                     }
                                 }

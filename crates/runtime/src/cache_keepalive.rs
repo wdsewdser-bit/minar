@@ -250,7 +250,66 @@ pub struct Keeper {
     /// Seconds until a pending subscription quota wake (reset + 90s); None when not waiting.
     pub quota_wake_in_secs: Option<u64>,
 }
+/// Durable wall-clock timestamps, never process-local Instant values.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedKeeper {
+    pub started_ms: i64,
+    last_attempt_ms: Option<i64>,
+    prefix: u64,
+    count: u32,
+    failures: u32,
+    paused: Option<String>,
+}
+
+impl SavedKeeper {
+    pub fn stop(&mut self, reason: &str) { self.paused = Some(reason.into()); }
+}
+
 impl Keeper {
+    pub fn snapshot(&self, clock: &dyn harness_types::Clock) -> Option<SavedKeeper> {
+        let now = crate::clock_util::now(clock);
+        let wall = clock.now_ms();
+        let at_ms = |at| wall.saturating_sub(now.saturating_duration_since(at).as_millis() as i64);
+        Some(SavedKeeper { started_ms: at_ms(self.started?), last_attempt_ms: self.last_attempt.map(at_ms),
+            prefix: self.prefix, count: self.count, failures: self.failures, paused: self.paused.clone() })
+    }
+
+    pub fn restore(saved: SavedKeeper, clock: &dyn harness_types::Clock, ttl_secs: u64) -> Self {
+        let now = crate::clock_util::now(clock);
+        let wall = clock.now_ms();
+        let age = wall.saturating_sub(saved.started_ms);
+        let at = |ms| now.checked_sub(std::time::Duration::from_millis(wall.saturating_sub(ms).max(0) as u64));
+        let started = at(saved.started_ms);
+        let paused = if age < 0 { Some("clock_changed".into()) }
+            else if age as u64 >= ttl_secs.saturating_mul(1000) || started.is_none() { Some("ttl_expired".into()) }
+            else { saved.paused };
+        Self { started, prefix: saved.prefix, count: saved.count, failures: saved.failures,
+            paused, last_attempt: saved.last_attempt_ms.and_then(at), ..Self::default() }
+    }
+
+    pub fn stop(&mut self, reason: &str) { self.paused = Some(reason.into()); }
+
+    pub fn apply_probe(&mut self, started: Instant, result: &Result<Probe, harness_types::ProviderError>, check_rewrite: bool) -> bool {
+        let cold = check_rewrite && result.as_ref().ok().and_then(|probe| probe.usage.as_ref()).is_some_and(|u| {
+            u.cache_read_tokens < self.prefix / 4 && u.cache_write_tokens >= self.prefix.saturating_mul(3) / 4
+                && u.cache_write_tokens > 500
+        });
+        if let Err(harness_types::ProviderError::CapabilityUnsupported { capability }) = result {
+            if let Some(reason) = match capability.as_str() {
+                "cache_prefix_changed" => Some("cache_prefix_changed"),
+                "cache_ttl_expired" => Some("ttl_expired"),
+                _ => None,
+            } {
+                self.stop(reason);
+                return false;
+            }
+        }
+        let hit = !cold && result.as_ref().is_ok_and(|r| r.hit.unwrap_or(true));
+        self.probe_finished(started, hit);
+        if cold { self.paused = Some("cache_prefix_rewritten".into()); }
+        hit
+    }
+
     pub fn background(&mut self, active: bool) {
         if self.background_active && !active {
             self.count = 0;
@@ -560,6 +619,23 @@ mod tests {
         assert_eq!(p5.effective_interval_secs(), threshold_secs(120));
         assert_eq!(p5.interval_source, "auto");
     }
+    #[test]
+    fn cache_keepalive_full_rewrite_stops_and_survives_restart() {
+        let clock = harness_types::ManualClock::new(1000);
+        let now = crate::clock_util::now(&clock);
+        let mut keeper = Keeper::default();
+        keeper.baseline(now, 8000, 0);
+        let probe = |read, write| Ok(Probe { usage: Some(harness_types::TokenUsage {
+            cache_read_tokens: read, cache_write_tokens: write, ..Default::default()
+        }), hit: Some(read > 0), ..Default::default() });
+        assert!(keeper.apply_probe(now, &probe(7800, 374), true));
+        assert!(!keeper.apply_probe(now, &probe(100, 7900), true));
+        let restored = Keeper::restore(keeper.snapshot(&clock).unwrap(), &clock, 3600);
+        assert_eq!(restored.count, 2);
+        assert_eq!(restored.failures, 1);
+        assert_eq!(restored.paused.as_deref(), Some("cache_prefix_rewritten"));
+    }
+
     #[test]
     fn interval_validation_bounds_and_ttl_check() {
         let mut s = Settings::default();

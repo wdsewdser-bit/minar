@@ -7,7 +7,7 @@ use harness_types::*;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -104,6 +104,8 @@ struct Mock {
     started: Arc<Notify>,
     hold: Arc<AtomicBool>,
     limit: u32,
+    persisted: Arc<Mutex<Option<(PreparedRequest, String)>>>,
+    status: Mutex<serde_json::Value>,
 }
 impl Mock {
     fn new(limit: u32) -> Self {
@@ -114,6 +116,8 @@ impl Mock {
             started: Arc::new(Notify::new()),
             hold: Arc::new(AtomicBool::new(false)),
             limit,
+            persisted: Default::default(),
+            status: Default::default(),
         }
     }
 }
@@ -132,6 +136,19 @@ impl RuntimeBackend for Mock {
         let mut s = Settings::default();
         s.max_idle_keepalives = self.limit;
         Some(s.resolve("mock", "m", "anthropic", None))
+    }
+    fn cache_keepalive_restore(&self, _: &SessionId) -> Option<(PreparedRequest, SavedKeeper)> {
+        let (request, json) = self.persisted.lock().unwrap().clone()?;
+        Some((request, serde_json::from_str(&json).unwrap()))
+    }
+    fn cache_keepalive_save(&self, request: &PreparedRequest, saved: SavedKeeper, _: bool) {
+        *self.persisted.lock().unwrap() = Some((request.clone(), serde_json::to_string(&saved).unwrap()));
+    }
+    fn cache_keepalive_invalidate(&self, _: &SessionId) {
+        self.persisted.lock().unwrap().take();
+    }
+    fn cache_keepalive_status(&self, _: &SessionId, status: serde_json::Value) {
+        *self.status.lock().unwrap() = status;
     }
     fn cache_keepalive(
         &self,
@@ -175,6 +192,42 @@ async fn advance(a: &SessionActorHandle, secs: u64) {
     tokio::task::yield_now().await;
     a.snapshot().await.unwrap();
 }
+#[tokio::test(start_paused = true)]
+async fn cache_keepalive_saved_actor_ticks_after_restart_but_not_after_expiry() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let first = Arc::new(Mock::new(3));
+    first.fake.push_scripts([FakeStepScript::text_with_cache_read("OK", 8000)]);
+    let actor = spawn_with_clock(first.clone(), clock.clone());
+    actor.submit_turn(TurnRequest::new("real")).await.unwrap();
+    assert!(first.persisted.lock().unwrap().as_ref().unwrap().1.contains("started_ms"));
+    actor.shutdown().await.unwrap();
+
+    clock.advance_ms(244_000);
+    let second = Arc::new(Mock { persisted: first.persisted.clone(), ..Mock::new(3) });
+    let actor = spawn_with_clock(second.clone(), clock.clone());
+    assert_eq!(second.status.lock().unwrap()["next_at_ms"], 345_000);
+    assert_eq!(second.probes.load(Ordering::SeqCst), 0);
+    tokio::task::yield_now().await;
+    clock.advance_ms(1_000);
+    second.started.notified().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(second.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(second.status.lock().unwrap()["count"], 1);
+    actor.shutdown().await.unwrap();
+
+    clock.advance_ms(300_000);
+    let third = Arc::new(Mock { persisted: first.persisted.clone(), ..Mock::new(3) });
+    let actor = spawn_with_clock(third.clone(), clock.clone());
+    assert_eq!(third.status.lock().unwrap()["reason"], "ttl_expired");
+    assert_eq!(third.status.lock().unwrap()["count"], 1);
+    assert!(third.status.lock().unwrap()["next_at_ms"].is_null());
+    tokio::task::yield_now().await;
+    clock.advance_ms(10_000);
+    actor.snapshot().await.unwrap();
+    assert_eq!(third.probes.load(Ordering::SeqCst), 0);
+    actor.shutdown().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn actor_threshold_limit_reset_and_compaction() {
     let b = Arc::new(Mock::new(1));

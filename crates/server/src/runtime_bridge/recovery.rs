@@ -36,6 +36,17 @@ pub(super) const SESSION_OPEN_INPUTS_SQL: &str = "SELECT e.stream_id,e.run_id,e.
       AND json_extract(r.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))";
 
 impl RuntimeService {
+    pub(super) fn resume_cache_keepers(&self) -> Result<()> {
+        for (sid, parent) in self.registry.durable_keeper_ids()? {
+            if let Some(parent) = parent {
+                self.registry.resume_child_keeper(&sid, parent);
+            } else if let Err(error) = self.ensure_session(&sid) {
+                eprintln!("could not restore cache keeper for {sid}: {error}");
+            }
+        }
+        Ok(())
+    }
+
     /// Restore only previously accepted inputs for which no run or dispatch was started.
     pub(super) fn resume_pending_inputs(&self) -> Result<()> {
         let pending = self.store.read_with(|db| {

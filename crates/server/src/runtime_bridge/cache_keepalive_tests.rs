@@ -392,3 +392,83 @@ async fn subagent_keeper_uses_custom_interval() {
     assert_eq!(status["next_at_ms"], 76_000);
     registry.stop_child_keepers();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
+    let now = 10_000_000;
+    let clock = Arc::new(harness_types::ManualClock::new(now));
+    let f = Fixture::with_clock(clock.clone());
+    let create = |id| f.service.session_create(&f.admin,
+        super::w11_review_tests::command(id, json!({"workspace_id":"isolated"})))
+        .unwrap()["session_id"].as_str().unwrap().to_owned();
+    let due = create("keeper-due");
+    let expired = create("keeper-expired");
+    let child = create("keeper-child");
+    let script = f._dir.path().join("cache-keeper-fixture.mjs");
+    std::fs::write(&script, r#"
+        import readline from 'node:readline';
+        readline.createInterface({input:process.stdin}).on('line', line => {
+          const {id,op,params} = JSON.parse(line);
+          let result = {};
+          if (op === 'initialize') result = {selfcheck:{sdk:{available:true},preferred_transport:'sdk'}};
+          if (op === 'restore_cache_baseline' && params.recipe.model !== 'one') process.exit(2);
+          if (op === 'cache_keepalive') result = {usage:{cache_read_input_tokens:8000,cache_creation_input_tokens:0,output_tokens:1},max_output_tokens:4};
+          console.log(JSON.stringify({id,type:'response',ok:true,result}));
+        });
+    "#).unwrap();
+    let profile = f._dir.path().join("claude-profile");
+    let registry = &f.service.registry;
+    registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script), claude_config_dir: Some(profile.clone()), ..Default::default()
+    })));
+    registry.register(ProviderEntry { id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec!["one".into()], has_key: true, provider: None });
+    registry.cache_keepalive_set(&f.admin, json!({"config":{"max_idle_keepalives":2}})).unwrap();
+    let parent = due.clone();
+    let child_id = child.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET parent_session_id=?1 WHERE id=?2", (&parent,&child_id))?;
+        tx.execute("INSERT INTO quota_notice(session_id,account,window,reset_at_ms) VALUES (?1,'claude:sdk','five_hour',?2)",
+            (&child_id, now + 4_000_000))?;
+        Ok(())
+    }).unwrap();
+    for (sid, native, age, count) in [(&due, "native-due", 3_119_000, 1), (&expired, "native-expired", 3_600_000, 3), (&child, "native-child", 0, 2)] {
+        let session = f.service.store.read_with(|db| harness_store::queries::cache_keeper_session(db, sid, "claude-bridge")).unwrap().unwrap();
+        let cwd = std::fs::canonicalize(&session.cwd).unwrap_or(session.cwd);
+        let file = harness_providers::claude_bridge::resolve_claude_transcript_path(native, &cwd, Some(&profile)).unwrap();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file,"fixture only").unwrap();
+        let raw = json!({"backend":"claude-bridge","provider":"test","model":"one","tier":"med","thinking":"medium",
+            "native":{"native_id":native,"channel":"sdk","recipe":{"model":"one","servers":[],"system_digest":"fixture","options_digest":"fixture","transcript_digest":"fixture"}},
+            "ttl_secs":3600,"guard":session.guard,"keeper":{"started_ms":now-age,"prefix":8000,"count":count,"failures":0}}).to_string();
+        let native_key = format!("provider_resume:claude-bridge:{sid}");
+        let baseline_key = format!("cache_keepalive_baseline_v1:{sid}");
+        f.service.store.write_with(move |tx,_| {
+            tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2),(?3,?4)",
+                (native_key,json!({"native_ref":native}).to_string(),baseline_key,raw))?;
+            Ok(())
+        }).unwrap();
+    }
+    let restarted = f.restart();
+    assert!(restarted.sessions.lock().unwrap().contains_key(&due));
+    assert!(!restarted.sessions.lock().unwrap().contains_key(&child));
+    let status = |id: &str| registry.cache_keepalive.status.lock().unwrap()[id].clone();
+    assert_eq!(status(&due)["count"],1);
+    assert_eq!(status(&due)["next_at_ms"],now+1000,"{}",status(&due));
+    assert_eq!(status(&expired)["reason"],"ttl_expired");
+    assert_eq!(status(&child)["state"],"keeping_alive");
+    assert_eq!(status(&child)["quota_wake_in_secs"],4090);
+    tokio::task::yield_now().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while status(&due)["count"] != 2 {
+            clock.advance_ms(1000);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(status(&due)["failures"],0);
+    let saved = f.service.store.read_with(|db| Ok(db.query_row("SELECT json_extract(value_json,'$.keeper.count') FROM meta WHERE key=?1",
+        [format!("cache_keepalive_baseline_v1:{due}")], |row| row.get::<_,u32>(0))?)).unwrap();
+    assert_eq!(saved,2);
+    assert_eq!(status(&expired)["count"],3);
+    f.shutdown().await;
+}

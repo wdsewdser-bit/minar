@@ -491,6 +491,7 @@ impl RuntimeService {
         job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
         subagent_background::recover(&svc.dispatcher)?;
         if tokio::runtime::Handle::try_current().is_ok() {
+            svc.resume_cache_keepers()?;
             svc.resume_pending_inputs()?;
             svc.resume_pending_job_notifications()?;
         }

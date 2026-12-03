@@ -80,6 +80,15 @@ impl RuntimeBackend for SessionBackend {
     fn cache_keepalive_status(&self, s: &SessionId, v: Value) {
         self.registry.keeper_status(s, v);
     }
+    fn cache_keepalive_restore(&self, session: &SessionId) -> Option<(PreparedRequest, harness_runtime::cache_keepalive::SavedKeeper)> {
+        self.api_child.is_none().then(|| self.registry.load_keeper(session.as_str())).flatten()
+    }
+    fn cache_keepalive_save(&self, request: &PreparedRequest, keeper: harness_runtime::cache_keepalive::SavedKeeper, fresh: bool) {
+        if self.api_child.is_none() { self.registry.save_keeper(request, keeper, fresh); }
+    }
+    fn cache_keepalive_invalidate(&self, session: &SessionId) {
+        if self.api_child.is_none() { self.registry.invalidate_keeper(session.as_str()); }
+    }
     fn early_stop_enabled(&self) -> bool {
         self.api_child.is_none() && self.registry.decision.config().early_stop
     }
@@ -876,6 +885,7 @@ impl ProviderRegistry {
                 opts.poll_quota = resume_store.as_ref().is_some_and(|store| turn_quota::enabled(store, Some(&session_id)));
                 opts.effort_levels = cap_table.resolve(&entry.id, &entry.kind, &expanded_model)
                     .map(|cap| cap.supported_thinking_levels.clone());
+                opts.capture_cache_baseline = keeper_policy.enabled && keeper_policy.blocked_reason.is_none() && !api_child;
                 opts.cache_ttl_secs = if matches!(keeper_policy.ttl_secs, 300 | 3600) {
                     Some(keeper_policy.ttl_secs)
                 } else {

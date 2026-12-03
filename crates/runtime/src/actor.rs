@@ -140,6 +140,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         Box::pin(async {Err(ProviderError::Protocol{message:"cache keepalive unsupported".into()})})
     }
     fn cache_keepalive_status(&self, _session:&SessionId, _status:Value) {}
+    fn cache_keepalive_restore(&self, _session: &SessionId) -> Option<(PreparedRequest, crate::cache_keepalive::SavedKeeper)> { None }
+    fn cache_keepalive_save(&self, _request: &PreparedRequest, _keeper: crate::cache_keepalive::SavedKeeper, _fresh: bool) {}
+    fn cache_keepalive_invalidate(&self, _session: &SessionId) {}
 
     /// Whether the actor or the native backend owns the tool loop for this route.
     fn input_boundary(&self, _session: &SessionId, _provider: &ProviderId, _run: &RunId) -> InputBoundary { InputBoundary::Api }
@@ -1062,7 +1065,7 @@ impl SessionActorHandle {
             let state = engine.state_mut();
             state.legacy_prompt_prefix = Some((state.epoch_no, layers, schema));
         }
-        let actor = SessionActor {
+        let mut actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
             features: config.features,
@@ -1113,6 +1116,18 @@ impl SessionActorHandle {
             busy_wake_tx: config.busy_wake_tx,
             job_wake_deferred: false,
         };
+        if let Some((request, saved)) = actor.backend.cache_keepalive_restore(&actor.session_id) {
+            if let Some(policy) = actor.backend.cache_keepalive_policy(&request) {
+                let now = crate::clock_util::now(actor.clock.as_ref());
+                let started_ms = saved.started_ms;
+                actor.cache_keeper = crate::cache_keepalive::Keeper::restore(saved, actor.clock.as_ref(), policy.ttl_secs);
+                if actor.cache_keeper.paused.is_none() { actor.last_cache_activity_ms = Some(started_ms); }
+                actor.cache_keeper.set_quota_wake(actor.backend.cache_keepalive_quota_wake(&request));
+                actor.cache_policy = Some(policy);
+                actor.cache_request = Some((request, now));
+                actor.publish_cache_status(false);
+            }
+        }
         tokio::spawn(actor.run_loop(rx));
         Ok(Self {
             tx,
@@ -1783,6 +1798,17 @@ where
         }
     }
 
+    fn invalidate_cache(&mut self, reason: &str) {
+        self.backend.cache_keepalive_invalidate(&self.session_id);
+        self.cache_keeper.pause(reason);
+    }
+
+    fn save_cache(&self, fresh: bool) {
+        if let (Some((request, _)), Some(keeper)) = (&self.cache_request, self.cache_keeper.snapshot(self.clock.as_ref())) {
+            self.backend.cache_keepalive_save(request, keeper, fresh);
+        }
+    }
+
     fn update_cache_request_identity(&mut self, identity: &harness_types::NativeItem) {
         let Some((request, _)) = self.cache_request.as_mut() else { return; };
         if let Some(provider) = identity.payload["provider_id"].as_str() {
@@ -1816,21 +1842,22 @@ where
         let elapsed = |t| crate::clock_util::elapsed(self.clock.as_ref(), t).as_millis() as i64;
         let interval=p.effective_interval_secs();
         let next=self.cache_keeper.started.map(|t|self.clock.now_ms()+((interval as i64*1000)-elapsed(t)).max(0));
-        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"quota_wake_in_secs":self.cache_keeper.quota_wake_in_secs,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
+        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"failures":self.cache_keeper.failures,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"quota_wake_in_secs":self.cache_keeper.quota_wake_in_secs,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
     }
     async fn tick_cache_keepalive(&mut self) {
         self.cache_keeper.background(self.tools.has_background_work());
         let Some((req,_))=self.cache_request.clone() else{return;};
         let Some(p)=self.backend.cache_keepalive_policy(&req) else{return;};
-        if self.cache_policy.as_ref().is_some_and(|old|old.ttl_secs!=p.ttl_secs || old.enabled!=p.enabled) {self.cache_keeper.pause("ttl_configuration_changed");}
+        if self.cache_policy.as_ref().is_some_and(|old|old.ttl_secs!=p.ttl_secs || old.enabled!=p.enabled) {self.invalidate_cache("ttl_configuration_changed");}
         self.cache_policy=Some(p.clone());
         self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(&req));
         if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(&req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
             let start=crate::clock_util::now(self.clock.as_ref());
             // Actor owns this await: user commands queue; no real request can race the probe.
+            let claude = self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude");
             let result=self.backend.cache_keepalive(req,CancellationToken::new()).await;
-            let hit=result.as_ref().is_ok_and(|r|r.hit.unwrap_or(true));
-            self.cache_keeper.probe_finished(start,hit);
+            let hit=self.cache_keeper.apply_probe(start, &result, claude);
+            self.save_cache(false);
             if hit {self.last_cache_activity_ms=Some(self.clock.now_ms()-crate::clock_util::elapsed(self.clock.as_ref(), start).as_millis() as i64);}
         }
         self.publish_cache_status(false);
@@ -1936,6 +1963,7 @@ where
             self.estimated_window_tokens = 0;
             self.window_usage_source = WindowUsageSource::LocalEstimated;
             self.hot_cache_preserved = false;
+            self.backend.cache_keepalive_invalidate(&self.session_id);
             self.cache_keeper.pause("context_changed");
             self.tier_router.notify_all_context_compacted();
             turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1988,7 +2016,7 @@ where
                 None
             }
             ActorCommand::SetEffort { selector, reply } => {
-                self.cache_keeper.pause("configuration_changed");
+                self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 if self.active_turn.is_some() {
@@ -2050,7 +2078,7 @@ where
                 None
             }
             ActorCommand::UpdateBaseline { selector, reply } => {
-                self.cache_keeper.pause("configuration_changed");
+                self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 let res = self
                     .tier_router
@@ -2070,7 +2098,7 @@ where
                 None
             }
             ActorCommand::NotifyContextCompacted { reply } => {
-                self.cache_keeper.pause("configuration_changed");
+                self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 self.tier_router.notify_all_context_compacted();
                 let _ = reply.send(Ok(()));
@@ -2136,7 +2164,7 @@ where
                 enabled_pool,
                 reply,
             } => {
-                self.cache_keeper.pause("configuration_changed");
+                self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 let res = self
                     .tier_router
@@ -2730,7 +2758,7 @@ where
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                             self.last_cache_activity_ms = None;
-                             self.cache_keeper.pause("context_changed");
+                             self.invalidate_cache("context_changed");
                             self.last_canonical_input_usage = None;
                             self.estimated_window_tokens = 0;
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
@@ -2843,6 +2871,7 @@ where
             max_output_tokens: turn.request.max_output_tokens,
         };
 
+        self.backend.cache_keepalive_invalidate(&self.session_id);
         let policy=self.backend.cache_keepalive_policy(&req);
         if self.cache_request.as_ref().is_some_and(|(r,_)|r.provider_id!=req.provider_id || r.model_id!=req.model_id || r.thinking!=req.thinking) { self.cache_keeper.pause("model_or_effort_changed"); }
         self.cache_keeper.started=None;self.cache_keeper.count=0;self.cache_keeper.failures=0;
@@ -4261,7 +4290,7 @@ where
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                             self.last_cache_activity_ms = None;
-                             self.cache_keeper.pause("context_changed");
+                             self.invalidate_cache("context_changed");
                             self.last_canonical_input_usage = None;
                             self.estimated_window_tokens = 0;
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
@@ -4336,6 +4365,7 @@ where
 
         self.state = SessionActorState::Idle;
         self.cache_keeper.background(self.tools.has_background_work());
+        if status == RunStatus::Succeeded { self.save_cache(true); }
         self.publish_cache_status(false);
 
         let epoch_no = self.current_epoch_no();
@@ -4516,7 +4546,7 @@ where
                     self.cumulative_tx_exploration_tokens = 0;
                     self.cumulative_tx_thinking_tokens = 0;
                     self.last_cache_activity_ms = None;
-                             self.cache_keeper.pause("context_changed");
+                             self.invalidate_cache("context_changed");
                     self.last_canonical_input_usage = None;
                     if let (Some(engine), Some(ts)) =
                         (self.tower_engine.as_mut(), outcome.tower_state.clone())
@@ -4860,7 +4890,7 @@ where
                 self.cumulative_tx_exploration_tokens = 0;
                 self.cumulative_tx_thinking_tokens = 0;
                 self.last_cache_activity_ms = None;
-                             self.cache_keeper.pause("context_changed");
+                             self.invalidate_cache("context_changed");
                 self.last_canonical_input_usage = None;
                 self.estimated_window_tokens = 0;
                 self.window_usage_source = WindowUsageSource::LocalEstimated;

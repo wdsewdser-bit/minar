@@ -2,7 +2,10 @@
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 use futures_util::StreamExt;
 use harness_providers::{BoxFuture, RequestProvider};
-use harness_runtime::cache_keepalive::{Policy, Probe, Settings};
+use harness_runtime::cache_keepalive::{Keeper, Policy, Probe, SavedKeeper, Settings};
+use harness_providers::claude_bridge::{ClaudeCacheBaseline, CACHE_PREFIX_CHANGED};
+use harness_store::{queries::{cache_keeper_session, CacheKeeperSession}, Store};
+use serde::{Deserialize, Serialize};
 use harness_types::{
     ModelEvent, PreparedRequest, ProviderError, SessionId, TokenUsage, WireRequest,
 };
@@ -159,7 +162,108 @@ mod tests {
         assert_eq!(v["messages"][0]["content"][0]["text"], "stable");
     }
 }
+const BASELINE_KEY: &str = "cache_keepalive_baseline_v1:";
+
+#[derive(Serialize, Deserialize)]
+struct DurableBaseline {
+    backend: String,
+    provider: String,
+    model: String,
+    tier: harness_types::Tier,
+    thinking: harness_types::ThinkingLevel,
+    native: ClaudeCacheBaseline,
+    ttl_secs: u64,
+    guard: String,
+    keeper: SavedKeeper,
+}
+
+impl DurableBaseline {
+    fn request(&self, sid: &str) -> PreparedRequest {
+        PreparedRequest { session_id: SessionId::new(sid), run_id: harness_types::RunId::new(sid),
+            step_id: harness_types::StepId::new(format!("{sid}:restored-claude")), provider_id: harness_types::ProviderId::new(&self.provider),
+            model_id: self.model.clone(), tier: self.tier, thinking: self.thinking,
+            quota_bucket_id: harness_types::QuotaBucketId::new("claude:weekly"),
+            system_layers: Vec::new(), messages: Vec::new(), tools_schema: Value::Null, max_output_tokens: 0 }
+    }
+}
+
+
+fn load_durable(store: &Store, sid: &str) -> Option<(DurableBaseline, Option<CacheKeeperSession>)> {
+    store.read_with(|db| {
+        let mut query = db.prepare("SELECT value_json FROM meta WHERE key=?1")?;
+        let mut rows = query.query([format!("{BASELINE_KEY}{sid}")])?;
+        let raw: Option<String> = rows.next()?.map(|r| r.get(0)).transpose()?;
+        let Some(record) = raw.and_then(|v| serde_json::from_str::<DurableBaseline>(&v).ok()) else { return Ok(None); };
+        let session = cache_keeper_session(db, sid, &record.backend)?;
+        Ok(Some((record, session)))
+    }).ok().flatten()
+}
+
 impl ProviderRegistry {
+    pub(crate) fn invalidate_keeper(&self, sid: &str) {
+        let Some(store) = self.store() else { return; };
+        let key = format!("{BASELINE_KEY}{sid}");
+        if let Err(error) = store.write_with(move |tx,_| { tx.execute("DELETE FROM meta WHERE key=?1",[key])?; Ok(()) }) {
+            eprintln!("cache baseline invalidation {sid}: {error}");
+        }
+    }
+
+    pub(crate) fn save_keeper(&self, request: &PreparedRequest, keeper: SavedKeeper, fresh: bool) {
+        let Some(store) = self.store() else { return; };
+        let sid = request.session_id.as_str();
+        let Some(entry) = self.get_provider(request.provider_id.as_str()).filter(|e| e.kind.starts_with("claude")) else { return; };
+        let key = format!("{BASELINE_KEY}{sid}");
+        let record = if fresh {
+            let Some(native) = self.claude_bridge().and_then(|b| b.cache_baseline(sid)) else { return; };
+            let p = self.keeper_policy(request);
+            if !p.enabled || p.blocked_reason.is_some() { return; }
+            let Ok(Some(session)) = store.read_with(|db| Ok(cache_keeper_session(db, sid, &entry.kind)?)) else { return; };
+            if session.native_id.as_deref() != Some(&native.native_id) { return; }
+            DurableBaseline { backend: entry.kind, provider: request.provider_id.to_string(), model: request.model_id.clone(),
+                tier: request.tier, thinking: request.thinking, native, ttl_secs: p.ttl_secs, guard: session.guard, keeper }
+        } else {
+            let Some((mut old, _)) = load_durable(&store, sid) else { return; };
+            old.keeper = keeper;
+            old
+        };
+        let sid_owned = sid.to_owned();
+        if let Err(error) = store.write_with(move |tx,_| {
+            if fresh && cache_keeper_session(tx, &sid_owned, &record.backend)?.is_none_or(|s| s.guard != record.guard || s.native_id.as_deref() != Some(record.native.native_id.as_str())) { return Ok(()); }
+            if let Ok(raw) = serde_json::to_string(&record) {
+                let sql = if fresh { "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json" }
+                    else { "UPDATE meta SET value_json=?2 WHERE key=?1 AND json_extract(value_json,'$.guard')=json_extract(?2,'$.guard')" };
+                tx.execute(sql, (key, raw))?;
+            }
+            Ok(())
+        }) { eprintln!("cache baseline save {sid}: {error}"); }
+    }
+
+    pub(crate) fn load_keeper(&self, sid: &str) -> Option<(PreparedRequest, SavedKeeper)> {
+        let store = self.store()?;
+        let (mut record, session) = load_durable(&store, sid)?;
+        let session = session?;
+        let request = record.request(sid);
+        let policy = self.keeper_policy(&request);
+        if !session.idle || session.guard != record.guard || session.native_id.as_deref() != Some(&record.native.native_id)
+            || self.get_provider(&record.provider).is_none_or(|p| p.kind != record.backend)
+            || self.claude_bridge().is_none_or(|b| b.channel() != record.native.channel) {
+            record.keeper.stop(CACHE_PREFIX_CHANGED);
+        } else if policy.ttl_secs != record.ttl_secs {
+            record.keeper.stop("ttl_configuration_changed");
+        }
+        Some((request, record.keeper))
+    }
+
+    pub(crate) fn durable_keeper_ids(&self) -> Result<Vec<(String, Option<String>)>> {
+        let Some(store) = self.store() else { return Ok(Vec::new()); };
+        Ok(store.read_with(|db| {
+            let mut q = db.prepare("SELECT s.id,s.parent_session_id FROM meta m JOIN session s ON s.id=substr(m.key,?1)
+              WHERE m.key >= ?2 AND m.key < ?3 AND s.state NOT IN ('deleted','archived')")?;
+            let rows = q.query_map((BASELINE_KEY.len()+1, BASELINE_KEY, "cache_keepalive_baseline_v1;"), |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?)
+    }
+
     pub(crate) fn stop_child_keepers(&self) {
         for (_, h) in self
             .cache_keepalive
@@ -177,6 +281,7 @@ impl ProviderRegistry {
             .clear();
     }
     pub(crate) fn clear_child_cache(&self, id: &str) {
+        self.invalidate_keeper(id);
         let state = &self.cache_keepalive;
         if let Some(task) = state.child_tasks.lock().expect("child tasks").remove(id) { task.abort(); }
         state.children.lock().expect("children").remove(id);
@@ -188,6 +293,7 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
+        self.invalidate_keeper(request.session_id.as_str());
         // 续用的子代理由新的真实请求接管，上一轮的保活任务不能再关掉它的会话。
         // A resumed child takes over; the previous keeper must not close its session later.
         if let Some(task) = self.cache_keepalive.child_tasks.lock().expect("child tasks").remove(request.session_id.as_str()) {
@@ -237,95 +343,91 @@ impl ProviderRegistry {
         if !baseline_policy.enabled {
             return false;
         }
+        let mut keeper = Keeper::default();
+        keeper.baseline(b.started, u.cache_read_tokens, u.cache_write_tokens.max(if estimate_prefix { u.input_tokens } else { 0 }));
+        if let Some(saved) = keeper.snapshot(self.clock.as_ref()) { self.save_keeper(&b.request, saved, true); }
+        self.spawn_child_keeper(b.request, keeper);
+        true
+    }
+
+    pub(crate) fn resume_child_keeper(self: &Arc<Self>, id: &str, parent: String) {
+        let Some((request, saved)) = self.load_keeper(id) else { return; };
+        let p = self.keeper_policy(&request);
+        let keeper = Keeper::restore(saved, self.clock.as_ref(), p.ttl_secs);
+        self.cache_keepalive.child_parents.lock().expect("child parents").insert(id.into(), parent);
+        self.spawn_child_keeper(request, keeper);
+    }
+
+    fn publish_child_keeper(&self, request: &PreparedRequest, keeper: &mut Keeper, p: &Policy) -> bool {
+        let clock = self.clock.as_ref();
+        keeper.set_quota_wake(self.keeper_quota_wake(request));
+        let elapsed = |t| harness_runtime::clock_util::elapsed(clock, t);
+        let reason = keeper.reason_with(p, false, self.keeper_quota(request), elapsed);
+        let interval = p.effective_interval_secs();
+        let age = keeper.started.map(|t| elapsed(t).as_millis() as i64);
+        self.keeper_status(&request.session_id, json!({
+            "state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,
+            "expires_at_ms":age.map(|ms|clock.now_ms()+p.ttl_secs as i64*1000-ms),
+            "ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,
+            "cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"failures":keeper.failures,"max_idle_keepalives":p.max_idle,
+            "max_idle_source":p.max_idle_source,"quota_wake_in_secs":keeper.quota_wake_in_secs,
+            "next_at_ms":if reason.is_none(){age.map(|ms|clock.now_ms()+((interval as i64*1000)-ms).max(0))}else{None}
+        }));
+        reason.is_none()
+    }
+
+    fn child_keeper_policy(&self, request: &PreparedRequest) -> Policy {
+        let mut p = self.keeper_policy(request);
+        let settings = self.cache_keepalive.settings.lock().expect("cache settings");
+        p.max_idle = settings.model_max_idle_keepalives.get(request.provider_id.as_str())
+            .and_then(|m| m.get(&request.model_id)).copied()
+            .or_else(|| settings.provider_max_idle_keepalives.get(request.provider_id.as_str()).copied())
+            .unwrap_or(settings.subagent_max_idle_keepalives);
+        p
+    }
+
+    fn spawn_child_keeper(self: &Arc<Self>, request: PreparedRequest, mut keeper: Keeper) {
+        let baseline_policy = self.child_keeper_policy(&request);
+        self.publish_child_keeper(&request, &mut keeper, &baseline_policy);
         let weak = Arc::downgrade(self);
-        let id = id.to_owned();
+        let id = request.session_id.to_string();
         let task_id = id.clone();
         let (go, ready) = tokio::sync::oneshot::channel();
         let h = tokio::spawn(async move {
-            if ready.await.is_err() {
-                return;
-            }
-            let mut keeper = harness_runtime::cache_keepalive::Keeper::default();
-            keeper.baseline(
-                b.started,
-                u.cache_read_tokens,
-                u.cache_write_tokens
-                    .max(if estimate_prefix { u.input_tokens } else { 0 }),
-            );
-            loop {
-                let Some(registry) = weak.upgrade() else {
-                    break;
-                };
-                let mut p = registry.keeper_policy(&b.request);
+            if ready.await.is_err() { return; }
+            while let Some(registry) = weak.upgrade() {
+                let p = registry.child_keeper_policy(&request);
                 if p.ttl_secs != baseline_policy.ttl_secs || p.enabled != baseline_policy.enabled {
-                    keeper.pause("ttl_configuration_changed");
+                    keeper.stop("ttl_configuration_changed");
+                    if let Some(saved) = keeper.snapshot(registry.clock.as_ref()) { registry.save_keeper(&request, saved, false); }
                 }
-                let settings = registry
-                    .cache_keepalive
-                    .settings
-                    .lock()
-                    .expect("cache settings")
-                    .clone();
-                p.max_idle = settings
-                    .model_max_idle_keepalives
-                    .get(b.request.provider_id.as_str())
-                    .and_then(|m| m.get(&b.request.model_id))
-                    .copied()
-                    .or_else(|| {
-                        settings
-                            .provider_max_idle_keepalives
-                            .get(b.request.provider_id.as_str())
-                            .copied()
-                    })
-                    .unwrap_or(settings.subagent_max_idle_keepalives);
+                if !registry.publish_child_keeper(&request, &mut keeper, &p) { break; }
                 let clock = Arc::clone(&registry.clock);
                 let elapsed = |t| harness_runtime::clock_util::elapsed(clock.as_ref(), t);
-                keeper.set_quota_wake(registry.keeper_quota_wake(&b.request));
-                let reason = keeper.reason_with(&p, false, registry.keeper_quota(&b.request), elapsed);
-                let interval=p.effective_interval_secs();
-                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|clock.now_ms()+(interval as i64*1000)-(elapsed(t).as_millis() as i64))}else{None}}));
-                if reason.is_some() {
-                    break;
-                }
-                if keeper.due_with(&p, false, registry.keeper_quota(&b.request), elapsed) {
+                if keeper.due_with(&p, false, registry.keeper_quota(&request), elapsed) {
                     let started = harness_runtime::clock_util::now(clock.as_ref());
-                    let r = registry
-                        .keeper_probe(b.request.clone(), CancellationToken::new())
-                        .await;
-                    keeper.probe_finished(started, r.as_ref().is_ok_and(|p| p.hit.unwrap_or(true)));
+                    let claude = registry.get_provider(request.provider_id.as_str()).is_some_and(|e| e.kind.starts_with("claude"));
+                    let result = registry.keeper_probe(request.clone(), CancellationToken::new()).await;
+                    keeper.apply_probe(started, &result, claude);
+                    if let Some(saved) = keeper.snapshot(clock.as_ref()) { registry.save_keeper(&request, saved, false); }
                 }
                 drop(registry);
                 harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
             }
             if let Some(r) = weak.upgrade() {
-                r.agy_mcp().unregister_session(&id);
-                if let Some(b) = r.claude_bridge() {
-                    b.close_session(&id);
-                }
-                if let Some(b) = r.agy_bridge() {
-                    b.close_session(&id);
+                // A real resumed run owns its newly registered bridge; never close it here.
+                if !r.cache_keepalive.active_subagents.lock().expect("active subagents").contains(&id) {
+                    r.agy_mcp().unregister_session(&id);
+                    if let Some(b) = r.claude_bridge() { b.close_session(&id); }
+                    if let Some(b) = r.agy_bridge() { b.close_session(&id); }
                 }
                 r.cache_keepalive.native.lock().expect("native").remove(&id);
                 r.cache_keepalive.parents.lock().expect("cache parents").remove(&id);
-                r.cache_keepalive
-                    .child_parents
-                    .lock()
-                    .expect("parents")
-                    .remove(&id);
-                r.cache_keepalive
-                    .child_tasks
-                    .lock()
-                    .expect("tasks")
-                    .remove(&id);
+                r.cache_keepalive.child_tasks.lock().expect("tasks").remove(&id);
             }
         });
-        self.cache_keepalive
-            .child_tasks
-            .lock()
-            .expect("child tasks")
-            .insert(task_id, h);
+        self.cache_keepalive.child_tasks.lock().expect("child tasks").insert(task_id, h);
         let _ = go.send(());
-        true
     }
     pub fn cache_keepalive_get(&self) -> Value {
         json!({"config":self.cache_keepalive.settings.lock().expect("cache settings").clone()})
@@ -529,6 +631,10 @@ impl ProviderRegistry {
             .get(req.session_id.as_str())
             .cloned();
         let claude = self.claude_bridge();
+        let durable = if kind.starts_with("claude") {
+            self.store().and_then(|s| load_durable(&s, req.session_id.as_str()))
+        } else { None };
+        let wall_now = self.clock.now_ms();
 
         let dispatcher = self.dispatcher.clone();
         Box::pin(async move {
@@ -553,12 +659,25 @@ impl ProviderRegistry {
                 }
                 if kind.starts_with("claude") {
                     output_limit = Some(4);
-                    let (u, c, cap) = claude
-                        .ok_or_else(|| ProviderError::Protocol {
-                            message: "Claude bridge unavailable".into(),
-                        })?
-                        .cache_keepalive(req.session_id.as_str())
-                        .await?;
+                    let claude = claude.ok_or_else(|| ProviderError::Protocol { message: "Claude bridge unavailable".into() })?;
+                    let (u, c, cap) = if let Some((record, session)) = durable {
+                        let mismatch = || ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() };
+                        let session = session.ok_or_else(mismatch)?;
+                        let age = wall_now.saturating_sub(record.keeper.started_ms);
+                        if !session.idle || session.guard != record.guard || session.native_id.as_deref() != Some(record.native.native_id.as_str())
+                            || record.backend != kind
+                            || record.provider != req.provider_id.as_str() || record.model != req.model_id
+                            || p.ttl_secs != record.ttl_secs || age < 0 || age as u64 >= p.ttl_secs.saturating_mul(1000) {
+                            return Err(mismatch());
+                        }
+                        let cwd = std::fs::canonicalize(&session.cwd).unwrap_or(session.cwd);
+                        let remaining = Duration::from_millis(p.ttl_secs.saturating_mul(1000).saturating_sub(age as u64));
+                        claude.restored_cache_keepalive(req.session_id.as_str(), cwd, record.native, remaining, cancel.clone()).await?
+                    } else if req.step_id.as_str().ends_with(":restored-claude") {
+                        return Err(ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() });
+                    } else {
+                        claude.cache_keepalive(req.session_id.as_str()).await?
+                    };
                     usage = Some(u);
                     cost = c;
                     output_limit = cap;

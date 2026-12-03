@@ -7,6 +7,7 @@ import { validPrompt } from './user-content.mjs';
 import { usageWindows, rateLimitWindow, mergeWindows } from './quota.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { cacheOptionFingerprint, mcpScriptDigest, nativeCachePrefix, openCacheCatalog, recoverCatalog, recoverSystem, systemDigest } from './cache-baseline.mjs';
 import {
   AsyncInputQueue,
   PendingRequestTracker,
@@ -552,6 +553,7 @@ export class ClaudeBridgeSession {
   #emitEvent;
   #sdkQuery;
   #lastSdkOptions = null;
+  #restoredCache = null;
   #lastSdkCost = 0;
   #lastSdkModelUsage = {};
   #probePromise = null;
@@ -791,17 +793,66 @@ export class ClaudeBridgeSession {
     }
   }
 
+  async cacheBaseline({ transcript_path } = {}) {
+    const options = this.#lastSdkOptions;
+    if (this.channel === INTERACTIVE || !options || this.state !== SessionState.IDLE ||
+        !this.lastTurnSummary?.cache_baseline_available || !this.sessionId) return null;
+    const { shape, fingerprint } = await nativeCachePrefix(transcript_path, this.sessionId, options.model);
+    const system_digest = systemDigest(options.systemPrompt);
+    recoverSystem(shape, system_digest);
+    const servers = Object.entries(options.mcpServers).map(([name, cfg]) => ({ name, always_load: cfg.alwaysLoad === true }));
+    recoverCatalog(shape, servers);
+    const scripts = Object.values(options.mcpServers).map(cfg => cfg.args?.length === 1 && cfg.args[0]);
+    if (scripts.some(script => !script || script !== scripts[0])) throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Unknown MCP shim configuration');
+    const mcp_digest = scripts.length ? mcpScriptDigest(scripts[0]) : null;
+    const ttl = options.env.CLAUDE_CODE_PROMPT_CACHE_TTL;
+    return { model: options.model, effort: options.effort, max_thinking_tokens: options.maxThinkingTokens,
+      ttl: ttl === '1h' || ttl === '5m' ? ttl : null, servers, mcp_digest, system_digest, transcript_digest: fingerprint,
+      options_digest: cacheOptionFingerprint(options, this.channel, this.selfcheck) };
+  }
+
+  async restoreCacheBaseline({ transcript_path, recipe, mcp_script }) {
+    if (this.channel === INTERACTIVE || this.state !== SessionState.IDLE || !this.sessionId || this.lastTurnSummary) {
+      throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Cannot restore a cache baseline into an active bridge');
+    }
+    const { shape, fingerprint } = await nativeCachePrefix(transcript_path, this.sessionId, recipe.model);
+    const systemPrompt = recoverSystem(shape, recipe.system_digest);
+    const tools = recoverCatalog(shape, recipe.servers);
+    const allowedTools = [...LEAN_SDK_BASELINE.allowedTools, ...recipe.servers.filter(s => s.name !== 'harness').map(s => 'mcp__' + s.name + '__*')];
+    const options = buildSdkOptions({ cwd: this.cwd, model: recipe.model, systemPrompt, allowedTools,
+      effort: recipe.effort, maxThinkingTokens: recipe.max_thinking_tokens, channel: this.channel,
+      pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
+      env: { ...this.env, ...(recipe.ttl && { CLAUDE_CODE_PROMPT_CACHE_TTL: recipe.ttl }) } });
+    if (fingerprint !== recipe.transcript_digest) {
+      throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude native transcript changed');
+    }
+    if (recipe.servers.length && mcpScriptDigest(mcp_script) !== recipe.mcp_digest) {
+      throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude MCP shim changed');
+    }
+    if (cacheOptionFingerprint(options, this.channel, this.selfcheck) !== recipe.options_digest) {
+      throw new BridgeError('KEEPALIVE_PREFIX_CHANGED', 'Claude SDK configuration changed');
+    }
+    this.#lastSdkOptions = options;
+    this.#restoredCache = { tools, servers: recipe.servers, script: mcp_script };
+    return { restored: true };
+  }
+
   async cacheKeepalive({ timeout_ms = 60000 } = {}) {
     if (this.channel === INTERACTIVE) throw new BridgeError('PTY_KEEPALIVE_UNAVAILABLE', 'Interactive Claude CLI has no verified ephemeral fork; keepalive is unavailable');
     if (this.#probePromise) throw new BridgeError('KEEPALIVE_BUSY', 'A keepalive is already running');
-    if (this.state !== SessionState.IDLE || this.#activeReader || this.#quotaDrains.size || !this.#lastSdkOptions || !this.sessionId) {
+    if (this.state !== SessionState.IDLE || this.#activeReader || this.#quotaDrains.size || !this.#lastSdkOptions || !this.sessionId ||
+        (!this.#restoredCache && !this.lastTurnSummary?.cache_baseline_available)) {
       throw new BridgeError('KEEPALIVE_NO_BASELINE', 'An idle completed SDK turn is required');
     }
     const run = async () => {
       const queryFn = this.#sdkQuery || (await this.#sdkQueryLoader());
       const abortController = new AbortController();
       // No new configuration path: same real-turn options; only isolation and lifecycle differ.
+      const catalog = this.#restoredCache && await openCacheCatalog(this.#restoredCache.tools,
+        this.#restoredCache.servers, this.#restoredCache.script);
       const options = { ...this.#lastSdkOptions, resume: this.sessionId,
+        resumeSessionAt: undefined, resumeDropsTurn: undefined,
+        ...(catalog && { mcpServers: catalog.mcpServers }),
         forkSession: true, persistSession: false, abortController,
         env: { ...this.#lastSdkOptions.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(Math.max(4, (this.#lastSdkOptions.maxThinkingTokens ?? 0) + 1)) } };
       const timer = setTimeout(() => abortController.abort(), Math.min(120000, Math.max(1000, timeout_ms)));
@@ -813,7 +864,7 @@ export class ClaudeBridgeSession {
         try {
           for await (const msg of q) {
             if (msg?.type === 'assistant' && msg.message?.usage) usage = msg.message.usage;
-            if (msg?.type === 'result') { result = msg; cost = typeof msg.total_cost_usd === 'number' ? Math.max(0, msg.total_cost_usd - this.#lastSdkCost) : null; usage = msg.usage ?? usage; }
+            if (msg?.type === 'result') { result = msg; cost = !this.#restoredCache && typeof msg.total_cost_usd === 'number' ? Math.max(0, msg.total_cost_usd - this.#lastSdkCost) : null; usage = msg.usage ?? usage; }
           }
         } catch (err) {
           // SDK turns max_tokens termination into an exception at a one-token cap.
@@ -830,7 +881,7 @@ export class ClaudeBridgeSession {
         }
         return { usage, cost_usd: cost, model_usage: modelUsage, output_truncated: truncated,
           max_output_tokens: Number(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS) };
-      } finally { clearTimeout(timer); q?.close?.(); }
+      } finally { clearTimeout(timer); try { q?.close?.(); } finally { catalog?.close(); } }
     };
     this.#probePromise = run();
     try { return await this.#probePromise; } finally { this.#probePromise = null; }
@@ -914,6 +965,8 @@ export class ClaudeBridgeSession {
     }
 
     const transport = params.transport || this.preferredTransport;
+    this.#lastSdkOptions = null;
+    this.#restoredCache = null;
     if (params.context_handoff?.after_turn && transport !== 'sdk') {
       throw new BridgeError('AUTO_HANDOFF_UNAVAILABLE', 'Automatic context handoff requires Claude SDK; the old window was not resumed.');
     }
@@ -1735,6 +1788,8 @@ export class ClaudeBridgeSession {
       system_fingerprint: turn?.systemFingerprint,
       session_id: this.sessionId,
       is_error: Boolean(turn?.resultEvent?.is_error),
+      ...(this.channel !== INTERACTIVE && this.#lastSdkOptions && turn?.resultEvent &&
+        !turn.resultEvent.is_error && !turn.interrupted ? { cache_baseline_available: true } : {}),
       ...(turn?.resultEvent?.harness_batch_boundary_end ? { batch_boundary_end: true } : {}),
       ...(this.channel === INTERACTIVE && turn?.interrupted ? { interrupted:true } : {}),
       result_text: turn?.resultEvent?.result ?? null,

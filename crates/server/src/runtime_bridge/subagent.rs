@@ -1536,7 +1536,9 @@ output,
             options.effort_levels = registry.capability_table().resolve(&provider_id, &entry.kind, &model_id)
                 .map(|cap| cap.supported_thinking_levels.clone());
             options.enable_thinking_tail_strip = Some(false);
-            let ttl=registry.keeper_policy(&registry.cache_keepalive.children.lock().expect("children")[&child_id].request).ttl_secs;
+            let policy=registry.keeper_policy(&registry.cache_keepalive.children.lock().expect("children")[&child_id].request);
+            options.capture_cache_baseline=policy.enabled && policy.blocked_reason.is_none();
+            let ttl=policy.ttl_secs;
             options.cache_ttl_secs=if matches!(ttl,300|3600){Some(ttl)}else{None};
             // fork 时桥侧开关按父会话取值，只读/禁递归由回环执行层拦截。
             // Fork keeps parent-shaped bridge flags; readonly and recursion limits are enforced by the loopback.
