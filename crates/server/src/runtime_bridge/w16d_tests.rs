@@ -592,3 +592,51 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_notification_turn_keeps_the_in_turn_window_controller() {
+    use super::w11_review_tests::{Fixture, command};
+    use harness_tools::{JobKind, JobState};
+    let f = Fixture::new();
+    let script = f._dir.path().join("notified-window-fixture.mjs");
+    std::fs::write(&script, r#"
+import readline from 'node:readline';
+const emit = x => console.log(JSON.stringify(x));
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+    emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});
+    return;
+  }
+  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
+  if (r.op !== 'send_turn') return;
+  const text = p.context_handoff ? 'window armed' : 'window missing';
+  emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'native',uuid:'anchor',message:{content:[{type:'text',text}]}}});
+  emit({type:'event',event:'stream_message',data:{type:'result',session_id:'native',is_error:false,result:text}});
+  emit({type:'event',event:'turn_completed',data:{session_id:'native',is_error:false}});
+  emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+});
+"#).unwrap();
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+    }));
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec!["one".into()], has_key: true, provider: None,
+    });
+    let sid = f.service.session_create(&f.admin, command("notified-window-session", json!({
+        "workspace_id":"isolated", "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.service.ensure_session(&sid).unwrap();
+    let jobs = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.gateway.lock().unwrap().jobs().clone();
+    let job = jobs.register_job(JobKind::Exec, "notice", CancelToken::default());
+    jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while f.events(&sid, "run.finished").is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+    }).await.unwrap();
+    let finalized = f.events(&sid, "message.finalized");
+    assert!(finalized.iter().any(|e| e["text"] == "window armed"), "{finalized:?}");
+    bridge.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
+}

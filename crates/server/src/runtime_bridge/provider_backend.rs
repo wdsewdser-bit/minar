@@ -671,10 +671,13 @@ impl ProviderRegistry {
                     capability: "claude_bridge".to_owned(),
                 })?;
                 let interactive = claude.channel() == harness_providers::ClaudeChannel::InteractiveCli;
-                let user_turn = request.messages.iter().rev().find(|message| {
+                let origin = request.messages.iter().rev().find(|message| {
                     matches!(message.source, Provenance::User { .. })
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
-                }).is_some_and(|message| matches!(message.source, Provenance::User { .. }));
+                });
+                let user_turn = origin.is_some_and(|message| matches!(message.source, Provenance::User { .. }));
+                // 通知唤醒的回合同样会跑很久，一样要有回合内换窗 / Notification wakes run long too and need the window controller.
+                let agent_turn = origin.is_some();
                 if let Some(store) = resume_store.as_ref().filter(|_| user_turn) {
                     turn_quota::on_claude_route(&dispatcher, store, &session_id, &run_id_ev, &claude);
                 }
@@ -693,7 +696,7 @@ impl ProviderRegistry {
                     serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
                 }).transpose()?;
                 let mut window_catalog = None;
-                let window = if !interactive && features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && (user_turn || auto_handoff.is_some()) {
+                let window = if !interactive && features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && (agent_turn || auto_handoff.is_some()) {
                     agy_mcp.pin_claude_window(&session_id, &catalog).map(|id| {
                         window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
