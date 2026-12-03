@@ -13,7 +13,8 @@ use crossterm::{
 use futures_util::StreamExt;
 use model::{Choice, PendingStop, State};
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+const EXIT_CONFIRM_WINDOW: Duration = Duration::from_secs(2);
 /// Transport/controller shared by the real terminal and TestBackend integration tests.
 pub struct Driver {
     rpc: Rpc,
@@ -22,7 +23,8 @@ pub struct Driver {
     subscribed: Vec<String>,
     dirty: bool,
     cwd: PathBuf,
-    interrupted: bool,
+    exit_armed: Option<(Option<String>, Instant)>,
+    exiting_by_interrupt: bool,
     pending_stop: PendingStop,
 }
 #[derive(Debug, PartialEq)]
@@ -74,7 +76,8 @@ impl Driver {
             subscribed: vec![],
             dirty: false,
             cwd: cwd.unwrap_or(std::env::current_dir()?),
-            interrupted: false,
+            exit_armed: None,
+            exiting_by_interrupt: false,
             pending_stop: PendingStop::default(),
         };
         driver.refresh().await?;
@@ -116,8 +119,8 @@ impl Driver {
             )
             .await?;
         let id = string(&result, "session_id");
-        self.state.selected = Some(id.clone());
-        self.state.scroll = 0;
+        self.state.switch_selected(Some(id.clone()));
+        self.exit_armed = None;
         self.refresh().await?;
         Ok(id)
     }
@@ -125,17 +128,42 @@ impl Driver {
         if text.trim().is_empty() {
             return Ok(());
         }
-        if self.state.selected.is_none() {
+        let auto_created = self.state.selected.is_none();
+        if auto_created {
             self.new_session().await?;
         }
         let id = self.state.selected.clone().unwrap();
-        let summary = self
+        let summary = match self
             .rpc
             .call("session.get", json!({"session_id":id}))
-            .await?;
-        let result=self.rpc.mutate("turn.send",json!({"session_id":id,"expected_seq":summary["view_revision"],"delivery":"queue","content":[{"type":"text","text":text}]})).await?;
+            .await
+        {
+            Ok(summary) => summary,
+            Err(err) => {
+                if auto_created {
+                    self.state.input = text.to_owned();
+                }
+                return Err(err);
+            }
+        };
+        let result = match self
+            .rpc
+            .mutate(
+                "turn.send",
+                json!({"session_id":id,"expected_seq":summary["view_revision"],"delivery":"queue","content":[{"type":"text","text":text}]}),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if auto_created {
+                    self.state.input = text.to_owned();
+                }
+                return Err(err);
+            }
+        };
         self.pending_stop.sent(&id, &string(&result, "input_id"));
-        self.interrupted = false;
+        self.exit_armed = None;
         self.state.scroll = 0;
         self.state.notice = "Sent / queued (Ctrl+C interrupts selected turn)".into();
         Ok(())
@@ -175,10 +203,18 @@ impl Driver {
         Ok(())
     }
     async fn interrupt(&mut self) -> Result<bool> {
-        if self.interrupted {
-            return Ok(true);
+        self.interrupt_at(Instant::now()).await
+    }
+    async fn interrupt_at(&mut self, now: Instant) -> Result<bool> {
+        if let Some((armed_session, at)) = self.exit_armed.as_ref() {
+            if armed_session == &self.state.selected
+                && now.duration_since(*at) <= EXIT_CONFIRM_WINDOW
+            {
+                self.exiting_by_interrupt = true;
+                return Ok(true);
+            }
         }
-        self.interrupted = true;
+        self.exit_armed = Some((self.state.selected.clone(), now));
         if let Some(run) = self.state.current().and_then(|s| s.run.clone()) {
             let id = self.state.selected.clone().unwrap();
             self.pending_stop.forget(&id); // Interrupt the current run, not later queued prompts.
@@ -196,12 +232,23 @@ impl Driver {
     /// A full-text read that fails leaves the preview in place: one unreadable message must
     /// not keep the events after it off the screen.
     async fn hydrate(&mut self, event: &mut Value) {
+        let sid = string(event, "stream_id");
         if event["data"]["content_deferred"] == true {
-            let sid = string(event, "stream_id");
             match full_message(&mut self.rpc, &sid, &event["data"]).await {
                 Ok(text) => event["data"]["text"] = json!(text),
                 Err(error) => {
                     self.state.notice = format!("Showing a preview; the full message could not be read: {error}")
+                }
+            }
+        }
+        if event["data"]["reasoning_deferred"] == true {
+            match full_reasoning(&mut self.rpc, &sid, &event["data"]).await {
+                Ok(reasoning) => {
+                    event["data"]["reasoning"] = json!(reasoning);
+                    event["data"]["reasoning_deferred"] = json!(false);
+                }
+                Err(error) => {
+                    self.state.notice = format!("Showing a preview; the full thinking could not be read: {error}")
                 }
             }
         }
@@ -369,8 +416,14 @@ impl Driver {
             KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.new_session().await?;
             }
-            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.state.select(-1),
-            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.state.select(1),
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.state.select(-1);
+                self.exit_armed = None;
+            }
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
+                self.state.select(1);
+                self.exit_armed = None;
+            }
             KeyCode::F(1) => {
                 self.state.settings = None;
                 self.state.help_open = !self.state.help_open;
@@ -394,7 +447,7 @@ impl Driver {
             KeyCode::Enter => {
                 let text = self.state.input.clone();
                 self.send(&text).await?;
-                self.state.input.clear();
+                self.state.clear_input();
             }
             KeyCode::Backspace => {
                 self.state.input.pop();
@@ -459,7 +512,7 @@ pub(super) async fn terminal(
                 match incoming{Some(value)=>if let Err(error)=driver.apply(value).await{driver.state.notice=error.to_string();},None=>{driver.state.connected=false;driver.state.notice="Connection lost; Ctrl+Q exits; reopen to restore".into();}}
             }
             event=events.next()=>match event{
-                Some(Ok(Event::Key(key)))=>match driver.handle_key(key).await{Ok(true)=>return Ok(if driver.interrupted{130}else{0}),Ok(false)=>{},Err(error)=>driver.state.notice=error.to_string()},
+                Some(Ok(Event::Key(key)))=>match driver.handle_key(key).await{Ok(true)=>return Ok(if driver.exiting_by_interrupt{130}else{0}),Ok(false)=>{},Err(error)=>driver.state.notice=error.to_string()},
                 Some(Ok(Event::Resize(_,_)))=>{},
                 Some(Ok(Event::Paste(text)))=>driver.state.input.push_str(&text),
                 Some(Err(error))=>return Err(error.into()),None=>return Ok(0),_=>{}

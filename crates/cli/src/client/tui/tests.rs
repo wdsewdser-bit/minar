@@ -214,3 +214,366 @@ fn approval_takes_keys_only_after_tab_focuses_it() {
     assert_eq!(approval_key(&mut state, KeyCode::Char('1')), ApprovalKey::Pass);
     assert!(!state.approval_focused());
 }
+
+#[derive(Default)]
+struct MockRpcState {
+    sent_turns: Vec<(String, String)>,
+    interrupts: Vec<(String, String)>,
+    content_calls: Vec<Value>,
+    fail_turn_send: bool,
+    fail_reasoning_content: bool,
+    next_session_num: usize,
+    sessions: Vec<String>,
+}
+
+async fn spawn_mock_rpc(
+    initial_sessions: Vec<String>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<MockRpcState>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(MockRpcState {
+        sessions: initial_sessions,
+        ..Default::default()
+    }));
+    let server_state = shared.clone();
+
+    let handle = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let ws = tokio_tungstenite::accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+            resp.headers_mut()
+                .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+            Ok(resp)
+        })
+        .await
+        .unwrap();
+        let (mut sink, mut rx) = ws.split();
+        while let Some(Ok(Message::Text(raw))) = rx.next().await {
+            let req: Value = serde_json::from_str(&raw).unwrap();
+            let id = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("");
+            let params = &req["params"];
+            let reply = match method {
+                "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":1,"log_epoch":"epoch-1"}}),
+                "session.list" => {
+                    let items: Vec<Value> = server_state
+                        .lock()
+                        .unwrap()
+                        .sessions
+                        .iter()
+                        .map(|sid| json!({"session_id":sid,"title":sid,"model":"mock","baseline_tier":"med"}))
+                        .collect();
+                    json!({"jsonrpc":"2.0","id":id,"result":{"items":items}})
+                }
+                "event.subscribe" => {
+                    sink.send(Message::Text(
+                        json!({"jsonrpc":"2.0","id":id,"result":{}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    sink.send(Message::Text(
+                        json!({"jsonrpc":"2.0","method":"subscription.synced","params":{}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    continue;
+                }
+                "session.create" => {
+                    let mut st = server_state.lock().unwrap();
+                    st.next_session_num += 1;
+                    let sid = format!("new-{}", st.next_session_num);
+                    st.sessions.push(sid.clone());
+                    json!({"jsonrpc":"2.0","id":id,"result":{"session_id":sid}})
+                }
+                "session.get" => {
+                    json!({"jsonrpc":"2.0","id":id,"result":{"session_id":params["session_id"],"view_revision":1}})
+                }
+                "turn.send" => {
+                    let mut st = server_state.lock().unwrap();
+                    if st.fail_turn_send {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"send failed"}})
+                    } else {
+                        let sid = params["session_id"].as_str().unwrap_or("").to_owned();
+                        let text = params["content"][0]["text"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        st.sent_turns.push((sid, text));
+                        json!({"jsonrpc":"2.0","id":id,"result":{"input_id":"in-1"}})
+                    }
+                }
+                "turn.interrupt" => {
+                    let mut st = server_state.lock().unwrap();
+                    let sid = params["session_id"].as_str().unwrap_or("").to_owned();
+                    let run = params["run_id"].as_str().unwrap_or("").to_owned();
+                    st.interrupts.push((sid, run));
+                    json!({"jsonrpc":"2.0","id":id,"result":{}})
+                }
+                "message.content" => {
+                    let mut st = server_state.lock().unwrap();
+                    st.content_calls.push(params.clone());
+                    if st.fail_reasoning_content && params["field"] == "reasoning" {
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"read failed"}})
+                    } else if params["field"] == "reasoning" {
+                        let offset = params["offset"].as_u64().unwrap_or(0);
+                        if offset == 0 {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"text":"第一段思考
+","next_offset":1}})
+                        } else {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"text":"第二段完整思考","next_offset":null}})
+                        }
+                    } else {
+                        json!({"jsonrpc":"2.0","id":id,"result":{"text":"full text","next_offset":null}})
+                    }
+                }
+                _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+            };
+            sink.send(Message::Text(reply.to_string().into()))
+                .await
+                .unwrap();
+        }
+    });
+    (format!("http://{addr}"), shared, handle)
+}
+
+#[tokio::test]
+async fn draft_is_isolated_per_session_across_switches_new_and_send_failure() {
+    let (url, shared, server) = spawn_mock_rpc(vec!["a".into(), "b".into()]).await;
+    let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("a"));
+
+    // Type draft in A, switch to B with Alt+Down, press Enter -> must NOT send A's draft to B.
+    for ch in "draft A".chars() {
+        driver
+            .handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+            .await
+            .unwrap();
+    }
+    assert_eq!(driver.state.input, "draft A");
+
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("b"));
+    assert_eq!(driver.state.input, "");
+
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert!(shared.lock().unwrap().sent_turns.is_empty());
+
+    // Type draft in B, switch back to A -> A's draft is restored and sent to A.
+    for ch in "draft B".chars() {
+        driver
+            .handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+            .await
+            .unwrap();
+    }
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("a"));
+    assert_eq!(driver.state.input, "draft A");
+
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.input, "");
+    assert_eq!(
+        shared.lock().unwrap().sent_turns,
+        vec![("a".to_owned(), "draft A".to_owned())]
+    );
+
+    // Switch back to B -> B's draft is intact; if send fails, draft remains in B.
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.input, "draft B");
+    shared.lock().unwrap().fail_turn_send = true;
+    assert!(driver
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .is_err());
+    assert_eq!(driver.state.input, "draft B");
+
+    // Ctrl+N creates a new session with empty input while keeping B's draft.
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("new-1"));
+    assert_eq!(driver.state.input, "");
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("b"));
+    assert_eq!(driver.state.input, "draft B");
+
+    drop(driver);
+    server.abort();
+}
+
+#[tokio::test]
+async fn ctrl_c_exit_confirmation_is_session_scoped_and_time_windowed() {
+    let (url, shared, server) = spawn_mock_rpc(vec!["a".into(), "b".into()]).await;
+    let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+
+    // Both A and B have active runs.
+    driver.state.event(&json!({
+        "event_id": "e1", "stream_id": "a", "type": "run.started",
+        "data": {"run_id": "run-a", "model": "mock", "thinking": "high", "tier": "med"}
+    }));
+    driver.state.event(&json!({
+        "event_id": "e2", "stream_id": "b", "type": "run.started",
+        "data": {"run_id": "run-b", "model": "mock", "thinking": "high", "tier": "med"}
+    }));
+
+    let t0 = Instant::now();
+    // Ctrl+C on A stops run-a, does not exit.
+    assert!(!driver.interrupt_at(t0).await.unwrap());
+    assert_eq!(
+        shared.lock().unwrap().interrupts,
+        vec![("a".to_owned(), "run-a".to_owned())]
+    );
+
+    // Even after A finishes and switching to B after 1.5s, first Ctrl+C on B must stop B, not exit.
+    driver.state.event(&json!({
+        "event_id": "e3", "stream_id": "a", "type": "run.finished",
+        "data": {"run_id": "run-a", "status": "cancelled"}
+    }));
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("b"));
+    let t1 = t0 + Duration::from_millis(1500);
+    assert!(!driver.interrupt_at(t1).await.unwrap());
+    assert_eq!(
+        shared.lock().unwrap().interrupts,
+        vec![
+            ("a".to_owned(), "run-a".to_owned()),
+            ("b".to_owned(), "run-b".to_owned()),
+        ]
+    );
+
+    // Waiting beyond the confirmation window expires the exit arm.
+    let t2 = t1 + Duration::from_secs(3);
+    assert!(!driver.interrupt_at(t2).await.unwrap());
+
+    // Pressing Ctrl+C again within the window in the same session exits with 130.
+    let t3 = t2 + Duration::from_millis(500);
+    assert!(driver.interrupt_at(t3).await.unwrap());
+    assert!(driver.exiting_by_interrupt);
+
+    // Also verify idle session semantics: first Ctrl+C warns, second within window exits.
+    driver.exiting_by_interrupt = false;
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("a"));
+    assert!(!driver.interrupt_at(t3).await.unwrap());
+    assert!(driver.state.notice.contains("Nothing is running here"));
+    assert!(driver.interrupt_at(t3 + Duration::from_millis(300)).await.unwrap());
+    assert!(driver.exiting_by_interrupt);
+
+    drop(driver);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reasoning_deferred_hydrates_full_text_and_falls_back_to_preview_notice() {
+    let (url, shared, server) = spawn_mock_rpc(vec!["a".into()]).await;
+    let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+
+    // 1. Successful hydration fetches paginated field="reasoning".
+    let mut ev1 = json!({
+        "event_id": "fin-1",
+        "stream_id": "a",
+        "type": "message.finalized",
+        "data": {
+            "message_id": "m1",
+            "role": "assistant",
+            "text": "最终回答",
+            "reasoning": "截断预览...",
+            "reasoning_deferred": true
+        }
+    });
+    driver.hydrate(&mut ev1).await;
+    driver.state.event(&ev1);
+    let row1 = driver
+        .state
+        .sessions
+        .get("a")
+        .unwrap()
+        .rows
+        .iter()
+        .find(|r| r.id == "m1")
+        .unwrap();
+    assert_eq!(row1.reasoning, "第一段思考
+第二段完整思考");
+    let calls = shared.lock().unwrap().content_calls.clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["field"], "reasoning");
+    assert_eq!(calls[0]["offset"], 0);
+    assert_eq!(calls[1]["offset"], 1);
+
+    // 2. Failed hydration keeps preview and appends truncation notice line.
+    shared.lock().unwrap().fail_reasoning_content = true;
+    let mut ev2 = json!({
+        "event_id": "fin-2",
+        "stream_id": "a",
+        "type": "message.finalized",
+        "data": {
+            "message_id": "m2",
+            "role": "assistant",
+            "text": "最终回答2",
+            "reasoning": "思考开头预览",
+            "reasoning_deferred": true
+        }
+    });
+    driver.hydrate(&mut ev2).await;
+    driver.state.event(&ev2);
+    let row2 = driver
+        .state
+        .sessions
+        .get("a")
+        .unwrap()
+        .rows
+        .iter()
+        .find(|r| r.id == "m2")
+        .unwrap();
+    assert_eq!(
+        row2.reasoning,
+        "思考开头预览
+（思考内容过长，仅显示开头）"
+    );
+
+    drop(driver);
+    server.abort();
+}

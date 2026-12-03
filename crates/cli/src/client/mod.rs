@@ -527,6 +527,10 @@ async fn full_message(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> 
     read_full_message(rpc, sid, data, None).await
 }
 
+async fn full_reasoning(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> {
+    read_message_field(rpc, sid, data, None, Some("reasoning")).await
+}
+
 async fn read_full_message(
     rpc: &mut Rpc,
     sid: &str,
@@ -536,10 +540,23 @@ async fn read_full_message(
     if data["content_deferred"] != true {
         return Ok(string(data, "text"));
     }
+    read_message_field(rpc, sid, data, endpoint, None).await
+}
+
+async fn read_message_field(
+    rpc: &mut Rpc,
+    sid: &str,
+    data: &Value,
+    endpoint: Option<&RunEndpoint<'_>>,
+    field: Option<&str>,
+) -> Result<String> {
     let mut text = String::new();
     let mut offset = 0;
     loop {
-        let params = json!({"session_id":sid,"message_id":data["message_id"],"offset":offset,"limit":32768});
+        let mut params = json!({"session_id":sid,"message_id":data["message_id"],"offset":offset,"limit":32768});
+        if let Some(field) = field {
+            params["field"] = json!(field);
+        }
         let page = match endpoint {
             Some(endpoint) => endpoint.call(rpc, "message.content", params).await?,
             None => rpc.call("message.content", params).await?,

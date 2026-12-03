@@ -28,6 +28,7 @@ pub struct State {
     pub order: Vec<String>,
     pub selected: Option<String>,
     pub input: String,
+    pub drafts: BTreeMap<String, String>,
     pub notice: String,
     pub connected: bool,
     pub show_thinking: bool,
@@ -158,7 +159,8 @@ impl State {
             .as_ref()
             .is_none_or(|id| !self.order.contains(id))
         {
-            self.selected = self.order.first().cloned();
+            let next = self.order.first().cloned();
+            self.switch_selected(next);
         }
     }
     pub fn event(&mut self, event: &Value) {
@@ -211,11 +213,18 @@ impl State {
                 );
             }
             "message.finalized" if d["role"] == "assistant" => {
+                let mut reasoning = s(d, "reasoning");
+                if d["reasoning_deferred"] == true {
+                    if !reasoning.is_empty() {
+                        reasoning.push('\n');
+                    }
+                    reasoning.push_str("（思考内容过长，仅显示开头）");
+                }
                 assistant(
                     session,
                     &s(d, "message_id"),
                     &s(d, "text"),
-                    &s(d, "reasoning"),
+                    &reasoning,
                     true,
                 );
             }
@@ -274,6 +283,31 @@ impl State {
         }
         assistant(session, id, text, reasoning, false);
     }
+    pub fn switch_selected(&mut self, next: Option<String>) {
+        if self.selected == next {
+            return;
+        }
+        if let Some(prev) = self.selected.as_ref() {
+            if self.input.is_empty() {
+                self.drafts.remove(prev);
+            } else {
+                self.drafts.insert(prev.clone(), std::mem::take(&mut self.input));
+            }
+        }
+        self.input = next
+            .as_ref()
+            .and_then(|id| self.drafts.get(id))
+            .cloned()
+            .unwrap_or_default();
+        self.selected = next;
+        self.scroll = 0;
+    }
+    pub fn clear_input(&mut self) {
+        self.input.clear();
+        if let Some(id) = &self.selected {
+            self.drafts.remove(id);
+        }
+    }
     pub fn select(&mut self, offset: isize) {
         if self.order.is_empty() {
             return;
@@ -283,11 +317,10 @@ impl State {
             .iter()
             .position(|id| Some(id) == self.selected.as_ref())
             .unwrap_or(0);
-        self.selected = Some(
-            self.order[(current as isize + offset).rem_euclid(self.order.len() as isize) as usize]
-                .clone(),
-        );
-        self.scroll = 0;
+        let next = self.order
+            [(current as isize + offset).rem_euclid(self.order.len() as isize) as usize]
+            .clone();
+        self.switch_selected(Some(next));
     }
 }
 fn assistant(session: &mut Session, id: &str, text: &str, reasoning: &str, finalized: bool) {

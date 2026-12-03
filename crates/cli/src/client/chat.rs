@@ -99,7 +99,8 @@ impl View {
         Ok(())
     }
     fn thinking(&mut self, id: &str, data: &Value) {
-        if data["reasoning"].as_str().is_some_and(|s| !s.is_empty())
+        if (data["reasoning"].as_str().is_some_and(|s| !s.is_empty())
+            || data["reasoning_deferred"] == true)
             && self.output.thinking.insert(id.to_owned())
         {
             eprintln!("[thinking]");
