@@ -634,6 +634,11 @@ pub fn subagent_tool_schema() -> Value {
                     "default": "fork",
                     "description": "fork (default) inherits parent system layers, tools, and post-seal ledger notes for prefix cache reuse; fresh uses a minimal stateless system prompt."
                 },
+                "perspective": {
+                    "type": "string",
+                    "enum": ["correctness", "boundary_concurrency", "security", "regression", "user_flow", "simplification", "doc_consistency", "adversarial"],
+                    "description": "Review lens. Appends that lens's review instructions to the end of the task and defaults context to fresh. Keep the task text identical across lenses so reviewers share a cached prefix."
+                },
                 "preset": { "type": "string" },
                 "tier": {
                     "type": "string",

@@ -132,6 +132,7 @@
             "description": "Optional short name for a new child. Defaults to a short name from the first task sentence; duplicates receive a suffix.",
             "type": "string"
           },
+          "perspective": {"type": "string", "enum": ["correctness", "boundary_concurrency", "security", "regression", "user_flow", "simplification", "doc_consistency", "adversarial"], "description": "Review lens. Appends that lens's review instructions to the end of the task and defaults context to fresh. Keep the task text identical across lenses so reviewers share a cached prefix."},
           "preset": {
             "type": "string"
           },

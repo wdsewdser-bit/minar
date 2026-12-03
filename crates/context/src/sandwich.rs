@@ -30,7 +30,7 @@ pub const CLAUDE_BRIDGE_CONTINUATION_DELTA_TOKENS: u64 = 620;
 /// 固定的 Ultra 系统提示后缀；放在稳定前缀之后，不进入锁定的窗口前缀。
 pub const ULTRA_ORCHESTRATION_RULES: &str = "Ultra 模式 · 编排规则
 1. 目标是不计成本把质量做到极致；先把任务拆成互不修改同一文件的子任务，并发派发给子代理。
-2. 每轮并行安排 5～8 个审查视角（见下方「Ultra 模式 · 审查视角库」：正确性、边界与并发、安全、回归、用户真实流程、简化、文档一致性、对抗式找茬）。派审查子代理时必须使用干净上下文（context: \"fresh\"、allow_write: false），共享任务背景与改动范围放在前面保持完全一致，视角名称与具体审查任务说明只放在任务末尾，以复用共享前缀缓存。
+2. 每轮并行安排 5～8 个审查视角（见下方「Ultra 模式 · 审查视角库」：正确性、边界与并发、安全、回归、用户真实流程、简化、文档一致性、对抗式找茬）。派审查子代理时用 subagent 的 perspective 参数指定视角（填视角 id），并使用干净上下文（context: \"fresh\"、allow_write: false）；task 只写共享的任务背景与改动范围且各视角完全一致，视角说明由系统接在任务末尾，以复用共享前缀缓存。
 3. 串行修复；也可在独立 worktree 中修复后合并，避免语义冲突。
 4. 每条审查意见必须带真实触发场景；没有触发场景的假设性加固一律驳回。
 5. 连续两轮没有新的「已复现」级问题就收尾。每轮修复后必须运行全部测试；使测试变红的修复必须回滚。
@@ -461,6 +461,15 @@ mod bridge_surface_tests {
 #[cfg(test)]
 mod ultra_perspective_tests {
     use super::*;
+
+    #[test]
+    fn subagent_schema_advertises_every_review_perspective() {
+        let schema = harness_types::features::subagent_tool_schema();
+        let listed: Vec<&str> = schema["parameters"]["properties"]["perspective"]["enum"]
+            .as_array().expect("perspective enum").iter().filter_map(|v| v.as_str()).collect();
+        let ids: Vec<&str> = ULTRA_REVIEW_PERSPECTIVES.iter().map(|p| p.id).collect();
+        assert_eq!(listed, ids);
+    }
 
     #[test]
     fn ultra_review_perspectives_are_structured_complete_and_deterministic() {
