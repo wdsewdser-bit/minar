@@ -2079,6 +2079,9 @@ pub struct ClaudeBridge {
     usage_refreshing: Arc<AtomicBool>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
+    /// 子代理单独计名额：主会话整轮都占着名额等子代理，共用会让用户新消息排队几十分钟
+    /// Subagents have their own slots: parents hold a slot while waiting, so a shared pool stalls new user turns.
+    child_concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
     closing: Mutex<tokio::task::JoinSet<()>>,
@@ -2106,6 +2109,7 @@ impl ClaudeBridge {
             usage_refreshing: Arc::new(AtomicBool::new(false)),
             capabilities: Arc::new(Mutex::new(caps)),
             concurrency: Arc::new(Semaphore::new(permits)),
+            child_concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             closing: Mutex::new(tokio::task::JoinSet::new()),
@@ -2730,7 +2734,7 @@ impl ClaudeBridge {
         let runner = Arc::clone(&self.runner);
         let env = self.build_spawn_env(baseline.channel);
         let entry = self.ensure_session_entry(session, "", "", &[]);
-        let concurrent = Arc::clone(&self.concurrency);
+        let concurrent = self.turn_slots(session);
         let active = Arc::clone(&self.active_turns);
         let session = session.to_owned();
         let expiry = tokio::time::Instant::now() + remaining;
@@ -2793,6 +2797,10 @@ impl ClaudeBridge {
         })
     }
 
+    fn turn_slots(&self, session_id: &str) -> Arc<Semaphore> {
+        Arc::clone(if session_id.contains("-subagent-") { &self.child_concurrency } else { &self.concurrency })
+    }
+
     pub fn run_turn_with_options(
         &self,
         session_id: impl Into<String>,
@@ -2813,7 +2821,7 @@ impl ClaudeBridge {
 
         let config = self.config.clone();
         let runner = Arc::clone(&self.runner);
-        let concurrency = Arc::clone(&self.concurrency);
+        let concurrency = self.turn_slots(&session_id);
         let active_turns = Arc::clone(&self.active_turns);
         let session_entry =
             self.ensure_session_entry(&session_id, &model_id, &workspace_root, &system_layers);
@@ -3669,5 +3677,19 @@ mod review_tests {
         assert!(matches!(rx.try_recv(), Ok(BridgeOutputFrame::Event(_))));
         client.clear_turn_channel(new);
         assert!(client.install_turn_channel().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod turn_slot_tests {
+    use super::*;
+
+    /// 子代理占满名额时，主会话的新回合仍能立即开始 / Busy subagents never queue a user turn.
+    #[test]
+    fn exhausted_subagent_slots_leave_main_sessions_free() {
+        let bridge = ClaudeBridge::new(ClaudeBridgeConfig { max_concurrent_turns: 1, ..Default::default() });
+        let _child = bridge.turn_slots("ses_a-subagent-1").try_acquire_owned().unwrap();
+        assert!(bridge.turn_slots("ses_b-subagent-2").try_acquire_owned().is_err());
+        assert!(bridge.turn_slots("ses_a").try_acquire_owned().is_ok());
     }
 }
