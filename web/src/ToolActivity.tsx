@@ -79,7 +79,6 @@ function subagentSummary(tool:Record<string,unknown>):string {
   if(typeof tool.tier==="string")parts.push(tool.tier);
   if(typeof tool.model==="string"&&tool.model.length>0)parts.push(tool.model);
   if(tool.automatic===true)parts.push(tool.trigger==="prefetch"||String(tool.trigger_reason??"").includes("预取")?"预取调查":"防滑坡");
-  parts.push(stateLabel(tool.state));
   return parts.join(" · ");
 }
 
@@ -97,6 +96,9 @@ export function firstLine(value:unknown):string {
   const line=String(value??"").split(/\r?\n/).map(l=>l.trim()).find(Boolean)??"";
   return line.length>90?line.slice(0,90)+"…":line;
 }
+
+const RATIONALE_PREFIX = /^\s*操作说明\s*[:：]\s*/;
+export const cleanRationale = (value: unknown): string => firstLine(value).replace(RATIONALE_PREFIX, "");
 
 const PATH_LABELS:Record<string,string>={local:"本地定位",subagent:"只读调查",pass:"未注入",skipped:"已跳过",fallback:"回退主对话"};
 const COST_SKIP_CODES=new Set(["main_not_dearer","non_positive_net","unknown_price"]);
@@ -236,15 +238,24 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   });
   const elapsed=()=>isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number")?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
   const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":toolDisplayName(String(tool().name??"工具"));
-  const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[tool().background===true&&isRunning()?"后台运行中":stateLabel(tool().state),isRunning()?firstLine(tool().command_summary):null,firstLine(tool().rationale)].filter(Boolean).join(" · ");
+  const detail=()=>{
+    if(isPrefetch()) return {state:"", label:"", rest:prefetchSummary(tool())};
+    const state=String(tool().state??"running");
+    if(isSubagent()) return {state, label:stateLabel(state), rest:subagentSummary(tool())};
+    return {state, label:tool().background===true&&isRunning()?"后台运行中":stateLabel(state),
+      rest:[isRunning()?firstLine(tool().command_summary):null,cleanRationale(tool().rationale)].filter(Boolean).join(" · ")};
+  };
+  const summaryDetail=createMemo(detail);
+  const stateChip=()=><Show when={summaryDetail().state}><span class={"st st-"+summaryDetail().state} classList={{"has-rest":!!summaryDetail().rest}}>{summaryDetail().label}</span></Show>;
+  const fullRationale=()=>String(tool().rationale??"").trim().replace(RATIONALE_PREFIX, "");
   const showTime=()=>typeof tool().duration_ms==="number" || isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number");
   const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:`${elapsed()} ms`;
   const pass=()=>isPrefetch()&&final()?.action==="pass";
   return <div class="fold-wrap">
     <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
-      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
+      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
       <Show when={isServer||toggled()||isFoldOpen(foldId())}><Show when={isPrefetch()} fallback={<div class="fold-body">
-      <Show when={!isSubagent()&&tool().rationale&&String(tool().rationale).trim()!==firstLine(tool().rationale)}><p>{String(tool().rationale)}</p></Show>
+      <Show when={!isSubagent()&&fullRationale()&&fullRationale()!==cleanRationale(tool().rationale)}><p>{fullRationale()}</p></Show>
       <Show when={openChild && childId()}>{id => <button type="button" class="btn-secondary" onClick={() => openChild?.(id())}>查看子会话</button>}</Show>
       <Show when={isSubagent()&&(tool().trigger_reason||tool().brief)}>
         <div class="subagent-section subagent-trigger">

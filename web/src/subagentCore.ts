@@ -251,13 +251,33 @@ export function carryLoadedToolContent(previous: readonly DurableEvent[], next: 
   return next.map((e) => e.type === "tool.state" && e.data?.replay_content_deferred === true ? loaded.get(e.event_id) ?? e : e);
 }
 
+export interface ChildNote {
+  seq: string;
+  content: string;
+  taskKey?: string;
+  status?: string;
+  kind?: string;
+}
+
+function childNote(event: DurableEvent): ChildNote | undefined {
+  const d = event.data;
+  if (typeof d.content !== "string" || !d.content.trim()) return;
+  return {
+    seq: event.seq ?? "0",
+    content: d.content,
+    taskKey: typeof d.task_key === "string" ? d.task_key : undefined,
+    status: typeof d.status === "string" ? d.status : undefined,
+    kind: typeof d.kind === "string" ? d.kind : undefined,
+  };
+}
+
 export interface ChildSessionViewData {
   taskText: string;
   toolEvents: DurableEvent[];
   reasoningText: string;
   reasoningDeferred?: boolean;
   assistantText: string;
-  notes: string[];
+  notes: ChildNote[];
   finished: boolean;
   terminalStatus?: string;
   terminalReason?: string;
@@ -301,7 +321,7 @@ interface ChildRoundAcc {
   finalizedAssistant: string;
   finalizedReasoning: string;
   finalizedReasoningDeferred: boolean;
-  notes: string[];
+  notes: ChildNote[];
   finished: boolean;
   terminalStatus?: string;
   terminalReason?: string;
@@ -351,7 +371,8 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
   } else if (e.type === "tool.state") {
     acc.toolEvents.push(e);
   } else if (e.type === "note.recorded") {
-    if (typeof d.content === "string" && d.content.trim()) acc.notes.push(d.content.trim());
+    const note = childNote(e);
+    if (note) acc.notes.push(note);
   } else if (e.type === "error.recorded") {
     const msg = asStr(d.message_key) ?? asStr(d.message);
     if (msg) acc.terminalReason = msg;
@@ -472,7 +493,7 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
   let finalizedAssistant = "";
   let finalizedReasoning = "";
   let finalizedReasoningDeferred = false;
-  const notes: string[] = [];
+  const notes: ChildNote[] = [];
   let finished = false;
   let terminalStatus: string | undefined;
   let terminalReason: string | undefined;
@@ -506,7 +527,8 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
     } else if (e.type === "tool.state") {
       toolEvents.push(e);
     } else if (e.type === "note.recorded") {
-      if (typeof d.content === "string" && d.content.trim()) notes.push(d.content.trim());
+      const note = childNote(e);
+      if (note) notes.push(note);
     } else if (e.type === "error.recorded") {
       const msg = asStr(d.message_key) ?? asStr(d.message);
       if (msg) terminalReason = msg;

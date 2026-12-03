@@ -5,7 +5,7 @@ import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
 import { Thinking } from "./Thinking.tsx";
-import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
+import { ToolActivity, ToolCard, ReportLine, cleanRationale, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
 import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
@@ -363,7 +363,7 @@ function ToolGroup(props: {
   const actionSummary = () => {
     const t = activeTool();
     if (!t) return "工具调用";
-    return firstLine(t.rationale) || firstLine(t.command_summary) || (t.name ? toolDisplayName(String(t.name)) : "工具调用");
+    return cleanRationale(t.rationale) || firstLine(t.command_summary) || (t.name ? toolDisplayName(String(t.name)) : "工具调用");
   };
   return (
     <div class="fold-wrap flow-group-wrap">

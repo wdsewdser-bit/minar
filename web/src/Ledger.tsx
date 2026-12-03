@@ -1,6 +1,6 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
 import type { SessionView } from "./types.ts";
-import { towerDigest } from "./uiCore.ts";
+import { parseLedgerEntry, towerDigest } from "./uiCore.ts";
 import { Icon } from "./ui.tsx";
 
 export interface TowerSnapshot { sessionId: string; revision: string; raw: unknown; text: string }
@@ -12,14 +12,12 @@ const KIND_LABELS: Record<string, string> = { message: "消息", file_slice: "�
  * pinned items and notes. 桌面在右侧抽屉，手机在底部弹层里 / Drawer on desktop, sheet on mobile.
  */
 function taskNote(content: string): string {
-  try {
-    const value = JSON.parse(content);
-    if (typeof value.task_id !== "string" || typeof value.title !== "string") return content;
-    const anchors = Array.isArray(value.anchors) ? value.anchors.map((a: { path: string }) => a.path).join("、") : "";
-    const evidence = Array.isArray(value.evidence) ? value.evidence.map((n: number) => "#" + n).join("、") : "";
-    return [value.title + " [" + value.task_id + "]", value.text, value.next_step && "下一步：" + value.next_step,
-      anchors && "定位：" + anchors, evidence && "证据：" + evidence].filter(Boolean).join("　");
-  } catch { return content; }
+  const value = parseLedgerEntry(content);
+  if (!value) return content;
+  const anchors = value.anchors.map(a => a.path).join("、");
+  const evidence = value.evidence.map(n => "#" + n).join("、");
+  return [value.title + " [" + value.task_id + "]", value.text, value.next_step && "下一步：" + value.next_step,
+    anchors && "定位：" + anchors, evidence && "证据：" + evidence].filter(Boolean).join("　");
 }
 
 export function LedgerPanel(props: {

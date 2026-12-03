@@ -22,7 +22,8 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
   assert.match(html,/触发原因/);
   assert.match(html,/失败原因/);
   assert(!/<details[^>]*\sopen/.test(html),"subagent card is collapsed to one line by default");
-  assert.match(text(html),/子代理 med · claude-sonnet-5-5 · 防滑坡 · 失败/);
+  assert.match(text(html),/子代理 med · claude-sonnet-5-5 · 防滑坡 失败/);
+  assert.match(html, /class="st st-failed has-rest">失败<\/span>/);
   assert.match(html,/reasoning_extraction/);
   assert.match(html,/42 ms/);
 });
@@ -36,7 +37,8 @@ test("subagent.completed event updates card state and separates trigger from con
   assert.equal(items.length,1);
   assert.equal(items[0].state,"completed");
   const html=renderToString(()=>ToolActivity({events}));
-  assert.match(text(html),/子代理 med · claude-sonnet-5-5 · 防滑坡 · 完成/);
+  assert.match(text(html),/子代理 med · claude-sonnet-5-5 · 防滑坡 完成/);
+  assert.match(html, /class="st st-completed has-rest">完成<\/span>/);
   assert.match(html,/触发原因/);
   assert.match(html,/连续 2 次工具失败：BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT/);
   assert.match(html,/子代理结论/);

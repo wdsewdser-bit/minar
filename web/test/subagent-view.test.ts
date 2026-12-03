@@ -15,7 +15,18 @@ const vite = await createServer({
   appType: "custom",
 });
 after(() => vite.close());
-const { ChildSessionOpener, ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+const { ChildSessionOpener, ToolActivity, ToolCard, toolActivity, cleanRationale } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+
+test("tool summary separates the state and cleans the rationale without changing the body text", () => {
+  assert.equal(cleanRationale("  操作说明 : 检查目录\n保留下一行"), "检查目录");
+  const html = renderToString(() => createComponent(ToolCard, {
+    tool: { call_id: "clean-rationale", name: "read", state: "completed", rationale: "操作说明：检查目录\n保留下一行" }, now: 0,
+  }));
+  assert.match(html, /class="st st-completed has-rest">完成<\/span>/);
+  assert.match(html, /class="s">检查目录<\/span>/);
+  assert.match(html, /保留下一行/);
+  assert.doesNotMatch(html, /操作说明/);
+});
 
 test("a matching resumed subagent restarts polling the already-open history", () => {
   const view = { id: "child", parentId: "parent", loading: false };

@@ -221,7 +221,7 @@ export function MoreMenu(props: { items: MenuItem[]; ariaLabel: string; triggerC
   );
 }
 
-const DIALOG_FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
+const DIALOG_FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),details > summary:first-child,[tabindex]';
 
 /** 模态对话框：Esc 关闭（忙时不关），Tab 焦点圈定在框内，打开时聚焦首个控件 / Modal dialog with focus trap; Esc closes unless busy. */
 export function Dialog(props: { title: string; onClose: () => void; busy?: boolean; children: JSX.Element; footer?: JSX.Element; wide?: boolean; as?: "form"; onSubmit?: (e: Event) => void }) {
@@ -235,7 +235,7 @@ export function Dialog(props: { title: string; onClose: () => void; busy?: boole
     }
     if (e.key === "Tab" && card) {
       const focusables = Array.from(card.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE))
-        .filter((el) => !el.hasAttribute("hidden") && !el.closest("[hidden]"));
+        .filter((el) => el.getAttribute("tabindex") !== "-1" && el.getClientRects().length > 0 && !el.closest("[hidden]"));
       const target = trapFocusTarget(focusables, document.activeElement as HTMLElement | null, e.shiftKey);
       if (target) {
         e.preventDefault();
