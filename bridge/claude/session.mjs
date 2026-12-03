@@ -4,7 +4,7 @@ import { spawnHidden } from './child-process.mjs';
 import { claudeChannel, claudeProcessEnv, INTERACTIVE } from './channel.mjs';
 import { createInteractiveQuery, preparePtyPrompt } from './interactive-query.mjs';
 import { validPrompt } from './user-content.mjs';
-import { usageWindows, rateLimitWindow, mergeWindows } from './quota.mjs';
+import { usageWindows, rateLimitWindow, mergeWindows, quotaSampleOrder } from './quota.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { cacheOptionFingerprint, mcpScriptDigest, nativeCachePrefix, openCacheCatalog, recoverCatalog, recoverSystem, systemDigest } from './cache-baseline.mjs';
@@ -424,8 +424,14 @@ export class ClaudeBridgeSession {
   }
 
   #quota = {windows:[],observed_at_ms:null,stale:true};
-  // Counts fresh readings, so a sample can tell whether a newer one landed while it waited.
-  #quotaVersion = 0;
+  #quotaOrder = 0n;
+  #publishQuota(reading, order) {
+    if (order <= this.#quotaOrder) return false;
+    this.#quotaOrder = order;
+    this.#quota = { ...reading, sample_order: order.toString() };
+    this.emit('quota', this.#quota);
+    return true;
+  }
   #quotaPromise = null;
   #turnQuotaSamples = new Map();
   #quotaDrains = new Set();
@@ -445,16 +451,21 @@ export class ClaudeBridgeSession {
     const method=this.#activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
     if (typeof method !== 'function') return this.#quota;
     this.#quotaAttempt=Date.now();
+    const order = quotaSampleOrder();
     this.#quotaPromise=(async()=>{
-      let timer;
+      let timer, windows;
       try {
         const data=await Promise.race([method.call(this.#activeQuery,{skipBehaviors:true}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('quota timeout')),1500);})]);
-        const windows=usageWindows(data);
-        if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.#quotaVersion++;this.#quotaFailures=0;}
-        else {this.#quota={...this.#quota,stale:true};this.#quotaFailures++;}
-      } catch { this.#quota={...this.#quota,stale:true}; this.#quotaFailures++; }
+        windows=usageWindows(data);
+      } catch { /* a failed poll is not a new reading */ }
       finally {clearTimeout(timer);}
-      this.emit('quota',this.#quota);
+      if (windows?.length) {
+        if (this.#publishQuota({windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false}, order)) this.#quotaFailures=0;
+      } else if (order > this.#quotaOrder) {
+        this.#quota={...this.#quota,stale:true};
+        this.#quotaFailures++;
+        this.emit('quota',this.#quota);
+      }
       return this.#quota;
     })();
     try {return await this.#quotaPromise;} finally {this.#quotaPromise=null;}
@@ -478,10 +489,11 @@ export class ClaudeBridgeSession {
           persistSession: false,
           pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
         }) });
+        const order = quotaSampleOrder();
         const data = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
         const observed = Date.now();
         const windows = usageWindows(data, observed);
-        return windows.length ? { windows, observed_at_ms: observed, stale: false } : unknown;
+        return windows.length ? { windows, observed_at_ms: observed, stale: false, sample_order: order.toString() } : unknown;
       };
       return await Promise.race([fetchUsage(), new Promise(resolve => { timer = setTimeout(() => resolve(unknown), 1500); })]);
     } catch {
@@ -508,7 +520,7 @@ export class ClaudeBridgeSession {
     };
     const timer = setTimeout(close, 1500);
     this.#quotaDrains.add(close);
-    const requested = this.#quotaVersion;
+    const order = quotaSampleOrder();
     const sample = (async () => {
       const key = { run_id: runId, boundary_at_ms: boundary };
       try {
@@ -519,16 +531,11 @@ export class ClaudeBridgeSession {
         const windows = usageWindows(data, observed);
         if (windows.length && this.#quotaDrains.has(close)) {
           const reading = { windows, observed_at_ms: observed, stale: false };
-          // The answer can arrive after a later turn has already reported. It is still this
-          // run's sample, but it no longer says anything newer about the account.
-          const superseded = this.#quotaVersion !== requested;
-          if (!superseded) {
-            this.#quota = reading;
-            this.#quotaVersion++;
-            this.#quotaFailures = 0;
-            this.emit('quota', reading);
-          }
-          return { ...key, ...reading, ...(superseded && { superseded }) };
+          // Keep the original run reading even if a later sample already won. The
+          // host compares sample_order across bridges, independent of this local cache.
+          const superseded = !this.#publishQuota(reading, order);
+          if (!superseded) this.#quotaFailures = 0;
+          return { ...key, ...reading, sample_order: order.toString(), ...(superseded && { superseded }) };
         }
       } catch { /* usage is best effort, never a turn error */ }
       finally { input.end(); }
@@ -1413,12 +1420,13 @@ export class ClaudeBridgeSession {
         if (done || this.#turnGeneration !== turnGen) break;
         const resultAt = msg?.type === 'result' ? Date.now() : null;
         if (interactive && resultAt !== null) {
+          const order = quotaSampleOrder();
           const rate = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.();
           const windows = usageWindows(rate,resultAt);
           const reading = {windows, observed_at_ms: windows.length ? resultAt : null, stale: !windows.length};
-          if (windows.length) { this.#quota = reading; this.#quotaVersion++; this.emit('quota',reading); }
+          if (windows.length) this.#publishQuota(reading, order);
           if (p.quotaRunId) {
-            this.#turnQuotaSamples.set(p.quotaRunId,{...reading,run_id:p.quotaRunId,boundary_at_ms:resultAt});
+            this.#turnQuotaSamples.set(p.quotaRunId,{...reading,sample_order:order.toString(),run_id:p.quotaRunId,boundary_at_ms:resultAt});
             if (this.#turnQuotaSamples.size > 32) this.#turnQuotaSamples.delete(this.#turnQuotaSamples.keys().next().value);
           }
         } else if (!interactive && p.legacyQuotaResultPoll && ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result')) {
@@ -1654,7 +1662,7 @@ export class ClaudeBridgeSession {
         const reset = windows.find(window => window.id === info.rateLimitType)?.reset_at_ms;
         if (Number.isSafeInteger(reset) && reset > Date.now()) this.activeTurn.quotaResetAtMs = reset;
       }
-      if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.#quotaVersion++;this.emit('quota',this.#quota);}
+      if (windows.length) this.#publishQuota({windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false}, quotaSampleOrder());
       return; // Raw SDK data must never enter persisted native items.
     }
     if (msg.type === 'result' && msg.is_error && this.activeTurn?.quotaResetAtMs) {

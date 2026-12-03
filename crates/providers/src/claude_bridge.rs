@@ -1525,55 +1525,100 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
 mod ui2_quota_tests {
  use super::*;
  #[test] fn ui2_quota_cache_whitelists_fields_and_retains_last_values(){
-  let cache=Mutex::new(json!({"windows":[],"stale":true}));
+  let cache=Mutex::new(QuotaCache::default());
   update_quota_cache(&cache,&json!({"token":"SECRET","windows":[{"id":"five_hour","used_percent":35.0,"reset_at_ms":200,"observed_at_ms":100,"source":"claude:usage","token":"SECRET"}],"observed_at_ms":100,"stale":false}));
-  assert!(!cache.lock().unwrap().to_string().contains("SECRET"));
-  update_quota_cache(&cache,&json!({"windows":[],"stale":true}));let v=cache.lock().unwrap();assert_eq!(v["windows"][0]["used_percent"],35.0);assert_eq!(v["observed_at_ms"],100);assert_eq!(v["stale"],true);
+  assert!(!cache.lock().unwrap().reading.to_string().contains("SECRET"));
+  update_quota_cache(&cache,&json!({"windows":[],"stale":true}));let v=&cache.lock().unwrap().reading;assert_eq!(v["windows"][0]["used_percent"],35.0);assert_eq!(v["observed_at_ms"],100);assert_eq!(v["stale"],true);
  }
  /// Ultra 20x 只有周额度：新的 claude:usage 快照没有 five_hour 时，旧的 five_hour 必须消失；限流事件仍按 id 合并。
  #[test] fn ultra_snapshot_without_five_hour_drops_stale_window(){
-  let cache=Mutex::new(json!({"windows":[],"stale":true}));
+  let cache=Mutex::new(QuotaCache::default());
   update_quota_cache(&cache,&json!({"windows":[{"id":"five_hour","used_percent":35.0,"observed_at_ms":100,"source":"claude:usage"},{"id":"seven_day","used_percent":10.0,"observed_at_ms":100,"source":"claude:usage"}],"observed_at_ms":100,"stale":false}));
   update_quota_cache(&cache,&json!({"windows":[{"id":"seven_day","used_percent":12.0,"observed_at_ms":200,"source":"claude:usage"}],"observed_at_ms":200,"stale":false}));
-  {let v=cache.lock().unwrap();let ids:Vec<&str>=v["windows"].as_array().unwrap().iter().map(|w|w["id"].as_str().unwrap()).collect();assert_eq!(ids,vec!["seven_day"]);}
+  {let v=&cache.lock().unwrap().reading;let ids:Vec<&str>=v["windows"].as_array().unwrap().iter().map(|w|w["id"].as_str().unwrap()).collect();assert_eq!(ids,vec!["seven_day"]);}
   update_quota_cache(&cache,&json!({"windows":[{"id":"seven_day_opus","used_percent":5.0,"observed_at_ms":300,"source":"claude:rate_limit_event"}],"observed_at_ms":300,"stale":false}));
-  let v=cache.lock().unwrap();assert_eq!(v["windows"].as_array().unwrap().len(),2);
+  let v=&cache.lock().unwrap().reading;assert_eq!(v["windows"].as_array().unwrap().len(),2);
  }
  /// 空闲会话进程缓存的旧读数不得盖掉新读数。
  #[test] fn superseded_turn_sample_does_not_replace_account_reading(){
-   let cache=Mutex::new(json!({"windows":[],"stale":true}));
+   let cache=Mutex::new(QuotaCache::default());
    let w=|id:&str,used:f64,at:i64|json!({"id":id,"used_percent":used,"observed_at_ms":at,"source":"claude:usage"});
    apply_turn_sample(&cache,&json!({"windows":[w("five_hour",28.0,100),w("seven_day",53.0,100)],"observed_at_ms":100,"stale":false}));
    apply_turn_sample(&cache,&json!({"windows":[w("five_hour",21.0,200)],"observed_at_ms":200,"stale":false,"superseded":true}));
-   let v=cache.lock().unwrap();assert_eq!(v["windows"].as_array().unwrap().len(),2);assert_eq!(v["windows"][0]["used_percent"],28.0);assert_eq!(v["windows"][1]["used_percent"],53.0);assert_eq!(v["observed_at_ms"],100);
+   let v=&cache.lock().unwrap().reading;assert_eq!(v["windows"].as_array().unwrap().len(),2);assert_eq!(v["windows"][0]["used_percent"],28.0);assert_eq!(v["windows"][1]["used_percent"],53.0);assert_eq!(v["observed_at_ms"],100);
+  }
+  #[test]
+  fn account_promotes_newest_started_sample_in_either_reply_order() {
+      let reading = |order: &str, observed: u64, values: &[(&str, f64)]| json!({
+          "sample_order": order, "observed_at_ms": observed, "stale": false,
+          "windows": values.iter().map(|(id, used)| json!({
+              "id": id, "used_percent": used, "reset_at_ms": null, "observed_at_ms": observed, "source": "claude:usage"
+          })).collect::<Vec<_>>()
+      });
+      // Separate bridges need not flag each other's samples as superseded.
+      for old_replies_first in [true, false] {
+          let old = reading("9999999999999999", if old_replies_first { 100 } else { 200 }, &[("five_hour", 21.0)]);
+          let new = reading("10000000000000000", if old_replies_first { 200 } else { 100 }, &[("five_hour", 28.0), ("seven_day", 53.0)]);
+          let replies = if old_replies_first { [&old, &new] } else { [&new, &old] };
+          for promote in [update_quota_cache, apply_turn_sample] {
+              let cache = Mutex::new(QuotaCache::default());
+              for sample in replies { promote(&cache, sample); }
+              let account = &cache.lock().unwrap().reading;
+              assert_eq!(account["windows"], new["windows"]);
+              assert_eq!(account["observed_at_ms"], new["observed_at_ms"]);
+          }
+      }
   }
   #[test] fn older_snapshot_does_not_replace_newer_reading(){
-  let cache=Mutex::new(json!({"windows":[],"stale":true}));
+  let cache=Mutex::new(QuotaCache::default());
   let frame=|used:f64,at:i64,stale:bool|json!({"windows":[{"id":"five_hour","used_percent":used,"observed_at_ms":at,"source":"claude:usage"}],"observed_at_ms":at,"stale":stale});
   update_quota_cache(&cache,&frame(41.0,200,false));
   update_quota_cache(&cache,&frame(5.0,100,true));
-  let v=cache.lock().unwrap();assert_eq!(v["windows"][0]["used_percent"],41.0);assert_eq!(v["observed_at_ms"],200);assert_eq!(v["stale"],false);
+  let v=&cache.lock().unwrap().reading;assert_eq!(v["windows"][0]["used_percent"],41.0);assert_eq!(v["observed_at_ms"],200);assert_eq!(v["stale"],false);
  }
 }
-/// 晚到的旧回合样本仍归原回合使用，但不推进账户总览：它的回包时间更晚，读数却更旧。
-/// A superseded sample still belongs to its run, but must not advance the account cache.
-fn apply_turn_sample(cache:&Mutex<Value>,value:&Value) {
-    if value["stale"] == false && value["superseded"] != true {
-        update_quota_cache(cache,value);
+struct QuotaCache {
+    reading: Value,
+    sample_order: Option<u128>,
+}
+
+impl Default for QuotaCache {
+    fn default() -> Self {
+        Self { reading: json!({"windows":[],"observed_at_ms":null,"stale":true}), sample_order: None }
     }
 }
-fn update_quota_cache(cache:&Mutex<Value>,value:&Value) {
+
+fn sample_order(value: &Value) -> Option<u128> {
+    value["sample_order"].as_str()?.parse().ok()
+}
+
+fn apply_turn_sample(cache: &Mutex<QuotaCache>, value: &Value) {
+    // A local superseded flag is only meaningful for legacy bridges without ordering.
+    if value["stale"] == false && (sample_order(value).is_some() || value["superseded"] != true) {
+        update_quota_cache(cache, value);
+    }
+}
+fn update_quota_cache(cache: &Mutex<QuotaCache>, value: &Value) {
     let windows:Vec<Value>=value["windows"].as_array().into_iter().flatten().filter_map(|w|{
         let id=w["id"].as_str()?;
         if !matches!(id,"five_hour"|"seven_day"|"seven_day_opus"|"seven_day_sonnet"|"seven_day_oauth_apps"){return None;}
         let used=w["used_percent"].as_f64()?.clamp(0.0,100.0);
         Some(json!({"id":id,"used_percent":used,"reset_at_ms":w["reset_at_ms"].as_i64(),"observed_at_ms":w["observed_at_ms"].as_i64(),"source":if w["source"]=="claude:rate_limit_event"{"claude:rate_limit_event"}else{"claude:usage"}}))
     }).collect();
-    let mut current=cache.lock().expect("quota");
-    // 每个会话进程各有自己的缓存：空闲进程返回的旧读数不得覆盖新读数。
-    // Each session process caches separately; an older reading must not replace a newer one.
-    let newest=|list:&[Value]|list.iter().filter_map(|w|w["observed_at_ms"].as_i64()).max();
-    if matches!((newest(&windows),current["windows"].as_array().and_then(|a|newest(a))),(Some(new),Some(old)) if new<old) {return;}
+    let mut cache = cache.lock().expect("quota");
+    let order = sample_order(value);
+    match (order, cache.sample_order) {
+        (Some(new), Some(old)) if new < old => return,
+        (None, Some(_)) => return, // An unstamped frame cannot displace an ordered reading.
+        (None, None) => {
+            // Compatibility for bridges without an order: compare observation times.
+            let newest = |list: &[Value]| list.iter().filter_map(|w| w["observed_at_ms"].as_i64()).max();
+            if matches!((newest(&windows), cache.reading["windows"].as_array().and_then(|a| newest(a))), (Some(new), Some(old)) if new < old) { return; }
+        }
+        _ => {}
+    }
+    if !windows.is_empty() { cache.sample_order = order; }
+    let current = &mut cache.reading;
     if !windows.is_empty() {
         // claude:usage 是完整快照：整体替换旧窗口，套餐没有的窗口（如 Ultra 20x 无 5 小时）不残留；
         // rate_limit_event 只带单个窗口，继续按 id 合并。
@@ -1606,7 +1651,7 @@ struct BridgeProcessClient {
 }
 
 impl BridgeProcessClient {
-    fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<Value>>) -> Arc<Self> {
+    fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<QuotaCache>>) -> Arc<Self> {
         let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turn_tx: Arc<Mutex<Option<TurnChannel>>> = Arc::new(Mutex::new(None));
@@ -2029,8 +2074,8 @@ pub struct ClaudeBridge {
     channel: Arc<Mutex<ClaudeChannel>>,
     runner: Arc<dyn ClaudeBridgeRunner>,
     startup_selfcheck: Arc<Mutex<Option<ClaudeSelfCheckReport>>>,
-    quota: Arc<Mutex<Value>>,
-    interactive_quota: Arc<Mutex<Value>>,
+    quota: Arc<Mutex<QuotaCache>>,
+    interactive_quota: Arc<Mutex<QuotaCache>>,
     usage_refreshing: Arc<AtomicBool>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
@@ -2056,8 +2101,8 @@ impl ClaudeBridge {
             channel: Default::default(),
             runner,
             startup_selfcheck: Arc::new(Mutex::new(None)),
-            quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
-            interactive_quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
+            quota: Arc::default(),
+            interactive_quota: Arc::default(),
             usage_refreshing: Arc::new(AtomicBool::new(false)),
             capabilities: Arc::new(Mutex::new(caps)),
             concurrency: Arc::new(Semaphore::new(permits)),
@@ -2067,10 +2112,10 @@ impl ClaudeBridge {
         }
     }
 
-    fn channel_quota(&self, channel: ClaudeChannel) -> &Arc<Mutex<Value>> {
+    fn channel_quota(&self, channel: ClaudeChannel) -> &Arc<Mutex<QuotaCache>> {
         if channel == ClaudeChannel::InteractiveCli { &self.interactive_quota } else { &self.quota }
     }
-    pub fn cached_usage(&self)->Value {self.channel_quota(self.channel()).lock().expect("quota").clone()}
+    pub fn cached_usage(&self)->Value {self.channel_quota(self.channel()).lock().expect("quota").reading.clone()}
     /// A single uncached account sample, using only an existing session's bridge.
     /// This off-path sampler never holds session state while querying the bridge.
     pub async fn sample_turn_quota(&self, session_id: &str, run_id: &str) -> Option<Value> {
@@ -2094,9 +2139,9 @@ impl ClaudeBridge {
         if let Some(p)=process {
             match p.call_rpc("usage",json!({}),Duration::from_secs(2)).await {
                 Ok(value)=>update_quota_cache(quota,&value),
-                Err(_)=>quota.lock().expect("quota")["stale"]=json!(true),
+                Err(_)=>quota.lock().expect("quota").reading["stale"]=json!(true),
             }
-        } else {quota.lock().expect("quota")["stale"]=json!(true);}
+        } else {quota.lock().expect("quota").reading["stale"]=json!(true);}
     }
     /// 后台刷新额度缓存，同一时刻只跑一个；调用方立即读 `cached_usage`，不等桥接回包。
     /// Single-flight background refresh of the quota cache. Callers read `cached_usage`

@@ -1,6 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { usageWindows, rateLimitWindow, mergeWindows } from '../quota.mjs';
+import { execFileSync } from 'node:child_process';
+import { usageWindows, rateLimitWindow, mergeWindows, quotaSampleOrder } from '../quota.mjs';
+
+test('quota order is comparable after bridge spawn and restart', () => {
+  const moduleUrl = new URL('../quota.mjs', import.meta.url).href;
+  const readFromBridge = () => BigInt(execFileSync(process.execPath, ['--input-type=module', '--eval',
+    `import { quotaSampleOrder } from ${JSON.stringify(moduleUrl)}; console.log(quotaSampleOrder().toString())`,
+  ], { encoding: 'utf8', windowsHide: true }));
+  const before = quotaSampleOrder();
+  const original = readFromBridge();
+  const restarted = readFromBridge();
+  const after = quotaSampleOrder();
+  assert(before < original && original < restarted && restarted < after);
+});
 
 test('rejected quota reports exhaustion and retains the reset without utilization', () => {
   const [w] = rateLimitWindow({ status:'rejected', rateLimitType:'five_hour', resetsAt:100 }, 50);
@@ -131,68 +144,86 @@ test('fresh boundary query sends no user input and does not share a throttled ac
   await session.stop();
 });
 
-test('final result samples belong to their old query and never wait in the next turn', async () => {
-  let releaseFirst, releaseLast;
-  const firstPending = new Promise(resolve => { releaseFirst = resolve; });
-  const lastPending = new Promise(resolve => { releaseLast = resolve; });
-  const transports = [];
-  const published = [];
-  const session = new ClaudeBridgeSession({
-    emitEvent: ev => { if (ev.event === 'quota') published.push(ev.data?.windows?.[0]?.used_percent); },
-    selfCheckFn: async () => ({ sdk: { available: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] }),
-    sdkQuery: ({ prompt }) => {
-      const id = transports.length;
-      const input = prompt[Symbol.asyncIterator]();
-      const transport = { phase: 'init', finalCalls: 0, closed: false, inputEnded: false };
-      transports.push(transport);
-      return {
-        async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors }) {
-          assert.equal(skipBehaviors, true);
-          if (transport.phase !== 'result') return {};
-          transport.finalCalls++;
-          const remaining = input.next().then(next => { transport.inputEnded = next.done; });
-          if (id === 0) await firstPending;
-          if (id === 2) await lastPending;
-          assert(!transport.inputEnded, 'old input is still open at the end of the usage request');
-          transport.remaining = remaining;
-          return { rate_limits: { seven_day: { utilization: 15 + id } } };
-        },
-        async *[Symbol.asyncIterator]() {
-          await input.next();
-          yield { type: 'system', subtype: 'init', session_id: 'sample-' + id };
-          transport.phase = 'result';
-          yield { type: 'result', session_id: 'sample-' + id, result: 'ok' };
-        },
-        close() { transport.closed = true; },
-      };
-    },
+for (const oldRepliesFirst of [false, true]) {
+  test(`final result samples stay with their queries (${oldRepliesFirst ? 'old' : 'new'} replies first)`, async () => {
+    let releaseFirst, releaseNext, releaseLast;
+    const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+    const nextPending = new Promise(resolve => { releaseNext = resolve; });
+    const lastPending = new Promise(resolve => { releaseLast = resolve; });
+    const published = [];
+    const transports = [];
+    const session = new ClaudeBridgeSession({
+      emitEvent: ev => { if (ev.event === 'quota') published.push(ev.data?.windows?.[0]?.used_percent); },
+      selfCheckFn: async () => ({ sdk: { available: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] }),
+      sdkQuery: ({ prompt }) => {
+        const id = transports.length;
+        const input = prompt[Symbol.asyncIterator]();
+        const transport = { phase: 'init', finalCalls: 0, closed: false, inputEnded: false };
+        transports.push(transport);
+        return {
+          async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors }) {
+            assert.equal(skipBehaviors, true);
+            if (transport.phase !== 'result') return {};
+            transport.finalCalls++;
+            const remaining = input.next().then(next => { transport.inputEnded = next.done; });
+            if (id === 0) await firstPending;
+            if (id === 1) await nextPending;
+            if (id === 2) await lastPending;
+            assert(!transport.inputEnded, 'old input is still open at the end of the usage request');
+            transport.remaining = remaining;
+            return { rate_limits: { seven_day: { utilization: 15 + id } } };
+          },
+          async *[Symbol.asyncIterator]() {
+            await input.next();
+            yield { type: 'system', subtype: 'init', session_id: 'sample-' + id };
+            transport.phase = 'result';
+            yield { type: 'result', session_id: 'sample-' + id, result: 'ok' };
+          },
+          close() { transport.closed = true; },
+        };
+      },
+    });
+    await session.initialize({ cwd: process.cwd(), model: 'haiku' });
+    const send = id => session.sendTurn({ prompt: 'test', streaming_input: false, poll_quota: true, quota_run_id: id });
+    const a = await send('old-run');
+    await a.completion;
+    const pending = session.sampleUsage('old-run');
+    assert(!transports[0].inputEnded && !transports[0].closed);
+    const b = await send('next-run');
+    await b.completion;
+    const next = session.sampleUsage('next-run');
+    assert.deepEqual((await session.sampleUsage('not-a-run')).windows, []);
+    assert(!transports[0].closed);
+    if (oldRepliesFirst) {
+      releaseFirst();
+      assert.equal((await pending).windows[0].used_percent, 15);
+      assert.equal(published.at(-1), 15);
+      releaseNext();
+    } else {
+      releaseNext();
+      assert.equal((await next).windows[0].used_percent, 16);
+      assert.equal(published.at(-1), 16);
+      releaseFirst();
+    }
+    const [reading, newest] = await Promise.all([pending, next]);
+    assert.equal(reading.run_id, 'old-run');
+    assert.equal(reading.windows[0].used_percent, 15);
+    assert.equal(Boolean(reading.superseded), !oldRepliesFirst);
+    assert.equal(newest.run_id, 'next-run');
+    assert.equal(newest.windows[0].used_percent, 16);
+    assert.equal(newest.superseded, undefined);
+    assert(BigInt(reading.sample_order) < BigInt(newest.sample_order));
+    assert.equal(published.at(-1), 16, 'account keeps the latest initiated sample');
+    assert(reading.boundary_at_ms <= reading.windows[0].observed_at_ms);
+    assert.equal(transports[0].finalCalls, 1);
+    await transports[0].remaining;
+    assert(transports[0].inputEnded);
+    const c = await send('stop-run');
+    await c.completion;
+    const stopped = session.sampleUsage('stop-run');
+    await session.stop();
+    assert(transports.every(q => q.closed));
+    assert((await stopped).stale);
+    releaseLast();
   });
-  await session.initialize({ cwd: process.cwd(), model: 'haiku' });
-  const send = id => session.sendTurn({ prompt: 'test', streaming_input: false, poll_quota: true, quota_run_id: id });
-  const a = await send('old-run');
-  await a.completion;
-  const pending = session.sampleUsage('old-run');
-  assert(!transports[0].inputEnded && !transports[0].closed);
-  const b = await send('next-run');
-  await b.completion;
-  assert.equal((await session.sampleUsage('next-run')).windows[0].used_percent, 16);
-  assert.deepEqual((await session.sampleUsage('not-a-run')).windows, []);
-  assert(!transports[0].closed);
-  releaseFirst();
-  const reading = await pending;
-  assert.equal(reading.run_id, 'old-run');
-  assert.equal(reading.windows[0].used_percent, 15);
-  assert.equal(reading.superseded, true, 'the host must not apply a late sample to the account');
-  assert.equal(published.at(-1), 16, 'a late sample from an earlier run does not replace the newer reading');
-  assert(reading.boundary_at_ms <= reading.windows[0].observed_at_ms);
-  assert.equal(transports[0].finalCalls, 1);
-  await transports[0].remaining;
-  assert(transports[0].inputEnded);
-  const c = await send('stop-run');
-  await c.completion;
-  const stopped = session.sampleUsage('stop-run');
-  await session.stop();
-  assert(transports.every(q => q.closed));
-  assert((await stopped).stale);
-  releaseLast();
-});
+}

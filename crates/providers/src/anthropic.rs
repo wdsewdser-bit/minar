@@ -33,6 +33,24 @@ use crate::{
     PreparedBucketStore, RequestProvider,
 };
 
+/// Normalize a service root, a version root, or a full Anthropic endpoint.
+pub(crate) fn endpoint(base_url: &str, resource: &str) -> String {
+    let base_url = base_url.trim();
+    let (base, suffix) = base_url.split_at(base_url.find(['?', '#']).unwrap_or(base_url.len()));
+    let base = base.trim_end_matches('/');
+    let path = base.split_once("://").map_or(base, |(_, rest)| {
+        rest.find('/').map_or("", |start| &rest[start..])
+    });
+    if path.ends_with("/v1/messages") || path.ends_with("/v1/models") {
+        let (version_root, _) = base.rsplit_once('/').expect("endpoint has resource");
+        format!("{version_root}/{resource}{suffix}")
+    } else if path.ends_with("/v1") {
+        format!("{base}/{resource}{suffix}")
+    } else {
+        format!("{base}/v1/{resource}{suffix}")
+    }
+}
+
 /// Anthropic 允许的最大 `cache_control` 断点数 / Maximum Anthropic `cache_control` breakpoints.
 pub const MAX_ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
 /// `context_management` 所需 Beta 请求头值 / Required `anthropic-beta` header for `context_management`.
@@ -266,7 +284,7 @@ impl RequestProvider for AnthropicProvider {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
         let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
-        let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
+        let url = endpoint(&self.config.base_url, "messages");
         let headers_res = self.build_headers(&request.payload);
         let bucket = self
             .buckets

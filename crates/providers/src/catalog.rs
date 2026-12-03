@@ -59,15 +59,64 @@ pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
 }
 
 pub fn models_url(p: &ProviderConfig) -> String {
+    if p.kind == "anthropic" { return crate::anthropic::endpoint(&p.base_url, "models"); }
     let base=p.base_url.trim_end_matches('/');
     if p.kind=="deepseek" || base.ends_with("/v1") {format!("{base}/models")} else {format!("{base}/v1/models")}
 }
 
-fn cli(program: &str, args: &[&str], channel: crate::ClaudeChannel) -> Result<String,String> {
+const CLI_PROBE_TIMEOUT: &str = "CLI 检测超时，请检查安装和登录 / CLI check timed out; check installation and login";
+
+struct CliProbeOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+}
+
+#[cfg(windows)]
+async fn probe_cli(command: std::process::Command, timeout: Duration) -> Result<CliProbeOutput, String> {
+    // The blocking supervisor owns the deadline, process tree and wait; timing out
+    // the JoinHandle would leave the subprocess running.
+    let outcome = tokio::task::spawn_blocking(move || {
+        let config = harness_tools::ProcessTreeRunConfig { timeout, ..Default::default() };
+        harness_tools::run_command_in_job(command, config, &harness_tools::CancelToken::new(), None)
+    }).await.map_err(|_| "CLI 检测任务失败 / CLI check task failed")?
+        .map_err(|_| "CLI 启动失败 / CLI failed to start")?;
+    if outcome.cleanup_incomplete {
+        let reason = if outcome.status == harness_tools::ProcessTreeStatus::TimedOut { CLI_PROBE_TIMEOUT } else { "CLI 检测失败 / CLI check failed" };
+        return Err(format!("{reason}；进程树清理未确认 / Process-tree cleanup unconfirmed"));
+    }
+    let status = outcome.exit_status.ok_or(CLI_PROBE_TIMEOUT)?;
+    Ok(CliProbeOutput { status, stdout: outcome.stdout.raw })
+}
+
+#[cfg(not(windows))]
+async fn probe_cli(command: std::process::Command, timeout: Duration) -> Result<CliProbeOutput, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let mut child = tokio::process::Command::from(command)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn().map_err(|_| "CLI 启动失败 / CLI failed to start")?;
+    let mut pipe = child.stdout.take().expect("piped stdout");
+    let mut stdout = Vec::new();
+    // Include output collection in the deadline: descendants may inherit stdout.
+    let output = tokio::time::timeout(timeout, async {
+        tokio::try_join!(child.wait(), pipe.read_to_end(&mut stdout))
+    }).await;
+    if let Ok(Ok((status, _))) = output { return Ok(CliProbeOutput { status, stdout }); }
+    let _ = child.start_kill();
+    child.wait().await.map_err(|_| "CLI 进程回收失败 / Failed to reap CLI process")?;
+    match output {
+        Err(_) => Err(CLI_PROBE_TIMEOUT.into()),
+        _ => Err("读取 CLI 输出失败 / Failed to read CLI output".into()),
+    }
+}
+
+async fn cli(program: &str, args: &[&str], channel: crate::ClaudeChannel, timeout: Duration) -> Result<String,String> {
     let mut cmd = if cfg!(windows) {let mut c=harness_process::command("cmd.exe");c.args(["/D","/C",program]);c} else {harness_process::command(program)};
     if channel == crate::ClaudeChannel::SdkHarness { cmd.env("CLAUDE_CODE_ENTRYPOINT", "harness"); }
-    let out=cmd.args(args).output().map_err(|_|format!("找不到 {program} CLI / CLI not installed"))?;
-    if !out.status.success() { return Err(format!("{program} 未登录或命令失败，请运行 {program} {} / Login or CLI check failed",if program=="claude" {"auth login"} else {"login"})); }
+    cmd.args(args);
+    let out = probe_cli(cmd, timeout).await?;
+    if !out.status.success() { return Err(format!("{program} 未登录或命令失败，请运行 {program} auth login / Login or CLI check failed")); }
     String::from_utf8(out.stdout).map_err(|_|"CLI 输出不是 UTF-8 / Invalid CLI output".into())
 }
 
@@ -89,11 +138,11 @@ pub fn discovered_claude_models(raw:&Value)->Vec<String> {
 }
 async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<String>,Value),String> {
     let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
-    let mut command=tokio::process::Command::from(harness_process::command("node"));
-    command.arg(script).env("HARNESS_CLAUDE_CHANNEL", channel.as_str()).kill_on_drop(true);
+    let mut command=harness_process::command("node");
+    command.arg(script).env("HARNESS_CLAUDE_CHANNEL", channel.as_str());
     // Subscription discovery must not inherit the caller's unrelated native API overrides.
     for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {command.env_remove(key);}
-    let output=tokio::time::timeout(Duration::from_secs(15),command.output()).await.map_err(|_|"模型发现超时".to_owned())?.map_err(|_|"SDK模型发现启动失败".to_owned())?;
+    let output=probe_cli(command, Duration::from_secs(15)).await?;
     if !output.status.success(){return Err("SDK模型发现失败".into());}
     let raw:Value=serde_json::from_slice(&output.stdout).map_err(|_|"SDK模型列表格式错误")?;
     let models=discovered_claude_models(&raw);
@@ -240,10 +289,9 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
     }
     if p.kind.starts_with("claude") && channel == crate::ClaudeChannel::InteractiveCli {
         let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
-        let mut command=tokio::process::Command::from(harness_process::command("node"));
-        command.arg(script).arg("--interactive-status").env("HARNESS_CLAUDE_CHANNEL",channel.as_str()).kill_on_drop(true);
-        let probe=tokio::time::timeout(Duration::from_secs(12),command.output()).await;
-        let status=probe.ok().and_then(Result::ok).filter(|o|o.status.success()).and_then(|o|serde_json::from_slice::<Value>(&o.stdout).ok()).unwrap_or(Value::Null);
+        let mut command=harness_process::command("node");
+        command.arg(script).arg("--interactive-status").env("HARNESS_CLAUDE_CHANNEL",channel.as_str());
+        let status=probe_cli(command, Duration::from_secs(12)).await.ok().filter(|o|o.status.success()).and_then(|o|serde_json::from_slice::<Value>(&o.stdout).ok()).unwrap_or(Value::Null);
         let available=status["available"]==true;
         result["models"]=json!(CLAUDE_FALLBACK);
         result["models_error"]=json!("交互式 CLI 不支持动态模型发现；显示静态清单，未调用 SDK");
@@ -255,9 +303,8 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
         return result;
     }
     if p.kind.starts_with("claude") {
-        let output=tokio::time::timeout(Duration::from_secs(12),tokio::task::spawn_blocking(move || cli("claude", &["auth","status"], channel))).await;
-        match output {
-            Ok(Ok(Ok(raw))) => {
+        match cli("claude", &["auth","status"], channel, Duration::from_secs(12)).await {
+            Ok(raw) => {
                     let status:Value=serde_json::from_str(&raw).unwrap_or(Value::Null);
                     if status["loggedIn"]!=true {result["reason"]=json!("Claude 未登录，请运行 claude auth login / Claude not logged in");return result;}
                     result["account"]=status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
@@ -269,8 +316,7 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
                 result["models"]=json!(models);result["models_supplemental"]=json!(supplemental);
                 result["available"]=json!(true);result["connectivity"]=json!("reachable");result["conversation_status"]=json!("ready");result["key_set"]=json!(true);result["reason"]=json!("已登录 / Authenticated");
             }
-            Ok(Ok(Err(reason))) => result["reason"]=json!(reason),
-            _ => result["reason"]=json!("CLI 检测超时，请检查安装和登录 / CLI check timed out; check installation and login"),
+            Err(reason) => result["reason"]=json!(reason),
         }
         return result;
     }
@@ -360,6 +406,56 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
 }
 
 #[cfg(test)] mod tests {
+    // Re-enter this test binary as a fake CLI, without replacing PATH or touching
+    // the developer's Claude installation. On Windows it spawns a descendant too.
+    fn fake_cli_command() -> std::process::Command {
+        let mut command = harness_process::command(std::env::current_exe().unwrap());
+        command.args(["--exact", "catalog::tests::fake_cli_process", "--nocapture"]);
+        command
+    }
+
+    #[test]
+    fn fake_cli_process() {
+        let Some(mode) = std::env::var_os("HARNESS_CATALOG_FAKE_CLI") else { return; };
+        if mode == "descendant" {
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        let pids = std::process::id().to_string();
+        #[cfg(windows)]
+        let _descendant = {
+            let child = fake_cli_command().env("HARNESS_CATALOG_FAKE_CLI", "descendant").spawn().unwrap();
+            child
+        };
+        #[cfg(windows)]
+        let pids = format!("{pids} {}", _descendant.id());
+        std::fs::write(mode, pids).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn cli_probe_timeout_reaps_fake_cli_and_windows_descendant() {
+        let path = std::env::temp_dir().join(format!("minar-cli-probe-{}-{}.pids", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut command = fake_cli_command();
+        command.env("HARNESS_CATALOG_FAKE_CLI", &path);
+        let outcome = probe_cli(command, Duration::from_secs(3)).await;
+        let pids = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(outcome.err().as_deref(), Some(CLI_PROBE_TIMEOUT));
+        let pids: Vec<u32> = pids.expect("fake CLI must have started").split_whitespace()
+            .map(|pid| pid.parse().unwrap()).collect();
+        assert_eq!(pids.len(), if cfg!(windows) { 2 } else { 1 });
+        for pid in pids {
+            #[cfg(windows)]
+            let alive = harness_tools::is_process_alive(pid);
+            #[cfg(not(windows))]
+            let alive = harness_process::command("kill").args(["-0", &pid.to_string()])
+                .stderr(std::process::Stdio::null()).status().unwrap().success();
+            assert!(!alive, "probe returned before PID {pid} exited");
+        }
+    }
+
  #[tokio::test] async fn native_discovery_fetches_models_and_reports_missing_key(){
     use std::io::{Read,Write};
     let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();

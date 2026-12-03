@@ -290,6 +290,8 @@ async fn real_request_waits_for_probe() {
         .submit_turn_channel(TurnRequest::new("queued"))
         .await
         .unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
+    assert_eq!(snapshot.pending_turns, 1);
     assert!(next.try_recv().is_err());
     assert_eq!(b.fake.recorded_requests().len(), 1);
     b.gate.notify_one();
@@ -297,6 +299,32 @@ async fn real_request_waits_for_probe() {
     assert_eq!(b.fake.recorded_requests().len(), 2);
     a.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn snapshot_and_control_remain_responsive_during_cache_probe() {
+    let b = Arc::new(Mock::new(3));
+    b.hold.store(true, Ordering::SeqCst);
+    b.fake.push_scripts([FakeStepScript::text_with_cache_read("OK", 8000)]);
+    let clock = Arc::new(ManualClock::new(1_000));
+    let a = spawn_with_clock(b.clone(), clock.clone());
+    a.submit_turn(TurnRequest::new("real")).await.unwrap();
+    a.snapshot().await.unwrap();
+    clock.advance_ms(245_000);
+    let deadline = Duration::from_secs(3);
+    tokio::time::timeout(deadline, b.started.notified()).await.unwrap();
+    let snapshot = tokio::time::timeout(deadline, a.snapshot()).await.unwrap().unwrap();
+    assert_eq!(snapshot.completed_turns, 1);
+    assert!(!tokio::time::timeout(deadline, a.cancel_active_turn()).await.unwrap().unwrap());
+    tokio::time::timeout(deadline, a.notify_context_compacted()).await.unwrap().unwrap();
+    assert_eq!(b.status.lock().unwrap()["reason"], "configuration_changed");
+    b.gate.notify_one();
+    // Completion is polled before a snapshot when both are ready. An invalidated
+    // probe cannot restore the old cache baseline even though it reports a hit.
+    a.snapshot().await.unwrap();
+    assert!(b.persisted.lock().unwrap().is_none());
+    assert_eq!(b.status.lock().unwrap()["count"], 0);
+    a.shutdown().await.unwrap();
+}
+
 #[tokio::test(start_paused = true)]
 async fn settings_changed_before_the_first_turn_still_build_a_baseline() {
     let b = Arc::new(Mock::new(1));

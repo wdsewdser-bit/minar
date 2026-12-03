@@ -1111,6 +1111,7 @@ impl SessionActorHandle {
             auto_slump_protection,
             pending_slump,
             cache_keeper:Default::default(), cache_request:None, cache_policy:None,
+            cache_probe: None,
             job_wake: config.job_wake,
             idle_wake_tx: config.idle_wake_tx,
             busy_wake_tx: config.busy_wake_tx,
@@ -1637,6 +1638,14 @@ struct ActiveTurn {
     early_stop_resumed: bool,
 }
 
+struct CacheProbe {
+    started: tokio::time::Instant,
+    claude: bool,
+    invalidated: bool,
+    cancel: CancellationToken,
+    result: BoxFuture<Result<crate::cache_keepalive::Probe, ProviderError>>,
+}
+
 struct SessionActor<B, T> {
     session_id: SessionId,
     state: SessionActorState,
@@ -1685,6 +1694,7 @@ struct SessionActor<B, T> {
     cache_keeper:crate::cache_keepalive::Keeper,
     cache_request:Option<(PreparedRequest,tokio::time::Instant)>,
     cache_policy:Option<crate::cache_keepalive::Policy>,
+    cache_probe: Option<CacheProbe>,
     job_wake: Arc<Notify>,
     idle_wake_tx: Option<mpsc::Sender<()>>,
     busy_wake_tx: Option<mpsc::Sender<()>>,
@@ -1704,6 +1714,11 @@ where
             match self.active_turn.take() {
                 None => match tokio::select! {
                     biased;
+                    result = async { (&mut self.cache_probe.as_mut().expect("in-flight cache probe").result).await }, if self.cache_probe.is_some() => {
+                        self.complete_cache_probe(result);
+                        self.start_next_queued_turn();
+                        continue;
+                    }
                     cmd = rx.recv() => cmd,
                     result = async { (&mut self.preparing.as_mut().expect("polled only while preparing").1).await }, if self.preparing.is_some() => {
                         let (mut queued, _) = self.preparing.take().expect("prepared input");
@@ -1721,14 +1736,14 @@ where
                         continue;
                     }
                     // Notify retains one permit while busy. The worker drains the durable queue.
-                    _ = self.job_wake.notified(), if self.idle_wake_tx.is_some() && self.preparing.is_none() => {
+                    _ = self.job_wake.notified(), if self.idle_wake_tx.is_some() && self.preparing.is_none() && self.cache_probe.is_none() => {
                         if let Some(tx) = &self.idle_wake_tx {
                             let _ = tx.try_send(());
                         }
                         continue;
                     }
-                    _ = crate::clock_util::sleep_for(self.clock.as_ref(), Duration::from_secs(1)), if self.cache_request.is_some() && self.preparing.is_none() => {
-                        self.tick_cache_keepalive().await;
+                    _ = crate::clock_util::sleep_for(self.clock.as_ref(), Duration::from_secs(1)), if self.cache_request.is_some() && self.preparing.is_none() && self.cache_probe.is_none() => {
+                        self.tick_cache_keepalive();
                         continue;
                     }
                 } {
@@ -1799,6 +1814,9 @@ where
     }
 
     fn invalidate_cache(&mut self, reason: &str) {
+        // A control command may invalidate the baseline while a probe is in flight.
+        // Drain that probe before starting a turn, but never persist its result.
+        if let Some(probe) = &mut self.cache_probe { probe.invalidated = true; }
         self.backend.cache_keepalive_invalidate(&self.session_id);
         // 还没有任何真实请求时没有旧基线可作废；暂停会让首回合的冷写入也建不起基线。
         // With no request yet there is nothing stale; pausing would reject the first cold write as a baseline.
@@ -1848,7 +1866,7 @@ where
         let next=self.cache_keeper.started.map(|t|self.clock.now_ms()+((interval as i64*1000)-elapsed(t)).max(0));
         self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"failures":self.cache_keeper.failures,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"quota_wake_in_secs":self.cache_keeper.quota_wake_in_secs,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
     }
-    async fn tick_cache_keepalive(&mut self) {
+    fn tick_cache_keepalive(&mut self) {
         self.cache_keeper.background(self.tools.has_background_work());
         let Some((req,_))=self.cache_request.clone() else{return;};
         let Some(p)=self.backend.cache_keepalive_policy(&req) else{return;};
@@ -1856,13 +1874,27 @@ where
         self.cache_policy=Some(p.clone());
         self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(&req));
         if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(&req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
-            let start=crate::clock_util::now(self.clock.as_ref());
-            // Actor owns this await: user commands queue; no real request can race the probe.
-            let claude = self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude");
-            let result=self.backend.cache_keepalive(req,CancellationToken::new()).await;
-            let hit=self.cache_keeper.apply_probe(start, &result, claude);
+            let cancel = CancellationToken::new();
+            self.cache_probe = Some(CacheProbe {
+                started: crate::clock_util::now(self.clock.as_ref()),
+                claude: self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude"),
+                invalidated: false,
+                result: self.backend.cache_keepalive(req, cancel.clone()),
+                cancel,
+            });
+        } else {
+            self.publish_cache_status(false);
+        }
+    }
+
+    fn complete_cache_probe(&mut self, result: Result<crate::cache_keepalive::Probe, ProviderError>) {
+        let probe = self.cache_probe.take().expect("completed cache probe");
+        if !probe.invalidated {
+            let hit = self.cache_keeper.apply_probe(probe.started, &result, probe.claude);
             self.save_cache(false);
-            if hit {self.last_cache_activity_ms=Some(self.clock.now_ms()-crate::clock_util::elapsed(self.clock.as_ref(), start).as_millis() as i64);}
+            if hit {
+                self.last_cache_activity_ms = Some(self.clock.now_ms() - crate::clock_util::elapsed(self.clock.as_ref(), probe.started).as_millis() as i64);
+            }
         }
         self.publish_cache_status(false);
     }
@@ -1887,6 +1919,12 @@ where
             reply_closed_to_command(rem);
         }
         self.state = SessionActorState::Closed;
+        if let Some(probe) = self.cache_probe.take() {
+            probe.cancel.cancel();
+            // Keep the prior shutdown guarantee that a live provider finishes its
+            // probe before the actor releases the backend (some RPCs only time out).
+            let _ = probe.result.await;
+        }
         let converge = async {
             if let Some(phase) = phase.as_mut() {
                 match phase {
@@ -1986,7 +2024,8 @@ where
             ActorCommand::SubmitTurn { request, mut deferred, reply } => {
                 let input_id = InputId(request.input_id.clone().unwrap_or_else(|| format!("input-{}", self.next_input_seq)));
                 self.next_input_seq += 1;
-                let busy = self.active_turn.is_some() || self.preparing.is_some();
+                // A probe occupies the generation slot, not the command loop.
+                let busy = self.active_turn.is_some() || self.preparing.is_some() || self.cache_probe.is_some();
                 if busy && self.pending_turns.len() >= self.max_pending_turns && request.job_notification_meta.is_none() {
                     let _ = reply.send(Err(RuntimeError::QueueFull { capacity: self.max_pending_turns }));
                     return None;
@@ -2310,7 +2349,7 @@ where
                 None
             }
             ActorCommand::ReadyForJobWake { reply } => {
-                let ready = self.active_turn.is_none() && self.preparing.is_none();
+                let ready = self.active_turn.is_none() && self.preparing.is_none() && self.cache_probe.is_none();
                 if !ready { self.job_wake.notify_one(); }
                 let _ = reply.send(Ok(ready));
                 None
@@ -2630,7 +2669,7 @@ where
     }
 
     fn start_next_queued_turn(&mut self) {
-        debug_assert!(self.preparing.is_none());
+        debug_assert!(self.preparing.is_none() && self.cache_probe.is_none());
         while let Some(mut next) = self.pending_turns.pop_front() {
             if let Some(input) = next.deferred.take() {
                 if input.disposition.send(InputDisposition::Prepare).is_ok() {
@@ -4967,6 +5006,7 @@ where
             ));
         };
         let reconstructed = reconstruct_session_context_from_events(&store, &self.session_id)?;
+        if self.cache_probe.is_some() { self.invalidate_cache("context_changed"); }
         let max_msg_seq = reconstructed
             .window_messages
             .iter()

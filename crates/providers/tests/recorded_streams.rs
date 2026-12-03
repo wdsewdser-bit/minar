@@ -1682,6 +1682,34 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
     }
 }
 
+#[tokio::test]
+async fn anthropic_discovery_and_messages_share_normalized_endpoints() {
+    use harness_providers::catalog::{models_url, ProviderConfig};
+
+    for (base, version_root) in [
+        ("https://example.test", "https://example.test/v1"),
+        ("https://example.test/v1", "https://example.test/v1"),
+        ("https://example.test/v1/", "https://example.test/v1"),
+        ("https://example.test/proxy/", "https://example.test/proxy/v1"),
+        ("https://example.test/proxy/v1/", "https://example.test/proxy/v1"),
+        ("https://example.test/proxy/v1/messages/", "https://example.test/proxy/v1"),
+        ("https://example.test/proxy/v1/models", "https://example.test/proxy/v1"),
+    ] {
+        let catalog = ProviderConfig {
+            id: "anthropic".into(), kind: "anthropic".into(), base_url: base.into(),
+            api_key_env: String::new(), models: vec![],
+        };
+        assert_eq!(models_url(&catalog), format!("{version_root}/models"), "{base}");
+        let mut config = anthropic_test_config();
+        config.base_url = base.into();
+        let transport = MockTransport::single_stream(vec![], 1);
+        let anthropic = AnthropicProvider::with_transport(config, transport.clone());
+        let wire = anthropic.prepare(base_prepared_request("anthropic", "claude-sonnet-5-5")).unwrap();
+        let _ = anthropic.start(wire, CancellationToken::new()).await.unwrap();
+        assert_eq!(transport.seen_requests.lock().unwrap()[0].url, format!("{version_root}/messages"), "{base}");
+    }
+}
+
 #[test]
 fn d4_native_history_restore_stable_after_soft_reject_and_hint() {
     let provider = AnthropicProvider::new(anthropic_test_config());

@@ -1,4 +1,13 @@
 // Strict public quota projection: never forward SDK credentials or raw responses.
+// libuv's monotonic clock is host-wide on Windows, Linux and macOS. Encode a
+// PID tie-breaker for samples started in the same clock tick in different bridges.
+let lastSampleTick = 0n;
+export function quotaSampleOrder() {
+  const tick = process.hrtime.bigint();
+  lastSampleTick = tick > lastSampleTick ? tick : lastSampleTick + 1n;
+  return (lastSampleTick << 32n) | BigInt(process.pid);
+}
+
 const WINDOW_IDS = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'seven_day_oauth_apps'];
 export function usageWindows(response, at = Date.now()) {
   const windows = [];
