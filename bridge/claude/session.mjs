@@ -521,13 +521,14 @@ export class ClaudeBridgeSession {
           const reading = { windows, observed_at_ms: observed, stale: false };
           // The answer can arrive after a later turn has already reported. It is still this
           // run's sample, but it no longer says anything newer about the account.
-          if (this.#quotaVersion === requested) {
+          const superseded = this.#quotaVersion !== requested;
+          if (!superseded) {
             this.#quota = reading;
             this.#quotaVersion++;
             this.#quotaFailures = 0;
             this.emit('quota', reading);
           }
-          return { ...key, ...reading };
+          return { ...key, ...reading, ...(superseded && { superseded }) };
         }
       } catch { /* usage is best effort, never a turn error */ }
       finally { input.end(); }

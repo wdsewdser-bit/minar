@@ -182,6 +182,7 @@ test('final result samples belong to their old query and never wait in the next 
   const reading = await pending;
   assert.equal(reading.run_id, 'old-run');
   assert.equal(reading.windows[0].used_percent, 15);
+  assert.equal(reading.superseded, true, 'the host must not apply a late sample to the account');
   assert.equal(published.at(-1), 16, 'a late sample from an earlier run does not replace the newer reading');
   assert(reading.boundary_at_ms <= reading.windows[0].observed_at_ms);
   assert.equal(transports[0].finalCalls, 1);

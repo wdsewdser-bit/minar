@@ -1540,13 +1540,27 @@ mod ui2_quota_tests {
   let v=cache.lock().unwrap();assert_eq!(v["windows"].as_array().unwrap().len(),2);
  }
  /// 空闲会话进程缓存的旧读数不得盖掉新读数。
- #[test] fn older_snapshot_does_not_replace_newer_reading(){
+ #[test] fn superseded_turn_sample_does_not_replace_account_reading(){
+   let cache=Mutex::new(json!({"windows":[],"stale":true}));
+   let w=|id:&str,used:f64,at:i64|json!({"id":id,"used_percent":used,"observed_at_ms":at,"source":"claude:usage"});
+   apply_turn_sample(&cache,&json!({"windows":[w("five_hour",28.0,100),w("seven_day",53.0,100)],"observed_at_ms":100,"stale":false}));
+   apply_turn_sample(&cache,&json!({"windows":[w("five_hour",21.0,200)],"observed_at_ms":200,"stale":false,"superseded":true}));
+   let v=cache.lock().unwrap();assert_eq!(v["windows"].as_array().unwrap().len(),2);assert_eq!(v["windows"][0]["used_percent"],28.0);assert_eq!(v["windows"][1]["used_percent"],53.0);assert_eq!(v["observed_at_ms"],100);
+  }
+  #[test] fn older_snapshot_does_not_replace_newer_reading(){
   let cache=Mutex::new(json!({"windows":[],"stale":true}));
   let frame=|used:f64,at:i64,stale:bool|json!({"windows":[{"id":"five_hour","used_percent":used,"observed_at_ms":at,"source":"claude:usage"}],"observed_at_ms":at,"stale":stale});
   update_quota_cache(&cache,&frame(41.0,200,false));
   update_quota_cache(&cache,&frame(5.0,100,true));
   let v=cache.lock().unwrap();assert_eq!(v["windows"][0]["used_percent"],41.0);assert_eq!(v["observed_at_ms"],200);assert_eq!(v["stale"],false);
  }
+}
+/// 晚到的旧回合样本仍归原回合使用，但不推进账户总览：它的回包时间更晚，读数却更旧。
+/// A superseded sample still belongs to its run, but must not advance the account cache.
+fn apply_turn_sample(cache:&Mutex<Value>,value:&Value) {
+    if value["stale"] == false && value["superseded"] != true {
+        update_quota_cache(cache,value);
+    }
 }
 fn update_quota_cache(cache:&Mutex<Value>,value:&Value) {
     let windows:Vec<Value>=value["windows"].as_array().into_iter().flatten().filter_map(|w|{
@@ -2068,9 +2082,7 @@ impl ClaudeBridge {
             state.process.clone()?
         };
         let value = process.call_rpc("usage", json!({"fresh": true, "run_id": run_id}), Duration::from_secs(2)).await.ok()?;
-        if value["stale"] == false {
-            update_quota_cache(self.channel_quota(channel), &value);
-        }
+        apply_turn_sample(self.channel_quota(channel), &value);
         Some(value)
     }
 
