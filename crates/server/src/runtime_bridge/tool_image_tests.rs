@@ -63,3 +63,34 @@ fn run_code_text_cannot_be_parsed_into_images() {
     let result = ToolExecResult::ok_readonly(output);
     assert!(result.images.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_history_images_state_their_origin() {
+    use harness_types::events::{Message, Provenance, Role};
+    let f = Fixture::new();
+    let blob = f.service.store.put_blob(b"fake-png", "image/png").unwrap();
+    let message = |id: &str, role: Role, blocks: Vec<Block>| Message {
+        id: harness_types::MessageId::new(id), seq: 1, role, blocks,
+        extracted_notes: Vec::new(), skeletal_summary: String::new(), canonical_bytes_ref: None,
+        source: Provenance::CoreSynthetic, is_pinned: false, complete: true, native_items: Vec::new(),
+    };
+    let image = || Block::Image { blob: blob.clone(), alt_text: None };
+    let tool = Block::ToolResult {
+        call_id: CallId::new("shot"), content: String::new(), is_error: false, artifact_ref: None,
+        images: vec![harness_types::ToolImage { blob: blob.clone(), path: "shots/first.png".into(), width: 1, height: 1 }],
+    };
+    let messages = vec![
+        message("old", Role::User, vec![image()]),
+        message("tool", Role::Tool, vec![tool]),
+        message("new", Role::User, vec![image()]),
+    ];
+    let restored = crate::image_resolver::native_images(Some(&f.service.store), &messages, true).unwrap();
+    let kinds: Vec<&str> = restored.iter().map(|v| v["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["text", "image", "text", "image", "image"]);
+    assert!(restored[0]["text"].as_str().unwrap().contains("Image from an earlier message"));
+    let tool_origin = restored[2]["text"].as_str().unwrap();
+    assert!(tool_origin.contains("not sent by the user") && tool_origin.contains("shots/first.png"));
+    let current = crate::image_resolver::native_images(Some(&f.service.store), &messages, false).unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0]["type"], "image");
+}
