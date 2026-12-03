@@ -55,7 +55,7 @@ test('completed SDK recipe restores across bridge instances with rotated list-on
     {name:'mcp__extra__check',description:'stable extra tool',inputSchema:{type:'object',properties:{}}},
   ];
   const system_prompt = 'historical unique system prompt';
-  const shape={system:[{type:'text',text:system_prompt}],tools:tools.map(({name,inputSchema,description}, i)=>({name:i===0?'mcp__harness__'+name:name,description,input_schema:inputSchema}))};
+  const shape={system:[{type:'text',text:system_prompt}],tools:tools.map(({name,inputSchema,description}, i)=>({name:i===0?'mcp__harness__'+name:name,description,input_schema:inputSchema,eager_input_streaming:true}))};
   const rows=[{type:'api-request-shape',sessionId:sid,shapeHash:'shape',shape},
     {type:'api-request',sessionId:sid,shapeHash:'shape',params:{model:'claude-haiku-5-5'}},
     {type:'assistant',sessionId:sid,uuid:'a1'}];

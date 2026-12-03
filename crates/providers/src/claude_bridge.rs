@@ -3308,10 +3308,12 @@ impl ClaudeBridge {
                                 if !was_cancelled && cache_baseline_available && options.capture_cache_baseline {
                                     if let Some(id) = parser.claude_session_id() {
                                         if let Some(path) = resolve_claude_transcript_path(id, Path::new(&ws_root_for_strip), config.claude_config_dir.as_deref()) {
-                                            if let Ok(value) = client.call_rpc("cache_baseline", json!({"transcript_path":path}), config.rpc_timeout).await {
-                                                if let Ok(recipe) = serde_json::from_value(value) {
+                                            match client.call_rpc("cache_baseline", json!({"transcript_path":path}), config.rpc_timeout).await {
+                                                Ok(value) => if let Ok(recipe) = serde_json::from_value(value) {
                                                     *session_entry_bg.cache_baseline.lock().expect("cache baseline") = Some(ClaudeCacheBaseline { native_id:id.to_owned(), channel, recipe });
-                                                }
+                                                },
+                                                // 失败时保活不会跨重启，必须留下线索。/ Without this the baseline is silently never persisted.
+                                                Err(error) => eprintln!("claude cache baseline {id}: {error}"),
                                             }
                                         }
                                     }

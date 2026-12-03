@@ -64,7 +64,9 @@ export function recoverCatalog(shape, servers) {
   for (const tool of shape.tools) {
     const server = servers.find(({ name }) => tool.name?.startsWith('mcp__' + name + '__'));
     if (!server || !tool.input_schema || typeof tool.description !== 'string' ||
-        Object.keys(tool).some(k => !['name', 'description', 'input_schema'].includes(k))) throw mismatch();
+        Object.entries(tool).some(([k, v]) => !['name', 'description', 'input_schema'].includes(k) &&
+          // The CLI adds this transport flag itself and re-adds it on the restored fork.
+          !(k === 'eager_input_streaming' && v === true))) throw mismatch();
     // The Harness shim filters by namespace. Builtins have unqualified names.
     tools.push({ name: server.name === 'harness' ? tool.name.slice(14) : tool.name,
       description: tool.description, inputSchema: tool.input_schema });
