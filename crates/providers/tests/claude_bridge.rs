@@ -1238,6 +1238,36 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
     }
 }
 
+#[test]
+fn window_metering_replaces_snapshots_and_preserves_rejected_candidate() {
+    use harness_providers::ClaudeStreamParser;
+    for rejected in [false, true] {
+        let mut parser = ClaudeStreamParser::new();
+        let mut feed = |event: &str, data: Value| parser.feed_value(&json!({"type":"event","event":event,"data":data}))
+            .into_iter().filter_map(|item| match item.ok()? {
+                BackendEvent::Model(ModelEvent::Usage { usage }) => Some((false, usage.input_tokens, usage.cache_read_tokens, usage.output_tokens)),
+                BackendEvent::Model(ModelEvent::PartialUsage { usage }) => Some((true, usage.input_tokens, usage.cache_read_tokens, usage.output_tokens)),
+                _ => None,
+            }).collect::<Vec<_>>();
+        let start = |id: &str, input, read| json!({"type":"stream_event","event":{"type":"message_start","message":{"id":id,
+            "usage":{"input_tokens":input,"cache_read_input_tokens":read}}}});
+        let delta = |output| json!({"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":output}}});
+        assert!(feed("stream_message", start("old", 10, 20)).is_empty());
+        assert_eq!(feed("stream_message", delta(6)), [(true, 10, 20, 6)]);
+        assert!(feed("stream_message", json!({"type":"assistant","message":{"id":"old","usage":{"input_tokens":10,"output_tokens":2}}})).is_empty());
+        assert_eq!(feed("window_usage", json!({"usage":{"input_tokens":10,"cache_read_input_tokens":20,"output_tokens":8}})), [(true, 10, 20, 8)]);
+        let (extra_in, extra_read, extra_out) = if rejected { (2, 40, 1) } else { (0,0,0) };
+        if rejected {
+            assert_eq!(feed("window_usage", json!({"rejected_candidate":true,"usage":{"input_tokens":2,"cache_read_input_tokens":40,"output_tokens":1}})), [(true, 12, 60, 9)]);
+        }
+        assert!(feed("stream_message", start("new", 15, 30)).is_empty());
+        assert_eq!(feed("stream_message", delta(7)), [(true, 25 + extra_in, 50 + extra_read, 15 + extra_out)]);
+        assert_eq!(feed("stream_message", json!({"type":"result","usage":{"input_tokens":25 + extra_in,"output_tokens":20 + extra_out},
+            "harness_window_result_usage":{"input_tokens":15,"cache_read_input_tokens":30,"output_tokens":12}})),
+            [(rejected, 25 + extra_in, 50 + extra_read, 20 + extra_out)]);
+    }
+}
+
 #[tokio::test]
 async fn old_turn_timeout_kills_and_reaps_before_channel_handoff() {
     let killed = Arc::new(AtomicBool::new(false));

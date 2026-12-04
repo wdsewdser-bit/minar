@@ -100,40 +100,43 @@ pub fn project_event_in_tx(
         record_usage_in_tx(tx,&rid,key,"cache_keepalive",provider,model,"unknown",usage.as_ref(),at)?;
         tx.execute("UPDATE usage SET native_json=?3,cost_policy_json=?4 WHERE run_id=?1 AND request_key=?2",params![rid,key,p.to_string(),json!({"cost_usd":p["cost_usd"],"basis":p["cost_basis"]}).to_string()])?;
     } else if matches!(kind, "subagent.completed" | "subagent.failed") {
-        let call = p["call_id"]
-            .as_str()
-            .ok_or_else(|| StoreError::InvalidArgument("subagent missing call_id".into()))?;
-        let request_key = p["usage_request_key"].as_str().unwrap_or(call);
-        let rid = format!("{sid}:subagent:{request_key}");
-        let purpose = if p["trigger"] == "prefetch" {
-            "prefetch"
-        } else {
-            "subagent"
-        };
-        let provider = p["provider"].as_str().unwrap_or("unknown");
-        let model = p["actual_model"]
-            .as_str()
-            .or_else(|| p["model"].as_str())
-            .unwrap_or("unknown");
-        let usage = if p["usage"].is_null() {
-            None
-        } else {
-            Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?)
-        };
-        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
-            SELECT ?1,id,epoch_no,COALESCE(?3,'low'),?4,?5,'off',?6,'{}','{}',?7,?8 FROM session WHERE id=?2 ON CONFLICT(id) DO NOTHING",
-            params![rid,sid,p["tier"].as_str(),provider,model,if kind=="subagent.completed"{"succeeded"}else{"failed"},at.saturating_sub(p["duration_ms"].as_i64().unwrap_or(0)),at])?;
-        record_usage_in_tx(
-            tx,
-            &rid,
-            request_key,
-            purpose,
-            provider,
-            model,
-            "subagent",
-            usage.as_ref(),
-            at,
-        )?;
+        project_subagent_usage_in_tx(tx, sid, p, at, Some(if kind == "subagent.completed" { "succeeded" } else { "failed" }))?;
+    }
+    Ok(())
+}
+
+/// A private child has one aggregate ledger row on its parent's stream. Live
+/// snapshots and the terminal event must use the same key, including on restart.
+pub fn project_subagent_usage_in_tx(
+    tx: &Transaction<'_>, sid: &str, p: &Value, at: i64, terminal_state: Option<&str>,
+) -> Result<(), StoreError> {
+    let call = p["call_id"].as_str().ok_or_else(|| StoreError::InvalidArgument("subagent missing call_id".into()))?;
+    let key = p["usage_request_key"].as_str().unwrap_or(call);
+    let rid = format!("{sid}:subagent:{key}");
+    let purpose = if p["trigger"] == "prefetch" { "prefetch" } else { "subagent" };
+    let provider = p["provider"].as_str().unwrap_or("unknown");
+    let model = p["actual_model"].as_str().or_else(|| p["model"].as_str()).unwrap_or("unknown");
+    let usage = if p["usage"].is_null() { None } else { Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?) };
+    // This aggregate is not an active parent turn. Until settlement (or a
+    // restart with no job to settle) its outcome is unknown.
+    let changed = tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
+        SELECT ?1,id,epoch_no,COALESCE(?3,'low'),?4,?5,'off',COALESCE(?6,'uncertain'),'{}','{}',?7,?8 FROM session WHERE id=?2
+        ON CONFLICT(id) DO UPDATE SET state=excluded.state,ended_at_ms=excluded.ended_at_ms,
+        model_id=CASE WHEN ?5='unknown' THEN run.model_id ELSE excluded.model_id END WHERE run.ended_at_ms IS NULL",
+        params![rid,sid,p["tier"].as_str(),provider,model,terminal_state,at.saturating_sub(p["duration_ms"].as_i64().unwrap_or(0)),terminal_state.map(|_| at)])?;
+    if terminal_state.is_none() && changed == 0 {
+        return Ok(()); // Never reopen a settled dispatch with a late live sample.
+    }
+    // Crash recovery has no fresh counters; retain the last reported snapshot.
+    if usage.is_none() && tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage WHERE run_id=?1 AND request_key=?2 AND source='reported')",
+        params![rid,key], |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    record_usage_in_tx(tx, &rid, key, purpose, provider, model, "subagent", usage.as_ref(), at)?;
+    if terminal_state.is_none() || p["usage_partial"] == true {
+        tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2", params![rid,key])?;
     }
     Ok(())
 }

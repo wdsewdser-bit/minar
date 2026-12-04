@@ -263,6 +263,82 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     f.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_background_usage_survives_restart_and_final_replaces_live_snapshot() {
+    for completes in [false, true] {
+        let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+        let script = f._dir.path().join("claude-meter.mjs");
+        std::fs::write(&script, r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const emit = x => console.log(JSON.stringify(x));
+const event = (event, data) => emit({type:'event',event,data});
+const stream = data => event('stream_message', {session_id:'native-meter',...data});
+readline.createInterface({input:process.stdin}).on('line', async line => {
+  const r = JSON.parse(line);
+  const result = r.op === 'initialize' ? {state:'Idle',selfcheck:{sdk:{available:true},preferred_transport:'sdk',warnings:[]}} : {accepted:true};
+  emit({type:'response',id:r.id,ok:true,result});
+  if (r.op === 'interrupt') event('state_changed',{to:'Idle'});
+  if (r.op !== 'send_turn') return;
+  const sample = (id, input, output, text) => stream({type:'assistant',uuid:id,message:{id,model:'claude-meter',
+    content:[{type:'text',text}],usage:{input_tokens:input,output_tokens:output}}});
+  sample('old', 10, 1, 'OLD');
+  event('window_usage', {usage:{input_tokens:10,output_tokens:5}});
+  event('window_handoff', {session_id:'native-meter'});
+  sample('new', 20, 2, 'CHILD_RESULT');
+  if (!String(r.params.prompt).includes('METER_COMPLETE')) return;
+  while (!fs.existsSync(new URL('./allow-meter-final',import.meta.url))) await new Promise(r => setTimeout(r, 10));
+  stream({type:'result',usage:{input_tokens:30,output_tokens:13},harness_window_result_usage:{input_tokens:20,output_tokens:8}});
+  event('state_changed',{to:'Idle'});
+});
+"#).unwrap();
+        let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+            bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+        }));
+        f.service.registry.set_claude_bridge(bridge.clone());
+        f.service.registry.register(ProviderEntry {
+            id: "meter-claude".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+            models: vec!["claude-meter".into()], has_key: true, provider: None,
+        });
+        f.service.tier_set(&f.admin, command("meter-med", json!({
+            "scope":"machine","tier":"med",
+            "primary":{"provider_id":"meter-claude","model_id":"claude-meter","default_thinking":"off"},
+        }))).await.unwrap();
+        let brief = if completes { "METER_COMPLETE" } else { "METER_HANG" };
+        provider.push_low(tool_call_events("child-meter", "subagent", json!({"brief":brief,"context":"fresh","tier":"med"})));
+        provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_WAITING_FOR_CHILD".into() }]);
+        send(&f, &sid, "meter-child").await;
+        f.finalized(&sid).await;
+        let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+        let ledger = || f.service.store.read_with(|c| {
+            let mut q = c.prepare("SELECT u.request_key,r.state,u.source,u.input_uncached,u.output_total,
+                COALESCE(json_extract(u.native_json,'$.partial'),0) FROM usage u JOIN run r ON r.id=u.run_id
+                WHERE r.session_id=?1 AND u.purpose='subagent'")?;
+            let rows = q.query_map([&sid], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<u64>>(3)?,r.get::<_,Option<u64>>(4)?,r.get::<_,bool>(5)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }).unwrap();
+        wait_for(|| (ledger() == [(child.clone(),"uncertain".into(),"reported".into(),Some(30),Some(7),true)]).then_some(())).await;
+        if completes {
+            std::fs::write(f._dir.path().join("allow-meter-final"), b"").unwrap();
+            wait_for(|| (!f.events(&sid, "subagent.completed").is_empty()).then_some(())).await;
+            assert_eq!(ledger(), [(child.clone(),"succeeded".into(),"reported".into(),Some(30),Some(13),false)]);
+        } else {
+            let registry = Arc::new(ProviderRegistry::new(f.service.dispatcher.clone()));
+            registry.register(f.service.registry.get_provider("tiered").unwrap());
+            let restarted = RuntimeService::new(f.service.store.clone(), f.service.dispatcher.clone(), registry,
+                f.service.default_bindings.lock().unwrap().clone()).unwrap();
+            assert_eq!(ledger(), [(child.clone(),"failed".into(),"reported".into(),Some(30),Some(7),true)]);
+            let failed = f.events(&sid,"subagent.failed");
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0]["status"], "interrupted");
+            f.service.registry.cancel_subagents(Some(&sid), None).await;
+            restarted.shutdown().await;
+        }
+        f.shutdown().await;
+        bridge.shutdown(Duration::from_secs(2)).await;
+    }
+}
+
 #[tokio::test]
 async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraws_result() {
     let (f, provider, sid) = setup_tiered_fixture("ask").await;

@@ -130,6 +130,7 @@ Any illegal transition immediately returns `INVALID_STATE_TRANSITION` and emits 
   - `TAIL_STRIP_RESTORED`: 三个暂停回合完成，恢复尾部剥离并清除 Rust 会话降级标记；保留首次失配记录。 / The cooldown elapsed; re-enable tail stripping and clear the Rust session's degraded flag, while retaining the first strike.
 - `turn_started`: `{ turn_id, transport, model, rewind_used, resume_session_at }`
 - `stream_message`: 透传归一化后的 Claude `stream-json` / SDK 事件（`system`、`assistant`、`user`、`rate_limit_event`、`control_response`、`result`）。
+- `window_usage`: `{ usage, rejected_candidate? }`，仅用于计量，不改变原生会话。`usage` 为上一段结果（缺失时为 `null`），或被拒候选已观察到的计数。随后 `result.harness_window_result_usage` 为最后一段的独立计数；兼容字段 `result.usage` 仍为合计。 / Metering only: a completed window total (or `null`), or observed counters of a rejected candidate. The final result carries its last segment separately from the legacy aggregate.
 - `steered`: `{ transport, content_length }`
 - `interrupt_requested`: `{ reason, turn_id }`
 - `turn_completed`: `{ turn_id, session_id, is_error, result_text, usage, cache_check, assistant_uuids, last_assistant_uuid, safe_rewind_anchor }`（`last_assistant_uuid` 为真实最后一条助手消息；`safe_rewind_anchor` 为工具闭合且含非思考内容、剥离后仍存在的安全闪回锚点；`assistant_uuids[].tool_closed` 仅表示工具闭合，`rewind_safe` 才表示可公开闪回 / `last_assistant_uuid` is the true final assistant entry; `safe_rewind_anchor` is the latest tool-closed entry containing non-thinking content; `assistant_uuids[].rewind_safe` marks executable checkpoints）

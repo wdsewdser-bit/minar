@@ -1198,6 +1198,7 @@ export class ClaudeBridgeSession {
     let next = { ...p, mcpServers: window.servers };
     let candidate = null;
     let priorUsage = null;
+    let hasWindowUsage = false;
     const active = () => this.#turnGeneration === turnGen && this.activeTurn && !this.activeTurn.interrupted;
     const fresh = plan => {
       const images = Array.isArray(p.prompt) ? p.prompt.filter(block => block.type === 'image') : [];
@@ -1233,6 +1234,7 @@ export class ClaudeBridgeSession {
       let observed = Promise.resolve();
       let request = null;
       let failed = null;
+      let candidateUsage = null;
       let readyResolve;
       const ready = candidate ? new Promise(resolve => { readyResolve = resolve; }) : Promise.resolve(true);
       const seen = new Set();
@@ -1280,6 +1282,7 @@ export class ClaudeBridgeSession {
         frame: async msg => {
           if (!committed) {
             const sample = requestSample(msg);
+            if (sample) candidateUsage = msg.message?.usage ?? msg.event?.message?.usage;
             if (!sample || !active()) {
               if (msg.type === 'result') failed = new Error(msg.result || msg.errors?.join('; ') || 'Candidate ended before a model response');
               return false;
@@ -1316,7 +1319,9 @@ export class ClaudeBridgeSession {
           readyResolve?.(true);
           if (msg.type === 'result') {
             if (proposal && !msg.is_error && msg.stop_reason === 'tool_use') {
+              hasWindowUsage = true;
               priorUsage = addUsage(priorUsage, msg.usage);
+              this.emit('window_usage', { usage: msg.usage ?? null });
               return false; // This result ends only the native window, never the Harness run.
             }
             if (proposal) {
@@ -1327,7 +1332,12 @@ export class ClaudeBridgeSession {
             const normal = msg.is_error === false && (['end_turn', 'stop', 'stop_sequence'].includes(msg.stop_reason)
               || (msg.stop_reason == null && msg.subtype === 'success'));
             await window.call('complete', { normal }).catch(() => {});
-            if (priorUsage) msg.usage = addUsage(priorUsage, msg.usage);
+            if (hasWindowUsage) {
+              // Keep the legacy aggregate on the result and expose its final segment separately
+              // so the host can distinguish a reported result from a lower bound.
+              msg.harness_window_result_usage = msg.usage ?? null;
+              if (priorUsage && msg.usage) msg.usage = addUsage(priorUsage, msg.usage);
+            }
           }
           return true;
         },
@@ -1340,6 +1350,12 @@ export class ClaudeBridgeSession {
         if (committed || !active()) throw error;
       } finally {
         readyResolve?.(false);
+      }
+      if (candidate && !committed && candidateUsage && this.#turnGeneration === turnGen) {
+        // Activation gates tools and text, not billing. A rejected candidate may already have called the model.
+        hasWindowUsage = true;
+        priorUsage = addUsage(priorUsage, candidateUsage);
+        this.emit('window_usage', { usage: candidateUsage, rejected_candidate: true });
       }
       if (!active()) return;
       if (candidate && !committed) {

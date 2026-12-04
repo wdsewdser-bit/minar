@@ -40,6 +40,8 @@ struct SubagentPartialState {
     tool_findings: Vec<String>,
     usage: Option<TokenUsage>,
     actual_model: Option<String>,
+    usage_is_partial: bool,
+    step_usage: Option<(TokenUsage, bool)>,
 }
 
 impl SubagentPartialState {
@@ -68,8 +70,12 @@ impl SubagentPartialState {
     }
 
     fn add_usage(&mut self, u: TokenUsage) {
-        match &mut self.usage {
-            None => self.usage = Some(u),
+        Self::accumulate(&mut self.usage, u);
+    }
+
+    fn accumulate(total: &mut Option<TokenUsage>, u: TokenUsage) {
+        match total {
+            None => *total = Some(u),
             Some(acc) => {
                 acc.input_tokens = acc.input_tokens.saturating_add(u.input_tokens);
                 acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
@@ -90,6 +96,25 @@ impl SubagentPartialState {
                 };
             }
         }
+    }
+
+    fn finish_step_usage(&mut self) {
+        if let Some((usage, partial)) = self.step_usage.take() {
+            self.add_usage(usage);
+            self.usage_is_partial |= partial;
+        }
+    }
+
+    fn total_usage(&self) -> Option<TokenUsage> {
+        let mut total = self.usage.clone();
+        if let Some((usage, _)) = &self.step_usage {
+            Self::accumulate(&mut total, usage.clone());
+        }
+        total
+    }
+
+    fn usage_is_partial(&self) -> bool {
+        self.usage_is_partial || self.step_usage.as_ref().is_some_and(|(_, partial)| *partial)
     }
 
     fn render_partial(&self) -> Option<String> {
@@ -883,6 +908,7 @@ output,
 
         let mut total_changes = 0usize;
         let mut usage_out: Option<TokenUsage> = None;
+        let mut usage_is_partial = false;
         let mut actual_model: Option<String> = None;
         let mut usage_request_key = call_id.to_string();
         let mut resolved_provider: Option<String> = None;
@@ -1020,6 +1046,7 @@ output,
                         registry,
                         child_id,
                         call_id: &call_id,
+                        usage_request_key: &usage_request_key,
                         provider_id,
                         model_id,
                         thinking,
@@ -1048,6 +1075,7 @@ output,
                     }).await;
                     total_changes = result.changes;
                     usage_out = result.usage;
+                    usage_is_partial = result.usage_is_partial;
                     actual_model = result.actual_model;
                     timed_out = result.timed_out;
                     has_partial = result.partial;
@@ -1439,6 +1467,7 @@ output,
                 "subagent_name": (!child_name.is_empty()).then_some(child_name.as_str()),
                 "task_summary": task_summary,
                 "usage": usage_out,
+                "usage_partial": usage_is_partial,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
                 "child_id": dispatched_child,
@@ -1477,6 +1506,7 @@ output,
                 "subagent_name": (!child_name.is_empty()).then_some(child_name.as_str()),
                 "task_summary": task_summary,
                 "usage": usage_out,
+                "usage_partial": usage_is_partial,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
                 "child_id": dispatched_child,

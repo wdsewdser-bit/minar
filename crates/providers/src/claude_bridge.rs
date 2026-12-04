@@ -685,6 +685,9 @@ pub struct ClaudeStreamParser {
     tail_strip_guard: Option<TailStripGuard>,
     tail_strip_degrade_reason: Option<String>,
     usage_by_message_id: HashMap<String, TokenUsage>,
+    active_usage_message: Option<String>,
+    prior_window_usage: Option<TokenUsage>,
+    prior_window_is_partial: bool,
     context_snapshot_ids: HashSet<String>,
     cache_request_ids: HashSet<String>,
 }
@@ -720,6 +723,9 @@ impl ClaudeStreamParser {
             tail_strip_guard: None,
             tail_strip_degrade_reason: None,
             usage_by_message_id: HashMap::new(),
+            active_usage_message: None,
+            prior_window_usage: None,
+            prior_window_is_partial: false,
             context_snapshot_ids: HashSet::new(),
             cache_request_ids: HashSet::new(),
         }
@@ -819,6 +825,26 @@ impl ClaudeStreamParser {
                         message: format!("[{code}] {msg}"),
                     }));
                 }
+                "window_usage" => {
+                    if !self.emitted_usage_any {
+                        let raw = &data["usage"];
+                        let rejected = data["rejected_candidate"] == true;
+                        let usage = raw.as_object().map(|_| parse_claude_usage(raw, &self.quota_bucket_id));
+                        self.prior_window_is_partial |= rejected || usage.is_none();
+                        if rejected {
+                            self.prior_window_usage = Self::sum_usage(self.prior_window_usage.take().into_iter().chain(usage));
+                        } else {
+                            self.prior_window_usage = if let Some(usage) = usage {
+                                Self::sum_usage(self.prior_window_usage.take().into_iter().chain([usage]))
+                            } else {
+                                self.current_usage()
+                            };
+                            self.usage_by_message_id.clear();
+                            self.active_usage_message = None;
+                        }
+                        out.extend(self.partial_usage().map(Ok));
+                    }
+                }
                 "window_handoff" => {
                     if let Some(sid) = data["session_id"].as_str().filter(|v| !v.is_empty()) {
                         self.claude_session_id = Some(sid.to_owned());
@@ -880,7 +906,7 @@ impl ClaudeStreamParser {
                             .and_then(|u| {
                                 u.get("resultUsage").filter(|v| v.is_object()).or_else(|| {
                                     // A single last request cannot replace an observed turn total.
-                                    u.get("lastRequest").filter(|v| self.usage_by_message_id.is_empty() && v.is_object())
+                                    u.get("lastRequest").filter(|v| self.usage_by_message_id.is_empty() && self.prior_window_usage.is_none() && v.is_object())
                                 })
                             })
                         {
@@ -1034,6 +1060,20 @@ impl ClaudeStreamParser {
                     self.stream_message_id = message["id"].as_str().map(str::to_owned)
                         .unwrap_or_else(|| format!("anonymous-{}", self.streamed_text.len()));
                     let raw = &message["usage"];
+                    if !self.emitted_usage_any && v["parent_tool_use_id"].is_null() {
+                        self.active_usage_message = message["id"].as_str()
+                            .filter(|id| !id.is_empty() && message["model"] != "<synthetic>").map(str::to_owned);
+                        if let Some(id) = self.active_usage_message.clone().filter(|_| raw["input_tokens"].is_u64()) {
+                            let usage = parse_claude_usage(raw, &self.quota_bucket_id);
+                            if raw["output_tokens"].is_u64() {
+                                self.record_usage_snapshot(&id, usage, out);
+                            } else {
+                                // Cache the start counters for a later output-only delta;
+                                // this transport has not reported an output snapshot yet.
+                                self.usage_by_message_id.entry(id).or_insert(usage);
+                            }
+                        }
+                    }
                     // Prefer input-side usage on the start frame. If the transport omits
                     // cache counters there, the assistant snapshot is the fallback.
                     if !self.emitted_usage_any && v["parent_tool_use_id"].is_null()
@@ -1043,6 +1083,15 @@ impl ClaudeStreamParser {
                     {
                         let usage = parse_claude_usage(raw, &self.quota_bucket_id);
                         self.observe_cache_request(message, &usage, out);
+                    }
+                }
+                if event["type"] == "message_delta" && !self.emitted_usage_any && v["parent_tool_use_id"].is_null() {
+                    if let Some(id) = self.active_usage_message.clone() {
+                        if let Some(usage) = event.get("usage").filter(|usage| usage.is_object()) {
+                            if self.usage_by_message_id.contains_key(&id) || usage["input_tokens"].is_u64() {
+                                self.record_usage_snapshot(&id, parse_claude_usage(usage, &self.quota_bucket_id), out);
+                            }
+                        }
                     }
                 }
                 if event["type"]=="content_block_delta" {
@@ -1158,11 +1207,8 @@ impl ClaudeStreamParser {
                                 input_tokens: usage.total_input_tokens(),
                             })));
                         }
-                        if raw_usage["output_tokens"].is_u64()
-                            && self.usage_by_message_id.get(mid) != Some(&usage)
-                        {
-                            self.usage_by_message_id.insert(mid.to_owned(), usage);
-                            out.extend(self.partial_usage().map(Ok));
+                        if raw_usage["output_tokens"].is_u64() {
+                            self.record_usage_snapshot(mid, usage, out);
                         }
                     }
                 }
@@ -1203,7 +1249,21 @@ impl ClaudeStreamParser {
             }
             "result" => {
                 let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                if let Some(u) = v.get("usage").filter(|v| v.is_object()) {
+                if let Some(raw) = v.get("harness_window_result_usage") {
+                    self.emitted_usage_any = true;
+                    let usage = if raw.is_object() {
+                        Self::sum_usage(self.prior_window_usage.iter().cloned().chain([parse_claude_usage(raw, &self.quota_bucket_id)]))
+                    } else {
+                        self.current_usage()
+                    };
+                    if let Some(usage) = usage {
+                        out.push(Ok(BackendEvent::Model(if self.prior_window_is_partial || raw.is_null() {
+                            ModelEvent::PartialUsage { usage }
+                        } else {
+                            ModelEvent::Usage { usage }
+                        })));
+                    }
+                } else if let Some(u) = v.get("usage").filter(|v| v.is_object()) {
                     self.emitted_usage_any = true;
                     out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
                         usage: parse_claude_usage(u, &self.quota_bucket_id),
@@ -1266,12 +1326,37 @@ impl ClaudeStreamParser {
         }
     }
 
-    // Anthropic assistant snapshots report individual requests, sometimes with
-    // several snapshots of the same message. Use the latest snapshot per ID;
-    // never add this lower bound to an authoritative result or use it as context.
+    // The stream delta and assistant snapshots may report different subsets of
+    // cumulative counters for one request. Do not let a stale snapshot or an
+    // output-only delta erase counters already observed for this message.
+    fn record_usage_snapshot(&mut self, id: &str, mut usage: TokenUsage, out: &mut Vec<Result<BackendEvent, ProviderError>>) {
+        if let Some(prev) = self.usage_by_message_id.get(id) {
+            usage.input_tokens = usage.input_tokens.max(prev.input_tokens);
+            usage.output_tokens = usage.output_tokens.max(prev.output_tokens);
+            usage.cache_read_tokens = usage.cache_read_tokens.max(prev.cache_read_tokens);
+            usage.cache_write_tokens = usage.cache_write_tokens.max(prev.cache_write_tokens);
+            let max_known = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a,b)| a.max(b)).or(a).or(b);
+            usage.cache_write_5m_tokens = max_known(usage.cache_write_5m_tokens, prev.cache_write_5m_tokens);
+            usage.cache_write_1h_tokens = max_known(usage.cache_write_1h_tokens, prev.cache_write_1h_tokens);
+            usage.reasoning_tokens = max_known(usage.reasoning_tokens, prev.reasoning_tokens);
+            if prev == &usage { return; }
+        }
+        self.usage_by_message_id.insert(id.to_owned(), usage);
+        out.extend(self.partial_usage().map(Ok));
+    }
+
+    // Sum distinct requests and already settled windows as a lower bound.
+    // The final SDK result replaces it rather than adding to it.
     fn partial_usage(&self) -> Option<BackendEvent> {
-        let mut samples = self.usage_by_message_id.values();
-        let mut total = samples.next()?.clone();
+        self.current_usage().map(|usage| BackendEvent::Model(ModelEvent::PartialUsage { usage }))
+    }
+
+    fn current_usage(&self) -> Option<TokenUsage> {
+        Self::sum_usage(self.prior_window_usage.iter().chain(self.usage_by_message_id.values()).cloned())
+    }
+
+    fn sum_usage(mut samples: impl Iterator<Item = TokenUsage>) -> Option<TokenUsage> {
+        let mut total = samples.next()?;
         let sum_known = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
         for sample in samples {
             total.input_tokens = total.input_tokens.saturating_add(sample.input_tokens);
@@ -1283,7 +1368,7 @@ impl ClaudeStreamParser {
             total.cache_write_5m_tokens = sum_known(total.cache_write_5m_tokens, sample.cache_write_5m_tokens);
             total.cache_write_1h_tokens = sum_known(total.cache_write_1h_tokens, sample.cache_write_1h_tokens);
         }
-        Some(BackendEvent::Model(ModelEvent::PartialUsage { usage: total }))
+        Some(total)
     }
 
     /// 当桥接状态机回到 `Idle` 时刷新缓冲的 `Finished`。

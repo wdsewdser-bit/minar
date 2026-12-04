@@ -78,6 +78,37 @@ pub(in crate::runtime_bridge) struct Execution {
     pub activity: ToolActivity,
     pub claude: Option<ClaudeChild>,
     partial: Mutex<SubagentPartialState>,
+    meter: Option<ChildUsageMeter>,
+}
+
+struct ChildUsageMeter {
+    store: harness_store::Store,
+    parent: String,
+    job: Option<String>,
+    identity: Value,
+    started_at: i64,
+}
+
+impl ChildUsageMeter {
+    fn checkpoint(&self, state: &SubagentPartialState) {
+        let mut payload = self.identity.clone();
+        payload["usage"] = json!(state.total_usage());
+        payload["actual_model"] = json!(state.actual_model);
+        let now = auth::now_ms();
+        payload["duration_ms"] = json!(now.saturating_sub(self.started_at));
+        let parent = self.parent.clone();
+        let job = self.job.clone();
+        if let Err(error) = self.store.write_with(move |tx, _| {
+            if let Some(job) = job {
+                let live = tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.usage_request_key',?2) WHERE id=?1 AND state='running'",
+                    (&job, payload["usage_request_key"].as_str()))?;
+                if live == 0 { return Ok(()); }
+            }
+            harness_store::metering::project_subagent_usage_in_tx(tx, &parent, &payload, now, None)
+        }) {
+            eprintln!("child usage checkpoint failed for {}: {error}", self.identity["usage_request_key"]);
+        }
+    }
 }
 
 pub(in crate::runtime_bridge) struct ClaudeChild {
@@ -104,7 +135,9 @@ impl Drop for ChildMcpRegistration<'_> {
 impl Execution {
     pub fn begin_step(&self) {
         self.activity.touch();
-        self.partial.lock().expect("partial").finish_step_text();
+        let mut partial = self.partial.lock().expect("partial");
+        partial.finish_step_text();
+        partial.finish_step_usage();
     }
 
     pub fn observe(&self, id: &str, registry: &ProviderRegistry, event: &ModelEvent) {
@@ -122,9 +155,20 @@ impl Execution {
             ModelEvent::RequestCacheUsage { cache_read_tokens, cache_write_tokens } if self.claude.is_some() => {
                 registry.child_cache_request_usage(id, *cache_read_tokens, *cache_write_tokens);
             }
+            ModelEvent::PartialUsage { usage } if self.meter.is_some() => {
+                if let Some(meter) = &self.meter {
+                    partial.step_usage = Some((usage.clone(), true));
+                    meter.checkpoint(&partial);
+                }
+            }
             ModelEvent::Usage { usage } => {
                 registry.child_cache_usage(id, usage);
-                partial.add_usage(usage.clone());
+                if let Some(meter) = &self.meter {
+                    partial.step_usage = Some((usage.clone(), false));
+                    meter.checkpoint(&partial);
+                } else {
+                    partial.add_usage(usage.clone());
+                }
             }
             _ => {}
         }
@@ -142,6 +186,7 @@ pub(super) struct Dispatch<'a> {
     pub registry: Arc<ProviderRegistry>,
     pub child_id: String,
     pub call_id: &'a CallId,
+    pub usage_request_key: &'a str,
     pub provider_id: String,
     pub model_id: String,
     pub thinking: ThinkingLevel,
@@ -173,6 +218,7 @@ pub(super) struct Report {
     pub output: std::result::Result<String, String>,
     pub changes: usize,
     pub usage: Option<TokenUsage>,
+    pub usage_is_partial: bool,
     pub actual_model: Option<String>,
     pub timed_out: bool,
     pub cancelled: bool,
@@ -188,6 +234,7 @@ impl Report {
             output: Err(error.to_string()),
             changes: 0,
             usage: None,
+            usage_is_partial: false,
             actual_model: None,
             timed_out: false,
             cancelled: false,
@@ -250,6 +297,14 @@ impl SessionToolRunner {
             features.agy_gateway = true;
         }
         let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
+        let meter = is_claude.then(|| ChildUsageMeter {
+            store: self.store.clone(),
+            parent: self.session_id.clone(),
+            job: job.as_ref().map(|job| job.id.clone()),
+            identity: json!({"call_id":dispatch.call_id,"usage_request_key":dispatch.usage_request_key,
+                "trigger":dispatch.trigger,"tier":dispatch.tier,"provider":dispatch.provider_id,"model":dispatch.model_id}),
+            started_at: auth::now_ms(),
+        });
         let prep = if dispatch.insert_row {
             sessions::insert_api_child_session(
                 &self.dispatcher, &self.session_id, child_id, &dispatch.provider_id, &dispatch.model_id,
@@ -385,6 +440,7 @@ impl SessionToolRunner {
                 readonly: settings.readonly,
                 parent_browser_enabled: self.browser.enabled(),
             }),
+            meter,
             ..Execution::default()
         });
         let mut runner = SessionToolRunner::new(
@@ -490,6 +546,10 @@ impl SessionToolRunner {
                 report.timed_out = timed_out;
                 report.cancelled = !timed_out && dispatch.cancel.is_cancelled();
                 report.child_session = true;
+                let partial = execution.partial.lock().expect("partial");
+                report.usage = partial.total_usage();
+                report.usage_is_partial = partial.usage_is_partial();
+                report.actual_model = partial.actual_model.clone();
                 return report;
             }
         };
@@ -600,7 +660,8 @@ impl SessionToolRunner {
         Report {
             output,
             changes: outcome.applied_file_changes + remaining_changes,
-            usage: partial.usage.clone(),
+            usage: partial.total_usage(),
+            usage_is_partial: partial.usage_is_partial(),
             actual_model: partial.actual_model.clone(),
             timed_out,
             cancelled: !timed_out && (stopped.is_some() || outcome.status == RunStatus::Cancelled),

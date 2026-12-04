@@ -112,7 +112,7 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 });
 
 
-async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
@@ -121,6 +121,11 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     const args = JSON.parse(raw);
     assert.equal(req.headers['x-harness-window-nonce'], 'private');
     ops.push(args);
+    if (rejectCommit && args.op === 'commit') {
+      res.writeHead(409, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'stale candidate' }));
+      return;
+    }
     const data = exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
       : args.op === 'prepare' || args.op === 'prepare_auto' || args.op === 'prepare_resume' ? {
       switch: args.op === 'prepare_auto' || args.native === 'old-native', token: 'proposal-1', old: 'old-native',
@@ -218,6 +223,19 @@ test('SDK window stops after a tool batch and continues one run in a fresh nativ
   assert.equal(ops.find(op => op.op === 'commit').system_prompt, calls[1].systemPrompt);
   const result = events.find(e => e.event === "stream_message" && e.data.type === "result");
   assert.equal(result.data.usage.input_tokens, 10);
+  assert.deepEqual(events.filter(e => e.event === 'window_usage').map(e => e.data.usage), [usage]);
+});
+
+test('a rejected candidate is metered without exposing its tool or text frames', async () => {
+  const { calls, events, summary } = await exercise({ rejectCommit: true });
+  assert.equal(calls.length, 3);
+  assert.equal(summary.session_id, 'old-native');
+  assert.equal(events.some(e => e.event === 'window_handoff' ||
+    e.event === 'stream_message' && e.data.session_id === 'new-native'), false);
+  const checkpoints = events.filter(e => e.event === 'window_usage').map(e => e.data);
+  assert.deepEqual(checkpoints, [{ usage }, { usage, rejected_candidate: true }]);
+  assert.deepEqual(events.find(e => e.event === 'stream_message' && e.data.type === 'result').data.harness_window_result_usage, usage);
+  assert.equal(summary.usage.resultUsage.input, 15);
 });
 
 test('failed window candidate resumes the old native session without replaying completed tools', async () => {

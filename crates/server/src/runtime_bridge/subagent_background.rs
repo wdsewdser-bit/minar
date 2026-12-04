@@ -71,19 +71,20 @@ pub(super) fn recover(dispatcher: &Dispatcher) -> Result<()> {
     dispatcher.commit(|store| store.write_with(|tx, _| {
         let jobs = {
             let mut stmt = tx.prepare("SELECT j.id,j.session_id,COALESCE(json_extract(j.spec_json,'$.origin_run_id'),j.parent_run_id),
-                json_extract(j.spec_json,'$.child_id'),json_extract(j.spec_json,'$.call_id'),s.settings_json
+                json_extract(j.spec_json,'$.child_id'),json_extract(j.spec_json,'$.call_id'),s.settings_json,
+                json_extract(j.spec_json,'$.usage_request_key')
                 FROM job j LEFT JOIN session s ON s.id=json_extract(j.spec_json,'$.child_id')
                 WHERE j.kind='subagent' AND j.state='running' AND json_type(j.spec_json,'$.dispatch_seq')='integer'")?;
-            let rows = stmt.query_map([], |r| Ok((Job {id:r.get(0)?,parent:r.get(1)?,origin_run:r.get(2)?,child:r.get(3)?,call:r.get(4)?}, r.get::<_, Option<String>>(5)?)))?;
+            let rows = stmt.query_map([], |r| Ok((Job {id:r.get(0)?,parent:r.get(1)?,origin_run:r.get(2)?,child:r.get(3)?,call:r.get(4)?}, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?)))?;
             rows.collect::<std::result::Result<Vec<_>,_>>()?
         };
         let now = auth::now_ms();
-        for (job, settings) in jobs {
+        for (job, settings, usage_request_key) in jobs {
             let settings: Value = settings.as_deref().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or(Value::Null);
             let task = settings["task_summary"].as_str().map(str::to_owned)
                 .unwrap_or_else(|| subagent::task_summary(settings["brief"].as_str().unwrap_or("")));
             let reason = "宿主重启中断了后台子代理；可用名称或 ID 续接。";
-            let event = json!({"call_id":job.call,"status":"interrupted","error":reason,
+            let event = json!({"call_id":job.call,"usage_request_key":usage_request_key,"status":"interrupted","error":reason,
                 "subagent_name":settings["subagent_name"],"task_summary":task,"failure_reason":failure_reason(reason, None, false, true)});
             let payload = notification(&job, &event, reason, 0);
             settle_background_subagent_in_tx(tx, &job, "interrupted", event, payload, now)?;
