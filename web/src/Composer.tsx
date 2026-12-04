@@ -177,7 +177,10 @@ export function ContextRing(props: { usage?: ContextUsage | null }) {
   );
 }
 
-/** 输入框：Enter 发送（输入法组字中不发送）；左下附件与权限，右下模型·思考、上下文、停止与发送 / Composer. */
+/**
+ * 输入框：Enter 发送（输入法组字中不发送）；上沿窄条放运行中发送方式和到期额度，左下附件与权限，右下 Ultra、模型·思考、上下文、停止与发送 /
+ * Composer: a slim top strip for run delivery and expiring quota; the bar keeps attachments, policy, Ultra, model, context, stop and send.
+ */
 export function Composer(props: {
   attachments?: JSX.Element;
   attachButton?: JSX.Element;
@@ -238,14 +241,39 @@ export function Composer(props: {
   const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
   const sendLabel = () => props.sending ? "发送中" : props.retrySend ? "重试确认上一条" : "发送";
   const stopTitle = () => (props.stopUnsupported ? "当前服务不支持停止" : props.running ? "停止当前回合" : "当前没有运行中的回合");
+  const expiring = () => props.ultra?.expiring;
   return (
     <form ref={form} class="composer" onSubmit={props.onSubmit} onDragOver={e=>{if(e.dataTransfer?.types.includes("Files"))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer?.files.length){e.preventDefault();props.onFiles?.(Array.from(e.dataTransfer.files));}}}>
+      <Show when={props.running || expiring()}>
+        <div class="composer-strip">
+          <Show when={props.running}>
+            <div class="strip-delivery"><span class="strip-label" aria-hidden="true">运行中发送</span><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></div>
+          </Show>
+          <Show when={expiring()}>{(ex) => (
+            <div class="ultra-quota-shortcut">
+              <span class="ultra-quota-info" title={`${ex().bucketLabel} · ${ex().windowLabel} 剩余 ${ex().remainingPercent}%，将于 ${formatQuotaResetClock(ex().resetAtMs, props.ultra?.nowMs)} 重置`}>
+                {ex().bucketLabel} · {ex().windowLabel}余 {ex().remainingPercent}% · {formatQuotaResetClock(ex().resetAtMs, props.ultra?.nowMs)} 重置
+              </span>
+              <button
+                type="button"
+                class="ultra-until-btn"
+                aria-pressed={props.ultra?.enabled === true && props.ultra.untilMs === ex().resetAtMs}
+                disabled={props.ultra?.disabled}
+                title={`开启 Ultra 并将预算设至 ${ex().bucketLabel}（${ex().windowLabel}）重置前`}
+                onClick={() => ex().onUseUntilReset()}
+              >
+                用到重置前
+              </button>
+            </div>
+          )}</Show>
+        </div>
+      </Show>
       {props.attachments}
       <textarea
         ref={area}
         rows={1}
         aria-label="消息输入框"
-        placeholder={props.running ? props.delivery === "steer" ? "回合运行中，发送的消息会打断当前输出并立即送达" : "回合运行中，发送的消息会在当前工具结束后送达" : coarse ? "输入消息" : "输入消息，Enter 发送，Shift+Enter 换行"}
+        placeholder={props.running ? props.delivery === "steer" ? coarse ? "插话：打断当前输出立即送达" : "回合运行中，发送的消息会打断当前输出并立即送达" : coarse ? "排队：当前工具结束后送达" : "回合运行中，发送的消息会在当前工具结束后送达" : coarse ? "输入消息" : "输入消息，Enter 发送，Shift+Enter 换行"}
         value={props.text}
         onInput={(e) => { props.onText(e.currentTarget.value); grow(); }}
         onFocus={props.onFocus}
@@ -255,7 +283,6 @@ export function Composer(props: {
       <div class="composer-bar">
         <div class="bar-left">{props.attachButton}{props.left}</div>
         <div class="composer-actions">
-          <Show when={props.running}><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></Show>
           <Show when={props.ultra}>{(ultra) => (
             <div class="ultra-controls">
               <button type="button" class="ultra-toggle" aria-pressed={ultra().enabled}
@@ -267,51 +294,36 @@ export function Composer(props: {
                   <span class="ultra-until-tag">至 {formatQuotaResetClock(ultra().untilMs!, ultra().nowMs)}</span>
                 </Show>
               </button>
-              <Show when={ultra().expiring}>{(ex) => (
-                <div class="ultra-quota-shortcut">
-                  <span class="ultra-quota-info" title={`${ex().bucketLabel} · ${ex().windowLabel} 剩余 ${ex().remainingPercent}%，将于 ${formatQuotaResetClock(ex().resetAtMs, ultra().nowMs)} 重置`}>
-                    {ex().bucketLabel} · {ex().windowLabel}余 {ex().remainingPercent}% · {formatQuotaResetClock(ex().resetAtMs, ultra().nowMs)} 重置
-                  </span>
-                  <button
-                    type="button"
-                    class="ultra-until-btn"
-                    aria-pressed={ultra().enabled && ultra().untilMs === ex().resetAtMs}
-                    disabled={ultra().disabled}
-                    title={`开启 Ultra 并将预算设至 ${ex().bucketLabel}（${ex().windowLabel}）重置前`}
-                    onClick={() => ex().onUseUntilReset()}
-                  >
-                    用到重置前
-                  </button>
-                </div>
-              )}</Show>
             </div>
           )}</Show>
           {props.right}
-          <Show when={props.running || props.stopping}>
-            <button
-              type="button"
-              class="stop-btn active"
-              disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}
-              aria-label={props.stopping ? "正在停止" : "停止"}
-              title={props.disconnected ? "连接已断开，等待重新连接" : stopTitle()}
-              onClick={props.onStop}
-            >
-              <Icon name="stop" size={14} />
-              <span class="stop-text">{props.stopping ? "正在停止…" : props.stopUnsupported ? "停止不可用" : "停止"}</span>
-            </button>
-          </Show>
-          <button
-            type="submit"
-            class={`send-btn${props.sending ? " is-sending" : ""}`}
-            aria-label={sendLabel()}
-            title={props.disconnected ? "连接已断开，等待重新连接" : props.sendUnsupported ? "当前服务不支持发送" : sendLabel()}
-            disabled={props.sending || props.sendUnsupported || (!props.retrySend && ((!props.text.trim() && !props.hasAttachments) || props.attachmentsReady === false))}
-          >
-            <Show when={props.sending} fallback={props.retrySend ? <span class="send-text">重试确认</span> : <Icon name="send" size={16} />}>
-              <span class="spinner sm" aria-hidden="true" />
-              <span class="send-text">发送中</span>
+          <div class="composer-go">
+            <Show when={props.running || props.stopping}>
+              <button
+                type="button"
+                class="stop-btn active"
+                disabled={props.disconnected || props.stopping || !props.running || props.stopUnsupported}
+                aria-label={props.stopping ? "正在停止" : "停止"}
+                title={props.disconnected ? "连接已断开，等待重新连接" : stopTitle()}
+                onClick={props.onStop}
+              >
+                <Icon name="stop" size={14} />
+                <span class="stop-text">{props.stopping ? "正在停止…" : props.stopUnsupported ? "停止不可用" : "停止"}</span>
+              </button>
             </Show>
-          </button>
+            <button
+              type="submit"
+              class={`send-btn${props.sending ? " is-sending" : ""}`}
+              aria-label={sendLabel()}
+              title={props.disconnected ? "连接已断开，等待重新连接" : props.sendUnsupported ? "当前服务不支持发送" : sendLabel()}
+              disabled={props.sending || props.sendUnsupported || (!props.retrySend && ((!props.text.trim() && !props.hasAttachments) || props.attachmentsReady === false))}
+            >
+              <Show when={props.sending} fallback={props.retrySend ? <span class="send-text">重试确认</span> : <Icon name="send" size={16} />}>
+                <span class="spinner sm" aria-hidden="true" />
+                <span class="send-text">发送中</span>
+              </Show>
+            </button>
+          </div>
         </div>
       </div>
     </form>

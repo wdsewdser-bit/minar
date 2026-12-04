@@ -39,16 +39,16 @@ const ledgerRank = (status: string) => {
   return rank < 0 ? LEDGER_ORDER.length : rank;
 };
 
-type LedgerUpdate = ChildNote & { text: string; entry: LedgerEntry | null };
-export interface LedgerTask {
+export type LedgerUpdate<T extends ChildNote = ChildNote> = T & { text: string; entry: LedgerEntry | null };
+export interface LedgerTask<T extends ChildNote = ChildNote> {
   id?: string;
   title: string;
-  latest: LedgerUpdate;
-  history: LedgerUpdate[];
+  latest: LedgerUpdate<T>;
+  history: LedgerUpdate<T>[];
 }
 
-export function groupLedger(notes: ChildNote[]): LedgerTask[] {
-  const groups = new Map<string | undefined, LedgerUpdate[]>();
+export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
+  const groups = new Map<string | undefined, LedgerUpdate<T>[]>();
   for (const note of notes) {
     const entry = parseLedgerEntry(note.content);
     const key = entry?.task_id ?? (note.taskKey?.trim() || undefined);

@@ -2,7 +2,7 @@ import { backgroundJobsFromEvents } from "./stateCore.ts";
 import { ComposerDrafts, type SubmittedDraft } from "./composerDraftCore.ts";
 import { randomUuid } from "./uuid.ts";
 import { selectContextUsage } from "./turnCore.ts";
-import { For, Show, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, untrack, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
@@ -14,11 +14,11 @@ import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./To
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { idleBackgroundNote, runActivity } from "./runStatusCore.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
-import { Markdown } from "./Markdown.tsx";
 import { MessageList } from "./Messages.tsx";
-import { Thinking } from "./Thinking.tsx";
-import { ChildSessionOpener, ReportLine, ToolActivity, ToolContentReader, toolActivity } from "./ToolActivity.tsx";
-import { ChatImageThumbs } from "./ChatImagePreview.tsx";
+import { ChildSessionOpener, SubagentLive, ToolContentReader, type SubagentLiveInfo } from "./ToolActivity.tsx";
+import { RunningAgents, SubagentDetail, SubagentList, childNearBottom, childScroller, followChildSessionEvents, type ChildTab, type ListMemory } from "./SubagentPanel.tsx";
+import { SidePanel, createDocked } from "./SidePanel.tsx";
+import { backLabel, createPanelNav, panelTop, type PanelStack } from "./panelNav.ts";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
@@ -26,26 +26,23 @@ import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
 import { applyTheme, notifyPref, themePref, zhOnly, zhReason } from "./prefs.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
-import { groupLedger, ledgerStatusLabel, ledgerTaskActive, type SessionFilter } from "./uiCore.ts";
+import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
 import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, ThinkingLevel, Tier, TierBindingTarget, UsageResult } from "./types.ts";
 import {
   buildChildSessionView,
-  formatSubagentDuration,
   mergeChildEvents,
   applyChildToolContent,
   carryLoadedToolContent,
   mergeSubagentItems,
   splitSubagents,
-  subagentStateLabel,
   restartChildPollOnDispatch,
   hasRunningSubagent,
   SubagentRefreshGate,
   childViewOpening,
   childViewLoadFailed,
   type ChildViewState,
-  type ChildSessionViewData,
 } from "./subagentCore.ts";
 import {
   HarnessRpcClient,
@@ -100,208 +97,6 @@ import type {
   WorkspaceInfo,
 } from "./types.ts";
 
-
-type ChildTab = "log" | "ledger";
-
-function childScroller() {
-  return typeof document === "undefined" ? null : document.querySelector<HTMLElement>(".child-session-head")?.closest<HTMLElement>(".dialog") ?? null;
-}
-
-function childNearBottom(el: HTMLElement | null) {
-  return !!el && el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-}
-
-// Measure before rendering incoming rows, not after the scroll range has changed.
-export function followChildSessionEvents(update: () => void, isCurrentLog: () => boolean, scrollBottom: () => void, showLatest: () => void) {
-  const nearBottom = childNearBottom(childScroller());
-  update();
-  if (!isCurrentLog()) return;
-  if (nearBottom) requestAnimationFrame(() => { if (isCurrentLog()) scrollBottom(); });
-  else showLatest();
-}
-
-function ChildTaskText(props: { text: string; earlier?: boolean }) {
-  const [expanded, setExpanded] = createSignal(false);
-  const [clipped, setClipped] = createSignal(false);
-  let text!: HTMLDivElement;
-  const measure = () => { if (!expanded()) setClipped(text.scrollHeight > text.clientHeight + 1); };
-  onMount(() => {
-    const observer = new ResizeObserver(measure);
-    observer.observe(text);
-    onCleanup(() => observer.disconnect());
-  });
-  createEffect(() => { props.text; expanded(); queueMicrotask(measure); });
-  return <>
-    <div ref={text} class={props.earlier ? "cs-task-text child-session-pre" : "cs-task-text"} classList={{ clamp: !expanded() }}>{props.text}</div>
-    <Show when={expanded() || clipped()}>
-      <button type="button" class="cs-expand" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>{expanded() ? "收起" : "展开全文"}</button>
-    </Show>
-  </>;
-}
-
-function childProcessCounts(round: ChildSessionViewData) {
-  const tools = toolActivity(round.toolEvents);
-  return {
-    count: tools.length,
-    failed: tools.filter(tool => tool.state === "failed").length,
-    running: tools.filter(tool => tool.state === "running").length,
-  };
-}
-
-function ChildProcess(props: { round: ChildSessionViewData; running: boolean; foldId: string }) {
-  const counts = createMemo(() => childProcessCounts(props.round));
-  const [opened, setOpened] = createSignal<boolean>();
-  const isOpen = () => opened() ?? (props.running || counts().failed > 0);
-  return <details class="cs-process" open={isOpen()}>
-    <summary onClick={event => { event.preventDefault(); setOpened(!isOpen()); }}>
-      过程 · {counts().count} 次工具{counts().failed ? " · " + counts().failed + " 失败" : ""}{counts().running ? " · 进行中 " + counts().running : ""}
-    </summary>
-    <ToolActivity events={props.round.toolEvents} />
-    <Show when={props.round.reasoningText || props.round.reasoningDeferred}>
-      <Thinking reasoning={props.round.reasoningText} deferred={props.round.reasoningDeferred} live={props.running} foldId={props.foldId} />
-    </Show>
-  </details>;
-}
-
-function LedgerStatusChip(props: { status?: string }) {
-  return <Show when={props.status}>{status => <span class={"cs-chip st-" + status()}>{ledgerStatusLabel(status())}</span>}</Show>;
-}
-
-// The same dialog is rendered by the app and by the offline replay preview.
-export function ChildSessionDialog(props: {
-  view: ChildViewState;
-  item?: SubagentItem;
-  tab: ChildTab;
-  onTab: (tab: ChildTab) => void;
-  onClose: () => void;
-  onScroll: () => void;
-  showLatest: boolean;
-  onLatest: () => void;
-  readTool?: (sessionId: string, seq: string) => Promise<void>;
-  footer: (running: boolean) => JSX.Element;
-}) {
-  const data = createMemo(() => buildChildSessionView(props.view.events));
-  // A resumed run can be visible in the parent before its first child event arrives.
-  const status = () => props.item?.state ?? (data().finished ? (data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus ?? "failed") : "running");
-  const running = () => status() === "running";
-  const ledger = createMemo(() => groupLedger([...data().earlier.flatMap(round => round.notes), ...data().notes]));
-  const taskCount = () => ledger().filter(task => task.id !== undefined).length;
-  const activeTask = () => ledger().find(task => task.id && ledgerTaskActive(task.latest.status ?? ""));
-  const latestReport = () => data().latestReport ?? props.item?.latest_report;
-  const tab = () => ledger().length ? props.tab : "log";
-  const id = createUniqueId();
-  let head!: HTMLDivElement;
-  onMount(() => {
-    const el = head.closest(".dialog");
-    el?.addEventListener("scroll", props.onScroll, { passive: true });
-    onCleanup(() => el?.removeEventListener("scroll", props.onScroll));
-  });
-  function focusTab(next: ChildTab) {
-    props.onTab(next);
-    head.querySelector<HTMLElement>(`#${CSS.escape(id + "-" + next)}`)?.focus({ preventScroll: true });
-  }
-  return <Dialog title="子代理会话详情" wide onClose={props.onClose} footer={<>
-    <Show when={tab() === "log" && props.showLatest}>
-      <button type="button" class="btn-secondary btn-sm cs-latest" onClick={props.onLatest}>↓ 最新进展</button>
-    </Show>
-    {props.footer(running())}
-  </>}>
-    <div class="child-session-head" ref={head}>
-      <div class="row1">
-        <span class={`subagent-badge state-${status()}`}>
-          <Show when={running() && !props.view.loading && !props.view.error}><span class="spinner sm" aria-hidden="true" /></Show>
-          <span>{subagentStateLabel(status())}</span>
-        </span>
-        <Show when={data().modelLabel}>{model => <span class="subagent-model mono" title={model()}>{model()}</span>}</Show>
-        <Show when={props.view.loadingMore}><span class="cs-loading muted" title="正在补载更早内容…">补载中</span></Show>
-        <Show when={ledger().length > 0}>
-          <div class="cs-tabs" role="tablist" aria-label="子代理会话详情" onKeyDown={event => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-            event.preventDefault();
-            focusTab(event.key === "Home" ? "log" : event.key === "End" ? "ledger" : tab() === "log" ? "ledger" : "log");
-          }}>
-            <button type="button" role="tab" id={id + "-log"} aria-selected={tab() === "log"} aria-controls={id + "-log-panel"} tabIndex={tab() === "log" ? 0 : -1} onClick={() => props.onTab("log")}>记录</button>
-            <button type="button" role="tab" id={id + "-ledger"} aria-selected={tab() === "ledger"} aria-controls={id + "-ledger-panel"} tabIndex={tab() === "ledger" ? 0 : -1} onClick={() => props.onTab("ledger")}>账本 {taskCount()}</button>
-          </div>
-        </Show>
-      </div>
-      <Show when={running()} fallback={
-        <Show when={activeTask()}>{task => {
-          const text = () => "进行中 · " + task().title + (task().latest.entry?.next_step ? " — 下一步：" + task().latest.entry?.next_step : "");
-          return <button type="button" class="child-session-now" title={text()} onClick={() => focusTab("ledger")}>{text()}</button>;
-        }}</Show>
-      }>
-        <Show when={latestReport()}>{report => <div class="child-session-now" aria-label="最新汇报" title={report().text}><span aria-hidden="true">● </span>{report().text}</div>}</Show>
-      </Show>
-    </div>
-    <Show when={!props.view.loading} fallback={<p class="muted">正在读取…</p>}>
-      <Show when={!(props.view.error && !props.view.events.length)} fallback={<p role="alert">{props.view.error}</p>}>
-        <Show when={props.view.error}><p class="inline-alert" role="alert">更早的内容没有读完（{props.view.error}）。下面是已读到的部分，点“刷新”重试。</p></Show>
-        <div id={id + "-log-panel"} role={ledger().length ? "tabpanel" : undefined} aria-labelledby={ledger().length ? id + "-log" : undefined} hidden={tab() !== "log"}>
-          <div class="child-session-view">
-            <ToolContentReader.Provider value={props.readTool}>
-              <For each={data().earlier}>{(round, index) => (
-                <details class="cs-earlier">
-                  <summary>第 {index() + 1} 轮 · {subagentStateLabel(round.terminalStatus === "succeeded" ? "completed" : round.terminalStatus ?? "failed")} · {childProcessCounts(round).count} 次工具</summary>
-                  <Show when={round.taskText}><ChildTaskText text={round.taskText} earlier /></Show>
-                  <Show when={round.toolEvents.length}><ToolActivity events={round.toolEvents} /></Show>
-                  <Show when={round.assistantText}><div class="cs-result"><Markdown text={round.assistantText} /></div></Show>
-                </details>
-              )}</For>
-              <Show when={data().taskText ? data().earlier.length + 1 : undefined} keyed>
-                <section class="cs-task"><strong>任务</strong><ChildTaskText text={data().taskText} /></section>
-              </Show>
-              <Show when={data().toolEvents.length || data().reasoningText || data().reasoningDeferred}>
-                <Show when={data().earlier.length + 1} keyed>{round =>
-                  <ChildProcess round={data()} running={running()} foldId={`child-think:${props.view.id}:${round}`} />
-                }</Show>
-              </Show>
-            </ToolContentReader.Provider>
-            <Show when={data().assistantText}>
-              <section class="cs-result"><strong>{running() ? "正在输出" : "子代理结论"}</strong><Markdown text={data().assistantText} /></section>
-            </Show>
-            <Show when={data().terminalReason}>
-              <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>{data().terminalReason}</div></div>
-            </Show>
-            <Show when={!data().earlier.length && !data().taskText && !data().toolEvents.length && !data().reasoningText && !data().reasoningDeferred && !data().assistantText && !data().terminalReason}>
-              <p class="muted">{running() ? "等待子代理产生输出…" : "暂无已保存内容。"}</p>
-            </Show>
-          </div>
-        </div>
-        <div id={id + "-ledger-panel"} role="tabpanel" aria-labelledby={id + "-ledger"} hidden={tab() !== "ledger"}>
-          <div class="cs-ledger">
-            <For each={ledger()} fallback={<p class="muted">暂无账本记录。</p>}>{task => (
-              <section class={"cs-ltask" + (task.latest.status && task.id ? " st-" + task.latest.status : "")}>
-                <div class="cs-ltask-title"><Show when={task.id}><LedgerStatusChip status={task.latest.status} /></Show><strong>{task.title}</strong><Show when={task.id}><span class="cs-task-id mono">{task.id}</span></Show></div>
-                <Show when={task.id} fallback={<For each={[...task.history, task.latest]}>{note => <p class="cs-note">{note.text}</p>}</For>}>
-                  <Show when={task.latest.text}><p class="cs-note">{task.latest.text}</p></Show>
-                  <Show when={!['done', 'superseded'].includes(task.latest.status ?? "") && task.latest.entry?.next_step}>
-                    <p class="cs-next"><b>下一步：</b>{task.latest.entry?.next_step}</p>
-                  </Show>
-                  <Show when={task.latest.entry}>{entry => <>
-                    <Show when={entry().anchors.length}><div class="cs-meta"><span>定位：</span><For each={entry().anchors}>{anchor =>
-                      <span class="cs-anchor" title={[anchor.path, anchor.note, anchor.text ?? anchor.match].filter(Boolean).join("\n")}>{anchor.path.split(/[\\/]/).filter(Boolean).pop() ?? anchor.path}</span>
-                    }</For></div></Show>
-                    <Show when={entry().evidence.length}><p class="cs-evidence">证据：{entry().evidence.map(n => "#" + n).join("、")}</p></Show>
-                  </>}</Show>
-                  <Show when={task.history.length}>
-                    <details class="cs-history">
-                      <summary>历史 {task.history.length} 条</summary>
-                      <For each={[...task.history].reverse()}>{note => <details class="cs-history-entry">
-                        <summary><LedgerStatusChip status={note.status} /><span>{note.text}</span></summary>
-                        <p class="cs-note">{note.text}</p>
-                      </details>}</For>
-                    </details>
-                  </Show>
-                </Show>
-              </section>
-            )}</For>
-          </div>
-        </div>
-      </Show>
-    </Show>
-  </Dialog>;
-}
 
 export function App() {
   createEffect(() => setChatImagePreviewOn(state().features.enable_chat_image_preview !== false));
@@ -368,7 +163,6 @@ export function App() {
   const [stoppingChild, setStoppingChild] = createSignal<string>();
   const [subagentsBySession, setSubagentsBySession] = createSignal<Record<string, SubagentItem[]>>({});
   const [subagentCountsBySession, setSubagentCountsBySession] = createSignal<Record<string, number>>({});
-  const [subagentListOpen, setSubagentListOpen] = createSignal(false);
   const [subagentListLoading, setSubagentListLoading] = createSignal(false);
   const [subagentListErrors, setSubagentListErrors] = createSignal<Record<string, string>>({});
   let childPollTimer: ReturnType<typeof setTimeout> | undefined;
@@ -399,8 +193,45 @@ export function App() {
   const selection=()=>activeSession()?.auto_tier_selection??{tier_auto:false,effort_auto:false,baseline_tier:activeSession()?.baseline_tier??"med",baseline_effort:activeSession()?.thinking??"medium"};
   const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
   /** 手机底部弹层 / Mobile bottom sheets. */
-  const [sheet, setSheet] = createSignal<null | "sessions" | "controls" | "ledger" | "quota">(null);
-  const [ledgerOpen, setLedgerOpen] = createSignal(false);
+  const [sheet, setSheet] = createSignal<null | "sessions" | "controls" | "quota">(null);
+  // 右侧面板（账本 / 子代理列表 / 子代理详情）：导航栈与浏览器历史同步 / Side panel stack mirrored into browser history.
+  const [panelStack, setPanelStack] = createSignal<PanelStack>([]);
+  const panelView = createMemo(() => panelTop(panelStack()));
+  const ledgerOpen = () => panelView()?.kind === "ledger";
+  const subagentListOpen = () => panelView()?.kind === "agents";
+  const docked = createDocked();
+  const listMemory: ListMemory = { sessionId: "", scrollTop: 0 };
+  let panelOpener: HTMLElement | null = null;
+  let approvalsWanted = false;
+  const restoreFocusAfterPanel = () => queueMicrotask(() => {
+    if (approvalsWanted) {
+      approvalsWanted = false;
+      document.querySelector<HTMLElement>(".approvals button:not([disabled])")?.focus();
+      return;
+    }
+    const active = document.activeElement;
+    if ((!active || active === document.body) && panelOpener?.isConnected) panelOpener.focus({ preventScroll: true });
+  });
+  const panelNav = createPanelNav({
+    history: {
+      get state() { return window.history.state; },
+      pushState: (data, unused) => window.history.pushState(data, unused),
+      replaceState: (data, unused) => window.history.replaceState(data, unused),
+      go: (delta) => window.history.go(delta),
+    },
+    token: randomUuid(),
+    onChange: (stack, previous, how) => {
+      if (!previous.length && stack.length && how === "push") panelOpener = document.activeElement as HTMLElement | null;
+      if (!stack.length) Object.assign(listMemory, { sessionId: "", scrollTop: 0, childId: undefined, reveal: false });
+      setPanelStack(stack);
+      if (previous.length && !stack.length) restoreFocusAfterPanel();
+    },
+  });
+  onMount(() => {
+    const onPopState = (event: PopStateEvent) => panelNav.popstate(event.state);
+    window.addEventListener("popstate", onPopState);
+    onCleanup(() => { window.removeEventListener("popstate", onPopState); panelNav.dispose(); });
+  });
   const [sessionFilter, setSessionFilter] = createSignal<SessionFilter>("active");
   const [revertTarget, setRevertTarget] = createSignal<{ messageId: string; turn: number; text: string } | null>(null);
   const [revertMode, setRevertMode] = createSignal<RevertMode>("context_only");
@@ -1154,12 +985,22 @@ export function App() {
     const cv = childView();
     return !!cv && !buildChildSessionView(cv.events).finished;
   });
-  const subagentTimerNeeded = createMemo(() => hasRunningSubagentInList() || childViewUnfinished());
+  // 时间线子代理行和汇总条也要走表 / Timeline rows and the running bar tick too.
+  const subagentTimerNeeded = createMemo(() => hasRunningSubagentInList() || childViewUnfinished() || runningSubagents() > 0);
 
   // 列表打开且有运行中的子代理时定期刷新，最新汇报才会更新 / Refresh while open with running children so latest reports update.
   createEffect(() => {
     const sid = state().activeSessionId;
     if (!sid || !hasRunningSubagentInList()) return;
+    const id = setInterval(() => void refreshSubagents(sid), 5000);
+    onCleanup(() => clearInterval(id));
+  });
+
+  // 列表没开时，时间线行和汇总条同样要最新汇报 / With the list closed, timeline rows and the running bar still need fresh reports.
+  const pollBehindTimeline = createMemo(() => !subagentListOpen() && hasRunningSubagent(activeSubagents()));
+  createEffect(() => {
+    const sid = state().activeSessionId;
+    if (!ready() || !sid || !pollBehindTimeline()) return;
     const id = setInterval(() => void refreshSubagents(sid), 5000);
     onCleanup(() => clearInterval(id));
   });
@@ -1172,8 +1013,22 @@ export function App() {
     onCleanup(() => clearInterval(id));
   });
 
-  async function openSubagentList() {
-    setSubagentListOpen(true);
+  const subagentLookup = createMemo(() => {
+    const byChild = new Map<string, SubagentItem>();
+    const byCall = new Map<string, SubagentItem>();
+    for (const item of activeSubagents()) {
+      if (item.child_id) byChild.set(item.child_id, item);
+      if (item.call_id) byCall.set(item.call_id, item);
+    }
+    return { byChild, byCall };
+  });
+  const subagentLive: SubagentLiveInfo = {
+    lookup: (childId, callId) => (childId ? subagentLookup().byChild.get(childId) : undefined) ?? (callId ? subagentLookup().byCall.get(callId) : undefined),
+    now: () => subagentListNow(),
+  };
+
+  /** 打开子代理列表时重读一次 / Re-read the list whenever it opens. */
+  async function loadSubagentList() {
     const sid = state().activeSessionId;
     if (!sid || !ready()) return;
     setSubagentListLoading(true);
@@ -1183,6 +1038,12 @@ export function App() {
       setSubagentListLoading(false);
     }
   }
+
+  createEffect(on(subagentListOpen, (open) => { if (open) void loadSubagentList(); }));
+  const openSubagentList = () => panelNav.open({ kind: "agents" });
+  const toggleSubagentList = () => (subagentListOpen() ? panelNav.close() : openSubagentList());
+  const toggleLedger = () => (ledgerOpen() ? panelNav.close() : panelNav.open({ kind: "ledger" }));
+  const openSubagent = (childId: string) => panelNav.open({ kind: "agent", childId, parentId: state().activeSessionId ?? undefined });
 
   const closeChildSession = () => {
     clearChildPoll();
@@ -1276,6 +1137,21 @@ export function App() {
       }
     }
   }
+
+  // 面板顶层决定正在看哪个子会话；离开详情即停轮询 / The panel top decides which child is open; leaving it stops polling.
+  createEffect(() => {
+    const view = panelView();
+    untrack(() => {
+      if (view?.kind === "agent") {
+        if (childView()?.id !== view.childId) void openChildSession(view.childId, view.parentId);
+      } else if (childView()) closeChildSession();
+    });
+  });
+  createEffect(() => {
+    const sid = state().activeSessionId ?? undefined;
+    panelStack();
+    if (sid) untrack(() => panelNav.followSession(sid));
+  });
 
   const toolReads = new Map<string, Promise<void>>();
   const loadToolContent = (sessionId: string, seq: string): Promise<void> => {
@@ -1620,7 +1496,11 @@ export function App() {
   let lastPending = 0;
   createEffect(() => {
     const n = pendingPermissions().length;
-    if (n > lastPending) setSheet((s) => (s === "controls" || s === "sessions" || s === "ledger" || s === "quota" ? null : s));
+    if (n > lastPending) {
+      setSheet((s) => (s === "controls" || s === "sessions" || s === "quota" ? null : s));
+      // 账本盖住页面时照旧让位给审批卡；子代理视图保留，头部给“待审批”入口 / A covering ledger yields to the approval; subagent views keep a header shortcut.
+      untrack(() => { if (!docked() && ledgerOpen()) panelNav.close(); });
+    }
     lastPending = n;
   });
 
@@ -1655,7 +1535,7 @@ export function App() {
   };
   // 打开账本时若还没有当前会话的快照，自动读一次（只读）/ Fetch a read-only tower snapshot when the ledger opens.
   createEffect(() => {
-    const open = ledgerOpen() || sheet() === "ledger";
+    const open = ledgerOpen();
     const s = activeSession();
     // 读失败后忙碌标志复位会让这里重跑；失败过的会话不再自动重读，否则请求和提示会无限重复。
     // The busy flag resetting reruns this effect; a failed session is not re-read, or the request and its notice repeat forever.
@@ -1904,6 +1784,18 @@ export function App() {
     />
   );
 
+  const panelAgent = () => {
+    const view = panelView();
+    return view?.kind === "agent" ? activeSubagents().find((child) => child.child_id === view.childId) : undefined;
+  };
+  const panelLabel = () => (ledgerOpen() ? "账本" : subagentListOpen() ? "子代理列表" : "子代理会话详情");
+  const panelTitle = () => ledgerOpen()
+    ? <><strong>账本</strong><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show></>
+    : subagentListOpen()
+      ? <><strong>子代理</strong><Show when={runningSubagents() > 0}><span class="count running">{runningSubagents()} 运行中</span></Show></>
+      : <strong class="truncate">{panelAgent()?.name || "子代理"}</strong>;
+  const panelViewKey = () => { const view = panelView(); return view ? view.kind + (view.kind === "agent" ? ":" + view.childId : "") : ""; };
+
   const topTitle = () => (view() === "settings" ? "设置" : activeSession() ? activeSession()!.title || "未命名会话" : "Harness");
 
   return (
@@ -1934,7 +1826,7 @@ export function App() {
         </div>
       }
     >
-      <div class={`app view-${view()}${ledgerOpen() && view() === "chat" ? " ledger-open" : ""}`}>
+      <div class={`app view-${view()}${panelView() && view() === "chat" ? " panel-open" : ""}`}>
         <fieldset class="auth-controls" disabled={!ready()} data-region="sidebar" title={!ready() ? "先配对或等待重新连接" : ""}>
           <aside class="sidebar" aria-label="会话侧栏">
             <div class="brand">
@@ -1971,9 +1863,9 @@ export function App() {
             <div class="desktop-only"><QuotaIndicator {...quotaProps()} /></div>
             <Show when={view() === "chat"}>
               <Show when={subagentCount() > 0}>
-                <SubagentButtons running={runningSubagents()} total={subagentCount()} onOpen={() => void openSubagentList()} />
+                <SubagentButtons running={runningSubagents()} total={subagentCount()} active={subagentListOpen() || panelView()?.kind === "agent"} onOpen={toggleSubagentList} />
               </Show>
-              <button type="button" class={`ledger-btn desktop-only${ledgerOpen() ? " on" : ""}`} aria-pressed={ledgerOpen()} aria-label="账本" title="账本：记忆塔、已钉住、笔记" onClick={() => setLedgerOpen((v) => !v)}>
+              <button type="button" class={`ledger-btn desktop-only${ledgerOpen() ? " on" : ""}`} aria-pressed={ledgerOpen()} aria-label="账本" title="账本：任务、已钉住、记忆塔" onClick={toggleLedger}>
                 <Icon name="ledger" /><span>账本</span><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show>
               </button>
               <button type="button" class="icon-btn touch mobile-only" aria-label="会话设置与更多" onClick={() => setSheet("controls")}>
@@ -2083,7 +1975,8 @@ export function App() {
                       </button>
                     </Show>
                     <ToolContentReader.Provider value={loadToolContent}>
-                    <ChildSessionOpener.Provider value={id => void openChildSession(id)}>
+                    <ChildSessionOpener.Provider value={openSubagent}>
+                    <SubagentLive.Provider value={subagentLive}>
                     <MessageList
                       session={activeSession()}
                       turnQuotaReadings={turnQuotaBySession()[activeSession()?.session_id ?? ""]}
@@ -2102,11 +1995,15 @@ export function App() {
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
                       onFeedback={setActionFeedback}
                     />
+                    </SubagentLive.Provider>
                     </ChildSessionOpener.Provider>
                     </ToolContentReader.Provider>
                   </div>
                 </div>
                 <div class="composer-dock col">
+                  <Show when={subagentGroups().running.length > 0 && !subagentListOpen()}>
+                    <RunningAgents items={subagentGroups().running} now={subagentListNow()} onOpen={openSubagent} onShowAll={openSubagentList} />
+                  </Show>
                   {approvals()}
                   <Show when={canUndoRevert()}>
                     <div class="revert-undo" role="status">
@@ -2159,14 +2056,59 @@ export function App() {
                   <div class="composer-status" role="status">{statusLine()}</div>
                 </div>
               </div>
-              <Show when={ledgerOpen()}>
-                <aside class="ledger-drawer" aria-label="账本">
-                  <div class="drawer-head">
-                    <strong>账本</strong>
-                    <button type="button" class="icon-btn" aria-label="关闭账本" onClick={() => setLedgerOpen(false)}><Icon name="close" /></button>
-                  </div>
-                  <div class="drawer-body">{ledgerPanel()}</div>
-                </aside>
+              <Show when={panelView()}>
+                <SidePanel
+                  label={panelLabel()}
+                  title={panelTitle()}
+                  backLabel={backLabel(panelStack())}
+                  onBack={() => panelNav.back()}
+                  onClose={() => panelNav.close()}
+                  docked={docked()}
+                  viewKey={panelViewKey()}
+                  approvals={docked() ? 0 : pendingPermissions().length}
+                  onApprovals={() => { approvalsWanted = true; panelNav.close(); }}
+                  actions={<Show when={subagentListOpen()}>
+                    <button type="button" class="icon-btn touch" aria-label="刷新子代理列表" title="刷新" disabled={subagentListLoading() || !ready()} onClick={() => void loadSubagentList()}><Icon name="refresh" size={16} /></button>
+                  </Show>}
+                >
+                  <Show when={ledgerOpen()}>
+                    <div class="panel-scroll ledger-scroll">{ledgerPanel()}</div>
+                  </Show>
+                  <Show when={subagentListOpen() && state().activeSessionId} keyed>{(sid) =>
+                    <SubagentList
+                      sessionId={sid as string}
+                      items={activeSubagents()}
+                      loading={subagentListLoading()}
+                      error={subagentListErrors()[sid as string]}
+                      serverTotal={serverSubagentTotal()}
+                      now={subagentListNow()}
+                      doneOpen={subagentDoneOpen()}
+                      onDoneToggle={setSubagentDoneOpen}
+                      onOpen={(item) => openSubagent(item.child_id)}
+                      memory={listMemory}
+                    />
+                  }</Show>
+                  <Show when={panelView()?.kind === "agent" && childView()?.id} keyed>{(id) =>
+                    <SubagentDetail
+                      view={childView()!}
+                      item={activeSubagents().find((child) => child.child_id === id)}
+                      tab={childTab()}
+                      now={subagentListNow()}
+                      onTab={switchChildTab}
+                      onScroll={childScrolled}
+                      showLatest={childHasNew()}
+                      onLatest={scrollChildBottom}
+                      onShowAll={panelStack().some((v) => v.kind === "agents") ? undefined : () => { listMemory.sessionId = state().activeSessionId ?? ""; listMemory.scrollTop = 0; listMemory.childId = id as string; listMemory.reveal = true; panelNav.showAllAgents(); }}
+                      readTool={loadChildToolContent}
+                      footer={(running) => <>
+                        <Show when={running && childView()?.parentId && !isUnsupported("session.subagent_stop")}>
+                          <button type="button" class="btn-danger-ghost btn-sm" disabled={!ready() || stoppingChild() === id} onClick={() => void stopChildSession(childView()!.parentId!, id as string)}>停止子代理</button>
+                        </Show>
+                        <button type="button" class="btn-secondary btn-sm" disabled={childView()?.loading} onClick={() => void openChildSession(id as string, childView()?.parentId)}>刷新</button>
+                      </>}
+                    />
+                  }</Show>
+                </SidePanel>
               </Show>
             </div>
           </Show>
@@ -2185,11 +2127,11 @@ export function App() {
                 <div class="sheet-v">{stopButton("touch")}</div>
               </div>
               <Show when={subagentCount() > 0}>
-                <button type="button" class="sheet-row link" onClick={() => { setSheet(null); void openSubagentList(); }}>
+                <button type="button" class="sheet-row link" onClick={() => { setSheet(null); openSubagentList(); }}>
                   <span class="sheet-k">子代理</span><span class="sheet-v muted">{runningSubagents()} 个运行中 · 共 {subagentCount()} 个 <Icon name="chevron" size={15} /></span>
                 </button>
               </Show>
-              <button type="button" class="sheet-row link" onClick={() => setSheet("ledger")}>
+              <button type="button" class="sheet-row link" onClick={() => { setSheet(null); panelNav.open({ kind: "ledger" }); }}>
                 <span class="sheet-k">账本</span><span class="sheet-v muted">{ledgerCount()} 项 <Icon name="chevron" size={15} /></span>
               </button>
               <button type="button" class="sheet-row link" onClick={() => setSheet("quota")}>
@@ -2204,9 +2146,6 @@ export function App() {
               </Show>
             </Sheet>
           </Show>
-          <Show when={sheet() === "ledger"}>
-            <Sheet title="账本" onBack={() => setSheet("controls")} onClose={() => setSheet(null)}>{ledgerPanel()}</Sheet>
-          </Show>
           <Show when={sheet() === "quota"}>
             <Sheet title="额度与缓存" onBack={() => setSheet("controls")} onClose={() => setSheet(null)}><QuotaDetails {...quotaProps()} /></Sheet>
           </Show>
@@ -2219,78 +2158,6 @@ export function App() {
             {stopButton()}
           </div>
         </Show>
-
-        <Show when={subagentListOpen()}>
-          <Dialog title="子代理列表" wide onClose={() => setSubagentListOpen(false)}
-            footer={<>
-              <button type="button" class="btn-secondary" disabled={subagentListLoading()} onClick={() => { const sid = state().activeSessionId; if (sid) void refreshSubagents(sid); }}>刷新</button>
-              <button type="button" class="btn-primary" onClick={() => setSubagentListOpen(false)}>关闭</button>
-            </>}>
-            <Show when={!subagentListLoading() || activeSubagents().length > 0} fallback={<p class="muted">正在加载子代理列表…</p>}>
-              <Show when={activeSubagents().length > 0} fallback={<p class="muted">当前会话暂无子代理记录。</p>}>
-                {(() => {
-                  const row = (item: SubagentItem) => {
-                    const modelText = () => [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
-                    const durText = () => formatSubagentDuration(item, subagentListNow());
-                    const summaryText = () => item.task_summary || item.trigger_reason || item.brief || "子代理任务";
-                    return (<>
-                      <button
-                        type="button"
-                        class={`subagent-row${item.state === "running" ? " is-running" : ""}${item.state === "failed" ? " is-failed" : ""}`}
-                        disabled={!item.child_session || !item.child_id}
-                        onClick={() => { if (item.child_session && item.child_id) { setSubagentListOpen(false); void openChildSession(item.child_id); } }}
-                      >
-                        <div class="subagent-row-top">
-                          <span class={`subagent-badge state-${item.state}`}>
-                            <Show when={item.state === "running"}><span class="spinner sm" aria-hidden="true" /></Show>
-                            <span>{subagentStateLabel(item.state)}</span>
-                          </span>
-                          <Show when={modelText()}><span class="subagent-model mono">{modelText()}</span></Show>
-                          <Show when={item.readonly}><span class="subagent-tag">只读</span></Show>
-                          <Show when={item.automatic}><span class="subagent-tag">{item.trigger === "prefetch" ? "预取" : "防滑坡"}</span></Show>
-                          <Show when={durText()}><span class="subagent-dur mono">{durText()}</span></Show>
-                        </div>
-                        <div class="subagent-row-brief"><Show when={item.name}>{name => <strong>{name()} · </strong>}</Show>{summaryText()}</div>
-                        <Show when={item.latest_report?.text}>{text => <div class="subagent-row-report"><ReportLine text={text()} /></div>}</Show>
-                        <Show when={item.error}><div class="subagent-row-err">{item.error}</div></Show>
-                        <Show when={!item.child_session || !item.child_id}><div class="muted subagent-row-legacy">旧记录无独立子会话</div></Show>
-                      </button>
-                      <Show when={(item.latest_report?.images?.length ?? 0) > 0}>
-                        <div class="subagent-row-images"><ChatImageThumbs name={() => item.name || "子代理汇报"} images={item.latest_report?.images} grid /></div>
-                      </Show>
-                    </>);
-                  };
-                  return (<>
-                    <p class="subagent-summary">运行中 {subagentGroups().running.length} · 已结束 {subagentGroups().finished.length} · 共 {activeSubagents().length}</p>
-                    <Show when={subagentListErrors()[state().activeSessionId ?? ""]}>{err => <p class="inline-note" role="alert">列表加载失败，下面只显示本地已知的子代理：{err()}</p>}</Show>
-                    <Show when={serverSubagentTotal() > activeSubagents().length}><p class="muted">服务端记录了 {serverSubagentTotal()} 个子代理，这里只拿到 {activeSubagents().length} 个，请点“刷新”。</p></Show>
-                    <Show when={subagentGroups().running.length > 0}><div class="subagent-list subagent-running"><For each={subagentGroups().running}>{row}</For></div></Show>
-                    <Show when={subagentGroups().finished.length > 0}>
-                      <details class="fold subagent-done" open={subagentDoneOpen() ?? subagentGroups().running.length === 0} onToggle={event => setSubagentDoneOpen(event.currentTarget.open)}>
-                        <summary><span class="chev" aria-hidden="true" /><span class="k">已结束 {subagentGroups().finished.length} 个</span></summary>
-                        <div class="subagent-list"><For each={subagentGroups().finished}>{row}</For></div>
-                      </details>
-                    </Show>
-                  </>);
-                })()}
-              </Show>
-            </Show>
-          </Dialog>
-        </Show>
-
-        <Show when={childView()}>{view => {
-          const item = () => activeSubagents().find(child => child.child_id === view().id);
-          return <ChildSessionDialog view={view()} item={item()} tab={childTab()} onTab={switchChildTab}
-            onClose={closeChildSession} onScroll={childScrolled} showLatest={childHasNew()} onLatest={scrollChildBottom}
-            readTool={loadChildToolContent}
-            footer={running => <>
-              <Show when={running && view().parentId && !isUnsupported("session.subagent_stop")}>
-                <button type="button" class="btn-secondary" disabled={stoppingChild() === view().id} onClick={() => void stopChildSession(view().parentId!, view().id)}>停止子代理</button>
-              </Show>
-              <button type="button" class="btn-secondary" disabled={view().loading} onClick={() => void openChildSession(view().id, view().parentId)}>刷新</button>
-              <button type="button" class="btn-primary" onClick={closeChildSession}>关闭</button>
-            </>} />;
-        }}</Show>
 
         <Show when={createModalOpen()}>
           <Dialog

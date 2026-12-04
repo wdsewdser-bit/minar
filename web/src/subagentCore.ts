@@ -1,4 +1,5 @@
 import { compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
+import { formatElapsed } from "./runStatusCore.ts";
 import type { DurableEvent, LatestReport, SubagentItem } from "./types.ts";
 
 export function restartChildPollOnDispatch(
@@ -96,15 +97,18 @@ export function subagentStateLabel(state: string | undefined): string {
   return STATE_LABELS[state ?? "running"] ?? (state || "运行中");
 }
 
+/** 给人看的耗时：一分钟以上按分、时 / Human duration; minutes and hours past one minute. */
+export function formatDurationMs(ms: number): string {
+  if (ms >= 60_000) return formatElapsed(ms / 1000);
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+}
+
 export function formatSubagentDuration(item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">, now: number): string {
   if (item.state === "running" && typeof item.started_at_ms === "number") {
     const ms = Math.max(Number(item.duration_ms ?? 0), now - item.started_at_ms);
-    return ms >= 60_000 ? `已 ${Math.floor(ms / 60_000)} 分 ${Math.floor((ms % 60_000) / 1000)} 秒` : `已 ${Math.max(0, Math.round(ms / 1000))} 秒`;
+    return "已 " + formatElapsed(ms / 1000);
   }
-  if (typeof item.duration_ms === "number") {
-    return item.duration_ms >= 1000 ? `${(item.duration_ms / 1000).toFixed(1)} s` : `${item.duration_ms} ms`;
-  }
-  return "";
+  return typeof item.duration_ms === "number" ? formatDurationMs(item.duration_ms) : "";
 }
 
 /** 列表与徽标共用的口径 / One source for the list header and the badge. */

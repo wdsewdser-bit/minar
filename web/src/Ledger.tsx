@@ -1,25 +1,185 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
-import type { SessionView } from "./types.ts";
-import { parseLedgerEntry, towerDigest } from "./uiCore.ts";
+import type { PinnedItem, SessionView } from "./types.ts";
+import { isFoldOpen, ledgerStatusLabel, setFoldOpen, towerDigest } from "./uiCore.ts";
+import {
+  buildLedgerModel, isClosedStatus, ledgerItems, previewCount, recordLine, segmentText,
+  type LedgerCard, type LedgerModel, type LedgerRecord, type TextBlock,
+} from "./ledgerView.ts";
 import { Icon } from "./ui.tsx";
 
 export interface TowerSnapshot { sessionId: string; revision: string; raw: unknown; text: string }
 
 const KIND_LABELS: Record<string, string> = { message: "消息", file_slice: "文件片段", note: "笔记" };
+const NOTE_KINDS: Record<string, string> = { note: "笔记", progress: "进展", decision: "决定" };
 
-/**
- * 账本：记忆塔摘要（可查看只读原文）、已钉住、笔记 / Ledger: tower digest with read-only raw view,
- * pinned items and notes. 桌面在右侧抽屉，手机在底部弹层里 / Drawer on desktop, sheet on mobile.
- */
-function taskNote(content: string): string {
-  const value = parseLedgerEntry(content);
-  if (!value) return content;
-  const anchors = value.anchors.map(a => a.path).join("、");
-  const evidence = value.evidence.map(n => "#" + n).join("、");
-  return [value.title + " [" + value.task_id + "]", value.text, value.next_step && "下一步：" + value.next_step,
-    anchors && "定位：" + anchors, evidence && "证据：" + evidence].filter(Boolean).join("　");
+export interface PinControl { disabled: boolean; toggle: (noteId: string, pinned: boolean) => void }
+
+function Block(props: { block: TextBlock }) {
+  return <Show when={props.block.kind === "decision"} fallback={
+    <p><Show when={props.block.label}><b class="lg-label">{props.block.label}</b></Show>{props.block.text}</p>
+  }>
+    <p class="lg-decision"><b>决定</b>{props.block.text}</p>
+  </Show>;
 }
 
+/** 分段排版的长文；超过约 limit 个字先收起 / Segmented long text, clipped after about `limit` characters. */
+export function LongText(props: { text: string; foldId: string; limit?: number }) {
+  const blocks = createMemo(() => segmentText(props.text));
+  const preview = () => previewCount(blocks(), props.limit ?? 220);
+  const clipped = () => preview() < blocks().length;
+  const expanded = () => isFoldOpen(props.foldId);
+  return <div class="lg-text">
+    <For each={expanded() || !clipped() ? blocks() : blocks().slice(0, preview())}>{(block) => <Block block={block} />}</For>
+    <Show when={clipped()}>
+      <button type="button" class="lg-more" aria-expanded={expanded()} onClick={() => setFoldOpen(props.foldId, !expanded())}>
+        {expanded() ? "收起" : `展开全文（${props.text.length} 字）`}
+      </button>
+    </Show>
+  </div>;
+}
+
+function StatusChip(props: { status?: string }) {
+  return <Show when={props.status}>{(status) => <span class={"cs-chip st-" + status()}>{ledgerStatusLabel(status())}</span>}</Show>;
+}
+
+function Flags(props: { record: LedgerRecord }) {
+  return <>
+    <Show when={props.record.unverified}><span class="lg-warn"><Icon name="alert" size={12} />证据未验证</span></Show>
+    <Show when={props.record.pinned}><span class="lg-pinned"><Icon name="pin" size={12} />已钉住</span></Show>
+  </>;
+}
+
+function PinButton(props: { record: LedgerRecord; pin?: PinControl }) {
+  return <Show when={props.pin && props.record.noteId}>
+    <button type="button" class="btn-ghost btn-sm lg-pin" disabled={props.pin!.disabled} onClick={() => props.pin!.toggle(props.record.noteId!, !props.record.pinned)}>
+      {props.record.pinned ? "取消钉住" : "钉住"}
+    </button>
+  </Show>;
+}
+
+/** 决定与标记过的旧记录：不能只藏在历史里 / Older decisions and flagged records kept visible. */
+function KeptRecord(props: { record: LedgerRecord; foldId: string; pin?: PinControl }) {
+  return <li class="lg-record">
+    <LongText text={props.record.text || recordLine(props.record)} foldId={props.foldId} limit={120} />
+    <div class="lg-meta"><Flags record={props.record} /><span class="spacer" /><PinButton record={props.record} pin={props.pin} /></div>
+  </li>;
+}
+
+function HistoryEntry(props: { record: LedgerRecord; foldId: string; pin?: PinControl }) {
+  return <li>
+    <details class="lg-entry" open={isFoldOpen(props.foldId)} onToggle={(event) => setFoldOpen(props.foldId, event.currentTarget.open)}>
+      <summary><StatusChip status={props.record.status} /><span class="lg-line">{recordLine(props.record)}</span></summary>
+      <Show when={isFoldOpen(props.foldId)}>
+        <LongText text={props.record.text || props.record.content} foldId={props.foldId + ":text"} limit={600} />
+        <Show when={props.record.entry?.next_step}><p class="lg-entry-next"><b class="lg-label">下一步：</b>{props.record.entry?.next_step}</p></Show>
+        <div class="lg-meta"><Flags record={props.record} /><span class="spacer" /><PinButton record={props.record} pin={props.pin} /></div>
+      </Show>
+    </details>
+  </li>;
+}
+
+const fileName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+
+export function LedgerTaskCard(props: { card: LedgerCard; foldKey: string; pin?: PinControl }) {
+  const card = () => props.card;
+  const open = () => isFoldOpen(props.foldKey, !isClosedStatus(card().status));
+  const entry = () => card().latest.entry;
+  const nextStep = () => (isClosedStatus(card().status) ? "" : entry()?.next_step ?? "");
+  const key = (suffix: string) => props.foldKey + ":" + suffix;
+  return <details class={"lg-task" + (card().status ? " st-" + card().status : "")} open={open()} onToggle={(event) => { if (event.currentTarget.open !== open()) setFoldOpen(props.foldKey, event.currentTarget.open); }}>
+    <summary>
+      <span class="chev" aria-hidden="true" />
+      <span class="lg-head">
+        <span class="lg-title">{card().title}</span>
+        <span class="lg-sub">
+          <StatusChip status={card().status} />
+          <span class="lg-id mono">{card().id}</span>
+          <Show when={card().history.length}><span>{card().history.length + 1} 条记录</span></Show>
+          <Show when={card().latest.unverified}><span class="lg-warn"><Icon name="alert" size={12} />证据未验证</span></Show>
+        </span>
+      </span>
+    </summary>
+    <Show when={open()}>
+      <div class="lg-body">
+        <Show when={card().latest.text}><LongText text={card().latest.text} foldId={key("latest")} /></Show>
+        <Show when={nextStep()}><div class="lg-next"><b>下一步</b><LongText text={nextStep()} foldId={key("next")} limit={160} /></div></Show>
+        <Show when={card().decisions.length}>
+          <div class="lg-kept"><h5>此前的决定</h5><ul><For each={card().decisions}>{(record) => <KeptRecord record={record} foldId={key("kept:" + record.seq)} pin={props.pin} />}</For></ul></div>
+        </Show>
+        <Show when={card().flagged.length}>
+          <div class="lg-kept"><h5>已钉住或待核实</h5><ul><For each={card().flagged}>{(record) => <KeptRecord record={record} foldId={key("kept:" + record.seq)} pin={props.pin} />}</For></ul></div>
+        </Show>
+        <Show when={entry()?.anchors.length}>
+          <div class="lg-anchors"><span class="lg-k">定位</span><For each={entry()!.anchors}>{(anchor) =>
+            <span class="cs-anchor" title={[anchor.path, anchor.note, anchor.text ?? anchor.match].filter(Boolean).join("\n")}>{fileName(anchor.path)}</span>
+          }</For></div>
+        </Show>
+        <div class="lg-meta">
+          <Show when={entry()?.evidence.length}><span>证据 {entry()!.evidence.map((n) => "#" + n).join("、")}</span></Show>
+          <Show when={card().latest.pinned}><span class="lg-pinned"><Icon name="pin" size={12} />已钉住</span></Show>
+          <span class="spacer" />
+          <PinButton record={card().latest} pin={props.pin} />
+        </div>
+        <Show when={card().history.length}>
+          <details class="lg-history" open={isFoldOpen(key("history"))} onToggle={(event) => setFoldOpen(key("history"), event.currentTarget.open)}>
+            <summary>历史 {card().history.length} 条</summary>
+            <Show when={isFoldOpen(key("history"))}>
+              <ol><For each={card().history}>{(record) => <HistoryEntry record={record} foldId={key("entry:" + record.seq)} pin={props.pin} />}</For></ol>
+            </Show>
+          </details>
+        </Show>
+      </div>
+    </Show>
+  </details>;
+}
+
+/** 任务卡（进行中的展开，结束的收进一组）加零散笔记 / Task cards plus loose notes; shared with the subagent ledger tab. */
+export function LedgerTasks(props: { model: LedgerModel; foldPrefix: string; pin?: PinControl; emptyText: string }) {
+  const openIds = createMemo(() => props.model.open.map((card) => card.id));
+  const closedIds = createMemo(() => props.model.closed.map((card) => card.id));
+  const byId = createMemo(() => new Map([...props.model.open, ...props.model.closed].map((card) => [card.id, card])));
+  const closedKey = () => props.foldPrefix + ":closed";
+  // 按任务编号做 key，新记录到达时卡片和展开状态保持 / Keyed by task id so new records keep cards and fold state.
+  const Card = (cardProps: { id: string }) => <Show when={byId().get(cardProps.id)}>{(card) => <LedgerTaskCard card={card()} foldKey={props.foldPrefix + ":task:" + cardProps.id} pin={props.pin} />}</Show>;
+  return <>
+    <Show when={openIds().length || closedIds().length || props.model.loose.length} fallback={<p class="empty-hint">{props.emptyText}</p>}>
+      <Show when={openIds().length || closedIds().length}>
+        <section class="lg-sec">
+          <div class="sec-head"><h4>任务</h4><span class="count">{openIds().length} 个未结束</span></div>
+          <For each={openIds()} fallback={<p class="empty-hint">没有进行中的任务</p>}>{(id) => <Card id={id} />}</For>
+          <Show when={closedIds().length}>
+            <details class="lg-closed" open={isFoldOpen(closedKey())} onToggle={(event) => setFoldOpen(closedKey(), event.currentTarget.open)}>
+              <summary><span class="chev" aria-hidden="true" />已结束 {closedIds().length} 个任务</summary>
+              <Show when={isFoldOpen(closedKey())}><For each={closedIds()}>{(id) => <Card id={id} />}</For></Show>
+            </details>
+          </Show>
+        </section>
+      </Show>
+      <Show when={props.model.loose.length}>
+        <section class="lg-sec">
+          <div class="sec-head"><h4>其他笔记</h4><span class="count">{props.model.loose.length}</span></div>
+          <ul class="lg-loose"><For each={props.model.loose}>{(record) =>
+            <li class="lg-note">
+              <div class="lg-meta">
+                <Show when={record.kind}><span class="tag">{NOTE_KINDS[record.kind!] ?? record.kind}</span></Show>
+                <StatusChip status={record.status} />
+                <Flags record={record} />
+                <span class="spacer" />
+                <PinButton record={record} pin={props.pin} />
+              </div>
+              <LongText text={record.text || record.content} foldId={props.foldPrefix + ":note:" + (record.noteId ?? record.seq)} />
+            </li>
+          }</For></ul>
+        </section>
+      </Show>
+    </Show>
+  </>;
+}
+
+/**
+ * 账本：概况、已钉住、按任务归并的笔记，记忆塔内部字段收在底部“技术信息”里 /
+ * Ledger: overview, pins and notes grouped by task; tower internals live in a collapsed technical section.
+ */
 export function LedgerPanel(props: {
   session: SessionView | null;
   tower: TowerSnapshot | null;
@@ -31,71 +191,92 @@ export function LedgerPanel(props: {
   const [showRaw, setShowRaw] = createSignal(false);
   const current = () => (props.tower && props.session && props.tower.sessionId === props.session.session_id ? props.tower : null);
   const digest = createMemo(() => towerDigest(current()?.raw));
+  const model = createMemo(() => buildLedgerModel(ledgerItems(props.session?.ledgerNotes ?? [])));
+  const prefix = () => "ledger:" + (props.session?.session_id ?? "");
+  const pin: PinControl = {
+    get disabled() { return props.pinUnsupported; },
+    toggle: (id, pinned) => props.onTogglePin("note", id, pinned),
+  };
+  const blocked = () => model().open.filter((card) => card.status === "blocked").length;
+  /** 钉住项尽量显示内容而不是内部编号 / Show what was pinned rather than its internal id. */
+  const pinnedText = (item: PinnedItem) => {
+    if (item.label) return item.label;
+    if (item.target_kind === "message") {
+      const message = props.session?.messages.find((m) => m.message_id === item.target_id);
+      if (message?.text) return (message.role === "user" ? "你：" : "助手：") + message.text.replace(/\s+/g, " ").trim();
+    }
+    if (item.target_kind === "note") {
+      const record = [...model().open, ...model().closed].flatMap((card) => [card.latest, ...card.history].map((r) => ({ r, title: card.title })))
+        .find(({ r }) => r.noteId === item.target_id);
+      if (record) return record.title + "：" + recordLine(record.r);
+      const loose = model().loose.find((r) => r.noteId === item.target_id);
+      if (loose) return recordLine(loose);
+    }
+    return item.target_id;
+  };
   return (
     <div class="ledger">
-      <section class="ledger-sec">
+      <Show when={props.session?.claudeInTurnHandoff?.enabled === false ? props.session.claudeInTurnHandoff : undefined}>{(mode) =>
+        <p class="inline-note">{mode().message ?? "Claude 回合内换窗未启用"}</p>
+      }</Show>
+
+      <section class="lg-overview">
         <div class="sec-head">
-          <h4>记忆塔</h4>
+          <h4>概况</h4>
           <button type="button" class="btn-ghost btn-sm" disabled={!props.session || props.towerBusy} title={!props.session ? "先选择会话" : "读取当前会话的只读快照"} onClick={props.onRefreshTower}>
             <Icon name="refresh" size={14} />{props.towerBusy ? "读取中…" : "刷新"}
           </button>
         </div>
-        <Show when={current()} fallback={<p class="empty-hint">{props.session ? "尚未读取。点“刷新”获取当前会话的只读快照。" : "未选择会话"}</p>}>
-          {(snap) => (
-            <>
-              <For each={digest().rows}>{(row) => <div class="kv"><span>{row.label}</span><b>{row.value}</b></div>}</For>
-              <Show when={digest().summary}><p class="tower-summary">{digest().summary}</p></Show>
-              <div class="kv"><span>快照版本</span><b class="mono">#{snap().revision}</b></div>
-              <button type="button" class="btn-link" aria-expanded={showRaw()} onClick={() => setShowRaw((v) => !v)}>
-                {showRaw() ? "收起原文" : "查看原文"} <Icon name={showRaw() ? "down" : "chevron"} size={13} />
-              </button>
-              <Show when={showRaw()}>
-                <pre class="raw-snapshot" aria-label={`记忆塔只读快照 #${snap().revision}`}>{snap().text}</pre>
-              </Show>
-            </>
-          )}
+        <Show when={props.session} fallback={<p class="empty-hint">未选择会话</p>}>
+          <p class="lg-stats">
+            <span class="st-active">进行中 {model().open.length - blocked()}</span>
+            <Show when={blocked()}><span class="st-blocked">受阻 {blocked()}</span></Show>
+            <span>已结束 {model().closed.length}</span>
+            <span>记录 {props.session?.ledgerNotes.length ?? 0}</span>
+          </p>
+          <Show when={digest().summary} fallback={<Show when={!current()}><p class="empty-hint">{props.towerBusy ? "正在读取概况…" : "尚未读取概况，点“刷新”获取。"}</p></Show>}>
+            <LongText text={digest().summary} foldId={prefix() + ":summary"} limit={200} />
+          </Show>
         </Show>
       </section>
 
-      <section class="ledger-sec">
-        <div class="sec-head"><h4>已钉住</h4><span class="count">{props.session?.pinnedItems.length ?? 0}</span></div>
-        <For each={props.session?.pinnedItems ?? []} fallback={<p class="empty-hint">还没有钉住的内容。可在消息的操作菜单里“钉住”。</p>}>
-          {(item) => (
-            <div class="ledger-item">
-              <div class="ledger-text">
-                <span class="tag">{KIND_LABELS[item.target_kind] ?? item.target_kind}</span>
-                <span class="mono truncate" title={item.target_id}>{item.label || item.target_id}</span>
-              </div>
+      <Show when={props.session?.pinnedItems.length}>
+        <section class="lg-sec">
+          <div class="sec-head"><h4>已钉住</h4><span class="count">{props.session?.pinnedItems.length}</span></div>
+          <ul class="lg-pins"><For each={props.session?.pinnedItems ?? []}>{(item) =>
+            <li class="ledger-item">
+              <span class="tag">{KIND_LABELS[item.target_kind] ?? item.target_kind}</span>
+              <span class="lg-pin-text" classList={{ mono: item.target_kind === "file_slice" }} title={item.target_id}>{pinnedText(item)}</span>
               <button type="button" class="btn-ghost btn-sm" disabled={props.pinUnsupported} onClick={() => props.onTogglePin(item.target_kind, item.target_id, false)}>取消钉住</button>
-            </div>
-          )}
-        </For>
-      </section>
+            </li>
+          }</For></ul>
+        </section>
+      </Show>
 
-      <section class="ledger-sec">
-        <div class="sec-head"><h4>笔记</h4><span class="count">{props.session?.ledgerNotes.length ?? 0}</span></div>
-        <Show when={props.session?.claudeInTurnHandoff}>{(mode) => (
-          <p class="empty-hint">{mode().enabled ? "上次 Claude SDK 回合已启用回合内换窗" : (mode().message ?? "Claude 回合内换窗未启用")}</p>
-        )}</Show>
-        <For each={props.session?.ledgerNotes ?? []} fallback={<p class="empty-hint">暂无笔记</p>}>
-          {(note) => (
-            <div class="ledger-item note">
-              <div class="ledger-text">
-                <div class="note-meta">
-                  <span class="tag">{note.kind}</span>
-                  <Show when={note.status}><span>{note.status}</span></Show>
-                  <Show when={note.evidence_status}><span class="warn-text"><Icon name="alert" size={13} /> 证据未验证</span></Show>
-                  <Show when={note.is_pinned}><span class="ac-text">已钉住</span></Show>
-                </div>
-                <p>{note.note_id.startsWith("bridge-ledger-") ? taskNote(note.content) : note.content}</p>
-              </div>
-              <button type="button" class="btn-ghost btn-sm reveal" disabled={props.pinUnsupported} onClick={() => props.onTogglePin("note", note.note_id, !note.is_pinned)}>
-                {note.is_pinned ? "取消钉住" : "钉住"}
-              </button>
-            </div>
-          )}
-        </For>
-      </section>
+      <LedgerTasks model={model()} foldPrefix={prefix()} pin={pin} emptyText="暂无笔记" />
+
+      <Show when={props.session && !props.session.pinnedItems.length}><p class="empty-hint lg-pin-hint">还没有钉住的内容。可在消息的操作菜单里“钉住”。</p></Show>
+
+      <details class="lg-tech" open={isFoldOpen(prefix() + ":tech")} onToggle={(event) => setFoldOpen(prefix() + ":tech", event.currentTarget.open)}>
+        <summary><span class="chev" aria-hidden="true" />记忆塔 · 技术信息</summary>
+        <div class="lg-tech-body">
+          <Show when={props.session?.claudeInTurnHandoff?.enabled}><p class="empty-hint">上次 Claude SDK 回合已启用回合内换窗</p></Show>
+          <Show when={current()} fallback={<p class="empty-hint">{props.session ? "尚未读取记忆塔快照。" : "未选择会话"}</p>}>
+            {(snap) => (
+              <>
+                <For each={digest().rows}>{(row) => <div class="kv"><span>{row.label}</span><b>{row.value}</b></div>}</For>
+                <div class="kv"><span>快照版本</span><b class="mono">#{snap().revision}</b></div>
+                <button type="button" class="btn-link" aria-expanded={showRaw()} onClick={() => setShowRaw((v) => !v)}>
+                  {showRaw() ? "收起原文" : "查看原文"} <Icon name={showRaw() ? "down" : "chevron"} size={13} />
+                </button>
+                <Show when={showRaw()}>
+                  <pre class="raw-snapshot" aria-label={`记忆塔只读快照 #${snap().revision}`}>{snap().text}</pre>
+                </Show>
+              </>
+            )}
+          </Show>
+        </div>
+      </details>
     </div>
   );
 }

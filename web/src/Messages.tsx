@@ -358,6 +358,7 @@ function ToolGroup(props: {
   const stepCount = () => tools().length;
   const isRunning = () => tools().some((t) => (t.state ?? "running") === "running");
   const failedCount = () => tools().filter((t) => t.state === "failed").length;
+  const runningAgents = () => tools().filter((t) => t.name === "subagent" && (t.state ?? "running") === "running").length;
   const interactiveTools = () => tools().filter(isInteractiveTool);
   const activeTool = () => [...tools()].reverse().find((t) => (t.state ?? "running") === "running") ?? tools().at(-1);
   const actionSummary = () => {
@@ -380,6 +381,7 @@ function ToolGroup(props: {
           <Show when={isRunning()}><span class="spinner sm" aria-hidden="true" /></Show>
           <span class="k">{`${stepCount()} 步`}</span>
           <span class="s">{actionSummary()}</span>
+          <Show when={runningAgents() > 0}><span class="t group-agents">{`${runningAgents()} 个子代理运行中`}</span></Show>
           <Show when={failedCount() > 0}><span class="t group-fail-badge">{`${failedCount()} 项失败`}</span></Show>
         </summary>
         <Show when={isServer || toggled() || open()}>

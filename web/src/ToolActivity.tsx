@@ -1,17 +1,21 @@
 import { isServer } from "solid-js/web";
-import { subagentEventState } from "./subagentCore.ts";
+import { formatDurationMs, subagentEventState } from "./subagentCore.ts";
+import {formatElapsed} from "./runStatusCore.ts";
 import {For,Show,createContext,createEffect,createMemo,createSignal,onCleanup,useContext} from "solid-js";
 import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
 import {ChatImageThumbs, chatImagePreviewOn} from "./ChatImagePreview.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
 import {Icon} from "./ui.tsx";
-import type {DurableEvent} from "./types.ts";
+import type {DurableEvent,SubagentItem} from "./types.ts";
 import {prefetchReasonLabel} from "./turnCore.ts";
 
 type Rec=Record<string,unknown>;
 export const ChildSessionOpener = createContext<(id: string) => void>();
 export const ToolContentReader = createContext<(sessionId: string, seq: string) => Promise<void>>();
+/** 子代理列表里的最新信息和走表时间，时间线行用 / Live list data and a clock for timeline subagent rows. */
+export interface SubagentLiveInfo { lookup: (childId?: string, callId?: string) => SubagentItem | undefined; now: () => number }
+export const SubagentLive = createContext<SubagentLiveInfo>();
 /** 预取按 input_id 只建一张卡；兼容 call_id='prefetch-'+input_id / One prefetch card per input id. */
 const prefetchKey=(d:Rec)=>"prefetch-"+String(d.input_id??String(d.call_id??"").replace(/^prefetch-/,""));
 function mergePrefetch(calls:Map<string,Rec>,e:DurableEvent){
@@ -237,6 +241,27 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
     if (ref && (toggled() || isFoldOpen(foldId()))) void loadContent(ref);
   });
   const elapsed=()=>isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number")?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
+  // 子代理行：名字、最新进展、耗时。状态、汇报和起止时间只取同一次派发的列表项，续用的旧派发不借新结果 /
+  // Subagent rows show name, latest progress and duration. Timing and reports only come from the list entry of this dispatch.
+  const live = useContext(SubagentLive);
+  const str=(value:unknown)=>typeof value==="string"&&value.trim()?value:undefined;
+  const child=()=>isSubagent()?live?.lookup(str(tool().child_id),str(tool().call_id)):undefined;
+  const dispatch=()=>{const item=child();return item&&item.call_id===tool().call_id?item:undefined;};
+  const agentName=()=>str(tool().subagent_name)??str(child()?.name)??"";
+  const agentLine=()=>{
+    const task=str(tool().task_summary)??str(child()?.task_summary);
+    if(isFailed())return firstLine(str(tool().error)??str(dispatch()?.error)??str(tool().output)??task);
+    if(isRunning())return firstLine(str(dispatch()?.latest_report?.text)??task);
+    return firstLine(str(tool().summary)??str(dispatch()?.latest_report?.text)??task);
+  };
+  const agentTime=()=>{
+    if(isRunning()){
+      const start=dispatch()?.started_at_ms??(typeof tool().started_at_ms==="number"?Number(tool().started_at_ms):undefined);
+      return start===undefined?"":"已 "+formatElapsed((Math.max(live?.now()??0,props.now)-start)/1000);
+    }
+    const ms=typeof tool().duration_ms==="number"?Number(tool().duration_ms):dispatch()?.duration_ms;
+    return typeof ms==="number"?formatDurationMs(ms):"";
+  };
   const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":toolDisplayName(String(tool().name??"工具"));
   const detail=()=>{
     if(isPrefetch()) return {state:"", label:"", rest:prefetchSummary(tool())};
@@ -251,9 +276,9 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const showTime=()=>typeof tool().duration_ms==="number" || isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number");
   const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:`${elapsed()} ms`;
   const pass=()=>isPrefetch()&&final()?.action==="pass";
-  return <div class="fold-wrap">
+  return <div class={isSubagent()?"fold-wrap subagent-wrap":"fold-wrap"}>
     <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
-      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
+      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={agentName()&&isSubagent()}><span class="sa-name" title={agentName()}>{agentName()}</span></Show><Show when={isSubagent()&&agentLine()}><span class="sa-latest">{agentLine()}</span></Show><Show when={isSubagent()?agentTime():showTime()}><span class="t">{isSubagent()?agentTime():elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
       <Show when={isServer||toggled()||isFoldOpen(foldId())}><Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&fullRationale()&&fullRationale()!==cleanRationale(tool().rationale)}><p>{fullRationale()}</p></Show>
       <Show when={openChild && childId()}>{id => <button type="button" class="btn-secondary" onClick={() => openChild?.(id())}>查看子会话</button>}</Show>
@@ -289,6 +314,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
       <Show when={tool().output_truncated}><p class="muted">显示摘要，完整输出保存在工具记录中</p></Show>
       </div>}><PrefetchBody tool={tool()}/></Show></Show>
     </details>
+    <Show when={isSubagent()&&openChild&&childId()}>{id => <button type="button" class="sa-open" aria-label={"查看子代理 " + (agentName()||id())} onClick={() => openChild?.(id())}>查看</button>}</Show>
     <Show when={isPrefetch()&&!final()&&tool().skippable===true&&props.onSkipPrefetch}><button type="button" class="btn-secondary btn-sm fold-action" onClick={()=>void props.onSkipPrefetch!(String(tool().call_id)).catch(()=>setSkipError("跳过失败，请重试"))}>跳过调查，继续本轮</button><Show when={skipError()}><p role="alert" class="warn-text">{skipError()}</p></Show></Show>
     </div>;
 }
