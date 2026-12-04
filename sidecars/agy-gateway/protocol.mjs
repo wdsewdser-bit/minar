@@ -45,7 +45,11 @@ export function merge(out, event) {
     const n=out.candidates.findIndex(x=>x.index===index)
     const previous=n===-1?undefined:out.candidates[n]
     const next={...previous,...c,index}
-    if(c.content) next.content={...previous?.content,...c.content,parts:[...(previous?.content?.parts??[]),...(c.content.parts??[])]}
+    if (c.content) {
+      const parts=previous?.content?.parts??[]
+      for (const part of c.content.parts??[]) parts.push(part)
+      next.content={...previous?.content,...c.content,parts}
+    }
     if(n===-1)out.candidates.push(next);else out.candidates[n]=next
   }
 }

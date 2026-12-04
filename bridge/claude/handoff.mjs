@@ -1,4 +1,5 @@
 // Private transport between Claude's awaited SDK tool hooks and the Harness actor.
+import { realpathSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,27 +27,53 @@ export function windowClient(config, mcp) {
 
 export class WindowRejected extends Error {}
 
-/** Input size of the last model request in a native transcript, or 0 when it cannot be read.
- * Sessions older than the window controller have no host-side usage record. */
-export async function transcriptTokens(sessionId, env) {
+/** Last native request's input size when the host has no stored usage. */
+export async function transcriptTokens(sessionId, env, cwd = process.cwd(), transcriptPath) {
   if (!/^[\w-]+$/.test(sessionId)) return 0;
-  const root = path.join(env?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'projects');
+  const name = sessionId + '.jsonl';
+  let file = transcriptPath;
+  if (!file) {
+    const config = env?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+    let project = path.resolve(cwd);
+    try { project = realpathSync.native(project); } catch { /* fallback to the supplied cwd */ }
+    file = path.join(config, 'projects', project.replace(/[^a-zA-Z0-9]/g, '-'), name);
+  }
+  if (path.basename(file) !== name) return 0;
+  const fd = await fs.open(file, 'r').catch(() => null);
+  if (!fd) return 0;
   try {
-    for (const dir of await fs.readdir(root)) {
-      const raw = await fs.readFile(path.join(root, dir, sessionId + '.jsonl'), 'utf8').catch(() => null);
-      if (raw === null) continue;
-      const lines = raw.split('\n');
-      for (let i = lines.length - 1; i >= 0; --i) {
-        if (!lines[i].includes('"usage"')) continue;
-        let row; try { row = JSON.parse(lines[i]); } catch { continue; }
-        if (row.type !== 'assistant' || row.isSidechain) continue;
-        const sample = requestSample({ ...row, session_id: sessionId, parent_tool_use_id: null });
-        if (sample?.tokens) return sample.tokens;
+    let {size: end} = await fd.stat();
+    const floor = Math.max(0, end - 8 * 1024 * 1024);
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let fragments = [];
+    const tokens = prefix => {
+      const bytes = fragments.length ? Buffer.concat([prefix, ...fragments.reverse()]) : prefix;
+      fragments = [];
+      const line = bytes.toString('utf8');
+      if (!line.includes('"usage"')) return 0;
+      let row; try { row = JSON.parse(line); } catch { return 0; }
+      if (row.type !== 'assistant' || row.isSidechain || (row.sessionId && row.sessionId !== sessionId)) return 0;
+      return requestSample({ ...row, session_id: sessionId, parent_tool_use_id: null })?.tokens ?? 0;
+    };
+    while (end > floor) {
+      const start = Math.max(floor, end - chunk.length);
+      const length = end - start;
+      const {bytesRead} = await fd.read(chunk, 0, length, start);
+      if (bytesRead !== length) return 0;
+      const bytes = chunk.subarray(0, length);
+      let lineEnd = length;
+      for (let i = length - 1; i >= 0; --i) {
+        if (bytes[i] !== 10) continue;
+        const n = tokens(bytes.subarray(i + 1, lineEnd));
+        if (n) return n;
+        lineEnd = i;
       }
-      return 0;
+      if (lineEnd) fragments.push(Buffer.from(bytes.subarray(0, lineEnd)));
+      end = start;
     }
-  } catch { /* no transcript directory */ }
-  return 0;
+    return floor === 0 ? tokens(Buffer.alloc(0)) : 0;
+  } catch { return 0; }
+  finally { await fd.close().catch(() => {}); }
 }
 
 export function requestSample(frame) {

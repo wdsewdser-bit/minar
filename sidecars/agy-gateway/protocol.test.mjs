@@ -27,6 +27,20 @@ test('preserve opaque signed parts and raw usage across SSE and JSON',async()=>{
   assert.deepEqual(replaceRequest({}, {contents:[{role:'model',parts:[call]}]}).request.contents[0].parts,[call])
 })
 
+test('non-streaming merge reuses each output parts array and preserves order',()=>{
+  const out={};const first={index:0,content:{role:'model',parts:[{text:'first'}]}};
+  merge(out,{candidates:[first,{index:1,content:{parts:[{text:'other'}]}}]});
+  const arrays=out.candidates.map(c=>c.content.parts);
+  for(let i=0;i<8000;i++) merge(out,{candidates:[{index:i%2,content:{parts:[{text:String(i)}]}}]});
+  merge(out,{candidates:[{index:0,finishReason:'STOP'}]});
+  assert.equal(out.candidates[0].content.parts,arrays[0]);
+  assert.equal(out.candidates[1].content.parts,arrays[1]);
+  assert.equal(out.candidates[0].content.role,'model');
+  assert.equal(out.candidates[0].finishReason,'STOP');
+  for(let i=0;i<8000;i++) assert.equal(arrays[i%2][1+Math.floor(i/2)].text,String(i));
+  assert.deepEqual(first.content.parts,[{text:'first'}]);
+});
+
 test('growing history preserves the signed prefix without reusing or accepting a client sessionId',()=>{
   const prefix=[{role:'user',parts:[{text:'fixed prefix'}]}]
   const first=replaceRequest({request:{sessionId:'123'}},{contents:prefix})

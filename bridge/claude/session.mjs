@@ -1214,7 +1214,14 @@ export class ClaudeBridgeSession {
       next = fresh(candidate);
     } else if (p.contextHandoff.on_resume && p.sessionId && !p.resumeSessionAt && active()) {
       // A resumed child whose old window is already past the force line switches before its first request.
-      const tokens = await transcriptTokens(p.sessionId, p.env);
+      // Hosts may supply the stored request size for this resume; only legacy/missing usage needs the transcript.
+      let tokens = p.contextHandoff.resume_input_tokens;
+      if (!Number.isSafeInteger(tokens) || tokens < 0) {
+        const file = this.transcriptResolver?.(p.sessionId, this.cwd) ??
+          (p.sessionId === this.sessionId && this.transcriptPath?.endsWith(p.sessionId + '.jsonl') ? this.transcriptPath : null);
+        tokens = await transcriptTokens(p.sessionId, { ...this.env, ...p.env }, this.cwd, file);
+      }
+      if (!active()) return;
       const plan = await window.call('prepare_resume', { native: p.sessionId, tokens }).catch(async error => {
         await window.call('failed', { message: error.message, continuing_old_window: true }).catch(() => {});
         return null;

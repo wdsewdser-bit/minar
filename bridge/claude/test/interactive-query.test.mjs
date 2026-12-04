@@ -4,9 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { PassThrough, Writable } from 'node:stream';
 import { createInteractiveQuery, preparePtyPrompt } from '../interactive-query.mjs';
-import { samePtyPrompt, statusQuota } from '../interactive-hook.mjs';
+import { samePtyPrompt, statusQuota, stopTextHash } from '../interactive-hook.mjs';
 import { ClaudeBridgeSession, buildCliArgs, LEAN_ENV } from '../session.mjs';
 import { INTERACTIVE } from '../channel.mjs';
 import { checkInteractiveCli, runSelfCheck } from '../selfcheck.mjs';
@@ -42,11 +44,34 @@ function fixture(t, scenario, options={}) {
         if(scenario==='error'||scenario==='rate') {event('failure',{kind:scenario==='rate'?'rate_limit':'overloaded'});continue;}
         if(scenario==='interrupt') continue;
         if(scenario==='crash') {fake.stdout.write('{"event":"exit","code":1}\n');close();continue;}
-        const row=(uuid,content)=>({type:'assistant',uuid,sessionId:sid,message:{role:'assistant',id:'request-1',model:'claude-haiku-5-5',content,usage:{input_tokens:42,output_tokens:4,cache_read_input_tokens:17}}});
-        fs.appendFileSync(transcript,[row('thinking',[{type:'thinking',thinking:'brief'}]),row('text',[scenario==='tool'||scenario==='mcp'?{type:'tool_use',id:'tool',name:scenario==='mcp'?'mcp__harness__run_code':'Bash'}:{type:'text',text:'OK'}])].map(r=>JSON.stringify(r)).join('\n')+'\n');
-        if(scenario==='mcp') setTimeout(()=>fs.appendFileSync(transcript,[{type:'user',uuid:'result',sessionId:sid,message:{role:'user',content:[{type:'tool_result',tool_use_id:'tool',content:'ran'}]}},row('done',[{type:'text',text:'DONE'}])].map(r=>JSON.stringify(r)).join('\n')+'\n'),15);
-        event('status',{usage:statusQuota({five_hour:{used_percentage:12,resets_at:1_800_000_000}})});
-        event('stop');
+        const usage={input_tokens:42,output_tokens:4,cache_read_input_tokens:17,cache_creation_input_tokens:160,cache_creation:{ephemeral_5m_input_tokens:30,ephemeral_1h_input_tokens:130}};
+        const row=(uuid,content,extra={})=>({type:'assistant',uuid,sessionId:sid,message:{role:'assistant',id:'request-1',model:'claude-haiku-5-5',content,usage,...extra}});
+        const append=(...rows)=>fs.appendFileSync(transcript,rows.map(r=>JSON.stringify(r)+'\n').join(''));
+        const tool=()=>({type:'tool_use',id:'tool',name:scenario==='tool'?'Bash':'mcp__harness__run_code'});
+        const result={type:'user',uuid:'result',sessionId:sid,message:{role:'user',content:[{type:'tool_result',tool_use_id:'tool',content:'ran'}]}};
+        const text=(s,extra)=>row('text',[{type:'text',text:s}],extra);
+        append(row('thinking',[{type:'thinking',thinking:'brief'}]));
+        let expected='OK';
+        if (scenario==='late') {
+          const line=JSON.stringify(text('OK'));
+          fs.appendFileSync(transcript,line.slice(0,-4));
+          setTimeout(()=>fs.appendFileSync(transcript,line.slice(-4)+'\n'),700);
+        } else if (scenario==='empty-terminal') {
+          append(row('end',[],{stop_reason:'end_turn'})); expected='';
+        } else if (['missing','wrong-text','legacy-incomplete'].includes(scenario)) {
+          if (scenario==='wrong-text') append(text('other',{stop_reason:'end_turn'}));
+        } else if (['tool','mcp','tool-only','mixed-thinking','missing-usage'].includes(scenario)) {
+          append(row('tool',[tool()],{usage:{...usage,output_tokens_details:{thinking_tokens:0}}}));
+          if (scenario==='tool-only') { append(result); expected=''; }
+          else if (scenario!=='tool') {
+            expected='DONE';
+            setTimeout(()=>append(result,text('DONE',{id:'request-2',...(scenario==='missing-usage'?{usage:undefined}:{})})),15);
+          }
+        } else {
+          append(text('OK',scenario==='known-zero'?{usage:{...usage,output_tokens_details:{thinking_tokens:0}}}:{}));
+        }
+        if (scenario!=='no-quota') event('status',{usage:statusQuota({five_hour:{used_percentage:12,resets_at:1_800_000_000}})});
+        event('stop',scenario==='legacy-incomplete'?{}:{text_hash:stopTextHash(expected)});
       }cb();
     }});
     queueMicrotask(()=>{
@@ -78,6 +103,9 @@ test('spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
   const frames=await collect(query);
   assert.deepEqual(frames.map(x=>x.type),['system','assistant','assistant','result']);
   assert.equal(frames.at(-1).usage.input_tokens,42);
+  assert.equal(frames.at(-1).usage.cache_creation_input_tokens,160);
+  assert.deepEqual(frames.at(-1).usage.cache_creation,{ephemeral_5m_input_tokens:30,ephemeral_1h_input_tokens:130});
+  assert.equal(frames.at(-1).usage.output_tokens_details,undefined);
   assert.equal(frames.at(-1).result,'OK');
   assert.equal((await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()).rate_limits.five_hour.utilization,12);
   assert.deepEqual(f.inputs,[{type:'input',text:'hello',paste:true},{type:'kill'}]);
@@ -90,6 +118,66 @@ test('spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
   assert.deepEqual(mcp,{mcpServers:{}});
   assert.equal(env.CLAUDE_CONFIG_DIR,f.cfg);
   for(const key of ['CLAUDE_CODE_ENTRYPOINT','Claude_Config_Dir','ANTHROPIC_API_KEY','MCP_OLD']) assert.ok(!(key in env),key);
+});
+
+test('Stop waits for its final record, including a partially written JSONL line', async t => {
+  const f=fixture(t,'late',{settleMs:1500});
+  const frames=await collect(f.query({prompt:'hello',options:f.options}));
+  assert.equal(frames.at(-1).result,'OK');
+});
+
+for (const scenario of ['missing','wrong-text','legacy-incomplete']) {
+  test('Stop without the matching transcript record fails: '+scenario,async t=>{
+    const f=fixture(t,scenario);
+    const frames=[];
+    await assert.rejects(async()=>{
+      for await (const frame of f.query({prompt:'hello',options:f.options})) frames.push(frame);
+    },{code:'PTY_TRANSCRIPT_INCOMPLETE'});
+    assert.ok(!frames.some(x=>x.type==='result'));
+    assert.equal(f.inputs.at(-1).type,'kill');
+  });
+}
+
+test('an immediate complete record does not wait for the transcript deadline or quota', {timeout:1000}, async t=>{
+  const f=fixture(t,'no-quota',{settleMs:4000});
+  const frames=await collect(f.query({prompt:'hello',options:f.options}));
+  assert.equal(frames.at(-1).result,'OK');
+});
+
+test('Stop hook publishes a digest rather than the raw final text', t=>{
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'claude-stop-hook-'));
+  t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
+  const events=path.join(temp,'events.jsonl');
+  const child=spawnSync(process.execPath,[fileURLToPath(new URL('../interactive-hook.mjs',import.meta.url)),'stop'],{
+    env:{HARNESS_PTY_EVENTS:events},input:JSON.stringify({session_id:'sid',prompt_id:'p',last_assistant_message:'最终🙂'}),
+  });
+  assert.equal(child.status,0);
+  assert.deepEqual(JSON.parse(fs.readFileSync(events,'utf8')),{event:'stop',session_id:'sid',prompt_id:'p',text_hash:stopTextHash('最终🙂')});
+});
+
+test('an explicitly terminal assistant record may have no body', async t=>{
+  const f=fixture(t,'empty-terminal');
+  const frames=await collect(f.query({prompt:'hello',options:f.options}));
+  assert.equal(frames.at(-1).subtype,'success');
+  assert.equal(frames.at(-1).result,'');
+});
+
+test('Stop can finish a tool-only turn after the tool result has landed', async t=>{
+  const f=fixture(t,'tool-only');
+  const frames=await collect(f.query({prompt:'hello',options:f.options}));
+  assert.deepEqual(frames.map(x=>x.type),['system','assistant','assistant','user','result']);
+  assert.equal(frames.at(-1).result,'');
+});
+
+test('thinking preserves measured zero but never reports a partly known sum', async t=>{
+  const a=fixture(t,'known-zero');
+  const b=fixture(t,'mixed-thinking',{settleMs:500});
+  const c=fixture(t,'missing-usage',{settleMs:500});
+  const results=await Promise.all([a,b,c].map(f=>collect(f.query({prompt:'hello',options:f.options}))));
+  assert.equal(results[0].at(-1).usage.output_tokens_details.thinking_tokens,0);
+  assert.equal(results[1].at(-1).usage.output_tokens_details,undefined);
+  assert.deepEqual(results[1].at(-1).usage.cache_creation,{ephemeral_5m_input_tokens:60,ephemeral_1h_input_tokens:260});
+  assert.equal(results[2].at(-1).usage.output_tokens_details,undefined);
 });
 
 test('accepts the server extended-length cwd on Windows', { skip: process.platform !== 'win32' }, async t => {

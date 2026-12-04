@@ -1,5 +1,8 @@
 // Publish an allowlisted subset of each hook input, never a raw payload.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+
+export const stopTextHash = text => createHash('sha256').update(text).digest('hex');
 
 export function samePtyPrompt(expected, received) {
   if (expected === received) return true;
@@ -28,7 +31,8 @@ if (process.env.HARNESS_PTY_EVENTS && process.argv[2] && ['start','prompt','stop
       const payload = {event, session_id:d.session_id, prompt_id:d.prompt_id};
       if (event === 'start') Object.assign(payload, {transcript_path:d.transcript_path, model:d.model, source:d.source});
       if (event === 'prompt') payload.matches = samePtyPrompt(fs.readFileSync(process.env.HARNESS_PTY_EXPECTED, 'utf8'), d.prompt);
-      if (event === 'failure') payload.kind = typeof d.error === 'string' && /^[\w-]{1,60}$/.test(d.error) ? d.error : 'api_error';
+      if (event === 'stop' && typeof d.last_assistant_message === 'string') payload.text_hash = stopTextHash(d.last_assistant_message);
+    if (event === 'failure') payload.kind = typeof d.error === 'string' && /^[\w-]{1,60}$/.test(d.error) ? d.error : 'api_error';
       if (event === 'status') payload.usage = statusQuota(d.rate_limits);
       fs.appendFileSync(process.env.HARNESS_PTY_EVENTS, JSON.stringify(payload)+'\n',{encoding:'utf8',mode:0o600});
       if (event === 'prompt' && !payload.matches) {

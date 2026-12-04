@@ -112,7 +112,7 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 });
 
 
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
@@ -136,7 +136,8 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
     res.end(JSON.stringify(data));
   });
   await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
-  const bridge = new ClaudeBridgeSession({ selfCheckFn, batchTranscriptTimeoutMs: 1, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
+  const bridge = new ClaudeBridgeSession({ selfCheckFn, batchTranscriptTimeoutMs: 1, emitEvent: e => events.push(e),
+    transcriptResolver: resumeInputTokens === undefined ? undefined : () => assert.fail('host usage must bypass transcript resolution'), sdkQuery: ({ options }) => (async function* () {
     const idx = calls.push(options);
     const fresh = resumed ? idx === 1 : automatic || idx === 2 || idx === 4;
     const id = fresh ? 'new-native' : 'old-native';
@@ -165,15 +166,19 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
     yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'end_turn', result: 'DONE', usage };
   })() });
   const config = mkdtempSync(join(tmpdir(), 'resume-config-'));
-  mkdirSync(join(config, 'projects', 'work'), { recursive: true });
-  const row = (type, extra) => JSON.stringify({ type, message: { id: 'old', model: 'claude-haiku-5-5', usage }, ...extra }) + '\n';
-  writeFileSync(join(config, 'projects', 'work', 'old-native.jsonl'),
-    row('assistant') + row('assistant', { isSidechain: true, message: { id: 'side', usage: { input_tokens: 1 } } }) + row('user') + 'partial "usage"');
+  const project = join(config, 'projects', config.replace(/[^a-zA-Z0-9]/g, '-'));
+  if (resumed && resumeInputTokens === undefined) {
+    mkdirSync(project, { recursive: true });
+    const row = (type, extra) => JSON.stringify({ type, message: { id: 'old', model: 'claude-haiku-5-5', usage }, ...extra }) + '\n';
+    writeFileSync(join(project, 'old-native.jsonl'),
+      'prefix outside scan budget '.repeat(350_000) + '\n' + row('assistant', { padding: '中'.repeat(40_000) }) +
+      row('assistant', { isSidechain: true, message: { id: 'side', usage: { input_tokens: 1 } } }) + row('user') + 'partial "usage"');
+  }
   try {
-    await bridge.initialize({ model: 'claude-haiku-5-5', ...(automatic || resumed ? { session_id: 'old-native' } : {}) });
+    await bridge.initialize({ model: 'claude-haiku-5-5', cwd: config, ...(automatic || resumed ? { session_id: 'old-native' } : {}) });
     const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: 'Initial request', system_prompt: 'Prefix bytes\n\n固定', poll_quota: false,
       mcp_servers: server('base'), ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
-        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumed,
+        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumed, resume_input_tokens: resumeInputTokens,
       } } : {}) });
     if (automatic && failCandidate) {
       await assert.rejects(turn.completion, { code: 'AUTO_HANDOFF_FAILED' });
@@ -283,6 +288,12 @@ test('an oversized resumed child switches before its first request', async () =>
   assert.deepEqual(ops.map(op => op.op), ['enabled', 'prepare_resume', 'commit', 'observe', 'complete']);
   assert.equal(ops[1].native, 'old-native');
   assert.equal(ops[1].tokens, 305);
+  assert.equal(summary.session_id, 'new-native');
+});
+
+test('resume forwards host usage and does not resolve a transcript when it is known', async () => {
+  const { ops, summary } = await exercise({ resumed: true, resumeInputTokens: 777 });
+  assert.equal(ops.find(op => op.op === 'prepare_resume').tokens, 777);
   assert.equal(summary.session_id, 'new-native');
 });
 

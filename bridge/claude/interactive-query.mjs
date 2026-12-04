@@ -6,12 +6,15 @@ import { fileURLToPath } from 'node:url';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 import { spawnHidden } from './child-process.mjs';
+import { stopTextHash } from './interactive-hook.mjs';
 import { interactiveEnv, INTERACTIVE_LOGIN, INTERACTIVE_TRUST, ptyError, resolvePtyPython } from './interactive-env.mjs';
 
 const HOST = fileURLToPath(new URL('../agy/agy-pty.py', import.meta.url));
 const HOOK = fileURLToPath(new URL('./interactive-hook.mjs', import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_LOG_BYTES = 64 * 1024 * 1024;
+const EMPTY_STOP_TEXT = stopTextHash('');
+const TERMINAL_REASONS = new Set(['end_turn','stop_sequence','max_tokens','refusal']);
 
 export function preparePtyPrompt(prompt) {
   if (Array.isArray(prompt) && prompt.every(b => b.type === 'text')) prompt = prompt.map(b => b.text).join('\n');
@@ -87,7 +90,7 @@ function assistantFrame(row,sid) {
   if (!Array.isArray(msg.content) || typeof msg.id !== 'string') return null;
   if (msg.content.some(b=>b?.type==='server_tool_use' || (b?.type==='tool_use' && !String(b.name).startsWith('mcp__')))) throw ptyError('PTY_UNEXPECTED_TOOL','Interactive Claude CLI reported a non-Harness tool; turn terminated');
   const content=msg.content.filter(b=>['text','thinking','redacted_thinking','tool_use'].includes(b?.type));
-  return content.length ? {type:'assistant',uuid:row.uuid,session_id:sid,message:{id:msg.id,role:'assistant',model:msg.model,content,stop_reason:msg.stop_reason,usage:msg.usage}} : null;
+  return content.length || (msg.content.length === 0 && TERMINAL_REASONS.has(msg.stop_reason)) ? {type:'assistant',uuid:row.uuid,session_id:sid,message:{id:msg.id,role:'assistant',model:msg.model,content,stop_reason:msg.stop_reason,usage:msg.usage}} : null;
 }
 
 function toolResultFrame(row,sid) {
@@ -97,19 +100,34 @@ function toolResultFrame(row,sid) {
 }
 
 function combinedUsage(usageById) {
-  if (!usageById.size) return undefined;
-  const result = { input_tokens:0, output_tokens:0, cache_creation_input_tokens:0, cache_read_input_tokens:0, output_tokens_details:{thinking_tokens:0} };
+  if (![...usageById.values()].some(Boolean)) return undefined;
+  const result = { input_tokens:0, output_tokens:0, cache_creation_input_tokens:0, cache_read_input_tokens:0 };
+  const known = n => Number.isSafeInteger(n) && n >= 0;
+  let thinkingTotal = 0;
+  let thinkingKnown = true;
   for (const u of usageById.values()) {
-    for (const key of ['input_tokens','output_tokens','cache_creation_input_tokens','cache_read_input_tokens']) {
-      if (Number.isSafeInteger(u[key]) && u[key] >= 0) result[key] += u[key];
+    if (!u) { thinkingKnown = false; continue; }
+    for (const key of ['input_tokens','output_tokens','cache_read_input_tokens']) {
+      if (known(u[key])) result[key] += u[key];
     }
-    const thinking=u.output_tokens_details?.thinking_tokens;
-    if (Number.isSafeInteger(thinking) && thinking >= 0) result.output_tokens_details.thinking_tokens += thinking;
+    let cacheCreation = 0;
+    for (const key of ['ephemeral_5m_input_tokens','ephemeral_1h_input_tokens']) {
+      const count = u.cache_creation?.[key];
+      if (!known(count)) continue;
+      result.cache_creation ??= {};
+      result.cache_creation[key] = (result.cache_creation[key] ?? 0) + count;
+      cacheCreation += count;
+    }
+    result.cache_creation_input_tokens += known(u.cache_creation_input_tokens) ? u.cache_creation_input_tokens : cacheCreation;
+    const thinking = u.output_tokens_details?.thinking_tokens;
+    if (known(thinking)) thinkingTotal += thinking;
+    else thinkingKnown = false;
   }
+  if (thinkingKnown) result.output_tokens_details = { thinking_tokens: thinkingTotal };
   return result;
 }
 
-export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden, env=process.env, python, bootMs=20000, promptMs=12000, turnMs=29*60000, pollMs=80, readyMs=350, settleMs=1450, killMs=1400}={}) {
+export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden, env=process.env, python, bootMs=20000, promptMs=12000, turnMs=29*60000, pollMs=80, readyMs=350, settleMs=4450, killMs=1400}={}) {
   return ({prompt,options}) => {
     const signal=options.abortController?.signal;
     const stop=new AbortController();
@@ -185,7 +203,7 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
         });
         const hookPos=cursor(), screenPos=cursor(), usage=new Map();
         const bootUntil=Date.now()+bootMs;
-        let ready, readyAt, confirmed, submittedAt, stopAt, screenTail='', transcript, transcriptPos, assistantCount=0, finalText='', activeAt, awaitingReply=false;
+        let ready, readyAt, confirmed, submittedAt, stopped, screenTail='', transcript, transcriptPos, lastAssistant, finalText='', activeAt, awaitingReply=false;
         const openTools=new Set();
         while (!stop.signal.aborted) {
           if (failure || !live) throw failure??ptyError('PTY_CLI_EXIT','Claude CLI exited before a verified end of turn');
@@ -209,7 +227,7 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
             }
             if (confirmed && row.prompt_id===confirmed) {
               if (row.event==='failure') throw ptyError(/rate_limit/.test(row.kind)?'PTY_RATE_LIMIT':'PTY_API_FAILED','Claude CLI StopFailure: '+row.kind);
-              if (row.event==='stop') stopAt??=Date.now();
+              if (row.event==='stop') stopped??={ at:Date.now(), textHash:row.text_hash };
               if (row.event==='status' && Object.keys(row.usage?.rate_limits??{}).length) quota=row.usage;
             }
           }
@@ -237,28 +255,50 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
               }
               const frame=assistantFrame(row,sid);
               if (!frame) continue;
+              const first = !lastAssistant;
+              const {id, content, stop_reason} = frame.message;
+              const blockText = content.filter(b=>b.type==='text').map(b=>b.text).join('');
+              const sameReply = !awaitingReply && lastAssistant?.id === id;
+              const toolUse = content.some(b=>b.type==='tool_use');
+              lastAssistant = { id, stopReason:stop_reason ?? (sameReply ? lastAssistant.stopReason : undefined),
+                text:(sameReply ? lastAssistant.text : '')+blockText,
+                toolUse:toolUse || (sameReply && lastAssistant.toolUse) };
               awaitingReply=false;
-              for (const b of frame.message.content) if (b.type==='tool_use') openTools.add(b.id);
-              if (assistantCount++ === 0) yield {type:'system',subtype:'init',session_id:sid,model:ready.model};
+              for (const b of content) if (b.type==='tool_use') openTools.add(b.id);
+              if (first) yield {type:'system',subtype:'init',session_id:sid,model:ready.model};
               if (stop.signal.aborted) break;
-              if (frame.message.usage) usage.set(frame.message.id,frame.message.usage);
-              finalText+=frame.message.content.filter(b=>b.type==='text').map(b=>b.text).join('');
+              const previousUsage = usage.get(id);
+              const currentUsage = frame.message.usage;
+              if (previousUsage && currentUsage) {
+                usage.set(id, { ...previousUsage, ...currentUsage,
+                  cache_creation: { ...previousUsage.cache_creation, ...currentUsage.cache_creation },
+                  output_tokens_details: { ...previousUsage.output_tokens_details, ...currentUsage.output_tokens_details } });
+              } else if (!previousUsage) usage.set(id, currentUsage);
+              finalText+=blockText;
               yield frame;
               if (stop.signal.aborted) break;
             }
           }
           if (stop.signal.aborted) break;
-          // Stop 可能早于末段回复落盘：工具结果之后必须再读到回复，并留一小段落盘时间。
-          // Stop can precede the transcript flush: require a reply after tool results, plus a short grace.
-          if (stopAt && Date.now()-stopAt>=Math.min(settleMs,400) && (quota || Date.now()-stopAt>=settleMs) && assistantCount && !openTools.size && !awaitingReply) {
-            yield {type:'result',subtype:'success',is_error:false,session_id:sid,result:finalText,usage:combinedUsage(usage)};
-            return;
+          // Stop can precede the transcript flush. Match its final text against complete JSONL
+          // records, or use an explicit terminal marker when the hook didn't provide text.
+          if (stopped && lastAssistant && !openTools.size && !transcriptPos.pending) {
+            const {text, stopReason, toolUse} = lastAssistant;
+            const terminal = TERMINAL_REASONS.has(stopReason);
+            const complete = stopped.textHash && stopped.textHash !== EMPTY_STOP_TEXT
+              ? !awaitingReply && stopTextHash(text) === stopped.textHash
+              : (terminal && !awaitingReply && (stopped.textHash === undefined || !text)) ||
+                (toolUse && awaitingReply && (stopped.textHash === EMPTY_STOP_TEXT || stopReason === 'tool_use'));
+            if (complete) {
+              yield {type:'result',subtype:'success',is_error:false,session_id:sid,result:finalText,usage:combinedUsage(usage)};
+              return;
+            }
           }
           const now=Date.now();
           if (!submittedAt && now>=bootUntil) throw ptyError('PTY_START_TIMEOUT','Claude CLI did not reach a trusted, authenticated prompt before the startup watchdog');
           if (submittedAt && !confirmed && now-submittedAt>=promptMs) throw ptyError('PTY_PROMPT_TIMEOUT','Claude CLI did not confirm the submitted prompt');
-          if (stopAt && now-stopAt>=settleMs+3000) throw ptyError('PTY_TRANSCRIPT_INCOMPLETE','Claude CLI stopped without a complete assistant transcript');
-          if (submittedAt && now-(activeAt??submittedAt)>=turnMs) throw ptyError('PTY_TURN_TIMEOUT','Claude CLI did not report a completed turn before the watchdog');
+          if (stopped && now-stopped.at>=settleMs) throw ptyError('PTY_TRANSCRIPT_INCOMPLETE','Claude CLI stopped without a complete assistant transcript');
+          if (!stopped && submittedAt && now-(activeAt??submittedAt)>=turnMs) throw ptyError('PTY_TURN_TIMEOUT','Claude CLI did not report a completed turn before the watchdog');
           try {await delay(pollMs,undefined,{signal:stop.signal});} catch (e) { if (!stop.signal.aborted) throw e; }
         }
         if (!interrupted && !signal?.aborted) throw ptyError('PTY_QUERY_CLOSED','The interactive query was closed before completion');
