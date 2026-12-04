@@ -1603,7 +1603,11 @@ fn chapter_card_compression_is_deterministic_capped_and_preserves_quotes() {
         extracted_notes: vec![],
         skeletal_summary: String::new(),
         canonical_bytes_ref: None,
-        source: Provenance::CoreSynthetic,
+        source: if role == Role::User {
+            Provenance::User { device_id: DeviceId::new("chapter-reader") }
+        } else {
+            Provenance::CoreSynthetic
+        },
         is_pinned: pinned,
         complete: true,
         native_items: vec![],
@@ -1635,6 +1639,24 @@ fn chapter_card_compression_is_deterministic_capped_and_preserves_quotes() {
     assert!(card_crlf.token_count <= 350);
     assert!(harness_context::estimate_tokens(&card_crlf.outcome_summary) <= 350);
     assert!(compress_messages_to_chapter_card("chap-pin-only", &msgs_lf, &[3]).is_none());
+
+    // API role is User for notifications too. Neither their text nor a child message
+    // may consume a quote slot or become the title, even if there are three first.
+    let mut automated = [
+        make_msg(4, Role::User, "Task completed", false),
+        make_msg(5, Role::User, "Quota warning", false),
+        make_msg(6, Role::User, "Child output", false),
+    ];
+    automated[0].source = Provenance::CoreSynthetic;
+    automated[1].source = Provenance::CoreSynthetic;
+    automated[2].source = Provenance::Subagent { job_id: harness_types::JobId::new("child") };
+    let mut messages = automated.to_vec();
+    messages.push(make_msg(7, Role::User, "Render on GPU", false));
+    messages.push(make_msg(8, Role::User, "Quota reset confirmed", false));
+    let card = compress_messages_to_chapter_card("mixed", &messages, &[4, 5, 6, 7, 8]).unwrap();
+    assert_eq!((card.start_seq, card.end_seq), (4, 8));
+    assert_eq!(card.title, "Render on GPU");
+    assert_eq!(card.user_quotes, ["Render on GPU", "Quota reset confirmed"]);
 }
 
 #[test]

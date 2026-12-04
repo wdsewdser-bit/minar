@@ -907,6 +907,50 @@ async fn external_modification_conflict_rejects_file_revert_without_overwriting(
     handle.shutdown().await.unwrap();
 }
 
+#[test]
+fn chapter_replay_deduplicates_ranges_not_labels() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let sid = SessionId::new("chapter-replay");
+    let wid = WorkspaceId::new("chapter-replay-ws");
+    let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
+    let mut expected = Vec::new();
+    for (index, label, start) in [
+        (0, "chap-ep1-1", 1),
+        (1, "chap-ep1-1", 4),
+        (2, "chap-ep1-2", 4),
+    ] {
+        let card = harness_context::ChapterCard {
+            id: label.into(), start_seq: start, end_seq: start + 1,
+            title: "Chapter".into(), user_quotes: vec![], outcome_summary: "Summary".into(),
+            token_count: 4,
+        };
+        let card_ref = store.put_blob(&serde_json::to_vec(&card).unwrap(), "application/json").unwrap();
+        let event = serde_json::to_value(harness_types::PersistentEvent::ChapterSealed {
+            chapter_id: harness_types::ChapterId::new(label), session_id: sid.clone(),
+            start_seq: card.start_seq, end_seq: card.end_seq, title: card.title.clone(),
+            token_count: card.token_count, card_ref,
+        }).unwrap();
+        let stream = sid.clone();
+        store.write_with(move |tx, _| {
+            tx.execute(
+                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                 SELECT ?1,id,last_seq+1,'chapter.sealed',1,0,?2 FROM stream WHERE id=?3",
+                (format!("chapter-replay-event-{index}"), event["data"].to_string(), stream.as_str()),
+            )?;
+            tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [stream.as_str()])?;
+            Ok(())
+        }).unwrap();
+        if index < 2 {
+            expected.push(card);
+        }
+    }
+    let replay = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    assert_eq!(replay.tower_state.chapter_cards, expected);
+    store.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_across_restart() {
     let tmp = TempDir::new().unwrap();

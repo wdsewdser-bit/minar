@@ -2358,11 +2358,12 @@ fn execute_store_handoff_inner(
                 ev
             )?;
             tx.execute(
-                "INSERT OR IGNORE INTO chapter_card (
+                "INSERT INTO chapter_card (
                     id, session_id, start_seq, end_seq, title,
                     user_quotes_json, outcome_summary, token_count,
                     source_event_id, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(session_id, start_seq, end_seq) DO NOTHING",
                 (
                     card.id.as_str(),
                     sid.as_str(),
@@ -3739,7 +3740,9 @@ pub fn reconstruct_session_context_up_to(
             PersistentEvent::ChapterSealed { card_ref, .. } => {
                 if let Some(bytes) = store.get_blob(&card_ref.blake3)? {
                     if let Ok(card) = serde_json::from_slice::<ChapterCard>(&bytes) {
-                        if !tower_state.chapter_cards.iter().any(|c| c.id == card.id) {
+                        if !tower_state.chapter_cards.iter().any(|c| {
+                            c.start_seq == card.start_seq && c.end_seq == card.end_seq
+                        }) {
                             tower_state.chapter_cards.push(card);
                         }
                     }

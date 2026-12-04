@@ -1240,7 +1240,7 @@ pub fn compress_messages_to_chapter_card(
                     if norm.is_empty() {
                         continue;
                     }
-                    if msg.role == Role::User {
+                    if msg.is_real_user_input() {
                         let quote = truncate_to_token_budget(&norm, 48);
                         if first_user_title.is_none() {
                             first_user_title = Some(truncate_to_token_budget(&norm, 16));
