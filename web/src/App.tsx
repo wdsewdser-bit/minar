@@ -33,8 +33,9 @@ import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, Thinkin
 import {
   buildChildSessionView,
   mergeChildEvents,
+  applyChildMessageContent,
   applyChildToolContent,
-  carryLoadedToolContent,
+  carryLoadedChildContent,
   mergeSubagentItems,
   splitSubagents,
   restartChildPollOnDispatch,
@@ -1115,7 +1116,7 @@ export function App() {
           const wasFirst = firstPage;
           firstPage = false;
           // 刷新时已有的内容留着，新读到的页并进去 / On a refresh the content already shown stays and new pages merge in.
-          setChildView(prev => { const kept = prev?.id === id ? prev.events : []; return { id, parentId, loading: false, loadingMore: true, events: carryLoadedToolContent(kept, mergeChildEvents(kept, collected)) }; });
+          setChildView(prev => { const kept = prev?.id === id ? prev.events : []; return { id, parentId, loading: false, loadingMore: true, events: carryLoadedChildContent(kept, mergeChildEvents(kept, collected)) }; });
           requestAnimationFrame(() => {
             if (childPollGen !== gen || childTab() !== tabAtPage || tabAtPage !== "log") return;
             const el = childScroller();
@@ -1126,8 +1127,10 @@ export function App() {
         },
       });
       if (childPollGen !== gen || childView()?.id !== id) return;
-      const merged = mergeChildEvents([], events);
-      setChildView(prev => ({ id, parentId, loading: false, events: carryLoadedToolContent(prev?.id === id ? prev.events : [], merged) }));
+      setChildView(prev => {
+        const kept = prev?.id === id ? prev.events : [];
+        return { id, parentId, loading: false, events: carryLoadedChildContent(kept, mergeChildEvents(kept, events)) };
+      });
       scheduleChildPoll(id, gen);
     } catch (error) {
       if (childPollGen === gen && childView()?.id === id) {
@@ -1178,7 +1181,22 @@ export function App() {
     return request;
   };
 
-  const loadMessageContent = async (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") => safeRpc(async () => {
+  let messageReads = new Map<string, Promise<string>>();
+  let messageReadConnection = client.initResult;
+  const readMessageContent = (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") => {
+    if (messageReadConnection !== client.initResult) {
+      messageReadConnection = client.initResult;
+      messageReads = new Map();
+    }
+    const reads = messageReads;
+    const key = JSON.stringify([sessionId, messageId, field]);
+    const existing = reads.get(key);
+    if (existing) return existing;
+    const request = readMessageChunks(sessionId, messageId, field).finally(() => reads.delete(key));
+    reads.set(key, request);
+    return request;
+  };
+  const readMessageChunks = async (sessionId: string, messageId: string, field: "text" | "reasoning") => {
     let offset: number | null = 0;
     let text = "";
     while (offset !== null) {
@@ -1188,8 +1206,20 @@ export function App() {
       const chunk: { text: string; next_offset: number | null } = await client.call("message.content", params);
       text += chunk.text; offset = chunk.next_offset;
     }
-    dispatch({ type: "message.content.loaded", sessionId, messageId, text, field });
+    return text;
+  };
+  const loadMessageContent = (sessionId: string, messageId: string, field: "text" | "reasoning" = "text") => safeRpc(async () => {
+    const connection = client.initResult;
+    const text = await readMessageContent(sessionId, messageId, field);
+    if (connection === client.initResult) dispatch({ type: "message.content.loaded", sessionId, messageId, text, field });
   });
+  const loadChildMessageContent = async (sessionId: string, messageId: string) => {
+    const connection = client.initResult;
+    const text = await readMessageContent(sessionId, messageId);
+    if (connection !== client.initResult) throw new Error("连接已变更，请重试。");
+    setChildView(prev => prev?.id === sessionId
+      ? { ...prev, events: applyChildMessageContent(prev.events, messageId, text) } : prev);
+  };
 
   let refilled: { sessionId: string; text: string } | undefined;
   const fullMessageText = async (sessionId: string, messageId: string) => {
@@ -1879,7 +1909,7 @@ export function App() {
           <Show
             when={view() === "chat"}
             fallback={
-              <fieldset class="auth-controls" disabled={!ready()} title={!ready() ? "连接已断开，等待重新连接" : ""}>
+              <fieldset class="auth-controls" disabled={!ready()} data-region="settings" title={!ready() ? "连接已断开，等待重新连接" : ""}>
               <Settings
                 section={settingsSection()}
                 onSection={setSettingsSection}
@@ -1917,12 +1947,13 @@ export function App() {
                 setProviderContextWindow={async (providerId, cw) => { await client.setProviderContextWindow(providerId, cw); await refreshProviders(); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
                 setModelContextWindow={async (providerId, modelId, cw) => { await client.setModelContextWindow(providerId, modelId, cw); await refreshProviders(); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
                 globalContextWindow={globalContextWindow()}
-                onSaveGlobalContextWindow={async (tokens) => { await client.mutate("features.set", { scope: "machine", global_context_window: tokens }); setGlobalContextWindow(tokens ?? 256_000); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
+                onSaveGlobalContextWindow={async (tokens) => { await client.mutate("features.set", { scope: "machine", global_context_window: tokens }); setGlobalContextWindow(tokens ?? 256_000); const sid = state().activeSessionId; if (sid) void safeRpc(async () => applyUsage(await client.usage(sid))); }}
                 deleteProvider={async (providerId, force) => { const r = await client.deleteProvider(providerId, force); if (r.deleted) await refreshProviders(); return r; }}
                 deleteDecisionKey={async (keyId) => { const s = await client.deleteDecisionKey(keyId) as DecisionSettings; setAutoConfig(s); return s; }}
                 loadDecision={async () => { const s = await client.call<DecisionSettings>("decision.get", {}); setAutoConfig(s); return s; }}
                 saveDecision={async (config, api_key) => { const s = await client.call<DecisionSettings>("decision.set", { config, api_key }); setAutoConfig(s); return s; }}
-                onSaveTier={async (scope, binding) => { await client.mutate("tier.set", buildTierSetParams(scope, binding)); dispatch({ type: "tiers.updated", tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)) }); }}
+                workspaceId={activeSession()?.workspaceId}
+                onSaveTier={async (scope, binding, workspaceId) => { await client.mutate("tier.set", buildTierSetParams(scope, binding, workspaceId)); if (scope === "machine") dispatch({ type: "tiers.updated", tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)) }); }}
                 onSaveFeatures={async (req, next) => {
                   if (req.kind === "preset") await client.mutate("features.set", { scope: "machine", preset: req.preset }, { dedupeKey: `features.set:preset:${req.preset}` });
                   else await client.mutate("features.set", { scope: "machine", patch: req.patch });
@@ -2081,6 +2112,7 @@ export function App() {
                       loading={subagentListLoading()}
                       error={subagentListErrors()[sid as string]}
                       serverTotal={serverSubagentTotal()}
+                      onRetry={ready() ? loadSubagentList : undefined}
                       now={subagentListNow()}
                       doneOpen={subagentDoneOpen()}
                       onDoneToggle={setSubagentDoneOpen}
@@ -2100,6 +2132,7 @@ export function App() {
                       onLatest={scrollChildBottom}
                       onShowAll={panelStack().some((v) => v.kind === "agents") ? undefined : () => { listMemory.sessionId = state().activeSessionId ?? ""; listMemory.scrollTop = 0; listMemory.childId = id as string; listMemory.reveal = true; panelNav.showAllAgents(); }}
                       readTool={loadChildToolContent}
+                      readMessage={loadChildMessageContent}
                       footer={(running) => <>
                         <Show when={running && childView()?.parentId && !isUnsupported("session.subagent_stop")}>
                           <button type="button" class="btn-danger-ghost btn-sm" disabled={!ready() || stoppingChild() === id} onClick={() => void stopChildSession(childView()!.parentId!, id as string)}>停止子代理</button>

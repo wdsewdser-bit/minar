@@ -243,7 +243,10 @@ export function buildTierSetParams(
     tier: binding.tier,
     primary: binding.primary,
   };
-  if (id) out.id = id;
+  if (scope === "project") {
+    if (!id) throw new Error("无法保存到当前项目：没有工作区 ID，请先打开一个项目会话。");
+    out.id = id;
+  }
   if (binding.fallback) out.fallback = binding.fallback;
   return out;
 }

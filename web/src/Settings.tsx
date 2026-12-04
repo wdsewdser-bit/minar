@@ -3,8 +3,8 @@ import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import { ClaudeChannelSettings, type ClaudeChannel } from "./ClaudeChannelSettings.tsx";
-import { CacheKeepaliveSettings } from "./CacheKeepaliveSettings.tsx";
-import { QuotaAutomationSettings, type QuotaAutomationConfig } from "./QuotaAutomationSettings.tsx";
+import { CacheKeepaliveSettings, createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
+import { QuotaAutomationSettings, createQuotaDraft, type QuotaAutomationConfig } from "./QuotaAutomationSettings.tsx";
 import { McpSettings } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
@@ -111,7 +111,8 @@ export interface SettingsProps {
   activePreset: FeaturePreset | null;
   advertisedMethods?: string[];
   unsupportedMethods: Record<string, boolean>;
-  onSaveTier: (scope: "machine" | "project", binding: TierBindingInfo) => Promise<void>;
+  workspaceId?: string;
+  onSaveTier: (scope: "machine" | "project", binding: TierBindingInfo, workspaceId?: string) => Promise<void>;
   onSaveFeatures: (req: { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> }, next: HarnessFeatures) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
   devices: DevicesProps & { canManage: boolean; deviceId?: string; scopes: string[] };
@@ -123,7 +124,9 @@ export interface SettingsProps {
  * 所有配置先改草稿；切分区不丢草稿；保存逐接口执行并逐项报告 / Drafts survive section switches.
  */
 export function Settings(props: SettingsProps) {
-  const [scope, setScope] = createSignal<"machine" | "project">("machine");
+  const [selectedScope, setScope] = createSignal<"machine" | "project">("machine");
+  const scope = () => props.workspaceId ? selectedScope() : "machine";
+  const [savedProjectTiers, setSavedProjectTiers] = createSignal<Record<string, Partial<Record<Tier, TierBindingInfo>>>>({});
   const [tierDrafts, setTierDrafts] = createSignal<Partial<Record<Tier, TierBindingInfo>>>({});
   const [featureDraft, setFeatureDraft] = createSignal<HarnessFeatures | null>(null);
   const [presetDraft, setPresetDraft] = createSignal<FeaturePreset | null>(null);
@@ -160,6 +163,7 @@ export function Settings(props: SettingsProps) {
 
   // ---- 草稿与脏项 / drafts and dirty items ----
   const savedBinding = (tier: Tier): TierBindingInfo =>
+    (scope() === "project" ? savedProjectTiers()[props.workspaceId ?? ""]?.[tier] : undefined) ??
     props.tiers.find((t) => t.tier === tier) ?? {
       tier,
       primary: { provider_id: "", model_id: "", default_thinking: "off" },
@@ -195,12 +199,17 @@ export function Settings(props: SettingsProps) {
     return parsed;
   });
   const globalWindowDirty = createMemo(() => globalWindowParsed() !== null);
+  const keepalive = createKeepaliveDraft(() => props.loadCacheKeepalive, () => props.saveCacheKeepalive);
+  const quota = createQuotaDraft(() => props.loadQuotaAutomation, () => props.saveQuotaAutomation);
+  const automationBusy = () => keepalive.busy() || quota.busy();
   const [mcpDirty, setMcpDirty] = createSignal(false);
   const dirtyLabels = createMemo(() => [
     ...(decisionDirty() ? ["决策 API"] : []),
     ...dirtyTiers().map((t) => `档位 ${t}（${scopeLabel()}）`),
     ...(featureReq() ? [presetDraft() && featureReq()?.kind === "preset" ? "功能预设" : "功能开关"] : []),
     ...(globalWindowDirty() ? ["全局上下文上限"] : []),
+    ...(keepalive.dirty() ? ["提示缓存保活"] : []),
+    ...(quota.dirty() ? ["额度自动化"] : []),
   ]);
   createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0 || mcpDirty()));
   const selectSection = (id: SettingsSection) => {
@@ -209,6 +218,8 @@ export function Settings(props: SettingsProps) {
   };
 
   const discard = () => {
+    keepalive.discard();
+    quota.discard();
     setTierDrafts({});
     setFeatureDraft(null);
     setPresetDraft(null);
@@ -243,32 +254,36 @@ export function Settings(props: SettingsProps) {
   };
 
   const save = async () => {
-    if (saving()) return;
+    if (saving() || automationBusy()) return;
     const items: SaveItem[] = [];
     if (decisionDirty() && props.saveDecision) {
       const draft = decisionDraft()!;
+      const secret = decisionKey();
       items.push({
         key: "decision",
         label: "决策 API",
         run: async () => {
-          const secret = decisionKey();
-          setDecisionKey("");
+          setDecisionKey(current => current === secret ? "" : current);
           const s = await props.saveDecision!(decisionPatch(draft), secret.trim() ? secret : undefined);
           setDecisionSaved(s);
-          setDecisionDraft({ ...s });
+          setDecisionDraft(current => current === draft ? { ...s } : current);
         },
         describeError: () => "保存失败，请检查连接或改用环境变量引用（已清空输入的密钥，需重新填写）",
       });
     }
     const targetScope = scope();
+    const workspaceId = props.workspaceId;
     for (const tier of dirtyTiers()) {
       const next = tierDrafts()[tier]!;
       items.push({
         key: `tier:${tier}`,
         label: `档位 ${tier}（${targetScope === "machine" ? "本机" : "项目"}）`,
         run: async () => {
-          await props.onSaveTier(targetScope, next);
-          setTierDrafts((d) => { const n = { ...d }; delete n[tier]; return n; });
+          await props.onSaveTier(targetScope, next, workspaceId);
+          if (targetScope === "project" && workspaceId) {
+            setSavedProjectTiers(saved => ({ ...saved, [workspaceId]: { ...saved[workspaceId], [tier]: next } }));
+          }
+          setTierDrafts((d) => { if (d[tier] !== next) return d; const n = { ...d }; delete n[tier]; return n; });
         },
       });
     }
@@ -280,12 +295,15 @@ export function Settings(props: SettingsProps) {
         label: req.kind === "preset" ? "功能预设" : "功能开关",
         run: async () => {
           await props.onSaveFeatures(req, next);
-          setFeatureDraft(null);
-          setPresetDraft(null);
+          if (featureDraft() === next) {
+            setFeatureDraft(null);
+            setPresetDraft(null);
+          }
         },
       });
     }
     const gwParsed = globalWindowParsed();
+    const submittedWindowInput = globalWindowInput();
     if (gwParsed && props.onSaveGlobalContextWindow) {
       if (!gwParsed.ok) {
         setGlobalWindowError(gwParsed.error);
@@ -297,10 +315,11 @@ export function Settings(props: SettingsProps) {
         label: "全局上下文上限",
         run: async () => {
           await props.onSaveGlobalContextWindow!(gwParsed.value);
-          setGlobalWindowInput(null);
+          setGlobalWindowInput(current => current === submittedWindowInput ? null : current);
         },
       });
     }
+    for (const item of [keepalive.saveItem(), quota.saveItem()]) if (item) items.push(item);
     if (items.length === 0) return;
     setSaving(true);
     try {
@@ -339,7 +358,7 @@ export function Settings(props: SettingsProps) {
           {([id, label]) => (
             <button type="button" class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => selectSection(id)}>
               <span>{label}</span>
-              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && !!featureReq()) || (id === "decision" && decisionDirty()) || (id === "mcp" && mcpDirty())}>
+              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && (!!featureReq() || globalWindowDirty() || keepalive.dirty() || quota.dirty())) || (id === "decision" && decisionDirty()) || (id === "mcp" && mcpDirty())}>
                 <span class="dirty-dot" aria-label="有未保存改动" />
               </Show>
             </button>
@@ -423,8 +442,8 @@ export function Settings(props: SettingsProps) {
                   )}
                 </For>
               </div>
-              <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings load={props.loadCacheKeepalive} save={props.saveCacheKeepalive}/></Show>
-              <Show when={props.loadQuotaAutomation}><QuotaAutomationSettings load={props.loadQuotaAutomation!} save={props.saveQuotaAutomation} /></Show>
+              <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings state={keepalive} saving={saving()} /></Show>
+              <Show when={props.loadQuotaAutomation}><QuotaAutomationSettings state={quota} saving={saving()} /></Show>
               <details class="advanced">
                 <summary>高级：内部标志名</summary>
                 <dl class="facts mono">
@@ -442,7 +461,7 @@ export function Settings(props: SettingsProps) {
                 <div class="row">
                   <div class="row-l"><div>保存目标</div><div class="row-d">切换不会丢草稿，只改变保存写到哪里</div></div>
                   <Select ariaLabel="作用范围" placement="bottom-end" value={scope()} onChange={(v) => setScope(v as "machine" | "project")}
-                    options={[{ value: "machine", label: "本机（所有项目）" }, { value: "project", label: "当前项目" }]} />
+                    options={[{ value: "machine", label: "本机（所有项目）" }, { value: "project", label: "当前项目", disabled: !props.workspaceId, hint: props.workspaceId ? undefined : "请先打开一个项目会话" }]} />
                 </div>
                 <Show when={props.listModels && props.setModelEnabled}>
                   <div class="row">
@@ -585,8 +604,8 @@ export function Settings(props: SettingsProps) {
               </Show>
             </Show>
           </div>
-          <button type="button" class="btn-secondary btn-sm" disabled={saving() || dirtyLabels().length === 0} onClick={discard}>放弃</button>
-          <button type="button" class="btn-primary btn-sm" disabled={saving() || dirtyLabels().length === 0} onClick={() => void save()}>保存</button>
+          <button type="button" class="btn-secondary btn-sm" disabled={saving() || automationBusy() || dirtyLabels().length === 0} onClick={discard}>放弃</button>
+          <button type="button" class="btn-primary btn-sm" disabled={saving() || automationBusy() || dirtyLabels().length === 0} onClick={() => void save()}>保存</button>
         </div>
       </div>
     </div>

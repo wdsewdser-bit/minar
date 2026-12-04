@@ -5,7 +5,7 @@ import { createComponent, renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
 import { turnFlow } from "../src/turnCore.ts";
-import { applyChildToolContent, carryLoadedToolContent, buildChildSessionView, mergeChildEvents, mergeSubagentItems, restartChildPollOnDispatch, subagentStateLabel } from "../src/subagentCore.ts";
+import { applyChildMessageContent, applyChildToolContent, carryLoadedChildContent, buildChildSessionView, mergeChildEvents, mergeSubagentItems, restartChildPollOnDispatch, subagentStateLabel } from "../src/subagentCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
 const vite = await createServer({
@@ -235,9 +235,29 @@ test("child view merges on-demand tool content back into the deferred tool event
   assert.equal(loaded.output, "FULL");
   assert.deepEqual(pending.replayContent, { sessionId: "child", seq: "3" });
   // 补载更早窗口时整体替换 events，已点开的内容要保留 / Older-window refills keep content already loaded.
-  const refilled = carryLoadedToolContent(events, [deferred, other]);
+  const refilled = carryLoadedChildContent(events, [deferred, other]);
   assert.equal(refilled[0].data.output, "FULL");
   assert.equal(refilled[1], other);
+});
+
+test("deferred child finalization preserves matching streamed text and loaded text survives replay", () => {
+  const message = (seq: string, type: string, data: Record<string, unknown>) => ({
+    event_id: seq, stream_id: "child", seq, gseq: seq, type, event_version: 1, at_ms: 1, data,
+  }) as unknown as DurableEvent;
+  const deferred = message("3", "message.finalized", { message_id: "m1", role: "assistant", text: "preview", content_deferred: true });
+  const part = message("2", "message.part", { message_id: "m1", kind: "text", text: "preview with tail" });
+  const unrelated = message("1", "message.part", { message_id: "m0", kind: "text", text: "unrelated" });
+  const inOrder = buildChildSessionView([unrelated, part, deferred]);
+  assert.equal(inOrder.assistantText, "preview with tail");
+  assert.deepEqual(buildChildSessionView([deferred, part, unrelated]), inOrder);
+  assert.equal(buildChildSessionView([unrelated, deferred]).assistantText, "preview");
+  assert.equal(buildChildSessionView([deferred]).deferredAssistantId, "m1");
+  const loaded = applyChildMessageContent([deferred], "m1", "preview with full text");
+  for (const events of [loaded, mergeChildEvents(loaded, [deferred]), carryLoadedChildContent(loaded, [deferred])]) {
+    const view = buildChildSessionView(events);
+    assert.equal(view.assistantText, "preview with full text");
+    assert.equal(view.deferredAssistantId, undefined);
+  }
 });
 
 test("a successful child run does not surface its finish reason as an error", () => {

@@ -1,5 +1,6 @@
 import { For, Show, createSignal, onCleanup, type JSX } from "solid-js";
-import { dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR, trapFocusTarget } from "./uiCore.ts";
+import { dialogBackdropInteractions, popoverInteractions, MENU_NAV_SELECTOR } from "./uiCore.ts";
+import { registerModal } from "./modalStack.ts";
 
 /** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
 const ICONS: Record<string, string> = {
@@ -221,38 +222,12 @@ export function MoreMenu(props: { items: MenuItem[]; ariaLabel: string; triggerC
   );
 }
 
-const DIALOG_FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),details > summary:first-child,[tabindex]';
-
-/** 模态对话框：Esc 关闭（忙时不关），Tab 焦点圈定在框内，打开时聚焦首个控件 / Modal dialog with focus trap; Esc closes unless busy. */
+/** 模态对话框：由顶层处理焦点与 Esc / The active modal owns focus and Escape. */
 export function Dialog(props: { title: string; onClose: () => void; busy?: boolean; children: JSX.Element; footer?: JSX.Element; wide?: boolean; as?: "form"; onSubmit?: (e: Event) => void }) {
   let card: HTMLElement | undefined;
-  const previous = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && !props.busy) {
-      e.stopPropagation();
-      props.onClose();
-      return;
-    }
-    if (e.key === "Tab" && card) {
-      const focusables = Array.from(card.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE))
-        .filter((el) => el.getAttribute("tabindex") !== "-1" && el.getClientRects().length > 0 && !el.closest("[hidden]"));
-      const target = trapFocusTarget(focusables, document.activeElement as HTMLElement | null, e.shiftKey);
-      if (target) {
-        e.preventDefault();
-        target.focus();
-      }
-    }
-  };
-  if (typeof document !== "undefined") {
-    document.addEventListener("keydown", onKey);
-    queueMicrotask(() => card?.querySelector<HTMLElement>("input,select,textarea,button.btn-primary,button")?.focus());
-  }
-  onCleanup(() => {
-    if (typeof document === "undefined") return;
-    document.removeEventListener("keydown", onKey);
-    previous?.focus?.();
-  });
-  const backdrop = dialogBackdropInteractions(() => !!props.busy, props.onClose);
+  const modal = registerModal({ root: () => card, close: () => props.onClose(), busy: () => !!props.busy });
+  onCleanup(modal.dispose);
+  const backdrop = dialogBackdropInteractions(() => !!props.busy || !modal.isTop(), props.onClose);
   const titleId = `dlg-${Math.random().toString(36).slice(2, 8)}`;
   const body = (
     <>
@@ -265,9 +240,9 @@ export function Dialog(props: { title: string; onClose: () => void; busy?: boole
     <div class="modal-backdrop" role="presentation" onPointerDown={backdrop.pointerDown} onPointerCancel={backdrop.pointerCancel} onClick={backdrop.click}>
       <Show
         when={props.as === "form"}
-        fallback={<div ref={(el) => (card = el)} class={props.wide ? "dialog wide" : "dialog"} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(e) => e.stopPropagation()}>{body}</div>}
+        fallback={<div ref={(el) => (card = el)} class={props.wide ? "dialog wide" : "dialog"} tabindex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(e) => e.stopPropagation()}>{body}</div>}
       >
-        <form ref={(el) => (card = el)} class={props.wide ? "dialog wide" : "dialog"} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(e) => e.stopPropagation()} onSubmit={(e) => props.onSubmit?.(e)}>{body}</form>
+        <form ref={(el) => (card = el)} class={props.wide ? "dialog wide" : "dialog"} tabindex={-1} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(e) => e.stopPropagation()} onSubmit={(e) => props.onSubmit?.(e)}>{body}</form>
       </Show>
     </div>
   );
@@ -276,21 +251,12 @@ export function Dialog(props: { title: string; onClose: () => void; busy?: boole
 /** 手机底部弹层：可滚动、可返回、可关闭，关闭后焦点回到触发处 / Mobile bottom sheet with back/close and focus restore. */
 export function Sheet(props: { title: string; onClose: () => void; onBack?: () => void; children: JSX.Element }) {
   let el: HTMLDivElement | undefined;
-  const previous = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
-  const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); props.onClose(); } };
-  if (typeof document !== "undefined") {
-    document.addEventListener("keydown", onKey);
-    queueMicrotask(() => el?.querySelector<HTMLElement>(".sheet-head button")?.focus());
-  }
-  onCleanup(() => {
-    if (typeof document === "undefined") return;
-    document.removeEventListener("keydown", onKey);
-    previous?.focus?.();
-  });
+  const modal = registerModal({ root: () => el, close: () => props.onClose(), initial: ".sheet-head button" });
+  onCleanup(modal.dispose);
   return (
     <div class="sheet-layer">
-      <div class="scrim" onClick={() => props.onClose()} />
-      <div ref={el} class="sheet" role="dialog" aria-modal="true" aria-label={props.title}>
+      <div class="scrim" onClick={() => { if (modal.isTop()) props.onClose(); }} />
+      <div ref={el} class="sheet" tabindex={-1} role="dialog" aria-modal="true" aria-label={props.title}>
         <div class="grab" aria-hidden="true" />
         <div class="sheet-head">
           <Show when={props.onBack} fallback={<span class="sheet-spacer" />}>

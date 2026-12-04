@@ -423,6 +423,9 @@ test("5. settings tier rebinding and one-click switch to Vanilla Classic mode (a
 
   const rpcParams = buildTierSetParams("machine", med);
   assert.equal(rpcParams.tier, "med");
+  assert.equal(buildTierSetParams("project", med, "workspace-1").id, "workspace-1");
+  assert.equal(buildTierSetParams("machine", med, "workspace-1").id, undefined);
+  assert.throws(() => buildTierSetParams("project", med), /工作区 ID/);
   assert.deepEqual(rpcParams.primary, {
     provider_id: "claude",
     model_id: "sonnet",

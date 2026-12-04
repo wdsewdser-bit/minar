@@ -1,0 +1,87 @@
+import { trapFocusTarget } from "./uiCore.ts";
+
+interface ModalOptions {
+  root: () => HTMLElement | undefined;
+  close: () => void;
+  busy?: () => boolean;
+  initial?: string;
+}
+interface Entry extends ModalOptions { previous: HTMLElement | null }
+
+const stack: Entry[] = [];
+const top = () => stack.at(-1);
+export const hasActiveModal = () => !!top();
+const focusable = 'a[href],button,input:not([type="hidden"]),select,textarea,details > summary:first-child,[tabindex],[contenteditable="true"]';
+
+function candidates(root: HTMLElement) {
+  return Array.from(root.querySelectorAll<HTMLElement>(focusable)).filter(el =>
+    el.tabIndex >= 0 && !el.matches(":disabled") && !el.closest("[hidden], [inert]") &&
+    el.getClientRects().length > 0 && getComputedStyle(el).visibility === "visible");
+}
+
+function focusInitial(entry: Entry) {
+  const root = entry.root();
+  if (!root?.isConnected) return;
+  const items = candidates(root);
+  const initial = entry.initial;
+  const target = (initial && items.find(el => el.matches(initial))) || items[0] || root;
+  target.focus({ preventScroll: true });
+}
+
+function onKey(event: KeyboardEvent) {
+  const entry = top();
+  if (!entry || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    // Holding Esc must not dismiss successive layers.
+    if (!event.repeat && !entry.busy?.()) entry.close();
+  } else if (event.key === "Tab") {
+    const root = entry.root();
+    if (!root) return;
+    const items = candidates(root);
+    const target = items.length ? trapFocusTarget(items, document.activeElement as HTMLElement | null, event.shiftKey) : root;
+    if (target) { event.preventDefault(); target.focus(); }
+  }
+}
+
+function onFocus(event: FocusEvent) {
+  const entry = top();
+  const root = entry?.root();
+  if (entry && root?.isConnected && !root.contains(event.target as Node)) focusInitial(entry);
+}
+
+export function registerModal(options: ModalOptions) {
+  if (typeof document === "undefined") return { isTop: () => false, dispose: () => {} };
+  const entry: Entry = { ...options, previous: document.activeElement as HTMLElement | null };
+  if (!stack.length) {
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("focusin", onFocus, true);
+  }
+  stack.push(entry);
+  const isTop = () => top() === entry;
+  queueMicrotask(() => { if (isTop()) focusInitial(entry); });
+  return { isTop, dispose() {
+    const index = stack.indexOf(entry);
+    if (index < 0) return;
+    const wasTop = isTop();
+    const root = entry.root();
+    for (const layer of stack.slice(index + 1)) {
+      if (root?.contains(layer.previous)) layer.previous = entry.previous;
+    }
+    stack.splice(index, 1);
+    if (!stack.length) {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("focusin", onFocus, true);
+    }
+    if (!wasTop) return;
+    const next = top();
+    queueMicrotask(() => {
+      if (top() !== next) return;
+      const previous = entry.previous;
+      const nextRoot = next?.root();
+      if (previous?.isConnected && (!next || nextRoot?.contains(previous))) previous.focus({ preventScroll: true });
+      if (next && !nextRoot?.contains(document.activeElement)) focusInitial(next);
+    });
+  } };
+}

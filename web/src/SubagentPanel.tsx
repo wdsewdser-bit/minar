@@ -109,6 +109,7 @@ export function SubagentList(props: {
   loading: boolean;
   error?: string;
   serverTotal: number;
+  onRetry?: () => void;
   now: number;
   doneOpen: boolean | null;
   onDoneToggle: (open: boolean) => void;
@@ -191,20 +192,20 @@ export function SubagentList(props: {
   }}</Show>;
 
   return <div class="panel-scroll agent-list-scroll" ref={scroller} onScroll={remember}>
-    <Show when={!props.loading || props.items.length > 0} fallback={<p class="muted">正在加载子代理列表…</p>}>
-      <Show when={props.items.length > 0} fallback={<p class="muted">当前会话暂无子代理记录。</p>}>
-        <p class="subagent-summary"><span class="sum-running">运行中 {groups().running.length}</span> · 已结束 {groups().finished.length} · 共 {props.items.length}</p>
-        <Show when={props.error}>{(error) => <p class="inline-note" role="alert">列表加载失败，下面只显示本地已知的子代理：{error()}</p>}</Show>
-        <Show when={props.serverTotal > props.items.length}><p class="muted">服务端记录了 {props.serverTotal} 个子代理，这里只拿到 {props.items.length} 个，请点“刷新”。</p></Show>
-        <Show when={runningKeys().length > 0}>
-          <ul class="subagent-list subagent-running" aria-label="运行中的子代理"><For each={runningKeys()}>{(id) => <Row id={id} finished={false} />}</For></ul>
-        </Show>
-        <Show when={finishedKeys().length > 0}>
-          <details class="fold subagent-done" open={doneOpen()} onToggle={(event) => { if (event.currentTarget.open !== doneOpen()) props.onDoneToggle(event.currentTarget.open); }}>
-            <summary><span class="chev" aria-hidden="true" /><span class="k">已结束 {finishedKeys().length} 个</span></summary>
-            <ul class="subagent-list" aria-label="已结束的子代理"><For each={finishedKeys()}>{(id) => <Row id={id} finished />}</For></ul>
-          </details>
-        </Show>
+    <Show when={props.loading}><p class="muted" role="status">正在加载子代理列表…</p></Show>
+    <Show when={props.error}>{(error) => <p class="inline-note" role="alert">列表加载失败：{error()}{props.items.length > 0 ? "。下面只显示本地已知的子代理。" : ""} <button type="button" class="btn-secondary btn-sm" disabled={props.loading || !props.onRetry} onClick={() => props.onRetry?.()}>重试</button></p>}</Show>
+    <Show when={props.serverTotal > props.items.length}><p class="muted">服务端记录了 {props.serverTotal} 个子代理，这里只拿到 {props.items.length} 个，请点“刷新”。</p></Show>
+    <Show when={!props.loading && !props.error && !props.serverTotal && props.items.length === 0}><p class="muted">当前会话暂无子代理记录。</p></Show>
+    <Show when={props.items.length > 0}>
+      <p class="subagent-summary"><span class="sum-running">运行中 {groups().running.length}</span> · 已结束 {groups().finished.length} · 共 {props.items.length}</p>
+      <Show when={runningKeys().length > 0}>
+        <ul class="subagent-list subagent-running" aria-label="运行中的子代理"><For each={runningKeys()}>{(id) => <Row id={id} finished={false} />}</For></ul>
+      </Show>
+      <Show when={finishedKeys().length > 0}>
+        <details class="fold subagent-done" open={doneOpen()} onToggle={(event) => { if (event.currentTarget.open !== doneOpen()) props.onDoneToggle(event.currentTarget.open); }}>
+          <summary><span class="chev" aria-hidden="true" /><span class="k">已结束 {finishedKeys().length} 个</span></summary>
+          <ul class="subagent-list" aria-label="已结束的子代理"><For each={finishedKeys()}>{(id) => <Row id={id} finished />}</For></ul>
+        </details>
       </Show>
     </Show>
   </div>;
@@ -267,9 +268,28 @@ export function SubagentDetail(props: {
   /** 没有列表垫在下面时给一个去列表的入口 / Offered when no list sits underneath. */
   onShowAll?: () => void;
   readTool?: (sessionId: string, seq: string) => Promise<void>;
+  readMessage?: (sessionId: string, messageId: string) => Promise<void>;
   footer: (running: boolean) => JSX.Element;
 }) {
   const data = createMemo(() => buildChildSessionView(props.view.events));
+  const earlierRounds = createMemo(() => new Map(data().earlier.map(round => [round.lastSeq, round])));
+  const earlierKeys = createMemo(() => [...earlierRounds().keys()]);
+  const [reads, setReads] = createSignal<Record<string, string | true | undefined>>({});
+  const load = async (messageId: string) => {
+    if (!props.readMessage || reads()[messageId] === true) return;
+    setReads(prev => ({ ...prev, [messageId]: true }));
+    try {
+      await props.readMessage(props.view.id, messageId);
+      setReads(prev => ({ ...prev, [messageId]: undefined }));
+    } catch (e) {
+      setReads(prev => ({ ...prev, [messageId]: e instanceof Error ? e.message : String(e) }));
+    }
+  };
+  const fullTextAction = (messageId: string) => <>
+    <span class="muted">正文可能不完整。</span>{" "}
+    <Show when={props.readMessage}><button type="button" class="btn-secondary btn-sm" disabled={reads()[messageId] === true} onClick={() => void load(messageId)}>{reads()[messageId] === true ? "正在加载…" : reads()[messageId] ? "重试加载完整正文" : "加载完整正文"}</button></Show>
+    <Show when={typeof reads()[messageId] === "string"}><p class="inline-alert" role="alert">正文加载失败：{reads()[messageId]}</p></Show>
+  </>;
   // 续用时父会话可能先看到运行状态，子会话新事件还没写入 / A resumed run can show in the parent before its first child event.
   const status = () => props.item?.state ?? (data().finished ? (data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus ?? "failed") : "running");
   const running = () => status() === "running";
@@ -337,14 +357,15 @@ export function SubagentDetail(props: {
           <div id={id + "-log-panel"} role={hasLedger() ? "tabpanel" : undefined} aria-labelledby={hasLedger() ? id + "-log" : undefined} hidden={tab() !== "log"}>
             <div class="child-session-view">
               <ToolContentReader.Provider value={props.readTool}>
-                <For each={data().earlier}>{(round, index) => (
-                  <details class="cs-earlier">
-                    <summary>第 {index() + 1} 轮 · {subagentStateLabel(round.terminalStatus === "succeeded" ? "completed" : round.terminalStatus ?? "failed")} · {childProcessCounts(round).count} 次工具</summary>
-                    <Show when={round.taskText}><ChildTaskText text={round.taskText} earlier /></Show>
-                    <Show when={round.toolEvents.length}><ToolActivity events={round.toolEvents} /></Show>
-                    <Show when={round.assistantText}><div class="cs-result"><Markdown text={round.assistantText} /></div></Show>
-                  </details>
-                )}</For>
+                <For each={earlierKeys()}>{(key, index) => {
+                  const round = () => earlierRounds().get(key)!;
+                  return <details class="cs-earlier">
+                    <summary>第 {index() + 1} 轮 · {subagentStateLabel(round().terminalStatus === "succeeded" ? "completed" : round().terminalStatus ?? "failed")} · {childProcessCounts(round()).count} 次工具</summary>
+                    <Show when={round().taskText}><ChildTaskText text={round().taskText} earlier /></Show>
+                    <Show when={round().toolEvents.length}><ToolActivity events={round().toolEvents} /></Show>
+                    <Show when={round().assistantText || round().deferredAssistantId}><div class="cs-result"><Markdown text={round().assistantText} /><Show when={round().deferredAssistantId}>{id => fullTextAction(id())}</Show></div></Show>
+                  </details>;
+                }}</For>
                 <Show when={data().taskText ? data().earlier.length + 1 : undefined} keyed>
                   <section class="cs-task"><strong>任务</strong><ChildTaskText text={data().taskText} /></section>
                 </Show>
@@ -354,13 +375,13 @@ export function SubagentDetail(props: {
                   }</Show>
                 </Show>
               </ToolContentReader.Provider>
-              <Show when={data().assistantText}>
-                <section class="cs-result"><strong class="cs-result-title">{running() ? "正在输出" : "子代理结论"}</strong><Markdown text={data().assistantText} /></section>
+              <Show when={data().assistantText || data().deferredAssistantId}>
+                <section class="cs-result"><strong class="cs-result-title">{running() ? "正在输出" : "子代理结论"}</strong><Markdown text={data().assistantText} /><Show when={data().deferredAssistantId}>{id => fullTextAction(id())}</Show></section>
               </Show>
               <Show when={data().terminalReason}>
                 <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>{data().terminalReason}</div></div>
               </Show>
-              <Show when={!data().earlier.length && !data().taskText && !data().toolEvents.length && !data().reasoningText && !data().reasoningDeferred && !data().assistantText && !data().terminalReason}>
+              <Show when={!data().earlier.length && !data().taskText && !data().toolEvents.length && !data().reasoningText && !data().reasoningDeferred && !data().assistantText && !data().deferredAssistantId && !data().terminalReason}>
                 <p class="muted">{running() ? "等待子代理产生输出…" : "暂无已保存内容。"}</p>
               </Show>
             </div>

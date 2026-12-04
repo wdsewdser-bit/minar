@@ -83,7 +83,6 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
           const isOpen = e.currentTarget.open;
           setToggled(isOpen);
           if (key()) setFoldOpen(key(), isOpen);
-          if (isOpen && props.deferred) void props.onLoadFull?.();
         }}
       >
         <summary>

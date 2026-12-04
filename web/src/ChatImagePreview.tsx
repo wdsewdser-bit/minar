@@ -1,4 +1,5 @@
-import {For, Show, createEffect, createSignal, onCleanup, onMount} from "solid-js";
+import {For, Show, createEffect, createMemo, createSignal, onCleanup} from "solid-js";
+import { registerModal } from "./modalStack.ts";
 import {render} from "solid-js/web";
 import {toolPreviews, type ToolPreview} from "./toolImageCore.ts";
 import "./chat-image-preview.css";
@@ -119,10 +120,16 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
 }
 
 function ChatLightbox() {
+  let root: HTMLDivElement | undefined;
+  const visible = createMemo(() => !!openedItem());
+  createEffect(() => {
+    if (!visible()) return;
+    const modal = registerModal({ root: () => root, close: closeLightbox, initial: 'button[aria-label="关闭"]' });
+    onCleanup(modal.dispose);
+  });
   const onKey = (e: KeyboardEvent) => {
     if (!opened()) return;
-    if (e.key === "Escape") closeLightbox();
-    else if (e.key === "ArrowLeft") {
+    if (e.key === "ArrowLeft") {
       e.preventDefault();
       stepLightbox(-1);
     } else if (e.key === "ArrowRight") {
@@ -130,12 +137,10 @@ function ChatLightbox() {
       stepLightbox(1);
     }
   };
-  onMount(() => window.addEventListener("keydown", onKey));
-  onCleanup(() => window.removeEventListener("keydown", onKey));
   return (
     <Show when={openedItem()}>
       {(it) => (
-        <div class="chat-lightbox" role="dialog" aria-modal="true" aria-label="会话图片预览" onClick={closeLightbox}>
+        <div ref={root} class="chat-lightbox" tabindex={-1} role="dialog" aria-modal="true" aria-label="会话图片预览" onKeyDown={onKey} onClick={closeLightbox}>
           <div class="chat-lightbox-body" onClick={(e) => e.stopPropagation()}>
             <img src={it().preview.url} alt="" />
             <div class="chat-lightbox-bar">

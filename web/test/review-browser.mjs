@@ -1,0 +1,164 @@
+// Run from web/: node test/review-browser.mjs [path-to-Chrome-or-Edge]
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { createServer } from "vite";
+
+const executable = process.argv[2] ?? process.env.CHROME_PATH ?? (process.platform === "win32"
+  ? "C:/Program Files/Google/Chrome/Application/chrome.exe" : "chromium");
+const profile = await mkdtemp(join(tmpdir(), "minar-web-test-"));
+const vite = await createServer({ logLevel: "silent", server: { host: "127.0.0.1", port: 0, hmr: false } });
+let chrome, exited, socket;
+async function until(fn) {
+  for (let i = 0; i < 100; i++) {
+    const result = await fn();
+    if (result) return result;
+    await delay(50);
+  }
+  throw new Error("Condition timed out: " + fn);
+}
+try {
+  await vite.listen();
+  chrome = spawn(executable, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"], { stdio: "ignore" });
+  let launchError;
+  exited = new Promise(resolve => { chrome.once("exit", resolve); chrome.once("error", error => { launchError = error; resolve(); }); });
+  const port = await until(async () => {
+    if (launchError) throw launchError;
+    return (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split("\n")[0];
+  });
+  const pages = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json();
+  socket = new WebSocket(pages.find(page => page.type === "page").webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { socket.addEventListener("open", resolve, { once: true }); socket.addEventListener("error", reject, { once: true }); });
+  const pending = new Map();
+  let seq = 0;
+  socket.addEventListener("message", event => {
+    const message = JSON.parse(event.data);
+    const task = pending.get(message.id);
+    if (!task) return;
+    pending.delete(message.id);
+    if (message.error) task.reject(new Error(JSON.stringify(message.error)));
+    else task.resolve(message.result);
+  });
+  const cdp = (method, params = {}) => new Promise((resolve, reject) => {
+    pending.set(++seq, { resolve, reject });
+    socket.send(JSON.stringify({ id: seq, method, params }));
+  });
+  const js = async expression => {
+    const result = await cdp("Runtime.evaluate", { expression, returnByValue: true });
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const text = text => JSON.stringify(text);
+  const button = (name, container = "document") => '[...' + container + '.querySelectorAll("button")].find(b=>b.textContent.trim()===' + text(name) + ')';
+  const select = selector => 'document.querySelector(' + text(selector) + ')';
+  const field = label => select('[aria-label="' + label + '"]');
+  const fill = (label, value) => js('{const field=' + field(label) + ';field.value=' + text(value) + ';field.dispatchEvent(new Event("input",{bubbles:true}));}');
+  const value = label => js(field(label) + '?.value');
+  const key = async (key, modifiers = 0, autoRepeat = false) => {
+    const windowsVirtualKeyCode = key === "Tab" ? 9 : 27;
+    await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code: key, windowsVirtualKeyCode, modifiers, autoRepeat });
+    await cdp("Input.dispatchKeyEvent", { type: "keyUp", key, code: key, windowsVirtualKeyCode, modifiers });
+  };
+  const setMode = mode => js('probe.setMode(' + text(mode) + ')');
+  const context = "全局默认上下文上限";
+  for (const [width, height] of [[1366, 880], [390, 844]]) {
+    await cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 500 });
+    await cdp("Page.navigate", { url: vite.resolvedUrls.local[0] + "test/review-browser.html" });
+    await until(() => js('!!' + field('主会话次数上限')));
+    await fill(context, "128k");
+    const geometry = await js('(()=>{const s=document.querySelector(".settings-scroll"), b=s.getBoundingClientRect(), max=s.scrollHeight-s.clientHeight;return {x:b.left+b.width/2,y:b.top+b.height/2,max}})()');
+    assert.ok(geometry.max > 100, "long settings overflow the scroll container");
+    await cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: geometry.x, y: geometry.y, deltaX: 0, deltaY: geometry.max + 250 });
+    await until(() => js('(()=>{const s=document.querySelector(".settings-scroll");return Math.abs(s.scrollHeight-s.clientHeight-s.scrollTop)<=1})()'));
+    const saveBtn = button("保存", 'document.querySelector(".savebar")');
+    const point = await js('(()=>{const b=' + saveBtn + ';const r=b.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;return {x,y,bottom:r.bottom,hit:b.contains(document.elementFromPoint(x,y)),enabled:!b.disabled}})()');
+    assert.ok(point.hit && point.enabled && point.bottom <= height, JSON.stringify(point));
+    await cdp("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, x: point.x, y: point.y });
+    await cdp("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, x: point.x, y: point.y });
+    await until(() => js("!!probe.release"));
+    await fill(context, "64k");
+    await js("probe.release()");
+    await until(() => js('document.querySelector(".savebar").textContent.includes("已保存 1 项")'));
+    assert.equal(await value(context), "64k");
+    assert.equal(await js("probe.dirty"), true);
+    assert.deepEqual(await js("probe.saves"), [128000]);
+    console.log(width + "x" + height + ": scrolled to bottom, clicked Save at y=" + Math.round(point.y) + ", retained 64k draft");
+  }
+
+  await js(button("放弃") + ".click()");
+  await fill("主会话次数上限", "8");
+  await fill("额度使用阈值（%）", "55");
+  await js(button("外观与语言") + ".click()");
+  await js(button("功能与预设") + ".click()");
+  assert.equal(await value("主会话次数上限"), "8");
+  assert.equal(await value("额度使用阈值（%）"), "55");
+  assert.equal(await js("probe.dirty"), true);
+  await js(button("保存") + ".click()");
+  await until(() => js("!probe.dirty"));
+  assert.deepEqual(await js("[probe.keep, probe.quota]"), [[8], [55]]);
+  console.log("keepalive and quota drafts survived navigation and saved together");
+
+  await js(button("模型档位") + ".click()");
+  const scope = select('[aria-label="作用范围"]');
+  const project = '[...document.querySelectorAll("[role=option]")].find(b=>b.textContent.includes("当前项目"))';
+  await js(scope + ".click()");
+  assert.equal(await js(project + ".disabled"), true);
+  await js(scope + ".click(); probe.setWorkspaceId('workspace-1')");
+  await js(scope + ".click()");
+  assert.equal(await js(project + ".disabled"), false);
+  await js(project + ".click()");
+  await js(button("添加备选", select('[data-tier="low"]')) + ".click()");
+  await js(button("保存") + ".click()");
+  await until(() => js("probe.tierWrites.length === 1 && !probe.dirty"));
+  assert.deepEqual(await js("probe.tierWrites.map(({scope,id,tier})=>[scope,id,tier])"), [["project", "workspace-1", "low"]]);
+  console.log("project tier scope is disabled without a workspace and submits the active workspace ID");
+
+  await setMode("modal");
+  await js('document.querySelector("#background").focus(); document.querySelector("#background").click()');
+  await until(() => js('document.activeElement.getAttribute("aria-label")==="关闭"'));
+  await key("Tab", 8);
+  assert.equal(await js("document.activeElement.id"), "logout");
+  await key("Tab");
+  assert.equal(await js('document.activeElement.getAttribute("aria-label")'), "关闭");
+  await js('document.querySelector("#logout").focus(); document.querySelector("#logout").click()');
+  await until(() => js('document.activeElement.id==="confirm"'));
+  await js('document.querySelector("#background").focus()');
+  assert.equal(await js("document.activeElement.id"), "confirm");
+  await key("Escape");
+  assert.equal(await js('document.querySelectorAll(' + text('[role="dialog"]') + ').length'), 1);
+  assert.equal(await js("document.activeElement.id"), "logout");
+  await key("Escape", 0, true);
+  assert.equal(await js('document.querySelectorAll(' + text('[role="dialog"]') + ').length'), 1);
+  await key("Escape");
+  assert.equal(await js('document.querySelectorAll(' + text('[role="dialog"]') + ').length'), 0);
+  assert.equal(await js("document.activeElement.id"), "background");
+  console.log("mobile nested modals trap focus, close one per Esc and restore each trigger");
+
+  await setMode("list");
+  assert.match(await js("document.body.innerText"), /列表加载失败.*timeout/);
+  assert.match(await js("document.body.innerText"), /服务端记录了 2/);
+  assert.doesNotMatch(await js("document.body.innerText"), /暂无子代理记录/);
+  await js(button("重试") + ".click()");
+  assert.equal(await js("probe.retries"), 1);
+  await setMode("child");
+  await js(button("加载完整正文") + ".click()");
+  await until(() => js('document.body.innerText.includes("正文加载失败")'));
+  assert.match(await js("document.body.innerText"), /REPORT-PREVIEW/);
+  await js(button("重试加载完整正文") + ".click()");
+  await until(() => js('document.body.innerText.includes("the full conclusion")'));
+  assert.doesNotMatch(await js("document.body.innerText"), /加载完整正文/);
+  await setMode("thinking");
+  await js('document.querySelector("summary").click()');
+  await until(() => js("probe.reasoning > 0"));
+  assert.equal(await js("probe.reasoning"), 1);
+  console.log("child list retry, child full text retry and single reasoning load passed");
+} finally {
+  socket?.close();
+  chrome?.kill();
+  await exited;
+  await vite.close();
+  await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+}

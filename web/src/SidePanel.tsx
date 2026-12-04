@@ -1,6 +1,6 @@
 import { Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { Icon } from "./ui.tsx";
-import { trapFocusTarget } from "./uiCore.ts";
+import { hasActiveModal, registerModal } from "./modalStack.ts";
 
 /** 宽屏并排停靠；窄一些是右侧抽屉，手机是整屏 / Docked beside the timeline when wide, a drawer or full screen below. */
 export const PANEL_DOCK_QUERY = "(min-width: 1180px)";
@@ -15,10 +15,6 @@ export function createDocked() {
   }
   return docked;
 }
-
-const PANEL_FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),summary,[tabindex]:not([tabindex="-1"])';
-/** 有这些浮层时 Esc 归它们 / Escape belongs to these overlays while they are up. */
-const ESCAPE_OWNERS = ".modal-backdrop, .sheet-layer, .chat-lightbox";
 
 export function SidePanel(props: {
   label: string;
@@ -35,22 +31,17 @@ export function SidePanel(props: {
   children: JSX.Element;
 }) {
   let root!: HTMLElement;
+  createEffect(() => {
+    if (props.docked) return;
+    const modal = registerModal({ root: () => root, close: () => props.onBack(), initial: ".panel-back, .panel-close" });
+    onCleanup(modal.dispose);
+  });
   const onKey = (event: KeyboardEvent) => {
-    if (event.key === "Escape") {
-      // 输入法组词中的 Esc 只取消候选 / Escape during IME composition only cancels the candidate.
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-      if (document.querySelector(ESCAPE_OWNERS)) return;
-      const target = event.target as HTMLElement | null;
-      if (props.docked && target && !root.contains(target) && target.closest?.("input, textarea, select, [contenteditable='true']")) return;
-      event.preventDefault();
-      props.onBack();
-      return;
-    }
-    if (event.key === "Tab" && !props.docked && !document.querySelector(ESCAPE_OWNERS)) {
-      const items = Array.from(root.querySelectorAll<HTMLElement>(PANEL_FOCUSABLE)).filter((el) => el.getClientRects().length > 0 && !el.closest("[hidden]"));
-      const next = trapFocusTarget(items, document.activeElement as HTMLElement | null, event.shiftKey);
-      if (next) { event.preventDefault(); next.focus(); }
-    }
+    if (!props.docked || hasActiveModal() || event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    const target = event.target as HTMLElement | null;
+    if (target && !root.contains(target) && target.closest?.("input, textarea, select, [contenteditable='true']")) return;
+    event.preventDefault();
+    props.onBack();
   };
   onMount(() => {
     document.addEventListener("keydown", onKey);
@@ -63,7 +54,7 @@ export function SidePanel(props: {
     // Docked panels never steal focus from the timeline; move it only when it was lost or the panel covers the page.
     queueMicrotask(() => {
       const active = document.activeElement;
-      if (!root.isConnected || root.contains(active)) return;
+      if (!root.isConnected || root.contains(active) || (hasActiveModal() && docked)) return;
       if (docked && active && active !== document.body) return;
       root.querySelector<HTMLElement>(".panel-back, .panel-close")?.focus({ preventScroll: true });
     });
@@ -71,7 +62,7 @@ export function SidePanel(props: {
   return (
     <>
       <Show when={!props.docked}><div class="panel-scrim" aria-hidden="true" onClick={() => props.onClose()} /></Show>
-      <aside ref={root} class="side-panel" classList={{ docked: props.docked }} role={props.docked ? "complementary" : "dialog"} aria-modal={props.docked ? undefined : "true"} aria-label={props.label}>
+      <aside ref={root} class="side-panel" classList={{ docked: props.docked }} tabindex={props.docked ? undefined : -1} role={props.docked ? "complementary" : "dialog"} aria-modal={props.docked ? undefined : "true"} aria-label={props.label}>
         <header class="panel-head">
           <Show when={props.backLabel}>
             <button type="button" class="panel-back" onClick={() => props.onBack()}><Icon name="back" size={17} /><span>{props.backLabel}</span></button>

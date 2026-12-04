@@ -227,7 +227,7 @@ export function mergeChildEvents(
   }
   for (const e of incoming) {
     const k = e.event_id || `seq:${e.seq}`;
-    byKey.set(k, e);
+    byKey.set(k, keepChildMessageText(byKey.get(k), e));
   }
   const values = [...byKey.values()];
   for (let i = 1; i < values.length; i++) {
@@ -236,6 +236,18 @@ export function mergeChildEvents(
     }
   }
   return values;
+}
+
+function keepChildMessageText(previous: DurableEvent | undefined, next: DurableEvent): DurableEvent {
+  if (next.type !== "message.finalized" || next.data?.content_deferred !== true
+    || previous?.type !== "message.finalized" || previous.data?.content_deferred === true
+    || typeof previous.data?.text !== "string") return next;
+  return { ...next, data: { ...next.data, text: previous.data.text, content_deferred: false } };
+}
+
+export function applyChildMessageContent(events: readonly DurableEvent[], messageId: string, text: string): DurableEvent[] {
+  return events.map(event => event.type === "message.finalized" && event.data?.message_id === messageId && event.data.content_deferred === true
+    ? { ...event, data: { ...event.data, text, content_deferred: false } } : event);
 }
 
 /** 子会话里点开的工具：把按需取回的完整字段合回对应事件 / Merge on-demand tool content into the child view's events. */
@@ -249,11 +261,15 @@ export function applyChildToolContent(
 }
 
 /** 整体替换子会话事件时，沿用已取回完整内容的工具事件 / Keep loaded tool content when replacing the child view's events. */
-export function carryLoadedToolContent(previous: readonly DurableEvent[], next: DurableEvent[]): DurableEvent[] {
+export function carryLoadedChildContent(previous: readonly DurableEvent[], next: DurableEvent[]): DurableEvent[] {
   const loaded = new Map<string, DurableEvent>();
-  for (const e of previous) if (e.type === "tool.state" && e.data?.replay_content_deferred === false && e.event_id) loaded.set(e.event_id, e);
+  for (const e of previous) {
+    if (e.event_id && ((e.type === "tool.state" && e.data?.replay_content_deferred === false)
+      || (e.type === "message.finalized" && e.data?.content_deferred !== true))) loaded.set(e.event_id, e);
+  }
   if (loaded.size === 0) return next;
-  return next.map((e) => e.type === "tool.state" && e.data?.replay_content_deferred === true ? loaded.get(e.event_id) ?? e : e);
+  return next.map(e => e.type === "tool.state" && e.data?.replay_content_deferred === true
+    ? loaded.get(e.event_id) ?? e : keepChildMessageText(loaded.get(e.event_id), e));
 }
 
 export interface ChildNote {
@@ -282,6 +298,7 @@ export interface ChildSessionViewData {
   reasoningText: string;
   reasoningDeferred?: boolean;
   assistantText: string;
+  deferredAssistantId?: string;
   notes: ChildNote[];
   finished: boolean;
   terminalStatus?: string;
@@ -322,6 +339,8 @@ interface ChildRoundAcc {
   taskText: string;
   toolEvents: DurableEvent[];
   partText: string;
+  messageParts: Map<string, string>;
+  deferredAssistantId?: string;
   partReasoning: string;
   finalizedAssistant: string;
   finalizedReasoning: string;
@@ -339,6 +358,7 @@ function createChildRoundAcc(): ChildRoundAcc {
     taskText: "",
     toolEvents: [],
     partText: "",
+    messageParts: new Map(),
     partReasoning: "",
     finalizedAssistant: "",
     finalizedReasoning: "",
@@ -362,7 +382,13 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
     if (d.role === "user") {
       if (typeof d.text === "string" && d.text.trim()) acc.taskText = d.text;
     } else if (d.role === "assistant") {
-      if (typeof d.text === "string") acc.finalizedAssistant = d.text;
+      const id = asStr(d.message_id);
+      acc.deferredAssistantId = d.content_deferred === true ? id : undefined;
+      if (typeof d.text === "string") {
+        const streamed = id ? acc.messageParts.get(id) : undefined;
+        acc.finalizedAssistant = d.content_deferred === true && streamed?.startsWith(d.text) ? streamed : d.text;
+      }
+      if (id) acc.messageParts.delete(id);
       if (typeof d.reasoning === "string" && d.reasoning.trim()) acc.finalizedReasoning = d.reasoning;
       if (d.reasoning_deferred !== undefined) acc.finalizedReasoningDeferred = d.reasoning_deferred === true;
       const actual = asStr(d.actual_model);
@@ -371,7 +397,11 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
   } else if (e.type === "message.part") {
     if (typeof d.text === "string") {
       if (d.kind === "reasoning") acc.partReasoning += d.text;
-      else acc.partText += d.text;
+      else {
+        acc.partText += d.text;
+        const id = asStr(d.message_id);
+        if (id) acc.messageParts.set(id, (acc.messageParts.get(id) ?? "") + d.text);
+      }
     }
   } else if (e.type === "tool.state") {
     acc.toolEvents.push(e);
@@ -399,6 +429,7 @@ function finalizeChildRound(acc: ChildRoundAcc): ChildSessionViewData {
     reasoningText: acc.finalizedReasoning || acc.partReasoning,
     reasoningDeferred: acc.finalizedReasoningDeferred || undefined,
     assistantText: acc.finalizedAssistant || acc.partText,
+    deferredAssistantId: acc.deferredAssistantId,
     notes: [...acc.notes],
     finished: acc.finished,
     terminalStatus: acc.terminalStatus,
@@ -491,80 +522,9 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
 }
 
 function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
-  let taskText = "";
-  const toolEvents: DurableEvent[] = [];
-  let partText = "";
-  let partReasoning = "";
-  let finalizedAssistant = "";
-  let finalizedReasoning = "";
-  let finalizedReasoningDeferred = false;
-  const notes: ChildNote[] = [];
-  let finished = false;
-  let terminalStatus: string | undefined;
-  let terminalReason: string | undefined;
-  let modelLabel: string | undefined;
-  let lastSeq = "0";
-
-  for (const e of sorted) {
-    if (e.seq && compareDecimal(e.seq, lastSeq) > 0) lastSeq = e.seq;
-    const d = (e.data ?? {}) as Record<string, unknown>;
-    if (e.type === "session.created" || e.type === "run.started") {
-      const tier = asStr(d.active_tier) ?? asStr(d.tier);
-      const model = asStr(d.model);
-      if (tier || model) modelLabel = [tier, model].filter(Boolean).join(" · ");
-    } else if (e.type === "input.enqueued") {
-      if (!taskText && typeof d.text === "string" && d.text.trim()) taskText = d.text;
-    } else if (e.type === "message.finalized") {
-      if (d.role === "user") {
-        if (typeof d.text === "string" && d.text.trim()) taskText = d.text;
-      } else if (d.role === "assistant") {
-        if (typeof d.text === "string") finalizedAssistant = d.text;
-        if (typeof d.reasoning === "string" && d.reasoning.trim()) finalizedReasoning = d.reasoning;
-        if (d.reasoning_deferred !== undefined) finalizedReasoningDeferred = d.reasoning_deferred === true;
-        const actual = asStr(d.actual_model);
-        if (actual) modelLabel = actual;
-      }
-    } else if (e.type === "message.part") {
-      if (typeof d.text === "string") {
-        if (d.kind === "reasoning") partReasoning += d.text;
-        else partText += d.text;
-      }
-    } else if (e.type === "tool.state") {
-      toolEvents.push(e);
-    } else if (e.type === "note.recorded") {
-      const note = childNote(e);
-      if (note) notes.push(note);
-    } else if (e.type === "error.recorded") {
-      const msg = asStr(d.message_key) ?? asStr(d.message);
-      if (msg) terminalReason = msg;
-    } else if (e.type === "run.finished") {
-      finished = true;
-      terminalStatus = asStr(d.status) ?? terminalStatus;
-      const reason = asStr(d.reason);
-      if (reason && !terminalReason && reason !== "completed" && reason !== "succeeded") terminalReason = reason;
-    }
-  }
-
-  // 回合已结束仍停在运行中的工具是被中断的（如宿主重启）；后到的终态事件仍会覆盖 /
-  // Tools still running after the run ended were interrupted (e.g. host restart); later terminal events still win.
-  const settledTools = finished
-    ? toolEvents.map(e => (e.data?.state ?? "running") === "running" ? { ...e, data: { ...e.data, state: "interrupted" } } : e)
-    : toolEvents;
-
-  return {
-    taskText,
-    toolEvents: settledTools,
-    reasoningText: finalizedReasoning || partReasoning,
-    reasoningDeferred: finalizedReasoningDeferred || undefined,
-    assistantText: finalizedAssistant || partText,
-    notes,
-    finished,
-    terminalStatus,
-    terminalReason,
-    modelLabel,
-    lastSeq,
-    earlier: [],
-  };
+  const acc = createChildRoundAcc();
+  for (const event of sorted) applyChildRoundEvent(acc, event);
+  return finalizeChildRound(acc);
 }
 
 export function hasRunningSubagent(items: readonly SubagentItem[]): boolean {
