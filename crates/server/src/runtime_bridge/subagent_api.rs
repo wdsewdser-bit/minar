@@ -428,6 +428,7 @@ impl SessionToolRunner {
             mcp.set_tool_activity(child_id, execution.activity.clone());
             ChildMcpRegistration { mcp, id: child_id }
         });
+        let progress_rule = "连续两窗无进展会中断。";
         let guidance = if is_claude {
             "换窗前请用 ledger_append 保存关键发现与下一步；换窗后用 ledger_read 和 history 查阅。调查完成后只提交一份最终报告。"
         } else {
@@ -436,7 +437,7 @@ impl SessionToolRunner {
         let mut request = TurnRequest::new(if is_claude && dispatch.is_resume {
             effective_brief
         } else {
-            format!("{effective_brief}\n\n{guidance}")
+            format!("{effective_brief}\n\n{guidance}{progress_rule}")
         });
         request.max_output_tokens = registry
             .get_provider(&dispatch.provider_id)

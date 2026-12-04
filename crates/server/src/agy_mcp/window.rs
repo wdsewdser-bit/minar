@@ -485,8 +485,12 @@ impl WindowTurn {
         let tokens = args["tokens"].as_u64().ok_or("Invalid token count")?;
         let mut state = self.state.lock().await;
         if state.window.native != native {
+            // 同一 run 内换了原生会话也保留停滞计数 / Keep stall tracking across native changes within a run.
             state.window = Window {
                 native: native.into(),
+                run: self.run.clone(),
+                progressed: state.window.progressed,
+                stalled: state.window.stalled,
                 ..Window::default()
             };
         }
@@ -627,8 +631,12 @@ impl WindowTurn {
                 let action = required(&input, "action", 10)?;
                 if action == "new" {
                     state.model_requested = true;
-                    if self.child_must_stop(&state) {
+                    if self.rollover_budget.is_some_and(|limit| state.rollovers >= limit) {
                         return Err(self.pause_message(state.rollovers));
+                    }
+                    if self.child_must_stop(&state) {
+                        // 还能补记进展后换窗，不让子代理以为已被中断 / Recoverable: record progress, then ask again.
+                        return Err("This window and the previous one record no progress yet. Record what changed with ledger_append (new next_step, status or evidence), then call context(action:new) again.".into());
                     }
                     if state.failed_requested_native.as_deref() == Some(state.window.native.as_str())
                         || state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {

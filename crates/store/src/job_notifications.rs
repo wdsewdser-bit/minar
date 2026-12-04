@@ -171,7 +171,7 @@ pub fn settle_background_subagent_in_tx(tx: &Transaction<'_>, job: &BackgroundSu
     payload["dispatch_seq"] = json!(dispatch_seq);
     enqueue_job_notification_in_tx(tx, &format!("notif-subagent-{}",job.id), &job.parent, "job.subagent", &payload.to_string(), now)?;
     let event_type = if state == "succeeded" { "subagent.completed" } else { "subagent.failed" };
-    let display_state = if state == "succeeded" { "completed" } else if status == "cancelled" || status == "interrupted" { status } else { "failed" };
+    let display_state = if state == "succeeded" { "completed" } else if matches!(status, "cancelled" | "interrupted" | "paused") { status } else { "failed" };
     event["state"] = json!(display_state);
     event["background"] = json!(true);
     event["child_id"] = json!(job.child);

@@ -488,7 +488,7 @@ pre.fold-body { margin-left: 30px; }
 }
 .subagent-badge.state-running { color: var(--ac-text); background: var(--ac-soft); }
 .subagent-badge.state-completed { color: var(--text); }
-.subagent-badge.state-failed { color: var(--warn-text); background: var(--warn-soft); }
+.subagent-badge.state-failed, .subagent-badge.state-paused { color: var(--warn-text); background: var(--warn-soft); }
 .subagent-model { font-size: var(--fs-xs); color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; max-width: 100%; }
 .subagent-tag { font-size: var(--fs-xs); color: var(--mute); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; white-space: nowrap; }
 .subagent-dur { flex: none; margin-left: auto; font-size: var(--fs-xs); color: var(--mute); font-variant-numeric: tabular-nums; white-space: nowrap; }

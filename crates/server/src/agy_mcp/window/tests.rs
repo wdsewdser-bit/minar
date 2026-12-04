@@ -288,6 +288,23 @@ async fn stalled_child_gets_one_ledger_prompt_then_is_interrupted() {
     assert_eq!(turn.control(&reg, prepare).await.unwrap_err(), "No session actor");
 }
 
+#[tokio::test]
+async fn child_ledger_only_advances_on_changes_and_stall_survives_a_native_change() {
+    let (_dir, mut turn) = fixture();
+    turn.rollover_budget = Some(12);
+    let entry = |status: &str, next_step: &str, text: &str| serde_json::from_value::<Entry>(
+        json!({"task_id":"task","title":"Test","status":status,"text":text,"next_step":next_step})).unwrap();
+    assert!(turn.advances_ledger(&entry("in_progress", "read", "first")).unwrap(), "new task");
+    record_auto_ledger(&turn, "bridge-ledger-a", "in_progress", "read");
+    // 只换措辞不算进展 / Rewording alone is not progress.
+    assert!(!turn.advances_ledger(&entry("in_progress", "read", "reworded")).unwrap());
+    assert!(turn.advances_ledger(&entry("in_progress", "edit", "first")).unwrap(), "next_step");
+    assert!(turn.advances_ledger(&entry("done", "read", "first")).unwrap(), "status");
+    turn.state.lock().await.window.stalled = 1;
+    turn.observe(&json!({"native":"other","request":"r","tokens":50})).await.unwrap();
+    assert_eq!(turn.state.lock().await.window.stalled, 1);
+}
+
 fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str) {
     let note = LedgerNoteEntry {
         id: id.into(),

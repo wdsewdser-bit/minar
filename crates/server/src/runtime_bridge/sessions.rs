@@ -954,6 +954,8 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                         Some("failed") => "failed",
                         Some("cancelled") => "cancelled",
                         Some("interrupted") => "interrupted",
+                        Some("paused") => "paused",
+                        _ if ev["status"] == "paused" => "paused",
                         _ => match run_state.as_deref() {
                             Some("running" | "starting" | "gated" | "stopping") => "running",
                             Some("succeeded") => "completed",
@@ -1081,12 +1083,13 @@ fn subagent_status(ev: &Value, state: &str, active: bool) -> &'static str {
     match ev["status"].as_str().unwrap_or(state) {
         "completed" | "succeeded" if ev["timed_out"] != true => "succeeded",
         "completed" | "succeeded" | "failed" | "timed_out" => "failed",
+        "paused" => "paused",
         _ => "interrupted",
     }
 }
 
 fn listed_failure(ev: &Value, status: &str) -> Option<String> {
-    if !matches!(status, "failed" | "interrupted") { return None; }
+    if !matches!(status, "failed" | "interrupted" | "paused") { return None; }
     Some(ev["failure_reason"].as_str().map(str::to_owned).unwrap_or_else(|| {
         let reason = ev["error"].as_str().unwrap_or(if status == "interrupted" {
             "子代理已停止或宿主已重启，未记录终态"

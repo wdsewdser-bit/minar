@@ -164,7 +164,7 @@ export function SubagentList(props: {
       <button
         type="button"
         class="subagent-row"
-        classList={{ "is-running": item().state === "running", "is-failed": item().state === "failed" }}
+        classList={{ "is-running": item().state === "running", "is-failed": item().state === "failed" || item().state === "paused" }}
         data-child={item().child_id || undefined}
         disabled={!openable()}
         onClick={() => open(item(), rowProps.finished)}
