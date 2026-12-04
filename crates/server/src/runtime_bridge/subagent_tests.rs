@@ -1210,23 +1210,57 @@ fn initialize_rollover_file(f: &Fixture) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn api_child_default_rollover_budget_returns_latest_text_and_private_ledger() {
+async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resume_says_so() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
     initialize_rollover_file(&f);
-    for i in 1..=5 { provider.push_med(rollover_step(i)); }
+    // 同一条账目反复记录不算进展 / Re-recording the same note is not progress.
+    for i in 1..=3 {
+        let mut step = rollover_step(i);
+        step[0] = ModelEvent::TextDelta { text: format!("Progress {i}. <note kind=\"progress\">SAME_NOTE</note>") };
+        provider.push_med(step);
+    }
     let child = dispatch_rollover_test(&f, &provider, &sid,
-        json!({"brief":"PINNED_CHILD_TASK", "context":"fresh", "allow_write":false})).await;
+        json!({"brief":"PINNED_CHILD_TASK", "context":"fresh", "allow_write":false, "done_when":"ALL_CHECKS_GREEN"})).await;
     let activations = f.events(&child, "context.activated");
-    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 4, "activations={activations:?}; usage={:?}; child result={:?}", f.events(&child, "context.usage"), f.events(&sid, "subagent.completed"));
+    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 2, "activations={activations:?}; child result={:?}", f.events(&sid, "subagent.completed"));
     let states = f.events(&sid, "tool.state");
     let result = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap();
     assert_eq!(result["child_id"], child);
     let text = result["output"].as_str().unwrap();
-    assert!(text.contains("换窗预算已用尽（4 次）") && text.contains("Progress 5.") && text.contains("LEDGER_STEP_5"), "{text}");
+    assert!(text.starts_with("[被程序中断，不是做完了") && text.contains("连续 2 个窗口") && text.contains("Progress 3.") && text.contains("SAME_NOTE"), "{text}");
+    assert!(text.find("未结束的账本任务和下一步").unwrap() < text.find("阶段总结").unwrap(), "{text}");
+    assert_eq!(f.events(&sid, "subagent.completed")[0]["status"], "paused");
     assert!(f.events(&sid, "note.recorded").is_empty());
     let stored = f.service.store.read_with(|c| Ok(c.query_row("SELECT json_extract(settings_json,'$.api_child.max_rollovers') FROM session WHERE id=?1", [&child], |r| r.get::<_, u64>(0))?)).unwrap();
-    assert_eq!(stored, 4);
+    assert_eq!(stored, 12);
+    assert!(format!("{:?}", provider.take_requests().iter().filter(|r| r.session_id.as_str() == child).map(|r| &r.messages).collect::<Vec<_>>()).contains("ALL_CHECKS_GREEN"));
+
+    provider.push_low(tool_call_events("again", "subagent", json!({"resume":child, "brief":"CARRY_ON", "background":false})));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "finished".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done-again".into() }]);
+    f.service.turn_send(&f.admin, command("rollover-again", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Resume it"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while f.events(&sid, "run.finished").len() < 2 { tokio::time::sleep(Duration::from_millis(20)).await; }
+    }).await.unwrap();
+    let requests = provider.take_requests();
+    let resumed = requests.iter().find(|r| r.session_id.as_str() == child).expect("resumed child request");
+    let last = format!("{:?}", resumed.messages.last().unwrap().blocks);
+    assert!(last.contains("上次是被换窗上限中断的") && last.contains("CARRY_ON") && last.contains("ALL_CHECKS_GREEN"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_progressing_windows_run_to_the_hard_cap() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    initialize_rollover_file(&f);
+    for i in 1..=13 { provider.push_med(rollover_step(i)); }
+    let child = dispatch_rollover_test(&f, &provider, &sid,
+        json!({"brief":"LONG_TASK", "context":"fresh", "allow_write":false})).await;
+    assert_eq!(f.events(&child, "context.activated").iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 12);
+    let states = f.events(&sid, "tool.state");
+    let text = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap()["output"].as_str().unwrap();
+    assert!(text.contains("换窗预算已用尽（12 次）") && text.contains("LEDGER_STEP_13"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1253,7 +1287,8 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     assert_eq!(child_requests[0].system_layers, parent.system_layers);
     assert_eq!(child_requests[0].tools_schema, parent.tools_schema);
     let subagent_schema = parent.tools_schema["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "subagent").unwrap();
-    assert_eq!(subagent_schema["parameters"]["properties"]["max_rollovers"]["default"], 4);
+    assert_eq!(subagent_schema["parameters"]["properties"]["max_rollovers"]["default"], 12);
+    assert!(subagent_schema["parameters"]["properties"]["done_when"].is_object());
     assert!(subagent_schema["parameters"]["properties"]["max_rollovers"].get("maximum").is_none());
     let first_new_window = child_requests[1];
     assert_ne!(first_new_window.system_layers, parent.system_layers);
@@ -1934,7 +1969,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   const tool = (tool, args) => post(env.HARNESS_MCP_ENDPOINT, {tool,arguments:args});
   const observe = (native, tokens, request) => control('observe', {native,request,tokens});
   const ledger = async (task_id, text) => {
-    const result = await tool('ledger_append', {task_id,title:task_id,status:'in_progress',text,next_step:'continue test'});
+    const result = await tool('ledger_append', {task_id,title:task_id,status:'in_progress',text,next_step:'continue after ' + text});
     assert.ok(!result.is_error, JSON.stringify(result));
     return JSON.parse(result.output).seq;
   };
@@ -1948,17 +1983,18 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     if (!resume) {
       const tools = (await (await fetch(env.HARNESS_MCP_ENDPOINT, {headers})).json()).tools;
       const budget = tools.find(t => t.name === 'subagent').inputSchema.properties.max_rollovers;
-      assert.deepEqual([budget.type, budget.minimum, budget.default, budget.maximum], ['integer', 0, 4, undefined]);
+      assert.deepEqual([budget.type, budget.minimum, budget.default, budget.maximum], ['integer', 0, 12, undefined]);
       fs.writeFileSync(catalogFile, JSON.stringify({id:config.catalog_id, system:p.system_prompt}));
       await ledger('parent-only', 'PARENT_LEDGER_ONLY');
     }
     const delegated = await tool('subagent', resume
       ? {resume:resume[1],brief:'FOLLOW_UP',background:false}
-      : {context:'fork',brief:'FORKED_READONLY',allow_write:false,background:false});
+      : {context:'fork',brief:'FORKED_READONLY',allow_write:false,max_rollovers:4,background:false});
     text = delegated.output;
   } else if (String(p.prompt).includes('FOLLOW_UP')) {
     // Only the persisted restore ID is available when no keeper owns a process.
     assert.equal(live, 'child-native-5');
+    assert.match(String(p.prompt), /上次是被换窗上限中断的/);
     native = live;
     // The exhausted window is far past the force line: it must switch before the first request.
     const early = await control('prepare_resume', {native});
@@ -1973,7 +2009,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     assert.deepEqual(await control('prepare_resume', {native}), {switch:false});
     const notes = await tool('ledger_read', {task_id:'child-only'});
     assert.match(notes.output, /CHILD_LEDGER_5/);
-    assert.equal(JSON.parse((await tool('context', {action:'status'})).output).rollovers, 1);
+    assert.equal(JSON.parse((await tool('context', {action:'status'})).output).rollovers, undefined);
     await ledger('child-only', 'CHILD_LEDGER_FOLLOWUP');
     frame(native, 'STALE_RESUME_WINDOW', 'old-resume-text');
     assert.match((await tool('context', {action:'new'})).output, /requested/);
@@ -1997,8 +2033,9 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     for (let n = 1; n <= 5; ++n) {
       await observe(native, 1024, 'start-' + n);
       const status = JSON.parse((await tool('context', {action:'status'})).output);
-      assert.equal(status.rollovers, n - 1);
-      assert.equal(status.max_rollovers, 4);
+      // Remaining rollovers stay hidden until the hard cap is near.
+      assert.equal(status.rollovers, n > 2 ? n - 1 : undefined);
+      assert.equal(status.max_rollovers, n > 2 ? 4 : undefined);
       const seq = await ledger('child-only', 'CHILD_LEDGER_' + n);
       const history = await tool('history', {action:'read',seq});
       assert.equal(JSON.parse(history.output).records[0].original.task_id, 'child-only');

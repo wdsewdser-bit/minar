@@ -71,6 +71,10 @@ struct Window {
     requests: u64,
     notified: u8,
     force_asked: bool,
+    /// 子代理：本窗口是否有进展、此前连续无进展数 / Child: progress in this window and stalled windows before it.
+    run: String,
+    progressed: bool,
+    stalled: u64,
 }
 
 #[derive(Default)]
@@ -93,6 +97,7 @@ struct Pending {
     epoch: String,
     old: String,
     forced: bool,
+    resume: bool,
     tokens: u64,
 }
 
@@ -228,6 +233,7 @@ pub(crate) struct WindowTurn {
     hourly: u64,
     rollover_budget: Option<u64>,
     budget_exhausted: std::sync::atomic::AtomicBool,
+    exhausted_rollovers: std::sync::atomic::AtomicU64,
     state: tokio::sync::Mutex<State>,
 }
 
@@ -266,7 +272,7 @@ impl WindowTurn {
         .max(1);
         let nonce = auth::random_secret().map_err(|e| e.to_string())?;
         let key = format!("claude_window:{session}");
-        let window = store
+        let mut window: Window = store
             .read_with(|c| {
                 Ok(
                     c.query_row("SELECT value_json FROM meta WHERE key=?1", [&key], |r| {
@@ -278,6 +284,11 @@ impl WindowTurn {
             .map_err(|e| e.to_string())?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if window.run != run {
+            window.run.clone_from(&run);
+            window.progressed = false;
+            window.stalled = 0;
+        }
         Ok(Self {
             catalog,
             nonce,
@@ -294,6 +305,7 @@ impl WindowTurn {
             hourly: number("HARNESS_CLAUDE_HANDOFF_MAX_PER_HOUR", 4),
             rollover_budget: None,
             budget_exhausted: false.into(),
+            exhausted_rollovers: 0.into(),
             state: tokio::sync::Mutex::new(State {
                 window,
                 ..State::default()
@@ -325,8 +337,41 @@ impl WindowTurn {
     }
 
     pub(crate) fn budget_message(&self) -> String {
-        let limit = self.rollover_budget.expect("child rollover budget");
-        format!("子代理换窗预算已用尽（{limit} 次）；任务未完成，由主代理决定追加、换法或停止")
+        self.pause_message(self.exhausted_rollovers.load(Ordering::Relaxed))
+    }
+
+    fn pause_message(&self, rollovers: u64) -> String {
+        harness_runtime::rollover::rollover_pause_message(rollovers, self.rollover_budget.expect("child rollover budget"))
+    }
+
+    /// 硬上限或连续无进展 / The hard cap, or too many windows in a row without progress.
+    fn child_must_stop(&self, state: &State) -> bool {
+        self.rollover_budget.is_some_and(|limit| state.rollovers >= limit
+            || (!state.window.progressed && state.window.stalled + 1 >= harness_runtime::rollover::ROLLOVER_STALL_WINDOWS))
+    }
+
+    /// 子代理默认看不到剩余次数，接近硬上限或上一窗口无进展时才提醒 / Stay quiet until the cap is near or a window stalled.
+    fn child_rollover_warning(&self, rollovers: u64, window: &Window) -> Option<String> {
+        let limit = self.rollover_budget?;
+        let mut parts = Vec::new();
+        let left = limit.saturating_sub(rollovers);
+        if left <= 2 {
+            parts.push(format!("Context rollover hard limit is near: {left} left. Record what is done and what remains."));
+        }
+        if window.stalled > 0 && !window.progressed {
+            parts.push("The previous window recorded no progress. Without a file change, a changed task status or next_step, or new evidence in this window, the subagent is interrupted at the next switch.".into());
+        }
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
+    /// 与已记账目比较：新任务、状态或 next_step 变化、新证据才算推进 / Only a new task, status, next_step or evidence advances.
+    fn advances_ledger(&self, entry: &Entry) -> Result<bool, String> {
+        let previous = self.entries(Some(&entry.task_id))?;
+        let Some(latest) = previous.first() else { return Ok(true) };
+        Ok(latest["status"].as_str() != Some(entry.status.as_str())
+            || latest["next_step"].as_str().unwrap_or("").trim() != entry.next_step.trim()
+            || entry.evidence.iter().any(|seq| !previous.iter().any(|old|
+                old["evidence"].as_array().is_some_and(|all| all.iter().any(|v| v.as_u64() == Some(*seq))))))
     }
 
     pub(crate) fn bridge_options(&self, endpoint: &str) -> Value {
@@ -503,8 +548,13 @@ impl WindowTurn {
         if state.degraded {
             return Vec::new();
         }
+        let rollovers = state.rollovers;
         let window = &mut state.window;
         let mut lines = Vec::new();
+        if self.rollover_budget.is_some() && result.applied_file_changes > 0 && !window.progressed {
+            window.progressed = true;
+            let _ = self.persist(window);
+        }
         if !tool(name) {
             let image_refs: Vec<_> = result.images.iter().map(|image| &image.blob).collect();
             match self.event(ACTION, json!({"name":name,"input":input,"output":result.output,"is_error":result.is_error,"mutated":result.applied_file_changes>0 || detached,
@@ -532,6 +582,7 @@ impl WindowTurn {
                     lines.push(message);
                 }
             }
+            lines.extend(self.child_rollover_warning(rollovers, window));
             let _ = self.persist(window);
         }
         lines
@@ -576,8 +627,8 @@ impl WindowTurn {
                 let action = required(&input, "action", 10)?;
                 if action == "new" {
                     state.model_requested = true;
-                    if self.rollover_budget.is_some_and(|limit| state.rollovers >= limit) {
-                        return Err(self.budget_message());
+                    if self.child_must_stop(&state) {
+                        return Err(self.pause_message(state.rollovers));
                     }
                     if state.failed_requested_native.as_deref() == Some(state.window.native.as_str())
                         || state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
@@ -595,8 +646,13 @@ impl WindowTurn {
                         "level":self.level(state.window.tokens),"requests_in_window":state.window.requests,
                         "ledger_fresh":self.fresh(&state.window.native)?});
                     if let Some(limit) = self.rollover_budget {
-                        status["rollovers"] = json!(state.rollovers);
-                        status["max_rollovers"] = json!(limit);
+                        if limit.saturating_sub(state.rollovers) <= 2 {
+                            status["rollovers"] = json!(state.rollovers);
+                            status["max_rollovers"] = json!(limit);
+                        }
+                        if let Some(warning) = self.child_rollover_warning(state.rollovers, &state.window) {
+                            status["warning"] = json!(warning);
+                        }
                     } else {
                         status["switches_last_hour"] = json!(self.switch_counts(&state.window.native)?.1);
                         status["cooldown_requests"] = json!(self.cooldown);
@@ -622,6 +678,7 @@ impl WindowTurn {
                     .as_ref()
                     .and_then(|actor| actor.upgrade())
                     .ok_or("No session actor")?;
+                let advances = self.rollover_budget.is_some() && self.advances_ledger(&entry)?;
                 let id = format!(
                     "bridge-ledger-{}",
                     auth::random_secret().map_err(|e| e.to_string())?
@@ -653,6 +710,10 @@ impl WindowTurn {
                     "context.bridge_ledger",
                     json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
                 )?;
+                if advances && !state.window.progressed {
+                    state.window.progressed = true;
+                    self.persist(&state.window)?;
+                }
                 Ok(json!({"recorded":true,"seq":seq,"note_id":id}))
             }
             "ledger_read" => {
@@ -796,8 +857,15 @@ impl WindowTurn {
         let requested = automatic || (state.requested && state.failed_requested_native.as_deref() != Some(old)
             && self.voluntary(&state.window)?.is_none());
         let under_budget = if let Some(limit) = self.rollover_budget {
-            if state.rollovers >= limit {
+            if self.child_must_stop(&state) {
                 if level == 3 {
+                    // 停滞判定前先给一次记账机会 / Let a stalled window record its progress before judging it.
+                    if state.rollovers < limit && !state.window.force_asked && !self.fresh(old)? {
+                        state.window.force_asked = true;
+                        self.persist(&state.window)?;
+                        return Ok(json!({"switch":false,"need_ledger":true}));
+                    }
+                    self.exhausted_rollovers.store(state.rollovers, Ordering::Relaxed);
                     if !self.budget_exhausted.swap(true, Ordering::Relaxed) {
                         if let Err(error) = self.event("context.bridge_handoff_budget_exhausted", json!({
                             "native": old, "request": state.window.request, "input_tokens": state.window.tokens,
@@ -878,6 +946,7 @@ impl WindowTurn {
             epoch,
             old: old.into(),
             forced,
+            resume,
             tokens: state.window.tokens,
         });
         state.requested = false;
@@ -935,10 +1004,17 @@ impl WindowTurn {
             .map_err(|e| e.to_string())?;
         state.pending = None;
         state.rollovers = state.rollovers.saturating_add(1);
+        // 续派前的换窗不算一个无进展窗口 / The switch preceding a resume is not a stalled window.
+        let stalled = if pending.resume || state.window.progressed { 0 } else { state.window.stalled + 1 };
         state.window = Window {
             native: new.into(),
+            run: self.run.clone(),
+            stalled,
             ..Window::default()
         };
+        if self.rollover_budget.is_some() {
+            self.persist(&state.window)?;
+        }
         Ok(json!({"committed":true}))
     }
 

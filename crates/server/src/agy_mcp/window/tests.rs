@@ -171,7 +171,7 @@ async fn review_fresh_request_precedes_prompt_to_refresh_ledger() {
 async fn review_failed_voluntary_attempt_does_not_disable_hard_limit() {
     let (_dir, turn) = fixture();
     let reg = review_registration();
-    let failed = |forced| Pending { token:"t".into(), epoch:"epoch-1".into(), old:"old".into(), forced, tokens:100 };
+    let failed = |forced| Pending { token:"t".into(), epoch:"epoch-1".into(), old:"old".into(), forced, resume:false, tokens:100 };
     turn.observe(&json!({"native":"old","request":"m","tokens":101})).await.unwrap();
     turn.state.lock().await.pending = Some(failed(false));
     turn.control(&reg, json!({"op":"failed","message":"candidate startup failed"})).await.unwrap();
@@ -269,6 +269,23 @@ async fn resumed_child_switches_before_its_first_request_only_past_the_force_lin
     assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "observed window wins");
     turn.observe(&json!({"native":"old","request":"large","tokens":400})).await.unwrap();
     assert_eq!(turn.control(&reg, resume).await.unwrap_err(), "No session actor");
+}
+
+#[tokio::test]
+async fn stalled_child_gets_one_ledger_prompt_then_is_interrupted() {
+    let (_dir, mut turn) = fixture();
+    let reg = review_registration();
+    turn.rollover_budget = Some(12);
+    turn.observe(&json!({"native":"old","request":"large","tokens":400})).await.unwrap();
+    turn.state.lock().await.window.stalled = 1;
+    let prepare = json!({"op":"prepare","native":"old"});
+    assert_eq!(turn.control(&reg, prepare.clone()).await.unwrap(), json!({"switch":false,"need_ledger":true}));
+    assert!(!turn.budget_exhausted());
+    assert_eq!(turn.control(&reg, prepare.clone()).await.unwrap(), json!({"switch":false,"budget_exhausted":true}));
+    assert!(turn.budget_message().contains("连续 2 个窗口"), "{}", turn.budget_message());
+    // 有进展的窗口照常换窗 / A progressing window still switches.
+    turn.state.lock().await.window.progressed = true;
+    assert_eq!(turn.control(&reg, prepare).await.unwrap_err(), "No session actor");
 }
 
 fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str) {

@@ -1,6 +1,30 @@
 //! Private child-session admission and completion for API and Claude delegations.
 use super::*;
 use harness_providers::tool_activity::ToolActivity;
+use harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX;
+
+/// 子会话账本里每个任务的最新状态，只列未结束的 / Latest state per child ledger task, unfinished ones only.
+fn unfinished_tasks(store: &harness_store::Store, child_id: &str) -> String {
+    let rows = store.read_with(|c| {
+        let mut stmt = c.prepare("SELECT task_key,status,content FROM ledger_note WHERE session_id=?1 ORDER BY created_at_ms DESC, rowid DESC LIMIT 200")?;
+        let rows = stmt.query_map([child_id], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }).unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut lines = Vec::new();
+    for (key, status, content) in rows {
+        if key.as_ref().is_some_and(|key| !seen.insert(key.clone())) { continue; }
+        if matches!(status.as_deref(), Some("done" | "revoked")) { continue; }
+        let detail = match serde_json::from_str::<Value>(&content) {
+            Ok(entry) if entry["title"].is_string() => format!("{} — 下一步：{}",
+                entry["title"].as_str().unwrap_or(""), entry["next_step"].as_str().filter(|v| !v.is_empty()).unwrap_or("未写")),
+            _ => content,
+        };
+        lines.push(format!("- [{}] {}", key.as_deref().unwrap_or("note"), bounded(&detail, 600)));
+        if lines.len() == 12 { break; }
+    }
+    if lines.is_empty() { "账本里没有未结束的任务记录；按完成条件逐条核对。".into() } else { lines.join("\n") }
+}
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
 pub(in crate::runtime_bridge) struct ChildSettings {
@@ -478,7 +502,7 @@ impl SessionToolRunner {
             raw
         };
         if is_claude {
-            if let Some(error) = stopped.or(outcome.error.as_deref()) {
+            if let Some(error) = stopped.or(outcome.error.as_deref()).filter(|error| !error.contains(ROLLOVER_PAUSE_PREFIX)) {
                 let _ = append_internal_event(&self.dispatcher, child_id, "error.recorded", Some(run_id.as_str()), json!({
                     "code": if timed_out { "TIMEOUT" } else if dispatch.cancel.is_cancelled() { "CANCELLED" } else { "SUBAGENT_FAILED" },
                     "scope": "subagent", "session_id": child_id, "run_id": run_id,
@@ -519,6 +543,7 @@ impl SessionToolRunner {
                 }
             });
         let failure_reason = error.clone();
+        let paused = !timed_out && error.as_deref().is_some_and(|error| error.contains(ROLLOVER_PAUSE_PREFIX));
         let mut has_partial = false;
         let output = if let Some(error) = error {
             let ledger = self.store.read_with(|c| {
@@ -528,12 +553,17 @@ impl SessionToolRunner {
                 Ok(notes.join("\n"))
             }).unwrap_or_default();
             let mut sections = Vec::new();
+            // 被中断时先说还差什么，再给阶段总结 / An interruption leads with what is left, then the progress report.
+            if paused {
+                sections.push(format!("未结束的账本任务和下一步：\n{}", bounded(&unfinished_tasks(&self.store, child_id), 6000)));
+            }
             let last_text = std::iter::once(&partial.current_text)
                 .chain(partial.completed_texts.iter().rev())
                 .map(|text| clean(text))
                 .find(|text| !text.trim().is_empty());
             if let Some(text) = last_text {
-                sections.push(format!("最后文本：\n{}", bounded(&text, 6000)));
+                let label = if paused { "阶段总结（中断前的最后文本，不代表验收通过）" } else { "最后文本" };
+                sections.push(format!("{label}：\n{}", bounded(&text, 6000)));
             }
             if !ledger.trim().is_empty() {
                 sections.push(format!("子会话账本：\n{}", bounded(&ledger, 8000)));
@@ -553,6 +583,9 @@ impl SessionToolRunner {
             if has_partial {
                 let header = if timed_out {
                     "未完成：子代理达到时间上限".to_owned()
+                } else if paused {
+                    // 去掉错误类型前缀，让首行直接说明中断 / Drop error-type prefixes so the first line states the interruption.
+                    error[error.find(ROLLOVER_PAUSE_PREFIX).unwrap_or(0)..].to_owned()
                 } else {
                     error
                 };

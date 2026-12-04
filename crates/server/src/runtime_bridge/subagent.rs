@@ -544,6 +544,36 @@ impl SessionToolRunner {
         }
     }
 
+    /// 完成条件随任务正文过窗；续派沿用上次条件，并说明上次是被中断的 / Completion criteria travel with the brief; resumes inherit them and note an interruption.
+    fn with_rollover_context(&self, brief: String, resumed: Option<&str>, done_when: Option<&str>) -> String {
+        let stored = |key: &str| resumed.and_then(|child| self.store.read_with(|c| Ok(c.query_row(
+            "SELECT value_json FROM meta WHERE key=?1", [format!("{key}:{child}")], |r| r.get::<_, String>(0))?)).ok())
+            .and_then(|value| serde_json::from_str::<String>(&value).ok());
+        let mut out = String::new();
+        if stored("subagent_paused").is_some() {
+            out.push_str("[上次是被换窗上限中断的，不是做完了；之前的结论不代表验收通过。先对照完成条件和账本里未结束的任务继续。]\n\n");
+        }
+        out.push_str(&brief);
+        if let Some(done) = done_when.map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).or_else(|| stored("subagent_done_when")) {
+            out.push_str(&format!("\n\n完成条件（done_when）：{done}\n结束时对每一条回答：达成 / 未达成 / 还能优化。"));
+        }
+        out
+    }
+
+    fn remember_rollover_context(&self, child: &str, paused: bool, done_when: Option<&str>) {
+        let paused_key = format!("subagent_paused:{child}");
+        let done = done_when.map(str::trim).filter(|v| !v.is_empty())
+            .map(|v| (format!("subagent_done_when:{child}"), json!(v).to_string()));
+        let result = self.store.write_with(move |tx, _| {
+            const UPSERT: &str = "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json";
+            if paused { tx.execute(UPSERT, (&paused_key, "\"1\""))?; }
+            else { tx.execute("DELETE FROM meta WHERE key=?1", [&paused_key])?; }
+            if let Some((key, value)) = &done { tx.execute(UPSERT, (key, value))?; }
+            Ok(())
+        });
+        if let Err(error) = result { eprintln!("could not record subagent rollover context: {error}"); }
+    }
+
     fn file_anchors_from_input(&self, input: &Value) -> String {
         let Some(files) = input.get("files").and_then(Value::as_array) else {
             return String::new();
@@ -765,6 +795,7 @@ output,
         } else {
             format!("{brief_base}{extra_anchors}")
         };
+        let shared_brief = self.with_rollover_context(shared_brief, resumed_meta.as_ref().map(|m| m.child_id.as_str()), input["done_when"].as_str());
         let full_brief = match perspective {
             Some(p) => harness_context::sandwich::build_review_subagent_brief(&shared_brief, p),
             None => shared_brief,
@@ -1371,7 +1402,13 @@ output,
             ),
         };
         let explicitly_cancelled = was_cancelled && !timed_out;
+        let paused = !explicitly_cancelled && !timed_out
+            && api_error.as_deref().is_some_and(|reason| reason.contains(harness_runtime::rollover::ROLLOVER_PAUSE_PREFIX));
+        if let Some(cid) = dispatched_child.as_ref() {
+            self.remember_rollover_context(&cid.to_string(), paused, input["done_when"].as_str());
+        }
         let status = if explicitly_cancelled { "interrupted" }
+            else if paused { "paused" }
             else if timed_out || is_error || api_error.is_some() { "failed" }
             else { "succeeded" };
         let error_reason = error_reason.or(api_error).or_else(|| timed_out.then(|| "未完成：子代理超时 / deadline exceeded".into()));
@@ -1420,7 +1457,7 @@ output,
         let terminal_tool = json!({
                 "call_id": call_id,
                 "name": "subagent",
-                "state": if explicitly_cancelled { "cancelled" } else if is_error || (bg_job.is_some() && status == "failed") { "failed" } else { "completed" },
+                "state": if explicitly_cancelled { "cancelled" } else if is_error || (bg_job.is_some() && matches!(status, "failed" | "paused")) { "failed" } else { "completed" },
                 "background": bg_job.is_some(),
                 "effect_class": if readonly { "read" } else { "exec" },
                 "tier": tier,

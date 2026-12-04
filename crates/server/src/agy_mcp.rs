@@ -28,13 +28,17 @@ const ALLOWED_MCP_TOOLS: &[&str] = &[
 
 pub(crate) mod window;
 
-pub(crate) const DEFAULT_SUBAGENT_MAX_ROLLOVERS: u64 = 4;
+pub(crate) const DEFAULT_SUBAGENT_MAX_ROLLOVERS: u64 = 12;
 
 pub(crate) fn advertise_subagent_rollover_budget(tools: &mut [Value], schema: &str) {
     if let Some(subagent) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
         subagent[schema]["properties"]["max_rollovers"] = json!({
             "type": "integer", "minimum": 0, "default": DEFAULT_SUBAGENT_MAX_ROLLOVERS,
-            "description": "Maximum context rollovers in this subagent dispatch (default 4)."
+            "description": "Hard cap on context rollovers in this subagent dispatch (default 12). Rollovers continue while windows record progress; two windows in a row without progress interrupt it with status paused."
+        });
+        subagent[schema]["properties"]["done_when"] = json!({
+            "type": "string",
+            "description": "Completion criteria carried across context windows; the subagent answers each as met, unmet or improvable."
         });
     }
 }

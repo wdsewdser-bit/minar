@@ -47,6 +47,7 @@ fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value
     let (label, detail) = match status {
         "succeeded" => ("成功", output.trim().chars().take(200).collect::<String>()),
         "interrupted" => ("已中断", error.unwrap_or("被中断：未记录具体原因").to_owned()),
+        "paused" => ("被中断（未完成）", error.unwrap_or("换窗上限中断").to_owned()),
         _ => ("失败", error.unwrap_or("模型报错：未记录具体原因").to_owned()),
     };
     json!({

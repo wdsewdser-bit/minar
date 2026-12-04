@@ -1612,6 +1612,10 @@ struct ActiveTurn {
     /// 当前步最近一次单请求输入量（0 = 未上报）；回合失败或取消也保留 / Latest single-request input size of the current step.
     context_sample: Arc<std::sync::atomic::AtomicU64>,
     rollovers: u64,
+    /// 连续无进展窗口数与当前窗口起点 / Consecutive stalled windows and the current window's baseline.
+    stalled_windows: u64,
+    window_start_changes: usize,
+    window_start_notes: u64,
     note_only_without_rollover: bool,
     last_assembled: Option<AssembledContext>,
     pre_request_handoff_decision: Option<HandoffDecision>,
@@ -2618,6 +2622,9 @@ where
             last_usage: None,
             context_sample: Default::default(),
             rollovers: 0,
+            stalled_windows: 0,
+            window_start_changes: notified_changes,
+            window_start_notes: self.distinct_note_count(),
             note_only_without_rollover: false,
             last_assembled: None,
             pre_request_handoff_decision: None,
@@ -3392,6 +3399,14 @@ where
         self.persist_turn_segment(turn, "ckpt-cancelled", self.last_canonical_input_usage)
     }
 
+    /// 内容不同的账本条数；重复记同一句不算进展 / Distinct ledger entries; repeating a note is not progress.
+    fn distinct_note_count(&self) -> u64 {
+        if self.in_turn_rollover_limit.is_none() { return 0; }
+        self.store.as_ref().and_then(|store| store.read_with(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT task_key,status,evidence_seq,content FROM ledger_note WHERE session_id=?1)",
+            [self.session_id.as_str()], |row| row.get::<_, u64>(0))?)).ok()).unwrap_or(0)
+    }
+
     fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
         let Some(limit) = self.in_turn_rollover_limit else { return Ok(false); };
         let target = self.tier_router.active();
@@ -3414,11 +3429,17 @@ where
             }
         };
         self.persist_delegation_segment(turn)?;
-        if turn.rollovers >= limit {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "子代理换窗预算已用尽（{limit} 次）；任务未完成，由主代理决定追加、换法或停止"
-            )));
+        let notes = self.distinct_note_count();
+        let progressed = turn.applied_file_changes > turn.window_start_changes || notes > turn.window_start_notes;
+        let stalled = if progressed { 0 } else { turn.stalled_windows + 1 };
+        if turn.rollovers >= limit || stalled >= crate::rollover::ROLLOVER_STALL_WINDOWS {
+            // 主动换窗可以不换；只有强制线才中断 / A voluntary switch is skipped; only the force line interrupts.
+            if matches!(reason, HandoffReason::UrgeThreshold) { return Ok(false); }
+            return Err(RuntimeError::InvalidArgument(crate::rollover::rollover_pause_message(turn.rollovers, limit)));
         }
+        turn.stalled_windows = stalled;
+        turn.window_start_changes = turn.applied_file_changes;
+        turn.window_start_notes = notes;
         let store = self.store.as_ref().expect("delegation store");
         let engine = self.tower_engine.as_mut().expect("delegation context tower");
         let outcome = execute_store_skeletal_handoff(store, &self.session_id, engine,
