@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -449,6 +449,26 @@ pub struct ReadResult {
     pub outline: Vec<OutlineEntry>,
 }
 
+// Hash whole buffered reads, not individual lines (a log may have millions).
+struct HashReader {
+    file: fs::File,
+    hash: blake3::Hasher,
+    bytes: u64,
+}
+impl HashReader {
+    fn open(path: &Path) -> io::Result<BufReader<Self>> {
+        Ok(BufReader::new(Self { file: fs::File::open(path)?, hash: blake3::Hasher::new(), bytes: 0 }))
+    }
+}
+impl Read for HashReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
+    }
+}
+
 /// 读取文件切片或符号大纲，并返回当前磁盘 BLAKE3 修订号。
 /// Read a file line slice or symbol outline along with its disk BLAKE3 revision.
 pub fn read_file(
@@ -471,97 +491,62 @@ pub fn read_file_with_cancel(
     if !wp.abs.exists() {
         return Err(ToolsError::NotFound { path: wp.display });
     }
-    let raw = fs::read(&wp.abs)?;
-    check_cancelled(cancel, "read cancelled after reading file")?;
-    let (blake3, rev_short) = compute_blake3(&raw);
-    let text = String::from_utf8(raw.clone()).map_err(|_| {
-        ToolsError::InvalidArgument(format!("file {} is not valid UTF-8", wp.display))
-    })?;
-
-    let lines = split_lines_preserve_ending(&text);
-    let total_lines = lines.len();
-
-    if let Some(s) = opts.start {
-        if s == 0 {
-            return Err(ToolsError::InvalidArgument(
-                "start line must be >= 1".to_owned(),
-            ));
-        }
+    let start = opts.start.unwrap_or(1);
+    if start == 0 {
+        return Err(ToolsError::InvalidArgument("start line must be >= 1".to_owned()));
     }
-    if let (Some(s), Some(e)) = (opts.start, opts.end) {
-        if e < s {
-            return Err(ToolsError::InvalidArgument(format!(
-                "end line ({e}) must be >= start line ({s})"
-            )));
-        }
+    let end = opts.end.unwrap_or(usize::MAX);
+    if end < start {
+        return Err(ToolsError::InvalidArgument(format!("end line ({end}) must be >= start line ({start})")));
     }
-
+    let mut reader = HashReader::open(&wp.abs)?;
+    let mut total_lines = 0;
+    let mut raw = Vec::new();
+    let mut content = String::new();
+    let mut numbered_content = String::new();
+    let mut outline = Vec::new();
+    let mut numbered = false;
+    while reader.read_until(b'\n', &mut raw)? != 0 {
+        total_lines += 1;
+        if total_lines & 0xff == 0 {
+            check_cancelled(cancel, "read cancelled during line scan")?;
+        }
+        let line = std::str::from_utf8(&raw).map_err(|_|
+            ToolsError::InvalidArgument(format!("file {} is not valid UTF-8", wp.display)))?;
+        if opts.outline_only {
+            if is_outline_symbol(line.trim()) {
+                outline.push(OutlineEntry { line: total_lines, text: strip_line_ending(line).to_owned() });
+            }
+        } else if (start..=end).contains(&total_lines) {
+            use std::fmt::Write as _;
+            content.push_str(line);
+            if numbered { numbered_content.push('\n'); }
+            numbered = true;
+            let _ = write!(numbered_content, "{total_lines}: {}", strip_line_ending(line));
+        }
+        raw.clear();
+    }
+    check_cancelled(cancel, "read cancelled after line scan")?;
+    if !opts.outline_only && start > total_lines && (total_lines != 0 || opts.start.is_some()) {
+        return Err(ToolsError::InvalidArgument(format!(
+            "start line ({start}) is past EOF ({} has {total_lines} lines)", wp.display)));
+    }
     if opts.outline_only {
-        let mut outline = Vec::new();
-        for (idx, line) in lines.iter().enumerate() {
-            if idx & 0xff == 0 {
-                check_cancelled(cancel, "read outline cancelled")?;
-            }
-            let trimmed = line.trim();
-            if is_outline_symbol(trimmed) {
-                outline.push(OutlineEntry {
-                    line: idx + 1,
-                    text: strip_line_ending(line).to_owned(),
-                });
-            }
-        }
-        let numbered_content = outline
-            .iter()
-            .map(|o| format!("{}: {}", o.line, o.text))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return Ok(ReadResult {
-            path: wp.display,
-            rev_short,
-            blake3,
-            bytes: raw.len() as u64,
-            total_lines,
-            start_line: 1,
-            end_line: total_lines,
-            content: String::new(),
-            numbered_content,
-            outline,
-        });
+        numbered_content = outline.iter().map(|o| format!("{}: {}", o.line, o.text)).collect::<Vec<_>>().join("\n");
     }
-
-    if total_lines == 0 {
-        return Ok(ReadResult {
-            path: wp.display,
-            rev_short,
-            blake3,
-            bytes: raw.len() as u64,
-            total_lines: 0,
-            start_line: 0,
-            end_line: 0,
-            content: String::new(),
-            numbered_content: String::new(),
-            outline: Vec::new(),
-        });
-    }
-
-    let start_line = opts.start.unwrap_or(1).min(total_lines);
-    let end_line = opts.end.unwrap_or(total_lines).min(total_lines).max(start_line);
-    check_cancelled(cancel, "read cancelled before slicing lines")?;
-    let slice = &lines[(start_line - 1)..end_line];
-    let content = slice.concat();
-    let numbered_content = format_numbered_slice_with_cancel(&lines, start_line, end_line, cancel)?;
-
+    let reader = reader.into_inner();
+    let blake3 = reader.hash.finalize().to_hex().to_string();
     Ok(ReadResult {
         path: wp.display,
-        rev_short,
+        rev_short: blake3[..8].to_owned(),
         blake3,
-        bytes: raw.len() as u64,
+        bytes: reader.bytes,
         total_lines,
-        start_line,
-        end_line,
+        start_line: if opts.outline_only { 1 } else if total_lines == 0 { 0 } else { start },
+        end_line: if opts.outline_only { total_lines } else { end.min(total_lines) },
         content,
         numbered_content,
-        outline: Vec::new(),
+        outline,
     })
 }
 
@@ -634,8 +619,16 @@ pub struct GrepMatch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrepResult {
     pub matches: Vec<GrepMatch>,
-    pub total_matches: usize,
+    pub returned_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedGrepFile>,
     pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedGrepFile {
+    pub path: String,
+    pub reason: String,
 }
 
 /// h.glob 选项 / Options for h.glob.
@@ -649,7 +642,7 @@ pub struct GlobOptions {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlobResult {
     pub files: Vec<String>,
-    pub total_files: usize,
+    pub returned_count: usize,
     pub truncated: bool,
 }
 
@@ -701,10 +694,9 @@ pub fn glob_workspace_with_cancel(
             matched.push(rel_display);
         }
     }
-    let total_files = matched.len();
     Ok(GlobResult {
+        returned_count: matched.len(),
         files: matched,
-        total_files,
         truncated,
     })
 }
@@ -753,86 +745,78 @@ pub fn grep_workspace_with_cancel(
     check_cancelled(cancel, "grep cancelled after directory walk")?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let explicit_file = search_base.abs.is_file();
     let mut matches = Vec::new();
     let mut truncated = false;
+    let mut skipped = Vec::new();
 
     for (rel_display, abs_path) in files {
         fire_test_cancel_hook("grep_file");
         check_cancelled(cancel, "grep cancelled during file scan")?;
-        if let Some(ref g) = glob_pat {
-            if !glob_matches(g, &rel_display) {
-                continue;
-            }
-        }
-        let Ok(meta) = fs::symlink_metadata(&abs_path) else {
-            continue;
-        };
-        if is_reparse_or_symlink(&meta) || meta.len() > MAX_GREP_FILE_BYTES {
+        if glob_pat.as_ref().is_some_and(|g| !glob_matches(g, &rel_display)) {
             continue;
         }
-        let Ok(raw) = fs::read(&abs_path) else {
-            continue;
-        };
-        if raw.contains(&0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&raw) else {
-            continue;
-        };
-        let (_, rev_short) = compute_blake3(&raw);
-        let lines: Vec<&str> = split_lines_preserve_ending(text)
-            .into_iter()
-            .map(strip_line_ending)
-            .collect();
-
-        for (idx, line_text) in lines.iter().enumerate() {
-            if idx & 0x3f == 0 {
+        let scan = (|| -> Result<Result<(Vec<GrepMatch>, bool), &'static str>, ToolsError> {
+            let Ok(meta) = fs::symlink_metadata(&abs_path) else { return Ok(Err("metadata unavailable")); };
+            if is_reparse_or_symlink(&meta) { return Ok(Err("symbolic link or reparse point")); }
+            if !explicit_file && meta.len() > MAX_GREP_FILE_BYTES { return Ok(Err("file exceeds recursive grep size limit")); }
+            let Ok(mut reader) = HashReader::open(&abs_path) else { return Ok(Err("file unreadable")); };
+            let mut raw = Vec::new();
+            let mut before = std::collections::VecDeque::new();
+            let mut found: Vec<GrepMatch> = Vec::new();
+            // Indices of matches that still need trailing context.
+            let mut pending = std::collections::VecDeque::<usize>::new();
+            let mut line = 0;
+            let mut more = false;
+            loop {
                 check_cancelled(cancel, "grep cancelled during line scan")?;
-            }
-            if regex.is_match(line_text) {
-                if matches.len() >= max_matches {
-                    truncated = true;
-                    break;
+                let mut bounded = (&mut reader).take(MAX_GREP_FILE_BYTES + 1);
+                match bounded.read_until(b'\n', &mut raw) {
+                    Ok(0) => break,
+                    Ok(_) if raw.len() as u64 > MAX_GREP_FILE_BYTES => return Ok(Err("line exceeds grep size limit")),
+                    Err(_) => return Ok(Err("file unreadable")),
+                    _ => {}
                 }
-                let mut before = Vec::new();
-                let mut after = Vec::new();
-                if opts.context_lines > 0 {
-                    let b_start = idx.saturating_sub(opts.context_lines);
-                    for bi in b_start..idx {
-                        before.push(GrepContextLine {
-                            line: bi + 1,
-                            text: lines[bi].to_owned(),
+                line += 1;
+                let Ok(text) = std::str::from_utf8(&raw) else { return Ok(Err("not UTF-8 text")); };
+                if raw.contains(&0) { return Ok(Err("binary file")); }
+                let text = strip_line_ending(text);
+                while pending.front().is_some_and(|&i| line - found[i].line > opts.context_lines) {
+                    pending.pop_front();
+                }
+                for &i in &pending {
+                    found[i].after.push(GrepContextLine { line, text: text.to_owned() });
+                }
+                if !more && regex.is_match(text) {
+                    if matches.len() + found.len() >= max_matches {
+                        more = true;
+                    } else {
+                        if opts.context_lines > 0 { pending.push_back(found.len()); }
+                        found.push(GrepMatch {
+                            path: rel_display.clone(), line, text: text.to_owned(), rev_short: String::new(),
+                            before: before.iter().cloned().collect(), after: Vec::new(),
                         });
                     }
-                    let a_end = (idx + 1 + opts.context_lines).min(lines.len());
-                    for ai in (idx + 1)..a_end {
-                        after.push(GrepContextLine {
-                            line: ai + 1,
-                            text: lines[ai].to_owned(),
-                        });
-                    }
                 }
-                matches.push(GrepMatch {
-                    path: rel_display.clone(),
-                    line: idx + 1,
-                    text: (*line_text).to_owned(),
-                    rev_short: rev_short.clone(),
-                    before,
-                    after,
-                });
+                if !more && opts.context_lines > 0 {
+                    if before.len() == opts.context_lines { before.pop_front(); }
+                    before.push_back(GrepContextLine { line, text: text.to_owned() });
+                }
+                raw.clear();
             }
-        }
-        if truncated {
-            break;
+            let hash = reader.into_inner().hash.finalize().to_hex();
+            for hit in &mut found { hit.rev_short = hash[..8].to_owned(); }
+            Ok(Ok((found, more)))
+        })()?;
+        match scan {
+            Ok((found, more)) => {
+                matches.extend(found);
+                if more { truncated = true; break; }
+            }
+            Err(reason) => skipped.push(SkippedGrepFile { path: rel_display, reason: reason.to_owned() }),
         }
     }
-
-    let total_matches = matches.len();
-    Ok(GrepResult {
-        matches,
-        total_matches,
-        truncated,
-    })
+    Ok(GrepResult { returned_count: matches.len(), matches, skipped, truncated })
 }
 
 fn collect_files_with_cancel(

@@ -125,16 +125,19 @@ pub fn draw(frame: &mut Frame, state: &State) {
         columns[1],
     );
     let input = safe(&state.input);
-    let input_lines = input.split('\n').count().max(1);
-    let last_width = Line::raw(input.rsplit('\n').next().unwrap_or("")).width();
+    let prefix = safe(&state.input[..state.input_cursor]);
+    let row = prefix.bytes().filter(|&b| b == b'\n').count();
+    let col = Line::raw(prefix.rsplit('\n').next().unwrap_or("")).width();
     let input_width = vertical[1].width.saturating_sub(2).max(1) as usize;
-    let horizontal = last_width
+    let horizontal = col
         .saturating_sub(input_width.saturating_sub(1))
         .min(u16::MAX as usize) as u16;
+    let height = vertical[1].height.saturating_sub(2).max(1) as usize;
+    let scroll_top = row.saturating_sub(height - 1);
     frame.render_widget(
         Paragraph::new(input)
             .scroll((
-                input_lines.saturating_sub(2).min(u16::MAX as usize) as u16,
+                scroll_top.min(u16::MAX as usize) as u16,
                 horizontal,
             ))
             .block(Block::default().borders(Borders::ALL).title(
@@ -148,8 +151,8 @@ pub fn draw(frame: &mut Frame, state: &State) {
         && !state.approval_focused()
     {
         frame.set_cursor_position((
-            vertical[1].x + 1 + last_width.min(input_width.saturating_sub(1)) as u16,
-            vertical[1].y + 1 + input_lines.saturating_sub(1).min(1) as u16,
+            vertical[1].x + 1 + (col - horizontal as usize).min(input_width - 1) as u16,
+            vertical[1].y + 1 + (row - scroll_top) as u16,
         ));
     }
     let (session_model, thinking, tier) = state

@@ -350,6 +350,23 @@ async fn spawn_mock_rpc(
 }
 
 #[tokio::test]
+async fn input_edits_multibyte_text_and_preserves_cursor_per_session() {
+    let (url, _, server) = spawn_mock_rpc(vec!["a".into(), "b".into()]).await;
+    let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap()).await.unwrap();
+    driver.state.insert_input("a中文\nabc");
+    for code in [KeyCode::Home, KeyCode::Left, KeyCode::Left, KeyCode::Delete, KeyCode::Right, KeyCode::End, KeyCode::Char('X')] {
+        driver.handle_key(KeyEvent::new(code, KeyModifiers::NONE)).await.unwrap();
+    }
+    assert_eq!(driver.state.input, "a中\nabcX");
+    driver.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE)).await.unwrap();
+    driver.state.switch_selected(Some("b".into()));
+    driver.state.switch_selected(Some("a".into()));
+    driver.state.insert_input("字");
+    assert_eq!(driver.state.input, "a中\n字abcX");
+    server.abort();
+}
+
+#[tokio::test]
 async fn draft_is_isolated_per_session_across_switches_new_and_send_failure() {
     let (url, shared, server) = spawn_mock_rpc(vec!["a".into(), "b".into()]).await;
     let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap())

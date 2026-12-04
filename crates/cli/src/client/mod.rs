@@ -92,7 +92,7 @@ URL: --url > HARNESS_URL > http://127.0.0.1:8787
 Auth: automatic local login; remote addresses require a pairing code.
 Local serve starts automatically when absent; --no-autostart disables this.
 Home: HARNESS_HOME or ~/.harness; default port: HARNESS_PORT or 8787
-Approval: once / always / reject (1 / 2 / 3). EOF rejects.
+Approval: /approve once | always | reject (or /approve 1 | 2 | 3). EOF rejects.
 Ctrl+C: stop current turn; again exits. /help and /settings in chat; /exit leaves chat.
 Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 130 interrupted.";
 #[derive(Debug)]
@@ -705,11 +705,11 @@ async fn turn(
                     continue;
                 };
                 if let Some(approval) = approvals.front() {
-                    if let Some(decision) = decision(&line) {
+                    if let Some(Some(decision)) = approval_command(&line) {
                         output.denied |= endpoint.reply(rpc, approval, decision).await?;
                         approvals.pop_front();
                         if let Some(next) = approvals.front() { approval_prompt(next); }
-                    } else { eprintln!("Choose once / always / reject (1 / 2 / 3)."); }
+                    } else { eprintln!("Use /approve once, /approve always or /approve reject."); }
                 }
             }
             event = next_run_event(rpc, &mut timeline) => {
@@ -796,6 +796,13 @@ async fn turn(
     }
     Ok(output.terminal.unwrap_or(1))
 }
+// Some(None) reserves malformed /approve commands; they must never become prompts.
+fn approval_command(line: &str) -> Option<Option<&'static str>> {
+    let mut words = line.split_whitespace();
+    if words.next()? != "/approve" { return None; }
+    let choice = words.next().and_then(decision);
+    Some(if words.next().is_none() { choice } else { None })
+}
 fn decision(line: &str) -> Option<&'static str> {
     match line.trim().to_ascii_lowercase().as_str() {
         "1" | "once" => Some("once"),
@@ -804,9 +811,19 @@ fn decision(line: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+#[test]
+fn only_an_explicit_approval_command_reserves_chat_input() {
+    for text in ["1", "reject", "once", "always", "deny"] {
+        assert_eq!(approval_command(text), None, "must be ordinary chat: {text}");
+    }
+    assert_eq!(approval_command("/approve 1"), Some(Some("once")));
+    assert_eq!(approval_command("/approve reject"), Some(Some("reject")));
+    assert_eq!(approval_command("/approve"), Some(None));
+    assert_eq!(approval_command("/approve once extra"), Some(None));
+}
 fn approval_prompt(data: &Value) {
     eprintln!(
-        "[approval: {} {}] once / always / reject [1/2/3]:",
+        "[approval: {} {}] /approve once | always | reject [1/2/3]:",
         one_line(&string(data, "action")),
         one_line(&data["resources"].to_string())
     );

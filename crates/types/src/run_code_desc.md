@@ -1,9 +1,9 @@
 Run an async JavaScript body in a sandbox. Host helpers live on `h`; every h.* call returns a Promise, so always await it (independent reads can share Promise.all). Only console.log lines (up to 500) and the return value come back to you.
 
 Files (paths relative to the workspace):
-- h.read(path, {start?, end?, outline_only?}) -> {path, rev_short, blake3, bytes, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines.
-- h.grep(regex, {path?, glob?, context_lines?, max_matches?}) -> {matches: [{path, line, text, rev_short, before, after}], total_matches, truncated}. path may be a directory or one file.
-- h.glob(pattern, {path?, max_files?}) -> {files, total_files, truncated}.
+- h.read(path, {start?, end?, outline_only?}) -> {path, rev_short, blake3, bytes, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines; a start past EOF returns an error with the total line count.
+- h.grep(regex, {path?, glob?, context_lines?, max_matches?}) -> {matches: [{path, line, text, rev_short, before, after}], returned_count, truncated, skipped?: [{path, reason}]}. path may be a directory or one file.
+- h.glob(pattern, {path?, max_files?}) -> {files, returned_count, truncated}.
 - h.edit(path, [{start, end, old_anchor, new_text}], expected_rev) -> {path, ok, after_rev_short, line_range?} by default. Every hunk uses line numbers of the file as it is now and hunks must not overlap; old_anchor must occur exactly once inside lines start..end, and only that text is replaced; if it misses that range but occurs exactly once in the whole file, the hunk is moved to that occurrence. expected_rev is the rev_short (or blake3) from h.read or h.grep; the next edit of the same file uses the returned after_rev_short.
 - h.write(path, content, {expected_rev?, force?}) -> {path, ok, after_rev_short, line_range?} by default. Creates a file; overwriting an existing file needs its expected_rev (missing/stale throws STALE_REVISION unless force: true for scratch files you own).
 
@@ -28,7 +28,7 @@ const [files, hits] = await Promise.all([
   h.glob('**/*.mjs', { path: 'src' }),
   h.grep('export (async )?function \\w+', { path: 'src' }),
 ]);
-console.log(`files ${files.total_files}, functions ${hits.total_matches}`);
+console.log(`files ${files.returned_count}, functions ${hits.returned_count}`);
 for (const m of hits.matches) console.log(`${m.path}:${m.line} ${m.text.trim()}`);
 const r = await h.read(hits.matches[0].path, { start: 1, end: 40 });
 console.log(r.numbered_content);
@@ -40,7 +40,7 @@ const [m] = (await h.grep('timeout: 30', { path: 'src/config.mjs' })).matches;
 const e = await h.edit(m.path, [{ start: m.line, end: m.line, old_anchor: 'timeout: 30', new_text: 'timeout: 60' }], m.rev_short);
 const t = await h.bash('node --test', { timeout_ms: 20000 });
 const left = await h.grep('timeout: 30', { path: 'src' });
-console.log(`edited ${e.path} -> ${e.after_rev_short}; tests ${t.status} (exit ${t.exit_code}); leftovers ${left.total_matches}`);
+console.log(`edited ${e.path} -> ${e.after_rev_short}; tests ${t.status} (exit ${t.exit_code}); leftovers ${left.returned_count}`);
 if (t.exit_code !== 0) console.log(t.output);
 ```
 

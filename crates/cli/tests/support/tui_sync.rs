@@ -180,13 +180,15 @@ async fn tui_real_serve_bidirectional_browser_flow() {
     })
     .await
     .unwrap();
-    assert!(tui
-        .handle_key(crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Char('c'),
-            crossterm::event::KeyModifiers::CONTROL
-        ))
-        .await
-        .unwrap());
+    // Completion of the queued run may take longer than the two-second exit
+    // confirmation window. Reset it with navigation and assert a fresh pair.
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let selected = tui.state.selected.clone();
+    assert!(!tui.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)).await.unwrap());
+    assert_eq!(tui.state.selected, selected);
+    let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(!tui.handle_key(interrupt).await.unwrap());
+    assert!(tui.handle_key(interrupt).await.unwrap());
     let other = web
         .call(
             "session.create",

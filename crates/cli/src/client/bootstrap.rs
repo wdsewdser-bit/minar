@@ -6,11 +6,103 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
-struct Lock(std::path::PathBuf);
+// The stable gate serializes publication, stale recovery and owner-only cleanup.
+// Its OS handle is released even when the owner is killed. Never unlink the gate.
+struct Lock {
+    path: std::path::PathBuf,
+    owner: String,
+    _gate: fs::File,
+}
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if fs::read_to_string(&self.path).is_ok_and(|owner| owner == self.owner) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+#[cfg(windows)]
+fn process_start(pid: u32) -> std::io::Result<Option<String>> {
+    use windows_sys::Win32::{Foundation::{CloseHandle, FILETIME}, System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}};
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            let err = std::io::Error::last_os_error();
+            return if err.raw_os_error() == Some(87) { Ok(None) } else { Err(err) };
+        }
+        let (mut start, mut exit, mut kernel, mut user): (FILETIME, FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut start, &mut exit, &mut kernel, &mut user);
+        let err = std::io::Error::last_os_error();
+        CloseHandle(handle);
+        if ok == 0 { return Err(err); }
+        if exit.dwLowDateTime != 0 || exit.dwHighDateTime != 0 { return Ok(None); }
+        Ok(Some(((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime)).to_string()))
+    }
+}
+
+#[cfg(not(windows))]
+fn process_start(pid: u32) -> std::io::Result<Option<String>> {
+    let result = std::process::Command::new("ps").env("LC_ALL", "C")
+        .args(["-o", "lstart=", "-p", &pid.to_string()]).output()?;
+    Ok(result.status.success().then(|| String::from_utf8_lossy(&result.stdout).split_whitespace().collect::<Vec<_>>().join("_")))
+}
+
+fn try_start_lock(path: &std::path::Path) -> std::io::Result<Option<Lock>> {
+    use std::io::{ErrorKind, Write};
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let gate = match options.open(path.with_extension("lock.guard")) {
+        Ok(file) => file,
+        #[cfg(windows)]
+        Err(err) if err.raw_os_error() == Some(32) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    #[cfg(not(windows))]
+    match gate.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => return Err(err),
+    }
+    match fs::read_to_string(path) {
+        Ok(raw) => {
+            let fields = raw.split_whitespace().collect::<Vec<_>>();
+            let active = match fields.as_slice() {
+                ["v1", "cli" | "deploy", pid, start] => pid.parse::<u32>().ok()
+                    .map(process_start).transpose()?.flatten().as_deref() == Some(*start),
+                ["deploy", pid] => pid.parse::<u32>().ok()
+                    .map(process_start).transpose()?.flatten().is_some(),
+                // Old CLIs create an empty marker; give their startup time to finish.
+                _ => fs::metadata(path)?.modified()?.elapsed().unwrap_or_default() < Duration::from_secs(60),
+            };
+            if active { return Ok(None); }
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let pid = std::process::id();
+    let start = process_start(pid)?.ok_or_else(|| std::io::Error::other("Cannot identify startup lock owner"))?;
+    let owner = format!("v1 cli {pid} {start}");
+    let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    if let Err(err) = file.write_all(owner.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(Some(Lock { path: path.to_owned(), owner, _gate: gate }))
 }
 pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
     if no_autostart || !auth::is_loopback(url) {
@@ -34,77 +126,8 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
     let home = crate::paths::harness_home()?;
     fs::create_dir_all(home.join("logs"))?;
     let lock_path = home.join(format!("cli-start-{port}.lock"));
-    let lock = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path);
     let mut child = None;
     let mut guard = None;
-    if let Ok(file) = lock {
-        guard = Some((file, Lock(lock_path)));
-        // A concurrent client may have finished while we acquired the start lock.
-        if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
-            let out = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(home.join("logs/cli-serve.out"))?;
-            let err = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(home.join("logs/cli-serve.err"))?;
-            // 部署脚本管理的端口：按部署记录启动当前正式版本（含 LAN 地址），而不是本 CLI 自己的二进制。
-            // Port managed by deploy.ps1: relaunch the recorded release with its own arguments.
-            let deployed = deployed_launch(&home, port);
-            let mut command = match &deployed {
-                Some(d) => {
-                    let mut c = harness_process::command(&d.exe);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        c.raw_arg(&d.arguments);
-                    }
-                    #[cfg(not(windows))]
-                    c.args(d.arguments.split_whitespace());
-                    if let Some(dir) = &d.working_dir {
-                        c.current_dir(dir);
-                    }
-                    c
-                }
-                None => {
-                    let mut c = harness_process::command(std::env::current_exe()?);
-                    c.args(["serve", "--no-open"]);
-                    c
-                }
-            };
-            command
-                .stdin(Stdio::null())
-                .stdout(out)
-                .stderr(err);
-            #[cfg(windows)]
-            {
-                harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt;
-                command.process_group(0);
-            }
-            let process = command.spawn()?;
-            fs::write(
-                home.join(format!("logs/cli-serve-{port}.pid")),
-                process.id().to_string(),
-            )?;
-            eprintln!(
-                "Starting local Harness{} (PID {}); logs: {}",
-                deployed.as_ref().map(|d| format!(" from deployed release {}", d.exe.display())).unwrap_or_default(),
-                process.id(),
-                home.join("logs/cli-serve.err").display()
-            );
-            child = Some(process);
-        }
-    } else if !home.join(format!("cli-start-{port}.lock")).exists() {
-        return Err(Error::client("Cannot acquire local daemon start lock"));
-    }
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -126,6 +149,71 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                     {
                         break;
                     }
+                }
+            }
+        }
+        if guard.is_none() {
+            if let Some(lock) = try_start_lock(&lock_path)? {
+                guard = Some(lock);
+                // A concurrent client may have finished while we acquired the start lock.
+                if TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+                    let out = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(home.join("logs/cli-serve.out"))?;
+                    let err = fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(home.join("logs/cli-serve.err"))?;
+                    // 部署脚本管理的端口：按部署记录启动当前正式版本（含 LAN 地址），而不是本 CLI 自己的二进制。
+                    // Port managed by deploy.ps1: relaunch the recorded release with its own arguments.
+                    let deployed = deployed_launch(&home, port);
+                    let mut command = match &deployed {
+                        Some(d) => {
+                            let mut c = harness_process::command(&d.exe);
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::process::CommandExt;
+                                c.raw_arg(&d.arguments);
+                            }
+                            #[cfg(not(windows))]
+                            c.args(d.arguments.split_whitespace());
+                            if let Some(dir) = &d.working_dir {
+                                c.current_dir(dir);
+                            }
+                            c
+                        }
+                        None => {
+                            let mut c = harness_process::command(std::env::current_exe()?);
+                            c.args(["serve", "--no-open"]);
+                            c
+                        }
+                    };
+                    command
+                        .stdin(Stdio::null())
+                        .stdout(out)
+                        .stderr(err);
+                    #[cfg(windows)]
+                    {
+                        harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::CommandExt;
+                        command.process_group(0);
+                    }
+                    let process = command.spawn()?;
+                    fs::write(
+                        home.join(format!("logs/cli-serve-{port}.pid")),
+                        process.id().to_string(),
+                    )?;
+                    eprintln!(
+                        "Starting local Harness{} (PID {}); logs: {}",
+                        deployed.as_ref().map(|d| format!(" from deployed release {}", d.exe.display())).unwrap_or_default(),
+                        process.id(),
+                        home.join("logs/cli-serve.err").display()
+                    );
+                    child = Some(process);
                 }
             }
         }
@@ -180,6 +268,23 @@ fn deployed_launch(home: &std::path::Path, port: u16) -> Option<DeployedLaunch> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lease_checks_pid_identity_and_releases_only_its_owner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cli-start-1234.lock");
+        let pid = std::process::id();
+        fs::write(&path, format!("v1 deploy {pid} stale-start")).unwrap();
+        let lease = try_start_lock(&path).unwrap().unwrap();
+        assert!(try_start_lock(&path).unwrap().is_none());
+        let foreign = format!("v1 deploy {pid} {}", process_start(pid).unwrap().unwrap());
+        fs::write(&path, &foreign).unwrap();
+        drop(lease);
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+        assert!(try_start_lock(&path).unwrap().is_none());
+        fs::remove_file(&path).unwrap();
+        drop(try_start_lock(&path).unwrap().unwrap());
+        assert!(!path.exists());
+    }
     #[test]
     fn deployed_launch_reads_state_and_falls_back() {
         let tmp = std::env::temp_dir().join(format!("harness-deploy-state-{}", std::process::id()));

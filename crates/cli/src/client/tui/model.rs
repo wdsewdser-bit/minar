@@ -28,7 +28,8 @@ pub struct State {
     pub order: Vec<String>,
     pub selected: Option<String>,
     pub input: String,
-    pub drafts: BTreeMap<String, String>,
+    pub input_cursor: usize,
+    pub drafts: BTreeMap<String, (String, usize)>,
     pub notice: String,
     pub connected: bool,
     pub show_thinking: bool,
@@ -291,10 +292,10 @@ impl State {
             if self.input.is_empty() {
                 self.drafts.remove(prev);
             } else {
-                self.drafts.insert(prev.clone(), std::mem::take(&mut self.input));
+                self.drafts.insert(prev.clone(), (std::mem::take(&mut self.input), self.input_cursor));
             }
         }
-        self.input = next
+        (self.input, self.input_cursor) = next
             .as_ref()
             .and_then(|id| self.drafts.get(id))
             .cloned()
@@ -302,8 +303,32 @@ impl State {
         self.selected = next;
         self.scroll = 0;
     }
+    pub fn insert_input(&mut self, text: &str) {
+        self.input.insert_str(self.input_cursor, text);
+        self.input_cursor += text.len();
+    }
+    pub fn move_input_left(&mut self) {
+        if let Some((i, _)) = self.input[..self.input_cursor].char_indices().next_back() {
+            self.input_cursor = i;
+        }
+    }
+    pub fn move_input_right(&mut self) {
+        if let Some(c) = self.input[self.input_cursor..].chars().next() {
+            self.input_cursor += c.len_utf8();
+        }
+    }
+    pub fn delete_input(&mut self) {
+        if self.input_cursor < self.input.len() { self.input.remove(self.input_cursor); }
+    }
+    pub fn backspace_input(&mut self) {
+        if self.input_cursor > 0 {
+            self.move_input_left();
+            self.delete_input();
+        }
+    }
     pub fn clear_input(&mut self) {
         self.input.clear();
+        self.input_cursor = 0;
         if let Some(id) = &self.selected {
             self.drafts.remove(id);
         }

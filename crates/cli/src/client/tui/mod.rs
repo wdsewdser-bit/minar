@@ -142,6 +142,7 @@ impl Driver {
             Err(err) => {
                 if auto_created {
                     self.state.input = text.to_owned();
+                    self.state.input_cursor = text.len();
                 }
                 return Err(err);
             }
@@ -158,6 +159,7 @@ impl Driver {
             Err(err) => {
                 if auto_created {
                     self.state.input = text.to_owned();
+                    self.state.input_cursor = text.len();
                 }
                 return Err(err);
             }
@@ -442,22 +444,31 @@ impl Driver {
             KeyCode::PageUp => self.state.scroll = self.state.scroll.saturating_add(5),
             KeyCode::PageDown => self.state.scroll = self.state.scroll.saturating_sub(5),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                self.state.input.push('\n')
+                self.state.insert_input("\n")
             }
             KeyCode::Enter => {
                 let text = self.state.input.clone();
                 self.send(&text).await?;
                 self.state.clear_input();
             }
-            KeyCode::Backspace => {
-                self.state.input.pop();
+            KeyCode::Left => self.state.move_input_left(),
+            KeyCode::Right => self.state.move_input_right(),
+            KeyCode::Home => {
+                self.state.input_cursor = self.state.input[..self.state.input_cursor]
+                    .rfind('\n').map_or(0, |i| i + 1);
             }
+            KeyCode::End => {
+                let tail = &self.state.input[self.state.input_cursor..];
+                self.state.input_cursor += tail.find('\n').unwrap_or(tail.len());
+            }
+            KeyCode::Delete => self.state.delete_input(),
+            KeyCode::Backspace => self.state.backspace_input(),
             KeyCode::Char(c)
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                self.state.input.push(c)
+                self.state.insert_input(c.encode_utf8(&mut [0; 4]))
             }
             _ => {}
         }
@@ -514,7 +525,7 @@ pub(super) async fn terminal(
             event=events.next()=>match event{
                 Some(Ok(Event::Key(key)))=>match driver.handle_key(key).await{Ok(true)=>return Ok(if driver.exiting_by_interrupt{130}else{0}),Ok(false)=>{},Err(error)=>driver.state.notice=error.to_string()},
                 Some(Ok(Event::Resize(_,_)))=>{},
-                Some(Ok(Event::Paste(text)))=>driver.state.input.push_str(&text),
+                Some(Ok(Event::Paste(text)))=>driver.state.insert_input(&text),
                 Some(Err(error))=>return Err(error.into()),None=>return Ok(0),_=>{}
             },
             _=tick.tick(),if driver.state.connected=>{if let Err(error)=driver.tick().await{driver.state.notice=error.to_string();}}

@@ -175,7 +175,7 @@ line3
                     beforeContent: r.content,
                     afterRev: e.after_rev_short,
                     writtenPath: w.path,
-                    grepTotal: g.total_matches,
+                    grepTotal: g.returned_count,
                     globFiles: gl.files,
                     escaped,
                     stale,

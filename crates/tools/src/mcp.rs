@@ -844,7 +844,8 @@ impl McpHost {
             }
             _ = tokio::time::sleep(timeout) => {
                 conn.pending.lock().expect("pending").remove(&id);
-                return Err(format!("MCP tool '{server}/{tool}' timed out after {}s", timeout.as_secs()));
+                let _ = conn.send_notification("notifications/cancelled", Some(json!({ "requestId": id, "reason": "timeout" })));
+                return Err(format!("MCP tool '{server}/{tool}' timed out after {}s; outcome unknown, not retried", timeout.as_secs()));
             }
             res = rx => {
                 match res {

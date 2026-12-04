@@ -482,6 +482,7 @@ struct ActiveFunctionCall {
 pub struct ResponsesStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     active_calls: BTreeMap<String, ActiveFunctionCall>,
+    refusals: BTreeMap<(u64, u64), String>,
     saw_any_event: bool,
     saw_terminal_event: bool,
 }
@@ -491,8 +492,27 @@ impl ResponsesStreamDecoder {
         Self {
             quota_bucket_id,
             active_calls: BTreeMap::new(),
+            refusals: BTreeMap::new(),
             saw_any_event: false,
             saw_terminal_event: false,
+        }
+    }
+
+    fn finish_refusal(&mut self, key: (u64, u64), full: &str, out: &mut Vec<ModelEvent>) {
+        let seen = self.refusals.entry(key).or_default();
+        if let Some(tail) = full.strip_prefix(seen.as_str()).filter(|s| !s.is_empty()) {
+            seen.push_str(tail);
+            out.push(ModelEvent::TextDelta { text: tail.to_owned() });
+        }
+    }
+
+    fn finish_refusal_item(&mut self, index: u64, item: &Value, out: &mut Vec<ModelEvent>) {
+        for (part_index, part) in item["content"].as_array().into_iter().flatten().enumerate() {
+            if part["type"] == "refusal" {
+                if let Some(full) = part["refusal"].as_str() {
+                    self.finish_refusal((index, part_index as u64), full, out);
+                }
+            }
         }
     }
 
@@ -545,7 +565,20 @@ impl SseEventDecoder for ResponsesStreamDecoder {
 
         let mut out = Vec::new();
 
+        let output_index = val["output_index"].as_u64().unwrap_or(0);
+        let part_key = (output_index, val["content_index"].as_u64().unwrap_or(0));
         match event_type {
+            "response.refusal.delta" => {
+                if let Some(delta) = val["delta"].as_str().filter(|s| !s.is_empty()) {
+                    self.refusals.entry(part_key).or_default().push_str(delta);
+                    out.push(ModelEvent::TextDelta { text: delta.to_owned() });
+                }
+            }
+            "response.refusal.done" | "response.content_part.done" => {
+                if let Some(full) = val["refusal"].as_str().or_else(|| val["part"]["refusal"].as_str()) {
+                    self.finish_refusal(part_key, full, &mut out);
+                }
+            }
             "response.output_text.delta" => {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
@@ -687,6 +720,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                                 input,
                             });
                         }
+                        Some("message") => self.finish_refusal_item(output_index, item, &mut out),
                         Some("reasoning") => {
                             // B2: 完整捕获原生 reasoning item（含 id / summary / encrypted_content）。
                             out.push(ModelEvent::NativeItemCaptured {
@@ -703,6 +737,9 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             }
             "response.completed" | "response.incomplete" => {
                 self.saw_terminal_event = true;
+                for (index, item) in val["response"]["output"].as_array().into_iter().flatten().enumerate() {
+                    self.finish_refusal_item(index as u64, item, &mut out);
+                }
                 if let Some(usage) = val.pointer("/response/usage") {
                     out.push(ModelEvent::Usage {
                         usage: self.parse_usage(usage),

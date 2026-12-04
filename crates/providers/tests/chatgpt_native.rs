@@ -292,6 +292,25 @@ async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
     assert_eq!(quota.windows[1].id, "weekly");
 }
 #[test]
+fn stale_usage_does_not_replace_newer_stream_headers() {
+    let mut q = QuotaSnapshot::default();
+    let mut h = reqwest::header::HeaderMap::new();
+    for (name, value) in [("x-codex-primary-used-percent", "88"), ("x-codex-primary-window-minutes", "300"), ("x-codex-primary-reset-at", "100")] {
+        h.insert(name, value.parse().unwrap());
+    }
+    q.observe(&h, 20);
+    let usage = |reset| json!({"rate_limit":{"primary_window":{"used_percent":72,"limit_window_seconds":18000,"reset_at":reset}}});
+    for at in [10, 20, 30] {
+        q.observe_usage(&usage(100), at);
+        assert_eq!(q.windows[0].used_percent, 88.0);
+        assert_eq!(q.observed_at_ms, Some(20));
+    }
+    q.observe_usage(&usage(200), 40);
+    assert_eq!(q.windows[0].used_percent, 72.0);
+    assert_eq!(q.observed_at_ms, Some(40));
+}
+
+#[test]
 fn quota_uses_actual_window_sizes_and_missing_fields_do_not_invent_zero() {
     let mut h = reqwest::header::HeaderMap::new();
     for (k, v) in [

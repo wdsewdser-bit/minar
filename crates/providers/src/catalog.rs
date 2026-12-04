@@ -332,9 +332,39 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
             let body=response.text().await.unwrap_or_default();
             if status.is_success() {
                 result["available"]=json!(true);result["conversation_status"]=json!("unverified");result["reason"]=json!("可连通，对话权限未验证（首次真实对话后更新）/ Reachable; conversation permission unverified until an actual turn");
-                let v:Value=serde_json::from_str(&body).unwrap_or(Value::Null);
-                let models:Vec<_>=v["data"].as_array().into_iter().flatten().filter_map(|m|m["id"].as_str()).map(str::to_owned).collect();
-                let dyn_caps = extract_api_model_capabilities(&v["data"]);
+                let mut page:Value=serde_json::from_str(&body).unwrap_or(Value::Null);
+                let mut data = page["data"].as_array().cloned().unwrap_or_default();
+                if p.kind == "anthropic" {
+                    let mut cursors = std::collections::HashSet::new();
+                    while page["has_more"] == true {
+                        let Some(cursor) = page["last_id"].as_str().filter(|id| !id.is_empty()) else {
+                            result["models_error"] = json!("Anthropic 模型目录不完整：缺少分页游标 / Missing pagination cursor");
+                            break;
+                        };
+                        if cursors.len() >= 9 || !cursors.insert(cursor.to_owned()) {
+                            result["models_error"] = json!("Anthropic 模型目录不完整：已达分页上限或游标重复 / Page limit or repeated cursor");
+                            break;
+                        }
+                        let next = async {
+                            let response = client.get(models_url(p)).query(&[("after_id", cursor)])
+                                .header("x-api-key", &key).header("anthropic-version", "2023-06-01")
+                                .send().await?.error_for_status()?;
+                            response.json::<Value>().await
+                        }.await;
+                        match next {
+                            Ok(next) if next["data"].is_array() => {
+                                data.extend(next["data"].as_array().into_iter().flatten().cloned());
+                                page = next;
+                            }
+                            _ => {
+                                result["models_error"] = json!("Anthropic 模型目录不完整：续页失败 / Could not load next page");
+                                break;
+                            }
+                        }
+                    }
+                }
+                let models:Vec<_>=data.iter().filter_map(|m|m["id"].as_str()).map(str::to_owned).collect();
+                let dyn_caps = extract_api_model_capabilities(&Value::Array(data));
                 if !dyn_caps.is_empty() { result["model_capabilities"] = json!(dyn_caps); }
                 if models.is_empty(){result["models_error"]=json!("模型列表为空或格式不支持 / Empty or unsupported model list");}else{result["models"]=json!(models);result["models_source"]=json!("api");}
             } else {
@@ -455,6 +485,35 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
             assert!(!alive, "probe returned before PID {pid} exited");
         }
     }
+
+ #[tokio::test]
+ async fn anthropic_directory_follows_cursor_and_reports_partial_failure() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for second_ok in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for (path, status, body) in [
+                ("/v1/models", "200 OK", r#"{"data":[{"id":"first"}],"has_more":true,"last_id":"cursor-1"}"#),
+                ("/v1/models?after_id=cursor-1", if second_ok { "200 OK" } else { "500 Error" }, r#"{"data":[{"id":"second"}],"has_more":false}"#),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") { request.push(stream.read_u8().await.unwrap()); }
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with(&format!("GET {path} ")));
+                assert!(request.contains("anthropic-version: 2023-06-01"));
+                let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let p = ProviderConfig { id: "fixture".into(), kind: "anthropic".into(), base_url: format!("http://{addr}"), api_key_env: "PATH".into(), models: vec![] };
+        let result = tokio::time::timeout(Duration::from_secs(5), inspect(&p)).await.unwrap();
+        assert_eq!(result["models"], if second_ok {json!(["first", "second"])} else {json!(["first"])});
+        assert_eq!(result["models_error"].is_null(), second_ok);
+        tokio::time::timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+    }
+ }
 
  #[tokio::test] async fn native_discovery_fetches_models_and_reports_missing_key(){
     use std::io::{Read,Write};

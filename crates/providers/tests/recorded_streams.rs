@@ -928,6 +928,32 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     ));
 }
 
+#[test]
+fn refusal_streams_emit_each_part_once_and_keep_final_only_refusals() {
+    use harness_providers::{chat_completions::ChatCompletionsStreamDecoder, responses::ResponsesStreamDecoder, stream::{SseEvent, SseEventDecoder}};
+    fn collect(decoder: &mut impl SseEventDecoder, frames: &[serde_json::Value]) -> String {
+        frames.iter().flat_map(|v| decoder.on_sse_event(SseEvent { event: None, data: v.to_string(), id: None, retry_ms: None }).unwrap())
+            .filter_map(|e| match e { ModelEvent::TextDelta { text } => Some(text), _ => None }).collect::<Vec<_>>().concat()
+    }
+    let bucket = QuotaBucketId::new("fixture");
+    let item = json!({"type":"message","content":[{"type":"refusal","refusal":"not today"},{"type":"refusal","refusal":"!"}]});
+    let response_frames = [
+        json!({"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":"not "}),
+        json!({"type":"response.refusal.done","output_index":0,"content_index":0,"refusal":"not today"}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"output":[item]}}),
+    ];
+    assert_eq!(collect(&mut ResponsesStreamDecoder::new(bucket.clone()), &response_frames), "not today!");
+    assert_eq!(collect(&mut ResponsesStreamDecoder::new(bucket.clone()), &response_frames[3..]), "not today!");
+    let chat_frames = [
+        json!({"choices":[{"index":0,"delta":{"refusal":"not "}}]}),
+        json!({"choices":[{"index":0,"delta":{"refusal":"today"}}]}),
+        json!({"choices":[{"index":0,"message":{"refusal":"not today"},"finish_reason":"stop"}]}),
+    ];
+    assert_eq!(collect(&mut ChatCompletionsStreamDecoder::new(bucket.clone()), &chat_frames), "not today");
+    assert_eq!(collect(&mut ChatCompletionsStreamDecoder::new(bucket), &chat_frames[2..]), "not today");
+}
+
 #[tokio::test]
 async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
     // 1. OpenAI 方言：绝不发送 DeepSeek reasoning_content；gpt-6-sol Off 发 "none"；gpt-5/gpt-5-mini Off 报错
@@ -972,7 +998,7 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
     assert_eq!(oai_usage.quota_bucket_id, Some(QuotaBucketId::new("openai:api")));
 
     // 2. DeepSeek 方言：默认通道桶为 deepseek:api，仅白名单模型进 deepseek:free_daily；
-    //    deepseek-reasoner 拒绝 Off；默认连活跃工具循环也不回传 reasoning_content
+    //    deepseek-reasoner 拒绝 Off；默认仅活跃工具循环回传 reasoning_content
     assert_eq!(
         ChatCompletionsConfig::deepseek().default_quota_bucket_id,
         QuotaBucketId::new("deepseek:api")
@@ -1021,7 +1047,7 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
         true,
         false,
     ));
-    assert!(ds.capabilities().can_strip_thinking_mid_tool_loop);
+    assert!(!ds.capabilities().can_strip_thinking_mid_tool_loop);
     let mut preserve_config = deepseek_chat_test_config();
     preserve_config.strip_historical_thinking = false;
     let preserve = ChatCompletionsProvider::new(preserve_config);
@@ -1030,7 +1056,8 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
 
     let ds_wire = ds.prepare(ds_req).unwrap();
     let ds_msgs = ds_wire.payload["messages"].as_array().unwrap();
-    assert!(ds_msgs.iter().all(|msg| msg.get("reasoning_content").is_none()));
+    assert_eq!(ds_msgs[4]["reasoning_content"], "loop reasoning");
+    assert!(ds_msgs.iter().enumerate().all(|(i, msg)| i == 4 || msg.get("reasoning_content").is_none()));
     assert_eq!(ds_msgs[4]["tool_calls"][0]["id"], "ds_c1");
     assert_eq!(ds_msgs[5]["tool_call_id"], "ds_c1");
 

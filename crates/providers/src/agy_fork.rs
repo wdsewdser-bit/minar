@@ -77,13 +77,16 @@ impl Fork {
             let p = PathBuf::from(format!("{}{suffix}", src.display()));
             fork.source.push((p.clone(), digest(&p)?));
         }
+        if fork.source[0].1.is_none() {
+            return Err(error("conversation baseline database is missing"));
+        }
         // Snapshot first; opening only the copy avoids touching the original WAL/SHM.
         for suffix in ["", "-wal"] {
             let p = PathBuf::from(format!("{}{suffix}", src.display()));
             let q = PathBuf::from(format!("{}{suffix}", dst.display()));
             if p.exists() {
+                fork.files.push(q.clone());
                 fs::copy(&p, &q).map_err(error)?;
-                fork.files.push(q);
             }
         }
         fork.files.extend([
@@ -100,7 +103,8 @@ impl Fork {
             fork.original_brain = Some((brain, files));
         }
         fork.verify()?;
-        let mut db = Connection::open(&dst).map_err(error)?;
+        let mut db = Connection::open_with_flags(&dst, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(error)?;
         let tx = db.transaction().map_err(error)?;
         let old_trajectory: String = tx
             .query_row(
@@ -228,6 +232,14 @@ impl Drop for Fork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_baseline_leaves_no_fork_database() {
+        let root = std::env::temp_dir().join(format!("harness-agy-fork-{}", uuid().unwrap()));
+        fs::create_dir_all(&root).unwrap();
+        assert!(Fork::create(&root, &uuid().unwrap()).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn fork_changes_only_copy() {
         let root = std::env::temp_dir().join(format!("harness-agy-fork-{}", uuid().unwrap()));

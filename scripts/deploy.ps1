@@ -36,8 +36,7 @@ $Utf8 = New-Object Text.UTF8Encoding($false)
 $Backup = $null
 $NewProcess = $null
 $Stopped = $false
-$OwnCliStartLock = $false
-$CliStartLock = $null
+$CliStartLease = $null
 $StopToHealthMs = $null
 $Previous = $null
 $Target = $null
@@ -87,6 +86,60 @@ function WriteHistory([string]$Result, [string]$Reason = '') {
 function LockFile([string]$Path) {
     try { return [IO.File]::Open($Path, 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw "Deployment lock is held (or inaccessible): $Path" }
+}
+# Same gate and lease format as CLI bootstrap. Never unlink the gate itself.
+function AcquireCliStartLease([string]$Path) {
+    $deadline = [DateTime]::UtcNow.AddSeconds(65)
+    do {
+        $gate = $null
+        try { $gate = [IO.File]::Open("$Path.guard", 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] { if (($_.Exception.HResult -band 0xffff) -ne 32) { throw } }
+        if ($gate) {
+            $keep = $false
+            try {
+                $active = $false
+                if ([IO.File]::Exists($Path)) {
+                    $raw = $null
+                    try { $raw = [IO.File]::ReadAllText($Path) }
+                    catch [IO.FileNotFoundException] {}
+                    if ($raw -match '^v1 (cli|deploy) (\d+) (\d+)$') {
+                        $ownerProcess = Get-Process -Id ([int]$Matches[2]) -ErrorAction SilentlyContinue
+                        $active = $ownerProcess -and ($ownerProcess.StartTime.ToFileTimeUtc().ToString() -eq $Matches[3])
+                    } elseif ($raw -match '^deploy (\d+)$') {
+                        $active = [bool](Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue)
+                    } elseif ($null -ne $raw) {
+                        $active = ([DateTime]::UtcNow - [IO.File]::GetLastWriteTimeUtc($Path)).TotalSeconds -lt 60
+                    }
+                    if (!$active -and $null -ne $raw) { [IO.File]::Delete($Path) }
+                }
+                if (!$active) {
+                    $owner = "v1 deploy $PID $((Get-Process -Id $PID).StartTime.ToFileTimeUtc())"
+                    $marker = $null
+                    try { $marker = [IO.File]::Open($Path, 'CreateNew', 'Write', 'None') }
+                    catch [IO.IOException] { if (($_.Exception.HResult -band 0xffff) -notin @(80,183)) { throw } }
+                    if ($marker) {
+                        try {
+                            $bytes = $Utf8.GetBytes($owner)
+                            $marker.Write($bytes, 0, $bytes.Length)
+                        } finally { $marker.Dispose() }
+                        $keep = $true
+                        return @{gate=$gate; path=$Path; owner=$owner}
+                    }
+                }
+            } finally { if (!$keep) { $gate.Dispose() } }
+        }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "CLI startup lease is still held: $Path"
+}
+function ReleaseCliStartLease($Lease) {
+    if (!$Lease) { return }
+    try {
+        if ([IO.File]::Exists($Lease.path) -and [IO.File]::ReadAllText($Lease.path) -ceq $Lease.owner) {
+            [IO.File]::Delete($Lease.path)
+        }
+    } catch { Log "Could not release CLI startup lease: $_" }
+    finally { $Lease.gate.Dispose() }
 }
 function CheckBridge([string]$Directory) {
     foreach ($f in @('bridge/claude/main.mjs','bridge/claude/models.mjs','bridge/mcp/harness-tools.mjs','runners/run-code/runner.mjs','bridge/claude/node_modules')) {
@@ -345,6 +398,22 @@ function Smoke($Running) {
     Assert-HarnessListener $Running $Port
     Log "Smoke passed: correct PID and clean startup logs"
 }
+# The release and state.previous are the real rollback target. Keep only one
+# extra predecessor per file; retry any occupied Windows binaries next time.
+function PrunePreviousCopies([string]$Path) {
+    $leaf = [IO.Path]::GetFileName($Path)
+    $pattern = '^' + [regex]::Escape($leaf) + '\.\d{8}T\d{9}-\d+-[0-9a-f]{8}\.[0-9a-f]{32}\.previous$'
+    $copies = @(Get-ChildItem -LiteralPath (Split-Path -Parent $Path) -File -Filter "$leaf.*.previous" |
+        Where-Object Name -match $pattern | Sort-Object Name -Descending)
+    foreach ($old in @($copies | Select-Object -Skip 1)) {
+        try { Remove-Item -LiteralPath $old.FullName -Force -ErrorAction Stop }
+        catch { Log "  could not delete $($old.FullName); will retry after next deployment: $_" }
+    }
+}
+function PruneDeploymentCopies {
+    PrunePreviousCopies $StatePath
+    PrunePreviousCopies (Join-Path $env:USERPROFILE '.harness/bin/harness.exe')
+}
 function Retention {
     # Only this port's script-generated backups are pruned; other names (manual, other ports) stay.
     $pattern = "^backup-pre-\d{8}T\d{9}-[0-9a-f]{12}-\d{8}T\d{9}-$Port-[0-9a-f]{8}$"
@@ -408,6 +477,7 @@ try {
         $Target = [pscustomobject]@{release=(Join-Path $ReleaseRoot $Hash.Substring(0,12))}
         $Target = BuildRelease $Hash
     }
+    $CliStartLease = AcquireCliStartLease (Join-Path $HarnessHome "cli-start-$Port.lock")
     $owner = InspectCurrent $state
     if ($owner) { $Previous = $owner.descriptor }
     elseif ($state) {
@@ -439,10 +509,6 @@ try {
         throw
     }
     # Set before stopping: even a stop timeout/failure attempts recovery, but never kills an unknown owner.
-    # 停旧到新版健康期间占住 CLI 自动拉起锁，防止 harness CLI 发现端口空闲后按旧部署记录拉起旧版本抢端口。
-    # Hold the CLI autostart lock across stop→start so a CLI call cannot relaunch the old release into the gap.
-    $CliStartLock = Join-Path $HarnessHome "cli-start-$Port.lock"
-    if (!$DryRun) { [IO.File]::WriteAllText($CliStartLock, "deploy $PID"); $OwnCliStartLock = $true }
     $Stopped = $true
     $switchTimer = [Diagnostics.Stopwatch]::StartNew()
     StopOwned $owner
@@ -457,7 +523,7 @@ try {
     InstallCli $Target
     JsonWrite $StatePath ([ordered]@{current=$Target; previous=$Previous; process_id=$NewProcess.id; changed_at=[DateTime]::UtcNow.ToString('o')})
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
-    try { Retention } catch { Log "Retention failed (service is healthy): $_" }
+    try { PruneDeploymentCopies; Retention } catch { Log "Retention failed (service is healthy): $_" }
 } catch {
     $reason = $_.Exception.Message
     Log "FAILED: $reason"
@@ -478,6 +544,7 @@ try {
                 if ($state) { $oldPrevious = $state.previous }
                 JsonWrite $StatePath ([ordered]@{current=$Previous; previous=$oldPrevious; process_id=$restored.id; changed_at=[DateTime]::UtcNow.ToString('o')})
                 WriteHistory 'auto-rollback-ok' $reason
+                try { PruneDeploymentCopies } catch { Log "Retention failed (rollback is healthy): $_" }
             } else { WriteHistory 'no-previous-release' 'First deployment failed; no prior executable to restart' }
         } catch {
             Log "AUTOMATIC ROLLBACK FAILED: $_"
@@ -486,6 +553,6 @@ try {
     }
     exit 1
 } finally {
+    ReleaseCliStartLease $CliStartLease
     foreach ($handle in $Locks) { $handle.Dispose() }
-    if ($OwnCliStartLock) { Remove-Item -LiteralPath $CliStartLock -Force -ErrorAction SilentlyContinue }
 }

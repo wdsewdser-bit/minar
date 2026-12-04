@@ -292,11 +292,11 @@ async fn bidirectional_web_cli_synchronization() {
         terminal.wait_text("[approval:", true).await;
         terminal.wait_text("[tool:", true).await;
         if terminal_answers {
-            terminal.write("once\n");
+            terminal.write("/approve once\n");
         } else {
             web.call("permission.reply",json!({"permission_id":approval["params"]["data"]["permission_id"],"decision":"once"})).await;
             terminal.wait_text("[approval resolved:", true).await;
-            terminal.write("reject\n");
+            terminal.write("/approve reject\n");
         }
         let resolved = web.until("event", Some("permission.resolved")).await;
         assert_eq!(resolved["params"]["data"]["decision"], "once");

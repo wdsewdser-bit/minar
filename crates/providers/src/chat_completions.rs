@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions & DeepSeek compatible native adapter (SPEC 3.2, W07).
 //!
 //! 支持特性 / Supported features:
-//! - OpenAI 与 DeepSeek 双 Dialect：DeepSeek 默认不回传 `reasoning_content`（含工具循环），OpenAI 绝不发送（B1）
+//! - OpenAI 与 DeepSeek 双 Dialect：DeepSeek thinking 工具续轮回传 `reasoning_content`，OpenAI 绝不发送（B1）
 //! - 按模型能力校验 `ThinkingLevel`：OpenAI `Off` 发 `"none"`（拒绝 `o3` `Off`/`gpt-5` `XHigh`），DeepSeek `deepseek-reasoner` 拒绝 `Off`（B3）
 //! - DeepSeek 默认通道桶 `deepseek:api`，免费池显式白名单匹配（U2）；端到端 `quota_bucket_id` 与未知缓存写语义（U1/U3）
 //! - `[DONE]` + `finish_reason` 完整性校验与提前 EOF 丢弃未确认工具调用（S2）、O1 图像解析与 SEC1/SEC2
@@ -167,7 +167,8 @@ impl RequestProvider for ChatCompletionsProvider {
     fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
         caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
-        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking;
+        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking
+            && self.config.dialect != ChatCompletionsDialect::DeepSeek;
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
@@ -320,6 +321,7 @@ pub fn build_chat_completions_payload_with_options(
         &req.system_layers,
         &req.messages,
         config.dialect,
+        req.thinking != ThinkingLevel::Off,
         config.strip_historical_thinking,
         image_resolver,
     )?;
@@ -408,6 +410,7 @@ fn convert_chat_messages(
     system_layers: &[String],
     messages: &[Message],
     dialect: ChatCompletionsDialect,
+    thinking_enabled: bool,
     strip_historical_thinking: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
@@ -425,8 +428,13 @@ fn convert_chat_messages(
         }));
     }
 
-    let replay_reasoning = dialect == ChatCompletionsDialect::DeepSeek && !strip_historical_thinking;
-    for msg in messages {
+    // A real user message ends the tool loop; user-role ToolResult blocks do not.
+    let deepseek_thinking = dialect == ChatCompletionsDialect::DeepSeek && thinking_enabled;
+    let turn_start = Message::active_user_turn_start(messages);
+    for (index, msg) in messages.iter().enumerate() {
+        let replay_reasoning = deepseek_thinking && (!strip_historical_thinking ||
+            (index >= turn_start &&
+             msg.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))));
         match msg.role {
             Role::System => {
                 let text: Vec<&str> = msg
@@ -594,6 +602,7 @@ pub struct ChatCompletionsStreamDecoder {
     saw_any_event: bool,
     saw_done: bool,
     finish_reason: Option<String>,
+    refusal: BTreeMap<usize, String>,
     latest_usage: Option<TokenUsage>,
     emitted_usage: bool,
     emitted_finished: bool,
@@ -607,6 +616,7 @@ impl ChatCompletionsStreamDecoder {
             saw_any_event: false,
             saw_done: false,
             finish_reason: None,
+            refusal: BTreeMap::new(),
             latest_usage: None,
             emitted_usage: false,
             emitted_finished: false,
@@ -730,6 +740,18 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
         let mut out = Vec::new();
         if let Some(choices) = val.get("choices").and_then(Value::as_array) {
             for choice in choices {
+                let index = choice["index"].as_u64().unwrap_or(0) as usize;
+                if let Some(text) = choice.pointer("/delta/refusal").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    self.refusal.entry(index).or_default().push_str(text);
+                    out.push(ModelEvent::TextDelta { text: text.to_owned() });
+                }
+                if let Some(full) = choice.pointer("/message/refusal").and_then(Value::as_str) {
+                    let seen = self.refusal.entry(index).or_default();
+                    if let Some(tail) = full.strip_prefix(seen.as_str()).filter(|s| !s.is_empty()) {
+                        seen.push_str(tail);
+                        out.push(ModelEvent::TextDelta { text: tail.to_owned() });
+                    }
+                }
                 if let Some(delta) = choice.get("delta") {
                     if let Some(reasoning) = delta
                         .get("reasoning_content")

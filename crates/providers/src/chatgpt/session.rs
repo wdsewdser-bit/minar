@@ -21,6 +21,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+fn quota_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis() as i64
+}
+
 pub struct ChatGptSession {
     current: Mutex<Option<Arc<AuthManager>>>,
     loaded: AtomicBool,
@@ -109,6 +114,7 @@ impl ChatGptSession {
         self.load().await?;
         let auth = self.auth()?;
         let token = auth.access_token(auth::unix_now()).await?;
+        let sampled_at = quota_now_ms();
         let response = native::client()
             .get(native::USAGE_URL)
             .bearer_auth(token)
@@ -131,7 +137,7 @@ impl ChatGptSession {
         self.quota
             .lock()
             .unwrap()
-            .observe_usage(&value, (auth::unix_now() * 1000) as i64);
+            .observe_usage(&value, sampled_at);
         Ok(())
     }
     pub fn thinking_capabilities(&self) -> Value {
@@ -386,7 +392,7 @@ impl ChatGptSession {
         .with_header_observer(Arc::new(move |headers| {
             let mut quota = quota.lock().unwrap();
             if epoch.load(Ordering::Acquire) == expected_epoch {
-                quota.observe(headers, (auth::unix_now() * 1000) as i64);
+                quota.observe(headers, quota_now_ms());
             }
         }));
         let mut provider = ChatGptProvider::with_transport(

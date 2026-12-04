@@ -65,8 +65,23 @@ impl QuotaSnapshot {
         let mut fresh = QuotaSnapshot::default();
         fresh.observe_usage_into(value, now);
         if !fresh.windows.is_empty() {
-            self.windows = fresh.windows;
-            self.observed_at_ms = fresh.observed_at_ms;
+            // An overlapping request may have sampled before the stream headers.
+            // Also reject a lower usage sample from HTTP's cached read for the same reset.
+            let mut newer_limits = std::collections::BTreeSet::new();
+            for old in &self.windows {
+                if old.observed_at_ms > now || (old.observed_at_ms == now && old.source == "chatgpt:response_headers") {
+                    newer_limits.insert(old.limit_id.clone());
+                }
+            }
+            self.windows.retain(|old| newer_limits.contains(&old.limit_id) ||
+                (old.source == "chatgpt:response_headers" && fresh.windows.iter().any(|new|
+                    old.limit_id == new.limit_id && old.window_kind == new.window_kind &&
+                    old.window_minutes == new.window_minutes && old.reset_at_ms.is_some() &&
+                    old.reset_at_ms == new.reset_at_ms && old.used_percent > new.used_percent)));
+            fresh.windows.retain(|new| !newer_limits.contains(&new.limit_id) &&
+                !self.windows.iter().any(|old| old.limit_id == new.limit_id && old.window_kind == new.window_kind));
+            self.windows.extend(fresh.windows);
+            self.observed_at_ms = self.windows.iter().map(|w| w.observed_at_ms).max();
         }
     }
     fn observe_usage_into(&mut self, value: &serde_json::Value, now: i64) {

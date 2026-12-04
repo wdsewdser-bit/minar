@@ -633,7 +633,7 @@ async fn real_serve_cli_roundtrip_and_demo() {
         let sid = f.session(&ws).await;
         let result = f.cli(
             &["run", "APPROVE_TEST", "--session", &sid],
-            &format!("{choice}\n"),
+            &if choice.is_empty() { String::new() } else { format!("/approve {choice}\n") },
         );
         println!(
             "$ harness run APPROVE_TEST --session <temporary>  # {choice:?}\n{}{}[exit {}]",
@@ -662,7 +662,7 @@ async fn real_serve_cli_roundtrip_and_demo() {
     let ws = f.dir.path().join("ws-no-stream");
     std::fs::create_dir(&ws).unwrap();
     let sid = f.session(&ws).await;
-    let result = f.cli(&["run", "APPROVE_TEST JSON_NO_STREAM", "--session", &sid, "--json", "--no-stream"], "once\n");
+    let result = f.cli(&["run", "APPROVE_TEST JSON_NO_STREAM", "--session", &sid, "--json", "--no-stream"], "/approve once\n");
     assert_eq!(result.0, 0, "{}", result.2);
     let events: Vec<Value> = result.1.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
     assert!(events.iter().all(|event| !matches!(event["method"].as_str(), Some("stream.snapshot" | "stream.delta"))));
@@ -797,4 +797,10 @@ async fn settings_help_version_and_chat_local_commands() {
     assert!(chat.1.contains("Chat commands:"), "chat stdout: {}", chat.1);
     assert!(chat.1.contains("Appearance & Language (appearance)"), "chat stdout: {}", chat.1);
     assert!(!chat.1.contains("hello from mock"), "local slash command must not hit model");
+
+    let sid = f.session(&ws).await;
+    let chat = f.cli(&["chat", "--session", &sid], "1\nreject\nonce\n/approve reject\n/exit\n");
+    assert_eq!(chat.0, 0, "{}", chat.2);
+    assert_eq!(chat.2.matches("No pending approval; answer ignored.").count(), 1);
+    assert_eq!(chat.1.matches("hello from mock").count(), 3, "{}", chat.1);
 }

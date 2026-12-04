@@ -196,16 +196,17 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
                     return Ok(0);
                 };
                 if line.trim()=="/exit" {return Ok(0);}
-                if let Some(approval)=view.approvals.front() {
-                    if let Some(choice)=decision(&line) {
+                if let Some(answer)=approval_command(&line) {
+                    if let (Some(approval), Some(choice))=(view.approvals.front(), answer) {
                         match reply(rpc,approval,choice).await {
                             Ok(_)=>{view.approvals.pop_front();if let Some(next)=view.approvals.front(){approval_prompt(next);}},
                             Err(error)=>eprintln!("Approval not accepted: {}",error),
                         }
-                    } else {eprintln!("Choose once / always / reject (1 / 2 / 3).");}
-                } else if decision(&line).is_some() {
-                    // Never turn a late approval response (already handled elsewhere) into a user turn.
-                    eprintln!("No pending approval; answer ignored.");
+                    } else if view.approvals.is_empty() {
+                        eprintln!("No pending approval; answer ignored.");
+                    } else {eprintln!("Use /approve once, /approve always or /approve reject.");}
+                } else if !view.approvals.is_empty() {
+                    eprintln!("Approval pending; use /approve once, /approve always or /approve reject.");
                 } else if let Some(cmd) = parse_local_command(&line) {
                     handle_local_command(rpc, cmd).await;
                     eprint!("> ");
@@ -248,7 +249,7 @@ async fn handle_local_command(rpc: &mut Rpc, cmd: LocalCommand<'_>) {
             println!("  /help                 Show this help");
             println!("  /settings [section]   Show read-only settings ({})", settings::SECTION_NAMES.join(", "));
             println!("  /exit                 Quit chat");
-            println!("  1 / 2 / 3             Approve once / always / reject when prompted");
+            println!("  /approve <choice>     Approve once / always / reject when prompted");
             println!("  Ctrl+C                Stop current turn; press again to exit");
         }
         LocalCommand::Settings(raw) => {

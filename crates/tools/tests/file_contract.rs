@@ -167,6 +167,32 @@ fn read_returns_blake3_digest_slice_and_outline() {
 }
 
 #[test]
+fn large_log_slice_and_explicit_grep_keep_digest_and_report_skips() {
+    let fx = TestFixture::new();
+    let mut log = b"needle\r\n".to_vec();
+    log.extend(b"x\n".repeat(1_100_000));
+    fx.seed_file("large.log", &log);
+    fx.seed_file("second.log", b"other\n");
+    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let slice = gw.read("large.log", ReadOptions {start: Some(1), end: Some(1), ..Default::default()}).unwrap();
+    assert_eq!(slice.content, "needle\r\n");
+    assert_eq!(slice.total_lines, 1_100_001);
+    assert_eq!(slice.blake3, compute_blake3(&log).0);
+    let eof = gw.read("second.log", ReadOptions {start: Some(999), ..Default::default()}).unwrap_err();
+    assert!(eof.to_string().contains("past EOF"));
+    let recursive = gw.grep("needle", GrepOptions::default()).unwrap();
+    assert!(recursive.matches.is_empty());
+    assert_eq!(recursive.skipped[0].path, "large.log");
+    let direct = gw.grep("needle", GrepOptions {path: Some("large.log".into()), context_lines: 1, ..Default::default()}).unwrap();
+    assert_eq!(direct.returned_count, 1);
+    assert_eq!(direct.matches[0].rev_short, slice.rev_short);
+    assert_eq!(direct.matches[0].after[0].text, "x");
+    assert!(direct.skipped.is_empty());
+    let glob = harness_tools::files::glob_workspace(&fx.workspace_root, "*.log", harness_tools::files::GlobOptions { max_files: Some(1), ..Default::default() }).unwrap();
+    assert_eq!(serde_json::to_value(glob).unwrap(), json!({"files":["large.log"],"returned_count":1,"truncated":true}));
+}
+
+#[test]
 fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
     let fx = TestFixture::new();
     fx.seed_file(
@@ -194,7 +220,7 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
         )
         .expect("grep workspace");
 
-    assert_eq!(res.total_matches, 2);
+    assert_eq!(res.returned_count, 2);
     assert!(!res.truncated);
     assert_eq!(res.matches[0].path, "src/lib.rs");
     assert_eq!(res.matches[0].line, 2);
@@ -213,7 +239,7 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
             },
         )
         .expect("grep truncated");
-    assert_eq!(truncated_res.total_matches, 1);
+    assert_eq!(truncated_res.returned_count, 1);
     assert!(truncated_res.truncated);
 }
 

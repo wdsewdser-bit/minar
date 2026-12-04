@@ -158,11 +158,12 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let total_matches = obj
-        .get("total_matches")
+        .get("returned_count")
+        .or_else(|| obj.get("total_matches"))
         .and_then(Value::as_u64)
         .unwrap_or(matches.len() as u64);
     let truncated = obj.get("truncated").and_then(Value::as_bool).unwrap_or(false);
-    let summary = if total_matches == 0 {
+    let mut summary = if total_matches == 0 {
         "未命中".to_owned()
     } else if truncated {
         format!("命中 {total_matches} 处（已截断）")
@@ -170,7 +171,16 @@ fn build_grep_display(obj: &serde_json::Map<String, Value>) -> ToolResultDisplay
         format!("命中 {total_matches} 处")
     };
 
-    let mut sections = Vec::with_capacity(matches.len());
+    let skipped = obj.get("skipped").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    if !skipped.is_empty() {
+        summary.push_str(&format!("（跳过 {} 个文件）", skipped.len()));
+    }
+    let mut sections = Vec::with_capacity(matches.len() + skipped.len());
+    for file in skipped {
+        let path = file["path"].as_str().unwrap_or("");
+        let reason = file["reason"].as_str().unwrap_or("");
+        sections.push(format!("跳过 {path}: {reason}"));
+    }
     for m in matches {
         let path = m.get("path").and_then(Value::as_str).unwrap_or("");
         let line = m.get("line").and_then(Value::as_u64);
@@ -359,7 +369,7 @@ mod tests {
                 "before": [{"line": 479, "text": "// comment"}],
                 "after": [{"line": 481, "text": "pub fn helper_481() {}"}]
             }],
-            "total_matches": 1,
+            "returned_count": 1,
             "truncated": false
         });
         let d = build_tool_display("grep", &val);

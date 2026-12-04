@@ -57,6 +57,43 @@ fn anode_default_example_matches_spec_and_validates() {
 }
 
 #[tokio::test]
+async fn timed_out_mcp_call_sends_cancellation_without_retry() {
+    use harness_tools::{mcp::{McpConfig, McpHost, McpServerConfig}, CancelToken};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("timeout.mjs");
+    let record = dir.path().join("calls.log");
+    std::fs::write(&script, r#"
+import readline from 'node:readline';
+import { appendFileSync } from 'node:fs';
+const log = line => appendFileSync(process.argv[2], line + '\n');
+const reply = (id,result) => console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+let current;
+for await (const line of readline.createInterface({input: process.stdin})) {
+  const {id,method,params} = JSON.parse(line);
+  if (method === 'initialize') reply(id,{protocolVersion:params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'fixture',version:'1'}});
+  if (method === 'tools/list') reply(id,{tools:[{name:'demo',inputSchema:{type:'object'}}]});
+  if (method === 'tools/call') { current = id; log('call'); }
+  if (method === 'notifications/cancelled') log(params.requestId === current && params.reason === 'timeout' ? 'cancelled' : 'invalid');
+}
+"#).unwrap();
+    let host = McpHost::new();
+    let cfg = McpServerConfig { enabled: true, command: "node".into(), args: vec![script.display().to_string(), record.display().to_string()], env: Default::default(), cwd: None, timeout_secs: 1, allowed_tools: vec![], blocked_tools: vec![] };
+    assert_eq!(host.apply_config_sync(McpConfig { servers: [("fixture".into(),cfg)].into() }).tools.len(), 1);
+    let err = host.call_tool("fixture", "demo", json!({}), None, CancelToken::new()).await.unwrap_err();
+    assert!(err.contains("outcome unknown, not retried"), "{err}");
+    let log = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        loop {
+            let log = std::fs::read_to_string(&record).unwrap_or_default();
+            if log.lines().count() >= 2 { break log; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(log, "call\ncancelled\n");
+    host.shutdown();
+}
+
+#[tokio::test]
 async fn e2e_fake_node_mcp_list_call_reconnect_and_byte_stability() {
     let dir = tempfile::tempdir().unwrap();
     let state_file = dir.path().join("state.json");
