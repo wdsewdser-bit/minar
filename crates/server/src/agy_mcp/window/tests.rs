@@ -252,6 +252,7 @@ async fn resumed_child_switches_before_its_first_request_only_past_the_force_lin
     let resume = json!({"op":"prepare_resume","native":"old"});
     // A session from before rollover existed has nothing recorded here: only the bridge's transcript reading.
     turn.rollover_budget = Some(4);
+    assert!(turn.bridge_options("http://localhost/mcp/tool", Some("old")).await.get("resume_input_tokens").is_none());
     assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "unknown size");
     let legacy = json!({"op":"prepare_resume","native":"older","tokens":95});
     assert_eq!(turn.control(&reg, legacy).await.unwrap_err(), "No session actor");
@@ -266,6 +267,8 @@ async fn resumed_child_switches_before_its_first_request_only_past_the_force_lin
     // No actor in this fixture: reaching the preview proves the switch was selected.
     assert_eq!(turn.control(&reg, resume.clone()).await.unwrap_err(), "No session actor");
     turn.observe(&json!({"native":"old","request":"small","tokens":50})).await.unwrap();
+    assert_eq!(turn.bridge_options("http://localhost/mcp/tool", Some("old")).await["resume_input_tokens"], 50);
+    assert!(turn.bridge_options("http://localhost/mcp/tool", Some("different")).await.get("resume_input_tokens").is_none());
     assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "observed window wins");
     turn.observe(&json!({"native":"old","request":"large","tokens":400})).await.unwrap();
     assert_eq!(turn.control(&reg, resume).await.unwrap_err(), "No session actor");

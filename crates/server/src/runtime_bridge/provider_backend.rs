@@ -715,7 +715,6 @@ impl ProviderRegistry {
                 if auto_handoff.is_some() && window.is_none() {
                     return Err(ProviderError::Protocol { message: "Automatic handoff requires an enabled Claude SDK window".into() });
                 }
-                let window_options = window.as_ref().map(|w| harness_providers::claude_bridge::ClaudeContextHandoff(w.bridge_options(&endpoint)));
                 if fork_catalog.is_none() {
                     harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 }
@@ -929,7 +928,11 @@ impl ProviderRegistry {
                             && claude.claude_session_id(&session_id).is_none()),
                 )?;
                 opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip);
-                opts.context_handoff = window_options;
+                if let Some(window) = &window {
+                    let live_native = claude.claude_session_id(&session_id);
+                    let native = (!reset && pending_rewind.is_none()).then(|| live_native.as_deref().or(resume_ref.as_deref())).flatten();
+                    opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(window.bridge_options(&mcp_env.endpoint, native).await));
+                }
                 opts.input_boundary_endpoint = input_boundary_endpoint;
                 if !reset {
                     if let Some((anchor, delta)) = pending_rewind {

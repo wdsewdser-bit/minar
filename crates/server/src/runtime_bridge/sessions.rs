@@ -819,90 +819,105 @@ impl RuntimeService {
     }
 }
 
-/// 一个会话里和子代理有关的事件，按 seq 排。两支分开写，各自走 (stream_id,type,seq) 索引；
-/// 写成一个 OR 条件时会把整条流逐行读一遍，而界面每 5 秒取一次。
-/// Subagent events of one session in seq order. Two branches, each on the (stream_id,type,seq)
-/// index; a single OR condition reads every row of the stream, and the UI asks every 5 seconds.
+/// Parent events are applied only once per stream. Never transfer old tool output bodies to the projection.
 pub(super) const SUBAGENT_EVENTS_SQL: &str = "SELECT type, payload_json, at_ms FROM (
      SELECT type, payload_json, at_ms, seq FROM event
-     WHERE stream_id = ?1 AND type IN ('subagent.started','subagent.completed','subagent.failed')
+     WHERE stream_id = ?1 AND seq > ?2 AND seq <= ?3 AND type IN ('subagent.started','subagent.completed','subagent.failed')
      UNION ALL
-     SELECT type, payload_json, at_ms, seq FROM event
-     WHERE stream_id = ?1 AND type = 'tool.state' AND json_extract(payload_json,'$.name') = 'subagent')
+     SELECT type, json_remove(payload_json,'$.output','$.summary','$.arguments','$.images','$.report_handle'), at_ms, seq FROM event
+     WHERE stream_id = ?1 AND seq > ?2 AND seq <= ?3 AND type = 'tool.state' AND json_extract(payload_json,'$.name') = 'subagent')
      ORDER BY seq ASC";
+
+#[derive(Default)]
+pub(super) struct SubagentEventProjection {
+    seq: i64,
+    by_child: HashMap<String, Value>,
+    by_call: HashMap<String, Value>,
+    reports: HashMap<String, (i64, Value)>,
+}
+
+impl SubagentEventProjection {
+    fn apply(&mut self, etype: &str, raw: &str, at_ms: i64) {
+        let Ok(mut payload) = serde_json::from_str::<Value>(raw) else { return };
+        if let Some(brief) = payload["brief"].as_str() {
+            payload["brief"] = json!(brief.chars().take(240).collect::<String>());
+        }
+        if payload.get("at_ms").is_none() {
+            payload["at_ms"] = json!(at_ms);
+        }
+        if etype == "subagent.completed" {
+            payload["state"] = json!("completed");
+            payload["finished_at_ms"] = json!(at_ms);
+        } else if etype == "subagent.failed" {
+            if payload["state"].is_null() { payload["state"] = json!("failed"); }
+            payload["finished_at_ms"] = json!(at_ms);
+        } else if etype == "subagent.started" {
+            payload["started_at_ms"] = json!(at_ms);
+        } else if etype == "tool.state" && payload["state"] != "running" {
+            payload["finished_at_ms"] = json!(at_ms);
+        }
+        let child_key = payload["child_id"].as_str().map(str::to_owned);
+        let call_key = payload["call_id"].as_str().map(str::to_owned);
+        if let Some(cid) = child_key {
+            let entry = self.by_child.entry(cid).or_insert_with(|| json!({}));
+            if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
+                if etype == "subagent.started" || (etype == "tool.state" && payload["state"] == "running") {
+                    for k in ["state", "status", "finished_at_ms", "duration_ms", "error", "failure_reason", "timed_out", "partial"] {
+                        dst.remove(k);
+                    }
+                }
+                for (k, v) in src {
+                    if !v.is_null() {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        } else if let Some(call) = call_key {
+            let entry = self.by_call.entry(call).or_insert_with(|| json!({}));
+            if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
+                for (k, v) in src {
+                    if !v.is_null() {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// One session-scoped projection for both the UI and the parent tool.
 /// The UI keeps its paged session rows; the tool also sees pre-upgrade event-only children.
 pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>, session_id: &str, limit: Option<i64>) -> Result<Vec<Value>> {
+    let mut uncached = HashMap::new();
+    let mut guard = registry.map(|r| r.subagent_projections.lock().expect("subagent projections"));
+    let projections = guard.as_deref_mut().unwrap_or(&mut uncached);
+    if projections.len() >= 32 && !projections.contains_key(session_id) { projections.clear(); }
+    let projection = projections.entry(session_id.to_owned()).or_default();
     let items = store.read_with(|c| {
-            let parent_exists: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
-                [&session_id],
-                |r| r.get(0),
+            let mut parent = c.prepare_cached(
+                "SELECT st.last_seq FROM session s JOIN stream st ON st.id=s.id WHERE s.id=?1 AND s.state<>'deleted'",
             )?;
-            if !parent_exists {
-                return Err(harness_store::StoreError::NotFound {
-                    entity: "session",
-                    id: session_id.to_owned(),
-                });
-            }
-
-            let mut ev_q = c.prepare(SUBAGENT_EVENTS_SQL)?;
-            let mut by_child: HashMap<String, Value> = HashMap::new();
-            let mut by_call: HashMap<String, Value> = HashMap::new();
-            let mut ev_rows = ev_q.query([&session_id])?;
-            while let Some(row) = ev_rows.next()? {
-                let etype: String = row.get(0)?;
-                let raw: String = row.get(1)?;
-                let at_ms: i64 = row.get(2)?;
-                let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else { continue };
-                if payload.get("at_ms").is_none() {
-                    payload["at_ms"] = json!(at_ms);
+            let mut rows = parent.query([session_id])?;
+            let row = rows.next()?.ok_or_else(|| harness_store::StoreError::NotFound {
+                entity: "session", id: session_id.to_owned(),
+            })?;
+            let seq: i64 = row.get(0)?;
+            if seq < projection.seq { *projection = SubagentEventProjection::default(); }
+            if seq > projection.seq {
+                let mut q = c.prepare_cached(SUBAGENT_EVENTS_SQL)?;
+                let mut events = q.query((session_id, projection.seq, seq))?;
+                while let Some(row) = events.next()? {
+                    projection.apply(&row.get::<_, String>(0)?, &row.get::<_, String>(1)?, row.get(2)?);
                 }
-                if etype == "subagent.completed" {
-                    payload["state"] = json!("completed");
-                    payload["finished_at_ms"] = json!(at_ms);
-                } else if etype == "subagent.failed" {
-                    if payload["state"].is_null() { payload["state"] = json!("failed"); }
-                    payload["finished_at_ms"] = json!(at_ms);
-                } else if etype == "subagent.started" {
-                    payload["started_at_ms"] = json!(at_ms);
-                } else if etype == "tool.state" && payload["state"] != "running" {
-                    payload["finished_at_ms"] = json!(at_ms);
-                }
-                let child_key = payload["child_id"].as_str().map(str::to_owned);
-                let call_key = payload["call_id"].as_str().map(str::to_owned);
-                if let Some(cid) = child_key {
-                    let entry = by_child.entry(cid).or_insert_with(|| json!({}));
-                    if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
-                        if etype == "subagent.started" || (etype == "tool.state" && payload["state"] == "running") {
-                            for k in ["state", "status", "finished_at_ms", "duration_ms", "error", "failure_reason", "timed_out", "partial"] {
-                                dst.remove(k);
-                            }
-                        }
-                        for (k, v) in src {
-                            if !v.is_null() {
-                                dst.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                } else if let Some(call) = call_key {
-                    let entry = by_call.entry(call).or_insert_with(|| json!({}));
-                    if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
-                        for (k, v) in src {
-                            if !v.is_null() {
-                                dst.insert(k.clone(), v.clone());
-                            }
-                        }
-                    }
-                }
+                projection.seq = seq;
             }
 
             let mut q = c.prepare(
-                "SELECT s.id, s.baseline_tier, s.backend_id, s.model_id, s.current_thinking,
+                "SELECT s.id, COALESCE(r.tier, s.active_tier), s.backend_id, s.model_id, s.current_thinking,
                         s.settings_json, s.state, s.created_at_ms, s.updated_at_ms,
                         r.state, r.started_at_ms, r.ended_at_ms,
-                        (SELECT at_ms FROM event WHERE stream_id=s.id ORDER BY seq DESC LIMIT 1)
+                        (SELECT at_ms FROM event WHERE stream_id=s.id ORDER BY seq DESC LIMIT 1),
+                        COALESCE((SELECT last_seq FROM stream WHERE id=s.id), 0)
                  FROM session s
                  LEFT JOIN run r ON r.rowid = (
                      SELECT r2.rowid FROM run r2
@@ -932,9 +947,9 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
 
                 let settings: Value = serde_json::from_str(&settings_raw).unwrap_or_else(|_| json!({}));
                 let call_id = settings.get("call_id").and_then(Value::as_str).map(str::to_owned);
-                let mut ev = by_child.remove(&child_id).unwrap_or_else(|| json!({}));
+                let mut ev = projection.by_child.get(&child_id).cloned().unwrap_or_else(|| json!({}));
                 if let Some(call) = call_id.as_deref() {
-                    if let Some(call_ev) = by_call.get(call).and_then(Value::as_object) {
+                    if let Some(call_ev) = projection.by_call.get(call).and_then(Value::as_object) {
                         if let Some(dst) = ev.as_object_mut() {
                             for (k, v) in call_ev {
                                 dst.entry(k.clone()).or_insert_with(|| v.clone());
@@ -1003,28 +1018,34 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                 let status = subagent_status(&ev, state, is_active);
                 let last_activity_at_ms = [Some(updated_at_ms), child_activity_at, ev["at_ms"].as_i64(), run_ended_at]
                     .into_iter().flatten().max().unwrap_or(updated_at_ms);
-                // 子代理最近一条成功汇报（文字与附图）/ The child's latest completed report, text and images.
-                let mut latest_report = Value::Null;
-                {
-                    let mut rq = c.prepare_cached(
-                        "SELECT payload_json, at_ms FROM event
-                         WHERE stream_id = ?1 AND type = 'tool.state'
-                           AND json_extract(payload_json,'$.name') = 'report'
-                           AND json_extract(payload_json,'$.state') = 'completed'
-                         ORDER BY seq DESC LIMIT 1",
-                    )?;
-                    let mut rr = rq.query([&child_id])?;
-                    if let Some(row) = rr.next()? {
-                        let raw: String = row.get(0)?;
-                        let at: i64 = row.get(1)?;
-                        if let Ok(p) = serde_json::from_str::<Value>(&raw) {
-                            if let Some(text) = p["arguments"]["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
-                                let images = p.get("images").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([]));
-                                latest_report = json!({ "text": text, "images": images, "at_ms": at });
-                            }
+                // Parent tool only consumes status; the UI also shows the latest explicit report.
+                let latest_report = if limit.is_some() {
+                    let seq: i64 = r.get(13)?;
+                    if projection.reports.len() >= 500 && !projection.reports.contains_key(&child_id) { projection.reports.clear(); }
+                    let (last_seq, last_report) = projection.reports.entry(child_id.to_owned()).or_default();
+                    if seq < *last_seq { (*last_seq, *last_report) = (0, Value::Null); }
+                    if seq > *last_seq {
+                        let mut q = c.prepare_cached(
+                            "SELECT json_extract(payload_json,'$.arguments.text'), json_extract(payload_json,'$.images'), at_ms FROM event
+                             WHERE stream_id=?1 AND type='tool.state' AND seq>?2 AND seq<=?3
+                               AND json_extract(payload_json,'$.name')='report'
+                               AND json_extract(payload_json,'$.state')='completed'
+                             ORDER BY seq DESC LIMIT 1",
+                        )?;
+                        let mut rows = q.query((&child_id, *last_seq, seq))?;
+                        if let Some(row) = rows.next()? {
+                            let text: Option<String> = row.get(0)?;
+                            let images: Option<String> = row.get(1)?;
+                            let at_ms: i64 = row.get(2)?;
+                            let images: Vec<Value> = images.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+                            *last_report = text.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                                .map(|text| json!({"text":text,"images":images,"at_ms":at_ms}))
+                                .unwrap_or(Value::Null);
                         }
+                        *last_seq = seq;
                     }
-                }
+                    last_report.clone()
+                } else { Value::Null };
                 out.push(json!({
                     "child_id": child_id,
                     "latest_report": latest_report,
@@ -1060,14 +1081,14 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
             if limit.is_none() {
                 // Do not resurrect a deleted durable child or show a rejected dispatch as a child.
                 let mut exists = c.prepare("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)")?;
-                let mut legacy: Vec<_> = by_child.into_iter().filter(|(_, ev)|
+                let mut legacy: Vec<_> = projection.by_child.iter().filter(|(_, ev)|
                     ev["started_at_ms"].is_number() && ev["child_session"] != true).collect();
                 legacy.sort_by(|(a_id, a), (b_id, b)| b["at_ms"].as_i64().cmp(&a["at_ms"].as_i64()).then(a_id.cmp(b_id)));
                 for (child_id, ev) in legacy {
-                    if exists.query_row([&child_id], |row| row.get::<_, bool>(0))? { continue; }
+                    if exists.query_row([child_id], |row| row.get::<_, bool>(0))? { continue; }
                     let status = subagent_status(&ev, ev["state"].as_str().unwrap_or("interrupted"), false);
                     out.push(json!({
-                        "name": legacy_child_name(&child_id), "child_id": child_id, "status": status,
+                        "name": legacy_child_name(child_id), "child_id": child_id, "status": status,
                         "task_summary": subagent::task_summary(ev["brief"].as_str().unwrap_or("")),
                         "last_activity_at_ms": ev["at_ms"], "failure_reason": listed_failure(&ev, status), "resumable": true,
                     }));
@@ -1265,7 +1286,8 @@ pub(in crate::runtime_bridge) fn lookup_resumable_child(
                     )));
                 }
                 let settings: Value = serde_json::from_str(&settings_raw).unwrap_or_else(|_| json!({}));
-                let tier: Tier = serde_json::from_value(json!(tier_s)).unwrap_or(Tier::Med);
+                let tier: Tier = serde_json::from_value(settings["tier"].clone())
+                    .or_else(|_| serde_json::from_value(json!(tier_s))).unwrap_or(Tier::Med);
                 let thinking: ThinkingLevel =
                     serde_json::from_value(json!(thinking_s)).unwrap_or(ThinkingLevel::Medium);
                 let readonly = settings
@@ -1535,11 +1557,11 @@ pub(crate) fn build_child_history_fallback_summary(
             let dropped: Option<i64> = if recent.len() > FALLBACK_RECENT_EVENTS { recent.pop().map(|r| r.0) } else { None };
             recent.reverse();
             let oldest = recent.first().map(|r| r.0);
+            let lead_seq = first.as_ref().map(|l| l.0);
             let lead = first.filter(|f| oldest.is_none_or(|seq| f.0 < seq));
             gap_after_first = dropped.is_some_and(|seq| lead.as_ref().is_none_or(|l| l.0 != seq));
             // 首条是派给子代理的任务，实际常有几千字，给它预算的一半；其余消息仍按 1000 字截。
             // The first message is the brief, often several thousand characters: it may take half the budget; later messages keep the 1000 cap.
-            let lead_seq = lead.as_ref().map(|l| l.0);
             for (seq, etype, raw) in lead.into_iter().chain(recent) {
                 let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
                 match etype.as_str() {
@@ -1548,7 +1570,7 @@ pub(crate) fn build_child_history_fallback_summary(
                         let text = finalized_text(store, &v);
                         let cap = if lead_seq == Some(seq) { FALLBACK_SUMMARY_CHARS / 2 } else { 1000 };
                         if !text.trim().is_empty() {
-                            parts.push(format!("[{role}] {}", text.chars().take(cap).collect::<String>()));
+                            parts.push(format!("[{role}] {}", fallback_excerpt(&text, cap)));
                         }
                     }
                     "tool.state" if v["state"] != "running" => {
@@ -1595,6 +1617,19 @@ const FALLBACK_SUMMARY_CHARS: usize = 8000;
 const FALLBACK_RECENT_EVENTS: usize = 48;
 const FALLBACK_GAP_MARKER: &str = "[… earlier entries omitted …]";
 
+fn fallback_excerpt(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_owned();
+    }
+    let marker = " [… omitted …] ";
+    let keep = cap - marker.chars().count();
+    let mut excerpt: String = text.chars().take(keep / 2).collect();
+    excerpt.push_str(marker);
+    let tail = text.char_indices().rev().nth(keep - keep / 2 - 1).unwrap().0;
+    excerpt.push_str(&text[tail..]);
+    excerpt
+}
+
 /// 超出预算时保留首条（原任务）并从最新的往回装，中间标出省略：重开的子代理最需要知道任务是什么、上次停在哪。
 /// Over budget, keep the first entry (the original task) and fill backwards from the newest, marking the cut:
 /// a resumed subagent most needs the task and where the last attempt stopped.
@@ -1607,7 +1642,7 @@ fn fit_fallback_summary(parts: &[String], gap_after_first: bool, budget: usize) 
     let (head, tail, cut) = if total <= budget {
         (first.clone(), rest.iter().collect::<Vec<_>>(), gap_after_first)
     } else {
-        let head: String = first.chars().take(budget / 2).collect();
+        let head = fallback_excerpt(first, budget / 2);
         let mut used = chars(&head) + marker;
         let mut tail = Vec::new();
         for part in rest.iter().rev() {

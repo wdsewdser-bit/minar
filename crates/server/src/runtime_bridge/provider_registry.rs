@@ -45,6 +45,7 @@ impl ProviderRegistry {
             config_model_overrides: Mutex::new(BTreeMap::new()),
             prefetch_controls: Default::default(),
             subagent_runs: Default::default(),
+            subagent_projections: Default::default(),
             pending_submissions: Default::default(),
             clock: Arc::new(harness_types::SystemClock),
         }

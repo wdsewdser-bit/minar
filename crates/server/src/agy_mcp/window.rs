@@ -408,9 +408,26 @@ impl WindowTurn {
                 old["evidence"].as_array().is_some_and(|all| all.iter().any(|v| v.as_u64() == Some(*seq))))))
     }
 
-    pub(crate) fn bridge_options(&self, endpoint: &str) -> Value {
-        json!({"catalog_id":self.catalog,"endpoint":endpoint.replace("/mcp/tool","/mcp/window"),"nonce":self.nonce,
-            "after_turn":self.after_turn.is_some(),"on_resume":self.rollover_budget.is_some()})
+    pub(crate) async fn bridge_options(&self, endpoint: &str, native: Option<&str>) -> Value {
+        let mut options = json!({"catalog_id":self.catalog,"endpoint":endpoint.replace("/mcp/tool","/mcp/window"),"nonce":self.nonce,
+            "after_turn":self.after_turn.is_some(),"on_resume":self.rollover_budget.is_some()});
+        if let Some(native) = native.filter(|_| self.rollover_budget.is_some()) {
+            if let Some(tokens) = self.resume_input_tokens(&self.state.lock().await.window, native).ok().flatten() {
+                options["resume_input_tokens"] = json!(tokens);
+            }
+        }
+        options
+    }
+
+    fn resume_input_tokens(&self, window: &Window, native: &str) -> Result<Option<u64>, String> {
+        let tokens = if window.native == native && window.tokens > 0 {
+            window.tokens
+        } else if window.native.is_empty() {
+            self.last_context_tokens()?
+        } else {
+            0
+        };
+        Ok((tokens > 0 && tokens <= (1u64 << 53) - 1).then_some(tokens))
     }
 
     pub(crate) async fn plan_auto_handoff(
@@ -869,10 +886,8 @@ impl WindowTurn {
             if self.rollover_budget.is_none_or(|limit| state.rollovers >= limit) || state.pending.is_some() {
                 return Ok(json!({"switch":false}));
             }
-            let tokens = if state.window.native == old { state.window.tokens } else {
-                // Windows that predate the controller only exist in the native transcript the bridge reads.
-                match self.last_context_tokens()? { 0 => args["tokens"].as_u64().unwrap_or(0), recorded => recorded }
-            };
+            let recorded = if state.window.native == old { state.window.tokens } else { self.last_context_tokens()? };
+            let tokens = if recorded > 0 { recorded } else { args["tokens"].as_u64().unwrap_or(0) };
             if self.level(tokens) < 3 {
                 return Ok(json!({"switch":false}));
             }
@@ -1205,13 +1220,15 @@ fn snippets(workspace: &std::path::Path, entries: &[Value]) -> String {
                 if !target.starts_with(workspace) || !target.is_file() {
                     return None;
                 }
+                const MAX_ANCHOR_FILE_BYTES: u64 = 512 * 1024;
+                let file = std::fs::File::open(target).ok()?;
+                // Skip large files without a body read; keep the hard cap if the file grows after stat.
+                if file.metadata().ok()?.len() > MAX_ANCHOR_FILE_BYTES { return None; }
                 let mut bytes = Vec::new();
-                std::fs::File::open(target)
-                    .ok()?
-                    .take(512 * 1024 + 1)
+                file.take(MAX_ANCHOR_FILE_BYTES + 1)
                     .read_to_end(&mut bytes)
                     .ok()?;
-                if bytes.len() > 512 * 1024 {
+                if bytes.len() as u64 > MAX_ANCHOR_FILE_BYTES {
                     return None;
                 }
                 let content = String::from_utf8(bytes).ok()?;

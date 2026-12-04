@@ -247,18 +247,6 @@ impl Report {
 }
 
 impl SessionToolRunner {
-    pub(super) fn api_child_timeout_ms(&self, requested: Option<u64>) -> u64 {
-        #[cfg(test)]
-        if let Some(value) = *self
-            .subagent_timeout_override_ms
-            .lock()
-            .expect("subagent timeout")
-        {
-            return value.clamp(100, 3_600_000);
-        }
-        requested.unwrap_or(600_000).clamp(100, 3_600_000)
-    }
-
     pub(super) async fn run_api_child(&self, mut dispatch: Dispatch<'_>) -> Report {
         let max_rollovers = match dispatch.max_rollovers.filter(|v| !v.is_null()) {
             None => crate::agy_mcp::DEFAULT_SUBAGENT_MAX_ROLLOVERS,
@@ -511,7 +499,7 @@ impl SessionToolRunner {
             Err(error) => return Report::error(error),
         };
         let run_id = RunId::new(format!("{child_id}-run-{initial_run_seq}"));
-        let idle = execution.activity.wait_idle_timeout(dispatch.timeout);
+        let idle = super::subagent_timeout(&execution.activity, dispatch.timeout, dispatch.automatic);
         tokio::pin!(idle);
         let mut timed_out = false;
         let mut stopped = None;
@@ -585,7 +573,7 @@ impl SessionToolRunner {
         );
         let clean =
             |text: &str| extract_notes_with_seqs(text, &features, &BTreeSet::new()).cleaned_text;
-        let report = clean(&partial.current_text);
+        let report = clean(&outcome.final_assistant_text);
         let error = stopped
             .map(str::to_owned)
             .or_else(|| finalized.err().map(|e| e.to_string()))

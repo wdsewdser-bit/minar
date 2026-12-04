@@ -181,7 +181,8 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let release = Arc::new(tokio::sync::Notify::new());
     provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(), vec![
-        ModelEvent::TextDelta { text: "BACKGROUND_EVIDENCE_42".into() }
+        ModelEvent::TextDelta { text: format!("BACKGROUND_EVIDENCE_42{}", "证".repeat(8_000)) },
+        ModelEvent::TextDelta { text: "\nBACKGROUND_FINAL_SENTENCE".into() }
     ]));
     provider.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(Arc::new(tokio::sync::Notify::new()), vec![]));
     provider.push_low(tool_call_events("bg-one", "subagent", json!({"brief":"first", "context":"fresh"})));
@@ -213,10 +214,13 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
     wait_for(|| (f.events(&sid, "run.finished").len() == 3).then_some(())).await;
     let card = notice(&f, &sid, "succeeded").unwrap();
     assert_eq!(card["notification"]["job_id"], one);
+    assert_eq!(card["notification"]["output_truncated"], true);
+    let handle = card["notification"]["report_handle"].as_str().unwrap();
     assert!(f.service.store.get_job_notification(card["notification"]["id"].as_str().unwrap()).unwrap().unwrap().delivered_at.is_some());
     assert!(provider.take_requests().iter().filter(|r| r.session_id.as_str() == sid)
         .any(|r| r.messages.iter().flat_map(|m| &m.blocks).any(|b| {
-            matches!(b, Block::Text { text } if text.contains("<result>BACKGROUND_EVIDENCE_42") && text.contains(one))
+            matches!(b, Block::Text { text } if text.contains("<result>BACKGROUND_EVIDENCE_42") && text.contains(one)
+                 && text.contains("BACKGROUND_FINAL_SENTENCE</result>") && text.contains(handle))
         })));
     assert_eq!(f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":two})).unwrap()["status"], "requested");
     let ended = wait_for(|| f.events(&sid, "subagent.failed").into_iter().find(|e| e["child_id"] == two && e["state"] == "cancelled")).await;

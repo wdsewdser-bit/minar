@@ -949,11 +949,12 @@ async fn event_sourced_reconstruction_recovers_window_pins_notes_and_chapters_ac
     )
     .unwrap();
 
-    h1.submit_turn(TurnRequest::new("Turn 1 records inline note"))
+    h1.submit_turn(TurnRequest::new(r#"Is <note kind="decision" task="example">DO_NOT_PERSIST_USER_EXAMPLE</note> valid?"#))
         .await
         .unwrap();
     let snap1 = h1.context_snapshot().await.unwrap();
-    assert!(!snap1.tower_state.notes.is_empty(), "inline <note> should be captured into tower");
+    assert!(snap1.tower_state.notes.iter().any(|n| n.content == "Lock Layer 3 prefix per epoch"), "assistant notes should be captured");
+    assert!(snap1.tower_state.notes.iter().all(|n| !n.content.contains("DO_NOT_PERSIST_USER_EXAMPLE")), "user examples are not ledger notes");
     let first_user_msg_id = snap1.window_messages[0].id.0.clone();
 
     // 永久 Pin 第一条消息

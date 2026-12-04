@@ -1953,6 +1953,11 @@ export function App() {
                 loadDecision={async () => { const s = await client.call<DecisionSettings>("decision.get", {}); setAutoConfig(s); return s; }}
                 saveDecision={async (config, api_key) => { const s = await client.call<DecisionSettings>("decision.set", { config, api_key }); setAutoConfig(s); return s; }}
                 workspaceId={activeSession()?.workspaceId}
+                loadProjectTiers={ready() ? async (workspaceId) => {
+                  const { project_tiers } = await client.call<{ project_tiers?: TierBindingInfo[] }>("tier.list", { workspace_id: workspaceId });
+                  if (!project_tiers) throw new Error("project tiers unavailable");
+                  return project_tiers;
+                } : undefined}
                 onSaveTier={async (scope, binding, workspaceId) => { await client.mutate("tier.set", buildTierSetParams(scope, binding, workspaceId)); if (scope === "machine") dispatch({ type: "tiers.updated", tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)) }); }}
                 onSaveFeatures={async (req, next) => {
                   if (req.kind === "preset") await client.mutate("features.set", { scope: "machine", preset: req.preset }, { dedupeKey: `features.set:preset:${req.preset}` });

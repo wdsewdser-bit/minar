@@ -823,14 +823,15 @@ async fn subagent_event_query_uses_the_type_index() {
     let plan = f.service.store.read_with(|c| {
         let mut steps = Vec::<String>::new();
         let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {}", super::sessions::SUBAGENT_EVENTS_SQL))?;
-        let mut rows = q.query(["s"])?;
+        let mut rows = q.query(("s", 100, 105))?;
         while let Some(r) = rows.next()? { steps.push(r.get(3)?); }
         Ok(steps)
     }).unwrap();
     let event_steps: Vec<&String> = plan.iter().filter(|step| step.contains(" event")).collect();
     assert_eq!(event_steps.len(), 2, "{plan:#?}");
     for step in event_steps {
-        assert!(step.starts_with("SEARCH event USING INDEX event_stream_type_seq (stream_id=? AND type=?"), "{plan:#?}");
+        assert!(step.starts_with("SEARCH event USING INDEX event_stream_type_seq (stream_id=? AND type=?")
+            && step.contains("seq>? AND seq<?"), "{plan:#?}");
     }
 }
 

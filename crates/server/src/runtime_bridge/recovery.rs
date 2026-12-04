@@ -10,30 +10,40 @@ use super::*;
 // the forms that go through event_stream_type_seq. Written as `?1 IS NULL OR stream_id=?1` the
 // planner cannot use the index and scans the whole event table (3-4 s on the live database).
 // recovery_tests::session_recovery_statements_use_the_stream_index guards the plans.
-const ALL_OPEN_PERMISSIONS_SQL: &str = "SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
-    WHERE e.type='permission.requested' AND ?1 IS NULL
-    AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='permission.resolved'
-      AND json_extract(r.payload_json,'$.permission_id')=json_extract(e.payload_json,'$.permission_id'))";
-pub(super) const SESSION_OPEN_PERMISSIONS_SQL: &str = "SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
+// Extract terminal IDs once rather than parsing the same events for every start.
+// The global queries walk stream IDs and seek by type instead of reading unrelated event bodies.
+pub(super) const ALL_OPEN_PERMISSIONS_SQL: &str = "WITH terminal AS MATERIALIZED (
+    SELECT DISTINCT r.stream_id, json_extract(r.payload_json,'$.permission_id') AS id
+    FROM stream s CROSS JOIN event r INDEXED BY event_stream_type_seq
+    WHERE r.stream_id=s.id AND r.type='permission.resolved'
+) SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id
+    FROM stream s CROSS JOIN event e INDEXED BY event_stream_type_seq
+    LEFT JOIN terminal t ON t.stream_id=e.stream_id AND t.id=json_extract(e.payload_json,'$.permission_id')
+    WHERE e.stream_id=s.id AND e.type='permission.requested' AND ?1 IS NULL AND t.id IS NULL";
+pub(super) const SESSION_OPEN_PERMISSIONS_SQL: &str = "WITH terminal AS MATERIALIZED (
+    SELECT json_extract(r.payload_json,'$.permission_id') AS id FROM event r WHERE r.stream_id=?1 AND r.type='permission.resolved'
+) SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
     WHERE e.stream_id=?1 AND e.type='permission.requested' AND json_extract(e.payload_json,'$.background_child_id') IS NULL
-    AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='permission.resolved'
-      AND json_extract(r.payload_json,'$.permission_id')=json_extract(e.payload_json,'$.permission_id'))";
+      AND (json_extract(e.payload_json,'$.permission_id') IS NULL OR json_extract(e.payload_json,'$.permission_id') NOT IN (SELECT id FROM terminal WHERE id IS NOT NULL))";
 const ALL_OPEN_RUNS_SQL: &str = "SELECT stream_id,run_id FROM event e WHERE type='run.started' AND run_id IS NOT NULL AND ?1 IS NULL
     AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='run.finished' AND r.run_id=e.run_id)
     UNION SELECT session_id,id FROM run WHERE state IN ('starting','running','gated','stopping')";
 pub(super) const SESSION_OPEN_RUNS_SQL: &str = "SELECT stream_id,run_id FROM event e WHERE stream_id=?1 AND type='run.started' AND run_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='run.finished' AND r.run_id=e.run_id)
     UNION SELECT session_id,id FROM run WHERE state IN ('starting','running','gated','stopping') AND session_id=?1";
-const ALL_OPEN_INPUTS_SQL: &str = "SELECT e.stream_id,e.run_id,e.event_id,e.payload_json FROM event e
-    WHERE e.type='input.dispatching' AND ?1 IS NULL
-      AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id
-      AND r.type IN ('input.delivered','input.uncertain')
-      AND json_extract(r.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))";
-pub(super) const SESSION_OPEN_INPUTS_SQL: &str = "SELECT e.stream_id,e.run_id,e.event_id,e.payload_json FROM event e
+pub(super) const ALL_OPEN_INPUTS_SQL: &str = "WITH terminal AS MATERIALIZED (
+    SELECT DISTINCT r.stream_id, json_extract(r.payload_json,'$.input_id') AS id
+    FROM stream s CROSS JOIN event r INDEXED BY event_stream_type_seq
+    WHERE r.stream_id=s.id AND r.type IN ('input.delivered','input.uncertain')
+) SELECT e.stream_id,e.run_id,e.event_id,e.payload_json
+    FROM stream s CROSS JOIN event e INDEXED BY event_stream_type_seq
+    LEFT JOIN terminal t ON t.stream_id=e.stream_id AND t.id=json_extract(e.payload_json,'$.input_id')
+    WHERE e.stream_id=s.id AND e.type='input.dispatching' AND ?1 IS NULL AND t.id IS NULL";
+pub(super) const SESSION_OPEN_INPUTS_SQL: &str = "WITH terminal AS MATERIALIZED (
+    SELECT json_extract(r.payload_json,'$.input_id') AS id FROM event r WHERE r.stream_id=?1 AND r.type IN ('input.delivered','input.uncertain')
+) SELECT e.stream_id,e.run_id,e.event_id,e.payload_json FROM event e
     WHERE e.stream_id=?1 AND e.type='input.dispatching'
-      AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id
-      AND r.type IN ('input.delivered','input.uncertain')
-      AND json_extract(r.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))";
+      AND (json_extract(e.payload_json,'$.input_id') IS NULL OR json_extract(e.payload_json,'$.input_id') NOT IN (SELECT id FROM terminal WHERE id IS NOT NULL))";
 
 impl RuntimeService {
     pub(super) fn resume_cache_keepers(&self) -> Result<()> {

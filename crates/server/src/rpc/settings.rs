@@ -32,8 +32,11 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         TierList,
         Read,
-        handler!(|server, _, _, _| match &server.runtime {
-            Some(rt) => rt.tier_list(),
+        handler!(|server, _, _, params| match &server.runtime {
+            Some(rt) => match params.get("workspace_id").filter(|v| !v.is_null()) {
+                None => rt.tier_list(),
+                Some(v) => rt.tier_list_for_workspace(Some(v.as_str().filter(|id| !id.is_empty()).ok_or_else(Error::invalid)?)),
+            },
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
     ),

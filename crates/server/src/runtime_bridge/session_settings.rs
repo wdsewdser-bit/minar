@@ -130,29 +130,9 @@ impl RuntimeService {
 
         let mut map: BTreeMap<Tier, TierBindingInfo> =
             base_bindings.into_iter().map(|b| (b.tier, b)).collect();
-        for (tier_s, p_prov, p_mod, p_th, f_prov, f_mod, f_th) in rows {
-            let primary = TierBindingTarget {
-                provider_id: ProviderId::new(p_prov),
-                model_id: p_mod,
-                default_thinking: parse_thinking(&p_th)?,
-            };
-            let fallback = match (f_prov, f_mod, f_th) {
-                (Some(fp), Some(fm), Some(ft)) => Some(TierBindingTarget {
-                    provider_id: ProviderId::new(fp),
-                    model_id: fm,
-                    default_thinking: parse_thinking(&ft)?,
-                }),
-                _ => None,
-            };
-            let tier = parse_tier(&tier_s)?;
-            map.insert(
-                tier,
-                TierBindingInfo {
-                    tier,
-                    primary,
-                    fallback,
-                },
-            );
+        for row in rows {
+            let binding = Self::decode_tier_binding(row)?;
+            map.insert(binding.tier, binding);
         }
         Ok(TierRouterConfig {
             session_id: SessionId::new(session_id),
@@ -217,10 +197,44 @@ impl RuntimeService {
         parse_session_selector(&settings, tier)
     }
 
+    fn decode_tier_binding(row: (String, String, String, String, Option<String>, Option<String>, Option<String>)) -> Result<TierBindingInfo> {
+        let (tier, p_prov, p_mod, p_th, f_prov, f_mod, f_th) = row;
+        let primary = TierBindingTarget {
+            provider_id: ProviderId::new(p_prov),
+            model_id: p_mod,
+            default_thinking: parse_thinking(&p_th)?,
+        };
+        let fallback = match (f_prov, f_mod, f_th) {
+            (Some(fp), Some(fm), Some(ft)) => Some(TierBindingTarget {
+                provider_id: ProviderId::new(fp),
+                model_id: fm,
+                default_thinking: parse_thinking(&ft)?,
+            }),
+            _ => None,
+        };
+        Ok(TierBindingInfo { tier: parse_tier(&tier)?, primary, fallback })
+    }
+
     pub fn tier_list(&self) -> Result<Value> {
+        self.tier_list_for_workspace(None)
+    }
+
+    pub fn tier_list_for_workspace(&self, workspace: Option<&str>) -> Result<Value> {
         let cfg = self.load_tier_config("_list", Tier::Med, None)?;
         let mut tiers = serde_json::to_value(cfg.tier_bindings)?;
-        for tier in tiers.as_array_mut().into_iter().flatten() {
+        let mut project_tiers = serde_json::to_value(if let Some(workspace) = workspace {
+            let rows = self.store.read_with(|c| {
+                let mut q = c.prepare(
+                    "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
+                            fallback_provider_id, fallback_model_id, fallback_thinking
+                     FROM tier_binding WHERE scope='project' AND owner_id=?1 ORDER BY tier",
+                )?;
+                let rows = q.query_map([workspace], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })?;
+            rows.into_iter().map(Self::decode_tier_binding).collect::<Result<Vec<_>>>()?
+        } else { Vec::new() })?;
+        for tier in tiers.as_array_mut().into_iter().flatten().chain(project_tiers.as_array_mut().into_iter().flatten()) {
             for key in ["primary", "fallback"] {
                 if let Some(id) = tier[key]["provider_id"].as_str().map(str::to_owned) {
                     tier[key]["selection_status"] = json!(self.registry.selection_status(&id));
@@ -233,7 +247,9 @@ impl RuntimeService {
             .iter()
             .map(|m| self.registry.model_pool_item_json(m, &table))
             .collect();
-        Ok(json!({"tiers":tiers,"available_models":available_models}))
+        let mut result = json!({"tiers":tiers,"available_models":available_models});
+        if workspace.is_some() { result["project_tiers"] = project_tiers; }
+        Ok(result)
     }
 
     pub async fn tier_set(&self, device: &Device, params: Value) -> Result<Value> {

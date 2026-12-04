@@ -54,7 +54,8 @@ fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value
         "version":1, "job_id":job.child, "job_kind":"subagent", "status":status,
         "origin_run_id":job.origin_run, "summary":format!("子代理 {name}（{task}）{label}：{detail}"),
         "name":name, "child_id":job.child, "task_summary":task, "error":error,
-        "output":output.chars().take(23800).collect::<String>(), "applied_file_changes":changes,
+        "output":output, "output_truncated":event["output_truncated"], "report_handle":event["report_handle"],
+        "applied_file_changes":changes,
     })
 }
 

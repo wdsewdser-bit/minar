@@ -360,6 +360,27 @@ async fn session_recovery_statements_use_the_stream_index() {
     }
 }
 
+#[tokio::test]
+async fn recovery_matches_terminal_ids_without_a_correlated_event_scan() {
+    use super::recovery::{ALL_OPEN_INPUTS_SQL, ALL_OPEN_PERMISSIONS_SQL, SESSION_OPEN_INPUTS_SQL, SESSION_OPEN_PERMISSIONS_SQL};
+    let f = Fixture::new();
+    f.service.store.read_with(|c| {
+        for sql in [ALL_OPEN_INPUTS_SQL, ALL_OPEN_PERMISSIONS_SQL, SESSION_OPEN_INPUTS_SQL, SESSION_OPEN_PERMISSIONS_SQL] {
+            let all_streams = sql.contains("LEFT JOIN");
+            let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let steps = q.query_map([(!all_streams).then_some("s")], |row| row.get::<_, String>(3))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            assert!(!steps.iter().any(|s| s.contains("CORRELATED")), "{steps:?}");
+            if all_streams {
+                assert!(steps.iter().any(|s| s.contains("SEARCH t USING AUTOMATIC")), "{steps:?}");
+            } else {
+                assert!(steps.iter().any(|s| s.contains("LIST SUBQUERY")), "{steps:?}");
+            }
+        }
+        Ok(())
+    }).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_returns_an_interrupted_session_to_its_baseline_tier() {
     let f = Fixture::new();

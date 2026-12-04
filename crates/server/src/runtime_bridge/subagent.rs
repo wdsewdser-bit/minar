@@ -195,6 +195,39 @@ fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+async fn subagent_timeout(activity: &harness_providers::tool_activity::ToolActivity, timeout: Duration, automatic: bool) {
+    if automatic {
+        tokio::time::sleep(timeout).await;
+    } else {
+        activity.wait_idle_timeout(timeout).await;
+    }
+}
+
+// Byte budget leaves room for the tool framing, including for multi-byte reports.
+fn parent_report(store: &Store, parent: &str, text: &str) -> (String, Option<String>, bool) {
+    if text.len() <= 12_000 {
+        return (text.to_owned(), None, false);
+    }
+    let head = text.floor_char_boundary(6_000);
+    let tail = text.ceil_char_boundary(text.len() - 4_000);
+    let handle = store.put_blob(text.as_bytes(), "text/plain; charset=utf-8").and_then(|blob| {
+        store.issue_evidence_handle(parent, &blob.blake3, harness_store::EvidenceHandleMeta {
+            captured_bytes: text.len(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stdout_lossy: false,
+            stderr_lossy: false,
+            streams_merged_not_interleaved: false,
+            source_tool: harness_store::SUBAGENT_REPORT_SOURCE.to_owned(),
+        })
+    }).map_err(|error| eprintln!("could not archive full subagent report: {error}")).ok();
+    let hint = handle.as_ref().map_or_else(
+        || "The full report could not be archived; see the child session.".to_owned(),
+        |handle| format!(r#"Read omitted bytes {head}..{tail} via h.evidence_slice({{handle: "{handle}", offset: {head}, limit: 6000}}) in run_code; continue from next_offset."#),
+    );
+    (format!("{}\n[output_truncated: true; {hint}]\n{}", &text[..head], &text[tail..]), handle, true)
+}
+
 pub(super) fn task_summary(task: &str) -> String {
     let task = task.trim();
     let end = task.char_indices().find_map(|(i, c)| {
@@ -814,6 +847,20 @@ output,
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
+        let parent_snap = registry.as_ref().filter(|_| !is_resume && requested_context == "fork").and_then(|registry| {
+            registry.cache_keepalive.parents.lock().expect("cache parents").get(&self.session_id).cloned()
+        });
+        if let Some(snap) = parent_snap.as_ref().filter(|snap| snap.supports_fork) {
+            let qualified_model = format!("{}/{}", snap.provider_id, snap.model_id);
+            let mut conflicts = Vec::new();
+            if explicit_tier && tier != snap.tier { conflicts.push("tier"); }
+            if explicit_model_opt.as_deref().is_some_and(|m| m != snap.model_id && m != qualified_model) { conflicts.push("model"); }
+            if thinking_override.is_some_and(|t| t != snap.thinking) { conflicts.push("thinking"); }
+            if !conflicts.is_empty() {
+                return (subagent_error(format!("subagent context=fork inherits the parent route; conflicting {}. Use context=fresh to override it.", conflicts.join(", "))), SubagentRunMeta::default());
+            }
+        }
         let extra_anchors = self.file_anchors_from_input(&input);
         let shared_brief = if extra_anchors.is_empty() {
             brief_base.to_owned()
@@ -926,43 +973,23 @@ output,
         let mut live_guard = None;
 
         let result = if let Ok((mut provider_id, mut model_id, default_thinking)) = target {
-            let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
             if let Some(registry) = registry {
-                let fork_snap = if is_resume {
-                    actual_context = "resume";
-                    None
-                } else {
-                    let parent_snap = registry
-                        .cache_keepalive
-                        .parents
-                        .lock()
-                        .expect("cache parents")
-                        .get(&self.session_id)
-                        .cloned();
-                    if requested_context == "fork" {
-                        match parent_snap {
-                            Some(ref snap) if snap.supports_fork => {
-                                actual_context = "fork";
-                                Some(snap.clone())
-                            }
-                            Some(snap) => {
-                                actual_context = "fresh";
-                                context_fallback_reason = snap
-                                    .fallback_reason
-                                    .or_else(|| Some("channel_fork_unsupported".to_owned()));
-                                None
-                            }
-                            None => {
-                                actual_context = "fresh";
-                                context_fallback_reason = Some("parent_context_unavailable".to_owned());
-                                None
-                            }
+                let fork_snap = if !is_resume && requested_context == "fork" {
+                    match parent_snap {
+                        Some(snap) if snap.supports_fork => {
+                            actual_context = "fork";
+                            Some(snap)
                         }
-                    } else {
-                        actual_context = "fresh";
-                        None
+                        Some(snap) => {
+                            context_fallback_reason = snap.fallback_reason.or_else(|| Some("channel_fork_unsupported".to_owned()));
+                            None
+                        }
+                        None => {
+                            context_fallback_reason = Some("parent_context_unavailable".to_owned());
+                            None
+                        }
                     }
-                };
+                } else { None };
 
                 let (thinking, fork_system, fork_tools_schema, fork_supports_effort, fork_catalog, fork_brief) =
                     if let Some(snap) = fork_snap {
@@ -1041,7 +1068,6 @@ output,
                     entry.kind != "agy" || registry.session_agy_gateway_enabled(&self.session_id)
                 });
                 if api_child {
-                    let registry_kind_is_claude = registry.get_provider(&provider_id).is_some_and(|entry| matches!(entry.kind.as_str(), "claude" | "claude-bridge"));
                     let result = self.run_api_child(api::Dispatch {
                         registry,
                         child_id,
@@ -1060,7 +1086,7 @@ output,
                         fork_catalog,
                         readonly,
                         max_rollovers: input.get("max_rollovers"),
-                        timeout: Duration::from_millis(if registry_kind_is_claude { timeout_ms } else { self.api_child_timeout_ms(input["timeout_ms"].as_u64()) }),
+                        timeout: Duration::from_millis(timeout_ms),
                         cancel: child_cancel.clone(),
                         background: background.as_deref_mut(),
                         approvals,
@@ -1289,7 +1315,7 @@ output,
                             &mut work_changes,
                             Arc::clone(&partial_state),
                         );
-                        let idle_sleep = activity.wait_idle_timeout(Duration::from_millis(timeout_ms));
+                        let idle_sleep = subagent_timeout(&activity, Duration::from_millis(timeout_ms), automatic);
                         let mut completed_from_work = false;
                         let outcome = {
                             tokio::pin!(work);
@@ -1446,7 +1472,7 @@ output,
         ));
         let duration_ms = started.elapsed().as_millis() as u64;
         let summary = (!is_error).then(|| bounded(&output, 2000));
-        let out_truncated = output.chars().count() > 16000;
+        let (parent_output, report_handle, out_truncated) = parent_report(&self.store, &self.session_id, &output);
         let finished_at = auth::now_ms();
         let terminal_event = json!({
                 "call_id": call_id,
@@ -1461,6 +1487,8 @@ output,
                 "context_fallback_reason": context_fallback_reason,
                 "duration_ms": duration_ms,
                 "summary": summary,
+                "output_truncated": out_truncated,
+                "report_handle": report_handle,
                 "error": error_reason,
                 "failure_reason": failure_reason,
                 "status": status,
@@ -1489,7 +1517,7 @@ output,
                 "state": if explicitly_cancelled { "cancelled" } else if is_error || (bg_job.is_some() && matches!(status, "failed" | "paused")) { "failed" } else { "completed" },
                 "background": bg_job.is_some(),
                 "effect_class": if readonly { "read" } else { "exec" },
-                "tier": tier,
+                "tier": resolved_tier,
                 "provider": resolved_provider,
                 "model": resolved_model,
                 "readonly": readonly,
@@ -1498,8 +1526,9 @@ output,
                 "trigger_reason": trigger_reason,
                 "duration_ms": duration_ms,
                 "summary": summary,
-                "output": bounded(&output, 16000),
+                "output": parent_output,
                 "output_truncated": out_truncated,
+                "report_handle": report_handle,
                 "error": error_reason,
                 "failure_reason": failure_reason,
                 "status": status,
@@ -1514,7 +1543,7 @@ output,
                 "timed_out": timed_out,
                 "partial": has_partial,
             });
-        let mut returned_output = bounded(&output, 23800);
+        let mut returned_output = parent_output.clone();
         if let Some(ref cid) = dispatched_child {
             if let Some(ref fb) = resume_fallback_reason {
                 returned_output.push_str(&format!("\n[subagent_resume_fallback: {fb}]"));
@@ -1539,7 +1568,7 @@ output,
         let wake = bg_job.is_some_and(|job| {
             // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
             let job_state = if explicitly_cancelled { "cancelled" } else { status };
-            subagent_background::finish(job, &self.dispatcher, job_state, terminal_event, &output, total_changes, finished_at).unwrap_or_else(|error| {
+            subagent_background::finish(job, &self.dispatcher, job_state, terminal_event, &parent_output, total_changes, finished_at).unwrap_or_else(|error| {
                 eprintln!("background subagent {} could not persist completion: {error}", job.child);
                 false
             })

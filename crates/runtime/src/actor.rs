@@ -669,6 +669,9 @@ pub struct TurnOutcome {
     pub run_id: RunId,
     pub status: RunStatus,
     pub assistant_text: String,
+    /// Public text of the terminal step in the latest native window, for delegated reports.
+    #[serde(default)]
+    pub final_assistant_text: String,
     pub steps_executed: usize,
     pub effective_target: ResolvedModelTarget,
     pub post_turn_target: ResolvedModelTarget,
@@ -1528,6 +1531,7 @@ impl QueuedTurn {
 struct StepModelOutput {
     native_items: Vec<harness_types::NativeItem>,
     text: String,
+    final_window_text_start: usize,
     reasoning_text: String,
     tool_calls: Vec<CollectedToolCall>,
     last_usage: Option<TokenUsage>,
@@ -1607,6 +1611,7 @@ struct ActiveTurn {
     cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
     messages: Vec<Message>,
     assistant_text: String,
+    final_assistant_text: String,
     reasoning_text: String,
     last_usage: Option<TokenUsage>,
     /// 当前步最近一次单请求输入量（0 = 未上报）；回合失败或取消也保留 / Latest single-request input size of the current step.
@@ -2618,6 +2623,7 @@ where
             cache_observations: None,
             messages: initial_turn_messages,
             assistant_text: String::new(),
+            final_assistant_text: String::new(),
             reasoning_text: String::new(),
             last_usage: None,
             context_sample: Default::default(),
@@ -3288,7 +3294,7 @@ where
         }
         let mut extracted_notes: Vec<LedgerNoteEntry> = Vec::new();
         for msg in turn_messages {
-            if self.in_turn_rollover_limit.is_some() && msg.role != Role::Assistant {
+            if msg.role != Role::Assistant {
                 continue;
             }
             let mut note_idx = 0usize;
@@ -3657,6 +3663,7 @@ where
                     return;
                 }
             }
+            turn.final_assistant_text = context.final_text[output.final_window_text_start..].to_owned();
             if early_stop {
                 let blocked = if turn.early_stop_resumed { Some("resume_limit") }
                     else if !output.finished_normally { Some("non_normal_finish") }
@@ -4481,6 +4488,7 @@ where
                 run_id: turn.run_id,
                 status,
                 assistant_text: turn.assistant_text,
+                final_assistant_text: turn.final_assistant_text,
                 steps_executed: turn.steps_executed,
                 effective_target,
                 post_turn_target,
@@ -5261,6 +5269,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     if let Some(dispatch) = dispatch { dispatch.confirm()?; }
 
     let mut text = String::new();
+    let mut final_window_text_start = 0;
     let mut reasoning_text = String::new();
     let mut native_items = Vec::new();
     let mut tool_calls = Vec::new();
@@ -5283,6 +5292,8 @@ async fn execute_backend_step<B: RuntimeBackend>(
             Some(Ok(ModelEvent::NativeItemCaptured { item })) => {
                 if item.kind == "actual_model" { meter.actual_model = item.payload["model"].as_str().map(str::to_owned); }
                 if item.backend == "claude-bridge" && item.kind == "window_handoff" {
+                    // Keep public history intact, but only the latest native window can give the final report.
+                    final_window_text_start = text.len();
                     context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
                     // Signed native thinking blocks cannot be carried into a different session.
                     native_items.retain(|previous: &harness_types::NativeItem| !matches!(previous.kind.as_str(), "thinking" | "redacted_thinking"));
@@ -5387,6 +5398,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     Ok(StepModelOutput {
         native_items,
         text,
+        final_window_text_start,
         reasoning_text,
         tool_calls,
         last_usage,

@@ -20,6 +20,8 @@ pub const DEFAULT_MAX_HANDLE_READ_BYTES: usize = 32 * 1024;
 /// run_code 超限输出的句柄来源：模型自己打印的内容，分页读回不受累计配额限制。
 /// Source of handles for over-cap run_code output; paging it back is exempt from read quotas.
 pub const RUN_CODE_OUTPUT_SOURCE: &str = "run_code_output";
+/// Archived model report, also safe to read back in full via bounded pages.
+pub const SUBAGENT_REPORT_SOURCE: &str = "subagent_report";
 pub const DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES: usize = 64 * 1024;
 
 static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -616,8 +618,8 @@ pub fn read_evidence_slice_by_handle_in_tx(
     // 2. Enforce per-handle and per-session cumulative read-back quotas.
     let session_read_i64: i64 = tx.query_row(
         "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
-           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool = ?2)",
-        params![session_id, RUN_CODE_OUTPUT_SOURCE],
+           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool IN (?2, ?3))",
+        params![session_id, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE],
         |r| r.get(0),
     )?;
     let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);
@@ -629,7 +631,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
         .unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
     let rem_handle = max_handle.saturating_sub(handle_read_bytes);
     let rem_session = max_session.saturating_sub(session_read_bytes);
-    let rem_quota = if source_tool == RUN_CODE_OUTPUT_SOURCE {
+    let rem_quota = if matches!(source_tool.as_str(), RUN_CODE_OUTPUT_SOURCE | SUBAGENT_REPORT_SOURCE) {
         usize::MAX
     } else {
         rem_handle.min(rem_session)
@@ -873,8 +875,8 @@ pub fn read_evidence_slice_in_tx(
     let sid = session_id.trim();
     let session_read_i64: i64 = tx.query_row(
         "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
-           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool = ?2)",
-        params![sid, RUN_CODE_OUTPUT_SOURCE],
+           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool IN (?2, ?3))",
+        params![sid, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE],
         |r| r.get(0),
     )?;
     let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);

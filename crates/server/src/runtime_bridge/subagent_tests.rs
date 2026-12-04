@@ -1011,11 +1011,11 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
     std::fs::write(ws.join("shot.png"), png).unwrap();
     std::fs::write(ws.join("notes.txt"), "x").unwrap();
 
-    // Parent dispatches subagent in default fork mode (even if tier=high is passed, fork must use parent's low model)
+    // Unqualified dispatch inherits the exact parent route along with its prefix.
     provider.push_low(tool_call_events(
         "fork-sub-1",
         "subagent",
-        json!({ "background": false, "brief": "check repo layout", "tier": "high", "allow_write": false }),
+        json!({ "background": false, "brief": "check repo layout", "allow_write": false }),
     ));
     // 子代理现在可以 report（含附图），但仍不能嵌套 subagent；汇报只进子会话，不进父会话 tool.state。
     // Children may now report (with images) but still cannot nest subagents; reports stay in the child stream.
@@ -1097,7 +1097,7 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
     assert!(system.contains("REPORT_SPEC"), "main session prompt asks for periodic reports");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
     use futures_util::stream;
     struct PacedStreamProvider;
@@ -2014,6 +2014,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   } else if (String(p.prompt).includes('FOLLOW_UP')) {
     // Only the persisted restore ID is available when no keeper owns a process.
     assert.equal(live, 'child-native-5');
+    fs.writeFileSync(new URL('./resume-window-options', import.meta.url), JSON.stringify({tokens:config.resume_input_tokens}));
     assert.match(String(p.prompt), /上次是被换窗上限中断的/);
     native = live;
     // The exhausted window is far past the force line: it must switch before the first request.
@@ -2139,9 +2140,13 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }).await.unwrap();
-    assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"].as_str().is_some_and(|s|
+    let options: Value = serde_json::from_slice(&std::fs::read(f._dir.path().join("resume-window-options")).unwrap()).unwrap();
+    assert_eq!(options["tokens"], 10_000_000, "host must avoid transcript sampling on SDK resume");
+    let messages = f.events(&sid, "message.finalized");
+    assert!(messages.iter().any(|e| e["text"].as_str().is_some_and(|s|
         s.starts_with("RESUMED_FROM_LATEST_WINDOW") && s.contains(&child)
-            && !s.contains("STALE_RESUME_WINDOW") && !s.contains("subagent_resume_fallback"))));
+            && !s.contains("STALE_RESUME_WINDOW") && !s.contains("subagent_resume_fallback"))),
+        "parent output: {:?}", messages.last().map(|e| &e["text"]));
     assert_eq!(f.events(&child, "context.bridge_handoff").len(), 6);
     assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
     assert_eq!(notes(&sid), parent_notes);
@@ -2428,7 +2433,7 @@ async fn subagent_resume_api_history_and_errors() {
         ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
     ]);
     let res1 = runner1.execute(CallId::new("c-api-1"), "subagent".into(), json!({
-        "background": false, "brief": "FIRST_STEP_TASK",
+        "background": false, "name": "route-check", "brief": "FIRST_STEP_TASK",
         "context": "fresh",
         "tier": "med",
         "allow_write": false,
@@ -2445,14 +2450,16 @@ async fn subagent_resume_api_history_and_errors() {
     assert!(err_cross.is_error, "{}", err_cross.output);
     assert!(err_cross.output.contains("CROSS_PARENT_SUBAGENT_RESUME"), "{}", err_cross.output);
 
-    // 2. Resume API subagent — reuses child_id, reconstructs history & ledger context
-    provider.push_med(vec![
+    // 2. Resume by name with a different tier — reuses child_id and reconstructs history.
+    let list = || f.service.session_subagents(json!({"session_id":sid,"limit":1})).unwrap();
+    assert_eq!(list()["items"][0]["tier"], "med");
+    provider.push_high(vec![
         ModelEvent::TextDelta { text: "SECOND_TURN_ANSWER".into() },
         ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
     ]);
     let _ = provider.take_requests();
     let res2 = runner1.execute(CallId::new("c-api-2"), "subagent".into(), json!({
-        "resume": cid,
+        "resume": "route-check", "tier": "high",
         "background": false, "brief": "SECOND_STEP_FOLLOWUP",
         "rationale": "Continue previous API subagent"
     }), CancellationToken::new()).await;
@@ -2462,6 +2469,8 @@ async fn subagent_resume_api_history_and_errors() {
 
     let reqs2 = provider.take_requests();
     assert_eq!(reqs2.len(), 1);
+    assert_eq!(list()["items"][0]["tier"], "high");
+    assert_eq!(list()["items"][0]["model"], "model-high");
     let msgs_text: String = reqs2[0].messages.iter()
         .flat_map(|m| m.blocks.iter())
         .filter_map(|b| match b { harness_types::Block::Text { text } => Some(text.as_str()), _ => None })
@@ -2522,6 +2531,8 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         append_internal_event(&f.service.dispatcher, &sid, kind, Some("r1"), payload, None, auth::now_ms()).unwrap();
     };
     ev("message.finalized", json!({"message_id": "m-task", "role": "user", "text": format!("原始任务：修复渲染管线。{}任务结尾", "细节".repeat(1500))}));
+    let short_history = sessions::build_child_history_fallback_summary(&f.service.store, &sid, &[]);
+    assert!(short_history.ends_with("任务结尾"), "the first task gets the same budget in a short history");
     for i in 0..80 {
         ev("tool.state", json!({"state": "running", "name": "run_code", "call_id": format!("c{i}")}));
         ev("tool.state", json!({"state": "completed", "name": "run_code", "call_id": format!("c{i}"), "output": format!("第{i}步输出 {}", "结果".repeat(200))}));
@@ -2554,6 +2565,14 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
         sessions::build_child_history_fallback_summary(&f.service.store, &short, &[]),
         "[user] 小任务\n[tool:bash] 命令失败\n[assistant] 已处理",
     );
+
+    let huge = f.service.session_create(&f.admin, command("create-oversized-brief", json!({"workspace_id":"isolated"}))).unwrap();
+    let huge = huge["session_id"].as_str().unwrap();
+    append_internal_event(&f.service.dispatcher, huge, "message.finalized", Some("r1"), json!({
+        "message_id":"huge-brief", "role":"user", "text":format!("任务开头{}尾部验收", "细节".repeat(2_500))
+    }), None, auth::now_ms()).unwrap();
+    let summary = sessions::build_child_history_fallback_summary(&f.service.store, huge, &[]);
+    assert!(summary.starts_with("[user] 任务开头") && summary.contains("omitted") && summary.ends_with("尾部验收"));
 
     // 3. Legacy parent-stream events go through the same budget.
     let mut legacy = vec![("subagent.started".to_owned(), json!({"trigger_reason": "首个原因"}).to_string(), 1)];
@@ -2621,4 +2640,71 @@ async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspec
     assert_eq!(started.len(), 2);
     assert_eq!(started[0]["context"], "fresh");
     assert_eq!(started[1]["context"], "fresh");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_receives_final_subagent_report_tail_and_can_page_the_full_report() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let prefix = "证".repeat(16_000);
+    let conclusion = "
+END_OF_SUBAGENT_REPORT";
+    provider.push_low(tool_call_events("long-report", "subagent", json!({"context":"fresh","background":false,"task":"Write report"})));
+    provider.push_med(vec![ModelEvent::TextDelta { text: prefix.clone() }, ModelEvent::TextDelta { text: conclusion.into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
+    f.service.turn_send(&f.admin, command("parent-report", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]}))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
+    let requests = provider.take_requests();
+    let parent = requests.iter().rev().find(|r| r.session_id.as_str() == sid).unwrap();
+    let messages = serde_json::to_string(&parent.messages).unwrap();
+    assert!(messages.contains("END_OF_SUBAGENT_REPORT") && messages.contains("output_truncated: true"));
+    let terminal = f.events(&sid, "subagent.completed").pop().unwrap();
+    assert_eq!(terminal["output_truncated"], true);
+    let handle = terminal["report_handle"].as_str().unwrap();
+    assert!(messages.contains(handle));
+    let mut restored = String::new();
+    let mut offset = 0;
+    loop {
+        let slice = f.service.store.read_evidence_slice_by_handle(harness_store::EvidenceSliceRequest {
+            session_id: &sid, handle, anchor: harness_store::EvidenceAnchor::Head, offset,
+            limit: Some(8_192), caller: "ptc", max_handle_bytes: None, max_session_bytes: None,
+        }).unwrap();
+        restored.push_str(&slice.text);
+        if !slice.has_more { break; }
+        assert!(slice.next_offset > offset);
+        offset = slice.next_offset;
+    }
+    assert_eq!(restored, format!("{prefix}{conclusion}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_fork_rejects_conflicting_route_options_before_starting_child() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_low(tool_call_events("bad-fork", "subagent", json!({
+        "background":false,"task":"conflicting fork","tier":"high","model":"tiered/model-high","thinking":"max"
+    })));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_RECOVERED".into() }]);
+    f.service.turn_send(&f.admin, command("fork-conflict", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"delegate"}]}))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_RECOVERED");
+    assert!(f.events(&sid, "subagent.started").is_empty());
+    let requests = provider.take_requests();
+    assert!(requests.iter().all(|r| r.session_id.as_str() == sid));
+    let received = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    assert!(received.contains("conflicting tier, model, thinking") && received.contains("context=fresh"), "{received}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let hung = Arc::new(AtomicBool::new(false));
+    provider.push_med_hang(hung.clone());
+    let start = tokio::time::Instant::now();
+    let (result, meta) = runner.execute_subagent_detailed(CallId::new("automatic-deadline"), json!({
+        "task":"Diagnose without blocking the main turn", "tier":"med", "automatic":true, "allow_write":false
+    }), CancellationToken::new()).await;
+    assert!(hung.load(Ordering::SeqCst));
+    assert!(result.is_error && meta.timed_out, "{}", result.output);
+    assert!(start.elapsed() <= Duration::from_secs(61), "{:?}", start.elapsed());
+    drop(runner);
+    f.shutdown().await;
 }

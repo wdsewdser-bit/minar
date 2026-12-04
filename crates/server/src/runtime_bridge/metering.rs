@@ -2,7 +2,51 @@
 
 use super::*;
 
+#[derive(Clone)]
+pub(super) struct UsageProjection {
+    revision: String,
+    provider: String,
+    model: String,
+    tokens: Option<u64>,
+    source: String,
+    observed_at_ms: Value,
+    last_cache_activity_ms: Option<i64>,
+}
+
 impl RuntimeService {
+    fn session_usage_projection(&self, sid: &str) -> Result<UsageProjection> {
+        let (revision, provider, model): (i64, String, String) = self.store.read_with(|c| {
+            let mut q = c.prepare("SELECT st.last_seq, s.backend_id, s.model_id FROM session s
+                JOIN stream st ON st.id=s.id WHERE s.id=?1 AND s.state<>'deleted'")?;
+            let mut rows = q.query([sid])?;
+            let row = rows.next()?.ok_or_else(|| harness_store::StoreError::NotFound {
+                entity: "session", id: sid.to_owned(),
+            })?;
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let revision = revision.to_string();
+        if let Some(hit) = self.usage_projections.lock().expect("usage projections").get(sid)
+            .filter(|p| p.revision == revision && p.provider == provider && p.model == model).cloned()
+        {
+            return Ok(hit);
+        }
+        let (session, last_cache_activity_ms) = self.session_get_with_cache_activity(json!({"session_id":sid}))?;
+        let usage = &session["context_usage"];
+        let projection = UsageProjection {
+            revision: session["view_revision"].as_str().unwrap_or_default().to_owned(),
+            provider: session["summary"]["backend"].as_str().unwrap_or_default().to_owned(),
+            model: session["summary"]["model"].as_str().unwrap_or_default().to_owned(),
+            tokens: usage["context_tokens"].as_u64(),
+            source: usage["source"].as_str().unwrap_or("none").to_owned(),
+            observed_at_ms: usage["observed_at_ms"].clone(),
+            last_cache_activity_ms,
+        };
+        let mut cache = self.usage_projections.lock().expect("usage projections");
+        if cache.len() >= 128 && !cache.contains_key(sid) { cache.clear(); }
+        cache.insert(sid.to_owned(), projection.clone());
+        Ok(projection)
+    }
+
     pub fn usage_get(&self, params: Value) -> Result<Value> {
         let mut result = crate::usage::get(&self.registry);
         result["cache_ttl_remaining_ms"] = Value::Null;
@@ -33,8 +77,9 @@ impl RuntimeService {
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             result["cache_keepalive_subagents"]=json!(children.into_iter().map(|id|json!({"child_session_id":id,"status":self.registry.cache_keepalive.status.lock().expect("cache status").get(&id).cloned()})).collect::<Vec<_>>());
-            let (session, last_cache_activity_ms) = self.session_get_with_cache_activity(json!({"session_id":sid}))?;
-            let provider = session["summary"]["backend"].as_str().unwrap_or("");
+            let projection = self.session_usage_projection(sid)?;
+            let provider = projection.provider.as_str();
+            let last_cache_activity_ms = projection.last_cache_activity_ms;
             let kind = self
                 .registry
                 .list_entries()
@@ -61,9 +106,14 @@ impl RuntimeService {
                 })
                 .map(|b| b["quota_bucket_id"].clone())
                 .collect();
-            result["current_provider"] = json!({"provider_id":provider,"provider_class":class,"quota_bucket_ids":buckets,"selection_status":session["summary"]["selection_status"],"cache_only":class=="custom_api"});
-            result["context_usage"] = session["context_usage"].clone();
-            result["context_usage_view_revision"] = session["view_revision"].clone();
+            result["current_provider"] = json!({"provider_id":provider,"provider_class":class,"quota_bucket_ids":buckets,"selection_status":self.registry.selection_status(provider),"cache_only":class=="custom_api"});
+            // Window limits and provider availability are live settings, not part of the cached history projection.
+            result["context_usage"] = match projection.tokens {
+                Some(tokens) => self.registry.context_usage_value(provider, &projection.model, tokens, &projection.source),
+                None => self.registry.empty_context_usage_value(provider, &projection.model),
+            };
+            result["context_usage"]["observed_at_ms"] = projection.observed_at_ms;
+            result["context_usage_view_revision"] = json!(projection.revision);
             if let Ok(Some(ev_meter)) = self.store.evidence_read_meter(sid) {
                 result["evidence_read"] = ev_meter;
             }

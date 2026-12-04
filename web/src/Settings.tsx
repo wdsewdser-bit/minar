@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onMount, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
@@ -112,6 +112,7 @@ export interface SettingsProps {
   advertisedMethods?: string[];
   unsupportedMethods: Record<string, boolean>;
   workspaceId?: string;
+  loadProjectTiers?: (workspaceId: string) => Promise<TierBindingInfo[]>;
   onSaveTier: (scope: "machine" | "project", binding: TierBindingInfo, workspaceId?: string) => Promise<void>;
   onSaveFeatures: (req: { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> }, next: HarnessFeatures) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
@@ -142,7 +143,24 @@ export function Settings(props: SettingsProps) {
   const [saving, setSaving] = createSignal(false);
   const [results, setResults] = createSignal<SaveResult[]>([]);
 
-  const tierUnavailable = () => isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "tier.set");
+  const [projectTierStatus, setProjectTierStatus] = createSignal<"loading" | "ready" | "error">("loading");
+  const [projectTierRetry, retryProjectTiers] = createSignal(0);
+  createEffect(() => {
+    const workspaceId = props.workspaceId;
+    const load = props.loadProjectTiers;
+    projectTierRetry();
+    setProjectTierStatus("loading");
+    if (scope() !== "project" || !workspaceId || !load) return;
+    let stale = false;
+    onCleanup(() => { stale = true; });
+    void load(workspaceId).then(tiers => {
+      if (stale) return;
+      setSavedProjectTiers(saved => ({ ...saved, [workspaceId]: Object.fromEntries(tiers.map(t => [t.tier, t])) }));
+      setProjectTierStatus("ready");
+    }).catch(() => { if (!stale) setProjectTierStatus("error"); });
+  });
+  const tierRpcUnavailable = () => isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "tier.set");
+  const tierUnavailable = () => tierRpcUnavailable() || (scope() === "project" && projectTierStatus() !== "ready");
   const featuresUnavailable = () => isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "features.set");
 
   const loadDecision = async () => {
@@ -273,7 +291,7 @@ export function Settings(props: SettingsProps) {
     }
     const targetScope = scope();
     const workspaceId = props.workspaceId;
-    for (const tier of dirtyTiers()) {
+    for (const tier of (tierUnavailable() ? [] : dirtyTiers())) {
       const next = tierDrafts()[tier]!;
       items.push({
         key: `tier:${tier}`,
@@ -469,7 +487,11 @@ export function Settings(props: SettingsProps) {
                   </div>
                 </Show>
               </div>
-              <Show when={tierUnavailable()}><p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p></Show>
+              <Show when={tierRpcUnavailable()}><p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p></Show>
+              <Show when={scope() === "project" && projectTierStatus() === "loading"}><p role="status">正在读取项目档位…</p></Show>
+              <Show when={scope() === "project" && projectTierStatus() === "error"}>
+                <p class="inline-alert">无法读取项目档位。<button type="button" onClick={() => retryProjectTiers(n => n + 1)}>重试</button></p>
+              </Show>
               <div class="tier-grid">
                 <For each={TIER_ORDER}>
                   {(tier) => (

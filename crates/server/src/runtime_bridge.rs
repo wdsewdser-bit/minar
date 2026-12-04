@@ -226,6 +226,7 @@ pub struct ProviderRegistry {
     >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
+    subagent_projections: Mutex<HashMap<String, sessions::SubagentEventProjection>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,
 }
@@ -420,6 +421,7 @@ pub struct RuntimeService {
     pending_submissions: Arc<Mutex<HashMap<String, usize>>>,
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     startup_warnings: Vec<String>,
+    usage_projections: Arc<Mutex<HashMap<String, metering::UsageProjection>>>,
 }
 
 mod config_tiers;
@@ -477,6 +479,7 @@ impl RuntimeService {
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
             rewinding: Default::default(),
             startup_warnings,
+            usage_projections: Default::default(),
         };
         *svc.registry.pending_submissions.lock().expect("pending submissions host") =
             Arc::downgrade(&svc.pending_submissions);

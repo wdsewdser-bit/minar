@@ -162,6 +162,12 @@ async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_wi
     assert_eq!(after["context_usage"]["context_window_source"], "model");
     assert_eq!(after["context_usage"]["context_window"], 10_000);
     assert_eq!(after["context_usage"]["used_percent"], 12.34);
+    let mut usage = sample;
+    usage["context_tokens"] = json!(2_000);
+    append_observed_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
+    let newer = restarted.usage_get(json!({"session_id":sid})).unwrap();
+    assert_ne!(newer["context_usage_view_revision"], after["context_usage_view_revision"]);
+    assert_eq!(newer["context_usage"]["context_tokens"], 2_000);
 }
 #[tokio::test]
 async fn ui2_context_and_provider_class_queries() {
@@ -184,6 +190,28 @@ async fn ui2_models_default_enabled_filter_persist_and_protect_tier() {
     assert!(!registry.model_enabled("test","two"));assert!(registry.model_enabled("test","new-model"));
     assert_eq!(f.service.tier_list().unwrap()["available_models"].as_array().unwrap().len(),1);
 }
+#[tokio::test]
+async fn tier_list_returns_only_saved_overrides_for_requested_workspace() {
+    let f = Fixture::new();
+    f.service.tier_set(&f.admin, ui2_command("project-tier", json!({
+        "scope":"project", "id":"isolated", "tier":"med",
+        "primary":{"provider_id":"test","model_id":"two","default_thinking":"high"},
+        "fallback":{"provider_id":"test","model_id":"one","default_thinking":"low"}
+    }))).await.unwrap();
+    let restarted = f.restart();
+    let global = restarted.tier_list().unwrap();
+    let selected = restarted.tier_list_for_workspace(Some("isolated")).unwrap();
+    assert!(global.get("project_tiers").is_none());
+    assert_eq!(selected["tiers"], global["tiers"]);
+    let tiers = selected["project_tiers"].as_array().unwrap();
+    assert_eq!(tiers.len(), 1);
+    assert_eq!(tiers[0]["tier"], "med");
+    assert_eq!(tiers[0]["primary"]["model_id"], "two");
+    assert_eq!(tiers[0]["primary"]["default_thinking"], "high");
+    assert_eq!(tiers[0]["fallback"]["model_id"], "one");
+    assert_eq!(restarted.tier_list_for_workspace(Some("other")).unwrap()["project_tiers"], json!([]));
+}
+
 #[tokio::test]
 async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     let f=Fixture::new();let sid=f.create();
