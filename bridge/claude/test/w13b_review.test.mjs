@@ -1,6 +1,7 @@
-// W13b: public checkpoint UUIDs must be executable, but never cross a process/session whitelist.
+// Public checkpoint UUIDs survive process loss but must belong to the current native transcript.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeRewindFixture } from './rewind_fixture.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,36 +24,43 @@ function makeSession(calls) {
   });
 }
 
-test('intermediate_closed_anchor_is_executable_but_open_tool_and_new_process_are_rejected', async () => {
+test('intermediate_closed_anchor_survives_a_new_process_but_missing_and_open_anchors_are_rejected', async (t) => {
   const calls = [];
   const session = makeSession(calls);
-  const rebuilt = makeSession([]);
+  const rebuiltCalls = [];
+  const rebuilt = makeSession(rebuiltCalls);
   try {
     await session.initialize();
     const seed = await session.sendTurn({ prompt: 'seed' });
     const summary = await seed.completion;
+    const transcript = writeRewindFixture(t, summary.session_id, events);
     const closed = summary.assistant_uuids.filter((u) => u.rewind_safe);
     const intermediate = closed.find((u) => u.uuid !== summary.safe_rewind_anchor);
     assert.ok(intermediate, 'fixture must have a non-final closed checkpoint');
     const open = summary.assistant_uuids.find((u) => !u.tool_closed);
     assert.ok(open);
     await assert.rejects(() => session.sendTurn({ prompt: 'unsafe', session_id: summary.session_id,
-      resume_session_at: open.uuid }), (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
+      resume_session_at: open.uuid, transcript_path: transcript }), (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
     assert.equal(calls.length, 1, 'rejected rewind must not start an SDK query');
     const rewind = await session.sendTurn({ prompt: 'rewind intermediate', session_id: summary.session_id,
-      resume_session_at: intermediate.uuid });
+      resume_session_at: intermediate.uuid, transcript_path: transcript });
     await rewind.completion;
     assert.equal(calls.at(-1).resumeSessionAt, intermediate.uuid);
-    await rebuilt.initialize({ session_id: summary.session_id });
-    await assert.rejects(() => rebuilt.sendTurn({ prompt: 'stale', session_id: summary.session_id,
-      resume_session_at: intermediate.uuid }), (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
+    await rebuilt.initialize({ session_id: summary.session_id, transcript_path: transcript });
+    await assert.rejects(() => rebuilt.sendTurn({ prompt: 'missing', resume_session_at: 'not-in-transcript' }),
+      (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
+    assert.equal(rebuiltCalls.length, 0);
+    await (await rebuilt.sendTurn({ prompt: 'rewind after restart', resume_session_at: intermediate.uuid })).completion;
+    assert.equal(rebuiltCalls.length, 1);
+    assert.equal(rebuiltCalls[0].resume, summary.session_id);
+    assert.equal(rebuiltCalls[0].resumeSessionAt, intermediate.uuid);
   } finally {
     await session.stop();
     await rebuilt.stop();
   }
 });
 
-test('assistant_without_uuid_does_not_fault_and_late_session_id_registers_all_closed_anchors', async () => {
+test('assistant_without_uuid_does_not_fault_and_late_session_id_registers_all_closed_anchors', async (t) => {
   const calls = [];
   const session = new ClaudeBridgeSession({
     selfCheckFn: async () => ({ sdk: { available: true, resume_session_at_supported: true },
@@ -68,7 +76,7 @@ test('assistant_without_uuid_does_not_fault_and_late_session_id_registers_all_cl
     },
   });
   try {
-    await session.initialize();
+    await session.initialize({ transcript_path: writeRewindFixture(t, 'late-session', ['early', 'final']) });
     await (await session.sendTurn({ prompt: 'seed' })).completion;
     await assert.rejects(() => session.sendTurn({ prompt: 'bad', session_id: 'late-session',
       resume_session_at: 'unknown' }), (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
@@ -102,7 +110,7 @@ test('split_fixture_thinking_is_stripped_and_all_public_anchors_remain_executabl
     },
   });
   try {
-    await session.initialize();
+    await session.initialize({ transcript_path: file });
     const summary = await (await session.sendTurn({ prompt: 'seed' })).completion;
     const anchors = summary.assistant_uuids.filter((u) => u.rewind_safe).map((u) => u.uuid);
     assert.deepEqual(anchors, ['a4c863c7-1574-4b0a-a7ee-38653a2dc1a6', '794f9bef-3486-4eed-be38-fc153b679671']);

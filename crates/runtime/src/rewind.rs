@@ -251,6 +251,52 @@ pub struct CheckpointEntry {
     pub preflight_status: Option<PreflightCompileStatus>,
 }
 
+/// Resolve a sealed checkpoint to the native anchor and the sequence of its seal.
+/// An anchorless squash refers back to its basis; its own seal is not the native cut.
+pub fn sealed_checkpoint_native_ref(
+    store: &Store,
+    session: &str,
+    checkpoint: &str,
+) -> Option<(String, u64)> {
+    let mut checkpoint = checkpoint.to_owned();
+    let mut before = None;
+    loop {
+        let (anchor, seq, hash) = store.read_with(|c| {
+            let row = c.query_row(
+                "SELECT json_extract(payload_json,'$.backend_checkpoint_ref'), seq,
+                        json_extract(payload_json,'$.context_hash')
+                 FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
+                   AND json_extract(payload_json,'$.checkpoint_id')=?2
+                 ORDER BY seq DESC LIMIT 1",
+                (session, &checkpoint),
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?, r.get::<_, String>(2)?)),
+            )?;
+            let crossed_handoff = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND (
+                   type='context.bridge_handoff' OR (type='context.activated'
+                     AND json_extract(payload_json,'$.reason')='skeletal_handoff'))) ",
+                (session, row.1), |r| r.get::<_, bool>(0),
+            )?;
+            Ok((!crossed_handoff).then_some(row))
+        }).ok().flatten()?;
+        if before.is_some_and(|upper| seq >= upper) || checkpoint.starts_with("ckpt-handoff") {
+            return None;
+        }
+        if let Some(anchor) = anchor.filter(|a| !a.trim().is_empty()) {
+            return Some((anchor, seq));
+        }
+        if !checkpoint.starts_with("ckpt-squash") {
+            return None;
+        }
+        let spec: ContextSpecPayload = serde_json::from_slice(&store.get_blob(&hash).ok()??).ok()?;
+        if spec.reason != ContextActivationReason::RewindSquash {
+            return None;
+        }
+        checkpoint = spec.rewound_to_checkpoint_id?.0;
+        before = Some(seq);
+    }
+}
+
 /// RPC 与 Actor 使用相同的显式/隐式折叠边界 / RPC and actor share explicit/implicit squash boundary selection.
 pub fn resolve_squash_checkpoint(
     checkpoints: &[CheckpointEntry], tx_start: Option<&CheckpointId>, target: Option<&CheckpointId>,

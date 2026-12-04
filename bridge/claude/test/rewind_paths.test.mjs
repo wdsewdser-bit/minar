@@ -2,6 +2,7 @@
 // Rewind dual-path regression tests & arg validation (injectable fake SDK/CLI + sanitized fixtures, zero network calls).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeRewindFixture } from './rewind_fixture.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -42,7 +43,7 @@ function createFakeCliChild(eventsToEmit) {
   return child;
 }
 
-test('rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe', async () => {
+test('rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe', async (t) => {
   const sdkCalls = [];
   const fixtureEvents = loadSanitizedLines('10-rw-rewound.jsonl');
   const cliSpawnCalls = [];
@@ -82,6 +83,7 @@ test('rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe', 
     prompt: 'What was the code word?',
     session_id: safe.session_id,
     resume_session_at: safe.safe_rewind_anchor,
+    transcript_path: writeRewindFixture(t, safe.session_id, fixtureEvents),
     resume_drops_turn: 'drop-turn-t2',
   });
   const summary = await turn.completion;
@@ -99,7 +101,7 @@ test('rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe', 
   await session.stop();
 });
 
-test('rewind_fallback_path_uses_cli_resume_session_at_when_sdk_unavailable', async () => {
+test('rewind_fallback_path_uses_cli_resume_session_at_when_sdk_unavailable', async (t) => {
   const emittedEvents = [];
   const cliCalls = [];
   const fixtureEvents = loadSanitizedLines('10-rw-rewound.jsonl');
@@ -132,6 +134,7 @@ test('rewind_fallback_path_uses_cli_resume_session_at_when_sdk_unavailable', asy
     prompt: 'What was the code word?',
     session_id: safe.session_id,
     resume_session_at: safe.safe_rewind_anchor,
+    transcript_path: writeRewindFixture(t, safe.session_id, fixtureEvents),
   });
   const summary = await turn.completion;
 
@@ -177,7 +180,7 @@ test('rewind_both_unavailable_degrades_with_warning_and_rejects_missing_session_
   await session.stop();
 });
 
-test('rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection', async () => {
+test('rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection', async (t) => {
   const sdkCalls = [];
   let scenario = 1;
 
@@ -233,7 +236,12 @@ test('rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection
     },
   });
 
-  await session.initialize();
+  const transcript = writeRewindFixture(t, 's-anchor-1', [
+    'T0-closed',
+    { type: 'assistant', uuid: 'B-pure-thinking', message: { content: [{ type: 'thinking' }] } },
+    { type: 'assistant', uuid: 'A2-unclosed-tool', message: { content: [{ type: 'tool_use', id: 'tu-2' }] } },
+  ]);
+  await session.initialize({ transcript_path: transcript });
 
   const t1 = await session.sendTurn({ prompt: 'turn 1' });
   const s1 = await t1.completion;

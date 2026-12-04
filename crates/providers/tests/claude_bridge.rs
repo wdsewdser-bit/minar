@@ -516,7 +516,7 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     let proj_dir = claude_cfg.join("projects").join(slug);
     std::fs::create_dir_all(&proj_dir).unwrap();
     let transcript_file = proj_dir.join("cs-live-1.jsonl");
-    std::fs::write(&transcript_file, "{}\n").unwrap();
+    write_rewind_transcript(&transcript_file, "cs-live-1", "uuid-turn-1");
 
     let turn_no = Arc::new(AtomicUsize::new(0));
     let turn_no_cb = Arc::clone(&turn_no);
@@ -624,7 +624,7 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     let bad_rw = bridge.prepare_rewind("sess-1", Some("nonexistent-uuid"), "squash");
     assert!(bad_rw.is_err());
 
-    // 只读白名单预检不能预约闪回 / Read-only validation must not schedule a rewind.
+    // 只读转写预检不能预约闪回 / Read-only transcript validation must not schedule a rewind.
     assert!(bridge.validate_rewind("sess-1", "nonexistent-uuid").is_err());
     assert_eq!(bridge.validate_rewind("sess-1", "uuid-turn-1").unwrap(), "uuid-turn-1");
 
@@ -1141,6 +1141,12 @@ fn regression_complete(emit: &dyn Fn(Value), anchor: &str) {
     emit(json!({"type":"event","event":"state_changed","data":{"to":"Idle"}}));
 }
 
+fn write_rewind_transcript(path: &Path, native: &str, anchor: &str) {
+    let entry = json!({"type":"assistant","sessionId":native,"uuid":anchor,
+        "message":{"content":[{"type":"text","text":"fixture"}]}});
+    std::fs::write(path, format!("{entry}\n")).unwrap();
+}
+
 fn regression_config() -> ClaudeBridgeConfig {
     ClaudeBridgeConfig {
         bridge_script: Some(PathBuf::from("fake_main.mjs")),
@@ -1400,7 +1406,16 @@ async fn rewind_without_session_identity_or_with_duplicate_anchor_is_rejected() 
             }
         }
     })));
-    let bridge = ClaudeBridge::with_runner(regression_config(), runner.clone());
+    let tmp = TempDir::new("duplicate_anchor");
+    let mut config = regression_config();
+    config.claude_config_dir = Some(tmp.path.clone());
+    let cwd = std::env::current_dir().unwrap();
+    let transcript = harness_providers::claude_bridge::resolve_claude_transcript_path(
+        "cs-regression", &cwd, config.claude_config_dir.as_deref(),
+    ).unwrap();
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    write_rewind_transcript(&transcript, "cs-regression", "shared-anchor");
+    let bridge = ClaudeBridge::with_runner(config, runner.clone());
     for sid in ["A", "B"] {
         regression_drain(
             bridge
@@ -1832,7 +1847,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
 }
 
 #[tokio::test]
-async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_warning() {
+async fn accepted_rewind_survives_bridge_process_loss() {
     // Test both loss detected at the next start and prior background fault cleanup.
     for background_cleanup in [false, true] {
         let (release, wait) = std::sync::mpsc::channel();
@@ -1843,7 +1858,7 @@ async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_war
                 return;
             }
             regression_ack(req, emit);
-            if req["op"] == "send_turn" {
+            if req["op"] == "send_turn" || req["op"] == "rewind" {
                 if req["params"]["prompt"] == "fail after reservation" {
                     wait.lock().unwrap().recv().unwrap();
                     emit(json!({"type":"event","event":"error","data":{
@@ -1854,14 +1869,23 @@ async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_war
                 }
             }
         })));
-        let bridge = ClaudeBridge::with_runner(regression_config(), runner.clone());
+        let tmp = TempDir::new("reserved_anchor");
+        let mut config = regression_config();
+        config.claude_config_dir = Some(tmp.path.clone());
+        let cwd = std::env::current_dir().unwrap();
+        let transcript = harness_providers::claude_bridge::resolve_claude_transcript_path(
+            "cs-regression", &cwd, config.claude_config_dir.as_deref(),
+        ).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        write_rewind_transcript(&transcript, "cs-regression", "reserved-anchor");
+        let bridge = ClaudeBridge::with_runner(config, runner.clone());
         regression_drain(
             bridge
                 .run_turn(
                     "reserved",
                     "seed",
                     "haiku",
-                    ".",
+                    cwd.to_string_lossy().into_owned(),
                     vec![],
                     "seed",
                     None,
@@ -1879,7 +1903,7 @@ async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_war
                         "reserved",
                         "fault",
                         "haiku",
-                        ".",
+                        cwd.to_string_lossy().into_owned(),
                         vec![],
                         "fail after reservation",
                         None,
@@ -1919,9 +1943,9 @@ async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_war
         let result = bridge
             .run_turn(
                 "reserved",
-                "must-reject",
+                "rewind-after-loss",
                 "haiku",
-                ".",
+                cwd.to_string_lossy().into_owned(),
                 vec![],
                 "next",
                 None,
@@ -1931,15 +1955,16 @@ async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_war
             .await;
         let events=regression_drain(result.unwrap()).await;
         assert!(events.iter().all(Result::is_ok));
-        assert!(events.iter().any(|e|matches!(e,Ok(BackendEvent::Warning{message}) if message.contains("REWIND_RECOVERED"))));
+        assert!(!events.iter().any(|e|matches!(e,Ok(BackendEvent::Warning{message}) if message.contains("REWIND_RECOVERED"))));
         let calls=runner.recorded_rpcs.lock().unwrap()[before..].to_vec();
         let init=calls.iter().find(|r|r["op"]=="initialize").unwrap();
-        assert!(init["params"]["session_id"].is_null());
-        let recovered=calls.iter().find(|r|r["op"]=="send_turn").unwrap();
-        assert!(recovered["params"]["prompt"].as_str().unwrap().contains("accepted summary"));
+        assert_eq!(init["params"]["session_id"], "cs-regression");
+        let resumed=calls.iter().find(|r|r["op"]=="rewind").unwrap();
+        assert_eq!(resumed["params"]["resume_session_at"], "reserved-anchor");
+        assert_eq!(resumed["params"]["transcript_path"], json!(transcript));
+        assert!(resumed["params"]["prompt"].as_str().unwrap().contains("accepted summary"));
         assert!(!init["params"]["system_prompt"].as_str().unwrap_or("").contains("accepted summary"));
-        assert!(calls.iter().any(|r|r["op"]=="send_turn"));
-        assert!(!calls.iter().any(|r|r["op"]=="rewind"));
+        assert!(!calls.iter().any(|r|r["op"]=="send_turn"));
         // 恢复之后下一回合仍可继续 / The next turn continues after recovery.
         regression_drain(
             bridge
@@ -1947,7 +1972,7 @@ async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_war
                     "reserved",
                     "explicit",
                     "haiku",
-                    ".",
+                    cwd.to_string_lossy().into_owned(),
                     vec![],
                     "continue normally",
                     None,

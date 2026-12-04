@@ -62,9 +62,9 @@ async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() 
     store.shutdown().unwrap();
 }
 
-// 连续两次省略目标的 Claude 折叠：第二次不可交付则不提交 / A second implicit Claude squash must reject an undeliverable boundary before commit.
+// 连续省略目标的 Claude 挤压复用第一个已封口的原生基点。
 #[tokio::test]
-async fn w17_r1_consecutive_implicit_claude_squash_rejects_before_activation() {
+async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
     let tmp=TempDir::new().unwrap();let root=tmp.path().join("workspace");fs::create_dir_all(&root).unwrap();
     let sid=SessionId::new("r1-native");let wid=WorkspaceId::new("r1-native-ws");let store=init_store_and_session(tmp.path(),&root,&sid,&wid);
     let mut caps=RequestCapabilities::claude_subscription();caps.rewind_available=true;
@@ -79,20 +79,51 @@ async fn w17_r1_consecutive_implicit_claude_squash_rejects_before_activation() {
     let cp=state.active_checkpoint_id.clone().unwrap();state.tx_start_checkpoint_id=Some(cp.clone());
     state.checkpoints.iter_mut().find(|c|c.checkpoint_id==cp).unwrap().is_tx_start=true;
     let handle=SessionActorHandle::spawn(config().with_reconstructed_context(state),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let basis = harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), cp.as_str()).unwrap();
+    assert_eq!(basis.0, "native-safe");
+    let sealed = state_seal_seq(&store, &sid, cp.as_str());
+    assert_eq!(basis.1, sealed);
     handle.submit_turn(TurnRequest::new("native delta")).await.unwrap();
     let first=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap();
     assert!(matches!(first.squash_outcome,Some(SquashOutcome::Executed{..})));
-    let before=handle.context_snapshot().await.unwrap();let seq=reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq;
-    let error=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap_err();
-    assert!(error.to_string().contains("UNSAFE_REWIND_ANCHOR"),"{error}");
-    assert_eq!(reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq,seq);
-    assert_eq!(serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),serde_json::to_value(before).unwrap());
-    handle.submit_turn(TurnRequest::new("still usable after rejection")).await.unwrap();
+    let first_cp = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    assert!(first_cp.as_str().starts_with("ckpt-squash"));
+    assert!(state_seal_seq(&store, &sid, first_cp.as_str()) > sealed);
+    assert_eq!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), first_cp.as_str()), Some(basis.clone()));
+    assert!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, "other-session", first_cp.as_str()).is_none());
+    let state = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    assert!(state.window_messages.iter().any(|m| m.role == harness_types::Role::System && m.seq > sealed));
+    let second=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap();
+    assert!(matches!(second.squash_outcome,Some(SquashOutcome::Executed{..})));
+    let second_cp = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    assert_ne!(first_cp, second_cp);
+    assert_eq!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), second_cp.as_str()), Some(basis));
+    handle.shutdown().await.unwrap();
+
+    let mut state = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    state.tx_start_checkpoint_id = Some(second_cp.clone());
+    state.checkpoints.iter_mut().find(|c| c.checkpoint_id == second_cp).unwrap().is_tx_start = true;
+    let handle = SessionActorHandle::spawn(config().with_reconstructed_context(state), backend,
+        Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let auto = handle.submit_turn(TurnRequest::new("new exploration").with_explicit_squash(true)).await.unwrap();
+    assert!(auto.squash_triggered);
+    assert!(matches!(auto.squash_outcome, Some(SquashOutcome::Executed { .. })));
+    let handoff = handle.compact(ActorCompactRequest { mode: CompactMode::SkeletalHandoff,
+        target_checkpoint_id: None, explicit_squash_requested: false }).await.unwrap();
+    assert!(handoff.handoff_result.is_some());
+    assert!(harness_runtime::rewind::sealed_checkpoint_native_ref(&store, sid.as_str(), second_cp.as_str()).is_none());
     handle.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
 
-// 回合末自动挤压回退到无原生锚点的边界（上一次挤压检查点）时必须放弃，否则桥接每回合重建 / An automatic squash onto an anchorless boundary is skipped instead of forcing a rebuild.
+fn state_seal_seq(store: &Store, sid: &SessionId, checkpoint: &str) -> u64 {
+    store.read_with(|c| Ok(c.query_row(
+        "SELECT seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
+         AND json_extract(payload_json,'$.checkpoint_id')=?2", (sid.as_str(), checkpoint), |r| r.get(0),
+    )?)).unwrap()
+}
+
+// A boundary with no deliverable native anchor must not activate a squash.
 #[tokio::test]
 async fn automatic_claude_squash_skips_a_boundary_without_native_anchor() {
     let tmp=TempDir::new().unwrap();let root=tmp.path().join("workspace");fs::create_dir_all(&root).unwrap();
@@ -109,6 +140,7 @@ async fn automatic_claude_squash_skips_a_boundary_without_native_anchor() {
     let handle=SessionActorHandle::spawn(config().with_reconstructed_context(state),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
     let out=handle.submit_turn(TurnRequest::new("explore").with_explicit_squash(true)).await.unwrap();
     assert!(out.squash_triggered,"the turn must reach the squash step");
+    assert!(out.events.iter().any(|event| matches!(event, harness_types::events::PersistentEvent::ProviderWarning { code, .. } if code == "REWIND_SQUASH_SKIPPED")));
     assert!(matches!(out.squash_outcome,Some(SquashOutcome::NoActiveTransaction)),"{:?}",out.squash_outcome);
     let activated=store.read_with(|c|Ok(c.query_row("SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='context.activated' AND json_extract(payload_json,'$.reason')='rewind_squash'",[sid.as_str()],|r|r.get::<_,u64>(0))?)).unwrap();
     assert_eq!(activated,0);

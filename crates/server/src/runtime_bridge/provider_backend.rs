@@ -305,15 +305,14 @@ impl RuntimeBackend for SessionBackend {
     fn validate_rewind_target(
         &self,
         session: &SessionId,
-        _provider: &ProviderId,
+        provider: &ProviderId,
         anchor: &str,
     ) -> std::result::Result<(), RuntimeError> {
-        self.registry
-            .claude_bridge()
-            .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR".into()))?
-            .validate_rewind(session.as_str(), anchor)
-            .map(|_| ())
-            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))
+        let unavailable = || RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: missing Claude provider or store".into());
+        let entry = self.registry.get_provider(provider.as_str()).ok_or_else(unavailable)?;
+        let bridge = self.registry.claude_bridge().ok_or_else(unavailable)?;
+        let store = self.registry.store.lock().expect("registry store").clone().ok_or_else(unavailable)?;
+        super::checkpoints::validate_claude_checkpoint_anchor(&store, &bridge, &entry.kind, session.as_str(), anchor)
     }
     fn context_window_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         self.registry.model_window(provider.as_str(), model)
@@ -770,6 +769,7 @@ impl ProviderRegistry {
                     .transpose()?
                     .flatten();
                 let mut reset = false;
+                let mut pending_rewind = None;
                 if let Some((_, spec)) = &transition {
                     if matches!(
                         spec.reason,
@@ -782,19 +782,19 @@ impl ProviderRegistry {
                                 .as_ref()
                                 .and_then(|s| checkpoint_native_ref(s, &session_id, cp.as_str()))
                         });
-                        let prepared = native.as_ref().is_some_and(|(anchor, cut)| {
-                            let delta = spec
-                                .active_messages
-                                .iter()
-                                .filter(|m| m.role == Role::System || m.seq > *cut)
-                                .map(message_text)
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            claude
-                                .prepare_rewind(&session_id, Some(anchor), &delta)
-                                .is_ok()
-                        });
-                        if !prepared {
+                        let prepared = (|| {
+                            let (anchor, cut) = native.ok_or_else(|| "no deliverable sealed native checkpoint".to_owned())?;
+                            let native = resume_ref.as_deref().ok_or_else(|| "no persisted native Claude session".to_owned())?;
+                            if claude.claude_session_id(&session_id).as_deref().is_some_and(|live| live != native) {
+                                return Err("the live and persisted native Claude sessions differ".to_owned());
+                            }
+                            claude.validate_transcript_rewind(native, &ws_root, &anchor).map_err(|e| e.to_string())?;
+                            let delta = spec.active_messages.iter()
+                                .filter(|m| m.role == Role::System || m.seq > cut)
+                                .map(message_text).collect::<Vec<_>>().join("\n");
+                            Ok((anchor, delta))
+                        })();
+                        if let Err(reason) = prepared {
                             // 只恢复已持久接受的激活，不放宽 RPC 锚点校验 / Recover accepted activations only; keep RPC anchor validation.
                             claude.close_session(&session_id);
                             reset = true;
@@ -811,10 +811,12 @@ impl ProviderRegistry {
                                 &session_id,
                                 "provider.warning",
                                 Some(&run_id_ev),
-                                json!({"code":"REWIND_RECOVERED","message":"回退后的桥接已重建，已用 Squash 上下文新开 Claude 会话，可继续对话 / Lost bridge whitelist; resumed a new Claude conversation with Squash context"}),
+                                json!({"code":"REWIND_RECOVERED","message":format!("已用 Squash 上下文新开 Claude 会话 / Rebuilt Claude conversation with Squash context: {reason}"),"reason":reason}),
                                 None,
                                 auth::now_ms(),
                             );
+                        } else {
+                            pending_rewind = prepared.ok();
                         }
                     } else {
                         claude.close_session(&session_id);
@@ -895,7 +897,7 @@ impl ProviderRegistry {
                     let model = json!(request.model_id).to_string();
                     store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                 }
-                if !reset && transition.is_none() {
+                if !reset {
                     if let (Some(store), Some(native_ref)) = (resume_store.as_ref(), resume_ref.as_deref()) {
                         let live_ref = claude.claude_session_id(&session_id);
                         if live_ref.as_deref().is_none_or(|id| id == native_ref) {
@@ -929,13 +931,12 @@ impl ProviderRegistry {
                 opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip);
                 opts.context_handoff = window_options;
                 opts.input_boundary_endpoint = input_boundary_endpoint;
-                opts.recovery_context = transition.as_ref().map(|(_, spec)| {
-                    spec.active_messages
-                        .iter()
-                        .map(message_text)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
+                if !reset {
+                    if let Some((anchor, delta)) = pending_rewind {
+                        opts.resume_session_at = Some(anchor);
+                        opts.system_squash = Some(delta);
+                    }
+                }
                 opts.mcp_env = Some(mcp_env);
                 opts.restore_session_id = if reset { None } else { resume_ref.clone() };
                 let stream = claude

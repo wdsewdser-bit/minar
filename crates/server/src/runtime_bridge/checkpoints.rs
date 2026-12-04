@@ -142,11 +142,30 @@ pub(super) fn checkpoint_native_ref(
     sid: &str,
     checkpoint: &str,
 ) -> Option<(String, u64)> {
-    store.read_with(|c| {
-        let mut q=c.prepare("SELECT json_extract(payload_json,'$.backend_checkpoint_ref'),seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed' AND json_extract(payload_json,'$.checkpoint_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
-        let mut rows=q.query((sid,checkpoint))?;
-        Ok(if let Some(r)=rows.next()? {r.get::<_,Option<String>>(0)?.map(|anchor| (anchor,r.get::<_,u64>(1).unwrap_or(0)))} else {None})
-    }).ok().flatten()
+    harness_runtime::rewind::sealed_checkpoint_native_ref(store, sid, checkpoint)
+}
+
+/// Validate the sealed anchor against the persisted native session, not the bridge process.
+pub(super) fn validate_claude_checkpoint_anchor(
+    store: &Store,
+    bridge: &harness_providers::claude_bridge::ClaudeBridge,
+    kind: &str,
+    sid: &str,
+    anchor: &str,
+) -> std::result::Result<(), RuntimeError> {
+    let native = load_backend_resume(store, kind, sid)
+        .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no persisted native session".into()))?;
+    if bridge.claude_session_id(sid).as_deref().is_some_and(|live| live != native) {
+        return Err(RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: live and persisted native sessions differ".into()));
+    }
+    let path: String = store.read_with(|c| Ok(c.query_row(
+        "SELECT w.path_display FROM session s JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1",
+        [sid], |r| r.get(0),
+    )?))?;
+    let path = PathBuf::from(path);
+    let cwd = std::fs::canonicalize(&path).unwrap_or(path);
+    bridge.validate_transcript_rewind(&native, &cwd, anchor)
+        .map_err(|err| RuntimeError::InvalidArgument(err.to_string()))
 }
 
 struct RewindBarrier<'a> { service: &'a RuntimeService, sid: &'a str }
@@ -257,11 +276,9 @@ impl RuntimeService {
             }
             if mode != harness_types::rpc::RevertMode::FilesOnly {
                 if let Some(cp) = cp {
-                    self.validate_native_target(
-                        sid,
-                        &snapshot.active.provider_id,
-                        cp.backend_checkpoint_ref.as_deref(),
-                    )?;
+                    let native = checkpoint_native_ref(&self.store, sid, cp.checkpoint_id.as_str());
+                    self.validate_native_target(sid, &snapshot.active.provider_id,
+                        native.as_ref().map(|(anchor, _)| anchor.as_str()))?;
                 }
             }
             let cutoff = match &revert_target {
@@ -297,13 +314,10 @@ impl RuntimeService {
                     target.map(harness_types::CheckpointId::new).as_ref(),
                 )
                 .map_err(runtime_rpc_error)?;
-                self.validate_native_target(
-                    sid,
-                    &snapshot.active.provider_id,
-                    basis
-                        .as_ref()
-                        .and_then(|cp| cp.backend_checkpoint_ref.as_deref()),
-                )?;
+                let native = basis.as_ref().and_then(|cp|
+                    checkpoint_native_ref(&self.store, sid, cp.checkpoint_id.as_str()));
+                self.validate_native_target(sid, &snapshot.active.provider_id,
+                    native.as_ref().map(|(anchor, _)| anchor.as_str()))?;
             }
             let expected = if mode == harness_types::rpc::CompactMode::RewindSquash {
                 let basis = harness_runtime::rewind::resolve_squash_checkpoint(&context.checkpoints, context.tx_start_checkpoint_id.as_ref(), target.map(harness_types::CheckpointId::new).as_ref()).map_err(runtime_rpc_error)?;
@@ -430,8 +444,7 @@ impl RuntimeService {
             let bridge = self.registry.claude_bridge().ok_or_else(Error::internal)?;
             if bridge.capabilities().rewind_available {
                 let anchor = anchor.ok_or_else(|| Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR"))?;
-                bridge
-                    .validate_rewind(sid, anchor)
+                validate_claude_checkpoint_anchor(&self.store, &bridge, &entry.kind, sid, anchor)
                     .map_err(|_| Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR"))?;
             }
         }

@@ -354,6 +354,22 @@ async function defaultSdkQueryLoader() {
   return mod.query;
 }
 
+function transcriptHasRewindAnchor(file, sessionId, anchor) {
+  if (!file || typeof anchor !== 'string' || !anchor) return false;
+  try {
+    return fs.readFileSync(file, 'utf8').split('\n').some((line) => {
+      let row;
+      try { row = JSON.parse(line); } catch { return false; }
+      const content = row?.message?.content;
+      return row?.uuid === anchor && row.type === 'assistant' && row.isSidechain !== true &&
+        (row.sessionId == null || row.sessionId === sessionId) && Array.isArray(content) &&
+        content.some((block) => typeof block?.type === 'string' &&
+          !['thinking', 'redacted_thinking'].includes(block.type)) &&
+        !content.some((block) => block?.type === 'tool_use');
+    });
+  } catch { return false; }
+}
+
 export class ClaudeBridgeSession {
   constructor(options = {}) {
     this.state = SessionState.CLOSED;
@@ -589,7 +605,7 @@ export class ClaudeBridgeSession {
   #turnGeneration;
   #initGeneration;
   #stopPromise = null;
-  #safeRewindAnchors = new Map();
+  #stripProtectedAnchors = new Map();
 
   emit(event, data = {}) {
     this.#emitEvent({
@@ -959,11 +975,15 @@ export class ClaudeBridgeSession {
           { resume_session_at: resumeSessionAt, rewind_available: false }
         );
       }
-      // 显式 UUID 与自动选择走同一白名单：只接受本桥接实际观测、工具闭合的 safe_rewind_anchor。
-      // Explicit UUIDs never bypass the observed tool-closed safe_rewind_anchor registry.
-      if (!this.#safeRewindAnchors.get(targetSessionId)?.has(resumeSessionAt)) {
+      // The Rust host supplies a sealed anchor and the current native transcript.
+      // Recheck membership here so a rebuilt bridge or a removed anchor fails safely.
+      const transcript = params.transcript_path ?? params.transcriptPath ??
+        this.transcriptResolver?.(targetSessionId, this.cwd) ??
+        (targetSessionId === this.sessionId ? this.transcriptPath : null);
+      if ((this.sessionId && this.sessionId !== targetSessionId) ||
+          !transcriptHasRewindAnchor(transcript, targetSessionId, resumeSessionAt)) {
         throw new BridgeError('UNSAFE_REWIND_ANCHOR',
-          'Rewind requires an observed tool-closed safe_rewind_anchor for this session',
+          'Rewind checkpoint UUID is not in the current native transcript',
           { resume_session_at: resumeSessionAt, session_id: targetSessionId });
       }
     }
@@ -1719,8 +1739,8 @@ export class ClaudeBridgeSession {
       const observed = this.activeTurn?.assistantUuids.at(-1);
       if (this.sessionId && typeof msg.uuid === 'string' && msg.uuid.length > 0 &&
           observed?.uuid === msg.uuid && observed.rewind_safe === true) {
-        let anchors = this.#safeRewindAnchors.get(this.sessionId);
-        if (!anchors) this.#safeRewindAnchors.set(this.sessionId, anchors = new Set());
+        let anchors = this.#stripProtectedAnchors.get(this.sessionId);
+        if (!anchors) this.#stripProtectedAnchors.set(this.sessionId, anchors = new Set());
         anchors.add(msg.uuid);
       }
       const content = Array.isArray(msg.message.content) ? msg.message.content : [];
@@ -1834,8 +1854,8 @@ export class ClaudeBridgeSession {
       safe_rewind_anchor: turn?.safeRewindAnchor || null,
     };
     if (summary.session_id) {
-      let anchors = this.#safeRewindAnchors.get(summary.session_id);
-      if (!anchors) this.#safeRewindAnchors.set(summary.session_id, anchors = new Set());
+      let anchors = this.#stripProtectedAnchors.get(summary.session_id);
+      if (!anchors) this.#stripProtectedAnchors.set(summary.session_id, anchors = new Set());
       for (const observed of summary.assistant_uuids) {
         if (observed.rewind_safe === true && typeof observed.uuid === 'string' && observed.uuid.length > 0) {
           anchors.add(observed.uuid);
@@ -1966,7 +1986,7 @@ export class ClaudeBridgeSession {
     const protectedUuids = [
       ...(Array.isArray(params.protected_uuids) ? params.protected_uuids : []),
       // Published intermediate checkpoints must remain executable after stripping too.
-      ...(this.#safeRewindAnchors.get(params.session_id || this.sessionId) || []),
+      ...(this.#stripProtectedAnchors.get(params.session_id || this.sessionId) || []),
       this.lastTurnSummary?.safe_rewind_anchor,
     ].filter(Boolean);
 

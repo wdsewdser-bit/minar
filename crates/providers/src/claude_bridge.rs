@@ -136,14 +136,13 @@ pub struct ClaudeTurnOptions {
     pub image_content: Vec<Value>,
     pub thinking: ThinkingLevel,
     pub effort_levels: Option<Vec<ThinkingLevel>>,
+    /// Sealed checkpoint UUID reserved for this turn, bound to restore_session_id when provided.
     pub resume_session_at: Option<String>,
     /// 重启后从持久化存储读回的 claude_session_id；仅在内存中尚无会话时套用。
     /// Persisted claude_session_id restored after a restart (only applied when none is live).
     pub restore_session_id: Option<String>,
     pub use_safe_anchor: bool,
     pub system_squash: Option<String>,
-    /// 白名单丢失时重建的完整已接受上下文 / Complete accepted context for whitelist-loss recovery.
-    pub recovery_context: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
     pub streaming_input: bool,
     pub poll_quota: bool,
@@ -165,7 +164,6 @@ impl Default for ClaudeTurnOptions {
             restore_session_id: None,
             use_safe_anchor: false,
             system_squash: None,
-            recovery_context: None,
             mcp_env: None,
             streaming_input: true,
             poll_quota: false,
@@ -1949,6 +1947,7 @@ fn build_mcp_bundle(
 }
 
 struct PendingRewind {
+    native_session_id: String,
     resume_session_at: String,
     system_squash: Option<String>,
 }
@@ -2021,11 +2020,9 @@ struct ClaudeSessionState {
 
 impl ClaudeSessionState {
     fn cleanup_process_and_files(&mut self) {
-        // A new Node process has no whitelist: never advertise anchors from its predecessor.
+        // Only the live observation cache is reset; a reserved transcript anchor survives.
         self.safe_rewind_anchors.clear();
         self.last_safe_rewind_anchor = None;
-        // Preserve an accepted reservation so the next request can explicitly reject
-        // it after whitelist loss, rather than silently falling back to send_turn.
         if let Some(proc_client) = self.process.take() {
             proc_client.kill();
         }
@@ -2376,22 +2373,58 @@ impl ClaudeBridge {
         })
     }
 
-    /// 预约下一次回合执行 `resumeSessionAt` 闪回（也可配合 `BackendCommand::RewindTo`）。
+    /// Legacy in-memory command API. Runtime checkpoints use explicit turn options instead.
     pub fn prepare_rewind(
         &self,
         session_id: &str,
         anchor_uuid: Option<&str>,
         system_squash: &str,
     ) -> Result<String, ProviderError> {
-        self.rewind_inner(session_id, anchor_uuid, system_squash, true)
+        self.observed_rewind(session_id, anchor_uuid, system_squash, true)
     }
 
-    /// 只读检查闪回白名单，不预约副作用 / Validate a live anchor without scheduling side effects.
+    /// Validate membership of an already sealed anchor in the current native transcript.
+    /// The caller is responsible for obtaining the anchor from this session's sealed checkpoints.
+    pub fn validate_transcript_rewind(&self, native: &str, cwd: &Path, anchor: &str) -> Result<(), ProviderError> {
+        let unsafe_anchor = |reason: &str| ProviderError::Protocol {
+            message: format!("UNSAFE_REWIND_ANCHOR: {reason}"),
+        };
+        let path = resolve_claude_transcript_path(native, cwd, self.rewind_config_dir())
+            .ok_or_else(|| unsafe_anchor("no transcript path for the current Claude session"))?;
+        let file = std::fs::File::open(path)
+            .map_err(|err| unsafe_anchor(&format!("cannot open the current Claude transcript: {err}")))?;
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|err| unsafe_anchor(&format!("cannot read the current Claude transcript: {err}")))?;
+            let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
+            if row["uuid"].as_str() != Some(anchor) || anchor.is_empty()
+                || row["type"] != "assistant" || row["isSidechain"] == true
+                || (!row["sessionId"].is_null() && row["sessionId"] != native)
+            {
+                continue;
+            }
+            if row["message"]["content"].as_array().is_some_and(|content| {
+                content.iter().any(|block| block["type"].as_str().is_some_and(|kind|
+                    !matches!(kind, "thinking" | "redacted_thinking")))
+                    && !content.iter().any(|block| block["type"] == "tool_use")
+            }) {
+                return Ok(());
+            }
+        }
+        Err(unsafe_anchor("checkpoint UUID is not in the current Claude transcript"))
+    }
+
+    fn rewind_config_dir(&self) -> Option<&Path> {
+        self.config.claude_config_dir.as_deref().or_else(|| self.config.extra_env.iter().rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
+            .map(|(_, dir)| Path::new(dir)))
+    }
+
+    /// For callers with a live session entry; durable callers use validate_transcript_rewind.
     pub fn validate_rewind(&self, session_id: &str, anchor: &str) -> Result<String, ProviderError> {
-        self.rewind_inner(session_id, Some(anchor), "", false)
+        self.observed_rewind(session_id, Some(anchor), "", false)
     }
 
-    fn rewind_inner(&self, session_id: &str, anchor_uuid: Option<&str>, system_squash: &str, schedule: bool) -> Result<String, ProviderError> {
+    fn observed_rewind(&self, session_id: &str, anchor_uuid: Option<&str>, system_squash: &str, schedule: bool) -> Result<String, ProviderError> {
         let caps = self.capabilities();
         if !caps.rewind_available {
             let reason = self
@@ -2404,43 +2437,27 @@ impl ClaudeBridge {
                 capability: format!("rewind_to: {reason}"),
             });
         }
-        let entry = {
-            let map = self.sessions.lock().expect("sessions");
-            map.get(session_id).cloned()
-        }
-        .ok_or_else(|| ProviderError::Protocol {
-            message: format!("claude session not found for rewind: {session_id}"),
-        })?;
+        let entry = self.sessions.lock().expect("sessions").get(session_id).cloned()
+            .ok_or_else(|| ProviderError::Protocol {
+                message: format!("UNSAFE_REWIND_ANCHOR: no native session reference for {session_id}"),
+            })?;
         let mut g = entry.state.try_lock().map_err(|_| ProviderError::Protocol {
-            message: format!(
-                "claude session {session_id} is busy; cannot schedule rewind during active turn"
-            ),
+            message: format!("claude session {session_id} is busy; cannot schedule rewind during active turn"),
         })?;
-        if g.process.as_ref().is_none_or(|p| p.is_closed()) {
-            return Err(ProviderError::Protocol {
-                message: "UNSAFE_REWIND_ANCHOR: bridge whitelist is no longer live".to_owned(),
-            });
+        let target_uuid = anchor_uuid.filter(|s| !s.trim().is_empty())
+            .or(g.last_safe_rewind_anchor.as_deref())
+            .ok_or_else(|| ProviderError::Protocol {
+                message: "UNSAFE_REWIND_ANCHOR: no checkpoint UUID supplied or observed".to_owned(),
+            })?.to_owned();
+        let native = g.claude_session_id.as_deref().ok_or_else(|| ProviderError::Protocol {
+            message: "UNSAFE_REWIND_ANCHOR: no current native Claude session".to_owned(),
+        })?;
+        // This legacy API has no sealed-checkpoint store; require tool-closed observation
+        // for provenance, but not a live process. The runtime passes sealed anchors in options.
+        if !g.safe_rewind_anchors.contains(&target_uuid) {
+            return Err(ProviderError::Protocol { message: "UNSAFE_REWIND_ANCHOR: no tool-closed checkpoint provenance".to_owned() });
         }
-        let target_uuid = match anchor_uuid.filter(|s| !s.trim().is_empty()) {
-            Some(u) => {
-                if !g.safe_rewind_anchors.iter().any(|a| a == u) {
-                    return Err(ProviderError::Protocol {
-                        message: format!(
-                            "UNSAFE_REWIND_ANCHOR: '{u}' is not an observed tool-closed anchor for session {session_id}"
-                        ),
-                    });
-                }
-                u.to_owned()
-            }
-            None => g
-                .last_safe_rewind_anchor
-                .clone()
-                .ok_or_else(|| ProviderError::Protocol {
-                    message: format!(
-                        "UNSAFE_REWIND_ANCHOR: no tool-closed safe_rewind_anchor observed for session {session_id}"
-                    ),
-                })?,
-        };
+        self.validate_transcript_rewind(native, Path::new(&g.workspace_root), &target_uuid)?;
         let squash = if system_squash.trim().is_empty() {
             None
         } else {
@@ -2448,6 +2465,7 @@ impl ClaudeBridge {
         };
         if schedule {
             g.pending_rewind = Some(PendingRewind {
+                native_session_id: native.to_owned(),
                 resume_session_at: target_uuid.clone(),
                 system_squash: squash,
             });
@@ -2810,6 +2828,7 @@ impl ClaudeBridge {
         let selected = Arc::clone(&self.channel);
         let channel = self.channel();
         let env_vars = self.build_spawn_env(channel);
+        let rewind_config_dir = self.rewind_config_dir().map(Path::to_path_buf);
         let startup_selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let capabilities_arc = Arc::clone(&self.capabilities);
         let quota=Arc::clone(self.channel_quota(channel));
@@ -2877,6 +2896,9 @@ impl ClaudeBridge {
             // 重启续接：仅在内存中尚无原生会话时套用持久化读回的 claude_session_id。
             if let Some(restore) = options.restore_session_id.as_deref() {
                 let restore = restore.trim();
+                if options.resume_session_at.is_some() && guard.claude_session_id.as_deref().is_some_and(|id| id != restore) {
+                    return Err(ProviderError::Protocol { message: "UNSAFE_REWIND_ANCHOR: the native Claude session changed before rewind".to_owned() });
+                }
                 if !restore.is_empty() && guard.claude_session_id.is_none() {
                     guard.claude_session_id = Some(restore.to_owned());
                 }
@@ -2899,16 +2921,8 @@ impl ClaudeBridge {
                 }
             }
             let needs_spawn = guard.process_channel != channel || guard.process.as_ref().is_none_or(|p| p.is_closed());
-            let mut recovery_warning = None;
-            let mut recovery_input = None;
             if needs_spawn {
-                let lost_rewind = guard.pending_rewind.take();
                 guard.cleanup_process_and_files();
-                if let Some(reservation) = lost_rewind {
-                    guard.claude_session_id = None;
-                    recovery_input = options.recovery_context.clone().or(reservation.system_squash);
-                    recovery_warning = Some("[REWIND_RECOVERED] 闪回白名单已丢失，已新开 Claude 会话并带 Squash 前缀 / Lost rewind whitelist; started a new Claude conversation with Squash prefix".to_owned());
-                }
             }
 
             let mcp_bundle = build_mcp_bundle(
@@ -3003,7 +3017,13 @@ impl ClaudeBridge {
                     retryable: false,
                 })?;
 
-            let queued_rewind = guard.pending_rewind.take();
+            // Explicit options are a complete reservation and take precedence over the legacy command slot.
+            let queued_rewind = guard.pending_rewind.take().filter(|_| options.resume_session_at.is_none());
+            if queued_rewind.as_ref().is_some_and(|pending|
+                guard.claude_session_id.as_deref() != Some(pending.native_session_id.as_str())
+            ) {
+                return Err(ProviderError::Protocol { message: "UNSAFE_REWIND_ANCHOR: the native Claude session changed after reservation".to_owned() });
+            }
             let effective_resume_at = options
                 .resume_session_at
                 .clone()
@@ -3028,7 +3048,7 @@ impl ClaudeBridge {
                 });
             }
 
-            let effective_prompt = match recovery_input.or(effective_squash).filter(|s| !s.trim().is_empty()) {
+            let effective_prompt = match effective_squash.filter(|s| !s.trim().is_empty()) {
                 Some(sq) => format!("[Rewind-Squash Summary]\n{sq}\n\n{user_prompt}"),
                 None => user_prompt.clone(),
             };
@@ -3073,6 +3093,13 @@ impl ClaudeBridge {
                 turn_params["resume_session_at"] = json!(anchor);
             } else if options.use_safe_anchor {
                 turn_params["use_safe_anchor"] = json!(true);
+            }
+            if effective_resume_at.is_some() || options.use_safe_anchor {
+                if let Some(path) = guard.claude_session_id.as_deref().and_then(|id|
+                    resolve_claude_transcript_path(id, Path::new(&guard.workspace_root), rewind_config_dir.as_deref())
+                ) {
+                    turn_params["transcript_path"] = json!(path);
+                }
             }
             let sys_prompt = guard.system_layers.join("\n\n");
             if !sys_prompt.trim().is_empty() {
@@ -3122,7 +3149,6 @@ impl ClaudeBridge {
             drop(guard);
 
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-            if let Some(message)=recovery_warning {let _=ev_tx.send(Ok(BackendEvent::Warning{message}));}
             for w in startup_warnings {
                 let _ = ev_tx.send(Ok(BackendEvent::Warning {
                     message: format!("[{}] {}", w.code, w.message),
@@ -3546,9 +3572,7 @@ impl BackendControl for ClaudeBridge {
                     .iter()
                     .map(|(sid, entry)| {
                         entry.state.try_lock().ok().map(|g| {
-                            (g.process.as_ref().is_some_and(|p| !p.is_closed())
-                                && g.safe_rewind_anchors.iter().any(|a| a == anchor))
-                            .then(|| sid.clone())
+                            g.safe_rewind_anchors.iter().any(|a| a == anchor).then(|| sid.clone())
                         })
                     })
                     .collect::<Option<Vec<_>>>()

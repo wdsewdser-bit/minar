@@ -3409,9 +3409,12 @@ where
 
     /// 回合检查点的原生锚点由宿主写进封口事件，内存条目可能没有 / The host records anchors in the sealed event; live entries may lack them.
     fn checkpoint_anchor(&self, cp: &CheckpointEntry) -> Option<String> {
-        cp.backend_checkpoint_ref.clone().or_else(|| self.store.as_ref()?.read_with(|c| Ok(c.query_row(
-            "SELECT json_extract(payload_json,'$.backend_checkpoint_ref') FROM event WHERE stream_id=?1 AND type='checkpoint.sealed' AND json_extract(payload_json,'$.checkpoint_id')=?2 ORDER BY gseq DESC LIMIT 1",
-            (self.session_id.as_str(), cp.checkpoint_id.as_str()), |r| r.get::<_, Option<String>>(0))?)).ok().flatten())
+        match self.store.as_ref() {
+            Some(store) => crate::rewind::sealed_checkpoint_native_ref(
+                store, self.session_id.as_str(), cp.checkpoint_id.as_str(),
+            ).map(|(anchor, _)| anchor),
+            None => cp.backend_checkpoint_ref.clone(),
+        }
     }
 
     fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
@@ -4180,10 +4183,18 @@ where
                 let caps = self.backend.capabilities_for(&provider);
                 let needs_anchor = caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt;
                 let tx_anchor = self.tx_start_checkpoint.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
-                let undeliverable = needs_anchor && self.tx_start_checkpoint.is_some()
-                    && !tx_anchor.as_deref().is_some_and(|anchor|
-                        self.backend.validate_rewind_target(&self.session_id, &provider, anchor).is_ok());
-                if undeliverable {
+                let validation = if needs_anchor && self.tx_start_checkpoint.is_some() {
+                    tx_anchor.as_deref()
+                        .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))
+                        .and_then(|anchor| self.backend.validate_rewind_target(&self.session_id, &provider, anchor))
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = validation {
+                    turn.events.push(PersistentEvent::ProviderWarning {
+                        code: "REWIND_SQUASH_SKIPPED".into(),
+                        message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),
+                    });
                     self.tx_start_checkpoint = None;
                     self.exploration_basis_checkpoint = None;
                     self.cumulative_tx_exploration_tokens = 0;
@@ -4798,8 +4809,9 @@ where
                     request.target_checkpoint_id.as_ref(),
                 )?;
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+                let basis_anchor = basis_cp.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
                 if caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt {
-                    let anchor = basis_cp.as_ref().and_then(|cp| cp.backend_checkpoint_ref.as_deref())
+                    let anchor = basis_anchor.as_deref()
                         .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))?;
                     self.backend.validate_rewind_target(&self.session_id, &self.tier_router.active().provider_id, anchor)?;
                 }
@@ -4813,7 +4825,7 @@ where
                     Some(cp) => (
                         Some(cp.checkpoint_id.clone()),
                         cp.through_seq,
-                        cp.backend_checkpoint_ref.clone(),
+                        basis_anchor,
                     ),
                     None => (None, 0, None),
                 };

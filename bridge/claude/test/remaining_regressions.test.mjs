@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { writeRewindFixture } from './rewind_fixture.mjs';
 import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
@@ -30,7 +31,7 @@ function taskkill(c, release) {
   return tk;
 }
 
-test('rewind_explicit_unknown_unsafe_cross_session_and_safe_flag_override_are_rejected', async () => {
+test('rewind_explicit_unknown_unsafe_cross_session_and_safe_flag_override_are_rejected', async (t) => {
   let calls = 0;
   const s = new ClaudeBridgeSession({ selfCheckFn, sdkQuery: () => {
     calls++;
@@ -41,20 +42,27 @@ test('rewind_explicit_unknown_unsafe_cross_session_and_safe_flag_override_are_re
       yield { type: 'result', session_id: 'session-one' };
     })();
   } });
-  await s.initialize();
+  const transcript = writeRewindFixture(t, 'session-one', ['safe',
+    { type: 'assistant', uuid: 'unsafe', message: { content: [{ type: 'tool_use', id: 'open' }] } },
+  ]);
+  await s.initialize({ transcript_path: transcript });
   await (await s.sendTurn({ prompt: 'seed' })).completion;
   for (const params of [
     { resume_session_at: 'unsafe' },
     { resume_session_at: 'unsafe', use_safe_anchor: true },
     { resumeSessionAt: 'unobserved' },
-    { resume_session_at: 'safe', session_id: 'different-session' },
+    { resume_session_at: 'safe', session_id: 'different-session', transcript_path: transcript },
   ]) {
     await assert.rejects(s.sendTurn({ prompt: 'rewind', ...params }), { code: 'UNSAFE_REWIND_ANCHOR' });
     assert.equal(s.state, SessionState.IDLE);
   }
   assert.equal(calls, 1);
   // A safe anchor from an earlier turn remains usable after another turn.
-  await (await s.sendTurn({ prompt: 'noise' })).completion;
+  const noise = await (await s.sendTurn({ prompt: 'noise' })).completion;
+  assert.equal(noise.safe_rewind_anchor, 'new-safe');
+  await assert.rejects(s.sendTurn({ prompt: 'observed but not in the transcript', resume_session_at: 'new-safe' }),
+    { code: 'UNSAFE_REWIND_ANCHOR' });
+  assert.equal(calls, 2);
   await (await s.sendTurn({ prompt: 'rewind', resume_session_at: 'safe' })).completion;
   await s.stop();
 });
