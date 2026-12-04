@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { featurePatch, featureSaveRequest, runSaveItems, summarizeSave, validateProviderDraft } from "../src/settingsSave.ts";
 import { readFileSync } from "node:fs";
-import { applyPreset, detectPreset, FEATURE_FLAGS_META, normalizeFeatures, PRESET_FEATURES } from "../src/settingsCore.ts";
+import { applyPreset, detectPreset, FEATURE_FLAGS_META, normalizeFeatures, PRESET_META, PRESET_FEATURES } from "../src/settingsCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { filterSessions, towerDigest, worstQuotaPercent, activityGroup } from "../src/uiCore.ts";
 import { resolveTheme, zhOnly } from "../src/prefs.ts";
@@ -38,7 +38,8 @@ test("feature drafts save as a preset only while untouched, otherwise as a minim
   const saved = applyPreset("balanced");
   const preset = applyPreset("ultra_saver");
   assert.deepEqual(featureSaveRequest(saved, preset, "ultra_saver"), { kind: "preset", preset: "ultra_saver" });
-  const tweaked = { ...preset, enable_prefetch: false };
+  assert.equal(preset.enable_prefetch, false);
+  const tweaked = { ...preset, enable_prefetch: true };
   const req = featureSaveRequest(saved, tweaked, "ultra_saver");
   assert.equal(req?.kind, "patch");
   assert.deepEqual(req && req.kind === "patch" ? req.patch : null, featurePatch(saved, tweaked));
@@ -114,7 +115,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
 
   const sparseFromBackend = {
     enable_browser: true,
-    enable_prefetch: true,
+    enable_prefetch: false,
     enable_rationale: true,
     enable_rewind_squash: true,
     enable_thinking_tail_strip: true,
@@ -137,6 +138,13 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   });
   assert.equal(nextState.activePreset, "ultra_saver");
   assert.equal(nextState.features.soft_gate, true);
+
+  const savedWithPrefetch = reduceState(nextState, {
+    type: "features.updated",
+    features: { ...sparseFromBackend, enable_prefetch: true },
+  });
+  assert.equal(savedWithPrefetch.features.enable_prefetch, true);
+  assert.equal(savedWithPrefetch.activePreset, null);
 
   for (const key of ["compact_edit_ack", "object_object_hint"] as const) {
     assert.equal(nextState.features[key], false);
@@ -187,8 +195,16 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   assert.ok(settingsSrc.includes("本地 Gemini 原生网关"), "agy_gateway description mismatch");
   assert.ok(settingsSrc.includes("默认开"), "soft_gate / enable_browser default-on note missing");
   for (const f of FEATURE_FLAGS_META) {
-    assert.ok(settingsSrc.includes(`${f.key}:`), `FLAG_DESC missing ${f.key}`);
+    assert.ok((f.descZh && settingsSrc.includes("flag.descZh")) || settingsSrc.includes(`${f.key}:`), `Missing description for ${f.key}`);
   }
+  const contextSaver = PRESET_META.find((preset) => preset.id === "ultra_saver");
+  assert.equal(contextSaver?.zh, "节省上下文");
+  assert.equal(contextSaver?.en, "Context Saver");
+  const stripThinking = FEATURE_FLAGS_META.find((flag) => flag.key === "enable_rationale");
+  assert.equal(stripThinking?.zh, "剥离过期思考");
+  assert.equal(stripThinking?.en, "Strip Outdated Thinking");
+  assert.match(stripThinking?.descZh ?? "", /理由始终选填/);
+  assert.match(stripThinking?.descEn ?? "", /rationales are always optional/);
   assert.equal(normalizeFeatures({}).soft_gate, true);
   assert.equal(normalizeFeatures({}).enable_browser, true);
 });

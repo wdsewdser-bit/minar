@@ -20,7 +20,7 @@ mod tool_images;
 use harness_types::events::{Block, Message};
 
 pub use note_parser::{
-    extract_notes, extract_notes_with_seqs, strip_historical_thinking, validate_rationale,
+    extract_notes, extract_notes_with_seqs, strip_historical_thinking,
     NoteExtractionResult,
 };
 pub use rewind_squash::{

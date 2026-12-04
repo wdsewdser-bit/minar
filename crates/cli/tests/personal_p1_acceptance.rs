@@ -907,12 +907,10 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                     .as_str()
                                     .is_some_and(|s| s.contains("MISSING_RATIONALE"))
                         });
-                        assert_eq!(failed, enabled);
+                        assert!(!failed, "missing rationale must not block either toggle state");
                         let outputs = tool_outputs(requests.last().unwrap()).join("\n");
-                        assert_eq!(outputs.contains("MISSING_RATIONALE"), enabled);
-                        if !enabled {
-                            assert!(outputs.contains("42"));
-                        }
+                        assert!(!outputs.contains("MISSING_RATIONALE"));
+                        assert!(outputs.contains("42"));
                     }
                     "enable_silent_preflight" => {
                         let(events,requests)=behavior_turn(&h,&mut ws,&sid,"preflight",vec![call("preflight","run_code",json!({"code":"return await h.write('broken.json', '{', {force:true});"}))],"ok").await;

@@ -153,7 +153,7 @@ async fn run_and_commit(
     let timings = m.timings.clone();
     let router = TierRouter::new(f.service.load_tier_config(sid, Tier::Low, None).unwrap()).unwrap();
     let mut out = SmartSlicePrefetcher::new(Arc::new(m), Arc::new(NoopPrefetchEvents))
-        .run(&HarnessFeatures::ultra_saver(), &router, PrefetchInput {
+        .run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router, PrefetchInput {
             input_id: InputId::new("next"),
             skip_prefetch: false,
             workspace_root,

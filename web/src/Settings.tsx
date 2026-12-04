@@ -56,7 +56,6 @@ const FLAG_DESC: Record<string, string> = {
   enable_chat_image_preview: "工具卡摘要行显示截图缩略图，悬停预览，点击打开会话图片灯箱（默认开）",
   enable_turn_quota: "记录回合前后的账号级订阅额度读数，包含同期其他会话的消耗（默认开）",
   enable_prefetch: "回答前先定位相关源码切片，减少主模型自己读文件",
-  enable_rationale: "要求模型给出简短理由，并结晶冗长的思考",
   enable_rewind_squash: "回退时把检查点之间的微事务折叠成摘要",
   enable_thinking_tail_strip: "回合空闲后剥离末尾的思考块，缩短上下文",
   enable_silent_preflight: "批量操作前做两层静默预检",
@@ -413,7 +412,7 @@ export function Settings(props: SettingsProps) {
                 <For each={FEATURE_FLAGS_META.filter((f) => f.group === "core")}>
                   {(flag) => (
                     <div class="row">
-                      <div class="row-l"><div>{flag.zh}</div><div class="row-d">{FLAG_DESC[flag.key] ?? ""}</div></div>
+                      <div class="row-l"><div>{flag.zh}</div><div class="row-d">{flag.descZh ?? FLAG_DESC[flag.key] ?? ""}</div></div>
                       <Toggle label={flag.zh} disabled={featuresUnavailable()} checked={Boolean(features()[flag.key])} onChange={(v) => { setFeatureDraft({ ...features(), [flag.key]: v }); setPresetDraft(null); }} />
                     </div>
                   )}
@@ -454,7 +453,7 @@ export function Settings(props: SettingsProps) {
                 <For each={FEATURE_FLAGS_META.filter((f) => f.group === "experimental")}>
                   {(flag) => (
                     <div class="row">
-                      <div class="row-l"><div>{flag.zh}</div><div class="row-d">{FLAG_DESC[flag.key] ?? ""}</div></div>
+                      <div class="row-l"><div>{flag.zh}</div><div class="row-d">{flag.descZh ?? FLAG_DESC[flag.key] ?? ""}</div></div>
                       <Toggle label={flag.zh} disabled={featuresUnavailable()} checked={Boolean(features()[flag.key])} onChange={(v) => { setFeatureDraft({ ...features(), [flag.key]: v }); setPresetDraft(null); }} />
                     </div>
                   )}

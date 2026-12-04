@@ -4,7 +4,7 @@
 //! 设计约束（已封板）：
 //! - 禁止永久惩罚字段（无 `permanently_disabled` 或永久黑名单）。
 //! - 禁止流式主动断流与 `run_code` 执行中 JS 中断器。
-//! - 前置严格次序：权限/路径安全校验 -> 参数结构与 `enable_rationale` -> BehaviorGate -> 实际工具执行。
+//! - 前置严格次序：权限/路径安全校验 -> 参数结构 -> BehaviorGate -> 实际工具执行。
 //! - `BehaviorSoftReject` 与 `ToolsError/PreflightFailed`、`observe_tool_slump`、子代理 `execute_observed` 完全隔离。
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -217,7 +217,7 @@ pub enum PreExecDecision {
     Disabled,
     /// 权限/路径安全校验未通过：绝不消耗重试凭证，绝不转为 BehaviorSoftReject。
     BlockedBySafetyOrPermission,
-    /// 参数结构或 `enable_rationale` 校验未通过：绝不提前消耗重试凭证。
+    /// 参数结构校验未通过：绝不提前消耗重试凭证。
     BlockedByParamsOrRationale,
     /// 放行执行（可能原子消费了一次性重试凭证，或附带后置提示）。
     Allow {

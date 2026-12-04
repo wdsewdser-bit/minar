@@ -1,5 +1,5 @@
-//! 代码块感知 <note> 提取器与 rationale / thinking 安全摘除（SPEC 4.3 & 1.8）。
-//! Code-fence-aware <note> extractor and rationale / thinking stripper (SPEC 4.3 & 1.8).
+//! 代码块感知 <note> 提取器与历史 thinking 安全摘除。
+//! Code-fence-aware <note> extractor and historical thinking stripper.
 //!
 //! 使用 `pulldown-cmark`（CommonMark 合规）获取代码块与行内代码的精确字节区间，
 //! 杜绝手写正则/状态机在缩进闭合围栏或跨行行内代码上的误判。
@@ -15,9 +15,6 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 
 use crate::normalize_newlines;
-
-/// 最小有效 rationale 字符数（不含空白字符）/ Minimum non-whitespace chars for rationale (SPEC 1.8).
-pub const MIN_RATIONALE_CHARS: usize = 15;
 
 /// <note> 提取结果（纯函数输出）/ Pure result of code-aware <note> extraction.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -490,30 +487,6 @@ fn strip_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
         out.push_str(&text[cursor..]);
     }
     out.trim().to_string()
-}
-
-/// 校验 run_code.rationale 参数（SPEC 1.8 MISSING_RATIONALE & 4.3）。
-/// Validate `run_code.rationale`: enforced (>= 15 non-whitespace chars) only when `enable_rationale` is true.
-pub fn validate_rationale(
-    rationale: Option<&str>,
-    features: &HarnessFeatures,
-) -> Result<(), RejectionError> {
-    if !features.enable_rationale {
-        return Ok(());
-    }
-    let effective_len = rationale
-        .map(|s| s.chars().filter(|c| !c.is_whitespace()).count())
-        .unwrap_or(0);
-    if effective_len < MIN_RATIONALE_CHARS {
-        return Err(RejectionError::new(
-            RejectionCode::MissingRationale,
-            format!(
-                "enable_rationale is true: rationale requires at least {} non-whitespace characters (got {})",
-                MIN_RATIONALE_CHARS, effective_len
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// 窗口内历史 thinking 安全摘除（SPEC 4.3）：剥离 `Block::Reasoning` 后清空失效的 `canonical_bytes_ref`，并移除空消息。

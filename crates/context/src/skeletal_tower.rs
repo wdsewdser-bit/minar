@@ -44,11 +44,12 @@ pub enum HandoffReason {
 pub enum HandoffAction {
     /// 特性开关 enable_skeletal_handoff == false，跳过抽骨换窗 / Skeletal handoff disabled.
     Disabled,
-    /// 未达到任何比例阈值 / Below all thresholds.
+    /// 未触发换窗或达到软水位 / No rollover trigger or soft watermark.
     None,
-    /// 达到 hint 比例（默认 0.50）：Idle 边界提示可换窗 / Hint to handoff at natural Idle breakpoint.
+    /// 达到 hint 软水位（默认 0.50），仅用于状态 / Hint watermark (default 0.50); status only.
     Hint,
-    /// 达到 urge 比例（默认 0.75）：要求本任务下一断点换窗 / Urge handoff at next breakpoint.
+    /// 达到 urge 软水位（默认 0.75），不注入提示；委派任务含 <note> 的无工具回复仍可按 UrgeThreshold 自动换窗。
+    /// Urge watermark (default 0.75); no model prompt. A tool-free delegation reply with a <note> can still roll over at UrgeThreshold.
     Urge,
     /// 达到 force 比例（默认 0.90）或缓存过期规则：强制换窗 / Force handoff.
     ForceHandoff { reason: HandoffReason },

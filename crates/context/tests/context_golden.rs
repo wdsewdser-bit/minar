@@ -6,14 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use harness_context::{
     assemble_rewind_squash, assemble_sandwich, build_skeletal_tower, dehydrate_long_code_blocks,
     effective_context_limit, evaluate_handoff, extract_notes_with_seqs, fold_expired_images, should_mark_tx_start,
-    strip_historical_thinking, validate_rationale, ChapterCard, HandoffAction, HandoffReason,
+    strip_historical_thinking, ChapterCard, HandoffAction, HandoffReason,
     HotFileEntry, LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput,
     SandwichInput, SkeletalTowerInput, SquashOutcome, SquashedFileDiff, TowerBudget,
     SQUASH_EXCERPT_SIDE_CHARS, SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
     DEFAULT_IMAGE_TTL_TURNS,
 };
 use harness_types::backend::{BackendCommand, RequestCapabilities};
-use harness_types::errors::RejectionCode;
 use harness_types::events::{
     BlobRef, Block, Message, NoteTag, PrefetchedSlice, Provenance, Role,
 };
@@ -174,7 +173,7 @@ fn golden_note_parser_cases() {
 }
 
 #[test]
-fn golden_rationale_validation_and_thinking_stripping() {
+fn golden_optional_rationale_schema_and_thinking_stripping() {
     let on = HarnessFeatures {
         enable_rationale: true,
         ..HarnessFeatures::ultra_saver()
@@ -184,15 +183,13 @@ fn golden_rationale_validation_and_thinking_stripping() {
         ..HarnessFeatures::ultra_saver()
     };
 
-    let err_missing = validate_rationale(None, &on).unwrap_err();
-    assert_eq!(err_missing.code, RejectionCode::MissingRationale);
-
-    let err_spaces = validate_rationale(Some("                    "), &on).unwrap_err();
-    assert_eq!(err_spaces.code, RejectionCode::MissingRationale);
-
-    assert!(validate_rationale(Some("定位到 parser.rs 边界溢出并已排除正则回溯方案"), &on).is_ok());
-    assert!(validate_rationale(None, &off).is_ok());
-    assert!(validate_rationale(Some("short"), &off).is_ok());
+    for features in [&on, &off] {
+        let schema = harness_types::features::tool_surface_for_features(features);
+        let params = &schema["tools"][0]["parameters"];
+        assert_eq!(params["properties"]["rationale"]["type"], "string");
+        assert!(params["properties"]["rationale"]["minLength"].is_null());
+        assert!(!params["required"].as_array().unwrap().iter().any(|field| field == "rationale"));
+    }
 
     let mut msgs = vec![make_assistant_msg(
         2,

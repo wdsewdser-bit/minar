@@ -68,11 +68,11 @@ struct SessionMcpRegistration {
 }
 
 impl SessionMcpRegistration {
-    fn builtins(&self, rationale_required: bool) -> Vec<Value> {
+    fn builtins(&self) -> Vec<Value> {
         let readonly = self.tool_runner.readonly_tool_access();
         bridge_tool_definitions(
             readonly.is_some(), self.browser_enabled, self.disable_subagent,
-            readonly == Some(true), rationale_required,
+            readonly == Some(true),
         ).iter().map(mcp_definition).collect()
     }
 }
@@ -322,13 +322,7 @@ impl AgyMcpServer {
         let builtin_defs: Vec<_> = defs.clone().filter(|tool| {
             tool["name"].as_str().is_some_and(|name| name != "effort" && !harness_tools::mcp::is_mcp_tool_name(name))
         }).collect();
-        let rationale_required = if builtin_defs.is_empty() {
-            reg.tool_runner.bridge_rationale_required()
-        } else {
-            builtin_defs.iter().any(|tool| tool["parameters"]["required"].as_array()
-                .is_some_and(|required| required.iter().any(|v| v == "rationale")))
-        };
-        let mut tools = reg.builtins(rationale_required);
+        let mut tools = reg.builtins();
         // 按会话工具面过滤内置工具：compact_2 只留 run_code，classic 全留。
         // Honour the session tool surface: compact_2 exposes run_code only (477111a 起桥固定发传统工具是遗漏)。
         if !builtin_defs.is_empty() {
@@ -543,7 +537,7 @@ async fn handle_mcp_catalog(
             StatusCode::NOT_FOUND,
             Json(json!({"output": "MCP_CATALOG_NOT_FOUND"})),
         ))?,
-        None => reg.builtins(reg.tool_runner.bridge_rationale_required()).into(),
+        None => reg.builtins().into(),
     };
     Ok(Json(json!({"tools": tools.as_ref()})))
 }
@@ -929,9 +923,10 @@ mod tests {
         let classic = srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
         assert_eq!(classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
             ["read", "edit", "write", "grep", "bash", "glob", "run_code", "report"]);
-        for tool in tools.iter().filter(|t| t["name"] != "report") {
-            assert_eq!(tool["inputSchema"]["properties"]["rationale"]["minLength"], 15);
-            assert!(tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("rationale")));
+        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| t["name"] != "report") {
+            assert!(tool["inputSchema"]["properties"]["rationale"]["minLength"].is_null());
+            assert_eq!(tool["inputSchema"]["properties"]["rationale"]["type"], "string");
+            assert!(!tool["inputSchema"]["required"].as_array().is_some_and(|fields| fields.contains(&json!("rationale"))));
         }
         let report_tool = tools.iter().find(|t| t["name"] == "report").unwrap();
         assert!(report_tool["inputSchema"]["properties"].get("rationale").is_none());

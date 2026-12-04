@@ -52,7 +52,7 @@ impl ChildSettings {
 
     pub fn schema_with_mcp(self, features: &HarnessFeatures, external_mcp_tools: &[Value]) -> Value {
         if self.readonly {
-            build_readonly_subagent_schema(features.enable_rationale)
+            build_readonly_subagent_schema()
         } else {
             subagent::build_writable_subagent_schema(features, external_mcp_tools)
         }

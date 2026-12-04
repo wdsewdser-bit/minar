@@ -196,7 +196,7 @@ pub enum RejectionCode {
     StaleRevision,
     /// old_anchor 在指定行号范围内不唯一或不匹配 / Anchor missing or ambiguous in range.
     AnchorMismatch,
-    /// enable_rationale 开启时缺少或过短的 rationale / Missing or short rationale when enabled.
+    /// 旧版理由校验拒绝码，保留用于读取历史数据 / Legacy rationale rejection code retained for historical data.
     MissingRationale,
     /// 显式指定的 model 不在已启用/已认证模型池中 / Requested model not in enabled/authed pool.
     UnavailableModelOverride,

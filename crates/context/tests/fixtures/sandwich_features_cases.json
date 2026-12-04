@@ -8,10 +8,32 @@
       "expected_system_layer_count": 3,
       "expected_layer1_contains": [
         "compact_2",
-        "[INLINE_NOTES_SPEC]",
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expected_layer1_excludes": [
         "[RATIONALE_SPEC]"
       ],
-      "expected_layer1_excludes": [],
+      "expect_thinking_present": false,
+      "expect_prefetch_present": false,
+      "expect_squash_present": true,
+      "expect_claude_overhead": 0,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "ultra_saver_explicit_prefetch_on_keeps_injected_slices",
+      "preset": "ultra_saver",
+      "patch": {
+        "enable_prefetch": true
+      },
+      "backend": "native_api",
+      "expected_system_layer_count": 3,
+      "expected_layer1_contains": [
+        "compact_2",
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expected_layer1_excludes": [
+        "[RATIONALE_SPEC]"
+      ],
       "expect_thinking_present": false,
       "expect_prefetch_present": true,
       "expect_squash_present": true,
@@ -45,14 +67,13 @@
       },
       "backend": "native_api",
       "expected_system_layer_count": 3,
-      "expected_layer1_contains": [
+      "expected_layer1_contains": [],
+      "expected_layer1_excludes": [
+        "[INLINE_NOTES_SPEC]",
         "[RATIONALE_SPEC]"
       ],
-      "expected_layer1_excludes": [
-        "[INLINE_NOTES_SPEC]"
-      ],
       "expect_thinking_present": false,
-      "expect_prefetch_present": true,
+      "expect_prefetch_present": false,
       "expect_squash_present": true,
       "expect_claude_overhead": 0,
       "expect_meets_min_cache": true
@@ -72,7 +93,7 @@
         "[RATIONALE_SPEC]"
       ],
       "expect_thinking_present": true,
-      "expect_prefetch_present": true,
+      "expect_prefetch_present": false,
       "expect_squash_present": true,
       "expect_claude_overhead": 0,
       "expect_meets_min_cache": true
@@ -86,12 +107,13 @@
       "backend": "native_api",
       "expected_system_layer_count": 2,
       "expected_layer1_contains": [
-        "[INLINE_NOTES_SPEC]",
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expected_layer1_excludes": [
         "[RATIONALE_SPEC]"
       ],
-      "expected_layer1_excludes": [],
       "expect_thinking_present": false,
-      "expect_prefetch_present": true,
+      "expect_prefetch_present": false,
       "expect_squash_present": true,
       "expect_claude_overhead": 0,
       "expect_meets_min_cache": true
@@ -107,9 +129,11 @@
       "expected_layer1_contains": [
         "[INLINE_NOTES_SPEC]"
       ],
-      "expected_layer1_excludes": [],
+      "expected_layer1_excludes": [
+        "[RATIONALE_SPEC]"
+      ],
       "expect_thinking_present": false,
-      "expect_prefetch_present": true,
+      "expect_prefetch_present": false,
       "expect_squash_present": false,
       "expect_claude_overhead": 0,
       "expect_meets_min_cache": true
@@ -121,12 +145,13 @@
       "backend": "claude_first_turn",
       "expected_system_layer_count": 3,
       "expected_layer1_contains": [
-        "[INLINE_NOTES_SPEC]",
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expected_layer1_excludes": [
         "[RATIONALE_SPEC]"
       ],
-      "expected_layer1_excludes": [],
       "expect_thinking_present": true,
-      "expect_prefetch_present": true,
+      "expect_prefetch_present": false,
       "expect_squash_present": true,
       "expect_claude_overhead": 870,
       "expect_meets_min_cache": true
@@ -140,9 +165,11 @@
       "expected_layer1_contains": [
         "[INLINE_NOTES_SPEC]"
       ],
-      "expected_layer1_excludes": [],
+      "expected_layer1_excludes": [
+        "[RATIONALE_SPEC]"
+      ],
       "expect_thinking_present": true,
-      "expect_prefetch_present": true,
+      "expect_prefetch_present": false,
       "expect_squash_present": true,
       "expect_claude_overhead": 250,
       "expect_meets_min_cache": true

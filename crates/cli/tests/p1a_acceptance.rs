@@ -3,7 +3,7 @@
 //! 覆盖：
 //! - 假 RequestProvider（录制流）在本机起完整服务
 //! - WS 客户端走完：配对 -> initialize -> session.create -> event.subscribe -> turn.send -> 流式 live.block 与 message.finalized -> 断线 -> resume 零丢失零重复
-//! - 极限省额模式（ultra_saver 全开）与原生经典模式（vanilla_classic 全关）双模式全链路
+//! - 节省上下文（ultra_saver，预取默认关闭）与原生经典模式（vanilla_classic 全关）双模式全链路
 //! - tier.set 改绑档位后，下一回合确实走新档位/模型
 //! - 静态 web/dist 托管与缺失降级
 
@@ -543,7 +543,7 @@ async fn run_full_chain_for_preset(
         .expect("log_epoch")
         .to_owned();
 
-    // 2. 切换特性预设（极限省额模式 vs 原生经典模式）
+    // 2. 切换特性预设（节省上下文 vs 原生经典模式）
     let (fset_resp, _) = rpc_call(
         &mut ws,
         "fset-1",
@@ -833,7 +833,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
 
     let token = harness.pair_web("p1a-device");
 
-    // 2) 极限省额模式（ultra_saver 全开）全链路
+    // 2) 节省上下文（ultra_saver，预取默认关闭）全链路
     run_full_chain_for_preset(&harness, &token, "ultra_saver", "skipped").await;
 
     // 3) 原生经典模式（vanilla_classic 全关）全链路
@@ -1098,13 +1098,13 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     // 1. ultra_saver：rationale 正反 + 真实 run_code(h.read) + permission + run_code(h.write) + preflight + 活块退役
     let (mut ws, sid) = init_and_sub(&harness, &token, "inst-tools-us", &ws_str, "ultra_saver").await;
 
-    // Step 1a: run_code without rationale -> MISSING_RATIONALE
+    // Step 1a: run_code without rationale reads a real file
     harness.provider.push_events_script(
         vec![
             ModelEvent::ToolCall {
-                call_id: CallId::new("c_bad_rat"),
+                call_id: CallId::new("c_no_rat"),
                 name: "run_code".to_owned(),
-                input: json!({"code": "return (await h.read('hello.txt')).content;"}),
+                input: json!({"code": "return 'NO_RATIONALE: ' + (await h.read('hello.txt')).content;"}),
             },
             ModelEvent::Finished {
                 finish_reason: "tool_calls".to_owned(),
@@ -1113,7 +1113,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         ],
         Duration::from_millis(10),
     );
-    // Step 1b: run_code with valid rationale (>=15 non-ws chars) -> real file read via h.read
+    // Step 1b: run_code with optional rationale -> real file read via h.read
     harness.provider.push_events_script(
         vec![
             ModelEvent::TextDelta {
@@ -1206,7 +1206,8 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
 
     let reqs = harness.provider.take_requests();
     let tool_req_str = serde_json::to_string(&reqs).unwrap();
-    assert!(tool_req_str.contains("MISSING_RATIONALE"), "expected MISSING_RATIONALE error");
+    assert!(!tool_req_str.contains("MISSING_RATIONALE"));
+    assert!(tool_req_str.contains("NO_RATIONALE: line1-alpha"), "missing rationale must not block file reads");
     assert!(tool_req_str.contains("line1-alpha"), "expected real file content");
     for request in reqs.iter().filter(|r| r.run_id.as_str() != "prefetch") {
         let tools = request.tools_schema["tools"].as_array().unwrap();
@@ -1852,6 +1853,11 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
         let token = h1.pair_web("persist-dev");
         let (mut ws, sid) = init_and_sub(&h1, &token, "inst-p1", &ws_str, "ultra_saver").await;
 
+        let (patched, _) = rpc_call(&mut ws, "prefetch-on", "features.set", json!({
+            "scope":"session", "id":sid, "patch":{"enable_prefetch":true},
+            "command":cmd_envelope("cmd-prefetch-on"),
+        })).await;
+        assert!(patched["error"].is_null(), "features.set failed: {patched}");
         h1.provider.push_prefetch_script(
             r#"{"action":"prefetch","slices":[{"path":"notes.txt","start_line":1,"end_line":2,"reason":"read header"}]}"#,
         );

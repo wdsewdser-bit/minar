@@ -378,7 +378,7 @@ async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_permission_denied_path_escape_and_missing_rationale_precede_behavior_gate() {
+async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but_invalid_argsionale_does_not() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("ok.txt"), "ok
@@ -419,17 +419,17 @@ async fn d4_permission_denied_path_escape_and_missing_rationale_precede_behavior
         .await;
     assert!(soft_rej.is_behavior_soft_reject());
 
-    // 1. Missing rationale must return MISSING_RATIONALE and MUST NOT consume PendingRetryGrant
-    let missing_rat = runner
+    // 1. Invalid arguments must not consume PendingRetryGrant.
+    let invalid_args = runner
         .execute(
-            CallId::new("p-missing-rat"),
+            CallId::new("p-invalid-args"),
             "run_code".into(),
-            json!({ "code": "return 9;", "rationale": "too short" }),
+            json!({ "code": 9 }),
             CancellationToken::new(),
         )
         .await;
-    assert!(missing_rat.is_error);
-    assert!(missing_rat.output.contains("MISSING_RATIONALE"));
+    assert!(invalid_args.is_error);
+    assert!(invalid_args.output.contains("INVALID_ARGUMENT"));
 
     // 2. Permission denied under deny_unapproved must return PERMISSION_DENIED, never BehaviorSoftReject
     let perm_denied = runner
@@ -465,14 +465,13 @@ async fn d4_permission_denied_path_escape_and_missing_rationale_precede_behavior
     assert!(escape.output.contains("path escapes workspace root"), "got: {}", escape.output);
     assert!(!escape.is_behavior_soft_reject());
 
-    // 4. Now retry run_code WITH valid rationale: the preserved PendingRetryGrant is consumed and executes!
+    // 4. With valid arguments, missing rationale does not prevent use of the preserved grant.
     let retried_ok = runner
         .execute(
             CallId::new("p-retry-ok"),
             "run_code".into(),
             json!({
-                "code": "return { ok_after_missing_rationale: true };",
-                "rationale": "Supply valid rationale so preserved PendingRetryGrant allows execution."
+                "code": "return { ok_without_rationale: true };"
             }),
             CancellationToken::new(),
         )
@@ -481,7 +480,7 @@ async fn d4_permission_denied_path_escape_and_missing_rationale_precede_behavior
     assert!(!retried_ok.is_behavior_soft_reject());
     let parsed: Value = serde_json::from_str(&retried_ok.output).unwrap();
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["value"]["ok_after_missing_rationale"], true);
+    assert_eq!(parsed["value"]["ok_without_rationale"], true);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

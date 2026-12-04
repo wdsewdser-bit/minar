@@ -2,11 +2,11 @@ use harness_types::features::{bridge_tool_definitions, tool_surface_for_features
 use harness_types::{HarnessFeatures, ToolSurfaceMode};
 #[test]
 fn bridge_browser_surface_uses_native_schema_and_honors_session_access() {
-    let tools = bridge_tool_definitions(false, true, false, false, false);
+    let tools = bridge_tool_definitions(false, true, false, false);
     let browser = tools.iter().find(|t| t["name"] == "browser").unwrap();
     assert!(tools.iter().any(|t| t["name"] == "run_code"));
-    assert!(!bridge_tool_definitions(true, true, false, true, false).iter().any(|t| t["name"] == "browser"));
-    assert!(!bridge_tool_definitions(false, false, false, false, false).iter().any(|t| t["name"] == "browser"));
+    assert!(!bridge_tool_definitions(true, true, false, true).iter().any(|t| t["name"] == "browser"));
+    assert!(!bridge_tool_definitions(false, false, false, false).iter().any(|t| t["name"] == "browser"));
     assert!(browser["description"].as_str().unwrap().contains("untrusted DATA"));
     assert!(browser["parameters"]["properties"]["steps"]["items"]["properties"]["action"]["enum"]
         .as_array().unwrap().iter().any(|v| v == "show_window"));

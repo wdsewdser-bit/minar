@@ -12,7 +12,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     enable_browser: true,
     enable_chat_image_preview: true,
     enable_turn_quota: true,
-    enable_prefetch: true,
+    enable_prefetch: false,
     enable_rationale: true,
     enable_rewind_squash: true,
     enable_thinking_tail_strip: true,
@@ -102,10 +102,10 @@ export interface PresetMeta {
 export const PRESET_META: PresetMeta[] = [
   {
     id: "ultra_saver",
-    zh: "极限省额模式",
-    en: "Ultra Saver",
-    descZh: "全部优化开启 + compact_2 双工具面",
-    descEn: "All optimizations ON + compact_2 tool surface",
+    zh: "节省上下文",
+    en: "Context Saver",
+    descZh: "启用上下文优化与 compact_2 双工具面，默认关闭预取",
+    descEn: "Context optimizations and compact_2 tool surface; prefetch off by default",
   },
   {
     id: "balanced",
@@ -128,6 +128,8 @@ export type BooleanFeatureKey = Exclude<keyof HarnessFeatures, "tool_surface_mod
 export type FeatureFlagGroup = "core" | "experimental";
 
 export interface FeatureFlagMeta {
+  descZh?: string;
+  descEn?: string;
   key: BooleanFeatureKey;
   zh: string;
   en: string;
@@ -139,7 +141,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "enable_chat_image_preview", zh: "聊天内图片预览", en: "Chat Image Preview", group: "core" },
   { key: "enable_turn_quota", zh: "按回合记录订阅额度", en: "Per-turn Subscription Quota", group: "core" },
   { key: "enable_prefetch", zh: "前置源码切片预取", en: "Smart Slice Prefetch", group: "core" },
-  { key: "enable_rationale", zh: "强制 rationale 思考结晶", en: "Mandatory Rationale & Thinking Strip", group: "core" },
+  { key: "enable_rationale", zh: "剥离过期思考", en: "Strip Outdated Thinking", descZh: "在后端支持时剥离已封口的历史思考；工具调用理由始终选填。", descEn: "Strip sealed historical thinking on supported backends. Tool rationales are always optional.", group: "core" },
   { key: "enable_rewind_squash", zh: "微事务检查点闪回折叠", en: "Rewind-Squash Compaction", group: "core" },
   { key: "enable_thinking_tail_strip", zh: "Idle 尾部思考块剥离", en: "Idle Thinking Tail Strip", group: "core" },
   { key: "enable_silent_preflight", zh: "批次双层静默预检", en: "Batch Silent Preflight", group: "core" },

@@ -327,7 +327,7 @@ pub fn build_agent_markdown(
 }
 
 fn default_harness_tools() -> Vec<Value> {
-    harness_types::features::bridge_tool_definitions(false, true, false, false, false).iter()
+    harness_types::features::bridge_tool_definitions(false, true, false, false).iter()
         .map(|tool| json!({"name": tool["name"], "description": tool["description"], "inputSchema": tool["parameters"]}))
         .collect()
 }

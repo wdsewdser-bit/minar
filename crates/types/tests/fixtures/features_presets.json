@@ -3,7 +3,7 @@
     "enable_browser": true,
     "enable_chat_image_preview": true,
     "enable_turn_quota": true,
-    "enable_prefetch": true,
+    "enable_prefetch": false,
     "enable_rationale": true,
     "enable_rewind_squash": true,
     "enable_thinking_tail_strip": true,

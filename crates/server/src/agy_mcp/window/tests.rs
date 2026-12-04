@@ -35,7 +35,7 @@ fn fixture() -> (tempfile::TempDir, WindowTurn) {
 }
 
 #[tokio::test]
-async fn reminders_are_live_per_native_window_and_replayed_without_duplicates() {
+async fn soft_watermarks_are_silent_and_hard_reminder_is_emitted_once() {
     let (_dir, turn) = fixture();
     let ok = ToolExecResult::ok_readonly("marker");
     turn.observe(&json!({"native":"old","request":"m1","tokens":50}))
@@ -44,8 +44,8 @@ async fn reminders_are_live_per_native_window_and_replayed_without_duplicates() 
     let first = turn
         .finish_tool("run_code", json!({"code":"marker"}), &ok, false)
         .await;
-    assert_eq!(first.len(), 2);
-    assert!(first[1].contains("Context hint"));
+    assert_eq!(first.len(), 1);
+    assert!(first[0].starts_with("[#"));
     turn.observe(&json!({"native":"old","request":"m1","tokens":50}))
         .await
         .unwrap();
@@ -54,8 +54,8 @@ async fn reminders_are_live_per_native_window_and_replayed_without_duplicates() 
         .await
         .unwrap();
     let second = turn.finish_tool("run_code", json!({}), &ok, false).await;
-    assert_eq!(second.len(), 2);
-    assert!(second[1].contains("Context urge"));
+    assert_eq!(second.len(), 1);
+    assert!(second[0].starts_with("[#"));
     let mut reopened = WindowTurn::new(
         turn.catalog.clone(),
         turn.session.clone(),
@@ -79,13 +79,11 @@ async fn reminders_are_live_per_native_window_and_replayed_without_duplicates() 
         .observe(&json!({"native":"fresh","request":"m3","tokens":90}))
         .await
         .unwrap();
-    assert_eq!(
-        reopened
-            .finish_tool("context", json!({}), &ok, false)
-            .await
-            .len(),
-        3
-    );
+    let hard = reopened.finish_tool("context", json!({}), &ok, false).await;
+    assert_eq!(hard.len(), 1);
+    assert!(hard[0].contains("Context force: 90/100 input tokens"));
+    assert!(hard[0].contains(CALL_NEW));
+    assert!(reopened.finish_tool("context", json!({}), &ok, false).await.is_empty());
 }
 
 #[tokio::test]

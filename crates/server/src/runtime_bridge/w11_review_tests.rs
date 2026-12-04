@@ -398,96 +398,76 @@ async fn ultra_deadline_persists_delivers_harness_note_only_and_auto_expires() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handoff_advice_is_durable_once_per_level_and_prompts_next_request() {
+async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() {
     use harness_types::TokenUsage;
     let f=Fixture::new();
     f.service.provider_set_context_window(&f.admin, json!({"provider_id":"test","context_window":216_000})).await.unwrap();
     let sid=f.create();
-    // Hint、重复、Urge、末尾单次提示、重启去重 / Hint, repeat, Urge, one-shot tail advice, restart dedupe.
+    // Cross both soft watermarks, including repeated measurements.
     for (i,tokens) in [90_000,90_000,130_000,130_000].into_iter().enumerate() {
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"checkpoint".into()},ModelEvent::Usage {usage:TokenUsage{input_tokens:tokens,..Default::default()}}]);
         f.service.turn_send(&f.admin,command(&format!("advice-{i}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
         f.finalized(&sid).await;
         tokio::time::timeout(Duration::from_secs(5),async {while f.events(&sid,"run.finished").len()<i+1 {tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();
         let advice=f.events(&sid,"context.handoff_advised");
-        assert_eq!(advice.len(),if i<2 {1}else{2});
+        assert!(advice.is_empty());
     }
-    let events=f.events(&sid,"context.handoff_advised");
-    assert_eq!(events[0]["level"],"hint");assert_eq!(events[1]["level"],"urge");
-    assert!(events[1]["current_usage_tokens"].as_u64().unwrap()>events[0]["current_usage_tokens"].as_u64().unwrap());
     let requests=f.model.requests.lock().unwrap().clone();
-    assert_handoff_advice_tail_preserves_prefix(&requests[0], &requests[1], events[0]["message"].as_str().unwrap());
-    assert!(!serde_json::to_string(&requests[2]).unwrap().contains("Context hint:"));
-    assert_handoff_advice_tail_preserves_prefix(&requests[2], &requests[3], events[1]["message"].as_str().unwrap());
+    assert_eq!(requests.len(), 4);
+    for pair in requests.windows(2) {
+        assert_soft_watermarks_leave_request_unchanged(&pair[0], &pair[1]);
+    }
+    let epoch_id = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state.epoch_id;
+    append_internal_event(&f.service.dispatcher, &sid, "context.handoff_advised", None,
+        json!({"epoch_id":epoch_id,"level":"urge","current_usage_tokens":130_000,"effective_limit":180_000,"message":"Legacy advice must never reach the model"}), None, auth::now_ms()).unwrap();
     let restart=f.restart();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"after restart".into()},ModelEvent::Usage{usage:TokenUsage{input_tokens:130_000,..Default::default()}}]);
     restart.turn_send(&f.admin,command("advice-restart",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
     f.finalized(&sid).await;
     tokio::time::timeout(Duration::from_secs(5),async {while f.events(&sid,"run.finished").len()<5 {tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();
-    assert_eq!(f.events(&sid,"context.handoff_advised").len(),2);
-    assert!(!serde_json::to_string(f.model.requests.lock().unwrap().last().unwrap()).unwrap().contains("Context urge:"));
-    // 会话事件 API 与重放使用相同持久事件，不依赖临时 notice / Same durable events feed session replay, not ephemeral notices.
-    let all=f.service.store.list_events(&sid,0,1000).unwrap();
-    assert_eq!(all.iter().filter(|e|e.event_type=="context.handoff_advised").count(),2);
+    assert_eq!(f.events(&sid,"context.handoff_advised").len(), 1, "only the seeded legacy event remains");
+    let requests = f.model.requests.lock().unwrap();
+    assert_soft_watermarks_leave_request_unchanged(&requests[3], &requests[4]);
+    assert!(!serde_json::to_string(&requests[4]).unwrap().contains("Legacy advice must never reach the model"));
 }
 
 // 核对提供商 prepare 实收请求，而不是仅检查组装器内部状态。
 // Check requests actually received by provider.prepare, not just assembler state.
-fn assert_handoff_advice_tail_preserves_prefix(previous: &PreparedRequest, advised: &PreparedRequest, prompt: &str) {
-    assert_eq!(serde_json::to_vec(&previous.system_layers).unwrap(), serde_json::to_vec(&advised.system_layers).unwrap());
-    assert_eq!(serde_json::to_vec(&previous.tools_schema).unwrap(), serde_json::to_vec(&advised.tools_schema).unwrap());
-    // 持久化会重编号 seq；比较提供商使用的角色、块和原生条目，而非存储元数据。
-    // Persistence renumbers seq; compare provider-visible roles, blocks and native items, not storage metadata.
+fn assert_soft_watermarks_leave_request_unchanged(previous: &PreparedRequest, current: &PreparedRequest) {
+    assert_eq!(previous.system_layers, current.system_layers);
+    assert_eq!(previous.tools_schema, current.tools_schema);
     let message_bytes = |messages: &[harness_types::Message]| serde_json::to_vec(&messages.iter().map(|m| json!({"role":m.role,"blocks":m.blocks,"native_items":m.native_items})).collect::<Vec<_>>()).unwrap();
-    assert_eq!(message_bytes(&previous.messages), message_bytes(&advised.messages[..previous.messages.len()]));
-    let last = advised.messages.last().unwrap();
+    assert_eq!(message_bytes(&previous.messages), message_bytes(&current.messages[..previous.messages.len()]));
+    let last = current.messages.last().unwrap();
     assert_eq!(last.role, Role::User);
-    assert!(matches!(last.blocks.last(), Some(Block::Text { text }) if text == prompt));
-    let mut baseline = advised.clone();
-    baseline.messages.last_mut().unwrap().blocks.pop();
-    assert!(!serde_json::to_string(&baseline).unwrap().contains(prompt));
-    // 三种协议实际序列化后也只能改变尾部；包括缓存断点在内的其余字节必须相同。
-    // All three wire serializers must change only the tail, including byte-identical cache breakpoints elsewhere.
-    for protocol in 0..3 {
-        let build = |request: &PreparedRequest| match protocol {
-            0 => harness_providers::anthropic::build_anthropic_payload(request, &Default::default()).unwrap(),
-            1 => harness_providers::responses::build_responses_payload(request, &Default::default()).unwrap(),
-            _ => harness_providers::chat_completions::build_chat_completions_payload(request, &Default::default()).unwrap(),
-        };
-        let expected = build(&baseline);
-        let mut actual = build(advised);
-        let key = if protocol == 1 { "input" } else { "messages" };
-        let content = &mut actual[key].as_array_mut().unwrap().last_mut().unwrap()["content"];
-        if let Some(parts) = content.as_array_mut() {
-            let advice = parts.pop().unwrap();
-            assert_eq!(advice["text"], prompt);
-        } else {
-            let text = content.as_str().unwrap();
-            *content = json!(text.strip_suffix(&format!("\n{prompt}")).unwrap());
-        }
-        assert_eq!(serde_json::to_vec(&actual).unwrap(), serde_json::to_vec(&expected).unwrap(), "protocol {protocol}");
+    assert!(matches!(&last.blocks[..], [Block::Text { text }] if text == "continue"));
+    for wire in [
+        harness_providers::anthropic::build_anthropic_payload(current, &Default::default()).unwrap(),
+        harness_providers::responses::build_responses_payload(current, &Default::default()).unwrap(),
+        harness_providers::chat_completions::build_chat_completions_payload(current, &Default::default()).unwrap(),
+    ] {
+        let wire = wire.to_string();
+        assert!(!wire.contains("Context hint:") && !wire.contains("Context urge:"));
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handoff_advice_restart_after_new_epoch_allows_hint_and_urge() {
+async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
     let f = Fixture::new();
     f.service.provider_set_context_window(&f.admin, json!({"provider_id":"test","context_window":216_000})).await.unwrap();
     let sid = f.create();
-    // epoch-1 达到 Urge，换窗后在 epoch-2 首次建议之前重启。
-    // Reach Urge in epoch-1, switch windows, then restart before any epoch-2 advice.
+    // Cross the soft watermarks, manually switch, then restart in the fresh epoch.
     for (i, tokens) in [90_000, 130_000].into_iter().enumerate() {
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "checkpoint".into() }, ModelEvent::Usage { usage: harness_types::TokenUsage { input_tokens: tokens, ..Default::default() } }]);
         f.service.turn_send(&f.admin, command(&format!("epoch-one-{i}"), json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
         f.finalized(&sid).await;
         tokio::time::timeout(Duration::from_secs(5), async { while f.events(&sid, "run.finished").len() < i + 1 { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
     }
-    let old = f.events(&sid, "context.handoff_advised");
-    assert_eq!(old.len(), 2);
-    assert_eq!(old[1]["level"], "urge");
+    assert!(f.events(&sid, "context.handoff_advised").is_empty());
+    let old_epoch = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap().tower_state.epoch_id;
     f.service.session_context_mutate(&f.admin, "session.compact", command("new-epoch", json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}))).await.unwrap();
     let replayed = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap();
-    assert_ne!(serde_json::to_value(&replayed.tower_state.epoch_id).unwrap(), old[1]["epoch_id"]);
+    assert_ne!(replayed.tower_state.epoch_id, old_epoch);
     assert_eq!(replayed.tower_state.handoff_advice_level, 0);
     assert!(replayed.tower_state.handoff_advice_prompt.is_none());
     let restart = f.restart();
@@ -496,25 +476,20 @@ async fn handoff_advice_restart_after_new_epoch_allows_hint_and_urge() {
         restart.turn_send(&f.admin, command(&format!("epoch-two-{i}"), json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
         f.finalized(&sid).await;
         tokio::time::timeout(Duration::from_secs(5), async { while f.events(&sid, "run.finished").len() < i + 3 { tokio::time::sleep(Duration::from_millis(5)).await; } }).await.unwrap();
-        let advice = f.events(&sid, "context.handoff_advised");
-        assert_eq!(advice.len(), if i < 2 { 3 } else { 4 });
+        assert!(f.events(&sid, "context.handoff_advised").is_empty());
         let state = harness_runtime::reconstruct_session_context_from_events(&f.service.store, &SessionId::new(&sid)).unwrap();
-        assert_eq!(state.tower_state.handoff_advice_level, if i < 2 { 1 } else { 2 });
-        assert_eq!(state.tower_state.handoff_advice_prompt.is_some(), i % 2 == 0);
+        assert_eq!(state.tower_state.handoff_advice_level, 0);
+        assert!(state.tower_state.handoff_advice_prompt.is_none());
     }
-    let advice = f.events(&sid, "context.handoff_advised");
-    assert_eq!(advice[2]["level"], "hint");
-    assert_eq!(advice[3]["level"], "urge");
-    assert_eq!(advice[2]["epoch_id"], advice[3]["epoch_id"]);
-    assert_ne!(advice[1]["epoch_id"], advice[2]["epoch_id"]);
     let requests = f.model.requests.lock().unwrap();
-    assert!(!serde_json::to_string(&requests[2]).unwrap().contains("Context urge:"));
-    assert_handoff_advice_tail_preserves_prefix(&requests[2], &requests[3], advice[2]["message"].as_str().unwrap());
-    assert_handoff_advice_tail_preserves_prefix(&requests[4], &requests[5], advice[3]["message"].as_str().unwrap());
+    assert_eq!(requests.len(), 6);
+    for pair in requests[2..].windows(2) {
+        assert_soft_watermarks_leave_request_unchanged(&pair[0], &pair[1]);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn handoff_advice_replay_scopes_dedupe_to_spec_or_fallback_epoch() {
+async fn legacy_handoff_advice_replay_keeps_only_epoch_scoped_status() {
     for source in ["activation", "checkpoint", "malformed", "missing"] {
         let f = Fixture::new();
         let sid = f.create();
@@ -549,14 +524,14 @@ async fn handoff_advice_replay_scopes_dedupe_to_spec_or_fallback_epoch() {
         advice("epoch-2", "hint");
         apply_spec();
         assert_eq!(replay().handoff_advice_level, 1);
-        assert_eq!(replay().handoff_advice_prompt.as_deref(), Some("epoch-2-hint"));
+        assert!(replay().handoff_advice_prompt.is_none());
         append("run.started", json!({}));
         apply_spec();
         assert_eq!(replay().handoff_advice_level, 1);
         assert!(replay().handoff_advice_prompt.is_none());
         advice("epoch-2", "urge");
         assert_eq!(replay().handoff_advice_level, 2);
-        assert_eq!(replay().handoff_advice_prompt.as_deref(), Some("epoch-2-urge"));
+        assert!(replay().handoff_advice_prompt.is_none());
     }
 }
 
@@ -1098,18 +1073,19 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn w12_ultra_saver_publishes_spec_run_code_and_enforces_rationale() {
+async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("note.txt"), "SPEC_W12_CONTENT\n").unwrap();
 
-    // 1. Missing rationale under ultra_saver -> MISSING_RATIONALE
+    // 1. Missing rationale still allows a real file read.
+    std::fs::write(root.join("optional.txt"), "NO_RATIONALE_READ\n").unwrap();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ToolCall {
-        call_id: CallId::new("rc-bad-rat"),
+        call_id: CallId::new("rc-no-rat"),
         name: "run_code".into(),
         input: json!({
-            "code": "return (await h.read('note.txt')).content;"
+            "code": "return (await h.read('optional.txt')).content;"
         }),
     }]);
     // 2. Valid rationale -> reads real file via h.read
@@ -1152,7 +1128,8 @@ async fn w12_ultra_saver_publishes_spec_run_code_and_enforces_rationale() {
         assert_eq!(tools[4]["name"], "job");
     }
     let req_str = serde_json::to_string(&reqs).unwrap();
-    assert!(req_str.contains("MISSING_RATIONALE"));
+    assert!(!req_str.contains("MISSING_RATIONALE"));
+    assert!(req_str.contains("NO_RATIONALE_READ"));
     assert!(req_str.contains("SPEC_W12_CONTENT"));
 
     // 3. Disable enable_rationale -> run_code without rationale succeeds
@@ -1184,50 +1161,28 @@ async fn w12_ultra_saver_publishes_spec_run_code_and_enforces_rationale() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rationale_repair_is_bounded_and_never_replays_executed_commands() {
+async fn classic_tools_execute_each_call_with_missing_short_or_supplied_rationale() {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     let runner = SessionToolRunner::new(sid.clone(), "isolated".into(), root.clone(),
         f.service.store.clone(), Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
         Arc::new(Mutex::new("auto_approve".into())), f.service.dispatcher.clone(), f.service.permissions.clone());
-    let args = json!({"cmd":"echo repaired >> repair-count.txt"});
-    let bad = runner.execute(CallId::new("missing"), "bash".into(), args.clone(), CancellationToken::new()).await;
-    let output:Value = serde_json::from_str(&bad.output).unwrap();
-    assert!(bad.is_error); assert_eq!(output["retryable"], true); assert_eq!(output["executed"], false);
-    assert!(output["message"].as_str().unwrap().contains("至少 15"));
-    assert_eq!(bad.applied_file_changes, 0); assert!(bad.slump_signal.is_none()); assert!(bad.slump_outcomes.is_empty());
-    assert!(!root.join("repair-count.txt").exists());
+    for (i, rationale) in [None, Some(""), Some("short"), Some("Append a marker to confirm this call ran.")].into_iter().enumerate() {
+        let mut args = json!({"cmd":format!("echo marker-{i} >> rationale-count.txt")});
+        if let Some(rationale) = rationale { args["rationale"] = json!(rationale); }
+        let name = if i % 2 == 0 { "bash" } else { "h.bash" };
+        let result = runner.execute(CallId::new(format!("optional-{i}")), name.into(), args, CancellationToken::new()).await;
+        assert!(!result.is_error, "{}", result.output);
+        let contents = std::fs::read_to_string(root.join("rationale-count.txt")).unwrap();
+        assert_eq!(contents.lines().map(str::trim).collect::<Vec<_>>(),
+            (0..=i).map(|j| format!("marker-{j}")).collect::<Vec<_>>());
+    }
     assert!(f.events(&sid, "permission.requested").is_empty());
-    let mut fixed = args.clone(); fixed["rationale"] = json!("Append the requested marker once to verify parameter repair.");
-    let success = runner.execute(CallId::new("fixed"), "bash".into(), fixed.clone(), CancellationToken::new()).await;
-    assert!(!success.is_error, "{}", success.output);
-    let before = std::fs::read(root.join("repair-count.txt")).unwrap();
-    let repeated = runner.execute(CallId::new("new-transport-id"), "h.bash".into(), fixed, CancellationToken::new()).await;
-    assert_eq!(repeated.output, success.output);
-    assert_eq!(repeated.is_error, success.is_error);
-    assert_eq!(repeated.applied_file_changes, 0);
-    assert!(!repeated.tracked_op_succeeded);
-    assert!(repeated.slump_outcomes.is_empty());
-    assert_eq!(std::fs::read(root.join("repair-count.txt")).unwrap(), before, "already executed command must not be replayed");
-
-    let never = json!({"cmd":"echo unsafe >> never.txt"});
-    let first = runner.execute(CallId::new("bad1"), "bash".into(), never.clone(), CancellationToken::new()).await;
-    assert_eq!(serde_json::from_str::<Value>(&first.output).unwrap()["retryable"], true);
-    let mut short = never.clone(); short["rationale"] = json!("too short");
-    let second = runner.execute(CallId::new("bad2"), "bash".into(), short, CancellationToken::new()).await;
-    assert_eq!(serde_json::from_str::<Value>(&second.output).unwrap()["retryable"], false);
-    let mut late = never; late["rationale"] = json!("Even a late valid rationale cannot reopen the exhausted repair budget.");
-    let third = runner.execute(CallId::new("bad3"), "bash".into(), late, CancellationToken::new()).await;
-    assert_eq!(third, second); assert!(!root.join("never.txt").exists());
-    assert!(third.slump_signal.is_none()); assert!(third.slump_outcomes.is_empty());
-    runner.on_turn_start();
-    let again = runner.execute(CallId::new("next-turn"), "bash".into(), args, CancellationToken::new()).await;
-    assert_eq!(serde_json::from_str::<Value>(&again.output).unwrap()["retryable"], true);
 }
 
 #[test]
-fn rationale_schema_tracks_feature_in_both_tool_surfaces() {
+fn rationale_is_optional_in_both_tool_surfaces_regardless_of_thinking_strip() {
     for mut features in [HarnessFeatures::ultra_saver(), HarnessFeatures::balanced()] {
         for enabled in [true, false] {
             features.enable_rationale = enabled;
@@ -1235,8 +1190,9 @@ fn rationale_schema_tracks_feature_in_both_tool_surfaces() {
             for tool in schema["tools"].as_array().unwrap() {
                 let required = tool["parameters"]["required"].as_array().cloned().unwrap_or_default();
                 if matches!(tool["name"].as_str(), Some("effort" | "report")) { assert!(!required.iter().any(|x| x == "rationale")); continue; }
-                assert_eq!(required.iter().any(|x| x == "rationale"), enabled);
-                assert_eq!(tool["parameters"]["properties"]["rationale"]["minLength"], if enabled {json!(15)} else {Value::Null});
+                assert!(!required.iter().any(|x| x == "rationale"));
+                assert_eq!(tool["parameters"]["properties"]["rationale"]["type"], "string");
+                assert!(tool["parameters"]["properties"]["rationale"]["minLength"].is_null());
             }
         }
     }

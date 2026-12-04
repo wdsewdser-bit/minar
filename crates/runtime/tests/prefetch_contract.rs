@@ -159,7 +159,7 @@ fn slices(cs: Vec<SliceCoordinate>) -> PrefetchDecision {
 }
 async fn run(fake: Arc<Fake>, i: PrefetchInput) -> PrefetchOutcome {
     SmartSlicePrefetcher::new(fake, Arc::new(Events::default()))
-        .run(&HarnessFeatures::ultra_saver(), &router(), i)
+        .run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router(), i)
         .await
 }
 #[tokio::test(start_paused = true)]
@@ -274,7 +274,7 @@ async fn late_pass_is_cancelled_at_300ms() {
     let clock = Arc::new(harness_types::ManualClock::new(0));
     let prefetch = SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default()))
         .with_clock(clock.clone());
-    let features = HarnessFeatures::ultra_saver();
+    let features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
     let router = router();
     let work = prefetch.run(&features, &router, input(&dir));
     tokio::pin!(work);
@@ -428,7 +428,7 @@ async fn low_off_route_preserves_main_router_and_limits_prompt() {
     let router = router();
     let before = router.active().clone();
     SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default()))
-        .run(&HarnessFeatures::ultra_saver(), &router, i)
+        .run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router, i)
         .await;
     let p = f.prompts.lock().unwrap();
     let p = &p[0];
@@ -451,7 +451,7 @@ async fn model_errors_fail_open_and_emit_once() {
     f.decision = Err("untrusted secret error".into());
     let events = Arc::new(Events::default());
     let out = SmartSlicePrefetcher::new(Arc::new(f), events.clone())
-        .run(&HarnessFeatures::ultra_saver(), &router(), input(&dir))
+        .run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router(), input(&dir))
         .await;
     assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(events.0.lock().unwrap().len(), 1);
@@ -613,7 +613,7 @@ async fn missing_low_binding_does_not_fallback_to_main() {
     .unwrap();
     let f = Arc::new(Fake::new(PrefetchDecision::Pass));
     let out = SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default()))
-        .run(&HarnessFeatures::ultra_saver(), &router, input(&dir))
+        .run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router, input(&dir))
         .await;
     assert_eq!(out.action, PrefetchAction::Skipped);
     assert!(f.prompts.lock().unwrap().is_empty());

@@ -261,7 +261,6 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
     /// Some(allow_session_logs) denotes a readonly tool runner; None permits normal policy checks.
     fn readonly_tool_access(&self) -> Option<bool> { None }
-    fn bridge_rationale_required(&self) -> bool { false }
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { None }
     fn execute_in_turn_controlled(&self, run: &RunId, call: CallId, name: String, input: Value, cancel: CancellationToken,
         _control: Arc<crate::TurnInputControl>) -> BoxFuture<ToolExecResult> {
@@ -2927,21 +2926,6 @@ where
                 )
             };
 
-        // 一次性建议只进入当前请求的末尾，不改系统前缀或持久历史。
-        // One-shot advice lives only at the request tail, never in the system prefix or durable history.
-        if let Some(prompt) = self.tower_engine.as_mut().and_then(|e| e.state_mut().handoff_advice_prompt.take()) {
-            if let Some(message) = req_messages.last_mut().filter(|m| m.role == Role::User) {
-                // 沿用当前用户边界，避免改变 Anthropic 的缓存断点及历史思考裁剪。
-                // Reuse the current user boundary to preserve Anthropic cache breakpoints and thinking retention.
-                message.blocks.push(Block::Text { text: prompt });
-            } else {
-                req_messages.push(self.make_message(
-                    Role::User,
-                    vec![Block::Text { text: prompt }],
-                    Provenance::CoreSynthetic,
-                ));
-            }
-        }
         let bg_context_sink = if self.features.soft_gate {
             let context_tokens = turn
                 .last_usage
@@ -3492,10 +3476,7 @@ where
             HandoffAction::ForceHandoff { reason } => reason,
             HandoffAction::MicroWindowRebuild => HandoffReason::AgyMicroWindow,
             HandoffAction::Urge if has_notes && turn.rollovers < limit => HandoffReason::UrgeThreshold,
-            _ => {
-                if let Some(event) = engine.advise_handoff(&decision) { turn.events.push(event); }
-                return Ok(false);
-            }
+            _ => return Ok(false),
         };
         self.persist_delegation_segment(turn)?;
         let notes = self.distinct_note_count();
@@ -4477,18 +4458,6 @@ where
             }
         }
 
-        // The SDK delivered these levels on the MCP results of this native window.
-        // Keep the legacy advice path for CLI fallback, disabled settings and other providers.
-        let bridge_advised = self.features.enable_claude_in_turn_handoff && self.store.as_ref().is_some_and(|store| {
-            store.read_with(|c| Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_handoff_mode' AND json_extract(payload_json,'$.enabled')=1)",
-                (self.session_id.as_str(), turn.run_id.as_str()), |r| r.get::<_,bool>(0))?)).unwrap_or(false)
-        });
-        if !bridge_advised {
-            if let (Some(engine),Some(decision))=(self.tower_engine.as_mut(),handoff_decision.as_ref()) {
-                if let Some(event)=engine.advise_handoff(decision) {turn.events.push(event);}
-            }
-        }
         self.hot_cache_preserved = hot_cache_preserved;
 
 

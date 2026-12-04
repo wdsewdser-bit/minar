@@ -124,7 +124,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     assert_eq!(model.decision_budget(router.active()), harness_runtime::prefetch::HARD_TIMEOUT);
     let start = tokio::time::Instant::now();
     let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents)).run(
-        &HarnessFeatures::ultra_saver(), &router,
+        &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() }, &router,
         PrefetchInput { input_id:harness_types::InputId::new("slow"), skip_prefetch:false, workspace_root:f._dir.path().to_owned(), ledger_and_notes:String::new(), hot_files:vec![HotFile { path:"source.rs".into(), current_blob_hash:"a".repeat(64) }], recent_text_turns:vec![], recent_tool_outputs:vec![], user_text:"inspect source.rs".into(), screenshots:vec![], main_supports_vision:true }
     ).await;
     assert!(marker.exists(), "real CLI transport must have received the classifier request");
@@ -367,7 +367,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     cfg.prefetch_subagent_timeout_ms = 30_000;
     f.service.registry.configure_decision(cfg);
 
-    let mut features = HarnessFeatures::ultra_saver();
+    let mut features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
     features.enable_rationale = false;
     let runner = Arc::new(SessionToolRunner::new(
         sid.clone(),
@@ -550,7 +550,7 @@ async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_us
     cfg.prefetch_subagent_timeout_ms = 200;
     f.service.registry.configure_decision(cfg);
 
-    let mut features = HarnessFeatures::ultra_saver();
+    let mut features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
     features.enable_rationale = false;
     let mut runner = SessionToolRunner::new(
         sid.clone(),
@@ -734,7 +734,7 @@ async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
         None,
         crate::auth::now_ms(),
     );
-    let mut features = HarnessFeatures::ultra_saver();
+    let mut features = HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() };
     features.enable_rationale = false;
     let runner = SessionToolRunner::new(
         sid,
@@ -828,7 +828,7 @@ async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
         });
         let mut out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
             .run(
-                &HarnessFeatures::ultra_saver(),
+                &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
                 &router,
                 PrefetchInput {
                     input_id: harness_types::InputId::new("rule-a"),
@@ -884,7 +884,7 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
     });
     let mut out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
         .run(
-            &HarnessFeatures::ultra_saver(),
+            &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
             &router,
             PrefetchInput {
                 input_id: harness_types::InputId::new("rule-b"),
@@ -977,7 +977,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
         async move {
             let mut out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
                 .run(
-                    &HarnessFeatures::ultra_saver(),
+                    &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
                     &r,
                     PrefetchInput {
                         input_id: harness_types::InputId::new(&inp_owned),

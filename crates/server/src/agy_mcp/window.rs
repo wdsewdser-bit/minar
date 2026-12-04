@@ -626,22 +626,18 @@ impl WindowTurn {
         }
         let level = self.level(window.tokens);
         if level > window.notified {
-            let messages = [
-                "At the next natural breakpoint, write your progress and next_step with ledger_append.",
-                "Wrap up the current step and record progress and next_step with ledger_append.",
-                "Record progress and next_step with ledger_append now; do not start more work in this window.",
-            ];
-            let names = ["hint", "urge", "force"];
-            for i in window.notified..level {
+            if level == 3 {
                 let message = format!(
-                    "Context {}: {}/{} input tokens. {} {CALL_NEW}",
-                    names[i as usize], window.tokens, self.limit, messages[i as usize]
+                    "Context force: {}/{} input tokens. Record progress and next_step with ledger_append now; do not start more work in this window. {CALL_NEW}",
+                    window.tokens, self.limit,
                 );
-                if self.event("context.handoff_advised",json!({"level":names[i as usize],"source":"claude_sdk","native":window.native,
+                if self.event("context.handoff_advised",json!({"level":"force","source":"claude_sdk","native":window.native,
                     "current_usage_tokens":window.tokens,"effective_limit":self.limit,"message":message})).is_ok() {
-                    window.notified=i+1;
+                    window.notified = level;
                     lines.push(message);
                 }
+            } else {
+                window.notified = level;
             }
             lines.extend(self.child_rollover_warning(rollovers, window));
             let _ = self.persist(window);

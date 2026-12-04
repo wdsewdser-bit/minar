@@ -615,7 +615,7 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
     let tool = "mcp__fake__echo";
     for (run, id) in [("first", Some("catalog-v1")), ("disabled", None), ("readonly", Some("readonly-v1"))] {
         let definitions = if run == "readonly" {
-            harness_types::features::bridge_tool_definitions(true, true, false, true, true)
+            harness_types::features::bridge_tool_definitions(true, true, false, true)
                 .iter().map(|t| json!({"name": t["name"], "description": t["description"], "inputSchema": t["parameters"]})).collect()
         } else if id.is_some() {
             vec![json!({"name": tool})]
@@ -647,7 +647,7 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
             assert_eq!(allow, &vec!["read", "grep", "glob", "session_logs", "run_code"].iter()
                 .map(|name| json!(format!("mcp(harness/{name})"))).collect::<Vec<_>>());
             let md = std::fs::read_to_string(tmp.path.join("agents/harness-ses-catalog/agent.md")).unwrap();
-            assert!(md.contains("  - `run_code(") && md.lines().any(|line| line.starts_with("  - `run_code(") && line.contains("code: string") && line.contains("rationale: string")));
+            assert!(md.contains("  - `run_code(") && md.lines().any(|line| line.starts_with("  - `run_code(") && line.contains("code: string") && line.contains("rationale?: string")));
             assert!(md.contains("h.session_logs") && !md.contains("h.write"));
             assert!(!md.contains("  - `bash(") && !md.contains("  - `browser("));
         }

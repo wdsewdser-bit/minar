@@ -3731,10 +3731,9 @@ pub fn reconstruct_session_context_up_to(
                 );
                 tower_state = engine.state().clone();
             }
-            PersistentEvent::ContextHandoffAdvised {epoch_id,level,message,..} => {
+            PersistentEvent::ContextHandoffAdvised {epoch_id,level,..} => {
                 if tower_state.epoch_id==epoch_id {
                     tower_state.handoff_advice_level=tower_state.handoff_advice_level.max(if level=="urge" {2} else {1});
-                    tower_state.handoff_advice_prompt=Some(message);
                 }
             }
             PersistentEvent::ChapterSealed { card_ref, .. } => {

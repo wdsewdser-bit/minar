@@ -65,7 +65,7 @@ async fn run(coords: Vec<SliceCoordinate>) -> PrefetchOutcome {
     let events = Arc::new(Events::default());
     SmartSlicePrefetcher::new(model, events)
         .run(
-            &HarnessFeatures::ultra_saver(),
+            &HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },
             &router(),
             PrefetchInput {
                 input_id: InputId::new("window-input"),
@@ -144,6 +144,6 @@ impl PrefetchModel for LocalModel {
 async fn local_note_is_numbered_disk_only_without_child_metadata() {
  let dir=tempfile::tempdir().unwrap();let content=(1..=600).map(|n|format!("disk {n}\n")).collect::<String>();std::fs::write(dir.path().join("scheduler.rs"),&content).unwrap();
  let input=PrefetchInput{input_id:InputId::new("local"),skip_prefetch:false,workspace_root:dir.path().into(),ledger_and_notes:String::new(),hot_files:vec![HotFile{path:"scheduler.rs".into(),current_blob_hash:BlobRef::from_bytes(content.as_bytes(),"text/plain").blake3}],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:"scheduler.rs:480".into(),screenshots:vec![],main_supports_vision:true};
- let out=SmartSlicePrefetcher::new(Arc::new(LocalModel),Arc::new(Events::default())).run(&HarnessFeatures::ultra_saver(),&router(),input).await;
+ let out=SmartSlicePrefetcher::new(Arc::new(LocalModel),Arc::new(Events::default())).run(&HarnessFeatures { enable_prefetch: true, ..HarnessFeatures::ultra_saver() },&router(),input).await;
  assert_eq!(out.action,PrefetchAction::Prefetch);assert!(out.slices.is_empty());assert!(out.agent_meta.is_none());let note=&out.harness_notes[0].1;assert!(note.contains("480: disk 480"));assert!(note.contains("无子代理"));assert!(!note.contains("## 子代理推断"));assert!(note.contains("非上一轮"));assert_eq!(out.outcome_slices[0].start_line,468);assert_eq!(out.outcome_slices[0].end_line,492);
 }

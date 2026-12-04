@@ -402,15 +402,10 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
         sections.push("[REPORT_SPEC] 多步任务中每隔几步调用一次 report，用 1-2 句说明已完成什么、下一步做什么，使用用户的语言（不确定时用简体中文）；与其他工具在同一批里并发调用，不单独占一个回合。有可视成果（截图、渲染页面、图表、生成的图片）时，在 images 里附上工作区内的图片路径。".to_string());
     }
 
-    // 按 HarnessFeatures 开关注入或裁剪 <note> 与 rationale 规范 / Conditional specs per feature flags.
+    // 按 HarnessFeatures 开关注入或裁剪 <note> 规范 / Inline note spec is feature-gated.
     if input.features.enable_inline_notes {
         sections.push(
             "[INLINE_NOTES_SPEC] 可在非代码正文末尾附带 <note kind=\"decision|progress|constraint\" task=\"...\" status=\"todo|active|done|blocked\" evidence=\"<seq>\">...</note> 记录阶段结论与证据序号。".to_string()
-        );
-    }
-    if input.features.enable_rationale {
-        sections.push(
-            "[RATIONALE_SPEC] 调用 run_code 时必填 rationale（至少15个非空白字符）：操作说明：写明本次操作的用途、不采用的做法和预期结果；参数被拒绝且工具尚未执行时只允许补充一次，不要重放已执行命令。".to_string()
         );
     }
 
@@ -439,10 +434,10 @@ mod bridge_surface_tests {
 
     #[test]
     fn bridge_tool_surface_reports_only_pinned_tools() {
-        let mut layers = vec!["[Layer 1]\n\n工具面模式: compact_2 [run_code, effort]\n\n[RATIONALE_SPEC]".to_owned()];
+        let mut layers = vec!["[Layer 1]\n\n工具面模式: compact_2 [run_code, effort]\n\n[INLINE_NOTES_SPEC]".to_owned()];
         let tools = serde_json::json!([{"name":"read"}, {"name":"run_code"}, {"name":"mcp__fixture__inspect"}]);
         apply_bridge_tool_surface(&mut layers, tools.as_array().unwrap());
-        assert_eq!(layers[0], "[Layer 1]\n\n工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]\n\n[RATIONALE_SPEC]");
+        assert_eq!(layers[0], "[Layer 1]\n\n工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]\n\n[INLINE_NOTES_SPEC]");
     }
 
     #[test]

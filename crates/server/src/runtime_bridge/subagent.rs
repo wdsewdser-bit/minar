@@ -149,8 +149,8 @@ impl SubagentPartialState {
     }
 }
 
-fn build_readonly_subagent_schema(rationale_required: bool) -> Value {
-    let tools = harness_types::features::bridge_tool_definitions(true, false, true, true, rationale_required);
+fn build_readonly_subagent_schema() -> Value {
+    let tools = harness_types::features::bridge_tool_definitions(true, false, true, true);
     json!({ "mode": "classic_tools", "tools": tools })
 }
 
@@ -172,7 +172,7 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
                 let base = rc["description"].as_str().unwrap_or_default().to_owned();
                 rc["description"] = json!(format!("{base}{notes}"));
             }
-            harness_types::features::apply_rationale_schema(&mut rc, features.enable_rationale);
+            harness_types::features::apply_rationale_schema(&mut rc);
             tools.push(rc);
         }
         tools.extend(external_mcp_tools.iter().cloned());
@@ -1126,8 +1126,7 @@ output,
                     child.readonly_tool_access = readonly.then_some(true);
                     child.subagent_registry = None;
                     child.slump_context = Default::default();
-                    child.rationale_repairs = Default::default();
-                    child.observations = Default::default();
+                                child.observations = Default::default();
                     child.behavior_gate = Default::default();
                     child.behavior_gate_clock = Default::default();
                     child.behavior_gate_context_tokens = Default::default();
@@ -1144,7 +1143,7 @@ output,
                     let schema = if let Some(parent_schema) = fork_tools_schema {
                         parent_schema
                     } else if readonly {
-                        build_readonly_subagent_schema(features.enable_rationale)
+                        build_readonly_subagent_schema()
                     } else {
                         build_writable_subagent_schema(&features, &self.mcp_tools_schema())
                     };
@@ -1620,7 +1619,7 @@ output,
             .ok_or("subagent provider not registered")?;
         let is_fork = fork_system.is_some();
         let system = fork_system.unwrap_or_else(|| vec![
-            "Handle only the self-contained TaskBrief. Return concise findings, evidence and a safe next step. Never repeat operations marked failed. Follow the parent session permission policy. Tool rationale is an operation purpose, at least 15 non-whitespace characters when enabled."
+            "Handle only the self-contained TaskBrief. Return concise findings, evidence and a safe next step. Never repeat operations marked failed. Follow the parent session permission policy. Tool rationale is optional; use it to describe the purpose of the operation."
                 .to_owned(),
         ]);
         let child_msg_id = format!("msg_{child_run_id}");

@@ -1475,7 +1475,7 @@ fn prose_with_note_step(prose: &str, marker: &str, input_tokens: u64) -> Vec<Mod
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn api_child_prose_with_note_rolls_after_urge_and_continues_to_the_real_report() {
+async fn api_child_soft_watermark_is_silent_and_prose_with_note_still_rolls() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
     initialize_rollover_file(&f);
@@ -1492,12 +1492,12 @@ async fn api_child_prose_with_note_rolls_after_urge_and_continues_to_the_real_re
     let requests = note_test_requests(&provider, &child);
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0].system_layers, requests[1].system_layers);
-    let advice = requests[1].messages.last().unwrap().blocks.iter().find_map(|block| match block {
-        Block::Text { text } if text.contains("子任务上下文已到催促线") => Some(text),
-        _ => None,
-    }).expect("the delegated request must receive its own Urge advice");
-    assert!(advice.contains("继续用工具") && advice.contains("系统会自动换窗") && advice.contains("不要写交接稿"), "{advice}");
-    assert!(!advice.contains("准备交接"), "{advice}");
+    for request in &requests[..2] {
+        let payload = serde_json::to_string(request).unwrap();
+        assert!(!payload.contains("子任务上下文已到催促线"));
+        assert!(!payload.contains("Delegation context urge"));
+    }
+    assert!(f.events(&child, "context.handoff_advised").is_empty());
     assert!(requests[2].system_layers.iter().any(|layer| layer.contains("URGE_PROGRESS")));
     assert_note_followup(&requests[2]);
     assert_eq!(note_test_rollovers(&f, &child), 1);

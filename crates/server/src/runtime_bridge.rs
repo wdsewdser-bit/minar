@@ -20,7 +20,7 @@ use std::{
 };
 
 use futures_util::{Stream, StreamExt};
-use harness_context::{extract_notes_with_seqs, validate_rationale};
+use harness_context::extract_notes_with_seqs;
 use harness_providers::{
     AgyBridge, AgyMcpSessionEnv, BackendStream, ClaudeBridge, ClaudeMcpSessionEnv,
     ClaudeTurnOptions, RequestProvider,
@@ -343,7 +343,6 @@ pub struct SessionToolRunner {
     child_event_session_id: Option<String>,
     /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
     quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
-    rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
     workspace_root: PathBuf,

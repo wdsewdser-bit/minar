@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
-/// 顶层工具面模式（默认 compact_2 极限省额）/ Top-level tool surface mode.
+/// 顶层工具面模式（默认 compact_2 节省上下文）/ Top-level tool surface mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSurfaceMode {
-    /// 顶层仅暴露 run_code + effort（默认极限省额）/ Expose only run_code + effort.
+    /// 顶层仅暴露 run_code + effort（默认节省上下文）/ Expose only run_code + effort.
     #[serde(rename = "compact_2")]
     Compact2,
     /// 顶层展开传统工具 / Classic tool surface.
@@ -20,7 +20,7 @@ pub enum ToolSurfaceMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeaturePreset {
-    /// 极限省额模式（全部优化开启 + compact_2）/ Maximum token-saving preset.
+    /// 节省上下文（compact_2，预取默认关闭）/ Context Saver preset.
     UltraSaver,
     /// 均衡模式（保留后台折叠与安全护栏，关闭强门禁与前置预取，classic_tools）/ Balanced preset.
     Balanced,
@@ -46,7 +46,7 @@ pub struct HarnessFeatures {
     pub enable_turn_quota: bool,
     /// 前置源码切片预取 / Low-tier pre-turn source slice prefetching.
     pub enable_prefetch: bool,
-    /// 强制 rationale 思考结晶并剥离旧 thinking / Mandatory rationale + thinking stripping.
+    /// 剥离已封口的历史思考（后端支持时）/ Strip sealed historical thinking on supported backends.
     pub enable_rationale: bool,
     /// 微事务检查点闪回折叠 / Checkpoint-based Rewind-Squash compaction.
     pub enable_rewind_squash: bool,
@@ -102,13 +102,13 @@ pub struct HarnessFeatures {
 }
 
 impl HarnessFeatures {
-    /// 预设一：极限省额（全部优化开启 + compact_2）/ Preset: ultra_saver.
+    /// 预设一：节省上下文（compact_2，预取默认关闭）/ Context Saver preset: ultra_saver.
     pub fn ultra_saver() -> Self {
         Self {
             enable_browser: true,
             enable_chat_image_preview: true,
             enable_turn_quota: true,
-            enable_prefetch: true,
+            enable_prefetch: false,
             enable_rationale: true,
             enable_rewind_squash: true,
             enable_thinking_tail_strip: true,
@@ -513,7 +513,7 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
         }
     }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
-        apply_rationale_schema(tool, features.enable_rationale);
+        apply_rationale_schema(tool);
     }
     surface
 }
@@ -544,17 +544,15 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
     format!("\n\nEnabled extras:\n{}", lines.join("\n"))
 }
 
-pub fn apply_rationale_schema(tool: &mut Value, required: bool) {
+pub fn apply_rationale_schema(tool: &mut Value) {
     if matches!(tool["name"].as_str(), Some("effort" | "report")) { return; }
     let params = &mut tool["parameters"];
     params["properties"]["rationale"] = json!({
         "type": "string",
         "description": "Purpose of this operation."
     });
-    if required {
-        params["properties"]["rationale"]["minLength"] = json!(15);
-        if !params["required"].is_array() { params["required"] = json!([]); }
-        params["required"].as_array_mut().expect("required fields").push(json!("rationale"));
+    if let Some(required) = params.get_mut("required").and_then(Value::as_array_mut) {
+        required.retain(|field| field != "rationale");
     }
 }
 
@@ -572,7 +570,6 @@ pub fn bridge_tool_definitions(
     browser_enabled: bool,
     disable_subagent: bool,
     allow_session_logs: bool,
-    rationale_required: bool,
 ) -> Vec<Value> {
     let mut surface = tool_surface(ToolSurfaceMode::ClassicTools);
     let mut tools = std::mem::take(surface["tools"].as_array_mut().expect("tool list"));
@@ -603,7 +600,7 @@ pub fn bridge_tool_definitions(
         tools.push(report_tool_schema());
     }
     for tool in &mut tools {
-        apply_rationale_schema(tool, rationale_required);
+        apply_rationale_schema(tool);
     }
     tools
 }
@@ -1121,7 +1118,7 @@ mod report_surface_tests {
             assert!(desc.contains("user's language") && desc.contains("Simplified Chinese"), "{desc}");
         }
         // 只读桥接面（预取、自动诊断）保持精简，不含 report / Readonly bridge surfaces (prefetch, diagnostics) stay lean.
-        assert!(bridge_tool_definitions(false, false, true, true, true).iter().any(|t| t["name"] == "report"));
-        assert!(!bridge_tool_definitions(true, false, true, true, true).iter().any(|t| t["name"] == "report"));
+        assert!(bridge_tool_definitions(false, false, true, true).iter().any(|t| t["name"] == "report"));
+        assert!(!bridge_tool_definitions(true, false, true, true).iter().any(|t| t["name"] == "report"));
     }
 }
