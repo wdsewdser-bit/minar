@@ -47,7 +47,6 @@ struct Drain {
     submissions: Arc<Mutex<std::collections::HashMap<String, usize>>>,
     update_gate: Arc<tokio::sync::Mutex<()>>,
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
-    max_wakes: u64,
     sid: String,
     handle: SessionActorHandle,
     features: Arc<Mutex<HarnessFeatures>>,
@@ -157,7 +156,7 @@ impl Drain {
             let available = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",[sid],|r| r.get::<_,bool>(0))?))?;
             if !available { break; }
             let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
-            let Some(request) = accept_notifications(store, &self.dispatcher, &rows, self.max_wakes)? else {
+            let Some(request) = accept_notifications(store, &self.dispatcher, &rows)? else {
                 continue;
             };
             let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
@@ -210,7 +209,6 @@ impl NotificationWorker {
             submissions: Arc::clone(&svc.pending_submissions),
             update_gate: Arc::clone(&svc.update_gate),
             rewinding: Arc::clone(&svc.rewinding),
-            max_wakes: std::env::var("HARNESS_MAX_JOB_WAKES_PER_INPUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20),
             sid,
             handle,
             features,
@@ -317,10 +315,10 @@ pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request:
 
 #[cfg(test)]
 fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotificationRecord) -> Result<Option<TurnRequest>> {
-    accept_notifications(store, dispatcher, std::slice::from_ref(row), 20)
+    accept_notifications(store, dispatcher, std::slice::from_ref(row))
 }
 
-fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord], max_wakes: u64) -> Result<Option<TurnRequest>> {
+fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord]) -> Result<Option<TurnRequest>> {
     let row = &rows[0];
     let mut prompt = String::new();
     let mut notifications = Vec::new();
@@ -410,21 +408,6 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
         for id in &ids {
             let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))", (id,&sid), |r| r.get(0))?;
             if !pending { return Ok(false); }
-        }
-        let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE event_id=?1)", [&event_id], |r| r.get(0))?;
-        if !existing {
-            let wakes: u64 = tx.query_row("SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='input.enqueued'
-                AND json_extract(payload_json,'$.role')='system_notification' AND seq>COALESCE((SELECT MAX(seq) FROM event
-                WHERE stream_id=?1 AND type='input.enqueued' AND COALESCE(json_extract(payload_json,'$.role'),'user')='user'),0)", [&sid], |r| r.get(0))?;
-            if wakes >= max_wakes {
-                // Do not spend more autonomous turns. The next accepted user turn will
-                // carry these results and acknowledge them with its context checkpoint.
-                for id in &ids {
-                    tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
-                        WHERE id=?1 AND session_id=?2 AND kind='job.subagent'", (id, &sid))?;
-                }
-                return Ok(false);
-            }
         }
         // A restart after the card was written reuses the same input and message IDs.
         let inserted = tx.execute(
@@ -1303,7 +1286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn system_wakes_do_not_reset_limit_and_stale_batch_is_refused() {
+    async fn stale_notification_batch_is_refused_without_accepting_pending_member() {
         let f = Fixture::new();
         let sid = f.create();
         let notice = |id: &str| {
@@ -1311,16 +1294,13 @@ mod tests {
             f.service.store.enqueue_job_notification(id,&sid,"job.bridge",&payload.to_string(),1).unwrap();
             f.service.store.get_job_notification(id).unwrap().unwrap()
         };
-        let first = notice("limited-1");
-        let second = notice("limited-2");
-        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[first],1).unwrap().is_some());
-        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[second.clone()],1).unwrap().is_none());
-        assert!(f.service.store.get_job_notification("limited-2").unwrap().unwrap().delivered_at.is_none());
-        append_internal_event(&f.service.dispatcher,&sid,"input.enqueued",None,json!({"role":"user","input_id":"real-user"}),None,auth::now_ms()).unwrap();
+        let pending = notice("pending-member");
         let stale = notice("withdrawn-member");
         f.service.store.write_with(|tx,_| { harness_store::mark_job_notification_delivered_in_tx(tx,"withdrawn-member",2)?; Ok(()) }).unwrap();
-        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[second.clone(),stale],1).unwrap().is_none());
-        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[second],1).unwrap().is_some());
+        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[pending.clone(),stale]).unwrap().is_none());
+        assert!(f.events(&sid,"input.enqueued").is_empty());
+        assert!(f.service.store.get_job_notification("pending-member").unwrap().unwrap().delivered_at.is_none());
+        assert!(accept_notification(&f.service.store,&f.service.dispatcher,&pending).unwrap().is_some());
         f.shutdown().await;
     }
 
@@ -1400,35 +1380,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subagent_wake_budget_parks_excess_results_until_a_real_user_turn() {
+    async fn explicitly_deferred_subagent_result_waits_for_a_real_user_turn() {
         let f = Fixture::new();
         let sid = f.create();
-        let notice = |id: &str, kind: &str, output: &str| {
-            let payload = json!({"job_id":id,"job_kind":"subagent","status":"succeeded","output":output});
-            f.service.store.enqueue_job_notification(id,&sid,kind,&payload.to_string(),1).unwrap();
-            f.service.store.get_job_notification(id).unwrap().unwrap()
-        };
-        for id in ["first-wave","second-wave"] {
-            let row = notice(id,"job.subagent","normal wave");
-            assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[row],2).unwrap().is_some());
-            f.service.store.write_with(move |tx,_| { harness_store::mark_job_notification_delivered_in_tx(tx,id,2)?; Ok(()) }).unwrap();
+        enqueue_subagent_result(&f,&sid,"parked","child","PARKED_RESULT_42",true,1);
+        let id = "notif-subagent-parked";
+        let parked = f.service.store.get_job_notification(id).unwrap().unwrap();
+        assert!(accept_notification(&f.service.store,&f.service.dispatcher,&parked).unwrap().is_none());
+        f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service,&sid);
+        jobs.wake_notifications();
+        wait_round(&mut rounds,1).await;
+        assert!(f.model.requests.lock().unwrap().is_empty());
+        assert!(f.service.store.get_job_notification(id).unwrap().unwrap().delivered_at.is_none());
+
+        submit_deferred_results_turn(&f,&sid,"new real input").await;
+        let notes = latest_deferred_notes(&f);
+        assert_eq!(notes.len(),1);
+        assert!(notes[0].contains("PARKED_RESULT_42"));
+        assert_eq!(f.model.requests.lock().unwrap().len(),1, "parked result must not start an auto-wake");
+        assert!(f.service.store.get_job_notification(id).unwrap().unwrap().delivered_at.is_some());
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn subagent_completions_keep_waking_without_user_input_after_twenty_turns() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        let (jobs, _) = worker_state(&f.service,&sid);
+
+        for n in 1..=21 {
+            let child = format!("child-{n}");
+            let id = format!("notif-subagent-{child}");
+            let result = format!("result for {child}");
+            script_reply(&f);
+            enqueue_subagent_result(&f,&sid,&child,&child,&result,false,n);
+            jobs.wake_notifications();
+            // Settle each result before enqueueing the next so all 21 wakes are separate.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap_or_else(|_| panic!("completion {n} did not wake the session"));
         }
-        let parked = notice("overflow-child","job.subagent","PARKED_RESULT_42");
-        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[parked.clone()],2).unwrap().is_none());
-        let row = f.service.store.get_job_notification(&parked.id).unwrap().unwrap();
-        assert!(row.delivered_at.is_none());
-        assert_eq!(serde_json::from_str::<Value>(&row.payload).unwrap()["deferred_until_user"],true);
-        script_reply(&f);
-        f.service.turn_send(&f.admin, crate::runtime_bridge::w11_review_tests::command("resume-budget",json!({
-            "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"new real input"}]
-        }))).await.unwrap();
-        f.finalized(&sid).await;
-        let requests = f.model.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(),1, "parked result must not start another auto-wake");
-        let user = requests[0].messages.iter().rfind(|m| matches!(m.source, Provenance::User { .. })).unwrap();
-        assert!(user.blocks.iter().any(|b| matches!(b, Block::Text {text} if text=="new real input")));
-        assert!(user.blocks.iter().any(|b| matches!(b, Block::HarnessNote {text,..} if text.contains("PARKED_RESULT_42"))));
-        assert!(f.service.store.get_job_notification(&parked.id).unwrap().unwrap().delivered_at.is_some());
+        let inputs = f.events(&sid,"input.enqueued");
+        assert_eq!(inputs.len(),21);
+        assert!(inputs.iter().all(|input| input["role"] == "system_notification"));
+        assert_eq!(inputs[20]["notification"]["output"],"result for child-21");
+        assert_eq!(f.model.requests.lock().unwrap().len(),21);
+        assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
         f.shutdown().await;
     }
 
