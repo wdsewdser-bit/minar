@@ -305,6 +305,17 @@ async fn child_ledger_only_advances_on_changes_and_stall_survives_a_native_chang
     assert_eq!(turn.state.lock().await.window.stalled, 1);
 }
 
+#[test]
+fn handoff_tower_keeps_each_repeated_body_once() {
+    let brief = "Project brief: build the renderer and keep every acceptance check green for review";
+    let detail = "Second brief line: only touch the puddle files and report which checks stayed unmet";
+    let note = "12:06 reviewed the props pass, type check is clean and the sign fit test passes";
+    let tower = format!("[L3.1]\n- 📌 [PIN:message @#2] user #2: {brief}\n{detail}\n- [note:progress task=a] {note}\n- 📌 [MSG #2] {brief}\n{detail}\n[L3.3]\n[#2 USER 📌PIN] {brief}\n{detail}\n- 事务笔记 (<note:progress task=a>): {note}\nshort\nshort");
+    let out = dedupe_tower(&tower);
+    for body in [brief, detail, note] { assert_eq!(out.matches(body).count(), 1, "{out}"); }
+    assert!(out.contains("[#2 USER 📌PIN] （正文见前文）") && out.contains("[L3.3]") && out.ends_with("short\nshort"), "{out}");
+}
+
 fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str) {
     let note = LedgerNoteEntry {
         id: id.into(),

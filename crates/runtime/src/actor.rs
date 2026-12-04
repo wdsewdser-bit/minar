@@ -3407,6 +3407,13 @@ where
             [self.session_id.as_str()], |row| row.get::<_, u64>(0))?)).ok()).unwrap_or(0)
     }
 
+    /// 回合检查点的原生锚点由宿主写进封口事件，内存条目可能没有 / The host records anchors in the sealed event; live entries may lack them.
+    fn checkpoint_anchor(&self, cp: &CheckpointEntry) -> Option<String> {
+        cp.backend_checkpoint_ref.clone().or_else(|| self.store.as_ref()?.read_with(|c| Ok(c.query_row(
+            "SELECT json_extract(payload_json,'$.backend_checkpoint_ref') FROM event WHERE stream_id=?1 AND type='checkpoint.sealed' AND json_extract(payload_json,'$.checkpoint_id')=?2 ORDER BY gseq DESC LIMIT 1",
+            (self.session_id.as_str(), cp.checkpoint_id.as_str()), |r| r.get::<_, Option<String>>(0))?)).ok().flatten())
+    }
+
     fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
         let Some(limit) = self.in_turn_rollover_limit else { return Ok(false); };
         let target = self.tier_router.active();
@@ -4168,7 +4175,22 @@ where
 
         if status == RunStatus::Succeeded && self.tower_engine.is_some() {
             if squash_triggered {
-                if let Some(tx_cp) = self.tx_start_checkpoint.clone() {
+                // 原生回退到不了的边界不能挤压：否则桥接只能整段重写新会话 / Never squash to a boundary the native session cannot rewind to.
+                let provider = self.tier_router.active().provider_id.clone();
+                let caps = self.backend.capabilities_for(&provider);
+                let needs_anchor = caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt;
+                let tx_anchor = self.tx_start_checkpoint.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
+                let undeliverable = needs_anchor && self.tx_start_checkpoint.is_some()
+                    && !tx_anchor.as_deref().is_some_and(|anchor|
+                        self.backend.validate_rewind_target(&self.session_id, &provider, anchor).is_ok());
+                if undeliverable {
+                    self.tx_start_checkpoint = None;
+                    self.exploration_basis_checkpoint = None;
+                    self.cumulative_tx_exploration_tokens = 0;
+                    self.cumulative_tx_thinking_tokens = 0;
+                    hot_cache_preserved = true;
+                    squash_outcome = Some(SquashOutcome::NoActiveTransaction);
+                } else if let Some(tx_cp) = self.tx_start_checkpoint.clone() {
                     let through_seq = self
                         .active_checkpoint
                         .as_ref()
@@ -4179,7 +4201,7 @@ where
                         capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
                         tx_start_checkpoint_id: Some(tx_cp.checkpoint_id.clone()),
                         tx_start_through_seq: tx_cp.through_seq,
-                        tx_start_native_ref: tx_cp.backend_checkpoint_ref.clone(),
+                        tx_start_native_ref: tx_anchor,
                         from_seq: tx_cp.through_seq.saturating_add(1),
                         through_seq,
                         has_applied_file_writes: turn.applied_file_changes > 0,

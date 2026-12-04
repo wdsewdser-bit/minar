@@ -92,6 +92,30 @@ async fn w17_r1_consecutive_implicit_claude_squash_rejects_before_activation() {
     store.shutdown().unwrap();
 }
 
+// 回合末自动挤压回退到无原生锚点的边界（上一次挤压检查点）时必须放弃，否则桥接每回合重建 / An automatic squash onto an anchorless boundary is skipped instead of forcing a rebuild.
+#[tokio::test]
+async fn automatic_claude_squash_skips_a_boundary_without_native_anchor() {
+    let tmp=TempDir::new().unwrap();let root=tmp.path().join("workspace");fs::create_dir_all(&root).unwrap();
+    let sid=SessionId::new("auto-anchorless");let wid=WorkspaceId::new("auto-anchorless-ws");let store=init_store_and_session(tmp.path(),&root,&sid,&wid);
+    let mut caps=RequestCapabilities::claude_subscription();caps.rewind_available=true;
+    let backend=Arc::new(RecordingBackend::new(caps,vec![]));
+    let config=|| SessionActorConfig::new(sid.clone(),HarnessFeatures::default(),test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid.clone(),root.clone()).with_context_config(test_context_config(200_000,ContextLimits::default()));
+    let handle=SessionActorHandle::spawn(config(),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("seed without native anchor")).await.unwrap();handle.shutdown().await.unwrap();
+    let mut state=reconstruct_session_context_from_events(&store,&sid).unwrap();
+    let cp=state.active_checkpoint_id.clone().unwrap();state.tx_start_checkpoint_id=Some(cp.clone());
+    state.checkpoints.iter_mut().find(|c|c.checkpoint_id==cp).unwrap().is_tx_start=true;
+    let handle=SessionActorHandle::spawn(config().with_reconstructed_context(state),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let out=handle.submit_turn(TurnRequest::new("explore").with_explicit_squash(true)).await.unwrap();
+    assert!(out.squash_triggered,"the turn must reach the squash step");
+    assert!(matches!(out.squash_outcome,Some(SquashOutcome::NoActiveTransaction)),"{:?}",out.squash_outcome);
+    let activated=store.read_with(|c|Ok(c.query_row("SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='context.activated' AND json_extract(payload_json,'$.reason')='rewind_squash'",[sid.as_str()],|r|r.get::<_,u64>(0))?)).unwrap();
+    assert_eq!(activated,0);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
 fn single_chunk_stream(events: Vec<ModelEvent>) -> ModelStream {
     struct VecStream {
         items: VecDeque<ModelEvent>,
