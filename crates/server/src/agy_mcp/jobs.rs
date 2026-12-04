@@ -217,10 +217,15 @@ pub(crate) async fn dispatch(
     let timeout = args["timeout_ms"].as_u64();
     let explicit_bg = background == Some(Value::Bool(true));
     let context = turn.zip(runner.bridge_job_registry());
+    let can_background = context.as_ref().is_some_and(|(_, jobs)| jobs.has_durable_owner());
     if background == Some(Value::Bool(false)) || context.is_none() {
-        if explicit_bg || wait.is_some() { return fail("Background jobs are unavailable for this turn"); }
+        if explicit_bg || wait.is_some() { return fail("Background jobs are unavailable for this turn; omit background and foreground_wait_ms and split the work into shorter foreground calls"); }
         if name == "run_code" && timeout.is_some_and(|t| t > FRONT_RUN_CODE_MS) {
-            return fail("Foreground run_code exceeds 600000 ms; use background:true and retrieve its output with job(wait)");
+            return fail(if can_background {
+                "Foreground run_code exceeds 600000 ms; set background:true and retrieve its output with job(wait), or shorten the call"
+            } else {
+                "Foreground run_code exceeds 600000 ms; set timeout_ms to at most 600000 and split the work into shorter calls"
+            });
         }
         return None;
     }
@@ -228,8 +233,8 @@ pub(crate) async fn dispatch(
         return fail("timeout_ms must be between 1 and 86400000");
     }
     let (turn, jobs) = context.unwrap();
-    if (explicit_bg || wait.is_some()) && !jobs.has_durable_owner() {
-        return fail("Background jobs are unavailable without a durable session owner");
+    if (explicit_bg || wait.is_some()) && !can_background {
+        return fail("Background jobs are unavailable without a durable session owner; use shorter foreground calls");
     }
     if cancel.is_cancelled() || turn.parent.is_cancelled() { return fail("Turn cancelled"); }
     let token = CancellationToken::new();

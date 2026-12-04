@@ -105,7 +105,7 @@ fn gpt_account(registry: &ProviderRegistry) -> Option<String> {
         .map(|id| format!("gpt:{}", blake3::hash(id.as_bytes()).to_hex()))
 }
 
-fn current_account(registry: &ProviderRegistry, provider: &str, model: &str) -> Option<String> {
+pub(super) fn current_account(registry: &ProviderRegistry, provider: &str, model: &str) -> Option<String> {
     let entry = registry.get_provider(provider)?;
     match crate::usage::provider_class(&entry.kind) {
         "claude-bridge" => claude_account(registry),
@@ -117,6 +117,16 @@ fn current_account(registry: &ProviderRegistry, provider: &str, model: &str) -> 
         }),
         _ => None,
     }
+}
+
+pub(super) fn notification_session_route(store: &Store, sid: &str) -> Result<Option<(String, String)>> {
+    Ok(store.read_with(|c| {
+        let mut q = c.prepare("SELECT COALESCE(r.backend_id,s.backend_id),COALESCE(r.model_id,s.model_id)
+            FROM session s LEFT JOIN run r ON r.session_id=s.id AND r.state IN ('starting','running','gated','stopping')
+            WHERE s.id=?1")?;
+        let mut rows = q.query([sid])?;
+        Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?)) } else { None })
+    })?)
 }
 
 fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<Window> {
@@ -221,6 +231,23 @@ const WAIT: &str =
         reset_at_ms=MAX(quota_wait.reset_at_ms,excluded.reset_at_ms),
         rejected=MAX(quota_wait.rejected,excluded.rejected)";
 
+/// Sessions with queued results on the same rejected account need their own durable resume.
+pub(super) fn hold_shared_job_wake(store: &Store, sid: &str, account: &str, provider: &str, model: &str) -> Result<bool> {
+    let now = auth::now_ms();
+    const PEER_RESET: &str = "SELECT MAX(reset_at_ms) FROM quota_wait
+        WHERE account=?1 AND provider_id=?4 AND model_id=?5 AND rejected=1 AND reset_at_ms>?2 AND session_id<>?3
+          AND COALESCE((SELECT json_extract(value_json,'$.enabled') FROM meta WHERE key='quota_automation_settings'),1)";
+    let reset: Option<i64> = store.read_with(|c| Ok(c.query_row(PEER_RESET, (account, now, sid, provider, model), |r| r.get(0))?))?;
+    if reset.is_none() { return Ok(false); }
+    let (sid, account, provider, model) = (sid.to_owned(), account.to_owned(), provider.to_owned(), model.to_owned());
+    Ok(store.write_with(move |tx, _| {
+        let reset: Option<i64> = tx.query_row(PEER_RESET, (&account, now, &sid, &provider, &model), |r| r.get(0))?;
+        let Some(reset) = reset else { return Ok(false); };
+        tx.execute(WAIT, (sid, account, provider, model, reset, true))?;
+        Ok(true)
+    })?)
+}
+
 fn notification(target: &Target, kind: &str, reset: i64, summary: &str) -> (String, String) {
     let id = format!(
         "{kind}:{}",
@@ -307,6 +334,34 @@ fn record_child_notice(registry: &ProviderRegistry, store: &Store, child: &str, 
 }
 
 /// Called only for the terminal provider failure of an actual session turn, never for an isolated probe.
+fn rejected_at_key(account: &str, provider: &str, model: &str) -> String {
+    format!("quota_rejected_at:{}", json!([account, provider, model]))
+}
+
+/// A run that started after the latest rejection and succeeded proves this route has quota again.
+/// Its own scheduled wake stays; peers held on the same route become due now and get their one merged wake.
+pub(super) fn recover_after_success(registry: &ProviderRegistry, store: &Store, sid: &str, run: &str) -> Result<()> {
+    let found: Option<(String, String, i64)> = store.read_with(|c| {
+        let mut q = c.prepare("SELECT backend_id,model_id,started_at_ms FROM run WHERE id=?1 AND session_id=?2
+            AND EXISTS(SELECT 1 FROM quota_wait WHERE rejected=1)")?;
+        let mut rows = q.query((run, sid))?;
+        Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?, r.get(2)?)) } else { None })
+    })?;
+    let Some((provider, model, started)) = found else { return Ok(()); };
+    let Some(account) = current_account(registry, &provider, &model) else { return Ok(()); };
+    let (sid, now) = (sid.to_owned(), auth::now_ms());
+    Ok(store.write_with(move |tx, _| {
+        let stale: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1 AND CAST(value_json AS INTEGER)>=?2)",
+            (rejected_at_key(&account, &provider, &model), started), |r| r.get(0))?;
+        if stale { return Ok(()); }
+        tx.execute("UPDATE quota_wait SET rejected=0 WHERE session_id=?1 AND account=?2 AND provider_id=?3 AND model_id=?4",
+            (&sid, &account, &provider, &model))?;
+        tx.execute("UPDATE quota_wait SET reset_at_ms=?4 WHERE account=?1 AND provider_id=?2 AND model_id=?3
+            AND rejected=1 AND reset_at_ms>?4", (&account, &provider, &model, now.saturating_sub(RESUME_SAFETY_MS)))?;
+        Ok(())
+    })?)
+}
+
 pub(super) fn schedule_rejection(
     registry: &ProviderRegistry,
     sid: &str,
@@ -360,6 +415,8 @@ pub(super) fn schedule_rejection(
     Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(false); }
         tx.execute(WAIT, (&sid,&account,&provider,&model,reset,true))?;
+        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+            (rejected_at_key(&account, &provider, &model), now.to_string()))?;
         // If an earlier wake was already queued, the new provider reset supersedes it.
         tx.execute("UPDATE job_notification SET delivered_at=?3 WHERE session_id=?1 AND delivered_at IS NULL
             AND kind='quota.resume' AND json_extract(payload,'$.quota_account')=?2", (sid,account,now))?;
@@ -544,13 +601,7 @@ impl RuntimeService {
 
     /// 会话当前回合（没有则会话设置）使用的通道和模型。
     fn session_route(&self, sid: &str) -> Result<Option<(String, String)>> {
-        Ok(self.store.read_with(|c| {
-            let mut q = c.prepare("SELECT COALESCE(r.backend_id,s.backend_id),COALESCE(r.model_id,s.model_id)
-                FROM session s LEFT JOIN run r ON r.session_id=s.id AND r.state IN ('starting','running','gated','stopping')
-                WHERE s.id=?1")?;
-            let mut rows = q.query([sid])?;
-            Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?)) } else { None })
-        })?)
+        notification_session_route(&self.store, sid)
     }
 
     fn quota_deliver_due(&self, now: i64) -> Result<()> {

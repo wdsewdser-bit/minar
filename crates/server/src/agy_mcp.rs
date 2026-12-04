@@ -642,7 +642,12 @@ async fn handle_mcp_tool(
     };
     drop(active);
     if !was_special && req.tool == "run_code" && exec_res.is_error && exec_res.output.contains("TIMEOUT") {
-        exec_res.output.push_str("\nThis is the hard timeout. For a shorter foreground wait without stopping execution, use foreground_wait_ms when available.");
+        let can_background = reg.turn_jobs.is_some() && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner());
+        exec_res.output.push_str(if can_background {
+            "\nThis is the hard timeout. For a shorter foreground wait without stopping execution, use foreground_wait_ms."
+        } else {
+            "\nThis is the hard timeout. Split longer work into shorter foreground calls."
+        });
     }
     let mut content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
     if let (Some(window),Some(input))=(window,history_input) {
@@ -864,6 +869,14 @@ mod tests {
             let (error, _) = jobs::dispatch(unavailable.clone(), Some(&turn), &CallId::new("invalid"), "run_code", &mut args,
                 CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
             assert!(error.is_error, "{}", error.output);
+        }
+        for (runner, scope, available) in [(runner.clone(), None, false), (unavailable.clone(), Some(&turn), false), (runner.clone(), Some(&turn), true)] {
+            let mut args = json!({"background":false,"timeout_ms":600001});
+            let (error, _) = jobs::dispatch(runner, scope, &CallId::new("over-limit"), "run_code", &mut args,
+                CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
+            assert!(error.is_error);
+            assert_eq!(error.output.contains("background:true"), available, "{}", error.output);
+            if !available { assert!(error.output.contains("split the work"), "{}", error.output); }
         }
         assert_eq!(unavailable.launches.load(Ordering::SeqCst), 0);
         srv.shutdown();

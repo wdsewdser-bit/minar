@@ -29,7 +29,7 @@ pub(super) struct NotificationWorker {
     urgent_task: tokio::task::JoinHandle<()>,
     urgent: mpsc::Sender<()>,
     #[cfg(test)]
-    rounds: tokio::sync::watch::Receiver<u64>,
+    pub(super) rounds: tokio::sync::watch::Receiver<u64>,
 }
 
 impl Drop for NotificationWorker {
@@ -127,6 +127,7 @@ impl Drain {
                 // subagent results when that batch is ready to be admitted.
                 "job.subagent" if saw_subagent => {},
                 "job.subagent" => { saw_subagent = true; groups.push(vec![row]); }
+                "quota.resume" => groups.insert(0, vec![row]),
                 _ => groups.push(vec![row]),
             }
         }
@@ -134,7 +135,17 @@ impl Drain {
         for rows in groups {
             let gate = self.update_gate.lock().await;
             if self.rewinding.lock().unwrap().contains(sid) { break; }
-            let rows: Vec<_> = if rows[0].kind == "job.subagent" {
+            let rows: Vec<_> = if rows[0].kind == "quota.resume" {
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
+                let children: BTreeSet<_> = store.pending_subagent_notifications(sid, auth::now_ms())?
+                    .into_iter().map(|child| child.id).collect();
+                let inflight = self.inflight.lock().unwrap().clone();
+                let pending = self.pending(Scope::All)?;
+                let Some(resume) = pending.iter().find(|row| row.id == rows[0].id && !inflight.contains(&row.id)).cloned()
+                    else { continue; };
+                std::iter::once(resume).chain(pending.into_iter().filter(|row| !inflight.contains(&row.id)
+                    && (delivers_at_tool_boundary(&row.kind) || children.contains(&row.id)))).collect()
+            } else if rows[0].kind == "job.subagent" {
                 // A user turn may have won admission since the idle wake. Do not
                 // freeze a batch behind it: results may arrive or become stale.
                 if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
@@ -149,14 +160,24 @@ impl Drain {
                 rows.into_iter().filter(|row| pending_ids.contains(&row.id) && !inflight.contains(&row.id)).collect()
             };
             if rows.is_empty() { continue; }
-            if rows[0].kind.starts_with("quota.") {
+            let route = if rows[0].kind.starts_with("quota.") {
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
                 if !quota_automation::route_matches(&self.registry, &payload) { continue; }
-            }
+                let text = |key: &str| payload[key].as_str().map(str::to_owned);
+                text("quota_account").map(|account| (account, text("provider_id").unwrap_or_default(), text("model_id").unwrap_or_default()))
+            } else {
+                let route = quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)|
+                    quota_automation::current_account(&self.registry, &provider, &model).map(|account| (account, provider, model)));
+                if let Some((account, provider, model)) = &route {
+                    if (delivers_at_tool_boundary(&rows[0].kind) || rows[0].kind == "job.subagent")
+                        && quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? { continue; }
+                }
+                route
+            };
             let available = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",[sid],|r| r.get::<_,bool>(0))?))?;
             if !available { break; }
             let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
-            let Some(request) = accept_notifications(store, &self.dispatcher, &rows)? else {
+            let Some(request) = accept_notifications(store, &self.dispatcher, &rows, route)? else {
                 continue;
             };
             let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
@@ -300,7 +321,7 @@ pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request:
     let Some(policy) = notification_policy(kind) else {
         let reply = handle.submit_turn_channel(request).await.map_err(runtime_rpc_error)?;
         drop(gate);
-        return Ok(Some(reply.await.map_err(|_| Error::internal())?.map_err(runtime_rpc_error)?));
+        return notification_outcome(reply.await.map_err(|_| Error::internal())?);
     };
     let prepared = request.clone();
     let (disposition, prepare, reply) = handle.admit_turn(request, policy).await.map_err(runtime_rpc_error)?;
@@ -310,16 +331,30 @@ pub(super) async fn submit_notification<G>(handle: &SessionActorHandle, request:
         Ok(InputDisposition::Injected | InputDisposition::Uncertain) => return Ok(None),
         Err(_) => {}
     }
-    Ok(Some(reply.await.map_err(|_| Error::internal())?.map_err(runtime_rpc_error)?))
+    notification_outcome(reply.await.map_err(|_| Error::internal())?)
+}
+
+fn notification_outcome(outcome: std::result::Result<harness_runtime::TurnOutcome, RuntimeError>) -> Result<Option<harness_runtime::TurnOutcome>> {
+    match outcome {
+        Err(RuntimeError::JobWakeDeferred) => Ok(None),
+        other => Ok(Some(other.map_err(runtime_rpc_error)?)),
+    }
+}
+
+fn borrow_route(route: &Option<(String, String, String)>) -> Option<(&str, &str, &str)> {
+    route.as_ref().map(|(account, provider, model)| (account.as_str(), provider.as_str(), model.as_str()))
 }
 
 #[cfg(test)]
 fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotificationRecord) -> Result<Option<TurnRequest>> {
-    accept_notifications(store, dispatcher, std::slice::from_ref(row))
+    accept_notifications(store, dispatcher, std::slice::from_ref(row), None)
 }
 
-fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord]) -> Result<Option<TurnRequest>> {
+fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord], route: Option<(String, String, String)>) -> Result<Option<TurnRequest>> {
     let row = &rows[0];
+    if route.is_some() && !store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
+        c, &row.session_id, &[], borrow_route(&route), row.kind == "quota.resume", auth::now_ms(),
+    ))? { return Ok(None); }
     let mut prompt = String::new();
     let mut notifications = Vec::new();
     let mut summaries = Vec::new();
@@ -387,27 +422,24 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     let message_id_tx = message_id.clone();
     let now = auth::now_ms();
     let quota = row.kind.starts_with("quota.");
-    let quota_account = quota.then(|| notification["quota_account"].as_str().map(str::to_owned)).flatten();
-    let expires = (quota && row.kind != "quota.resume").then(|| notification["reset_at_ms"].as_i64()).flatten();
+    let is_resume = row.kind == "quota.resume";
+    let expires = (quota && !is_resume).then(|| notification["reset_at_ms"].as_i64()).flatten();
+    let admission_route = route.clone();
     let auto_check = auto_handoff.clone();
     let accepted = dispatcher.commit(move |s| s.write_with(move |tx, _| {
-        if harness_store::job_notifications::job_wakes_paused(tx, &sid)? { return Ok(false); }
+        if !harness_store::job_notifications::job_wake_allowed(tx, &sid, &ids, borrow_route(&admission_route), is_resume, now)? {
+            return Ok(false);
+        }
         if let Some(wake) = &auto_check {
             if !tx.query_row(AUTO_WAKE_VALID, wake.guard_params(&sid, None), |row| row.get::<_,bool>(0))? {
                 for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; }
                 return Ok(false);
             }
         }
-        if quota && (!tx.query_row(quota_automation::ENABLED, [], |r| r.get::<_,bool>(0))?
-            || tx.query_row("SELECT EXISTS(SELECT 1 FROM quota_wait WHERE session_id=?1 AND account=?2 AND rejected=1)",
-                (&sid,&quota_account), |r| r.get::<_,bool>(0))?) { return Ok(false); }
+        if quota && !tx.query_row(quota_automation::ENABLED, [], |r| r.get::<_,bool>(0))? { return Ok(false); }
         if expires.is_some_and(|reset| now >= reset) {
             for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; }
             return Ok(false);
-        }
-        for id in &ids {
-            let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))", (id,&sid), |r| r.get(0))?;
-            if !pending { return Ok(false); }
         }
         // A restart after the card was written reuses the same input and message IDs.
         let inserted = tx.execute(
@@ -449,6 +481,7 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     request.accepted_message_id = Some(message_id);
     request.job_notification_meta = Some(notification);
     request.job_notification_ids = receipt_ids;
+    request.job_notification_route = route;
     Ok(Some(request))
 }
 
@@ -932,12 +965,13 @@ mod tests {
 
         let turn = TurnJobs::new("script-origin".into(), &CancellationToken::new());
         let strict = runner.execute_in_turn(&RunId::new("script-origin"), CallId::new("strict-script"), "run_code".into(), json!({
-            "code":"try { await h.bash('echo not executed', {foreground_wait_ms:1}); return 'unexpected'; } catch (e) { return e.code; }",
+            "code":"try { await h.bash('echo not executed', {foreground_wait_ms:1}); return 'unexpected'; } catch (e) { return {code:e.code,message:e.message}; }",
             "timeout_ms":2000, "background":false, "rationale":"Verify strict run_code does not grant nested background capability",
         }), CancellationToken::new()).await;
         assert!(!strict.is_error, "{}", strict.output);
         let strict: Value = serde_json::from_str(&strict.output).unwrap();
-        assert_eq!(strict["value"], "INVALID_ARGUMENT");
+        assert_eq!(strict["value"]["code"], "INVALID_ARGUMENT");
+        assert!(strict["value"]["message"].as_str().unwrap().contains("omit both options"));
         assert!(strict.get("job_id").is_none());
 
         let mut hard_args = json!({"code":"while (true) {}", "timeout_ms":400, "foreground_wait_ms":10000,
@@ -1297,7 +1331,7 @@ mod tests {
         let pending = notice("pending-member");
         let stale = notice("withdrawn-member");
         f.service.store.write_with(|tx,_| { harness_store::mark_job_notification_delivered_in_tx(tx,"withdrawn-member",2)?; Ok(()) }).unwrap();
-        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[pending.clone(),stale]).unwrap().is_none());
+        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[pending.clone(),stale],None).unwrap().is_none());
         assert!(f.events(&sid,"input.enqueued").is_empty());
         assert!(f.service.store.get_job_notification("pending-member").unwrap().unwrap().delivered_at.is_none());
         assert!(accept_notification(&f.service.store,&f.service.dispatcher,&pending).unwrap().is_some());
@@ -1655,6 +1689,56 @@ mod tests {
                 WHERE j.id=?1 AND e.type='run.finished' AND e.gseq>c.through_gseq", [job.as_str()], |r| r.get::<_, String>(0))?)
         }).unwrap();
         assert_eq!(terminal_status, "cancelled");
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        let store = &f.service.store;
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release);
+        script_reply(&f);
+        let stopped = handle.submit_turn_channel(TurnRequest::new("stopped work")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while f.events(&sid, "run.started").is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        let run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
+        let enqueue = |i: u32| {
+            let id = format!("old-receipt-{i}");
+            let kind = if i % 2 == 0 { "job.bridge" } else { "job.subagent" };
+            let payload = json!({"job_id":id,"job_kind":kind,"status":"succeeded","origin_run_id":run,"summary":format!("OLD_RESULT_{i}")});
+            assert!(store.enqueue_job_notification(&id, &sid, kind, &payload.to_string(), auth::now_ms()).unwrap());
+        };
+        for i in 0..11 { enqueue(i); }
+        // One notice was already admitted behind the old run before Stop acquired the gate.
+        let row = store.get_job_notification("old-receipt-0").unwrap().unwrap();
+        let queued = accept_notification(store, &f.service.dispatcher, &row).unwrap().unwrap();
+        let receipt_reply = handle.submit_turn_channel(queued).await.unwrap();
+        f.service.turn_interrupt(&f.admin, w11_review_tests::command("explicit-stop", json!({
+            "session_id":sid,"run_id":run,"reason":"user_stop"
+        }))).await.unwrap();
+        assert_eq!(stopped.await.unwrap().unwrap().status, RunStatus::Cancelled);
+        assert!(matches!(receipt_reply.await.unwrap(), Err(RuntimeError::JobWakeDeferred)));
+        for i in 11..15 { enqueue(i); }
+        let prior = *rounds.borrow_and_update();
+        jobs.wake_notifications();
+        wait_round(&mut rounds, prior + 1).await;
+        assert_eq!(f.events(&sid, "run.started").len(), 1);
+        assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 15);
+        assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().iter().all(|row|
+            serde_json::from_str::<Value>(&row.payload).unwrap()["deferred_until_user"] == true));
+
+        let before_user = f.model.requests.lock().unwrap().len();
+        submit_deferred_results_turn(&f, &sid, "resume-after-stop").await;
+        assert!(latest_deferred_notes(&f).iter().any(|note| note.contains("OLD_RESULT_")));
+        assert_eq!(f.model.requests.lock().unwrap().len(), before_user + 1);
+        // A callback from the stopped generation is still parked even after a successful user turn.
+        enqueue(15);
+        assert_eq!(serde_json::from_str::<Value>(&store.get_job_notification("old-receipt-15").unwrap().unwrap().payload).unwrap()["deferred_until_user"], true);
         f.shutdown().await;
     }
 

@@ -2029,8 +2029,19 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     f.service.turn_send(&f.admin,command("agy-first",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"remember W17_AGY_T1"}]}))).await.unwrap();
     f.finalized(&sid).await;
     let tower=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
+    let child_cancel = tokio_util::sync::CancellationToken::new();
+    let child_done = tokio_util::sync::CancellationToken::new();
+    // A live registry entry after the squash cutoff. Mark its wait handle ready so a
+    // regression is reported by the cancellation assertion rather than a hanging test.
+    child_done.cancel();
+    f.service.registry.subagent_runs.lock().unwrap().insert("w17-live-child".into(), super::subagent_background::LiveRun {
+        parent: sid.clone(), cancel: child_cancel.clone(), done: child_done,
+        dispatch_seq: Some(f.seq(&sid).parse::<u64>().unwrap() + 1), readonly: false,
+    });
     let result=f.service.session_context_mutate(&f.admin,"session.compact",command("agy-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":tower["active_checkpoint_id"],"mode":"rewind_squash"}))).await.unwrap();
     assert_eq!(result["squash_outcome"]["outcome"],"degrade_to_handoff_only");
+    f.service.registry.subagent_runs.lock().unwrap().remove("w17-live-child");
+    assert!(!child_cancel.is_cancelled(), "rotate-only compact must not cancel a live child");
     let after = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
     assert_eq!(result["epoch_id"], after["tower_summary"]["epoch_id"]);
     assert_ne!(result["epoch_id"], tower["tower_summary"]["epoch_id"]);

@@ -138,6 +138,47 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
     assert!(!turn.fresh("old").unwrap());
 }
 
+#[tokio::test]
+async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    let request = || json!({"action":"new"});
+    let boundary = || json!({"native":"old"});
+    let bad = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(601),"next_step":"retry"});
+    turn.observe(&json!({"native":"old","request":"m1","tokens":50})).await.unwrap();
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    let error = turn.execute_tool(&reg, "ledger_append", bad()).await.unwrap_err();
+    assert_eq!(error, "text is 1803 UTF-8 bytes; maximum is 1800 bytes");
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    let rejected = turn.prepare(&reg, &boundary()).await.unwrap();
+    assert_eq!(rejected["switch"], false);
+    assert_eq!(rejected["ledger_rejected"], LEDGER_BATCH_FAILED);
+    turn.observe(&json!({"native":"old","request":"m2","tokens":50})).await.unwrap();
+    assert_eq!(turn.prepare(&reg, &boundary()).await.unwrap()["switch"], false);
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    assert_eq!(turn.prepare(&reg, &boundary()).await.unwrap_err(), "No session actor");
+    turn.observe(&json!({"native":"old","request":"m3","tokens":101})).await.unwrap();
+    assert!(turn.execute_tool(&reg, "ledger_append", bad()).await.is_err());
+    assert_eq!(turn.prepare(&reg, &boundary()).await.unwrap_err(), "No session actor");
+}
+
+#[test]
+fn history_empty_page_has_cursor_to_older_match() {
+    let (_dir, turn) = fixture();
+    let old = turn.event(ACTION, json!({"output":"unique match"})).unwrap();
+    for _ in 0..HISTORY_SCAN_LIMIT {
+        turn.event(ACTION, json!({"output":"unrelated"})).unwrap();
+    }
+    let page = turn.history(&json!({"action":"search","query":"unique"})).unwrap();
+    assert_eq!(page["records"], json!([]));
+    assert_eq!(page["search_truncated"], true);
+    let last = turn.history(&json!({"action":"search","query":"unique","before_seq":page["next_before_seq"]})).unwrap();
+    assert_eq!(last["records"][0]["seq"], old);
+    assert_eq!(last["search_truncated"], false);
+    assert!(last.get("next_before_seq").is_none());
+}
+
 #[test]
 fn force_asks_for_ledger_once_then_obeys_the_hard_limit() {
     assert_eq!(force_plan(false, false, false, true), ForcePlan::Wait);

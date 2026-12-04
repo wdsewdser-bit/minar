@@ -1790,11 +1790,17 @@ impl AgyBridge {
     /// This is the same token the actor will cancel, so the two paths do not
     /// accidentally count as a second (force-kill) stop.
     pub fn cancel_resident_run_now(&self, session_id: &str, run_id: &str) -> bool {
+        self.cancel_resident_run_now_with(session_id, run_id, || {})
+    }
+
+    /// Run a first-stop fence before the matching resident can finish and release queued work.
+    pub fn cancel_resident_run_now_with(&self, session_id: &str, run_id: &str, before_cancel: impl FnOnce()) -> bool {
         let turns = self.active_turns.lock().expect("active_turns");
         let token = turns.get(session_id)
             .filter(|turn| turn.run_id == run_id && !turn.finished.load(std::sync::atomic::Ordering::Acquire))
             .and_then(|turn| turn.resident_cancel.as_ref());
         if let Some(token) = token {
+            if !token.is_cancelled() { before_cancel(); }
             token.cancel();
         }
         token.is_some()

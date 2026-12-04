@@ -378,6 +378,16 @@ pub struct HttpStatusFailure {
 pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
     let summary = truncate_error_body(&failure.body, 400);
     match failure.status {
+        403 if serde_json::from_str::<serde_json::Value>(&failure.body).is_ok_and(|body| {
+            body["error"]["code"] == "insufficient_user_quota" || body["code"] == "insufficient_user_quota"
+        }) => (
+            ProviderError::RateLimited {
+                message: format!("HTTP 403 insufficient_user_quota (account balance exhausted; check billing or add credit): {summary}"),
+                retry_after_ms: None,
+            },
+            false,
+            None,
+        ),
         401 | 403 => (
             ProviderError::AuthRequired {
                 message: format!("HTTP {}: {summary}", failure.status),
@@ -445,6 +455,21 @@ fn native_http_429_keeps_quota_reset_detail() {
     assert!(retryable);
     assert_eq!(delay, Some(1000));
     assert!(matches!(error, ProviderError::RateLimited { message, .. } if message.contains(detail)));
+}
+
+#[test]
+fn native_403_insufficient_user_quota_is_not_a_credential_error() {
+    let (error, retryable, delay) = classify_http_failure(HttpStatusFailure {
+        status: 403, retry_after_ms: Some(1200),
+        body: r#"{"error":{"code":"insufficient_user_quota","message":"account balance insufficient"}}"#.into(),
+    });
+    assert!(!retryable);
+    assert_eq!(delay, None);
+    assert!(matches!(error, ProviderError::RateLimited { message, retry_after_ms: None } if message.contains("account balance exhausted")));
+    let (error, _, _) = classify_http_failure(HttpStatusFailure {
+        status: 401, retry_after_ms: None, body: r#"{"error":{"code":"invalid_api_key"}}"#.into(),
+    });
+    assert!(matches!(error, ProviderError::AuthRequired { .. }));
 }
 
 #[test]

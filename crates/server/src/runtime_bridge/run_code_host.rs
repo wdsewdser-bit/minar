@@ -369,7 +369,7 @@ impl SessionRunCodeHost {
             return browser::call_sync(self, args, cancel);
         }
         if matches!(tool, "bash" | "h.bash") && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some()) {
-            return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; set foreground_wait_ms on run_code instead".to_owned()));
+            return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
         }
         if !is_supported_gateway_tool(tool) {
             return Err(ToolsError::CapabilityUnsupported(format!(

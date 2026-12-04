@@ -319,21 +319,19 @@ impl RuntimeService {
                 self.validate_native_target(sid, &snapshot.active.provider_id,
                     native.as_ref().map(|(anchor, _)| anchor.as_str()))?;
             }
-            let expected = if mode == harness_types::rpc::CompactMode::RewindSquash {
-                let basis = harness_runtime::rewind::resolve_squash_checkpoint(&context.checkpoints, context.tx_start_checkpoint_id.as_ref(), target.map(harness_types::CheckpointId::new).as_ref()).map_err(runtime_rpc_error)?;
-                let refreshed;
-                (gate, refreshed) = self.cancel_rewound_jobs(sid, basis.map(|c| c.through_seq).unwrap_or(0), None, expected, gate).await?;
-                refreshed
-            } else { expected };
+            let request = ActorCompactRequest {
+                mode,
+                target_checkpoint_id: target.map(harness_types::CheckpointId::new),
+                explicit_squash_requested: true,
+            };
+            let mut expected = expected;
+            if mode == harness_types::rpc::CompactMode::RewindSquash {
+                if let Some(cutoff) = handle.compact_rewind_cutoff(request.clone(), expected).await.map_err(runtime_rpc_error)? {
+                    (gate, expected) = self.cancel_rewound_jobs(sid, cutoff, None, expected, gate).await?;
+                }
+            }
             let out = handle
-                .compact_checked(
-                    ActorCompactRequest {
-                        mode,
-                        target_checkpoint_id: target.map(harness_types::CheckpointId::new),
-                        explicit_squash_requested: true,
-                    },
-                    Some(expected),
-                )
+                .compact_checked(request, Some(expected))
                 .await
                 .map_err(runtime_rpc_error)?;
             let mut epoch_id = out.epoch_id;

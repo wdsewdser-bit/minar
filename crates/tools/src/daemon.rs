@@ -675,8 +675,9 @@ impl DaemonManagerShared {
             port: status.port,
             output_refs: None,
         };
-        let payload_json =
-            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        let mut payload = json!(payload);
+        payload["origin_started_at_ms"] = json!(status.started_at_ms);
+        let payload_json = payload.to_string();
         match store.enqueue_job_notification(
             notif_id,
             ctx.session_id.as_str(),

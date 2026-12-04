@@ -11,6 +11,9 @@ use serde::Serialize;
 const ACTION: &str = "context.bridge_action";
 const SWITCH: &str = "context.bridge_handoff";
 const FRESH_TAIL: u64 = 5;
+const HISTORY_SCAN_LIMIT: usize = 1000;
+const HISTORY_MATCH_LIMIT: usize = 20;
+const LEDGER_BATCH_FAILED: &str = "A ledger_append failed in this tool batch. Fix the ledger error, record the update, then retry context(action:new).";
 const FALLBACK_LIMIT: u64 = 256_000;
 
 pub(crate) const AUTO_WAKE_KIND: &str = "context.auto_handoff";
@@ -30,7 +33,7 @@ pub(super) fn definitions() -> Vec<Value> {
     vec![
         def(
             "context",
-            "Inspect the current native context window or request a fresh one. For new, first record current progress in ledger_append. An approved switch continues this same run after all tools in this batch finish.",
+            "Inspect the current native context window or request a fresh one. For new, first record current progress in ledger_append. The switch is decided after all tools in this batch finish, and is rejected if any ledger_append in the batch fails (except at the hard limit).",
             json!({"action":{"enum":["status","new"]}}),
             json!(["action"]),
         ),
@@ -48,8 +51,8 @@ pub(super) fn definitions() -> Vec<Value> {
         ),
         def(
             "history",
-            "Read original recorded messages and tool inputs/results by [#N], or search this session by keyword.",
-            json!({"action":{"enum":["read","search"]},"seq":{"type":"integer","minimum":1},"query":{"type":"string"}}),
+            "Read original recorded messages and tool inputs/results by [#N], or search this session by keyword. If search_truncated is true, continue with the same query and before_seq set to next_before_seq, even if this page has no matches.",
+            json!({"action":{"enum":["read","search"]},"seq":{"type":"integer","minimum":1},"query":{"type":"string"},"before_seq":{"type":"integer","minimum":1}}),
             json!(["action"]),
         ),
     ]
@@ -116,6 +119,7 @@ struct State {
     window: Window,
     pending: Option<Pending>,
     requested: bool,
+    batch_ledger_failed: bool,
     rollovers: u64,
     model_requested: bool,
     observed: bool,
@@ -547,6 +551,8 @@ impl WindowTurn {
         }
         state.observed = true;
         if state.window.request != request {
+            if state.batch_ledger_failed { state.requested = false; }
+            state.batch_ledger_failed = false;
             state.window.request = request.into();
             state.window.tokens = tokens;
             state.window.requests = state.window.requests.saturating_add(1);
@@ -682,6 +688,9 @@ impl WindowTurn {
                 let action = required(&input, "action", 10)?;
                 if action == "new" {
                     state.model_requested = true;
+                    if state.batch_ledger_failed {
+                        return Err(LEDGER_BATCH_FAILED.into());
+                    }
                     if self.rollover_budget.is_some_and(|limit| state.rollovers >= limit) {
                         return Err(self.pause_message(state.rollovers));
                     }
@@ -698,7 +707,7 @@ impl WindowTurn {
                     }
                     state.requested = true;
                     Ok(
-                        json!({"requested":true,"message":"Switch will be attempted after the complete tool batch; do not repeat completed work."}),
+                        json!({"requested":true,"message":"Switch requested, not yet approved. It will be decided after the complete tool batch; do not repeat completed work."}),
                     )
                 } else if action == "status" {
                     let mut status = json!({"enabled":true,"input_tokens":state.window.tokens,"limit":self.limit,
@@ -723,57 +732,61 @@ impl WindowTurn {
                 }
             }
             "ledger_append" => {
-                let entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
-                entry.validate()?;
-                for seq in &entry.evidence {
-                    if !self.successful_evidence(*seq)? {
-                        return Err(format!(
-                            "Evidence #{seq} is not a successful tool result in this session"
-                        ));
-                    }
-                }
-                let actor = reg
-                    .actor
-                    .as_ref()
-                    .and_then(|actor| actor.upgrade())
-                    .ok_or("No session actor")?;
-                let advances = self.rollover_budget.is_some() && self.advances_ledger(&entry)?;
-                let id = format!(
-                    "bridge-ledger-{}",
-                    auth::random_secret().map_err(|e| e.to_string())?
-                );
-                let status = match entry.status.as_str() {
-                    "in_progress" => "active",
-                    "superseded" => "revoked",
-                    s => s,
-                };
-                let content = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
-                actor
-                    .record_note(LedgerNoteEntry {
-                        id: id.clone(),
-                        kind: if entry.text.trim_start().starts_with("Decision:") {
-                            "decision"
-                        } else {
-                            "progress"
+                let result = async {
+                    let entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
+                    entry.validate()?;
+                    for seq in &entry.evidence {
+                        if !self.successful_evidence(*seq)? {
+                            return Err(format!(
+                                "Evidence #{seq} is not a successful tool result in this session"
+                            ));
                         }
-                        .into(),
-                        task_key: Some(entry.task_id.clone()),
-                        status: Some(status.into()),
-                        content,
-                        evidence_seq: entry.evidence.first().copied(),
-                        is_pinned: false,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let seq = self.event(
-                    "context.bridge_ledger",
-                    json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
-                )?;
-                if advances && !state.window.progressed {
-                    state.window.progressed = true;
-                    self.persist(&state.window)?;
-                }
-                Ok(json!({"recorded":true,"seq":seq,"note_id":id}))
+                    }
+                    let actor = reg
+                        .actor
+                        .as_ref()
+                        .and_then(|actor| actor.upgrade())
+                        .ok_or("No session actor")?;
+                    let advances = self.rollover_budget.is_some() && self.advances_ledger(&entry)?;
+                    let id = format!(
+                        "bridge-ledger-{}",
+                        auth::random_secret().map_err(|e| e.to_string())?
+                    );
+                    let status = match entry.status.as_str() {
+                        "in_progress" => "active",
+                        "superseded" => "revoked",
+                        s => s,
+                    };
+                    let content = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
+                    actor
+                        .record_note(LedgerNoteEntry {
+                            id: id.clone(),
+                            kind: if entry.text.trim_start().starts_with("Decision:") {
+                                "decision"
+                            } else {
+                                "progress"
+                            }
+                            .into(),
+                            task_key: Some(entry.task_id.clone()),
+                            status: Some(status.into()),
+                            content,
+                            evidence_seq: entry.evidence.first().copied(),
+                            is_pinned: false,
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let seq = self.event(
+                        "context.bridge_ledger",
+                        json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
+                    )?;
+                    if advances && !state.window.progressed {
+                        state.window.progressed = true;
+                        self.persist(&state.window)?;
+                    }
+                    Ok(json!({"recorded":true,"seq":seq,"note_id":id}))
+                }.await;
+                if result.is_err() { state.batch_ledger_failed = true; }
+                result
             }
             "ledger_read" => {
                 let task = input["task_id"].as_str();
@@ -825,14 +838,25 @@ impl WindowTurn {
         if seq.is_none() && query.is_none() {
             return Err("Expected action read or search".into());
         }
+        let before = match input.get("before_seq") {
+            None => None,
+            Some(v) => Some(v.as_u64().filter(|n| *n > 0 && *n <= i64::MAX as u64 && query.is_some())
+                .ok_or("before_seq must be a positive history number and is only valid for search")?),
+        };
         let rows=self.store.read_with(|c| {
-            let mut q=c.prepare("SELECT e.seq,e.type,e.payload_json,m.body_hash FROM event e LEFT JOIN message m ON m.source_event_id=e.event_id WHERE e.stream_id=?1 AND (?2 IS NULL OR e.seq=?2) AND (e.type IN (?3,'note.recorded','context.bridge_ledger') OR m.id IS NOT NULL) ORDER BY e.seq DESC LIMIT 1000")?;
-            let rows=q.query_map((&self.session,seq,ACTION),|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?)))?;
+            let mut q=c.prepare("SELECT e.seq,e.type,e.payload_json,m.body_hash FROM event e LEFT JOIN message m ON m.source_event_id=e.event_id WHERE e.stream_id=?1 AND (?2 IS NULL OR e.seq=?2) AND (e.type IN (?3,'note.recorded','context.bridge_ledger') OR m.id IS NOT NULL) AND e.seq<=?4 ORDER BY e.seq DESC LIMIT ?5")?;
+            let upper = before.map_or(i64::MAX as u64, |n| n - 1);
+            let limit = if query.is_some() { HISTORY_SCAN_LIMIT + 1 } else { 1 };
+            let rows=q.query_map((&self.session,seq,ACTION,upper,limit),|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?)))?;
             Ok(rows.collect::<Result<Vec<_>,_>>()?)
         }).map_err(|e|e.to_string())?;
         let mut found = Vec::new();
-        let searched = rows.len();
-        for (seq, kind, raw, hash) in rows {
+        let candidates = rows.len();
+        let mut scanned = 0;
+        let mut last_seq = None;
+        for (seq, kind, raw, hash) in rows.into_iter().take(HISTORY_SCAN_LIMIT) {
+            scanned += 1;
+            last_seq = Some(seq);
             let original = match hash {
                 Some(hash) => self
                     .store
@@ -857,16 +881,17 @@ impl WindowTurn {
             } else {
                 found.push(json!({"seq":seq,"kind":kind,"original":serde_json::from_str::<Value>(&original).unwrap_or(Value::String(original))}));
             }
-            if found.len() == 20 {
+            if found.len() == HISTORY_MATCH_LIMIT {
                 break;
             }
         }
         if action == "read" && found.is_empty() {
             return Err("History number not found in this session".into());
         }
-        Ok(
-            json!({"records":found,"search_truncated":action=="search" && (searched==1000 || found.len()==20)}),
-        )
+        let truncated = query.is_some() && scanned < candidates;
+        let mut result = json!({"records":found,"search_truncated":truncated});
+        if truncated { result["next_before_seq"] = json!(last_seq); }
+        Ok(result)
     }
 
     async fn prepare(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
@@ -897,8 +922,14 @@ impl WindowTurn {
             state.window.tokens = tokens;
             self.persist(&state.window)?;
         }
-        if unsafe_boundary(reg) || state.pending.is_some() || state.window.native != old {
+        if state.window.native != old || state.pending.is_some() {
             return Ok(json!({"switch":false}));
+        }
+        let ledger_rejected = !automatic && !resume && state.requested && state.batch_ledger_failed;
+        if ledger_rejected { state.requested = false; }
+        if unsafe_boundary(reg) {
+            return Ok(if ledger_rejected { json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}) }
+                else { json!({"switch":false}) });
         }
         if automatic && (reg.tool_runner.has_background_work() || !self.store.read_with(|db| {
             let wake = self.after_turn.as_ref().expect("automatic wake");
@@ -911,7 +942,8 @@ impl WindowTurn {
             return Ok(json!({"switch":false}));
         }
         let level = self.level(state.window.tokens);
-        let requested = automatic || (state.requested && state.failed_requested_native.as_deref() != Some(old)
+        let requested = automatic || (!resume && state.requested
+            && state.failed_requested_native.as_deref() != Some(old)
             && self.voluntary(&state.window)?.is_none());
         let under_budget = if let Some(limit) = self.rollover_budget {
             if self.child_must_stop(&state) {
@@ -945,6 +977,9 @@ impl WindowTurn {
             state.window.force_asked || self.fresh(old)?,
             under_budget,
         );
+        if ledger_rejected && decision != ForcePlan::Switch {
+            return Ok(json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}));
+        }
         if !requested && decision == ForcePlan::AskLedger {
             state.window.force_asked = true;
             self.persist(&state.window)?;
@@ -1152,12 +1187,20 @@ fn required<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str, Strin
 
 impl Entry {
     fn validate(&self) -> Result<(), String> {
+        fn check_bytes(field: &str, value: &str, max: usize) -> Result<(), String> {
+            if value.len() > max {
+                return Err(format!("{field} is {} UTF-8 bytes; maximum is {max} bytes", value.len()));
+            }
+            Ok(())
+        }
         for (name, value, max) in [
             ("task_id", &self.task_id, 100),
             ("title", &self.title, 240),
             ("text", &self.text, 1800),
+            ("next_step", &self.next_step, 1200),
         ] {
-            if value.trim().is_empty() || value.len() > max {
+            check_bytes(name, value, max)?;
+            if name != "next_step" && value.trim().is_empty() {
                 return Err(format!("Invalid {name}"));
             }
         }
@@ -1173,20 +1216,15 @@ impl Entry {
         if self.status == "done" && self.evidence.is_empty() {
             return Err("done requires successful evidence numbers".into());
         }
-        if self.next_step.len() > 1200
-            || self.evidence.len() > 12
-            || self.anchors.len() > 8
-            || self.anchors.iter().any(|a| {
-                a.path.len() > 350
-                    || a.text.trim().is_empty()
-                    || a.text.len() > 600
-                    || !relative_path(&a.path)
-            })
-        {
-            return Err(
-                "Ledger next_step, anchors or evidence exceed the bounds or contain invalid paths"
-                    .into(),
-            );
+        if self.evidence.len() > 12 || self.anchors.len() > 8 {
+            return Err("Ledger exceeds the limit of 12 evidence entries or 8 anchors".into());
+        }
+        for (i, anchor) in self.anchors.iter().enumerate() {
+            check_bytes(&format!("anchors[{i}].path"), &anchor.path, 350)?;
+            check_bytes(&format!("anchors[{i}].text"), &anchor.text, 600)?;
+            if !relative_path(&anchor.path) || anchor.text.trim().is_empty() {
+                return Err(format!("anchors[{i}] requires a workspace-relative path and nonempty text"));
+            }
         }
         Ok(())
     }

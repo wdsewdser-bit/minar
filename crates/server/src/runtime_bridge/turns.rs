@@ -888,6 +888,12 @@ pub(super) fn finalize_turn_outcome(
         }
     }
 
+    if outcome.status == RunStatus::Succeeded {
+        if let Err(error) = super::quota_automation::recover_after_success(registry, store, sid, run_id_str) {
+            eprintln!("could not lift quota cooldown after a successful turn in {sid}: {error}");
+        }
+    }
+
     let has_final_assistant = outcome.events.iter().any(|e| {
         matches!(e, PersistentEvent::MessageFinalized { role: Role::Assistant, message_id, .. }
             if delegation_partial.is_none() || message_id.as_str() == msg_id)
@@ -1133,7 +1139,15 @@ impl RuntimeService {
         let was_cancelling = agy.as_ref().is_some_and(|agy| agy.is_turn_cancelling(&session_id));
         // Settings and turn submissions share the gate with this RPC. A matching
         // live resident can receive its first stop before waiting for that gate.
-        let signalled_early = agy.as_ref().is_some_and(|agy| agy.cancel_resident_run_now(&session_id, &run_id));
+        let signalled_early = if let Some(agy) = agy.clone() {
+            let (sid, rid, store) = (session_id.clone(), run_id.clone(), self.store.clone());
+            crate::blocking(move || Ok(agy.cancel_resident_run_now_with(&sid, &rid, || {
+                let (session, run) = (sid.clone(), rid.clone());
+                if let Err(error) = store.write_with(move |tx, _| {
+                    harness_store::job_notifications::fence_stopped_job_wakes_in_tx(tx, &session, &run, auth::now_ms())
+                }) { eprintln!("could not fence receipts for stopped session {sid}: {error}"); }
+            }))).await?
+        } else { false };
         // Stopping a historical run must not instantiate its backend/model: that
         // configuration may no longer exist, and its process-local actor is gone.
         // A matched resident uses the actor's own cancellation token. Do not
@@ -1182,6 +1196,16 @@ impl RuntimeService {
         };
         let cancelled = signalled_early || actor_cancelled || provider_signalled;
         if cancelled {
+            if !actor_cancelled && !signalled_early {
+                let store = self.store.clone();
+                let (sid, rid) = (session_id.clone(), run_id.clone());
+                crate::blocking(move || {
+                    store.write_with(move |tx, _| {
+                        harness_store::job_notifications::fence_stopped_job_wakes_in_tx(tx, &sid, &rid, auth::now_ms())
+                    })?;
+                    Ok(())
+                }).await?;
+            }
             let permissions = self.permissions.clone();
             let sid = session_id.clone();
             crate::blocking(move || {

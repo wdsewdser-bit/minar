@@ -232,6 +232,106 @@ async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hard_quota_rejection_holds_receipts_for_one_main_wake_after_reset() {
+    let (f, sid, other, reset, _) = fixture().await;
+    let rt = &f.service;
+    send(&f, rt, &sid, "reject").await;
+    assert_eq!(finished(&f, &sid, 1).await[0]["status"], "failed");
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    assert!(rt.store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
+        c, &other, &[], Some(("different-account", PROVIDER, MODEL)), false, auth::now_ms())).unwrap());
+    assert!(!rt.store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
+        c, &other, &[], Some((&account, PROVIDER, MODEL)), false, auth::now_ms())).unwrap());
+    for i in 0..33 {
+        let id = format!("quota-result-{i}");
+        let kind = if i < 31 { "job.subagent" } else { "job.bridge" };
+        let body = json!({"job_id":id,"job_kind":kind,"status":"succeeded","summary":id});
+        assert!(rt.store.enqueue_job_notification(&id, &sid, kind, &body.to_string(), auth::now_ms()).unwrap());
+    }
+    let drain = |id: &str| {
+        let sessions = rt.sessions.lock().unwrap();
+        let state = &sessions[id];
+        let mut rounds = state._job_notifications.rounds.clone();
+        let prior = *rounds.borrow_and_update();
+        state.session_tool_runner.jobs.wake_notifications();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
+        }
+    };
+    drain(&sid).await;
+    let peer_receipt = json!({"job_id":"peer-receipt","job_kind":"daemon","status":"succeeded","summary":"peer result"});
+    assert!(rt.store.enqueue_job_notification("peer-receipt", &other, "daemon", &peer_receipt.to_string(), auth::now_ms()).unwrap());
+    rt.ensure_session(&other).unwrap();
+    drain(&other).await;
+    assert!(f.events(&other, "run.started").is_empty());
+    assert_eq!(wait_reset(&rt.store, &other), Some(reset), "same account receives a durable recovery rather than stranding its receipts");
+    assert_eq!(f.events(&sid, "run.started").len(), 1, "no autonomous turn during cooldown");
+    assert_eq!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 33);
+    rt.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(finished(&f, &sid, 2).await[1]["status"], "succeeded");
+    assert_eq!(f.events(&sid, "run.started").len(), 2);
+    let cards = notices(&f, &sid, "quota.resume");
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["notification"]["jobs"].as_array().unwrap().len(), 34);
+    assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    assert_eq!(finished(&f, &other, 1).await[0]["status"], "succeeded");
+    let peer = notices(&f, &other, "quota.resume");
+    assert_eq!(peer.len(), 1);
+    assert_eq!(peer[0]["notification"]["jobs"][1]["job_id"], "peer-receipt");
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_cooldown_is_limited_to_the_rejected_model() {
+    let (f, sid, other, reset, _) = fixture().await;
+    let rt = &f.service;
+    send(&f, rt, &sid, "reject").await;
+    finished(&f, &sid, 1).await;
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    let allowed = |session: &str, model: &str| rt.store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
+        c, session, &[], Some((&account, PROVIDER, model)), false, auth::now_ms())).unwrap();
+    assert!(allowed(&other, "another-model"));
+    assert!(!allowed(&other, MODEL));
+    assert!(!allowed(&sid, "another-model"), "a session's own rejection still covers its account");
+    assert!(!hold_shared_job_wake(&rt.store, &other, &account, PROVIDER, "another-model").unwrap());
+    assert_eq!(wait_reset(&rt.store, &other), None);
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_retry_before_reset_lifts_the_peer_cooldown() {
+    let (f, sid, other, reset, _) = fixture().await;
+    let rt = &f.service;
+    send(&f, rt, &sid, "reject").await;
+    let failed = finished(&f, &sid, 1).await;
+    assert_eq!(failed[0]["status"], "failed");
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    assert!(hold_shared_job_wake(&rt.store, &other, &account, PROVIDER, MODEL).unwrap());
+    let receipt = json!({"job_id":"held-receipt","job_kind":"daemon","status":"succeeded","summary":"held"});
+    assert!(rt.store.enqueue_job_notification("held-receipt", &other, "daemon", &receipt.to_string(), auth::now_ms()).unwrap());
+    // A run that began before the rejection proves nothing.
+    let old_run = f.events(&sid, "run.started")[0]["run_id"].as_str().unwrap().to_owned();
+    recover_after_success(&rt.registry, &rt.store, &sid, &old_run).unwrap();
+    assert_eq!(wait_reset(&rt.store, &other), Some(reset));
+
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    send(&f, rt, &sid, "retry").await;
+    assert_eq!(finished(&f, &sid, 2).await[1]["status"], "succeeded");
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset), "the retried session keeps its scheduled wake");
+    assert!(rt.store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
+        c, &sid, &[], Some((&account, PROVIDER, MODEL)), false, auth::now_ms())).unwrap());
+    assert!(wait_reset(&rt.store, &other).unwrap() < auth::now_ms());
+    rt.quota_tick(auth::now_ms()).unwrap();
+    assert_eq!(finished(&f, &other, 1).await[0]["status"], "succeeded");
+    let wake = notices(&f, &other, "quota.resume");
+    assert_eq!(wake.len(), 1);
+    assert_eq!(wake[0]["notification"]["jobs"][1]["job_id"], "held-receipt");
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_turn_persists_across_restart_and_obeys_pause_and_deadline() {
     let (f, sid, _, reset, _) = fixture().await;
     send(&f, &f.service, &sid, "reject").await;

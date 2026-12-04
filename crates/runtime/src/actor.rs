@@ -334,6 +334,8 @@ pub enum RuntimeError {
     MaxStepsExceeded(usize),
     #[error("capability downgrade store i/o error: {0}")]
     DowngradeStoreIo(String),
+    #[error("automatic job notification is deferred")]
+    JobWakeDeferred,
     #[error("pending turn queue full (capacity {capacity})")]
     QueueFull { capacity: usize },
     #[error("effort override conflict on queued turn '{input_id}': request already specifies an override")]
@@ -591,6 +593,9 @@ pub struct TurnRequest {
     /// Trusted durable receipt IDs, supplied only by notification admission.
     #[serde(skip)]
     pub job_notification_ids: Vec<String>,
+    /// (account, provider, model) selected by the server for this autonomous wake.
+    #[serde(skip)]
+    pub job_notification_route: Option<(String, String, String)>,
 }
 
 impl TurnRequest {
@@ -612,6 +617,7 @@ impl TurnRequest {
             harness_notes: Vec::new(),
             job_notification_meta: None,
             job_notification_ids: Vec::new(),
+            job_notification_route: None,
         }
     }
 
@@ -855,6 +861,11 @@ enum ActorCommand {
     Revert {
         request: ActorRevertRequest,
         reply: oneshot::Sender<Result<RevertOutcome, RuntimeError>>,
+    },
+    CompactRewindCutoff {
+        request: ActorCompactRequest,
+        expected_seq: u64,
+        reply: oneshot::Sender<Result<Option<u64>, RuntimeError>>,
     },
     Compact {
         request: ActorCompactRequest,
@@ -1390,6 +1401,14 @@ impl SessionActorHandle {
         request: ActorCompactRequest,
     ) -> Result<CompactOutcome, RuntimeError> {
         self.compact_checked(request, None).await
+    }
+
+    /// Read-only preview: a cutoff exists only if explicit squash would rewind.
+    pub async fn compact_rewind_cutoff(&self, request: ActorCompactRequest, expected_seq: u64) -> Result<Option<u64>, RuntimeError> {
+        let (reply, response) = oneshot::channel();
+        self.tx.send(ActorCommand::CompactRewindCutoff { request, expected_seq, reply })
+            .await.map_err(|_| RuntimeError::ActorClosed)?;
+        response.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// Actor 串行门内检查版本 / Check the revision inside the actor serialization boundary.
@@ -2198,6 +2217,18 @@ where
             } => {
                 if let Some(turn) = self.active_turn.as_mut() {
                     if turn.run_id == expected_run_id {
+                        // Write the fence before releasing the stopped run or admitting queued work.
+                        if self.in_turn_rollover_limit.is_none() {
+                            if let Some(store) = &self.store {
+                                let (sid, run_id, now) = (self.session_id.clone(), turn.run_id.clone(), now_unix_ms_actor());
+                                if let Err(error) = store.write_with(move |tx, _| {
+                                    harness_store::job_notifications::fence_stopped_job_wakes_in_tx(tx, sid.as_str(), run_id.as_str(), now)
+                                }) {
+                                    // Stopping the running work still takes priority over an inbox write failure.
+                                    eprintln!("could not fence receipts for stopped session {}: {error}", self.session_id);
+                                }
+                            }
+                        }
                         self.state = SessionActorState::Cancelling;
                         turn.input_control.hard_stop();
                         turn.end_reason = None;
@@ -2247,6 +2278,11 @@ where
             }
             ActorCommand::Revert { request, reply } => {
                 let res = self.handle_revert_command(request);
+                let _ = reply.send(res);
+                None
+            }
+            ActorCommand::CompactRewindCutoff { request, expected_seq, reply } => {
+                let res = self.check_expected_seq(Some(expected_seq)).and_then(|()| self.compact_rewind_cutoff(&request));
                 let _ = reply.send(res);
                 None
             }
@@ -2391,6 +2427,23 @@ where
     }
 
     fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
+        if let Some(store) = self.store.as_ref().filter(|_| !queued.request.job_notification_ids.is_empty()) {
+            let request = &queued.request;
+            let is_resume = request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.resume");
+            let eligible = store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
+                c, self.session_id.as_str(), &request.job_notification_ids,
+                request.job_notification_route.as_ref().map(|(a, p, m)| (a.as_str(), p.as_str(), m.as_str())), is_resume, now_unix_ms_actor(),
+            ));
+            let rejection = match eligible {
+                Ok(true) => None,
+                Ok(false) => Some(RuntimeError::JobWakeDeferred),
+                Err(error) => Some(error.into()),
+            };
+            if let Some(error) = rejection {
+                let _ = queued.reply.send(Err(error));
+                return false;
+            }
+        }
         if queued.request.user_input.trim().is_empty() && !queued.request.user_content.iter().any(|b|matches!(b,Block::Image{..})) {
             // 空输入边界拒绝，同时清理任何孤立的临时借调 / Reject empty input & clear dangling temp overrides.
             let _ = self.tier_router.on_turn_finished();
@@ -4793,6 +4846,114 @@ where
         Ok(())
     }
 
+    fn compact_rewind_cutoff(&self, request: &ActorCompactRequest) -> Result<Option<u64>, RuntimeError> {
+        if self.active_turn.is_some() {
+            return Err(RuntimeError::SessionBusy);
+        }
+        if self.tower_engine.is_none() {
+            return Err(RuntimeError::InvalidArgument(
+                "context_config is required for compact".to_string(),
+            ));
+        }
+        let input = self.compact_squash_input(request)?;
+        Ok(matches!(assemble_rewind_squash(&input), SquashOutcome::Executed { .. })
+            .then_some(input.tx_start_through_seq))
+    }
+
+    fn compact_squash_input(&self, request: &ActorCompactRequest) -> Result<RewindSquashInput, RuntimeError> {
+        let basis_cp = crate::rewind::resolve_squash_checkpoint(
+            &self.checkpoints, self.tx_start_checkpoint.as_ref().map(|cp| &cp.checkpoint_id),
+            request.target_checkpoint_id.as_ref(),
+        )?;
+        let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+        let basis_anchor = basis_cp.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
+        if caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt {
+            let anchor = basis_anchor.as_deref()
+                .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))?;
+            self.backend.validate_rewind_target(&self.session_id, &self.tier_router.active().provider_id, anchor)?;
+        }
+        let through_seq = self
+            .window_messages
+            .iter()
+            .map(|m| m.seq)
+            .max()
+            .unwrap_or(0);
+        let (cp_id, tx_through, tx_ref) = match &basis_cp {
+            Some(cp) => (
+                Some(cp.checkpoint_id.clone()),
+                cp.through_seq,
+                basis_anchor,
+            ),
+            None => (None, 0, None),
+        };
+        // 忽略回退点及其之前的被撤销分支检查点，避免撤销分支残留状态污染写入/预检判定。
+        let active_branch_cps = match self
+            .checkpoints
+            .iter()
+            .rposition(|c| c.checkpoint_id.0.starts_with("ckpt-revert"))
+        {
+            Some(idx) => &self.checkpoints[idx + 1..],
+            None => &self.checkpoints[..],
+        };
+        let mem_has_writes = active_branch_cps
+            .iter()
+            .any(|c| c.through_seq > tx_through && c.has_applied_writes);
+        let mem_pf = active_branch_cps
+            .iter()
+            .rev()
+            .filter(|c| c.through_seq > tx_through)
+            .find_map(|c| c.preflight_status);
+        let mem_pf_gate = match mem_pf {
+            Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed {
+                diagnostics: Vec::new(),
+            },
+            Some(_) => PreflightGateStatus::Passed,
+            None => PreflightGateStatus::NotRun,
+        };
+        let (has_writes, preflight_status) = if let Some(store) = self.store.as_ref() {
+            // 有 Store 时“是否有写入”只信任数据库当前仍处于 applied 的真实 file_change，
+            // 不与历史 checkpoint.has_applied_writes 做 OR（防止 Both 撤销后再探查被误判为有写）。
+            let audit = query_tx_writes_and_preflight(
+                store,
+                &self.session_id,
+                basis_cp.as_ref(),
+            )?;
+            let pf = if matches!(audit.preflight_status, PreflightGateStatus::Failed { .. })
+                || matches!(mem_pf_gate, PreflightGateStatus::Failed { .. })
+            {
+                PreflightGateStatus::Failed {
+                    diagnostics: Vec::new(),
+                }
+            } else if matches!(audit.preflight_status, PreflightGateStatus::Passed)
+                || matches!(mem_pf_gate, PreflightGateStatus::Passed)
+            {
+                PreflightGateStatus::Passed
+            } else {
+                PreflightGateStatus::NotRun
+            };
+            (audit.has_applied_file_writes, pf)
+        } else {
+            (mem_has_writes, mem_pf_gate)
+        };
+
+        let squash_input = RewindSquashInput {
+            features: self.features.clone(),
+            capabilities: caps,
+            tx_start_checkpoint_id: cp_id,
+            tx_start_through_seq: tx_through,
+            tx_start_native_ref: tx_ref,
+            from_seq: tx_through.saturating_add(1),
+            through_seq,
+            has_applied_file_writes: has_writes,
+            explicit_squash_requested: request.explicit_squash_requested,
+            preflight_status,
+            rationales: Vec::new(),
+            file_diffs: Vec::new(),
+            window_messages: self.window_messages.clone(),
+        };
+        Ok(squash_input)
+    }
+
     fn handle_compact_command(
         &mut self,
         request: ActorCompactRequest,
@@ -4812,97 +4973,8 @@ where
 
         match request.mode {
             CompactMode::RewindSquash => {
-                let basis_cp = crate::rewind::resolve_squash_checkpoint(
-                    &self.checkpoints, self.tx_start_checkpoint.as_ref().map(|cp| &cp.checkpoint_id),
-                    request.target_checkpoint_id.as_ref(),
-                )?;
-                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
-                let basis_anchor = basis_cp.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
-                if caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt {
-                    let anchor = basis_anchor.as_deref()
-                        .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))?;
-                    self.backend.validate_rewind_target(&self.session_id, &self.tier_router.active().provider_id, anchor)?;
-                }
-                let through_seq = self
-                    .window_messages
-                    .iter()
-                    .map(|m| m.seq)
-                    .max()
-                    .unwrap_or(0);
-                let (cp_id, tx_through, tx_ref) = match &basis_cp {
-                    Some(cp) => (
-                        Some(cp.checkpoint_id.clone()),
-                        cp.through_seq,
-                        basis_anchor,
-                    ),
-                    None => (None, 0, None),
-                };
-                // 忽略回退点及其之前的被撤销分支检查点，避免撤销分支残留状态污染写入/预检判定。
-                let active_branch_cps = match self
-                    .checkpoints
-                    .iter()
-                    .rposition(|c| c.checkpoint_id.0.starts_with("ckpt-revert"))
-                {
-                    Some(idx) => &self.checkpoints[idx + 1..],
-                    None => &self.checkpoints[..],
-                };
-                let mem_has_writes = active_branch_cps
-                    .iter()
-                    .any(|c| c.through_seq > tx_through && c.has_applied_writes);
-                let mem_pf = active_branch_cps
-                    .iter()
-                    .rev()
-                    .filter(|c| c.through_seq > tx_through)
-                    .find_map(|c| c.preflight_status);
-                let mem_pf_gate = match mem_pf {
-                    Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed {
-                        diagnostics: Vec::new(),
-                    },
-                    Some(_) => PreflightGateStatus::Passed,
-                    None => PreflightGateStatus::NotRun,
-                };
-                let (has_writes, preflight_status) = if let Some(store) = self.store.as_ref() {
-                    // 有 Store 时“是否有写入”只信任数据库当前仍处于 applied 的真实 file_change，
-                    // 不与历史 checkpoint.has_applied_writes 做 OR（防止 Both 撤销后再探查被误判为有写）。
-                    let audit = query_tx_writes_and_preflight(
-                        store,
-                        &self.session_id,
-                        basis_cp.as_ref(),
-                    )?;
-                    let pf = if matches!(audit.preflight_status, PreflightGateStatus::Failed { .. })
-                        || matches!(mem_pf_gate, PreflightGateStatus::Failed { .. })
-                    {
-                        PreflightGateStatus::Failed {
-                            diagnostics: Vec::new(),
-                        }
-                    } else if matches!(audit.preflight_status, PreflightGateStatus::Passed)
-                        || matches!(mem_pf_gate, PreflightGateStatus::Passed)
-                    {
-                        PreflightGateStatus::Passed
-                    } else {
-                        PreflightGateStatus::NotRun
-                    };
-                    (audit.has_applied_file_writes, pf)
-                } else {
-                    (mem_has_writes, mem_pf_gate)
-                };
-
-                let squash_input = RewindSquashInput {
-                    features: self.features.clone(),
-                    capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
-                    tx_start_checkpoint_id: cp_id,
-                    tx_start_through_seq: tx_through,
-                    tx_start_native_ref: tx_ref,
-                    from_seq: tx_through.saturating_add(1),
-                    through_seq,
-                    has_applied_file_writes: has_writes,
-                    explicit_squash_requested: request.explicit_squash_requested,
-                    preflight_status,
-                    rationales: Vec::new(),
-                    file_diffs: Vec::new(),
-                    window_messages: self.window_messages.clone(),
-                };
-
+                let squash_input = self.compact_squash_input(&request)?;
+                let tx_through = squash_input.tx_start_through_seq;
                 let out = if let Some(store) = self.store.clone() {
                     let snapshot = self
                         .tower_engine
@@ -5210,6 +5282,9 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
             let _ = reply.send(Err(error));
         }
         ActorCommand::Revert { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::CompactRewindCutoff { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::Compact { reply, .. } => {

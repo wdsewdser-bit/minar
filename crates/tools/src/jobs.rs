@@ -812,7 +812,7 @@ impl JobRegistry {
         let summary: String = output.unwrap_or_default().chars().take(600).collect();
         let payload = json!({"version":1,"job_id":record.job_id,"job_kind":record.kind.as_str(),"status":record.state.as_str(),
             "command":record.command,"exit_code":record.exit_code,"summary":summary,"output_refs":refs,
-            "origin_run_id":run,"applied_file_changes":changes});
+            "origin_run_id":run,"origin_started_at_ms":record.created_at_ms,"applied_file_changes":changes});
         let record_json = json!(record).to_string();
         let id = record.job_id.to_string();
         let sid = ctx.session_id.to_string();
@@ -881,8 +881,9 @@ impl JobRegistry {
                 Some(output_refs.to_vec())
             },
         };
-        let payload_json =
-            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        let mut payload = json!(payload);
+        payload["origin_started_at_ms"] = json!(record.created_at_ms);
+        let payload_json = payload.to_string();
         match store.enqueue_job_notification(
             &notif_id,
             ctx.session_id.as_str(),

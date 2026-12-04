@@ -401,7 +401,7 @@ pub fn delete_session_in_tx(
     tx.execute(
         "DELETE FROM meta WHERE key IN ('auto_selection:'||?1, 'auto_slump_protection:'||?1,
                                         'pending_slump:'||?1, 'ultra_budget_notified:'||?1,
-                                        'job_wake_paused:'||?1)",
+                                        'job_wake_paused:'||?1,'job_stop_fence:'||?1)",
         [session_id],
     )?;
     tx.execute("DELETE FROM session WHERE id = ?1", [session_id])?;

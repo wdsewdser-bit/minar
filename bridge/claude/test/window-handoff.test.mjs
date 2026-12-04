@@ -112,7 +112,7 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 });
 
 
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
@@ -126,7 +126,8 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       res.end(JSON.stringify({ error: 'stale candidate' }));
       return;
     }
-    const data = exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
+    const data = ledgerRejected && args.op === 'prepare' ? { switch: false, ledger_rejected: ledgerRejected }
+      : exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
       : args.op === 'prepare' || args.op === 'prepare_auto' || args.op === 'prepare_resume' ? {
       switch: args.op === 'prepare_auto' || args.native === 'old-native', token: 'proposal-1', old: 'old-native',
       limit_tokens: limit, forced: retryHard && ops.some(op => op.op === 'failed'),
@@ -155,7 +156,9 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       executionCount++;
       yield { type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: 'old-tool-' + idx, content: 'action complete' }] } };
       const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: id });
-      if (enabled) {
+      if (ledgerRejected) {
+        assert.deepEqual(decision, { hookSpecificOutput: { hookEventName: 'PostToolBatch', additionalContext: ledgerRejected } });
+      } else if (enabled) {
         assert.equal(decision.continue, false);
         yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
         return;
@@ -215,6 +218,14 @@ test('exhausted delegation stops at the tool boundary and retains the latest cac
   assert.equal(summary.session_id, 'old-native');
   assert.equal(summary.batch_boundary_end, true);
   assert.equal(summary.cache_baseline_available, true);
+});
+
+test('a failed ledger batch informs the model without stopping the old native conversation', async () => {
+  const { calls, ops, events } = await exercise({ ledgerRejected: 'Fix ledger_append and retry context(action:new).' });
+  assert.equal(calls.length, 1);
+  assert.equal(ops.filter(op => op.op === 'prepare').length, 1);
+  assert.equal(ops.some(op => op.op === 'commit'), false);
+  assert.equal(events.some(e => e.event === 'window_handoff'), false);
 });
 
 test('SDK window stops after a tool batch and continues one run in a fresh native session', async () => {

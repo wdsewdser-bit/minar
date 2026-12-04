@@ -473,7 +473,7 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       const payload = { cmd };
       if (opts && typeof opts === "object") {
         if (opts.foreground_wait_ms !== undefined || (opts.background !== undefined && opts.background !== false)) {
-          return _Promise.reject(makeCodedError("INVALID_ARGUMENT", "Nested h.bash cannot detach; set foreground_wait_ms on run_code instead"));
+          return _Promise.reject(makeCodedError("INVALID_ARGUMENT", "Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls"));
         }
         if (opts.cwd !== undefined) payload.cwd = opts.cwd;
         if (opts.timeout_ms !== undefined) payload.timeout_ms = opts.timeout_ms;

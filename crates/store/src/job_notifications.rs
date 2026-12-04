@@ -22,6 +22,42 @@ pub fn job_wakes_paused(conn: &rusqlite::Connection, sid: &str) -> Result<bool, 
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1)", [sid], |r| r.get(0))?)
 }
 
+/// Check durable eligibility both when admitting and when starting a queued notification.
+pub fn job_wake_allowed(
+    conn: &rusqlite::Connection, sid: &str, ids: &[String], route: Option<(&str, &str, &str)>,
+    is_resume: bool, now: i64,
+) -> Result<bool, StoreError> {
+    if job_wakes_paused(conn, sid)? { return Ok(false); }
+    // route = (account, provider, model). A session's own rejection covers its account; a peer's only the same model.
+    if let Some((account, provider, model)) = route {
+        let blocked: bool = conn.query_row("SELECT COALESCE((SELECT json_extract(value_json,'$.enabled')
+            FROM meta WHERE key='quota_automation_settings'),1) AND (
+            EXISTS(SELECT 1 FROM quota_wait WHERE account=?2 AND rejected=1 AND (session_id=?1
+                OR (provider_id=?5 AND model_id=?6 AND reset_at_ms>?3)))
+            OR (NOT ?4 AND EXISTS(SELECT 1 FROM job_notification WHERE session_id=?1 AND kind='quota.resume'
+                AND delivered_at IS NULL AND json_extract(payload,'$.quota_account')=?2)))",
+            (sid, account, now, is_resume, provider, model), |r| r.get(0))?;
+        if blocked { return Ok(false); }
+    }
+    let mut pending = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM job_notification
+        WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))")?;
+    for id in ids {
+        if !pending.query_row((id, sid), |r| r.get::<_, bool>(0))? { return Ok(false); }
+    }
+    Ok(true)
+}
+
+/// Keep old receipts in the inbox after a user stop without allowing them to open a turn.
+/// The sequence fences durable work; the timestamp covers jobs without a run or dispatch ID.
+pub fn fence_stopped_job_wakes_in_tx(tx: &Transaction<'_>, sid: &str, run_id: &str, at_ms: i64) -> Result<(), StoreError> {
+    tx.execute("INSERT INTO meta(key,value_json)
+        SELECT 'job_stop_fence:'||id,json_object('through_seq',last_seq,'run_id',?2,'at_ms',?3) FROM stream WHERE id=?1
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (sid, run_id, at_ms))?;
+    tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
+        WHERE session_id=?1 AND delivered_at IS NULL AND (kind LIKE 'job.%' OR kind='daemon')", [sid])?;
+    Ok(())
+}
+
 /// 在给定写事务内幂等写入通知（按主键 id 去重）/ Enqueue notification in tx, deduplicated by id.
 pub fn enqueue_job_notification_in_tx(
     tx: &Transaction<'_>,
@@ -33,7 +69,16 @@ pub fn enqueue_job_notification_in_tx(
 ) -> Result<bool, StoreError> {
     let changed = tx.execute(
         "INSERT INTO job_notification (id, session_id, kind, payload, created_at, delivered_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+         VALUES (?1, ?2, ?3,
+            CASE WHEN (?3 LIKE 'job.%' OR ?3='daemon') AND EXISTS (
+              SELECT 1 FROM meta f WHERE f.key='job_stop_fence:'||?2 AND (
+                json_extract(?4,'$.dispatch_seq')<=json_extract(f.value_json,'$.through_seq')
+                OR json_extract(?4,'$.origin_run_id')=json_extract(f.value_json,'$.run_id')
+                OR EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started'
+                  AND e.run_id=json_extract(?4,'$.origin_run_id') AND e.seq<=json_extract(f.value_json,'$.through_seq'))
+                OR json_extract(?4,'$.origin_started_at_ms')<=json_extract(f.value_json,'$.at_ms')
+              )
+            ) THEN json_set(?4,'$.deferred_until_user',json('true')) ELSE ?4 END, ?5, NULL)
          ON CONFLICT(id) DO NOTHING",
         params![id, session_id, kind, payload, created_at],
     )?;
