@@ -3,7 +3,7 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeBridgeSession } from '../session.mjs';
@@ -112,7 +112,7 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 });
 
 
-async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false } = {}) {
+async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
@@ -122,7 +122,7 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     assert.equal(req.headers['x-harness-window-nonce'], 'private');
     ops.push(args);
     const data = exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
-      : args.op === 'prepare' || args.op === 'prepare_auto' ? {
+      : args.op === 'prepare' || args.op === 'prepare_auto' || args.op === 'prepare_resume' ? {
       switch: args.op === 'prepare_auto' || args.native === 'old-native', token: 'proposal-1', old: 'old-native',
       limit_tokens: limit, forced: retryHard && ops.some(op => op.op === 'failed'),
       prompt: automatic ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed' }
@@ -133,11 +133,12 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
   await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
   const bridge = new ClaudeBridgeSession({ selfCheckFn, batchTranscriptTimeoutMs: 1, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
     const idx = calls.push(options);
-    const id = automatic || idx === 2 || idx === 4 ? 'new-native' : 'old-native';
-    if ((automatic || idx === 2) && failCandidate) throw Error('candidate startup failed');
+    const fresh = resumed ? idx === 1 : automatic || idx === 2 || idx === 4;
+    const id = fresh ? 'new-native' : 'old-native';
+    if (failCandidate && (automatic || idx === (resumed ? 1 : 2))) throw Error('candidate startup failed');
     yield { type: 'system', subtype: 'init', session_id: id };
     const requestUsage = idx === 3 && retryHard ? { ...usage, input_tokens: limit } : usage;
-    const usedTool = !automatic && (idx === 1 || (idx === 3 && retryHard));
+    const usedTool = !automatic && !resumed && (idx === 1 || (idx === 3 && retryHard));
     const message = { id: 'model-' + idx, model: 'claude-haiku-5-5', usage: requestUsage, content: usedTool ? [
       { type: 'tool_use', id: 'old-tool-' + idx, name: 'mcp__harness__run_code', input: {} },
     ] : [{ type: 'text', text: 'DONE' }] };
@@ -153,16 +154,21 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
         yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
         return;
       }
-    } else if (automatic || idx === 2 || idx === 4) {
+    } else if (fresh) {
       assert.equal(committed, true, 'candidate frames must be gated by a durable ACK');
     }
     yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'end_turn', result: 'DONE', usage };
   })() });
+  const config = mkdtempSync(join(tmpdir(), 'resume-config-'));
+  mkdirSync(join(config, 'projects', 'work'), { recursive: true });
+  const row = (type, extra) => JSON.stringify({ type, message: { id: 'old', model: 'claude-haiku-5-5', usage }, ...extra }) + '\n';
+  writeFileSync(join(config, 'projects', 'work', 'old-native.jsonl'),
+    row('assistant') + row('assistant', { isSidechain: true, message: { id: 'side', usage: { input_tokens: 1 } } }) + row('user') + 'partial "usage"');
   try {
-    await bridge.initialize({ model: 'claude-haiku-5-5', ...(automatic ? { session_id: 'old-native' } : {}) });
+    await bridge.initialize({ model: 'claude-haiku-5-5', ...(automatic || resumed ? { session_id: 'old-native' } : {}) });
     const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: 'Initial request', system_prompt: 'Prefix bytes\n\n固定', poll_quota: false,
-      mcp_servers: server('base'), ...(enabled ? { context_handoff: {
-        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic,
+      mcp_servers: server('base'), ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
+        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumed,
       } } : {}) });
     if (automatic && failCandidate) {
       await assert.rejects(turn.completion, { code: 'AUTO_HANDOFF_FAILED' });
@@ -181,10 +187,11 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     assert.equal(events.filter(e => e.event === 'turn_started').length, 1);
     assert.equal(events.filter(e => e.event === 'turn_completed').length, 1);
     assert.equal(events.filter(e => e.event === 'stream_message' && e.data.type === 'result').length, 1);
-    assert.equal(executionCount, automatic ? 0 : retryHard ? 2 : 1);
+    assert.equal(executionCount, automatic || resumed ? 0 : retryHard ? 2 : 1);
     return { calls, ops, events, summary };
   } finally {
     await bridge.stop();
+    rmSync(config, { recursive: true, force: true });
     endpoint.closeAllConnections();
     await new Promise(resolve => endpoint.close(resolve));
   }
@@ -249,6 +256,24 @@ test('a completed-turn candidate failure does not send the continuation to the o
   assert.equal(calls.length, 1);
   assert.equal(ops.find(op => op.op === 'failed')?.continuing_old_window, false);
   assert.equal(ops.some(op => op.op === 'commit'), false);
+});
+
+test('an oversized resumed child switches before its first request', async () => {
+  const { calls, ops, summary } = await exercise({ resumed: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].resume, undefined);
+  assert.deepEqual(ops.map(op => op.op), ['enabled', 'prepare_resume', 'commit', 'observe', 'complete']);
+  assert.equal(ops[1].native, 'old-native');
+  assert.equal(ops[1].tokens, 305);
+  assert.equal(summary.session_id, 'new-native');
+});
+
+test('a failed resume switch sends the original turn to the old window', async () => {
+  const { calls, ops, summary } = await exercise({ resumed: true, failCandidate: true });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].resume, 'old-native');
+  assert.equal(ops.find(op => op.op === 'failed').continuing_old_window, true);
+  assert.equal(summary.session_id, 'old-native');
 });
 
 test('disabled in-turn handoff retains the original query and MCP catalog with only the input batch hook', async () => {

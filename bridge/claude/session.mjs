@@ -93,7 +93,7 @@ export class InvalidStateTransitionError extends Error {
   }
 }
 
-import { addUsage, requestSample, windowClient, WindowRejected } from "./handoff.mjs";
+import { addUsage, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
 
 export class BridgeError extends Error {
   constructor(code, message, details = {}) {
@@ -1191,6 +1191,19 @@ export class ClaudeBridgeSession {
       candidate = { ...plan, automatic: true };
       this.activeTurn.windowTransition = true;
       next = fresh(candidate);
+    } else if (p.contextHandoff.on_resume && p.sessionId && !p.resumeSessionAt && active()) {
+      // A resumed child whose old window is already past the force line switches before its first request.
+      const tokens = await transcriptTokens(p.sessionId, p.env);
+      const plan = await window.call('prepare_resume', { native: p.sessionId, tokens }).catch(async error => {
+        await window.call('failed', { message: error.message, continuing_old_window: true }).catch(() => {});
+        return null;
+      });
+      if (!active()) return;
+      if (plan?.switch) {
+        candidate = { ...plan, resume: true };
+        this.activeTurn.windowTransition = true;
+        next = fresh(candidate);
+      }
     }
     while (active()) {
       let proposal = null;
@@ -1316,8 +1329,10 @@ export class ClaudeBridgeSession {
         if (tooLarge) throw failed;
         if (ambiguous) throw new BridgeError('HANDOFF_COMMIT_UNCERTAIN', reason);
         if (candidate.automatic) throw new BridgeError('AUTO_HANDOFF_FAILED', reason);
-        next = { ...p, mcpServers: window.servers, sessionId: candidate.old, resumeSessionAt: null, resumeDropsTurn: null,
-          prompt: 'Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.' };
+        // A failed resume switch has not delivered the new request yet, so send the original turn.
+        next = candidate.resume ? { ...p, mcpServers: window.servers }
+          : { ...p, mcpServers: window.servers, sessionId: candidate.old, resumeSessionAt: null, resumeDropsTurn: null,
+            prompt: 'Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.' };
         candidate = null;
         this.activeTurn.windowTransition = false;
         continue;

@@ -1468,7 +1468,7 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
     })
 }
 
-pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
+pub(crate) fn build_child_history_fallback_summary(
     store: &Store,
     child_id: &str,
     legacy_events: &[(String, String, i64)],
@@ -1542,7 +1542,7 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
                 match etype.as_str() {
                     "message.finalized" => {
                         let role = v["role"].as_str().unwrap_or("unknown");
-                        let text = v["text"].as_str().unwrap_or("");
+                        let text = finalized_text(store, &v);
                         let cap = if lead_seq == Some(seq) { FALLBACK_SUMMARY_CHARS / 2 } else { 1000 };
                         if !text.trim().is_empty() {
                             parts.push(format!("[{role}] {}", text.chars().take(cap).collect::<String>()));
@@ -1566,6 +1566,23 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
         }
     }
     fit_fallback_summary(&parts, gap_after_first, FALLBACK_SUMMARY_CHARS)
+}
+
+/// 落库的定稿消息正文在 content_ref 指向的 blob 里；只有少数事件内联 text。
+/// A stored finalized message keeps its body in the content_ref blob; only some events inline the text.
+fn finalized_text(store: &Store, event: &Value) -> String {
+    if let Some(text) = event["text"].as_str() {
+        return text.to_owned();
+    }
+    let bytes = event["content_ref"]["blake3"].as_str().and_then(|hash| store.get_blob(hash).ok().flatten());
+    let Some(bytes) = bytes else { return String::new() };
+    match serde_json::from_slice::<harness_types::Message>(&bytes) {
+        Ok(message) => message.blocks.iter().filter_map(|block| match block {
+            harness_types::Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n"),
+        Err(_) => crate::attachments::decode_text(&bytes),
+    }
 }
 
 /// 兜底摘要的字符预算：一半留给原任务，一半留给最近的进展。

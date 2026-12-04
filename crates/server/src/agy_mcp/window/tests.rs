@@ -245,6 +245,32 @@ fn atomic_native_commit_is_visible_in_restart_replay() {
     }).unwrap();
 }
 
+#[tokio::test]
+async fn resumed_child_switches_before_its_first_request_only_past_the_force_line() {
+    let (_dir, mut turn) = fixture();
+    let reg = review_registration();
+    let resume = json!({"op":"prepare_resume","native":"old"});
+    // A session from before rollover existed has nothing recorded here: only the bridge's transcript reading.
+    turn.rollover_budget = Some(4);
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "unknown size");
+    let legacy = json!({"op":"prepare_resume","native":"older","tokens":95});
+    assert_eq!(turn.control(&reg, legacy).await.unwrap_err(), "No session actor");
+    turn.rollover_budget = None;
+    // A window without observed state falls back to its recorded usage.
+    turn.event("context.usage", json!({"context_tokens":95})).unwrap();
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "main session");
+    turn.rollover_budget = Some(0);
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "no budget");
+    assert!(!turn.budget_exhausted());
+    turn.rollover_budget = Some(4);
+    // No actor in this fixture: reaching the preview proves the switch was selected.
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap_err(), "No session actor");
+    turn.observe(&json!({"native":"old","request":"small","tokens":50})).await.unwrap();
+    assert_eq!(turn.control(&reg, resume.clone()).await.unwrap(), json!({"switch":false}), "observed window wins");
+    turn.observe(&json!({"native":"old","request":"large","tokens":400})).await.unwrap();
+    assert_eq!(turn.control(&reg, resume).await.unwrap_err(), "No session actor");
+}
+
 fn record_auto_ledger(turn: &WindowTurn, id: &str, status: &str, next_step: &str) {
     let note = LedgerNoteEntry {
         id: id.into(),

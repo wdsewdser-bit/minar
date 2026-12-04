@@ -1960,10 +1960,20 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     // Only the persisted restore ID is available when no keeper owns a process.
     assert.equal(live, 'child-native-5');
     native = live;
+    // The exhausted window is far past the force line: it must switch before the first request.
+    const early = await control('prepare_resume', {native});
+    assert.equal(early.switch, true, JSON.stringify(early));
+    assert.match(early.prompt, /FOLLOW_UP/);
+    assert.match(early.prompt, /CHILD_LEDGER_5/);
+    assert.match(early.prompt, /Earlier conversation of this subagent[^]*FORKED_READONLY/);
+    native = 'child-native-resumed';
+    assert.equal((await control('commit', {native, token:early.token, system_prompt:p.system_prompt})).committed, true);
+    emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id:live}});
     await observe(native, 1024, 'child-resume');
+    assert.deepEqual(await control('prepare_resume', {native}), {switch:false});
     const notes = await tool('ledger_read', {task_id:'child-only'});
     assert.match(notes.output, /CHILD_LEDGER_5/);
-    assert.equal(JSON.parse((await tool('context', {action:'status'})).output).rollovers, 0);
+    assert.equal(JSON.parse((await tool('context', {action:'status'})).output).rollovers, 1);
     await ledger('child-only', 'CHILD_LEDGER_FOLLOWUP');
     frame(native, 'STALE_RESUME_WINDOW', 'old-resume-text');
     assert.match((await tool('context', {action:'new'})).output, /requested/);
@@ -2075,7 +2085,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"].as_str().is_some_and(|s|
         s.starts_with("RESUMED_FROM_LATEST_WINDOW") && s.contains(&child)
             && !s.contains("STALE_RESUME_WINDOW") && !s.contains("subagent_resume_fallback"))));
-    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 5);
+    assert_eq!(f.events(&child, "context.bridge_handoff").len(), 6);
     assert_eq!(super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child).as_deref(), Some("child-native-6"));
     assert_eq!(notes(&sid), parent_notes);
     bridge.shutdown(Duration::from_secs(2)).await;
