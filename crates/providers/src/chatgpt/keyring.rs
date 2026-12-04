@@ -1,10 +1,8 @@
 //! 令牌只进 OS 密钥库；不回退明文文件或环境变量。
 //! Tokens live only in the OS credential store; no plaintext-file or environment fallback.
 //!
-//! Windows 凭据单条上限 2560 字节，ChatGPT 令牌 JSON 约 2–4 KB，存不下：分段存进多条凭据。
-//! 主条目存 "HCHUNK1:<段数>"，第 i 段存在 "<account>#<i>"，每段按 UTF-8 字节写入。
-//! A Windows credential blob holds at most 2560 bytes; the token JSON is larger, so it is split
-//! across several credentials. The main entry stores "HCHUNK1:<n>", part i lives at "<account>#<i>".
+//! Windows 凭据单条上限 2560 字节，令牌 JSON 分段存储。HCHUNK2 的头指向已完整写入的世代。
+//! The Windows credential head points to a fully written generation of token chunks.
 use super::auth::{AuthError, TokenSet};
 pub trait TokenKeyring: Send + Sync + 'static {
     fn load(&self) -> Result<Option<TokenSet>, AuthError>;
@@ -14,23 +12,128 @@ pub trait TokenKeyring: Send + Sync + 'static {
     }
 }
 
+#[cfg(all(windows, feature = "chatgpt-experimental"))]
 const SERVICE: &str = "harness.chatgpt.experimental";
-const CHUNK_TAG: &str = "HCHUNK1:";
-/// 每段字节数，留足余量低于 2560 / Per-part bytes, well under the 2560-byte blob limit.
-const CHUNK_BYTES: usize = 2000;
-/// 段数上限，防止损坏的头部让读取无限循环 / Upper bound on parts to reject corrupted headers.
-const MAX_CHUNKS: usize = 32;
 
-/// 把序列化后的令牌切成段 / Split serialized tokens into parts.
-fn split_chunks(text: &str) -> Vec<&[u8]> {
-    text.as_bytes().chunks(CHUNK_BYTES).collect()
-}
+#[cfg(any(test, all(windows, feature = "chatgpt-experimental")))]
+mod chunks {
+    use super::*;
 
-/// 解析主条目里的段数 / Parse the part count stored in the main entry.
-fn parse_header(raw: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(raw).ok()?;
-    let n: usize = text.strip_prefix(CHUNK_TAG)?.parse().ok()?;
-    (1..=MAX_CHUNKS).contains(&n).then_some(n)
+    const LEGACY_TAG: &str = "HCHUNK1:";
+    const GENERATION_TAG: &str = "HCHUNK2:";
+    pub(super) const CHUNK_BYTES: usize = 2000;
+    const MAX_CHUNKS: usize = 32;
+
+    pub(super) fn split_chunks(text: &str) -> Vec<&[u8]> {
+        text.as_bytes().chunks(CHUNK_BYTES).collect()
+    }
+
+    pub(super) trait Credentials {
+        fn read(&self, suffix: &str) -> Result<Option<Vec<u8>>, AuthError>;
+        fn read_legacy_password(&self) -> Result<String, AuthError>;
+        fn write(&self, suffix: &str, value: &[u8]) -> Result<(), AuthError>;
+        fn remove(&self, suffix: &str) -> Result<(), AuthError>;
+    }
+
+    enum Head<'a> {
+        Password,
+        Chunks { generation: Option<&'a str>, count: usize },
+    }
+
+    fn count(text: &str) -> Result<usize, AuthError> {
+        text.parse::<usize>().ok().filter(|n| (1..=MAX_CHUNKS).contains(n))
+            .ok_or(AuthError::KeyringUnavailable)
+    }
+
+    fn head(raw: &[u8]) -> Result<Head<'_>, AuthError> {
+        // Old set_password credentials are UTF-16 on Windows, not UTF-8.
+        let Ok(text) = std::str::from_utf8(raw) else { return Ok(Head::Password) };
+        if let Some(rest) = text.strip_prefix(GENERATION_TAG) {
+            let (generation, n) = rest.split_once(':').ok_or(AuthError::KeyringUnavailable)?;
+            if generation.len() != 32 || !generation.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(AuthError::KeyringUnavailable);
+            }
+            return Ok(Head::Chunks { generation: Some(generation), count: count(n)? });
+        }
+        if let Some(n) = text.strip_prefix(LEGACY_TAG) {
+            return Ok(Head::Chunks { generation: None, count: count(n)? });
+        }
+        Ok(Head::Password)
+    }
+
+    fn part(generation: Option<&str>, i: usize) -> String {
+        match generation {
+            Some(id) => format!("#g{id}#{i}"),
+            None => format!("#{i}"),
+        }
+    }
+
+    fn remove_parts(db: &impl Credentials, head: Head<'_>) -> Result<(), AuthError> {
+        let Head::Chunks { generation, count } = head else { return Ok(()) };
+        let mut result = Ok(());
+        for i in 0..count {
+            if let Err(e) = db.remove(&part(generation, i)) { result = Err(e); }
+        }
+        result
+    }
+
+    pub(super) fn load(db: &impl Credentials) -> Result<Option<TokenSet>, AuthError> {
+        let Some(raw) = db.read("")? else { return Ok(None) };
+        let bytes = match head(&raw)? {
+            Head::Password => db.read_legacy_password()?.into_bytes(),
+            Head::Chunks { generation, count } => {
+                let mut bytes = Vec::new();
+                for i in 0..count {
+                    bytes.extend(db.read(&part(generation, i))?.ok_or(AuthError::KeyringUnavailable)?);
+                }
+                bytes
+            }
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|_| AuthError::KeyringUnavailable)
+    }
+
+    pub(super) fn store(db: &impl Credentials, tokens: &TokenSet) -> Result<(), AuthError> {
+        let old = db.read("")?;
+        let text = serde_json::to_string(tokens).map_err(|_| AuthError::KeyringUnavailable)?;
+        let parts = split_chunks(&text);
+        if parts.len() > MAX_CHUNKS { return Err(AuthError::KeyringUnavailable); }
+        let mut random = [0u8; 16];
+        getrandom::getrandom(&mut random).map_err(|_| AuthError::KeyringUnavailable)?;
+        let hex = blake3::hash(&random).to_hex();
+        let generation = &hex[..32];
+        let new = Head::Chunks { generation: Some(generation), count: parts.len() };
+        let header = format!("{GENERATION_TAG}{generation}:{}", parts.len());
+        let result = (|| {
+            for (i, chunk) in parts.iter().enumerate() {
+                db.write(&part(Some(generation), i), chunk)?;
+            }
+            db.write("", header.as_bytes())
+        })();
+        if let Err(e) = result {
+            let _ = remove_parts(db, new);
+            return Err(e);
+        }
+        // The new head is committed. Cleanup must not make the caller treat a successful
+        // refresh as failed; never remove any of the currently published chunks.
+        if let Some(old) = old.as_deref().and_then(|raw| head(raw).ok()) {
+            let _ = remove_parts(db, old);
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete(db: &impl Credentials) -> Result<(), AuthError> {
+        let old = db.read("")?;
+        db.remove("")?;
+        if let Some(old) = old.as_deref().and_then(|raw| head(raw).ok()) {
+            remove_parts(db, old)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn valid_chunk_header(raw: &[u8]) -> bool {
+        matches!(head(raw), Ok(Head::Chunks { .. }))
+    }
 }
 
 /// 不支持的平台或未启用实验特性时安全失败。
@@ -38,8 +141,6 @@ fn parse_header(raw: &[u8]) -> Option<usize> {
 pub struct OsTokenKeyring {
     #[cfg(all(windows, feature = "chatgpt-experimental"))]
     account: String,
-    #[cfg(all(windows, feature = "chatgpt-experimental"))]
-    entry: keyring::Entry,
 }
 impl OsTokenKeyring {
     pub fn new(account: &str) -> Result<Self, AuthError> {
@@ -48,90 +149,79 @@ impl OsTokenKeyring {
         }
         #[cfg(all(windows, feature = "chatgpt-experimental"))]
         {
-            Ok(Self {
-                account: account.to_owned(),
-                entry: keyring::Entry::new(SERVICE, account).map_err(|_| AuthError::KeyringUnavailable)?,
-            })
+            let keyring = Self { account: account.to_owned() };
+            let _ = keyring.entry("")?;
+            Ok(keyring)
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
         {
             Err(AuthError::Disabled)
         }
     }
+
     #[cfg(all(windows, feature = "chatgpt-experimental"))]
-    fn part(&self, i: usize) -> Result<keyring::Entry, AuthError> {
-        keyring::Entry::new(SERVICE, &format!("{}#{i}", self.account)).map_err(|_| AuthError::KeyringUnavailable)
-    }
-    /// 删掉第 from 段起的旧段（缺失不算错）/ Delete stale parts from index `from` on.
-    #[cfg(all(windows, feature = "chatgpt-experimental"))]
-    fn delete_parts_from(&self, from: usize) -> Result<(), AuthError> {
-        for i in from..MAX_CHUNKS {
-            match self.part(i)?.delete_credential() {
-                Ok(()) => {}
-                Err(keyring::Error::NoEntry) => break,
-                Err(_) => return Err(AuthError::KeyringUnavailable),
-            }
-        }
-        Ok(())
+    fn entry(&self, suffix: &str) -> Result<keyring::Entry, AuthError> {
+        keyring::Entry::new(SERVICE, &format!("{}{suffix}", self.account))
+            .map_err(|_| AuthError::KeyringUnavailable)
     }
 }
+
+#[cfg(all(windows, feature = "chatgpt-experimental"))]
+impl chunks::Credentials for OsTokenKeyring {
+    fn read(&self, suffix: &str) -> Result<Option<Vec<u8>>, AuthError> {
+        match self.entry(suffix)?.get_secret() {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(AuthError::KeyringUnavailable),
+        }
+    }
+
+    fn read_legacy_password(&self) -> Result<String, AuthError> {
+        self.entry("")?.get_password().map_err(|_| AuthError::KeyringUnavailable)
+    }
+
+    fn write(&self, suffix: &str, value: &[u8]) -> Result<(), AuthError> {
+        self.entry(suffix)?.set_secret(value).map_err(|_| AuthError::KeyringUnavailable)
+    }
+
+    fn remove(&self, suffix: &str) -> Result<(), AuthError> {
+        match self.entry(suffix)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(AuthError::KeyringUnavailable),
+        }
+    }
+}
+
+// A reader in this process must not race deletion of the generation it just read.
+#[cfg(all(windows, feature = "chatgpt-experimental"))]
+static KEYRING_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl TokenKeyring for OsTokenKeyring {
     fn delete(&self) -> Result<(), AuthError> {
         #[cfg(all(windows, feature = "chatgpt-experimental"))]
         {
-            self.delete_parts_from(0)?;
-            match self.entry.delete_credential() {
-                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-                Err(_) => Err(AuthError::KeyringUnavailable),
-            }
+            let _guard = KEYRING_IO.lock().map_err(|_| AuthError::KeyringUnavailable)?;
+            chunks::delete(self)
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
-        {
-            Err(AuthError::Disabled)
-        }
+        Err(AuthError::Disabled)
     }
+
     fn load(&self) -> Result<Option<TokenSet>, AuthError> {
         #[cfg(all(windows, feature = "chatgpt-experimental"))]
         {
-            let raw = match self.entry.get_secret() {
-                Ok(raw) => raw,
-                Err(keyring::Error::NoEntry) => return Ok(None),
-                Err(_) => return Err(AuthError::KeyringUnavailable),
-            };
-            let text = match parse_header(&raw) {
-                Some(n) => {
-                    let mut bytes = Vec::new();
-                    for i in 0..n {
-                        bytes.extend(self.part(i)?.get_secret().map_err(|_| AuthError::KeyringUnavailable)?);
-                    }
-                    String::from_utf8(bytes).map_err(|_| AuthError::KeyringUnavailable)?
-                }
-                // 旧格式：整段用 set_password（UTF-16）写入 / Legacy single-entry UTF-16 value.
-                None => self.entry.get_password().map_err(|_| AuthError::KeyringUnavailable)?,
-            };
-            serde_json::from_str(&text).map(Some).map_err(|_| AuthError::KeyringUnavailable)
+            let _guard = KEYRING_IO.lock().map_err(|_| AuthError::KeyringUnavailable)?;
+            chunks::load(self)
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
-        {
-            Err(AuthError::Disabled)
-        }
+        Err(AuthError::Disabled)
     }
+
     fn store(&self, tokens: &TokenSet) -> Result<(), AuthError> {
         #[cfg(all(windows, feature = "chatgpt-experimental"))]
         {
-            let text = serde_json::to_string(tokens).map_err(|_| AuthError::KeyringUnavailable)?;
-            let parts = split_chunks(&text);
-            if parts.len() > MAX_CHUNKS {
-                return Err(AuthError::KeyringUnavailable);
-            }
-            // 先写各段，最后写头：中途失败时旧头仍指向完整的旧数据或被下次覆盖。
-            for (i, chunk) in parts.iter().enumerate() {
-                self.part(i)?.set_secret(chunk).map_err(|_| AuthError::KeyringUnavailable)?;
-            }
-            self.entry
-                .set_secret(format!("{CHUNK_TAG}{}", parts.len()).as_bytes())
-                .map_err(|_| AuthError::KeyringUnavailable)?;
-            self.delete_parts_from(parts.len())
+            let _guard = KEYRING_IO.lock().map_err(|_| AuthError::KeyringUnavailable)?;
+            chunks::store(self, tokens)
         }
         #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
         {
@@ -144,6 +234,92 @@ impl TokenKeyring for OsTokenKeyring {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::chunks::{split_chunks, CHUNK_BYTES};
+    use std::{cell::{Cell, RefCell}, collections::BTreeMap};
+
+    #[derive(Default)]
+    struct MemoryCredentials {
+        entries: RefCell<BTreeMap<String, Vec<u8>>>,
+        fail_write: Cell<Option<usize>>,
+        writes: Cell<usize>,
+    }
+    impl chunks::Credentials for MemoryCredentials {
+        fn read(&self, suffix: &str) -> Result<Option<Vec<u8>>, AuthError> {
+            Ok(self.entries.borrow().get(suffix).cloned())
+        }
+        fn read_legacy_password(&self) -> Result<String, AuthError> {
+            let raw = self.read("")?.ok_or(AuthError::KeyringUnavailable)?;
+            let units: Vec<_> = raw.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            String::from_utf16(&units).map_err(|_| AuthError::KeyringUnavailable)
+        }
+        fn write(&self, suffix: &str, value: &[u8]) -> Result<(), AuthError> {
+            let i = self.writes.get();
+            self.writes.set(i + 1);
+            if Some(i) == self.fail_write.get() { return Err(AuthError::KeyringUnavailable); }
+            self.entries.borrow_mut().insert(suffix.to_owned(), value.to_vec());
+            Ok(())
+        }
+        fn remove(&self, suffix: &str) -> Result<(), AuthError> {
+            self.entries.borrow_mut().remove(suffix);
+            Ok(())
+        }
+    }
+
+    fn tokens(byte: &str, len: usize) -> TokenSet {
+        serde_json::from_value(serde_json::json!({
+            "issuer": "test", "account_id": "test", "access_token": byte.repeat(20),
+            "refresh_token": byte.repeat(len), "expires_at_secs": 1
+        })).unwrap()
+    }
+
+    #[test]
+    fn partial_chunk_and_head_failures_keep_the_previous_tokens_intact() {
+        let db = MemoryCredentials::default();
+        let old = tokens("a", 2400);
+        let new = tokens("b", 2600);
+        chunks::store(&db, &old).unwrap();
+        let before = db.entries.borrow().clone();
+        let part_count = split_chunks(&serde_json::to_string(&new).unwrap()).len();
+        assert_eq!(part_count, 2);
+        for failed in [1, part_count] {
+            db.writes.set(0);
+            db.fail_write.set(Some(failed));
+            assert!(chunks::store(&db, &new).is_err());
+            assert_eq!(*db.entries.borrow(), before);
+            let loaded = chunks::load(&db).unwrap().unwrap();
+            assert_eq!(loaded.access_token, old.access_token);
+            assert_eq!(loaded.refresh_token, old.refresh_token);
+        }
+        db.fail_write.set(None);
+        chunks::store(&db, &new).unwrap();
+        let loaded = chunks::load(&db).unwrap().unwrap();
+        assert_eq!(loaded.access_token, new.access_token);
+        assert_eq!(loaded.refresh_token, new.refresh_token);
+        assert!(before.keys().filter(|k| !k.is_empty()).all(|k| !db.entries.borrow().contains_key(k)));
+        chunks::delete(&db).unwrap();
+        assert!(db.entries.borrow().is_empty());
+        assert!(chunks::load(&db).unwrap().is_none());
+    }
+
+    #[test]
+    fn reads_legacy_password_and_chunk_formats_then_upgrades() {
+        use super::chunks::Credentials;
+        let db = MemoryCredentials::default();
+        let old = tokens("a", 100);
+        let text = serde_json::to_string(&old).unwrap();
+        let legacy: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        db.write("", &legacy).unwrap();
+        assert_eq!(chunks::load(&db).unwrap().unwrap().refresh_token, old.refresh_token);
+        db.write("", b"HCHUNK1:1").unwrap();
+        db.write("#0", text.as_bytes()).unwrap();
+        assert_eq!(chunks::load(&db).unwrap().unwrap().refresh_token, old.refresh_token);
+        let new = tokens("b", 2500);
+        chunks::store(&db, &new).unwrap();
+        assert!(db.read("#0").unwrap().is_none());
+        assert!(db.read("").unwrap().unwrap().starts_with(b"HCHUNK2:"));
+        assert_eq!(chunks::load(&db).unwrap().unwrap().refresh_token, new.refresh_token);
+    }
+
     #[test]
     fn splits_large_tokens_into_parts_under_blob_limit() {
         let text = "x".repeat(4_100);
@@ -175,9 +351,10 @@ mod tests {
     }
     #[test]
     fn header_parsing_rejects_garbage_and_out_of_range() {
-        assert_eq!(parse_header(b"HCHUNK1:3"), Some(3));
-        assert_eq!(parse_header(b"HCHUNK1:0"), None);
-        assert_eq!(parse_header(b"HCHUNK1:999"), None);
-        assert_eq!(parse_header(b"{\"issuer\":1}"), None);
+        assert!(chunks::valid_chunk_header(b"HCHUNK1:3"));
+        assert!(!chunks::valid_chunk_header(b"HCHUNK1:0"));
+        assert!(!chunks::valid_chunk_header(b"HCHUNK1:999"));
+        assert!(!chunks::valid_chunk_header(br#"{"issuer":1}"#));
+        assert!(!chunks::valid_chunk_header(b"HCHUNK2:invalid:2"));
     }
 }

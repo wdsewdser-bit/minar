@@ -9,13 +9,25 @@ pub struct Catalog {
     specs:Mutex<BTreeMap<String,ProviderConfig>>,
     states:Mutex<BTreeMap<String,Value>>,
     pub(crate) path:Mutex<Option<PathBuf>>,
-    pub(crate) save_lock:Mutex<()>,
+    pub(crate) save_lock:Mutex<ConfigGenerations>,
     auth_failures:Mutex<BTreeMap<String,Value>>,
 }
+#[derive(Default)]
+pub(crate) struct ConfigGenerations {
+    next: u64,
+    by_id: BTreeMap<String, u64>,
+}
+impl ConfigGenerations {
+    fn advance(&mut self, id: &str) {
+        self.next += 1;
+        self.by_id.insert(id.to_owned(), self.next);
+    }
+}
+
 impl ProviderRegistry {
     pub(crate) fn delete_catalog_provider(&self,id:&str)->Result<()> {
         if id=="chatgpt" { return Err(Error::rpc(-32019,"BUILTIN_CHATGPT_PROVIDER_USE_CHATGPT_LOGOUT")); }
-        let _save=self.catalog.save_lock.lock().unwrap();
+        let mut save=self.catalog.save_lock.lock().unwrap();
         let mut specs=self.catalog.specs.lock().unwrap();
         let p=specs.get(id).cloned().ok_or_else(Error::not_found)?;
         // References and selections are deliberately retained; a tombstone prevents fallback.
@@ -31,15 +43,20 @@ impl ProviderRegistry {
         let key=format!("provider_deleted:{id}");let auth_key=format!("provider_auth:{id}");
         self.store().ok_or_else(Error::internal)?.write_with(move|tx,_|{tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,'true')",[key])?;tx.execute("DELETE FROM meta WHERE key=?1",[auth_key])?;Ok(())})?;
         std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
-        specs.remove(id);self.catalog.states.lock().unwrap().remove(id);self.catalog.auth_failures.lock().unwrap().remove(id);
+        specs.remove(id);save.by_id.remove(id);self.catalog.states.lock().unwrap().remove(id);self.catalog.auth_failures.lock().unwrap().remove(id);
         Ok(())
     }
 
     pub fn configure_catalog(&self,path:PathBuf,mut specs:Vec<ProviderConfig>){
         specs.retain(|p| p.id != "chatgpt");
         specs.push(ProviderConfig { id:"chatgpt".into(), kind:"chatgpt".into(), base_url:harness_providers::chatgpt::native::BASE_URL.into(), api_key_env:String::new(), models:vec![] });
+        let mut save = self.catalog.save_lock.lock().unwrap();
+        save.by_id.clear();
+        for p in &specs { save.advance(&p.id); }
         *self.catalog.path.lock().unwrap()=Some(path);
-        *self.catalog.specs.lock().unwrap()=specs.into_iter().map(|p|(p.id.clone(),p)).collect();
+        let mut current = self.catalog.specs.lock().unwrap();
+        *current=specs.into_iter().map(|p|(p.id.clone(),p)).collect();
+        self.catalog.states.lock().unwrap().clear();
     }
     pub(crate) fn runtime_model_ids(&self,id:&str,kind:&str,configured:&[String],discovered:&[String])->Vec<String> {
         let _=kind; // Configured and already-used models survive incomplete discovery for every provider.
@@ -62,20 +79,20 @@ impl ProviderRegistry {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
         json!({"items": specs.values().filter(|p|p.id!="chatgpt").chain(specs.values().filter(|p|p.id=="chatgpt")).map(|p|states.get(&p.id).cloned().unwrap_or_else(||json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"reason":"检测中 / Checking","checked_at_ms":null,"models_source":"fallback","models_supplemental":p.models.iter().filter(|id|p.kind.starts_with("claude") && harness_providers::catalog::CLAUDE_KNOWN_AVAILABLE.contains(&id.as_str())).collect::<Vec<_>>()}))).collect::<Vec<_>>()})
     }
-    pub(crate) fn persist_provider_models(&self, id: &str, models: &[String]) -> Result<()> {
-        let _save = self.catalog.save_lock.lock().unwrap();
+    // Caller holds save_lock from generation validation through publication.
+    fn persist_provider_models_locked(&self, id: &str, models: &[String]) -> Result<()> {
         let mut specs = self.catalog.specs.lock().unwrap();
-        if let Some(spec) = specs.get_mut(id) {
-            spec.models = models.to_vec();
-        }
+        let mut next = specs.clone();
+        next.get_mut(id).ok_or_else(Error::not_found)?.models = models.to_vec();
         let path = self.catalog.path.lock().unwrap().clone();
         if let Some(path) = path.filter(|p| p.is_file()) {
             let mut value: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|_| Error::internal())?)?;
-            value["providers"] = json!(specs.values().filter(|p| p.id != "chatgpt").collect::<Vec<_>>());
+            value["providers"] = json!(next.values().filter(|p| p.id != "chatgpt").collect::<Vec<_>>());
             let tmp = path.with_extension("json.provider-models-tmp");
             std::fs::write(&tmp, serde_json::to_string_pretty(&value)?).map_err(|_| Error::internal())?;
             std::fs::rename(&tmp, &path).map_err(|_| Error::internal())?;
         }
+        *specs = next;
         Ok(())
     }
 
@@ -89,17 +106,26 @@ impl ProviderRegistry {
     }
 
     async fn check_provider_inner(&self,id:&str, recheck: bool)->Result<Value> {
-        let mut p=self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
+        let (mut p, generation) = {
+            let save = self.catalog.save_lock.lock().unwrap();
+            let p = self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
+            (p, save.by_id.get(id).copied().ok_or_else(Error::not_found)?)
+        };
         if p.kind == "chatgpt" { return Ok(self.check_chatgpt().await); }
         let channel = self.claude_bridge().map(|bridge| bridge.channel()).unwrap_or_default();
         let mut state = inspect_with_clock_options(&p, self.clock.as_ref(), recheck, channel).await;
+        let mut save = self.catalog.save_lock.lock().unwrap();
+        if save.by_id.get(id) != Some(&generation) {
+            return self.catalog.state_of(id).ok_or_else(|| Error::rpc(-32000, "PROVIDER_CONFIG_CHANGED"));
+        }
         if p.kind.starts_with("claude") && self.claude_bridge().is_some_and(|bridge| bridge.channel()!=channel) { return Ok(state); }
         let fingerprint=self.catalog.fingerprint(id);
         let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
         let discovered:Vec<String>=serde_json::from_value(state["models"].clone()).unwrap_or_default();
         if recheck && p.kind == "agy" && state["models_error"].is_null() && !discovered.is_empty() && discovered != p.models {
-            self.persist_provider_models(id, &discovered)?;
+            self.persist_provider_models_locked(id, &discovered)?;
+            save.advance(id);
             p.models = discovered.clone();
         }
         let mut entry=self.get_provider(id).unwrap_or(ProviderEntry{id:p.id.clone(),kind:p.kind.clone(),base_url:p.base_url.clone(),models:p.models.clone(),has_key:false,provider:None});
@@ -128,7 +154,7 @@ impl ProviderRegistry {
         let p:ProviderConfig=serde_json::from_value(params["provider"].clone())?;
         if p.id=="chatgpt" || p.id.is_empty() || p.id.len()>80 || !p.id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') || !matches!(p.kind.as_str(),"responses"|"chat_completions"|"deepseek"|"anthropic") || p.api_key_env.is_empty() || !p.api_key_env.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') || !(p.base_url.starts_with("http://")||p.base_url.starts_with("https://")) || p.base_url.contains('@') || p.base_url.contains('?') || p.base_url.contains('#') {return Err(Error::invalid());}
         {
-            let _save=self.catalog.save_lock.lock().unwrap();
+            let mut save=self.catalog.save_lock.lock().unwrap();
             let path=self.catalog.path.lock().unwrap().clone().ok_or_else(Error::internal)?;
             let mut value:Value=if path.is_file(){serde_json::from_str(&std::fs::read_to_string(&path).map_err(|_|Error::internal())?)?}else{json!({"schema_version":17})};
             let mut providers=self.catalog.specs.lock().unwrap().clone();
@@ -136,10 +162,17 @@ impl ProviderRegistry {
             providers.insert(p.id.clone(),p.clone());
             value["providers"]=json!(providers.values().filter(|p|p.id!="chatgpt").collect::<Vec<_>>());
             if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|_|Error::internal())?;}
-            std::fs::write(&path,serde_json::to_string_pretty(&value)?).map_err(|_|Error::internal())?;
-            *self.catalog.specs.lock().unwrap()=providers;
+            let tmp = path.with_extension("json.provider-save-tmp");
+            std::fs::write(&tmp,serde_json::to_string_pretty(&value)?).map_err(|_|Error::internal())?;
+            std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
+            {
+                let mut specs = self.catalog.specs.lock().unwrap();
+                *specs = providers;
+                self.catalog.states.lock().unwrap().remove(&p.id);
+                save.advance(&p.id);
+            }
+            if let Some(store)=self.store() {let key=format!("provider_deleted:{}",p.id);store.write_with(move|tx,_|{tx.execute("DELETE FROM meta WHERE key=?1",[key])?;Ok(())})?;}
         }
-        if let Some(store)=self.store() {let key=format!("provider_deleted:{}",p.id);store.write_with(move|tx,_|{tx.execute("DELETE FROM meta WHERE key=?1",[key])?;Ok(())})?;}
         // 添加后立即检测与拉取，不等待首条消息失败 / Check and discover immediately, before the first message.
         self.check_provider(&p.id).await
     }
@@ -201,6 +234,66 @@ mod tests {
     use super::*;
     use harness_providers::catalog::{merge_agy_models, parse_agy_models_output};
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_detection_cannot_publish_a_previous_provider_generation() {
+        use axum::{routing::get, Json, Router};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let registry = Arc::new(ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap()));
+        let device = Device {
+            id:"fixture".into(), label:"fixture".into(), scopes:vec![harness_types::DeviceScope::Manage],
+            auth_revision:1, created_at_ms:1, expires_at_ms:None, revoked_at_ms:None,
+        };
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (started_server, release_server) = (started.clone(), release.clone());
+        let old_endpoint = Router::new().route("/v1/models", get(move || async move {
+            started_server.notify_one();
+            release_server.notified().await;
+            Json(json!({"data":[{"id":"old-model"}]}))
+        }));
+        let new_endpoint = Router::new().route("/v1/models", get(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["x-api-key"], "catalog-race-fixture-key");
+            Json(json!({"data":[{"id":"new-model"}]}))
+        }));
+        let mut servers = Vec::new();
+        let mut urls = Vec::new();
+        for router in [old_endpoint, new_endpoint] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            urls.push(format!("http://{}", listener.local_addr().unwrap()));
+            servers.push(tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }));
+        }
+        let key = "HARNESS_FIXTURE_GENERATION_RACE_KEY";
+        std::env::set_var(key, "catalog-race-fixture-key");
+        let mut spec = ProviderConfig {
+            id:"example".into(), kind:"responses".into(), base_url:urls[0].clone(),
+            api_key_env:key.into(), models:vec![],
+        };
+        registry.configure_catalog(path.clone(), vec![spec.clone()]);
+        let pending = tokio::spawn({ let registry = registry.clone(); async move { registry.recheck_provider("example").await } });
+        tokio::time::timeout(Duration::from_secs(10), started.notified()).await.unwrap();
+        spec.base_url = urls[1].clone();
+        spec.kind = "anthropic".into();
+        let saved = registry.provider_save(&device, json!({"provider":spec})).await.unwrap();
+        assert_eq!(saved["models"], json!(["new-model"]));
+        let adapter = registry.get_provider("example").unwrap().provider.unwrap();
+        release.notify_one();
+        assert_eq!(pending.await.unwrap().unwrap(), saved);
+        let live = registry.get_provider("example").unwrap();
+        assert_eq!(live.base_url, urls[1]);
+        assert_eq!(live.kind, "anthropic");
+        assert!(Arc::ptr_eq(&live.provider.unwrap(), &adapter));
+        assert_eq!(registry.catalog_list()["items"][0]["models"], json!(["new-model"]));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["providers"][0]["base_url"], urls[1]);
+        assert_eq!(saved["providers"][0]["kind"], "anthropic");
+        std::env::remove_var(key);
+        for job in servers { job.abort(); let _ = job.await; }
+    }
+
     #[test]
     fn agy_merge_and_persist_updates_config_json_and_preserves_existing_on_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -235,7 +328,11 @@ claude-opus-5-5-low	Claude Opus 5.5 (Low)
 ";
         let discovered = parse_agy_models_output(fake_output);
         let merged = merge_agy_models(&agy.models, &discovered);
-        registry.persist_provider_models("agy", &merged).unwrap();
+        {
+            let mut save = registry.catalog.save_lock.lock().unwrap();
+            registry.persist_provider_models_locked("agy", &merged).unwrap();
+            save.advance("agy");
+        }
 
         let saved: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
         let saved_models: Vec<String> = serde_json::from_value(saved["providers"][0]["models"].clone()).unwrap();

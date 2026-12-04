@@ -991,7 +991,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
         .unwrap()
         .set_len(256 * 1024 * 1024)
         .unwrap();
-    let (files, _, _, _, _, _) = collect_prefetch_context(&f.service.store, &sid, &root, &[]);
+    let (files, _, _, _, _, _) = collect_prefetch_context(&f.service.store, &sid, &root, &[], vec![]);
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "small.txt");
     for (features, skip) in [
@@ -1004,6 +1004,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
             f.service.store.clone(),
             sid.clone(),
             root.clone(),
+            Vec::new(),
             Vec::new(),
             f.service.prefetch_slots.clone(),
         )
@@ -1025,6 +1026,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
         f.service.store.clone(),
         sid,
         root,
+        Vec::new(),
         Vec::new(),
         f.service.prefetch_slots.clone(),
     )

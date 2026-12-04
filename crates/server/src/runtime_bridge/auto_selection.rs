@@ -1,9 +1,9 @@
 use super::*;
 use harness_types::auto_tier::AutoSelection;
-/// Last complete assistant response, independently of prefetch being enabled.
-pub(super) fn assistant_tail(store:&Store,sid:&str)->String {
- let hash=store.read_with(|c|Ok(c.query_row("SELECT body_hash FROM message WHERE session_id=?1 AND role='assistant' AND complete=1 ORDER BY finalized_seq DESC LIMIT 1",[sid],|r|r.get::<_,String>(0)).ok())).ok().flatten();
- let text=hash.and_then(|h|store.get_blob(&h).ok().flatten()).and_then(|b|serde_json::from_slice::<Message>(&b).ok()).map(|m|message_text(&m)).unwrap_or_default();
+/// Last complete assistant response in the active actor window.
+pub(super) fn assistant_tail(window: &[Message]) -> String {
+ let text = window.iter().rev().find(|m| m.role == Role::Assistant && m.complete)
+     .map(message_text).unwrap_or_default();
  text.chars().rev().take(1500).collect::<String>().chars().rev().collect()
 }
 pub(super) fn last(store:&Store)->Option<AutoSelection> {
@@ -20,6 +20,30 @@ pub(super) fn load(store:&Store,sid:&str)->Option<AutoSelection> {
 #[cfg(test)]mod tests {
  use super::*;
  use super::super::w11_review_tests::{Fixture,command};
+ #[tokio::test(flavor="multi_thread",worker_threads=2)]
+ async fn metadata_and_repeated_selection_do_not_change_new_session_defaults() {
+     let f = Fixture::new();
+     let create = |id, tier, effort| f.service.session_create(&f.admin, command(id, json!({
+         "workspace_id":"isolated", "baseline_tier":tier, "thinking":effort,
+     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+     let old = create("old", "xhigh", "high");
+     let latest = create("latest", "low", "low");
+     for (id, patch) in [("rename-old", json!({"title":"整理旧会话"})),
+                         ("same-selector", json!({"baseline_tier":"xhigh","thinking":"high"}))] {
+         f.service.session_update(&f.admin, command(id, json!({
+             "session_id":old, "expected_seq":f.seq(&old), "patch":patch,
+         }))).await.unwrap();
+         assert_eq!(last(&f.service.store), load(&f.service.store, &latest));
+     }
+     let created = f.service.session_create(&f.admin, command("new", json!({
+         "workspace_id":"isolated", "baseline_tier":"med", "inherit_auto_selection":true,
+     }))).unwrap();
+     let inherited = load(&f.service.store, created["session_id"].as_str().unwrap()).unwrap();
+     assert_eq!(inherited.baseline_tier, Tier::Low);
+     assert_eq!(inherited.baseline_effort, ThinkingLevel::Low);
+     f.shutdown().await;
+ }
+
  #[tokio::test(flavor="multi_thread",worker_threads=2)]
  async fn manual_auto_lock_and_new_session_inheritance_are_explicit_and_durable() {
   let f=Fixture::new();let sid=f.create();

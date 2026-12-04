@@ -104,6 +104,62 @@ async fn decision_warm_rpc_returns_immediately_and_never_touches_the_generation_
     assert_eq!(hits.load(Ordering::SeqCst),1,"real decisions still work unchanged");
     task.abort();let _=task.await;
 }
+fn negative_prefetch_outcome(f: &Fixture, sid: &str) {
+    crate::runtime_bridge::append_observed_event(&f.service.dispatcher, sid, "prefetch.outcome", None,
+        json!({"schema_version":2,"counts":{"covered":0,"redundant":0,"miss":1}}),
+        None, crate::auth::now_ms());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_off_on_invalid_json_is_memory_only() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let path = f._dir.path().join("config.json");
+    f.service.registry.configure_catalog(path.clone(), vec![]);
+    for invalid in [br#"{"providers":[{"id":"custom"}"#.as_slice(), br#"{"decision_api":null}"#.as_slice()] {
+        std::fs::write(&path, invalid).unwrap();
+        f.service.registry.configure_decision(DecisionConfig {
+            prefetch_backend:"gemini".into(), prefetch_auto_off_window:1, ..Default::default()
+        });
+        negative_prefetch_outcome(&f, &sid);
+        assert!(f.service.registry.check_prefetch_auto_off(&sid, None).is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        assert_eq!(f.service.registry.decision.stored_config().prefetch_backend, "low");
+        assert_eq!(f.events(&sid,"prefetch.auto_off").last().unwrap()["persisted"], false);
+    }
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_off_does_not_persist_effective_model_prices() {
+    use harness_providers::prefetch_cost::TokenPrices;
+    let f = Fixture::new();
+    let sid = f.create();
+    let path = f._dir.path().join("config.json");
+    let mut cfg = DecisionConfig {
+        prefetch_backend:"gemini".into(), prefetch_auto_off_window:1, ..Default::default()
+    };
+    cfg.prefetch_prices.insert("fixture/manual".into(), TokenPrices::from_io(1.0, 2.0));
+    let disk = json!({"schema_version":20,"providers":[{"id":"custom"}],"decision_api":cfg});
+    std::fs::write(&path, disk.to_string()).unwrap();
+    f.service.registry.configure_catalog(path.clone(), vec![]);
+    f.service.registry.configure_decision(cfg.clone());
+    let decision = &f.service.registry.decision;
+    decision.set_model_price_source(Arc::new(|| [("fixture/dynamic".into(), TokenPrices::from_io(3.0, 4.0))].into()));
+    assert!(decision.config().prefetch_prices.contains_key("fixture/dynamic"));
+    negative_prefetch_outcome(&f, &sid);
+    assert!(f.service.registry.check_prefetch_auto_off(&sid, None).is_some());
+    assert_eq!(f.events(&sid,"prefetch.auto_off")[0]["persisted"], true);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["providers"], disk["providers"]);
+    assert_eq!(saved["decision_api"]["prefetch_backend"], "low");
+    assert_eq!(saved["decision_api"]["prefetch_prices"], disk["decision_api"]["prefetch_prices"]);
+    assert_eq!(decision.stored_config().prefetch_prices, cfg.prefetch_prices);
+    decision.set_model_price_source(Arc::new(Default::default));
+    assert_eq!(decision.config().prefetch_prices, cfg.prefetch_prices);
+    f.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext() {
     let f=Fixture::new();let path=f._dir.path().join("config.json");std::fs::write(&path,r#"{"schema_version":20,"custom":"keep"}"#).unwrap();

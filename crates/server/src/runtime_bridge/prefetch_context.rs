@@ -225,6 +225,7 @@ pub(super) async fn collect_prefetch_bounded(
     session_id: String,
     root: PathBuf,
     touched_files: Vec<String>,
+    recent_turns: Vec<String>,
     slots: Arc<tokio::sync::Semaphore>,
 ) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
     if !features.enable_prefetch || skip {
@@ -237,7 +238,7 @@ pub(super) async fn collect_prefetch_bounded(
         Duration::from_millis(1000),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            collect_prefetch_context(&store, &session_id, &root, &touched_files)
+            collect_prefetch_context(&store, &session_id, &root, &touched_files, recent_turns)
         }),
     )
     .await
@@ -295,15 +296,22 @@ pub(super) fn prefetch_output_excerpt(output: &str) -> String {
     )
 }
 
+pub(super) fn prefetch_recent_turns(window: &[Message]) -> Vec<String> {
+    window[window.len().saturating_sub(4)..].iter()
+        .map(|m| format!("{:?}: {}", m.role, message_text(m)))
+        .collect()
+}
+
 pub(super) fn collect_prefetch_context(
     store: &Store,
     session_id: &str,
     workspace_root: &Path,
     touched_files: &[String],
+    recent_turns: Vec<String>,
 ) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
     // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
     let scan_cap = MAX_PREFETCH_CANDIDATES.saturating_mul(8).max(256);
-    let (tracked, ((ledger_text, recent_turns, db_files, tool_logs), db_ms), scan_ms) =
+    let (tracked, ((ledger_text, db_files, tool_logs), db_ms), scan_ms) =
         std::thread::scope(|s| {
             let fs_handle = s.spawn(|| {
                 let t0 = std::time::Instant::now();
@@ -337,10 +345,10 @@ pub(super) fn collect_prefetch_context(
 fn collect_prefetch_db(
     store: &Store,
     session_id: &str,
-) -> ((String, Vec<String>, Vec<String>, Vec<String>), u64) {
+) -> ((String, Vec<String>, Vec<String>), u64) {
     let db_start = std::time::Instant::now();
     let sid = session_id.to_owned();
-    let (ledger_text, hashes, db_files, tool_logs): (String, Vec<String>, Vec<String>, Vec<String>) = store
+    let (ledger_text, db_files, tool_logs): (String, Vec<String>, Vec<String>) = store
         .read_with(move |c| {
             let mut lq = c.prepare(
                 "SELECT kind, content FROM ledger_note WHERE session_id=?1 ORDER BY updated_at_ms DESC LIMIT 8",
@@ -349,14 +357,6 @@ fn collect_prefetch_db(
             let mut notes = Vec::new();
             while let Some(r) = lr.next()? {
                 notes.push(format!("[{}] {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?));
-            }
-            let mut mq = c.prepare(
-                "SELECT body_hash FROM message WHERE session_id=?1 ORDER BY finalized_seq DESC LIMIT 4",
-            )?;
-            let mut mr = mq.query([&sid])?;
-            let mut body_hashes = Vec::new();
-            while let Some(r) = mr.next()? {
-                body_hashes.push(r.get::<_, String>(0)?);
             }
             let mut fq = c.prepare(
                 "SELECT path_display FROM file_workset WHERE session_id=?1 ORDER BY is_pinned DESC, is_hot DESC, last_touched_seq DESC LIMIT 32",
@@ -395,20 +395,11 @@ fn collect_prefetch_db(
                 }
             }
             tlogs.reverse();
-            Ok((notes.join("\n"), body_hashes, files, tlogs))
+            Ok((notes.join("\n"), files, tlogs))
         })
         .unwrap_or_default();
-    let recent_turns: Vec<String> = hashes
-        .into_iter()
-        .filter_map(|h| store.get_blob(&h).ok().flatten())
-        .filter_map(|b| serde_json::from_slice::<Message>(&b).ok())
-        .map(|m| format!("{:?}: {}", m.role, message_text(&m)))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
     let db_ms = db_start.elapsed().as_millis() as u64;
-    ((ledger_text, recent_turns, db_files, tool_logs), db_ms)
+    ((ledger_text, db_files, tool_logs), db_ms)
 }
 
 /// 回合结束写入预取效果事件；本回合没有注入切片时不写。

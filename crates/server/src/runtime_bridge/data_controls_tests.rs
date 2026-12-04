@@ -198,7 +198,19 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     assert_eq!(result["deleted"],true);assert!(f.service.registry.get_provider("test").is_none());
     assert_eq!(f.service.tier_list().unwrap()["tiers"][0]["primary"]["selection_status"],"provider_deleted");
     assert_eq!(f.service.session_get(json!({"session_id":sid})).unwrap()["summary"]["selection_status"],"provider_deleted");
-    let restarted=f.restart();
+    let restarted = f.restart();
+    restarted.session_update(&f.admin, ui2_command("rename-deleted", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"title":"历史会话"}
+    }))).await.unwrap();
+    restarted.session_archive(&f.admin, ui2_command("archive-deleted", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"archived":true,
+    }))).await.unwrap();
+    assert!(sessions::is_archived(&f.service.store, &sid).unwrap());
+    assert!(!restarted.sessions.lock().unwrap().contains_key(&sid));
+    restarted.session_archive(&f.admin, ui2_command("unarchive-deleted", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"archived":false,
+    }))).await.unwrap();
+    assert!(!sessions::is_archived(&f.service.store, &sid).unwrap());
     let err=restarted.turn_send(&f.admin,ui2_command("ui2-deleted-send",json!({"session_id":sid,"content":[{"type":"text","text":"blocked"}],"skip_prefetch":true}))).await.unwrap_err();assert_eq!(err.message,"PROVIDER_DELETED_RESELECT");
     let providers=f.service.provider_list();
     let providers=providers["items"].as_array().unwrap();

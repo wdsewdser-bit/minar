@@ -183,6 +183,7 @@ impl RuntimeService {
                 "attachment_delivery": attachment_delivery,
             }))?;
             let body_hash = content_ref.blake3.clone();
+            let display_body_hash = display_content_ref.blake3;
             let accepted_message_id = harness_types::MessageId::new(&user_msg_id);
             let u_summary: String = user_text.chars().take(160).collect();
             let cmd_clone = cmd.clone();
@@ -211,6 +212,11 @@ impl RuntimeService {
                             (&evt_id, &sid_tx, next_seq, now, &payload_str),
                         )?;
                         let gseq = tx.last_insert_rowid() as u64;
+                        tx.execute(
+                            "INSERT INTO event_blob(event_id,blob_hash,purpose) VALUES
+                             (?1,?2,'input_model_content'), (?1,?3,'input_display_content')",
+                            (&evt_id, &body_hash, &display_body_hash),
+                        )?;
                         tx.execute(
                             "INSERT INTO message (
                                 id, session_id, run_id, role, finalized_seq, body_hash,
@@ -397,6 +403,17 @@ impl RuntimeService {
             let inp_bg = inp_id.clone();
             let reg_bg = Arc::clone(&registry);
             let need_tail = decision_config.auto_tier || decision_config.auto_tier_shadow;
+            let collect_history = features.enable_prefetch && !skip_prefetch;
+            // The actor window is authoritative after revert, squash and handoff. The message
+            // table also contains discarded history and the newly enqueued (unprepared) input.
+            let window = if need_tail || collect_history {
+                handle.context_snapshot().await.ok().map(|ctx| ctx.window_messages).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let tail = if need_tail { auto_selection::assistant_tail(&window) } else { String::new() };
+            let recent_turns = if collect_history { prefetch_context::prefetch_recent_turns(&window) } else { Vec::new() };
+            drop(window);
             let (
                 (
                     hot_files,
@@ -415,20 +432,16 @@ impl RuntimeService {
                     sid.clone(),
                     workspace_root.clone(),
                     touched_snapshot,
+                    recent_turns,
                     prefetch_slots,
                 ),
                 tokio::task::spawn_blocking(move || {
                     let sel = auto_selection::load(&store_bg, &sid_bg);
-                    let tail = if need_tail {
-                        auto_selection::assistant_tail(&store_bg, &sid_bg)
-                    } else {
-                        String::new()
-                    };
                     let auto_off = reg_bg.check_prefetch_auto_off(&sid_bg, Some(&inp_bg));
-                    (sel, tail, auto_off)
+                    (sel, auto_off)
                 })
             );
-            let (loaded_sel, tail, auto_off) = prep_res.unwrap_or_default();
+            let (loaded_sel, auto_off) = prep_res.unwrap_or_default();
             let selection = loaded_sel.unwrap_or_else(|| {
                 harness_types::auto_tier::AutoSelection::manual(
                     snapshot.active.tier,

@@ -649,18 +649,16 @@ impl RuntimeService {
             patch["ultra"] = json!(true);
         }
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
-        let ultra_only = (ultra_upd.is_some() || ultra_until_upd.is_some())
-            && patch_obj.keys().all(|k| k == "ultra" || k == "ultra_until_ms");
-        let selection_json = if ultra_only {
-            None
-        } else {
+        let selector_patch = ["baseline_tier", "explicit_model", "thinking"]
+            .iter().any(|key| patch_obj.contains_key(*key));
+        let (selection_json, selection_changed) = if selector_patch || patch_obj.contains_key("auto_tier_selection") {
+            let previous = auto_selection::load(&self.store, &session_id).ok_or_else(Error::not_found)?;
             let mut selection = patch
                 .get("auto_tier_selection")
                 .cloned()
                 .map(serde_json::from_value::<harness_types::auto_tier::AutoSelection>)
                 .transpose()?
-                .or_else(|| auto_selection::load(&self.store, &session_id))
-                .ok_or_else(Error::invalid)?;
+                .unwrap_or_else(|| previous.clone());
             // Concrete selector changes explicitly lock that dimension and remember its fallback baseline.
             if let Some(t) = patch.get("baseline_tier").and_then(Value::as_str) {
                 selection.tier_auto = false;
@@ -676,7 +674,10 @@ impl RuntimeService {
                 selection.tier_auto = false;
             }
             patch["auto_tier_selection"] = serde_json::to_value(&selection)?;
-            Some(serde_json::to_string(&selection)?)
+            let changed = selection != previous;
+            (Some(serde_json::to_string(&selection)?), changed)
+        } else {
+            (None, false)
         };
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
 
@@ -703,7 +704,11 @@ impl RuntimeService {
         if sessions::is_child_session(&self.store, &session_id)? {
             return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
         }
-        let handle = self.ensure_session(&session_id)?;
+        let handle = if selector_patch {
+            Some(self.ensure_session(&session_id)?)
+        } else {
+            self.sessions.lock().expect("sessions").get(&session_id).map(|st| st.handle.clone())
+        };
         let now = auth::now_ms();
 
         let title_upd = patch_obj
@@ -714,15 +719,6 @@ impl RuntimeService {
             .get("baseline_tier")
             .and_then(Value::as_str)
             .map(|s| parse_tier(s).map(|t| (s.to_owned(), t)))
-            .transpose()?;
-        let explicit_model = patch_obj
-            .get("explicit_model")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let thinking_upd = patch_obj
-            .get("thinking")
-            .and_then(Value::as_str)
-            .map(parse_thinking)
             .transpose()?;
         let features_upd = if let Some(fp) = patch_obj.get("features_patch") {
             let mut f = self.load_features("session", &session_id)?;
@@ -738,24 +734,25 @@ impl RuntimeService {
             .get("policy_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let (selector, model_write, agy_prewarm_model) = if ultra_only {
-            (None, None, None)
+        let (selector, model_write, agy_prewarm_model, selector_changed) = if !selector_patch {
+            (None, None, None, false)
         } else {
-            let baseline: String = self.store.read_with(|c| {
+            let (baseline, workspace_id): (String, String) = self.store.read_with(|c| {
                 Ok(c.query_row(
-                    "SELECT baseline_tier FROM session WHERE id=?1",
+                    "SELECT baseline_tier, workspace_id FROM session WHERE id=?1",
                     [&session_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?)
             })?;
+            let previous = self.session_selector(&session_id, parse_tier(&baseline)?, None)?;
             let tier = tier_upd
                 .as_ref()
                 .map(|(_, t)| *t)
                 .unwrap_or(parse_tier(&baseline)?);
             let selector = self.session_selector(&session_id, tier, Some(&patch))?;
-            let workspace_id = self.sessions.lock().expect("sessions")[&session_id]
-                .workspace_id
-                .clone();
+            let changed = selector.tier != previous.tier
+                || selector.explicit_model != previous.explicit_model
+                || selector.thinking != previous.thinking;
             let mut validation_router =
                 TierRouter::new(self.load_tier_config(&session_id, tier, Some(&workspace_id))?)
                     .map_err(|_| Error::invalid())?;
@@ -774,7 +771,7 @@ impl RuntimeService {
             {
                 return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
             }
-            (Some(selector), Some((settings_str, selected)), agy_prewarm_model)
+            (Some(selector), Some((settings_str, selected)), agy_prewarm_model, changed)
         };
         let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
         if archived_upd == Some(true) {
@@ -789,9 +786,11 @@ impl RuntimeService {
             {
                 return Err(Error::rpc(-32006, "SESSION_BUSY"));
             }
-            let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
-            if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
-                return Err(Error::rpc(-32006, "SESSION_BUSY"));
+            if let Some(handle) = &handle {
+                let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
+                if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
+                    return Err(Error::rpc(-32006, "SESSION_BUSY"));
+                }
             }
         }
 
@@ -821,7 +820,8 @@ impl RuntimeService {
                     }
                     let actual_seq: Option<i64> = tx
                         .query_row(
-                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            "SELECT stream.last_seq FROM stream JOIN session ON session.id=stream.id
+                             WHERE session.id=?1 AND session.state<>'deleted'",
                             [&sid],
                             |r| r.get(0),
                         )
@@ -842,7 +842,9 @@ impl RuntimeService {
                     }
                     if let Some(selection_json) = selection_json {
                         tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("auto_selection:{sid}"),&selection_json))?;
-                        tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
+                        if selection_changed || selector_changed {
+                            tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
+                        }
                     }
                     if let Some((settings_str, selected)) = model_write {
                         tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.ultra_until_ms',json(COALESCE(settings_json -> '$.ultra_until_ms','null'))), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
@@ -946,13 +948,7 @@ impl RuntimeService {
         }
 
         // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
-        if let Some(selector) = selector.filter(|_| {
-            tier_upd.is_some()
-                || explicit_model.is_some()
-                || thinking_upd.is_some()
-                || patch_obj.contains_key("explicit_model")
-                || patch_obj.contains_key("thinking")
-        }) {
+        if let (Some(selector), Some(handle)) = (selector, &handle) {
             if let Err(e) = handle.update_baseline(selector).await {
                 record_runtime_error(
                     &self.dispatcher,
@@ -979,16 +975,18 @@ impl RuntimeService {
                     *st.features.lock().expect("features") = f.clone();
                 }
             }
-            if let Err(e) = handle.update_features(f).await {
-                record_runtime_error(
-                    &self.dispatcher,
-                    &session_id,
-                    None,
-                    "session.update.features",
-                    &e.to_string(),
-                );
-                self.sessions.lock().expect("sessions").remove(&session_id);
-                return Err(Error::internal());
+            if let Some(handle) = &handle {
+                if let Err(e) = handle.update_features(f).await {
+                    record_runtime_error(
+                        &self.dispatcher,
+                        &session_id,
+                        None,
+                        "session.update.features",
+                        &e.to_string(),
+                    );
+                    self.sessions.lock().expect("sessions").remove(&session_id);
+                    return Err(Error::internal());
+                }
             }
         }
         if let Some(pid) = policy_upd {

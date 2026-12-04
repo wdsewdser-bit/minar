@@ -7,6 +7,36 @@ async fn send(f:&Fixture,sid:&str,id:&str) {
  tokio::time::timeout(Duration::from_secs(5),async {while f.events(sid,"run.finished").len()==count {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decision_request_and_prefetch_history_exclude_reverted_reply() {
+    use super::decision_settings_tests::{config, mock};
+    let f = Fixture::new();
+    let sid = f.create();
+    send(&f, &sid, "keep-answer-alpha").await;
+    send(&f, &sid, "discard-answer-beta").await;
+    f.service.session_context_mutate(&f.admin, "session.revert", command("discard-decision-history", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only",
+    }))).await.unwrap();
+    let ctx = f.service.ensure_session(&sid).unwrap().context_snapshot().await.unwrap();
+    let recent = prefetch_context::prefetch_recent_turns(&ctx.window_messages).join("
+");
+    assert!(recent.contains("answer keep-answer-alpha"));
+    assert!(!recent.contains("discard-answer-beta"));
+
+    let (endpoint, calls, seen, task) = mock(200, 0, 0.8).await;
+    let mut cfg = config(endpoint);
+    cfg.auto_tier_shadow = true;
+    f.service.registry.configure_decision(cfg);
+    send(&f, &sid, "next-after-revert").await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let request = seen.lock().unwrap().to_string();
+    assert!(request.contains("answer keep-answer-alpha"), "{request}");
+    assert!(!request.contains("discard-answer-beta"), "{request}");
+    task.abort();
+    let _ = task.await;
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_revert_undoes_latest_turn_then_single_turn_to_empty() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;send(&f,&sid,"second").await;
  for (id,remaining) in [("undo-second",1),("undo-first",0)] {
