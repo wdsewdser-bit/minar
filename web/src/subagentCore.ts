@@ -384,7 +384,7 @@ function applyChildRoundEvent(acc: ChildRoundAcc, e: DurableEvent): void {
     acc.finished = true;
     acc.terminalStatus = asStr(d.status) ?? acc.terminalStatus;
     const reason = asStr(d.reason);
-    if (reason && !acc.terminalReason && reason !== "completed") acc.terminalReason = reason;
+    if (reason && !acc.terminalReason && reason !== "completed" && reason !== "succeeded") acc.terminalReason = reason;
   }
 }
 
@@ -540,7 +540,7 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
       finished = true;
       terminalStatus = asStr(d.status) ?? terminalStatus;
       const reason = asStr(d.reason);
-      if (reason && !terminalReason && reason !== "completed") terminalReason = reason;
+      if (reason && !terminalReason && reason !== "completed" && reason !== "succeeded") terminalReason = reason;
     }
   }
 

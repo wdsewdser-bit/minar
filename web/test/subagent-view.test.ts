@@ -239,3 +239,11 @@ test("child view merges on-demand tool content back into the deferred tool event
   assert.equal(refilled[0].data.output, "FULL");
   assert.equal(refilled[1], other);
 });
+
+test("a successful child run does not surface its finish reason as an error", () => {
+  const view = (status: string, reason: string) => buildChildSessionView([
+    { stream_id: "c", seq: "1", type: "run.finished", run_id: "r", data: { status, reason } } as unknown as DurableEvent,
+  ]);
+  assert.equal(view("succeeded", "succeeded").terminalReason, undefined);
+  assert.equal(view("cancelled", "宿主重启中断，可重试").terminalReason, "宿主重启中断，可重试");
+});
