@@ -13,6 +13,12 @@ const SWITCH: &str = "context.bridge_handoff";
 const FRESH_TAIL: u64 = 5;
 const HISTORY_SCAN_LIMIT: usize = 1000;
 const HISTORY_MATCH_LIMIT: usize = 20;
+const TASK_ID_MAX_BYTES: usize = 100;
+const TITLE_MAX_BYTES: usize = 240;
+const TEXT_MAX_BYTES: usize = 1_800;
+const NEXT_STEP_MAX_BYTES: usize = 1_200;
+const ANCHOR_PATH_MAX_BYTES: usize = 350;
+const ANCHOR_TEXT_MAX_BYTES: usize = 600;
 const LEDGER_BATCH_FAILED: &str = "A ledger_append failed in this tool batch. Fix the ledger error, record the update, then retry context(action:new).";
 const FALLBACK_LIMIT: u64 = 256_000;
 
@@ -30,6 +36,10 @@ pub(super) fn definitions() -> Vec<Value> {
         json!({"name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
     };
+    // JSON Schema maxLength counts characters, not UTF-8 bytes.
+    let byte_string = |limit: usize| json!({
+        "type": "string", "description": format!("Maximum {limit} UTF-8 bytes.")
+    });
     vec![
         def(
             "context",
@@ -40,7 +50,18 @@ pub(super) fn definitions() -> Vec<Value> {
         def(
             "ledger_append",
             "Append a durable task update. in_progress requires next_step; done requires successful tool evidence numbers from [#N]. For a pending edit give workspace-relative anchors (path and unique exact text). To record a settled decision prefix text with 'Decision: '.",
-            json!({"task_id":{"type":"string"},"title":{"type":"string"},"status":{"enum":["in_progress","done","blocked","superseded"]},"text":{"type":"string"},"next_step":{"type":"string"},"anchors":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}},"evidence":{"type":"array","items":{"type":"integer","minimum":1}}}),
+            json!({
+                "task_id": byte_string(TASK_ID_MAX_BYTES),
+                "title": byte_string(TITLE_MAX_BYTES),
+                "status": {"enum":["in_progress","done","blocked","superseded"]},
+                "text": byte_string(TEXT_MAX_BYTES),
+                "next_step": byte_string(NEXT_STEP_MAX_BYTES),
+                "anchors": {"type":"array","items":{"type":"object","properties":{
+                    "path": byte_string(ANCHOR_PATH_MAX_BYTES),
+                    "text": byte_string(ANCHOR_TEXT_MAX_BYTES)
+                },"required":["path","text"],"additionalProperties":false}},
+                "evidence": {"type":"array","items":{"type":"integer","minimum":1}}
+            }),
             json!(["task_id", "title", "status", "text"]),
         ),
         def(
@@ -1190,10 +1211,10 @@ impl Entry {
             Ok(())
         }
         for (name, value, max) in [
-            ("task_id", &self.task_id, 100),
-            ("title", &self.title, 240),
-            ("text", &self.text, 1800),
-            ("next_step", &self.next_step, 1200),
+            ("task_id", &self.task_id, TASK_ID_MAX_BYTES),
+            ("title", &self.title, TITLE_MAX_BYTES),
+            ("text", &self.text, TEXT_MAX_BYTES),
+            ("next_step", &self.next_step, NEXT_STEP_MAX_BYTES),
         ] {
             check_bytes(name, value, max)?;
             if name != "next_step" && value.trim().is_empty() {
@@ -1216,8 +1237,8 @@ impl Entry {
             return Err("Ledger exceeds the limit of 12 evidence entries or 8 anchors".into());
         }
         for (i, anchor) in self.anchors.iter().enumerate() {
-            check_bytes(&format!("anchors[{i}].path"), &anchor.path, 350)?;
-            check_bytes(&format!("anchors[{i}].text"), &anchor.text, 600)?;
+            check_bytes(&format!("anchors[{i}].path"), &anchor.path, ANCHOR_PATH_MAX_BYTES)?;
+            check_bytes(&format!("anchors[{i}].text"), &anchor.text, ANCHOR_TEXT_MAX_BYTES)?;
             if !relative_path(&anchor.path) || anchor.text.trim().is_empty() {
                 return Err(format!("anchors[{i}] requires a workspace-relative path and nonempty text"));
             }
