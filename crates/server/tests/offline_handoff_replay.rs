@@ -1,6 +1,6 @@
 use harness_context::LedgerNoteEntry;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine, rewind::{
-    NativeHandoffCommit, execute_store_bridge_handoff, execute_store_record_note,
+    execute_store_bridge_handoff, execute_store_record_note,
 }};
 use harness_store::{CreateSessionRequest, RecordMessageRequest, Store, StoreConfig};
 use harness_types::{Block, EventId, MessageId, SessionId, Tier, WorkspaceId, features::HarnessFeatures};
@@ -106,11 +106,14 @@ fn check_cut(automatic: Option<bool>) {
     let mut engine = TowerEngine::new(ContextAssemblyConfig::new("offline-replay").with_max_output_reserve(0));
     engine.upsert_note(first);
     engine.upsert_note(second);
-    execute_store_bridge_handoff(&store, &session, &mut engine, &features, &[], 0, NativeHandoffCommit {
-        backend_kind: "claude-bridge".into(), run_id: run.into(),
-        old_ref: "synthetic-old".into(), new_ref: "synthetic-new".into(),
-        token: "synthetic-token".into(), input_tokens: 4, forced: false, system_prompt: None,
-    }).unwrap();
+    // Use the common persisted input shape so additive optional fields in the
+    // runtime commit type don't couple this offline fixture to another PR.
+    let migration = serde_json::from_value(json!({
+        "backend_kind": "claude-bridge", "run_id": run,
+        "old_ref": "synthetic-old", "new_ref": "synthetic-new",
+        "token": "synthetic-token", "input_tokens": 4, "forced": false, "system_prompt": null,
+    })).unwrap();
+    execute_store_bridge_handoff(&store, &session, &mut engine, &features, &[], 0, migration).unwrap();
     execute_store_record_note(&store, &session, &note("future", task, "future fixture content", json!([]))).unwrap();
     action(run, "synthetic-future-action");
     store.shutdown().unwrap();
