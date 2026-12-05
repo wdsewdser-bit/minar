@@ -370,6 +370,23 @@ function transcriptHasRewindAnchor(file, sessionId, anchor) {
   } catch { return false; }
 }
 
+// Called once at candidate SDK submit, before any follow-up or steer enters the queue.
+function firstRequestSize(prompt) {
+  try {
+    if (typeof prompt === 'string') return { text_utf8_bytes: Buffer.byteLength(prompt), image_count: 0 };
+    if (!Array.isArray(prompt)) return undefined;
+    let bytes = 0, images = 0;
+    for (const block of prompt) {
+      if (block?.type === 'text' && typeof block.text === 'string') bytes += Buffer.byteLength(block.text);
+      else if (block?.type === 'image') images++;
+      else return undefined;
+    }
+    return { text_utf8_bytes: bytes, image_count: images };
+  } catch {
+    return undefined;
+  }
+}
+
 export class ClaudeBridgeSession {
   constructor(options = {}) {
     this.state = SessionState.CLOSED;
@@ -1242,6 +1259,7 @@ export class ClaudeBridgeSession {
       let request = null;
       let failed = null;
       let candidateUsage = null;
+      let firstSdkRequest;
       let readyResolve;
       const ready = candidate ? new Promise(resolve => { readyResolve = resolve; }) : Promise.resolve(true);
       const seen = new Set();
@@ -1288,6 +1306,7 @@ export class ClaudeBridgeSession {
       };
       const control = {
         hooks, candidate: Boolean(candidate), budgetExhausted: () => budgetExhausted,
+        captureFirstRequest: candidate ? prompt => { firstSdkRequest = firstRequestSize(prompt); } : undefined,
         frame: async msg => {
           if (!committed) {
             const sample = requestSample(msg);
@@ -1305,7 +1324,7 @@ export class ClaudeBridgeSession {
             for (let attempt = 0; attempt < 3; ++attempt) {
               try {
                 const reply = await window.call('commit', { native: sample.native, token: candidate.token,
-                  system_prompt: next.systemPrompt ?? null });
+                  system_prompt: next.systemPrompt ?? null, first_sdk_request: firstSdkRequest });
                 if (!reply.committed) throw new Error('Missing commit acknowledgment');
                 committed = true;
                 ambiguous = false;
@@ -1463,6 +1482,7 @@ export class ClaudeBridgeSession {
     const { hooks: _turnHooks, ...cacheOptions } = sdkOptions;
     if (!interactive) this.#lastSdkOptions = cacheOptions;
     const promptArg = !interactive && (p.streamingInput || p.quotaRunId) ? inputQueue : p.prompt;
+    if (!interactive) control?.captureFirstRequest?.(p.prompt);
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
 
     // 若调用同步期内状态已被 stop() 推进，立刻关闭并丢弃，禁止写入成员句柄

@@ -582,7 +582,10 @@ assert.match(plan.prompt, /已换窗.*只做.*next_step.*不要重做/s);
 assert.match(plan.prompt, /Run HANDOFF_ONLY_TESTS/);
 const previous_session_id = native;
 native = 'new-native';
-assert.equal((await control('commit', {native,token:plan.token,system_prompt:p.system_prompt})).committed, true);
+const first_sdk_request = { text_utf8_bytes: Buffer.byteLength(plan.prompt), image_count: 0,
+  ignored: 'not persisted' };
+assert.equal((await control('commit', {native,token:plan.token,system_prompt:p.system_prompt,first_sdk_request})).committed, true);
+assert.equal((await control('commit', {native,token:plan.token,first_sdk_request: {text_utf8_bytes:0}})).committed, true);
 emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id}});
 await control('observe', {native,request:'request-in-new-window',tokens:4000});
 text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
@@ -622,6 +625,15 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
     assert_eq!(switches.len(), 1);
     assert_eq!(switches[0]["old_native_session"], "old-native");
     assert_eq!(switches[0]["new_native_session"], "new-native");
+    let metrics = switches[0]["first_sdk_request"].as_object().expect("numeric SDK telemetry");
+    assert!(metrics.values().all(Value::is_u64));
+    assert_eq!(metrics.len(), 10);
+    assert_eq!(metrics["switch_mode"], 2);
+    assert_eq!(metrics["image_count"], 0);
+    assert_eq!(metrics["resume_history_bytes"], 0);
+    assert_eq!(metrics["text_utf8_bytes"].as_u64().unwrap(), [
+        "intro_bytes","request_bytes","tower_bytes","ledger_bytes","anchors_bytes","actions_bytes","resume_history_bytes",
+    ].into_iter().map(|key| metrics[key].as_u64().unwrap()).sum::<u64>());
     assert_eq!(f.events(&sid, "context.bridge_auto_handoff_planned").len(), 1);
     assert_eq!(f.events(&sid, "input.enqueued").iter().filter(|e| e["notification"]["kind"] == AUTO_WAKE_KIND).count(), 1);
     assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"] == "Ran HANDOFF_ONLY_TESTS once from the ledger."));

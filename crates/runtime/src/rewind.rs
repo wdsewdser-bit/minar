@@ -2247,6 +2247,23 @@ pub fn execute_store_skeletal_handoff(
     execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None)
 }
 
+/// Numeric-only telemetry for the initial user payload submitted to the new SDK window.
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+pub struct BridgeFirstRequestMetrics {
+    pub text_utf8_bytes: u64,
+    pub image_count: u64,
+    /// 0: requested, 1: forced, 2: automatic wake, 3: resume.
+    pub switch_mode: u8,
+    // Section sizes include their framing; absent resume history is zero.
+    pub intro_bytes: u64,
+    pub request_bytes: u64,
+    pub tower_bytes: u64,
+    pub ledger_bytes: u64,
+    pub anchors_bytes: u64,
+    pub actions_bytes: u64,
+    pub resume_history_bytes: u64,
+}
+
 /// Native handoff commits the new reference, activation ACK and epoch as one durable decision.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct NativeHandoffCommit {
@@ -2258,6 +2275,8 @@ pub struct NativeHandoffCommit {
     pub input_tokens: u64,
     pub forced: bool,
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub first_sdk_request: Option<BridgeFirstRequestMetrics>,
 }
 
 pub fn execute_store_bridge_handoff(
@@ -2417,11 +2436,15 @@ fn execute_store_handoff_inner(
                 tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (key, value))?;
             }
             next_seq += 1;
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "epoch_id": new_epoch_id, "request_id": m.token, "old_native_session": m.old_ref,
                 "new_native_session": m.new_ref, "input_tokens": m.input_tokens,
                 "reason": if m.forced { "force" } else { "requested" },
             });
+            // Do not create another event or let optional serialization fail activation.
+            if let Some(metrics) = m.first_sdk_request.and_then(|v| serde_json::to_value(v).ok()) {
+                payload["first_sdk_request"] = metrics;
+            }
             tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES (?1,?2,?3,'context.bridge_handoff',1,?4,?5,?6)",
                 (next_uid("ev-bridge-handoff"),sid.as_str(),next_seq as i64,now_ms,m.run_id,payload.to_string()))?;
         }
