@@ -838,6 +838,8 @@ pub struct AgyStreamParser {
     pub denied_actions: Vec<Value>,
     pub rate_limited_message: Option<String>,
     seen_thinking_steps: HashSet<u64>,
+    scoped_usage: bool,
+    rate_limited_summary: Option<TokenUsage>,
     interactive_usage_sum: Option<TokenUsage>,
     raw_sample: String,
 }
@@ -864,6 +866,8 @@ impl AgyStreamParser {
             denied_actions: Vec::new(),
             rate_limited_message: None,
             seen_thinking_steps: HashSet::new(),
+            scoped_usage: false,
+            rate_limited_summary: None,
             interactive_usage_sum: None,
             raw_sample: String::new(),
         }
@@ -1012,6 +1016,15 @@ impl AgyStreamParser {
         }
     }
 
+    fn usage_event(&self, usage: TokenUsage, turn_total: bool) -> BackendEvent {
+        if self.scoped_usage {
+            BackendEvent::AgyUsage { usage, turn_total }
+        } else {
+            // Preserve the existing per-step and turn usage stream for main sessions.
+            BackendEvent::Model(ModelEvent::Usage { usage })
+        }
+    }
+
     fn emit_turn_success(
         &mut self,
         fallback_response: Option<&str>,
@@ -1026,7 +1039,7 @@ impl AgyStreamParser {
             }
         }
         if let Some(usage) = summary_usage {
-            out.push(Ok(BackendEvent::Model(ModelEvent::Usage { usage })));
+            out.push(Ok(self.usage_event(usage, true)));
         }
         if poll_transcript_thinking {
             out.extend(self.poll_thinking());
@@ -1041,11 +1054,16 @@ impl AgyStreamParser {
         &mut self,
         status: &str,
         err_msg: &str,
+        summary_usage: Option<TokenUsage>,
         out: &mut Vec<Result<BackendEvent, ProviderError>>,
     ) {
         self.saw_result = true;
         if is_rate_limit_text(err_msg) {
             self.rate_limited_message = Some(err_msg.to_owned());
+            // The runner settles this summary only if there is no replacement attempt.
+            self.rate_limited_summary = summary_usage;
+        } else if let Some(usage) = summary_usage {
+            out.push(Ok(self.usage_event(usage, true)));
         }
         out.push(Err(ProviderError::Protocol {
             message: format!("agy turn failed (status={status}): {err_msg}"),
@@ -1180,9 +1198,7 @@ impl AgyStreamParser {
                             out.extend(self.poll_thinking());
                             // 逐步 usage 仅用于实时显示；回合汇总在 `result` 处发出。
                             if let Some(u) = su.get("usage") {
-                                out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
-                                    usage: self.map_usage(u),
-                                })));
+                                out.push(Ok(self.usage_event(self.map_usage(u), false)));
                             }
                         }
                     }
@@ -1209,6 +1225,9 @@ impl AgyStreamParser {
                     return out;
                 };
                 self.maybe_capture_conv(res.get("conversation_id").and_then(Value::as_str), &mut out);
+                let summary_usage = res.get("usage")
+                    .filter(|u| !self.scoped_usage || u.is_object())
+                    .map(|u| self.map_usage(u));
 
                 let denied = res
                     .get("denied_actions")
@@ -1236,10 +1255,8 @@ impl AgyStreamParser {
                     out.push(Ok(BackendEvent::Warning {
                         message: format!("DENIED_ACTIONS: [{}]{cmd_hint}", summary.join(", ")),
                     }));
-                    if let Some(u) = res.get("usage") {
-                        out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
-                            usage: self.map_usage(u),
-                        })));
+                    if let Some(usage) = summary_usage {
+                        out.push(Ok(self.usage_event(usage, true)));
                     }
                     out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
                         finish_reason: "denied".to_owned(),
@@ -1256,11 +1273,11 @@ impl AgyStreamParser {
                         .or_else(|| res.get("response").and_then(Value::as_str))
                         .unwrap_or(status)
                         .to_owned();
-                    self.emit_turn_failure(status, &err_msg, &mut out);
+                    let failure_usage = if self.scoped_usage { summary_usage } else { None };
+                    self.emit_turn_failure(status, &err_msg, failure_usage, &mut out);
                     return out;
                 }
 
-                let summary_usage = res.get("usage").map(|u| self.map_usage(u));
                 self.emit_turn_success(
                     res.get("response").and_then(Value::as_str),
                     summary_usage,
@@ -2092,6 +2109,40 @@ impl AgyBridge {
         options: AgyTurnOptions,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<BackendStream, ProviderError>> {
+        self.run_turn_inner(session_id, run_id, model_id, workspace_root, system_layers,
+                            user_prompt, options, cancel, false)
+    }
+
+    /// Run a direct subagent turn with explicitly scoped per-step and turn-total usage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_subagent_turn(
+        &self,
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        model_id: impl Into<String>,
+        workspace_root: impl Into<String>,
+        system_layers: Vec<String>,
+        user_prompt: impl Into<String>,
+        mcp_env: Option<AgyMcpSessionEnv>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<BackendStream, ProviderError>> {
+        self.run_turn_inner(session_id, run_id, model_id, workspace_root, system_layers,
+                            user_prompt, AgyTurnOptions { mcp_env, resident: false }, cancel, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_turn_inner(
+        &self,
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        model_id: impl Into<String>,
+        workspace_root: impl Into<String>,
+        system_layers: Vec<String>,
+        user_prompt: impl Into<String>,
+        options: AgyTurnOptions,
+        cancel: CancellationToken,
+        scoped_usage: bool,
+    ) -> BoxFuture<Result<BackendStream, ProviderError>> {
         let AgyTurnOptions { mcp_env, resident } = options;
         let session_id = session_id.into();
         let run_id = run_id.into();
@@ -2346,6 +2397,7 @@ impl AgyBridge {
                     keepalive_launches.lock().expect("keepalive launches").insert(session_id.clone(),AgyLaunch{args:args.clone(),cwd:cwd.clone(),env:env_vars.clone(),version:agy_version.clone()});
                     let mut parser = AgyStreamParser::new(model_id.clone(),agy_version.clone(),config.brain_dir.clone());
                     parser.conversation_id=current_conv.clone();
+                    parser.scoped_usage = scoped_usage;
                     // Resumed transcripts contain earlier turns: never replay their thinking as new output.
                     let _=parser.poll_thinking();
                     let host_generation = activity.generation();
@@ -2566,6 +2618,9 @@ impl AgyBridge {
                             tokio::select! {
                                 _ = tokio::time::sleep(delay) => continue,
                                 _ = cancel.cancelled() => {
+                                    if let Some(usage) = parser.rate_limited_summary.take() {
+                                        let _ = ev_tx.send(Ok(parser.usage_event(usage, true)));
+                                    }
                                     let _ = ev_tx.send(Err(ProviderError::Cancelled));
                                     break;
                                 }
@@ -2585,6 +2640,9 @@ impl AgyBridge {
                             String::new()
                         };
 
+                        if let Some(usage) = parser.rate_limited_summary.take() {
+                            let _ = ev_tx.send(Ok(parser.usage_event(usage, true)));
+                        }
                         let _ = ev_tx.send(Err(ProviderError::RateLimited {
                             message: format!(
                                 "RESOURCE_EXHAUSTED for {} (reset_time={:?}): {}{continuation_hint}",

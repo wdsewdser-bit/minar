@@ -1733,6 +1733,148 @@ fn install_agy(registry: &ProviderRegistry, mock: Arc<AgyMock>) -> Arc<AgyBridge
     bridge
 }
 
+async fn assert_direct_agy_subagent_usage(
+    lines: Vec<String>,
+    succeeds: bool,
+    expected: (u64, u64, u64, u64),
+    partial: bool,
+    prefetch: bool,
+) {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    f.service.registry.set_agy_bridge(Arc::new(AgyBridge::with_runner(
+        AgyBridgeConfig {
+            agy_bin: Some(f._dir.path().join("fake-agy")),
+            agents_dir: None,
+            brain_dir: None,
+            settings_path: None,
+            auto_register_mcp: false,
+            rate_limit_max_retries: 0,
+            ..Default::default()
+        },
+        mock.clone(),
+    )));
+    f.service.registry.register(ProviderEntry {
+        id: "agy".into(),
+        kind: "agy".into(),
+        base_url: "cli://fixture".into(),
+        models: vec!["gemini-4-hydrogen-low".into()],
+        has_key: true,
+        provider: None,
+    });
+    f.service.registry.set_test_availability("agy", true);
+    mock.push(lines, Duration::ZERO);
+    let sid = f.create();
+    let mut runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        f.service.resolve_workspace_path("isolated").unwrap(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(HarnessFeatures::default())),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+    let (result, meta) = runner.execute_subagent_detailed(
+        CallId::new("agy-metering"),
+        json!({"model":"agy/gemini-4-hydrogen-low", "context":"fresh", "allow_write":false,
+               "brief":"Inspect fixture", "automatic":prefetch,
+               "trigger":if prefetch { "prefetch" } else { "manual" }}),
+        CancellationToken::new(),
+    ).await;
+    assert_eq!(mock.call_count(), 1, "{}", result.output);
+    assert_eq!(!result.is_error, succeeds, "{}", result.output);
+    let events = f.events(&sid, if succeeds { "subagent.completed" } else { "subagent.failed" });
+    assert_eq!(events.len(), 1);
+    let usage = meta.usage.expect("AGY subagent usage");
+    assert_eq!(events[0]["usage"], json!(usage));
+    assert_eq!(events[0]["usage_request_key"], meta.request_key);
+    let (row, row_partial, purpose, cache_write) = f.service.store.read_with(|c| {
+        Ok(c.query_row(
+            "SELECT input_uncached, output_total, cache_read, reasoning_output_subset,
+                    coalesce(json_extract(native_json, '$.partial'), 0), purpose, cache_write_total
+               FROM usage WHERE request_key=?1",
+            [&meta.request_key], |r| Ok(((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?, r.get::<_, u64>(3)?),
+                       r.get::<_, bool>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<u64>>(6)?)),
+        )?)
+    }).unwrap();
+    assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens, usage.reasoning_tokens.unwrap()), row);
+    assert_eq!(row, expected);
+    assert_eq!(events[0]["usage_partial"], partial);
+    assert_eq!(row_partial, partial);
+    assert_eq!(purpose, if prefetch { "prefetch" } else { "subagent" });
+    assert!(!usage.cache_write_known);
+    assert_eq!(usage.cache_write_tokens, 0);
+    assert_eq!(cache_write, None);
+}
+
+fn agy_metering_steps() -> Vec<String> {
+    let mut lines = vec![agy_init_line("conv-metering")];
+    for (idx, (input, output, cache_read, thinking)) in [(7, 3, 2, 1), (11, 5, 9, 4)].into_iter().enumerate() {
+        lines.push(json!({"event":"step_update", "step_update":{
+            "step_type":"agent_response", "state":"DONE", "step_index":idx, "text_delta":"finding ",
+            "usage":{"input_tokens":input, "output_tokens":output,
+                     "cache_read_tokens":cache_read, "thinking_tokens":thinking}
+        }}).to_string());
+    }
+    lines
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_prefers_whole_terminal_summary() {
+    let mut lines = agy_metering_steps();
+    // Deliberately smaller in some fields: the summary must replace, not merge or take maxima.
+    lines.push(json!({"event":"result", "result":{"status":"SUCCESS", "usage":{
+        "input_tokens":16, "output_tokens":10, "cache_read_tokens":8, "thinking_tokens":3
+    }}}).to_string());
+    assert_direct_agy_subagent_usage(lines, true, (16, 10, 8, 3), false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_keeps_step_subtotal_without_result() {
+    assert_direct_agy_subagent_usage(agy_metering_steps(), false, (18, 8, 11, 5), true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_keeps_step_subtotal_on_zero_error_summary() {
+    let mut lines = agy_metering_steps();
+    lines.push(json!({"event":"result", "result":{"status":"ERROR", "error":"fixture error", "usage":{
+        "input_tokens":0, "output_tokens":0, "cache_read_tokens":0, "thinking_tokens":0
+    }}}).to_string());
+    assert_direct_agy_subagent_usage(lines, false, (18, 8, 11, 5), true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_uses_nonzero_error_summary() {
+    let mut lines = agy_metering_steps();
+    lines.push(json!({"event":"result", "result":{"status":"ERROR", "error":"fixture error", "usage":{
+        "input_tokens":0, "output_tokens":0, "cache_read_tokens":17, "thinking_tokens":0
+    }}}).to_string());
+    assert_direct_agy_subagent_usage(lines, false, (0, 0, 17, 0), false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_uses_rate_limit_summary_without_retry() {
+    let mut lines = agy_metering_steps();
+    lines.push(json!({"event":"result", "result":{"status":"ERROR", "error":"RESOURCE_EXHAUSTED", "usage":{
+        "input_tokens":1, "output_tokens":2, "cache_read_tokens":3, "thinking_tokens":4
+    }}}).to_string());
+    assert_direct_agy_subagent_usage(lines, false, (1, 2, 3, 4), false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_replays_lean_fixture() {
+    let fixture = include_str!("../../../../bridge/agy/fixtures/sanitized/01-lean.jsonl");
+    assert_direct_agy_subagent_usage(fixture.lines().map(str::to_owned).collect(), true, (415, 43, 0, 37), false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_usage_replays_write_fixture() {
+    let fixture = include_str!("../../../../bridge/agy/fixtures/w14c/p2-write-default.jsonl");
+    assert_direct_agy_subagent_usage(fixture.lines().map(str::to_owned).collect(), true, (12244, 264, 7805, 135), false, false).await;
+}
+
 fn register_mcp(registry: &ProviderRegistry, sid: &str) {
     registry
         .agy_mcp()

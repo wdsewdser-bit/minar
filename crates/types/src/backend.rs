@@ -330,6 +330,12 @@ pub enum ModelEvent {
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum BackendEvent {
     Model(ModelEvent),
+    /// In-process usage for the direct AGY subagent stream only.
+    #[serde(skip)]
+    AgyUsage {
+        usage: TokenUsage,
+        turn_total: bool,
+    },
     CheckpointCaptured {
         backend_checkpoint_ref: String,
     },

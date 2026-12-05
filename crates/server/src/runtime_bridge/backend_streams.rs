@@ -214,7 +214,7 @@ impl Stream for AgyModelStreamAdapter {
                         );
                         continue;
                     }
-                    BackendEvent::StateChanged { .. } => continue,
+                    BackendEvent::StateChanged { .. } | BackendEvent::AgyUsage { .. } => continue,
                     BackendEvent::CheckpointCaptured {
                         backend_checkpoint_ref,
                     } => {

@@ -98,6 +98,28 @@ impl SubagentPartialState {
         }
     }
 
+    fn record_agy_usage(&mut self, usage: &TokenUsage, turn_total: bool) -> bool {
+        if turn_total {
+            let all_zero = usage.input_tokens == 0
+                && usage.output_tokens == 0
+                && usage.cache_read_tokens == 0
+                && usage.reasoning_tokens.unwrap_or(0) == 0;
+            // Failed AGY results can carry placeholder zero counters.
+            if all_zero && self.usage.is_some() {
+                return false;
+            }
+            self.usage = Some(usage.clone());
+            self.usage_is_partial = false;
+        } else {
+            if self.usage.is_some() && !self.usage_is_partial {
+                return false;
+            }
+            self.add_usage(usage.clone());
+            self.usage_is_partial = true;
+        }
+        true
+    }
+
     fn finish_step_usage(&mut self) {
         if let Some((usage, partial)) = self.step_usage.take() {
             self.add_usage(usage);
@@ -1372,9 +1394,13 @@ output,
                         if completed_from_work {
                             total_changes += work_changes;
                         }
-                        usage_out = partial_state.lock().expect("partial").usage.clone();
-                        actual_model = partial_state.lock().expect("partial").actual_model.clone();
-                        let streamed_partial = partial_state.lock().expect("partial").current_text.clone();
+                        let streamed_partial = {
+                            let state = partial_state.lock().expect("partial");
+                            usage_out = state.usage.clone();
+                            usage_is_partial = state.usage_is_partial();
+                            actual_model = state.actual_model.clone();
+                            state.current_text.clone()
+                        };
                         let child_finished_at = auth::now_ms();
                         let child_assistant_text = match &outcome {
                             Ok(text) => text.clone(),
@@ -1691,7 +1717,7 @@ output,
                 }
             }
             let mut stream = agy
-                .run_turn(
+                .run_subagent_turn(
                     &child_id,
                     &child_id,
                     &agy_model,
@@ -1750,9 +1776,11 @@ output,
                     BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
                         partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
                     }
-                    BackendEvent::Model(ModelEvent::Usage { usage }) => {
-                        registry.child_cache_usage(&child_id,&usage);
-                        partial_state.lock().expect("partial").add_usage(usage);
+                    BackendEvent::AgyUsage { usage, turn_total } => {
+                        let accepted = partial_state.lock().expect("partial").record_agy_usage(&usage, turn_total);
+                        if accepted {
+                            registry.child_cache_usage(&child_id, &usage);
+                        }
                     }
                     _ => {}
                 }
