@@ -352,6 +352,7 @@ struct ReadPool {
     conns: Mutex<Vec<Connection>>,
     cv: Condvar,
     size: usize,
+    quiet: bool,
 }
 
 struct PooledConnGuard<'a> {
@@ -371,11 +372,19 @@ impl Drop for PooledConnGuard<'_> {
 
 impl ReadPool {
     fn open(db_path: &Path, size: usize) -> Result<Self, StoreError> {
+        Self::open_with_flags(db_path, size, false)
+    }
+
+    fn open_with_flags(db_path: &Path, size: usize, immutable: bool) -> Result<Self, StoreError> {
         let mut conns = Vec::with_capacity(size);
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if immutable {
+            flags |= OpenFlags::SQLITE_OPEN_URI;
+        }
         for _ in 0..size {
             let conn = Connection::open_with_flags(
                 db_path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                flags,
             )?;
             conn.execute_batch(
                 "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;",
@@ -386,6 +395,7 @@ impl ReadPool {
             conns: Mutex::new(conns),
             cv: Condvar::new(),
             size,
+            quiet: immutable,
         })
     }
 
@@ -408,8 +418,10 @@ impl ReadPool {
         let acquired = Instant::now();
         let out = f(conn_guard.conn.as_ref().expect("guard holds conn"));
         drop(conn_guard);
-        if let Some(line) = slow_read_line(acquired - asked, acquired.elapsed(), self.size, at) {
-            report_slow(line);
+        if !self.quiet {
+            if let Some(line) = slow_read_line(acquired - asked, acquired.elapsed(), self.size, at) {
+                report_slow(line);
+            }
         }
         out
     }
@@ -421,6 +433,7 @@ struct StoreInner {
     writer_handle: Mutex<Option<JoinHandle<()>>>,
     shutdown_lock: Mutex<()>,
     read_pool: ReadPool,
+    offline_missing_blobs: AtomicU64,
 }
 
 impl Drop for StoreInner {
@@ -562,8 +575,52 @@ impl Store {
                 writer_handle: Mutex::new(Some(handle)),
                 shutdown_lock: Mutex::new(()),
                 read_pool,
+                offline_missing_blobs: AtomicU64::new(0),
             }),
         })
+    }
+
+    /// Offline replay only: an immutable, checkpointed database copy, with its optional
+    /// blob directory beside it. Never start a writer, migrate, or create WAL sidecars.
+    pub fn open_offline_snapshot(db: &Path) -> Result<Self, StoreError> {
+        let db = if db.is_absolute() { db.to_owned() } else { std::env::current_dir()?.join(db) };
+        let invalid = || StoreError::InvalidArgument("offline replay requires a checkpointed DB copy".into());
+        if !db.is_file() { return Err(invalid()); }
+        let mut wal = db.as_os_str().to_owned();
+        wal.push("-wal");
+        match fs::metadata(PathBuf::from(wal)) {
+            Ok(m) if m.len() != 0 => return Err(invalid()),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let path = db.to_str().ok_or_else(invalid)?;
+        #[cfg(windows)]
+        let path = path.replace('\\', "/");
+        #[cfg(windows)]
+        let path = path.strip_prefix("//?/").unwrap_or(&path);
+        let mut uri = String::from("file:");
+        #[cfg(windows)]
+        if path.as_bytes().get(1) == Some(&b':') {
+            uri.push_str("///");
+        }
+        for byte in path.as_bytes() {
+            if byte.is_ascii_alphanumeric() || b"/:-._~".contains(byte) {
+                uri.push(char::from(*byte));
+            } else {
+                use std::fmt::Write;
+                let _ = write!(uri, "%{byte:02X}");
+            }
+        }
+        uri.push_str("?immutable=1");
+        let root = db.parent().ok_or_else(invalid)?.to_path_buf();
+        Ok(Self { inner: Arc::new(StoreInner {
+            config: StoreConfig::new(root),
+            tx: Mutex::new(None),
+            writer_handle: Mutex::new(None),
+            shutdown_lock: Mutex::new(()),
+            read_pool: ReadPool::open_with_flags(Path::new(&uri), 1, true)?,
+            offline_missing_blobs: AtomicU64::new(0),
+        }) })
     }
 
     pub fn root_dir(&self) -> &Path {
@@ -1007,9 +1064,33 @@ impl Store {
         })
     }
 
+    pub fn offline_missing_blobs(&self) -> u64 {
+        self.inner.offline_missing_blobs.load(Ordering::Relaxed)
+    }
+
     pub fn get_blob(&self, hash: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let root_dir = self.inner.config.root_dir.clone();
-        self.read_with(|conn| get_blob_with_conn(conn, &root_dir, hash))
+        let result = self.read_with(|conn| {
+            if self.inner.read_pool.quiet {
+                // A supplied database must not redirect offline replay to arbitrary local files.
+                if let Some(meta) = get_blob_meta_with_conn(conn, hash)? {
+                    if let Some(rel) = meta.relpath {
+                        let Ok(root) = root_dir.canonicalize() else { return Ok(None) };
+                        let Ok(base) = root_dir.join("blobs").canonicalize() else { return Ok(None) };
+                        let Ok(path) = root_dir.join(rel).canonicalize() else { return Ok(None) };
+                        if !base.starts_with(root) || !path.starts_with(base) || !path.is_file() {
+                            return Ok(None);
+                        }
+                        return Ok(Some(fs::read(path)?));
+                    }
+                }
+            }
+            get_blob_with_conn(conn, &root_dir, hash)
+        });
+        if self.inner.read_pool.quiet && matches!(&result, Ok(None)) {
+            self.inner.offline_missing_blobs.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 
     pub fn get_blob_meta(&self, hash: &str) -> Result<Option<BlobRecord>, StoreError> {
