@@ -1807,3 +1807,169 @@ fn rewind_squash_hard_cap_keeps_notes() {
     assert!(summary.starts_with("已完成微事务 [#3~#5]:"));
     assert!(summary.contains("keep-me"), "notes must survive the hard cap");
 }
+
+#[test]
+fn bridge_tier1_projects_only_current_progress_but_preserves_independent_notes() {
+    let note = |id: &str, kind: &str, status: &str, pinned: bool| LedgerNoteEntry {
+        id: id.into(),
+        task_key: Some("task".into()),
+        kind: kind.into(),
+        status: Some(status.into()),
+        is_pinned: pinned,
+        evidence_seq: None,
+        content: json!({
+            "text": format!("body:{id}"), "status": if status == "active" { "in_progress" } else { status },
+            "next_step": format!("next:{id}"), "evidence": [8]
+        }).to_string(),
+    };
+    let render = |notes: &[LedgerNoteEntry]| {
+        build_skeletal_tower(&SkeletalTowerInput {
+            notes: notes.to_vec(),
+            budget: TowerBudget::default(),
+            core_ledger_summary: String::new(),
+            pinned_items: vec![], hot_files: vec![], chapter_cards: vec![], messages: vec![],
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        }, &HarnessFeatures::default()).tier1_text
+    };
+
+    // Neither the random-looking IDs nor evidence numbers express append order.
+    let mut notes = vec![
+        note("bridge-ledger-z", "progress", "active", false),
+        note("bridge-ledger-a", "progress", "active", false),
+        note("bridge-ledger-m", "progress", "active", false),
+    ];
+    let text = render(&notes);
+    assert_eq!(text.matches("status=active").count(), 1);
+    assert!(text.contains("next:bridge-ledger-m"));
+    assert!(!text.contains("next:bridge-ledger-z") && !text.contains("next:bridge-ledger-a"));
+
+    notes[0].is_pinned = true;
+    notes[0].evidence_seq = Some(90);
+    notes.push(note("bridge-ledger-d", "decision", "active", false));
+    notes.push(note("native-a", "constraint", "active", false));
+    notes.push(note("native-b", "progress", "active", false));
+    let mut other_task = note("bridge-ledger-b", "progress", "active", false);
+    other_task.task_key = Some("other".into());
+    notes.push(other_task);
+    notes.push(note("bridge-ledger-x", "progress", "done", false));
+    let text = render(&notes);
+    assert!(text.contains("task=task status=done"));
+    assert!(text.contains("task=other status=active") && text.contains("next:bridge-ledger-b"));
+    assert!(text.contains("📌 [note:progress task=task status=historical evidence=#90]"));
+    for id in ["bridge-ledger-z", "bridge-ledger-d"] {
+        assert!(text.contains(&format!("body:{id}")));
+        assert!(!text.contains(&format!("next:{id}")));
+    }
+    for id in ["native-a", "native-b"] {
+        assert!(text.contains(&format!("next:{id}")));
+    }
+    assert!(!text.contains("body:bridge-ledger-m"));
+
+    notes.push(note("bridge-ledger-t", "progress", "revoked", false));
+    let text = render(&notes);
+    assert!(!text.contains("status=done") && !text.contains("body:bridge-ledger-m"));
+    notes.push(note("bridge-ledger-r", "progress", "active", false));
+    let text = render(&notes);
+    assert!(text.contains("next:bridge-ledger-r"));
+    assert!(!text.contains("body:bridge-ledger-x"));
+}
+
+#[test]
+fn closed_bridge_task_keeps_unpinned_decision_under_tier1_budget_pressure() {
+    let note = |id: &str, task: &str, kind: &str, status: &str, body: &str| LedgerNoteEntry {
+        id: format!("bridge-ledger-{id}"),
+        task_key: Some(task.into()),
+        kind: kind.into(),
+        status: Some(status.into()),
+        evidence_seq: None,
+        is_pinned: false,
+        content: json!({
+            "text": body,
+            "status": if status == "active" { "in_progress" } else { status },
+        }).to_string(),
+    };
+    let decision = format!("Decision: 保留决策{}", "约".repeat(285));
+    let active_body = "进".repeat(570);
+    let tower = build_skeletal_tower(&SkeletalTowerInput {
+        notes: vec![
+            note("a", "closed", "decision", "active", &decision),
+            note("e", "closed", "progress", "done", "finished"),
+            note("b", "one", "progress", "active", &active_body),
+            note("c", "two", "progress", "active", &active_body),
+            note("d", "three", "progress", "active", &active_body),
+        ],
+        budget: TowerBudget::default(),
+        core_ledger_summary: String::new(),
+        pinned_items: vec![],
+        hot_files: vec![],
+        chapter_cards: vec![],
+        messages: vec![],
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+    }, &HarnessFeatures::default());
+
+    assert!(tower.tier1_text.contains(&decision), "closing a task must not demote its decision out of Tier 1");
+}
+
+#[test]
+fn shorter_historical_decision_does_not_evict_current_bridge_step() {
+    let note = |task: &str, kind: &str, status: &str, body: &str, step: &str, seq| LedgerNoteEntry {
+        id: format!("bridge-ledger-{task}-{kind}"),
+        task_key: Some(task.into()),
+        kind: kind.into(),
+        status: Some(status.into()),
+        evidence_seq: seq,
+        is_pinned: false,
+        content: json!({
+            "text": body, "next_step": step,
+            "status": if status == "active" { "in_progress" } else { status },
+        }).to_string(),
+    };
+    let active_body = "进".repeat(570);
+    let historical_body = format!("Decision: 旧决定{}", "约".repeat(480));
+    let old_step = "旧".repeat(380);
+    let mut input = SkeletalTowerInput {
+        notes: vec![
+            note("closed", "decision", "active", &historical_body, &old_step, Some(20)),
+            note("closed", "progress", "done", "finished", "", Some(40)),
+            note("one", "progress", "active", &active_body, "one", Some(32)),
+            note("two", "progress", "active", &active_body, "two", Some(31)),
+            note("three", "progress", "active", &active_body, "CURRENT_STEP", Some(10)),
+        ],
+        budget: TowerBudget::default(),
+        core_ledger_summary: String::new(),
+        pinned_items: vec![],
+        hot_files: vec![],
+        chapter_cards: vec![],
+        messages: vec![],
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+    };
+    let tower = build_skeletal_tower(&input, &HarnessFeatures::default());
+
+    assert!(tower.tier1_text.contains("CURRENT_STEP"), "a newly affordable historical decision must not evict a current step");
+    assert!(tower.tier1_tokens <= 2_000);
+
+    // Now the same independent decision was admitted by the legacy pass. The three
+    // full progress bodies plus that decision cannot fit; compact one body, not its step.
+    input.notes[0] = note("closed", "decision", "active", &historical_body, "OBSOLETE_STEP", Some(20));
+    let tower = build_skeletal_tower(&input, &HarnessFeatures::default());
+    assert!(tower.tier1_text.contains(&historical_body));
+    assert!(tower.tier1_text.contains("CURRENT_STEP"));
+    assert!(!tower.tier1_text.contains("OBSOLETE_STEP"));
+    assert_eq!(tower.tier1_text.matches("Progress details omitted").count(), 1);
+    assert_eq!(tower.tier1_text.matches(&active_body).count(), 2);
+    assert!(tower.tier1_tokens <= 2_000);
+
+    // With a smaller budget, even an unabridged next step and the carried decision
+    // cannot coexist. Keep what the legacy view admitted, still within the cap.
+    input.notes = vec![
+        note("closed", "decision", "active", &historical_body, "OBSOLETE_STEP", Some(20)),
+        note("closed", "progress", "done", "finished", "", Some(40)),
+        note("three", "progress", "active", &active_body, &format!("CURRENT_STEP{}", "步".repeat(200)), Some(10)),
+    ];
+    input.budget.tier1_tokens = 650;
+    let tower = build_skeletal_tower(&input, &HarnessFeatures::default());
+    assert!(tower.tier1_text.contains(&historical_body));
+    assert!(!tower.tier1_text.contains("CURRENT_STEP"));
+    assert!(tower.tier1_tokens <= 650);
+
+}
