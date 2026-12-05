@@ -6,6 +6,8 @@ param(
     [ValidateRange(1,65535)][int]$Port = 8787,
     [switch]$DryRun,
     [switch]$Rollback,
+    [switch]$Force,
+    [ValidateRange(0,3600)][int]$IdleWaitSeconds = 60,
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
     [string]$ReleaseRoot = 'D:\harness-releases',
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
@@ -199,6 +201,12 @@ function InspectCurrent($State) {
     $start = (Get-Process -Id $proc.ProcessId).StartTime.ToUniversalTime().Ticks
     if ($State) {
         if ($proc.ExecutablePath -ine $State.current.exe) { throw 'Listener does not match deploy state; refusing to stop it' }
+        $dataDir = OptionValue $proc.CommandLine '--data-dir'
+        if (!$dataDir) { $dataDir = Join-Path $env:USERPROFILE '.harness/data' }
+        if (![IO.Path]::IsPathRooted($dataDir) -or
+            [IO.Path]::GetFullPath($dataDir) -ine (Join-Path $HarnessHome 'data')) {
+            throw 'Listener data directory does not match this deployment; refusing to stop it'
+        }
         return [pscustomobject]@{id=$proc.ProcessId; ticks=$start; descriptor=$State.current}
     }
     # Bootstrap the manual deployment only if its explicit/default data paths match this home.
@@ -312,6 +320,51 @@ function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $H
 }
 function CopySnapshot([string]$Destination) {
     Native 'node' @((Join-Path $PSScriptRoot 'deploy-snapshot.mjs'),$HarnessHome,$Destination)
+}
+function Read-DeployBusy([int]$TimeoutMs) {
+    $program = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $program
+    $info.Arguments = "$(QuoteArg (Join-Path $PSScriptRoot 'deploy-busy.mjs')) $(QuoteArg $HarnessHome)"
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $p = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
+        if (!$p.WaitForExit($TimeoutMs)) {
+            $p.Kill()
+            throw 'Busy probe timed out; deployment postponed'
+        }
+        if ($p.ExitCode -ne 0) { throw 'Cannot read live activity from the instance database; deployment postponed' }
+        $counts = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
+        foreach ($key in @('parent_runs','child_runs','background_jobs','pending_inputs')) {
+            $field = $counts.PSObject.Properties[$key]
+            if (!$field -or (($field.Value -isnot [int]) -and ($field.Value -isnot [long])) -or $field.Value -lt 0) {
+                throw 'Invalid busy probe result; deployment postponed'
+            }
+        }
+        return $counts
+    } finally { $p.Dispose() }
+}
+function Wait-DeployIdle($Owner, [int]$Seconds) {
+    if (!$Owner -or $Force) { return }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $budget = [long]$Seconds * 1000
+    do {
+        $probeMs = if ($Seconds -eq 0) { 3000 } else { [int][Math]::Min(3000, [Math]::Max(1, $budget - $clock.ElapsedMilliseconds)) }
+        $counts = Read-DeployBusy $probeMs
+        if ($counts.parent_runs -eq 0 -and $counts.child_runs -eq 0 -and
+            $counts.background_jobs -eq 0 -and $counts.pending_inputs -eq 0) { return }
+        $reason = "parent runs=$($counts.parent_runs), child runs=$($counts.child_runs), background jobs=$($counts.background_jobs), accepted inputs=$($counts.pending_inputs)"
+        $remaining = $budget - $clock.ElapsedMilliseconds
+        if ($remaining -le 0) { throw "Active work ($reason); deployment postponed" }
+        Log "Waiting for idle ($reason)"
+        Start-Sleep -Milliseconds ([int][Math]::Min(1000, $remaining))
+        if ($clock.ElapsedMilliseconds -ge $budget) { throw "Active work ($reason); deployment postponed" }
+    } while ($true)
 }
 function StopOwned($Owner) {
     if (!$Owner) { return }
@@ -454,7 +507,7 @@ try {
         $plannedBackupRoot = ResolveBackupRoot $HarnessHome
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; backup root=$plannedBackupRoot; release root=$ReleaseRoot"
-        Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> online SQLite and file backup -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
+        Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> wait for idle -> online SQLite and file backup -> recheck idle -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
         Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
         if ($Rollback) { Log "Rollback target=$($Target.release)" }
         $plannedExe=if ($Rollback) {$Target.exe} else {Join-Path (Join-Path $ReleaseRoot $Hash.Substring(0,12)) "harness.exe"}
@@ -490,6 +543,8 @@ try {
         if (!(Test-Path -LiteralPath $Previous.exe)) { throw 'Previous executable missing: cannot guarantee rollback' }
         CheckBridge $Previous.working_dir
     }
+    if ($owner -and $Force) { Log "WARNING: -Force skips busy checks; active work may be interrupted" }
+    Wait-DeployIdle $owner $IdleWaitSeconds
     AssertBackupDiskSpace $HarnessHome $BackupRoot
     $Backup = Join-Path $BackupRoot "backup-pre-$Stamp-$($Hash.Substring(0,12))-$RunId"
     Log "Pre-stop backup: $Backup/pre-stop (online SQLite snapshot plus live file copy)"
@@ -508,6 +563,8 @@ try {
         $Backup = $null
         throw
     }
+    # A new run may have started during the backup; do not enter rollback on refusal.
+    Wait-DeployIdle $owner 0
     # Set before stopping: even a stop timeout/failure attempts recovery, but never kills an unknown owner.
     $Stopped = $true
     $switchTimer = [Diagnostics.Stopwatch]::StartNew()
