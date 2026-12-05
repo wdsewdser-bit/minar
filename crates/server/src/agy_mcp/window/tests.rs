@@ -34,6 +34,36 @@ fn fixture() -> (tempfile::TempDir, WindowTurn) {
     (dir, turn)
 }
 
+#[test]
+fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
+    let schema = definitions().into_iter().find(|tool| tool["name"] == "ledger_append").unwrap();
+    let props = &schema["inputSchema"]["properties"];
+    let valid = json!({
+        "task_id": "t", "title": "Work", "status": "in_progress", "text": "progress",
+        "next_step": "verify", "anchors": [{"path": "f", "text": "target"}]
+    });
+    for (property, field, limit) in [
+        ("/task_id", "/task_id", 100),
+        ("/title", "/title", 240),
+        ("/text", "/text", 1800),
+        ("/next_step", "/next_step", 1200),
+        ("/anchors/items/properties/path", "/anchors/0/path", 350),
+        ("/anchors/items/properties/text", "/anchors/0/text", 600),
+    ] {
+        let spec = props.pointer(property).unwrap();
+        assert!(spec["description"].as_str().unwrap().contains(&format!("{limit} UTF-8 bytes")));
+        assert!(spec.get("maxLength").is_none());
+        let mut value = valid.clone();
+        let mut at_limit = "字".repeat(limit / 3) + &"a".repeat(limit % 3);
+        *value.pointer_mut(field).unwrap() = json!(at_limit);
+        serde_json::from_value::<Entry>(value.clone()).unwrap().validate().unwrap();
+        at_limit.push('a');
+        *value.pointer_mut(field).unwrap() = json!(at_limit);
+        let err = serde_json::from_value::<Entry>(value).unwrap().validate().unwrap_err();
+        assert!(err.contains(&format!("{} UTF-8 bytes; maximum is {limit} bytes", limit + 1)));
+    }
+}
+
 #[tokio::test]
 async fn soft_watermarks_are_silent_and_hard_reminder_is_emitted_once() {
     let (_dir, turn) = fixture();
