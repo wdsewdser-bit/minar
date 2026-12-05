@@ -730,9 +730,11 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
         .map(|n| (n, historical(n)))
         .filter(|(n, old)| !*old || n.kind != "progress")
         .collect();
-    active_notes.sort_by(|(a, a_old), (b, b_old)| {
-        note_task_priority(a, *a_old)
-            .cmp(&note_task_priority(b, *b_old))
+    // Historical changes how a retained note is rendered, not its budget priority.
+    // Otherwise a closed task's decision can disappear behind unrelated active tasks.
+    active_notes.sort_by(|(a, _), (b, _)| {
+        note_task_priority(a)
+            .cmp(&note_task_priority(b))
             .then_with(|| b.evidence_seq.cmp(&a.evidence_seq))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.content.cmp(&b.content))
@@ -772,9 +774,9 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
     (text, tokens, pinned_overflow)
 }
 
-fn note_task_priority(n: &LedgerNoteEntry, historical: bool) -> u8 {
+fn note_task_priority(n: &LedgerNoteEntry) -> u8 {
     match n.status.as_deref() {
-        Some("todo" | "active" | "blocked") if !historical => 0,
+        Some("todo" | "active" | "blocked") => 0,
         _ => 1,
     }
 }

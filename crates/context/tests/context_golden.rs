@@ -1873,3 +1873,39 @@ fn bridge_tier1_projects_only_current_progress_but_preserves_independent_notes()
     assert!(text.contains("next:bridge-ledger-r"));
     assert!(!text.contains("body:bridge-ledger-x"));
 }
+
+#[test]
+fn closed_bridge_task_keeps_unpinned_decision_under_tier1_budget_pressure() {
+    let note = |id: &str, task: &str, kind: &str, status: &str, body: &str| LedgerNoteEntry {
+        id: format!("bridge-ledger-{id}"),
+        task_key: Some(task.into()),
+        kind: kind.into(),
+        status: Some(status.into()),
+        evidence_seq: None,
+        is_pinned: false,
+        content: json!({
+            "text": body,
+            "status": if status == "active" { "in_progress" } else { status },
+        }).to_string(),
+    };
+    let decision = format!("Decision: 保留决策{}", "约".repeat(285));
+    let active_body = "进".repeat(570);
+    let tower = build_skeletal_tower(&SkeletalTowerInput {
+        notes: vec![
+            note("a", "closed", "decision", "active", &decision),
+            note("e", "closed", "progress", "done", "finished"),
+            note("b", "one", "progress", "active", &active_body),
+            note("c", "two", "progress", "active", &active_body),
+            note("d", "three", "progress", "active", &active_body),
+        ],
+        budget: TowerBudget::default(),
+        core_ledger_summary: String::new(),
+        pinned_items: vec![],
+        hot_files: vec![],
+        chapter_cards: vec![],
+        messages: vec![],
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+    }, &HarnessFeatures::default());
+
+    assert!(tower.tier1_text.contains(&decision), "closing a task must not demote its decision out of Tier 1");
+}
