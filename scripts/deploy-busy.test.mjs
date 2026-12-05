@@ -36,17 +36,25 @@ function counts(home) {
   return JSON.parse(p.stdout);
 }
 
-test('probe counts active parent/child runs and background subagent jobs from the live WAL', t => {
+test('probe counts active parent/child runs and running jobs from the live WAL', t => {
   const { home, db, path } = fixture(t);
   assert.deepEqual(counts(home), empty);
   db.exec(`
     INSERT INTO run VALUES ('parent','starting'),('parent','gated'),('parent','succeeded'),
       ('child','running'),('child','stopping'),('child','cancelled');
-    INSERT INTO job VALUES ('subagent','running'),('subagent','failed'),('subagent','uncertain'),('exec','running');
+    INSERT INTO job VALUES ('subagent','running'),('subagent','failed'),('subagent','uncertain'),('exec','failed');
   `);
   assert.ok(existsSync(path + '-wal'));
   assert.deepEqual(counts(home), { ...empty, parent_runs: 2, child_runs: 2, background_jobs: 1 });
 });
+
+for (const kind of ['exec', 'run_code']) {
+  test(`a running ${kind} job alone makes the instance busy`, t => {
+    const { home, db } = fixture(t);
+    db.prepare("INSERT INTO job VALUES (?, 'running')").run(kind);
+    assert.deepEqual(counts(home), { ...empty, background_jobs: 1 });
+  });
+}
 
 test('probe counts only accepted user input without a subsequent dispatch, start or terminal event', t => {
   const { home, db } = fixture(t);

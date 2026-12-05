@@ -15,7 +15,7 @@ try {
        WHERE s.parent_session_id IS NULL AND r.state IN ('starting','running','gated','stopping')) AS parent_runs,
       (SELECT count(*) FROM run r JOIN session s ON s.id=r.session_id
        WHERE s.parent_session_id IS NOT NULL AND r.state IN ('starting','running','gated','stopping')) AS child_runs,
-      (SELECT count(*) FROM job j WHERE j.kind='subagent' AND j.state='running') AS background_jobs,
+      (SELECT count(*) FROM job j WHERE j.state='running') AS background_jobs,
       (SELECT count(*) FROM session s CROSS JOIN event e
        WHERE e.stream_id=s.id AND e.type='input.enqueued' AND s.state<>'deleted' AND json_extract(e.payload_json,'$.admission_version')=1
          AND NOT EXISTS (SELECT 1 FROM event d WHERE d.stream_id=e.stream_id AND d.seq>e.seq
