@@ -33,7 +33,7 @@ pub fn compatible_wire_template() -> bool {
         && source.contains("ORDER BY seq DESC LIMIT 8")
 }
 
-fn dedupe_tower(text: &str) -> String {
+fn dedupe_tower(text: &str) -> (String, BTreeSet<usize>) {
     const LONG: usize = 40;
     // 去掉各层不同的行首标记后比较正文 / Compare bodies without the per-tier line markers.
     fn body(line: &str) -> usize {
@@ -46,10 +46,13 @@ fn dedupe_tower(text: &str) -> String {
     let mut seen = std::collections::HashSet::new();
     let mut out: Vec<String> = Vec::new();
     let mut dropped = false;
+    let mut elided = BTreeSet::new();
     for line in text.lines() {
+        let offset = line.as_ptr() as usize - text.as_ptr() as usize;
         let at = body(line);
         let key = line[at..].trim();
         if key.chars().count() >= LONG && !seen.insert(key) {
+            elided.insert(offset);
             if at > 0 {
                 out.push(format!("{}（正文见前文）", &line[..at]));
                 dropped = false;
@@ -62,7 +65,7 @@ fn dedupe_tower(text: &str) -> String {
         dropped = false;
         out.push(line.to_owned());
     }
-    out.join("\n")
+    (out.join("\n"), elided)
 }
 
 
@@ -85,7 +88,7 @@ fn read_recent_actions(store: &Store, session: &str, run: &str, cut: i64) -> Res
     let records = store.read_with(|c| {
         let mut q = c.prepare("SELECT seq,json_extract(payload_json,'$.name'),substr(json_extract(payload_json,'$.input'),1,460),substr(json_extract(payload_json,'$.output'),1,640),json_extract(payload_json,'$.is_error') FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3 AND seq<=?4 ORDER BY seq DESC LIMIT 8")?;
         let rows = q.query_map((session, run, ACTION, cut), |r| Ok(json!({
-            "seq":r.get::<_,u64>(0)?,"name":r.get::<_,Option<String>>(1)?,
+            "seq":r.get::<_,u64>(0)?,"name":r.get::<_,String>(1)?,
             "input":r.get::<_,Option<String>>(2)?,"result":r.get::<_,Option<String>>(3)?,"error":r.get::<_,bool>(4)?
         })))?;
         Ok(rows.collect::<Result<Vec<_>,_>>()?)
@@ -150,20 +153,46 @@ fn cuts(store: &Store) -> Result<Vec<Cut>, StoreError> {
     })
 }
 
-// Bridge records are complete JSON objects after their Tier 1 labels, even if pretty printed.
-fn tower_entries(rendered: &str) -> Vec<Value> {
+// Parse before wire dedup inserts prose markers inside pretty JSON. On a partially
+// elided record, count only fields whose original JSON lines actually survived.
+fn tower_entries(rendered: &str, elided: &BTreeSet<usize>) -> Vec<Value> {
+    let tier = rendered.split("\n\n[L3.2").next().unwrap_or("")
+        .split("\n\n[L3.3").next().unwrap_or("");
     let mut out = Vec::new();
-    let mut tail = rendered;
+    let mut tail = tier;
     while !tail.is_empty() {
         let line = tail.split_once('\n').map_or(tail, |(line, _)| line);
         if line.starts_with("- [note:") || line.starts_with("- 📌 [note:") {
             if let Some(pos) = line.find("] {") {
                 let mut values = serde_json::Deserializer::from_str(&tail[pos+2..]).into_iter::<Value>();
-                if let Some(Ok(value)) = values.next() {
-                    if value["task_id"].is_string() {
+                if let Some(Ok(mut value)) = values.next() {
+                    let consumed = pos + 2 + values.byte_offset();
+                    let offset = tier.len() - tail.len();
+                    if value["task_id"].is_string() && !elided.contains(&offset) {
+                        if elided.range(offset..offset+consumed).next().is_some() {
+                            // Bridge notes use serde_json's canonical pretty string fields.
+                            // Match complete top-level field lines, never nested text or substrings.
+                            let survives = |field: &str, v: &Value| {
+                                let Some(value) = v[field].as_str() else { return false };
+                                let raw = format!("  \"{field}\": {}", json!(value));
+                                tail[..consumed].lines().any(|line| {
+                                    (line == raw || line.strip_suffix(',') == Some(raw.as_str()))
+                                        && !elided.contains(&(line.as_ptr() as usize - tier.as_ptr() as usize))
+                                })
+                            };
+                            if !survives("task_id", &value) {
+                                tail = &tail[consumed..];
+                                continue;
+                            }
+                            for field in ["text", "next_step"] {
+                                if !survives(field, &value) {
+                                    value.as_object_mut().expect("task_id implies object").remove(field);
+                                }
+                            }
+                        }
                         out.push(value);
                     }
-                    tail = &tail[pos+2+values.byte_offset()..];
+                    tail = &tail[consumed..];
                     continue;
                 }
             }
@@ -198,15 +227,27 @@ fn visible_items(
     out
 }
 
-struct Request {
-    text: String,
-    action_run: String,
-    automatic: bool,
+// An accepted user message usually has no message.run_id. The production ingress
+// joins the durable run to its accepted input through run.started.input_ids.
+fn ingress_for_run(store: &Store, session: &str, run: &str, seq: i64) -> Result<Option<Value>, StoreError> {
+    store.read_with(|c| {
+        let mut q = c.prepare("SELECT i.payload_json FROM event r
+            JOIN json_each(r.payload_json, '$.input_ids') a
+            JOIN event i ON i.stream_id=r.stream_id AND i.seq<r.seq AND i.type='input.enqueued'
+                AND json_extract(i.payload_json,'$.input_id')=a.value
+            WHERE r.stream_id=?1 AND r.run_id=?2 AND r.type='run.started' AND r.seq<=?3 LIMIT 2")?;
+        let rows = q.query_map((session, run, seq), |r| r.get::<_,String>(0))?;
+        let payloads = rows.collect::<Result<Vec<_>,_>>()?;
+        Ok(match payloads.as_slice() {
+            [input] => serde_json::from_str(input).ok(),
+            _ => None,
+        })
+    })
 }
 
-fn reconstructed_request(
+fn legacy_request(
     store: &Store, session: &str, run: &str, seq: i64, msgs: &[harness_types::Message],
-) -> Result<Option<Request>, StoreError> {
+) -> Result<Option<String>, StoreError> {
     let linked = store.read_with(|c| {
         let mut q = c.prepare("SELECT id FROM message WHERE session_id=?1 AND run_id=?2 AND finalized_seq<=?3 AND role='user' LIMIT 2")?;
         let rows = q.query_map((session, run, seq), |r| r.get::<_,String>(0))?;
@@ -214,18 +255,69 @@ fn reconstructed_request(
     })?;
     let [id] = linked.as_slice() else { return Ok(None) };
     let Some(msg) = msgs.iter().find(|m| m.id.as_str() == id) else { return Ok(None) };
-    if let Some(wake) = msg.native_items.iter().find(|item| item.kind == "job_notification"
-        && item.payload["kind"] == AUTO_WAKE_KIND)
-    {
-        return Ok(wake.payload["origin_run"].as_str().map(|origin| Request {
-            text: AUTO_WAKE_PROMPT.into(), action_run: origin.into(), automatic: true,
-        }));
+    // A wake needs the durable ingress link to identify which run owned its actions.
+    if msg.native_items.iter().any(|item| item.kind == "job_notification") {
+        return Ok(None);
     }
-    // Do not infer the prompt from a different run or from the newest message in the session.
     Ok(match msg.blocks.as_slice() {
-        [Block::Text { text }] => Some(Request { text: text.clone(), action_run: run.into(), automatic: false }),
+        [Block::Text { text }] => Some(text.clone()),
         _ => None,
     })
+}
+
+fn request_from_ingress(store: &Store, input: &Value) -> Option<usize> {
+    let blocks = input["model_content_ref"]["blake3"].as_str()
+        .and_then(|hash| store.get_blob(hash).ok().flatten())
+        .and_then(|blob| serde_json::from_slice::<Vec<Block>>(&blob).ok());
+    let Some(blocks) = blocks else {
+        // Preview text comes from display blocks; only use it for untransformed,
+        // untruncated ordinary ingress without attachments.
+        return (input["content_deferred"] == false
+            && input["attachments"].as_array().is_some_and(Vec::is_empty))
+            .then(|| input["text"].as_str().map(str::len)).flatten();
+    };
+    let mut parts = blocks.iter().filter_map(|b| match b {
+        Block::Text { text } => Some(text.len()),
+        _ => None,
+    });
+    // Match the production plain_text join, counting UTF-8 bytes without copying.
+    Some(parts.next().map_or(0, |first| first + parts.map(|n| n + 1).sum::<usize>()))
+}
+
+fn request_and_actions(
+    store: &Store, cut: &Cut, run: &str, seq: i64, msgs: Option<&[harness_types::Message]>,
+) -> (Option<usize>, Option<usize>, bool) {
+    let ingress = ingress_for_run(store, &cut.session, run, seq).ok().flatten();
+    let wake = ingress.as_ref().and_then(|i| i.get("notification"))
+        .filter(|n| n["kind"] == AUTO_WAKE_KIND);
+    let read_actions = |run| read_recent_actions(store, &cut.session, run, seq).ok();
+    let size = |actions: Value| actions.to_string().len();
+    if let Some(wake) = wake {
+        // prepare_auto is only used for the first handoff in a wake run. Later
+        // in-turn handoffs use the wake run's own actions, not the previous run's.
+        let later = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM event
+            WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_handoff' AND seq<=?3)",
+            (&cut.session,run,seq), |r| r.get::<_, bool>(0))?)).ok();
+        let actions = match later {
+            Some(true) => read_actions(run),
+            Some(false) => wake["origin_run"].as_str().filter(|s| !s.is_empty()).and_then(read_actions),
+            None => None,
+        };
+        return (Some(AUTO_WAKE_PROMPT.len()), actions.map(size), later == Some(false));
+    }
+    let legacy = if ingress.is_none() {
+        msgs.and_then(|m| legacy_request(store, &cut.session, run, seq, m).ok().flatten())
+    } else {
+        None
+    };
+    let request = ingress.as_ref().and_then(|i| request_from_ingress(store, i))
+        .or_else(|| legacy.as_ref().map(String::len));
+    // Positive same-run actions are usable even when the request is unavailable.
+    // Without ingress or a known ordinary legacy message, don't call an empty list
+    // proof of no actions: an old automatic wake could have used the origin run.
+    let actions = read_actions(run).filter(|v| ingress.is_some() || legacy.is_some()
+        || v.as_array().is_some_and(|a| !a.is_empty())).map(size);
+    (request, actions, false)
 }
 
 fn sample(store: &Store, cut: Cut, key: &Digest, effective_window: u64) -> Sample {
@@ -252,6 +344,18 @@ fn sample(store: &Store, cut: Cut, key: &Digest, effective_window: u64) -> Sampl
     let before_missing = store.offline_missing_blobs();
     let session = SessionId::new(cut.session.clone());
     let state = reconstruct_session_context_up_to(store, &session, Some(seq as u64), None);
+    let tower_complete = store.offline_missing_blobs() == before_missing;
+    if let Some(run) = &cut.run {
+        let msgs = state.as_ref().ok()
+            .filter(|s| s.last_seq == seq as u64 && tower_complete)
+            .map(|s| s.window_messages.as_slice());
+        let (request, actions, automatic) = request_and_actions(store, &cut, run, seq, msgs);
+        sizes[0] = request;
+        sizes[4] = actions;
+        if automatic {
+            out.sections.insert("resume_history".into(), Some(0));
+        }
+    }
     let features = store.read_with(|c| {
         let (_, events) = list_context_events_up_to(c, &cut.session, EventBounds { through_seq: Some(seq as u64), ..Default::default() })?;
         Ok(events.iter().rev().find_map(|e| {
@@ -264,17 +368,7 @@ fn sample(store: &Store, cut: Cut, key: &Digest, effective_window: u64) -> Sampl
         }))
     }).ok().flatten();
     if let (Ok(state), Some(features)) = (state, features) {
-        if state.last_seq == seq as u64 && store.offline_missing_blobs() == before_missing {
-            if let Some(run) = &cut.run {
-                if let Some(request) = reconstructed_request(store, &cut.session, run, seq, &state.window_messages).ok().flatten() {
-                    sizes[0] = Some(request.text.len());
-                    sizes[4] = read_recent_actions(store, &cut.session, &request.action_run, seq)
-                        .ok().map(|v| v.to_string().len());
-                    if request.automatic {
-                        out.sections.insert("resume_history".into(), Some(0));
-                    }
-                }
-            }
+        if state.last_seq == seq as u64 && tower_complete {
             let mut original = BTreeMap::new();
             let mut heads = BTreeMap::new();
             for note in &state.tower_state.notes {
@@ -300,11 +394,9 @@ fn sample(store: &Store, cut: Cut, key: &Digest, effective_window: u64) -> Sampl
                 .with_limits(ContextLimits { limit_tokens: effective_window, ..Default::default() });
             let mut engine = TowerEngine::from_snapshot(config, state.tower_state);
             let tower = engine.execute_handoff(&features, &state.window_messages, HandoffReason::UrgeThreshold).tower;
-            let rendered = dedupe_tower(&tower.rendered_text);
+            let (rendered, elided) = dedupe_tower(&tower.rendered_text);
             sizes[1] = Some(rendered.len());
-            let tier_rendered = rendered.split("\n\n[L3.2").next().unwrap_or("")
-                .split("\n\n[L3.3").next().unwrap_or("");
-            let tier = tower_entries(tier_rendered);
+            let tier = tower_entries(&tower.rendered_text, &elided);
             let tier_bodies: BTreeSet<_> = tier.iter().filter_map(body_pair).collect();
             let dup: BTreeSet<_> = entries.iter().filter_map(body_pair).filter(|p| tier_bodies.contains(p)).collect();
             out.duplicate_ledger_bodies = Some(dup.len());
@@ -404,6 +496,35 @@ pub fn report(baseline: &[Sample], candidate: Option<&[Sample]>, window: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tier1_counts_surviving_fields_inside_partially_elided_json() {
+        let title = "Shared metadata long enough for the production wire deduper";
+        let text = "Shared body long enough for the production wire deduper";
+        let step = "Shared step long enough for the production wire deduper";
+        let record = |task, text, step| serde_json::to_string_pretty(&json!({
+            "task_id":task, "title":title, "text":text, "next_step":step
+        })).unwrap();
+        let tower = format!("[L3.1]
+- [note:progress task=a] {}
+- 📌 [note:progress task=b] {}
+- [note:progress task=c] {}
+
+[L3.2]
+- [note:progress task=d] {}",
+            record("a", text, step), record("b", "独立正文", "keep me"),
+            record("c", text, step), record("d", "not tier one", "excluded"));
+        let (wire, elided) = dedupe_tower(&tower);
+        assert!(wire.contains("（重复内容见前文）"));
+        let visible = tower_entries(&tower, &elided);
+        let bodies: BTreeSet<_> = visible.iter().filter_map(body_pair).collect();
+        assert!(bodies.contains(&("a", text)));
+        assert!(bodies.contains(&("b", "独立正文")));
+        assert!(!bodies.contains(&("c", text)), "do not resurrect an elided body or associate it with a different task");
+        assert_eq!(visible[1]["next_step"], "keep me");
+        assert!(visible[2]["next_step"].is_null());
+        assert_eq!(visible.len(), 3);
+    }
 
     #[test]
     fn comparison_counts_losses_gains_and_unknowns_without_exporting_fingerprints() {
