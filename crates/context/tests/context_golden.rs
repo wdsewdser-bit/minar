@@ -1807,3 +1807,69 @@ fn rewind_squash_hard_cap_keeps_notes() {
     assert!(summary.starts_with("已完成微事务 [#3~#5]:"));
     assert!(summary.contains("keep-me"), "notes must survive the hard cap");
 }
+
+#[test]
+fn bridge_tier1_projects_only_current_progress_but_preserves_independent_notes() {
+    let note = |id: &str, kind: &str, status: &str, pinned: bool| LedgerNoteEntry {
+        id: id.into(),
+        task_key: Some("task".into()),
+        kind: kind.into(),
+        status: Some(status.into()),
+        is_pinned: pinned,
+        evidence_seq: None,
+        content: json!({
+            "text": format!("body:{id}"), "status": if status == "active" { "in_progress" } else { status },
+            "next_step": format!("next:{id}"), "evidence": [8]
+        }).to_string(),
+    };
+    let render = |notes: &[LedgerNoteEntry]| {
+        build_skeletal_tower(&SkeletalTowerInput {
+            notes: notes.to_vec(),
+            budget: TowerBudget::default(),
+            core_ledger_summary: String::new(),
+            pinned_items: vec![], hot_files: vec![], chapter_cards: vec![], messages: vec![],
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        }, &HarnessFeatures::default()).tier1_text
+    };
+
+    // Neither the random-looking IDs nor evidence numbers express append order.
+    let mut notes = vec![
+        note("bridge-ledger-z", "progress", "active", false),
+        note("bridge-ledger-a", "progress", "active", false),
+        note("bridge-ledger-m", "progress", "active", false),
+    ];
+    let text = render(&notes);
+    assert_eq!(text.matches("status=active").count(), 1);
+    assert!(text.contains("next:bridge-ledger-m"));
+    assert!(!text.contains("next:bridge-ledger-z") && !text.contains("next:bridge-ledger-a"));
+
+    notes[0].is_pinned = true;
+    notes[0].evidence_seq = Some(90);
+    notes.push(note("bridge-ledger-d", "decision", "active", false));
+    notes.push(note("native-a", "constraint", "active", false));
+    notes.push(note("native-b", "progress", "active", false));
+    let mut other_task = note("bridge-ledger-b", "progress", "active", false);
+    other_task.task_key = Some("other".into());
+    notes.push(other_task);
+    notes.push(note("bridge-ledger-x", "progress", "done", false));
+    let text = render(&notes);
+    assert!(text.contains("task=task status=done"));
+    assert!(text.contains("task=other status=active") && text.contains("next:bridge-ledger-b"));
+    assert!(text.contains("📌 [note:progress task=task status=historical evidence=#90]"));
+    for id in ["bridge-ledger-z", "bridge-ledger-d"] {
+        assert!(text.contains(&format!("body:{id}")));
+        assert!(!text.contains(&format!("next:{id}")));
+    }
+    for id in ["native-a", "native-b"] {
+        assert!(text.contains(&format!("next:{id}")));
+    }
+    assert!(!text.contains("body:bridge-ledger-m"));
+
+    notes.push(note("bridge-ledger-t", "progress", "revoked", false));
+    let text = render(&notes);
+    assert!(!text.contains("status=done") && !text.contains("body:bridge-ledger-m"));
+    notes.push(note("bridge-ledger-r", "progress", "active", false));
+    let text = render(&notes);
+    assert!(text.contains("next:bridge-ledger-r"));
+    assert!(!text.contains("body:bridge-ledger-x"));
+}

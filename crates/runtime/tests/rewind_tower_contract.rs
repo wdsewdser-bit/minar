@@ -3694,3 +3694,49 @@ async fn tool_exec_result_hot_files_persist_to_workset_preserve_pin_and_replay_o
     assert_eq!(reconstructed.tower_state.hot_files, online.tower_state.hot_files);
 }
 
+
+#[tokio::test]
+async fn bridge_task_append_order_survives_sealed_checkpoint_and_replayed_tail() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("bridge-order");
+    let wid = WorkspaceId::new("bridge-order-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let config = || test_context_config(200_000, ContextLimits::default());
+    let actor = SessionActorHandle::spawn(
+        SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_store(store.clone()).with_workspace(wid, root).with_context_config(config()),
+        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![])),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    ).unwrap();
+
+    let note = |step: &str| LedgerNoteEntry {
+        id: format!("bridge-ledger-{step}"), kind: "progress".into(),
+        task_key: Some("task".into()), status: Some("active".into()), evidence_seq: None,
+        content: json!({"text":"Progress", "status":"in_progress", "next_step":step}).to_string(),
+        is_pinned: false,
+    };
+    let (first, second, third) = (note("step-z"), note("step-a"), note("step-m"));
+    actor.record_note(first.clone()).await.unwrap();
+    actor.record_note(second.clone()).await.unwrap();
+    actor.submit_turn(TurnRequest::new("seal checkpoint")).await.unwrap();
+    let sealed = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    assert!(sealed.active_checkpoint_id.is_some());
+    assert_eq!(sealed.tower_state.notes, [first.clone(), second.clone()]);
+
+    actor.record_note(third.clone()).await.unwrap();
+    let live = actor.context_snapshot().await.unwrap().tower_state;
+    actor.shutdown().await.unwrap();
+    let replayed = reconstruct_session_context_from_events(&store, &sid).unwrap().tower_state;
+    assert_eq!(replayed.notes, [first, second, third]);
+    assert_eq!(live.notes, replayed.notes);
+
+    let render = |state| TowerEngine::from_snapshot(config(), state)
+        .rebuild_sealed_layer3(&HarnessFeatures::default(), &[]).tier1_text;
+    let before = render(sealed.tower_state);
+    assert!(before.contains("step-a") && !before.contains("step-z"));
+    let after = render(replayed);
+    assert!(after.contains("step-m") && !after.contains("step-a") && !after.contains("step-z"));
+    assert_eq!(after, render(live));
+}

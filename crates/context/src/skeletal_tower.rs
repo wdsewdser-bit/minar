@@ -5,6 +5,7 @@ use harness_types::events::{Block, Message, NoteTag, Role};
 use harness_types::features::{ContextLimits, HarnessFeatures};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 use crate::{
     count_token_chars, estimate_tokens, normalize_message, normalize_newlines,
@@ -636,6 +637,21 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
         tracker.push(line);
     }
 
+    // Bridge appends have distinct IDs, and notes retain append order across checkpoints and replay.
+    // Choose the head before filtering pins or revoked entries (a tombstone still closes its task).
+    fn bridge_task(n: &LedgerNoteEntry) -> Option<&str> {
+        n.task_key.as_deref().filter(|_| n.id.starts_with("bridge-ledger-"))
+    }
+    let mut heads = HashMap::new();
+    for n in &input.notes {
+        if let Some(task) = bridge_task(n) {
+            heads.insert(task, n.id.as_str());
+        }
+    }
+    let historical = |n: &LedgerNoteEntry| {
+        bridge_task(n).and_then(|task| heads.get(task)).is_some_and(|&id| id != n.id)
+    };
+
     let mut pinned_notes: Vec<&LedgerNoteEntry> =
         input.notes.iter().filter(|n| n.is_pinned).collect();
     pinned_notes.sort_by(|a, b| {
@@ -645,7 +661,7 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
             .then_with(|| a.content.cmp(&b.content))
     });
     for n in pinned_notes {
-        tracker.push(format_note_line(n));
+        tracker.push(format_note_line(n, historical(n)));
     }
 
     let mut pinned_files: Vec<&HotFileEntry> =
@@ -707,20 +723,22 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
 
     // 3. 非 Pin 笔记：未闭合任务（todo/active/blocked）绝对优先，其后按 evidence_seq 降序（最新优先）填充
     // 3. Non-pinned notes: unclosed tasks (todo/active/blocked) first, then descending by evidence_seq.
-    let mut active_notes: Vec<&LedgerNoteEntry> = input
+    let mut active_notes: Vec<_> = input
         .notes
         .iter()
         .filter(|n| !n.is_pinned && n.status.as_deref() != Some("revoked"))
+        .map(|n| (n, historical(n)))
+        .filter(|(n, old)| !*old || n.kind != "progress")
         .collect();
-    active_notes.sort_by(|a, b| {
-        note_task_priority(a)
-            .cmp(&note_task_priority(b))
+    active_notes.sort_by(|(a, a_old), (b, b_old)| {
+        note_task_priority(a, *a_old)
+            .cmp(&note_task_priority(b, *b_old))
             .then_with(|| b.evidence_seq.cmp(&a.evidence_seq))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.content.cmp(&b.content))
     });
-    for n in active_notes {
-        let line = format_note_line(n);
+    for (n, old) in active_notes {
+        let line = format_note_line(n, old);
         if tracker.tokens_if_push(&line) <= input.budget.tier1_tokens {
             tracker.push(line);
         }
@@ -754,9 +772,9 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
     (text, tokens, pinned_overflow)
 }
 
-fn note_task_priority(n: &LedgerNoteEntry) -> u8 {
+fn note_task_priority(n: &LedgerNoteEntry, historical: bool) -> u8 {
     match n.status.as_deref() {
-        Some("todo" | "active" | "blocked") => 0,
+        Some("todo" | "active" | "blocked") if !historical => 0,
         _ => 1,
     }
 }
@@ -811,22 +829,30 @@ pub fn note_display_kind(kind: &str) -> &str {
     }
 }
 
-fn format_note_line(n: &LedgerNoteEntry) -> String {
+fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
     let pin_prefix = if n.is_pinned { "📌 " } else { "" };
     let task = n
         .task_key
         .as_deref()
         .map(|t| format!(" task={}", normalize_newlines(t)))
         .unwrap_or_default();
-    let status = n
-        .status
-        .as_deref()
+    let status = (if historical { Some("historical") } else { n.status.as_deref() })
         .map(|s| format!(" status={}", normalize_newlines(s)))
         .unwrap_or_default();
     let ev = n
         .evidence_seq
         .map(|e| format!(" evidence=#{}", e))
         .unwrap_or_default();
+    // Keep the pinned/decision content, evidence and anchors, not its obsolete execution fields.
+    // Work on a rendering copy only: ledger reads and checkpoint bytes retain the original entry.
+    let mut content = normalize_newlines(&n.content);
+    if historical {
+        if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&n.content) {
+            entry.remove("status");
+            entry.remove("next_step");
+            content = serde_json::Value::Object(entry).to_string();
+        }
+    }
     format!(
         "- {}[note:{}{}{}{}] {}",
         pin_prefix,
@@ -834,7 +860,7 @@ fn format_note_line(n: &LedgerNoteEntry) -> String {
         task,
         status,
         ev,
-        normalize_newlines(&n.content)
+        content
     )
 }
 
