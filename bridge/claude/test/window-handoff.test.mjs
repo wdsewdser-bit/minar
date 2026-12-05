@@ -112,15 +112,23 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 });
 
 
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected } = {}) {
+const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, withImage = false, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
   const endpoint = http.createServer(async (req, res) => {
-    let raw = ''; for await (const chunk of req) raw += chunk;
-    const args = JSON.parse(raw);
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const raw = Buffer.concat(chunks);
+    const args = JSON.parse(raw.toString('utf8'));
     assert.equal(req.headers['x-harness-window-nonce'], 'private');
     ops.push(args);
+    if (args.op === 'commit' && raw.length > commitBodyLimit) {
+      res.writeHead(413, { 'Content-Type': 'text/plain' });
+      res.end('Failed to buffer the request body: length limit exceeded');
+      return;
+    }
     if (rejectCommit && args.op === 'commit') {
       res.writeHead(409, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'stale candidate' }));
@@ -138,10 +146,16 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
   });
   await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
   const bridge = new ClaudeBridgeSession({ selfCheckFn, batchTranscriptTimeoutMs: 1, emitEvent: e => events.push(e),
-    transcriptResolver: resumeInputTokens === undefined ? undefined : () => assert.fail('host usage must bypass transcript resolution'), sdkQuery: ({ options }) => (async function* () {
+    transcriptResolver: resumeInputTokens === undefined ? undefined : () => assert.fail('host usage must bypass transcript resolution'), sdkQuery: ({ options, prompt }) => (async function* () {
     const idx = calls.push(options);
     const fresh = resumed ? idx === 1 : automatic || idx === 2 || idx === 4;
     const id = fresh ? 'new-native' : 'old-native';
+    if (fresh && withImage) {
+      const { value } = await prompt[Symbol.asyncIterator]().next();
+      assert.deepEqual(value.message.content, [
+        {type:'text',text:ops.find(op => op.op === 'prepare_auto') ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed'}, pixel,
+      ]);
+    }
     if (failCandidate && (automatic || idx === (resumed ? 1 : 2))) throw Error('candidate startup failed');
     yield { type: 'system', subtype: 'init', session_id: id };
     const requestUsage = idx === 3 && retryHard ? { ...usage, input_tokens: limit } : usage;
@@ -179,7 +193,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
   }
   try {
     await bridge.initialize({ model: 'claude-haiku-5-5', cwd: config, ...(automatic || resumed ? { session_id: 'old-native' } : {}) });
-    const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: 'Initial request', system_prompt: 'Prefix bytes\n\n固定', poll_quota: false,
+    const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: withImage ? [{ type:'text', text:'Initial request' }, pixel] : 'Initial request', system_prompt: systemPrompt, poll_quota: false,
       mcp_servers: server('base'), ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
         endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumed, resume_input_tokens: resumeInputTokens,
       } } : {}) });
@@ -375,3 +389,37 @@ test('CLI fallback records degradation without switching or updating the CLI cat
   }
 });
 
+
+test('candidate commit carries only UTF-8 text size and number of original images', async () => {
+  const { ops } = await exercise({ automatic: true, withImage: true });
+  const metric = ops.find(op => op.op === 'commit').first_sdk_request;
+  assert.deepEqual(metric, {
+    text_utf8_bytes: Buffer.byteLength('已换窗。只做账本中的 next_step，不要重做已完成的工作。'),
+    image_count: 1,
+  });
+});
+
+test('commit keeps optional metrics at 2 MiB and drops only metrics one byte over', async () => {
+  const cap = 2 * 1024 * 1024;
+  const first_sdk_request = {
+    text_utf8_bytes: Buffer.byteLength('已换窗。只做账本中的 next_step，不要重做已完成的工作。'),
+    image_count: 0,
+  };
+  const wire = system_prompt => ({
+    op: 'commit', native: 'new-native', token: 'proposal-1', system_prompt, first_sdk_request,
+  });
+  const bytes = body => Buffer.byteLength(JSON.stringify(body), 'utf8');
+  // Multi-byte and escaping characters make JS string length differ from wire bytes.
+  const prefix = '中💡\"\n';
+  const atLimit = prefix + 'x'.repeat(cap - bytes(wire(prefix)));
+  for (const over of [0, 1]) {
+    const systemPrompt = atLimit + 'x'.repeat(over);
+    assert.equal(bytes(wire(systemPrompt)), cap + over);
+    const { ops } = await exercise({ automatic: true, systemPrompt, commitBodyLimit: cap });
+    const commits = ops.filter(op => op.op === 'commit');
+    assert.equal(commits.length, 1);
+    const expected = wire(systemPrompt);
+    if (over) delete expected.first_sdk_request;
+    assert.deepEqual(commits[0], expected);
+  }
+});

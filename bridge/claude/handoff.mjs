@@ -4,13 +4,22 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+// Match axum's default Json request-body limit on the /mcp/window route.
+const WINDOW_JSON_LIMIT = 2 * 1024 * 1024;
+
 export function windowClient(config, mcp) {
   const token = mcp?.harness?.env?.HARNESS_MCP_TOKEN;
   if (!config?.nonce || !token || !config.endpoint || !config.catalog_id) return null;
   const call = async (op, args = {}) => {
+    let body = JSON.stringify({ op, ...args });
+    // Telemetry must not turn an otherwise valid activation into a 413.
+    if (op === 'commit' && args.first_sdk_request !== undefined && Buffer.byteLength(body, 'utf8') > WINDOW_JSON_LIMIT) {
+      const { first_sdk_request: _metrics, ...legacy } = args;
+      body = JSON.stringify({ op, ...legacy });
+    }
     const res = await fetch(config.endpoint, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-harness-mcp-token': token,
-        'x-harness-window-nonce': config.nonce }, body: JSON.stringify({ op, ...args }),
+        'x-harness-window-nonce': config.nonce }, body,
       // A commit may be durable even if its reply is lost. The caller retries it idempotently.
       signal: AbortSignal.timeout(op === 'commit' ? 30_000 : 12_000),
     });
