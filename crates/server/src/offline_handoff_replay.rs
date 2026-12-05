@@ -1,4 +1,8 @@
 //! Offline Claude bridge prepare-prompt replay. Never opens a writable Store or launches a model.
+#[path = "offline_handoff_replay/capture.rs"]
+mod capture;
+pub use capture::captured_report;
+
 use harness_context::HandoffReason;
 use harness_runtime::{ContextAssemblyConfig, TowerEngine, rewind::reconstruct_session_context_up_to};
 use harness_store::{Store, StoreError, part_compaction::EventBounds, queries::list_context_events_up_to};
@@ -100,15 +104,56 @@ type Digest = [u8; 32];
 type Items = BTreeMap<&'static str, BTreeSet<Digest>>;
 type WireItems = BTreeMap<String, BTreeSet<Digest>>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+enum SessionKind { Main, Child, Unknown }
+
+const SESSION_KINDS: [(SessionKind, &str); 3] = [
+    (SessionKind::Main, "main"), (SessionKind::Child, "child"), (SessionKind::Unknown, "unknown_session"),
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+enum FeatureSource { #[default] Unavailable, History, ChildFallback }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Confidence { HistoricalConfig, CheckpointMatchedFallback, Low, Unavailable }
+
+const CONFIDENCE_GROUPS: [(Confidence, &str); 4] = [
+    (Confidence::HistoricalConfig, "historical_config"),
+    (Confidence::CheckpointMatchedFallback, "checkpoint_matched_current_child_config"),
+    (Confidence::Low, "low_confidence"),
+    (Confidence::Unavailable, "config_unavailable"),
+];
+
 #[derive(Serialize, Deserialize)]
 pub struct Sample {
     cut: Digest,
+    kind: SessionKind,
+    feature_source: FeatureSource,
+    later_feature_change: bool,
+    later_child_redispatch: bool,
     sections: BTreeMap<String, Option<usize>>,
     tower_matches_checkpoint: Option<bool>,
     duplicate_ledger_body_bytes: Option<usize>,
     duplicate_ledger_bodies: Option<usize>,
     tier1: Option<WireItems>,
     packet: Option<WireItems>,
+}
+
+impl Sample {
+    fn confidence(&self) -> Confidence {
+        if self.feature_source == FeatureSource::Unavailable {
+            Confidence::Unavailable
+        } else if self.later_feature_change || self.tower_matches_checkpoint == Some(false)
+            || (self.feature_source == FeatureSource::ChildFallback
+                && (self.tower_matches_checkpoint != Some(true) || self.later_child_redispatch))
+        {
+            Confidence::Low
+        } else if self.feature_source == FeatureSource::ChildFallback {
+            Confidence::CheckpointMatchedFallback
+        } else {
+            Confidence::HistoricalConfig
+        }
+    }
 }
 
 struct Cut {
@@ -118,6 +163,10 @@ struct Cut {
     seq: Option<i64>,
     forced: bool,
     spec_hash: Option<String>,
+    parent: Option<String>,
+    kind: SessionKind,
+    switch_gseq: i64,
+    native: Option<String>,
 }
 
 fn digest(key: &Digest, domain: &str, task: &str, text: &str) -> Digest {
@@ -137,18 +186,25 @@ fn cuts(store: &Store) -> Result<Vec<Cut>, StoreError> {
                          WHEN ch.type='chapter.sealed' AND ch.at_ms=a.at_ms THEN a.seq-2
                          ELSE a.seq-1 END,
                     COALESCE(json_extract(e.payload_json,'$.reason')='force',1),
-                    json_extract(a.payload_json,'$.context_spec_ref.blake3')
+                    json_extract(a.payload_json,'$.context_spec_ref.blake3'), s.parent_session_id,
+                    s.id IS NOT NULL, e.gseq, json_extract(e.payload_json,'$.new_native_session')
              FROM event e
+             LEFT JOIN session s ON s.id=e.stream_id
              LEFT JOIN event a ON a.stream_id=e.stream_id AND a.seq=e.seq-1
                 AND a.type='context.activated' AND a.run_id IS e.run_id
                 AND json_extract(a.payload_json,'$.epoch_id')=json_extract(e.payload_json,'$.epoch_id')
              LEFT JOIN event ch ON ch.stream_id=a.stream_id AND ch.seq=a.seq-1
              WHERE e.type='context.bridge_handoff' ORDER BY e.gseq",
         )?;
-        let rows = q.query_map([], |r| Ok(Cut {
-            event_id: r.get(0)?, session: r.get(1)?, run: r.get(2)?, seq: r.get(3)?,
-            forced: r.get(4)?, spec_hash: r.get(5)?,
-        }))?;
+        let rows = q.query_map([], |r| {
+            let parent: Option<String> = r.get(6)?;
+            let kind = if parent.is_some() { SessionKind::Child }
+                else if r.get::<_, bool>(7)? { SessionKind::Main } else { SessionKind::Unknown };
+            Ok(Cut {
+                event_id: r.get(0)?, session: r.get(1)?, run: r.get(2)?, seq: r.get(3)?,
+                forced: r.get(4)?, spec_hash: r.get(5)?, parent, kind, switch_gseq: r.get(8)?, native: r.get(9)?,
+            })
+        })?;
         Ok(rows.collect::<Result<_,_>>()?)
     })
 }
@@ -320,9 +376,50 @@ fn request_and_actions(
     (request, actions, false)
 }
 
+struct ReplayFeatures {
+    features: HarnessFeatures,
+    source: FeatureSource,
+    later_feature_change: bool,
+    later_child_redispatch: bool,
+}
+
+fn replay_features(store: &Store, cut: &Cut, seq: i64) -> Result<Option<ReplayFeatures>, StoreError> {
+    store.read_with(|c| {
+        let (_, events) = list_context_events_up_to(c, &cut.session, EventBounds { through_seq: Some(seq as u64), ..Default::default() })?;
+        let historical = events.iter().rev().find_map(|e| {
+            let f = match e.event_type.as_str() {
+                "session.created" => &e.payload_json["features"],
+                "session.changed" => &e.payload_json["patch"]["features"],
+                _ => return None,
+            };
+            serde_json::from_value::<HarnessFeatures>(f.clone()).ok()
+        });
+        let later_feature_change = c.query_row("SELECT EXISTS(SELECT 1 FROM event
+            WHERE stream_id=?1 AND seq>?2 AND type='session.changed'
+                AND json_type(payload_json,'$.patch.features') IS NOT NULL)",
+            (&cut.session,seq), |r| r.get::<_, bool>(0))?;
+        if let Some(features) = historical {
+            return Ok(Some(ReplayFeatures { features, source: FeatureSource::History, later_feature_change, later_child_redispatch: false }));
+        }
+        if cut.kind != SessionKind::Child { return Ok(None); }
+        let raw = c.query_row("SELECT features_json FROM session WHERE id=?1 AND parent_session_id IS NOT NULL",
+            [&cut.session], |r| r.get::<_, String>(0))?;
+        let Ok(features) = serde_json::from_str(&raw) else { return Ok(None) };
+        // touch_resumed_child_session overwrites features_json without a child configuration
+        // event. The parent-side dispatch records the possible rewrite, not the old value.
+        let later_child_redispatch = c.query_row("SELECT EXISTS(SELECT 1 FROM event
+            WHERE stream_id=?1 AND gseq>?2 AND type='subagent.started'
+                AND json_extract(payload_json,'$.child_id')=?3 AND json_extract(payload_json,'$.resumed')=1)",
+            (cut.parent.as_deref(),cut.switch_gseq,&cut.session), |r| r.get::<_, bool>(0))?;
+        Ok(Some(ReplayFeatures { features, source: FeatureSource::ChildFallback, later_feature_change, later_child_redispatch }))
+    })
+}
+
 fn sample(store: &Store, cut: Cut, key: &Digest, effective_window: u64) -> Sample {
     let mut out = Sample {
         cut: digest(key, "cut", "", &cut.event_id),
+        kind: cut.kind,
+        feature_source: FeatureSource::Unavailable, later_feature_change: false, later_child_redispatch: false,
         sections: HANDOFF_SECTIONS.iter().map(|(k,_)| (k.to_string(), None)).collect(),
         tower_matches_checkpoint: None,
         duplicate_ledger_body_bytes: None, duplicate_ledger_bodies: None,
@@ -356,18 +453,14 @@ fn sample(store: &Store, cut: Cut, key: &Digest, effective_window: u64) -> Sampl
             out.sections.insert("resume_history".into(), Some(0));
         }
     }
-    let features = store.read_with(|c| {
-        let (_, events) = list_context_events_up_to(c, &cut.session, EventBounds { through_seq: Some(seq as u64), ..Default::default() })?;
-        Ok(events.iter().rev().find_map(|e| {
-            let f = match e.event_type.as_str() {
-                "session.created" => &e.payload_json["features"],
-                "session.changed" => &e.payload_json["patch"]["features"],
-                _ => return None,
-            };
-            serde_json::from_value::<HarnessFeatures>(f.clone()).ok()
-        }))
-    }).ok().flatten();
-    if let (Ok(state), Some(features)) = (state, features) {
+    let features = replay_features(store, &cut, seq).ok().flatten();
+    if let Some(config) = &features {
+        out.feature_source = config.source;
+        out.later_feature_change = config.later_feature_change;
+        out.later_child_redispatch = config.later_child_redispatch;
+    }
+    if let (Ok(state), Some(config_features)) = (state, features) {
+        let features = config_features.features;
         if state.last_seq == seq as u64 && tower_complete {
             let mut original = BTreeMap::new();
             let mut heads = BTreeMap::new();
@@ -442,7 +535,7 @@ fn percentiles<T: Ord + Copy + Serialize>(values: impl IntoIterator<Item = Optio
     json!({"samples": set.len(), "unknown": cuts - set.len(), "p50": percentile(50), "p95": percentile(95)})
 }
 
-fn describe(samples: &[Sample]) -> Value {
+fn describe(samples: &[&Sample]) -> Value {
     let names = HANDOFF_SECTIONS.iter().map(|(k,_)| *k).chain(["intro","reconstructed_packet"]);
     let sections: BTreeMap<_,_> = names.map(|name| (name, percentiles(samples.iter().map(|s| s.sections.get(name).copied().flatten()), samples.len()))).collect();
     json!({
@@ -455,42 +548,76 @@ fn describe(samples: &[Sample]) -> Value {
     })
 }
 
-pub fn report(baseline: &[Sample], candidate: Option<&[Sample]>, window: u64) -> Value {
-    let comparison = candidate.map(|candidate| {
-        let b: BTreeMap<_,_> = candidate.iter().map(|s| (s.cut, s)).collect();
-        let pairs: Vec<_> = baseline.iter().filter_map(|a| b.get(&a.cut).map(|&b| (a, b))).collect();
-        // Each pair counts a task-scoped item once, even when the two sections both carried it.
-        let score = |get: for<'a> fn(&'a Sample) -> Option<&'a WireItems>| {
-            let mut counts: BTreeMap<_, _> = ["current_steps","other_steps","decision_bodies","done_bodies","progress_bodies"]
-                .into_iter().map(|k| (k, (0usize,0usize))).collect();
-            let mut comparable = 0;
-            for (a,b) in &pairs {
-                let (Some(a),Some(b)) = (get(a),get(b)) else { continue };
-                comparable += 1;
-                for (name, (lost, gained)) in counts.iter_mut() {
-                    let aa = a.get(*name);
-                    let bb = b.get(*name);
-                    *lost += aa.into_iter().flatten().filter(|x| !bb.is_some_and(|b| b.contains(*x))).count();
-                    *gained += bb.into_iter().flatten().filter(|x| !aa.is_some_and(|a| a.contains(*x))).count();
-                }
+fn compare(baseline: &[&Sample], candidate: &[&Sample]) -> Value {
+    let b: BTreeMap<_, _> = candidate.iter().map(|&s| (s.cut, s)).collect();
+    let pairs: Vec<_> = baseline.iter().filter_map(|&a| b.get(&a.cut).map(|&b| (a, b))).collect();
+    // Each pair counts a task-scoped item once, even when the two sections both carried it.
+    let score = |get: for<'a> fn(&'a Sample) -> Option<&'a WireItems>| {
+        let mut counts: BTreeMap<_, _> = ["current_steps","other_steps","decision_bodies","done_bodies","progress_bodies"]
+            .into_iter().map(|k| (k, (0usize,0usize))).collect();
+        let mut comparable = 0;
+        for (a,b) in &pairs {
+            let (Some(a),Some(b)) = (get(a),get(b)) else { continue };
+            comparable += 1;
+            for (name, (lost, gained)) in counts.iter_mut() {
+                let aa = a.get(*name);
+                let bb = b.get(*name);
+                *lost += aa.into_iter().flatten().filter(|x| !bb.is_some_and(|b| b.contains(*x))).count();
+                *gained += bb.into_iter().flatten().filter(|x| !aa.is_some_and(|a| a.contains(*x))).count();
             }
-            let items: BTreeMap<_,_> = counts.into_iter().map(|(k,(lost,gained))| (k, json!({"lost":lost,"gained":gained}))).collect();
-            json!({"comparable_cuts": comparable,"unknown_cuts": pairs.len()-comparable,"items":items})
-        };
-        let deltas: BTreeMap<_, _> = HANDOFF_SECTIONS.iter().map(|(name,_)| *name)
-            .chain(["intro","reconstructed_packet"]).map(|name| {
-                let values = pairs.iter().map(|(a,b)| {
-                    let a = a.sections.get(name).copied().flatten()?;
-                    let b = b.sections.get(name).copied().flatten()?;
-                    Some(b as i64 - a as i64)
-                });
-                (name, percentiles(values, pairs.len()))
+        }
+        let items: BTreeMap<_,_> = counts.into_iter().map(|(k,(lost,gained))| (k, json!({"lost":lost,"gained":gained}))).collect();
+        json!({"comparable_cuts": comparable,"unknown_cuts": pairs.len()-comparable,"items":items})
+    };
+    let deltas: BTreeMap<_, _> = HANDOFF_SECTIONS.iter().map(|(name,_)| *name)
+        .chain(["intro","reconstructed_packet"]).map(|name| {
+            let values = pairs.iter().map(|(a,b)| {
+                let a = a.sections.get(name).copied().flatten()?;
+                let b = b.sections.get(name).copied().flatten()?;
+                Some(b as i64 - a as i64)
+            });
+            (name, percentiles(values, pairs.len()))
+        }).collect();
+    json!({"paired_cuts":pairs.len(), "baseline_only_cuts":baseline.len()-pairs.len(), "candidate_only_cuts":candidate.len()-pairs.len(), "paired_section_bytes_delta":deltas, "tier1":score(|x|x.tier1.as_ref()),
+        "tower_tier1_or_ledger":score(|x|x.packet.as_ref())})
+}
+
+fn report_side(samples: &[&Sample]) -> Value {
+    let cohorts: BTreeMap<_,_> = CONFIDENCE_GROUPS.into_iter().map(|(quality, name)| {
+        let selected: Vec<_> = samples.iter().copied().filter(|s| s.confidence() == quality).collect();
+        (name, describe(&selected))
+    }).collect();
+    json!({
+        "cuts":samples.len(),
+        "features_from_history":samples.iter().filter(|s| s.feature_source == FeatureSource::History).count(),
+        "features_from_current_child_fallback":samples.iter().filter(|s| s.feature_source == FeatureSource::ChildFallback).count(),
+        "features_unavailable":samples.iter().filter(|s| s.feature_source == FeatureSource::Unavailable).count(),
+        "later_feature_change":samples.iter().filter(|s| s.later_feature_change).count(),
+        "possible_config_rewrite_on_later_child_redispatch":samples.iter().filter(|s| s.later_child_redispatch).count(),
+        "tower_checkpoint_mismatch":samples.iter().filter(|s| s.tower_matches_checkpoint == Some(false)).count(),
+        "by_confidence":cohorts
+    })
+}
+
+pub fn report(baseline: &[Sample], candidate: Option<&[Sample]>, window: u64) -> Value {
+    let by_kind: BTreeMap<_,_> = SESSION_KINDS.into_iter().map(|(kind, name)| {
+        let a: Vec<_> = baseline.iter().filter(|s| s.kind == kind).collect();
+        let comparison = candidate.map(|candidate| {
+            let b: Vec<_> = candidate.iter().filter(|s| s.kind == kind).collect();
+            let a_by_id: BTreeMap<_,_> = a.iter().map(|&s| (s.cut,s.confidence())).collect();
+            // Compare on baseline confidence; an intentional candidate tower change must
+            // not silently remove its pair. Unpaired cuts use their own confidence.
+            let cohorts: BTreeMap<_,_> = CONFIDENCE_GROUPS.into_iter().map(|(quality, label)| {
+                let a_group: Vec<_> = a.iter().copied().filter(|s| s.confidence() == quality).collect();
+                let b_group: Vec<_> = b.iter().copied()
+                    .filter(|s| a_by_id.get(&s.cut).copied().unwrap_or_else(|| s.confidence()) == quality).collect();
+                (label, compare(&a_group, &b_group))
             }).collect();
-        json!({"paired_cuts":pairs.len(), "baseline_only_cuts":baseline.len()-pairs.len(),
-            "candidate_only_cuts":candidate.len()-pairs.len(), "paired_section_bytes_delta":deltas, "tier1":score(|x|x.tier1.as_ref()),
-            "tower_tier1_or_ledger":score(|x|x.packet.as_ref()), "candidate":describe(candidate)})
-    });
-    json!({"schema":1,"effective_window_scenario":window,"baseline":describe(baseline),"comparison":comparison})
+            json!({"by_baseline_confidence":cohorts, "candidate":report_side(&b)})
+        });
+        (name, json!({"baseline":report_side(&a), "comparison":comparison}))
+    }).collect();
+    json!({"schema":2, "effective_window_scenario":window, "by_session_kind":by_kind})
 }
 
 #[cfg(test)]
@@ -532,18 +659,21 @@ mod tests {
             let items = visible.map(|ids| BTreeMap::from([(
                 "current_steps".to_owned(), ids.iter().map(|n| [*n;32]).collect()
             )]));
-            Sample { cut: [cut;32], sections: BTreeMap::new(), tower_matches_checkpoint: None,
+            Sample { cut: [cut;32], kind: SessionKind::Main, feature_source: FeatureSource::History,
+                later_feature_change: false, later_child_redispatch: false,
+                sections: BTreeMap::new(), tower_matches_checkpoint: None,
                 duplicate_ledger_bodies: None, duplicate_ledger_body_bytes: None,
                 tier1: items.clone(), packet: items }
         };
         let a = [make(1, Some(&[10,11])), make(2, Some(&[10])), make(3, None)];
         let b = [make(1, Some(&[11,12])), make(3, Some(&[10])), make(4, None)];
         let x = report(&a, Some(&b), 200_000);
-        assert_eq!(x["comparison"]["paired_cuts"], 2);
-        assert_eq!(x["comparison"]["baseline_only_cuts"], 1);
-        assert_eq!(x["comparison"]["candidate_only_cuts"], 1);
-        assert_eq!(x["comparison"]["tier1"]["unknown_cuts"], 1);
-        assert_eq!(x["comparison"]["tier1"]["items"]["current_steps"], json!({"lost":1,"gained":1}));
+        let c = &x["by_session_kind"]["main"]["comparison"]["by_baseline_confidence"]["historical_config"];
+        assert_eq!(c["paired_cuts"], 2);
+        assert_eq!(c["baseline_only_cuts"], 1);
+        assert_eq!(c["candidate_only_cuts"], 1);
+        assert_eq!(c["tier1"]["unknown_cuts"], 1);
+        assert_eq!(c["tier1"]["items"]["current_steps"], json!({"lost":1,"gained":1}));
         assert_eq!(percentiles([Some(1),None,Some(6),Some(9),Some(100)],5),
             json!({"samples":4,"unknown":1,"p50":6,"p95":100}));
     }
