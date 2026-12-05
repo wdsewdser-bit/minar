@@ -30,8 +30,15 @@ test('DryRun plans deployment without creating even its home/release directories
   assert.match(r.output, /DRY RUN/);
   assert.match(r.output, /DRY RUN CLI:.*harness.exe/);
   assert.match(r.output, /USER Path only/);
-  assert.match(r.output, /online SQLite and file backup -> verify\/stop owner -> start hidden/);
+  assert.match(r.output, /wait for idle -> online SQLite and file backup -> recheck idle -> verify\/stop owner -> start hidden/);
   assert.match(r.output, /healthz\/session\.list\/decision\.get\/cache\.keepalive\.get smoke/);
+  assert.equal(existsSync(r.home), false);
+  assert.equal(existsSync(r.releases), false);
+});
+test('Force with DryRun still neither creates files nor attempts a stop', () => {
+  const r = run('dry-force', ['-DryRun', '-Force', '-IdleWaitSeconds', '0']);
+  assert.equal(r.p.status, 0, r.output);
+  assert.match(r.output, /DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops/);
   assert.equal(existsSync(r.home), false);
   assert.equal(existsSync(r.releases), false);
 });
