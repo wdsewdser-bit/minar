@@ -652,6 +652,12 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
         bridge_task(n).and_then(|task| heads.get(task)).is_some_and(|&id| id != n.id)
     };
 
+    let reserve_bridge_notes = input.notes.iter().any(historical)
+        && input.notes.iter().any(|n| {
+            bridge_task(n).is_some() && !n.is_pinned && n.kind != "progress"
+                && n.status.as_deref() != Some("revoked")
+        });
+    let mut original_pins = Vec::new();
     let mut pinned_notes: Vec<&LedgerNoteEntry> =
         input.notes.iter().filter(|n| n.is_pinned).collect();
     pinned_notes.sort_by(|a, b| {
@@ -661,7 +667,11 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
             .then_with(|| a.content.cmp(&b.content))
     });
     for n in pinned_notes {
-        tracker.push(format_note_line(n, historical(n)));
+        let old = historical(n);
+        if old && reserve_bridge_notes {
+            original_pins.push((tracker.lines.len(), format_note_line(n, false)));
+        }
+        tracker.push(format_note_line(n, old));
     }
 
     let mut pinned_files: Vec<&HotFileEntry> =
@@ -695,54 +705,44 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
 
     let pinned_overflow = tracker.current_tokens() > input.budget.tier1_tokens;
 
-    // 2. 核心账本摘要：严格受 tier1_tokens 预算限制（超限按 char 边界截断）
-    // 2. Core ledger summary: strictly capped within remaining tier1_tokens via char-safe truncation.
-    let summary = normalize_newlines(input.core_ledger_summary.trim());
-    if !summary.is_empty() {
-        let full_line = format!("摘要: {}", summary);
-        if tracker.tokens_if_push(&full_line) <= input.budget.tier1_tokens {
-            tracker.push(full_line);
-        } else {
-            let remaining = input
-                .budget
-                .tier1_tokens
-                .saturating_sub(tracker.current_tokens())
-                .saturating_sub(1); // 换行分隔余量
-            let prefix_cost = estimate_tokens("摘要: ");
-            if remaining > prefix_cost {
-                let truncated = truncate_to_token_budget(&summary, remaining - prefix_cost);
-                if !truncated.is_empty() {
-                    let line = format!("摘要: {}", truncated);
-                    if tracker.tokens_if_push(&line) <= input.budget.tier1_tokens {
-                        tracker.push(line);
-                    }
-                }
+    let limit = input.budget.tier1_tokens;
+    // Reconstruct the previous renderer's exact starting budget if a historical Pin changed size.
+    let mut legacy = reserve_bridge_notes.then(|| {
+        let mut prefix = LineTokenTracker::default();
+        let mut originals = original_pins.into_iter().peekable();
+        for (i, line) in tracker.lines.iter().enumerate() {
+            if originals.peek().is_some_and(|(idx, _)| *idx == i) {
+                prefix.push(originals.next().expect("matched pinned note").1);
+            } else {
+                prefix.push(line.clone());
             }
         }
-    }
+        push_tier1_summary(&mut prefix, &input.core_ledger_summary, limit);
+        prefix
+    });
+    push_tier1_summary(&mut tracker, &input.core_ledger_summary, limit);
 
-    // 3. 非 Pin 笔记：未闭合任务（todo/active/blocked）绝对优先，其后按 evidence_seq 降序（最新优先）填充
-    // 3. Non-pinned notes: unclosed tasks (todo/active/blocked) first, then descending by evidence_seq.
-    let mut active_notes: Vec<_> = input
-        .notes
-        .iter()
+    // Preserve the old relative order; admission is decided independently under contention.
+    let mut notes: Vec<_> = input.notes.iter()
         .filter(|n| !n.is_pinned && n.status.as_deref() != Some("revoked"))
         .map(|n| (n, historical(n)))
-        .filter(|(n, old)| !*old || n.kind != "progress")
+        .filter(|(n, old)| legacy.is_some() || !*old || n.kind != "progress")
         .collect();
-    // Historical changes how a retained note is rendered, not its budget priority.
-    // Otherwise a closed task's decision can disappear behind unrelated active tasks.
-    active_notes.sort_by(|(a, _), (b, _)| {
+    notes.sort_by(|(a, _), (b, _)| {
         note_task_priority(a)
             .cmp(&note_task_priority(b))
             .then_with(|| b.evidence_seq.cmp(&a.evidence_seq))
             .then_with(|| a.id.cmp(&b.id))
             .then_with(|| a.content.cmp(&b.content))
     });
-    for (n, old) in active_notes {
-        let line = format_note_line(n, old);
-        if tracker.tokens_if_push(&line) <= input.budget.tier1_tokens {
-            tracker.push(line);
+    if let Some(legacy) = legacy.as_mut() {
+        push_budgeted_bridge_notes(&mut tracker, legacy, notes, limit);
+    } else {
+        for (note, old) in notes {
+            let line = format_note_line(note, old);
+            if tracker.tokens_if_push(&line) <= limit {
+                tracker.push(line);
+            }
         }
     }
 
@@ -772,6 +772,139 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
 
     let (text, tokens) = tracker.finish();
     (text, tokens, pinned_overflow)
+}
+
+fn push_tier1_summary(tracker: &mut LineTokenTracker, summary: &str, limit: u64) {
+    let summary = normalize_newlines(summary.trim());
+    if !summary.is_empty() {
+        let full_line = format!("摘要: {}", summary);
+        if tracker.tokens_if_push(&full_line) <= limit {
+            tracker.push(full_line);
+        } else {
+            let remaining = limit
+                .saturating_sub(tracker.current_tokens())
+                .saturating_sub(1); // 换行分隔余量
+            let prefix_cost = estimate_tokens("摘要: ");
+            if remaining > prefix_cost {
+                let truncated = truncate_to_token_budget(&summary, remaining - prefix_cost);
+                if !truncated.is_empty() {
+                    let line = format!("摘要: {}", truncated);
+                    if tracker.tokens_if_push(&line) <= limit {
+                        tracker.push(line);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Tier 1 keeps current unfinished bridge progress and the bodies of independent bridge notes
+/// the old renderer admitted, if they fit together. A newly affordable historical decision
+/// may use spare space but cannot evict either. Under pressure compact progress first; when
+/// even that is too large, preserve old admissions before admitting additional current steps.
+fn push_budgeted_bridge_notes(
+    tracker: &mut LineTokenTracker,
+    legacy: &mut LineTokenTracker,
+    notes: Vec<(&LedgerNoteEntry, bool)>,
+    limit: u64,
+) {
+    struct Candidate {
+        full: String,
+        compact: Option<String>,
+        current: bool,
+        protected: bool,
+        legacy_kept: bool,
+        chosen: bool,
+    }
+    // All notes follow the Tier 1 header. Each costs one ASCII separator in either order.
+    let cost = |line: &str| {
+        let (ascii, non_ascii) = count_token_chars(line);
+        (ascii + 1, non_ascii)
+    };
+    let fits = |(ascii, non_ascii): (u64, u64)| ascii.div_ceil(4) + non_ascii <= limit;
+    let add = |a: (u64, u64), b: (u64, u64)| (a.0 + b.0, a.1 + b.1);
+    let prefix = (tracker.ascii_chars, tracker.non_ascii_chars);
+    let mut candidates = Vec::new();
+    for (note, old) in notes {
+        let original = format_note_line(note, false);
+        let legacy_kept = legacy.tokens_if_push(&original) <= limit;
+        if legacy_kept {
+            legacy.push(original.clone());
+        }
+        if old && note.kind == "progress" {
+            continue;
+        }
+        let bridge = note.id.starts_with("bridge-ledger-") && note.task_key.is_some();
+        let current = bridge && !old && note_task_priority(note) == 0;
+        let protected = bridge && note.kind != "progress" && legacy_kept;
+        let full = if old { format_note_line(note, true) } else { original };
+        candidates.push((note, Candidate {
+            full, compact: None, current, protected, legacy_kept, chosen: false,
+        }));
+    }
+
+    let mut total = candidates.iter().filter(|(_, c)| c.current || c.protected)
+        .fold(prefix, |total, (_, c)| add(total, cost(&c.full)));
+    // Shorten only as many progress bodies as needed, starting with lower-ranked progress.
+    // Keep the state, next step, evidence and anchors in the note; omit only free-form text.
+    if !fits(total) {
+        for (note, c) in candidates.iter_mut().rev() {
+            if !c.current || note.kind != "progress" {
+                continue;
+            }
+            if let Some(compact) = compact_bridge_progress(note) {
+                let old = cost(&c.full);
+                let new = cost(&compact);
+                let smaller = (total.0 - old.0 + new.0, total.1 - old.1 + new.1);
+                if smaller.0.div_ceil(4) + smaller.1 < total.0.div_ceil(4) + total.1 {
+                    total = smaller;
+                    c.compact = Some(compact);
+                    if fits(total) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut used = prefix;
+    for priority in 0..3 {
+        for (_, c) in &mut candidates {
+            let required = c.current || c.protected;
+            let rank = if required && c.legacy_kept {
+                0
+            } else if required {
+                1
+            } else {
+                2
+            };
+            if rank != priority {
+                continue;
+            }
+            let size = cost(c.compact.as_deref().unwrap_or(&c.full));
+            let after = add(used, size);
+            if fits(after) {
+                used = after;
+                c.chosen = true;
+            }
+        }
+    }
+    for (_, c) in candidates {
+        if c.chosen {
+            tracker.push(c.compact.unwrap_or(c.full));
+        }
+    }
+}
+
+fn compact_bridge_progress(note: &LedgerNoteEntry) -> Option<String> {
+    let mut entry = serde_json::from_str::<serde_json::Value>(&note.content).ok()?;
+    let entry = entry.as_object_mut()?;
+    if entry.get("next_step")?.as_str()?.trim().is_empty() || !entry.contains_key("text") {
+        return None;
+    }
+    entry.insert("text".into(), serde_json::Value::String(
+        "[Progress details omitted; see task ledger.]".into(),
+    ));
+    Some(format_note_line_with_content(note, false, &serde_json::to_string(entry).ok()?))
 }
 
 fn note_task_priority(n: &LedgerNoteEntry) -> u8 {
@@ -832,6 +965,20 @@ pub fn note_display_kind(kind: &str) -> &str {
 }
 
 fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
+    // Keep the pinned/decision content, evidence and anchors, not its obsolete execution fields.
+    // Work on a rendering copy only: ledger reads and checkpoint bytes retain the original entry.
+    let mut content = normalize_newlines(&n.content);
+    if historical {
+        if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&n.content) {
+            entry.remove("status");
+            entry.remove("next_step");
+            content = serde_json::Value::Object(entry).to_string();
+        }
+    }
+    format_note_line_with_content(n, historical, &content)
+}
+
+fn format_note_line_with_content(n: &LedgerNoteEntry, historical: bool, content: &str) -> String {
     let pin_prefix = if n.is_pinned { "📌 " } else { "" };
     let task = n
         .task_key
@@ -845,16 +992,6 @@ fn format_note_line(n: &LedgerNoteEntry, historical: bool) -> String {
         .evidence_seq
         .map(|e| format!(" evidence=#{}", e))
         .unwrap_or_default();
-    // Keep the pinned/decision content, evidence and anchors, not its obsolete execution fields.
-    // Work on a rendering copy only: ledger reads and checkpoint bytes retain the original entry.
-    let mut content = normalize_newlines(&n.content);
-    if historical {
-        if let Ok(serde_json::Value::Object(mut entry)) = serde_json::from_str(&n.content) {
-            entry.remove("status");
-            entry.remove("next_step");
-            content = serde_json::Value::Object(entry).to_string();
-        }
-    }
     format!(
         "- {}[note:{}{}{}{}] {}",
         pin_prefix,

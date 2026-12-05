@@ -1909,3 +1909,67 @@ fn closed_bridge_task_keeps_unpinned_decision_under_tier1_budget_pressure() {
 
     assert!(tower.tier1_text.contains(&decision), "closing a task must not demote its decision out of Tier 1");
 }
+
+#[test]
+fn shorter_historical_decision_does_not_evict_current_bridge_step() {
+    let note = |task: &str, kind: &str, status: &str, body: &str, step: &str, seq| LedgerNoteEntry {
+        id: format!("bridge-ledger-{task}-{kind}"),
+        task_key: Some(task.into()),
+        kind: kind.into(),
+        status: Some(status.into()),
+        evidence_seq: seq,
+        is_pinned: false,
+        content: json!({
+            "text": body, "next_step": step,
+            "status": if status == "active" { "in_progress" } else { status },
+        }).to_string(),
+    };
+    let active_body = "进".repeat(570);
+    let historical_body = format!("Decision: 旧决定{}", "约".repeat(480));
+    let old_step = "旧".repeat(380);
+    let mut input = SkeletalTowerInput {
+        notes: vec![
+            note("closed", "decision", "active", &historical_body, &old_step, Some(20)),
+            note("closed", "progress", "done", "finished", "", Some(40)),
+            note("one", "progress", "active", &active_body, "one", Some(32)),
+            note("two", "progress", "active", &active_body, "two", Some(31)),
+            note("three", "progress", "active", &active_body, "CURRENT_STEP", Some(10)),
+        ],
+        budget: TowerBudget::default(),
+        core_ledger_summary: String::new(),
+        pinned_items: vec![],
+        hot_files: vec![],
+        chapter_cards: vec![],
+        messages: vec![],
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+    };
+    let tower = build_skeletal_tower(&input, &HarnessFeatures::default());
+
+    assert!(tower.tier1_text.contains("CURRENT_STEP"), "a newly affordable historical decision must not evict a current step");
+    assert!(tower.tier1_tokens <= 2_000);
+
+    // Now the same independent decision was admitted by the legacy pass. The three
+    // full progress bodies plus that decision cannot fit; compact one body, not its step.
+    input.notes[0] = note("closed", "decision", "active", &historical_body, "OBSOLETE_STEP", Some(20));
+    let tower = build_skeletal_tower(&input, &HarnessFeatures::default());
+    assert!(tower.tier1_text.contains(&historical_body));
+    assert!(tower.tier1_text.contains("CURRENT_STEP"));
+    assert!(!tower.tier1_text.contains("OBSOLETE_STEP"));
+    assert_eq!(tower.tier1_text.matches("Progress details omitted").count(), 1);
+    assert_eq!(tower.tier1_text.matches(&active_body).count(), 2);
+    assert!(tower.tier1_tokens <= 2_000);
+
+    // With a smaller budget, even an unabridged next step and the carried decision
+    // cannot coexist. Keep what the legacy view admitted, still within the cap.
+    input.notes = vec![
+        note("closed", "decision", "active", &historical_body, "OBSOLETE_STEP", Some(20)),
+        note("closed", "progress", "done", "finished", "", Some(40)),
+        note("three", "progress", "active", &active_body, &format!("CURRENT_STEP{}", "步".repeat(200)), Some(10)),
+    ];
+    input.budget.tier1_tokens = 650;
+    let tower = build_skeletal_tower(&input, &HarnessFeatures::default());
+    assert!(tower.tier1_text.contains(&historical_body));
+    assert!(!tower.tier1_text.contains("CURRENT_STEP"));
+    assert!(tower.tier1_tokens <= 650);
+
+}
