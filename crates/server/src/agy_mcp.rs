@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 pub(crate) mod jobs;
+pub(crate) mod team;
 use harness_providers::tool_activity::ToolActivity;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
@@ -53,6 +54,8 @@ struct SessionMcpRegistration {
     window: Option<Arc<window::WindowTurn>>,
     image_store: Option<harness_store::Store>,
     vision: bool,
+    team_root: bool,
+    team_child: bool,
     token: String,
     scoped_token: Option<String>,
     workspace_root: PathBuf,
@@ -187,6 +190,7 @@ impl AgyMcpServer {
             .route("/mcp/tool", get(handle_mcp_catalog).post(handle_mcp_tool))
             .route("/mcp/window", axum::routing::post(window::handle))
             .route("/mcp/input-boundary", get(handle_input_boundary))
+            .route("/mcp/team-updates", axum::routing::post(team::delivery))
             .with_state(inner);
         let handle = rt.spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -225,6 +229,8 @@ impl AgyMcpServer {
                 window: None,
                 image_store: None,
                 vision: false,
+                team_root: false,
+                team_child: false,
                 token: token.clone(),
                 scoped_token: None,
                 workspace_root,
@@ -256,6 +262,14 @@ impl AgyMcpServer {
     }
 
     pub fn set_image_delivery(&self,session:&str,store:Option<harness_store::Store>,vision:bool){if let Some(reg)=self.inner.sessions.lock().expect("sessions").get_mut(session){reg.image_store=store;reg.vision=vision;}}
+    pub(crate) fn set_team_access(&self, sid: &str, root: bool, child: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
+            (reg.team_root, reg.team_child) = (root, child);
+        }
+    }
+    pub(crate) fn has_team_root(&self, sid: &str) -> bool {
+        self.inner.sessions.lock().expect("mcp_sessions").get(sid).is_some_and(|reg| reg.team_root)
+    }
     pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) { reg.browser_enabled = enabled; }
     }
@@ -394,6 +408,8 @@ impl AgyMcpServer {
         if rollover_budget {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
         }
+        if reg.team_root { team::extend_catalog(&mut tools); }
+        if reg.team_root || reg.team_child { tools.push(team::tool_definition(reg.team_child)); }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
             .to_hex().to_string();
         let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs")
@@ -596,10 +612,11 @@ async fn handle_mcp_tool(
     let job_control = req.tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
     let window = reg.window.as_ref().filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v|v.to_str().ok()) == Some(w.catalog.as_str()));
     let window_tool = window.filter(|_| window::tool(&req.tool));
-    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some())
+    let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
+    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool)
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
-        || (window_tool.is_none() && readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs)))
+        || (!team_tool && window_tool.is_none() && readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs)))
         || (reg.disable_subagent && req.tool == "subagent")
         // 子代理也可调用 report / Subagents may call report as well.
     {
@@ -631,7 +648,9 @@ async fn handle_mcp_tool(
         return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"Subagent cancelled"})));
     }
     let history_input = window.map(|_| args.clone());
-    let special = if let Some(window) = window_tool {
+    let special = if team_tool {
+        Some((team::execute(&reg, args.clone()), true))
+    } else if let Some(window) = window_tool {
         Some((window.execute(&reg, &req.tool, args.clone()).await, true))
     } else if req.tool == "job" {
         let result = match reg.tool_runner.bridge_job_registry() {
@@ -670,8 +689,13 @@ async fn handle_mcp_tool(
     }
     let mut content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
     if let (Some(window),Some(input))=(window,history_input) {
-        for line in window.finish_tool(&req.tool,input,&exec_res,was_special && window_tool.is_none()).await {
+        for line in window.finish_tool(&req.tool,input,&exec_res,was_special && window_tool.is_none() && !team_tool).await {
             content.push(json!({"type":"text","text":line}));
+        }
+    }
+    if reg.team_child && req.tool == "read" && !exec_res.is_error {
+        if let Some(handle) = team::evidence_handle(&reg, call_id.as_str()) {
+            content.push(json!({"type":"text","text":handle}));
         }
     }
     if !was_special { reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone())); }
@@ -932,6 +956,42 @@ mod tests {
         let with_notes = desc(&extras);
         assert!(with_notes.starts_with(&desc(&base)));
         assert!(with_notes.contains("receipt_facts") && with_notes.contains("h.verify_targets"));
+    }
+
+    #[tokio::test]
+    async fn ultra_team_fork_keeps_sealed_catalog_and_rejects_team_actions() {
+        let srv = AgyMcpServer::new();
+        srv.register_session("root", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let token = srv.register_session("fork", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        srv.set_disable_subagent("fork", true);
+        srv.set_is_subagent("fork", true);
+        let surface = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
+        srv.set_team_access("root", true, false);
+        let team = srv.pin_claude_turn_tools("root", &surface, false).unwrap();
+        assert!(team.tools.iter().any(|tool| tool["name"] == "team"));
+        assert!(team.tools.iter().any(|tool| tool["name"] == "subagent"
+            && tool["inputSchema"]["properties"]["team_card"].is_object()));
+
+        srv.adopt_catalog("fork", &team).unwrap();
+        let fork = srv.pinned_catalog("fork", &team.id).unwrap();
+        assert_eq!(fork.id, team.id);
+        assert!(Arc::ptr_eq(&fork.tools, &team.tools));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-token", token.parse().unwrap());
+        headers.insert("x-harness-mcp-catalog", fork.id.parse().unwrap());
+        let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
+        assert_eq!(serde_json::to_vec(&catalog["tools"]).unwrap(), serde_json::to_vec(&team.tools.as_ref()).unwrap());
+
+        for (tool, arguments) in [
+            ("team", json!({"action":"read"})),
+            ("subagent", json!({"context":"fresh","task":"synthetic nested dispatch","team_card":{}})),
+        ] {
+            let (status, Json(result)) = handle_mcp_tool(State(srv.inner.clone()), headers.clone(), Json(McpToolRequest {
+                tool: tool.into(), arguments, call_id: None,
+            })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(result["output"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
+        }
     }
 
     #[tokio::test]

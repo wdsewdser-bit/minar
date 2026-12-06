@@ -76,7 +76,7 @@ pub(super) fn recover(dispatcher: &Dispatcher) -> Result<()> {
                 json_extract(j.spec_json,'$.usage_request_key')
                 FROM job j LEFT JOIN session s ON s.id=json_extract(j.spec_json,'$.child_id')
                 WHERE j.kind='subagent' AND j.state='running' AND json_type(j.spec_json,'$.dispatch_seq')='integer'")?;
-            let rows = stmt.query_map([], |r| Ok((Job {id:r.get(0)?,parent:r.get(1)?,origin_run:r.get(2)?,child:r.get(3)?,call:r.get(4)?}, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?)))?;
+            let rows = stmt.query_map([], |r| Ok((Job {id:r.get(0)?,parent:r.get(1)?,origin_run:r.get(2)?,child:r.get(3)?,call:r.get(4)?,team:None}, r.get::<_, Option<String>>(5)?, r.get::<_, Option<String>>(6)?)))?;
             rows.collect::<std::result::Result<Vec<_>,_>>()?
         };
         let now = auth::now_ms();

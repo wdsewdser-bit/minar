@@ -181,6 +181,7 @@ pub struct BackgroundSubagentJob {
     pub origin_run: String,
     pub child: String,
     pub call: String,
+    pub team: Option<crate::team::TeamCardSpec>,
 }
 
 impl BackgroundSubagentJob {
@@ -193,6 +194,9 @@ impl BackgroundSubagentJob {
         tx.execute("INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
                     VALUES (?1,?2,(SELECT id FROM run WHERE id=?3 AND session_id=?2),'subagent','running',?4,?5,?5)",
             (&self.id, &self.parent, &self.origin_run, spec.to_string(), now))?;
+        if let Some(card) = &self.team {
+            crate::team::bind(tx, self, card)?;
+        }
         Ok(seq)
     }
 
@@ -213,6 +217,7 @@ pub fn settle_background_subagent_in_tx(tx: &Transaction<'_>, job: &BackgroundSu
     let dispatch_seq: u64 = row.get(0)?;
     drop(rows);
     drop(stmt);
+    crate::team::add_owner_notice(tx, &job.id, &mut payload)?;
     payload["dispatch_seq"] = json!(dispatch_seq);
     enqueue_job_notification_in_tx(tx, &format!("notif-subagent-{}",job.id), &job.parent, "job.subagent", &payload.to_string(), now)?;
     let event_type = if state == "succeeded" { "subagent.completed" } else { "subagent.failed" };
