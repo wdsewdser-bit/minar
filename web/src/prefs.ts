@@ -8,6 +8,15 @@ const THEME_KEY = "harness.theme";
 const LANG_KEY = "harness.lang";
 const NOTIFY_KEY = "harness.notify";
 const TIME_KEY = "harness.messageTime";
+const ACCENT_KEY = "harness.accent";
+const SIDEBAR_KEY = "harness.sidebarCollapsed";
+const GROUP_KEY = "harness.sessionGroup";
+
+/** 强调色预设；青为默认 / Accent presets; teal is the default. */
+export type AccentPref = "teal" | "indigo" | "terra" | "graphite";
+export const ACCENTS: ReadonlyArray<readonly [AccentPref, string]> = [["teal", "青"], ["indigo", "靛蓝"], ["terra", "陶土"], ["graphite", "石墨"]];
+/** 会话列表分组方式 / How the session list is grouped. */
+export type SessionGroupPref = "time" | "project";
 
 function readPref<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -33,7 +42,26 @@ const [themePref, setThemeSignal] = createSignal<ThemePref>(readPref(THEME_KEY, 
 const [langPref, setLangSignal] = createSignal<LangPref>(readPref(LANG_KEY, ["zh", "en"] as const, "zh"));
 const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
 const [showTimePref, setShowTimeSignal] = createSignal<boolean>(readBoolPref(TIME_KEY, true));
-export { themePref, langPref, notifyPref, showTimePref };
+const [accentPref, setAccentSignal] = createSignal<AccentPref>(readPref(ACCENT_KEY, ["teal", "indigo", "terra", "graphite"] as const, "teal"));
+const [sidebarCollapsed, setSidebarSignal] = createSignal<boolean>(readBoolPref(SIDEBAR_KEY, false));
+const [sessionGroupPref, setGroupSignal] = createSignal<SessionGroupPref>(readPref(GROUP_KEY, ["time", "project"] as const, "time"));
+export { themePref, langPref, notifyPref, showTimePref, accentPref, sidebarCollapsed, sessionGroupPref };
+
+export function setAccentPref(accent: AccentPref): void {
+  setAccentSignal(accent);
+  try { globalThis.localStorage?.setItem(ACCENT_KEY, accent); } catch { /* ignore */ }
+  applyTheme();
+}
+
+export function setSidebarCollapsed(collapsed: boolean): void {
+  setSidebarSignal(collapsed);
+  try { globalThis.localStorage?.setItem(SIDEBAR_KEY, collapsed ? "true" : "false"); } catch { /* ignore */ }
+}
+
+export function setSessionGroupPref(group: SessionGroupPref): void {
+  setGroupSignal(group);
+  try { globalThis.localStorage?.setItem(GROUP_KEY, group); } catch { /* ignore */ }
+}
 
 /** 消息时间戳开关：默认开启，存在本机浏览器 / Message timestamps, on by default. */
 export function setShowTimePref(enabled: boolean): void {
@@ -51,7 +79,7 @@ export function applyTheme(pref: ThemePref = themePref()): void {
   if (typeof document === "undefined") return;
   const light = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
   document.documentElement.dataset.theme = resolveTheme(pref, light);
-  document.documentElement.dataset.accent = "indigo";
+  document.documentElement.dataset.accent = accentPref();
 }
 
 export function setThemePref(pref: ThemePref): void {

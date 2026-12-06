@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { allAgentsStep, backLabel, createPanelNav, openStep, panelHistoryState, readPanelStack, sessionSwitchStep, type PanelStack, type PanelView } from "../src/panelNav.ts";
+import { allAgentsStep, backLabel, createPanelNav, openStep, panelHistoryState, panelTab, readPanelStack, selectTabStep, sessionSwitchStep, type PanelStack, type PanelView } from "../src/panelNav.ts";
 
 const ledger: PanelView = { kind: "ledger" };
 const agents: PanelView = { kind: "agents" };
@@ -79,6 +79,35 @@ test("root views swap in place or step back to an existing level", () => {
   assert.deepEqual(allAgentsStep([agents, ledger, child("c1")]), { type: "go", delta: -2 });
   assert.equal(backLabel([ledger, child("c1")]), "返回账本");
   assert.equal(backLabel([ledger]), undefined);
+});
+
+test("header tabs replace the current history entry, and a team detail returns to the board", () => {
+  const { history, nav, flush, changes } = setup();
+  const team: PanelView = { kind: "agents", tab: "team" };
+  nav.open(agents);
+  assert.equal(nav.selectTab("team"), true);
+  assert.deepEqual(nav.stack(), [team]);
+  assert.deepEqual(readPanelStack(history.state, "t1"), [team]);
+  assert.equal(panelTab(nav.stack()[0]), "team");
+  assert.equal(history.index, 1);
+  assert.equal(changes.at(-1)?.how, "replace");
+  assert.equal(nav.selectTab("team"), false);
+  assert.equal(nav.selectTab("ledger"), true);
+  assert.deepEqual(nav.stack(), [ledger]);
+  assert.equal(nav.selectTab("team"), true);
+  assert.equal(history.index, 1);
+  const detail = child("c1", "ses_a");
+  nav.open(detail);
+  assert.equal(backLabel(nav.stack()), "返回团队");
+  assert.deepEqual(selectTabStep(nav.stack(), "ledger"), { type: "none" });
+  assert.equal(nav.followSession("ses_b"), true);
+  flush();
+  assert.deepEqual(nav.stack(), [team]);
+  assert.equal(nav.followSession("ses_b"), false);
+  history.userBack((state) => nav.popstate(state));
+  assert.deepEqual(nav.stack(), []);
+  assert.equal(history.index, 0);
+  assert.deepEqual(selectTabStep([agents, ledger], "agents"), { type: "replace", stack: [agents, agents] });
 });
 
 test("browser back and forward restore whatever the entry holds", () => {

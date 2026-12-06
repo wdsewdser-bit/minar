@@ -90,7 +90,7 @@ export function QuotaDetails(props: QuotaProps) {
   );
 }
 
-/** 顶栏额度指示：只显示当前供应商那一项（自定义 API 只显示缓存），点开看明细 / One resident indicator for the current provider. */
+/** 侧栏底部的额度条：只显示当前供应商那一项（自定义 API 只显示缓存），点开看明细 / One resident indicator for the current provider. */
 export function QuotaIndicator(props: QuotaProps) {
   const ids = () => currentBucketIds(props);
   const worst = () => worstQuotaPercent((ids() ?? props.order).map((id) => props.buckets[id]));
@@ -112,7 +112,7 @@ export function QuotaIndicator(props: QuotaProps) {
       ariaLabel="额度、缓存与连接详情"
       title="额度、缓存与连接"
       triggerClass="quota-pill"
-      placement="bottom-end"
+      placement="top-start"
       width={320}
       label={
         <>

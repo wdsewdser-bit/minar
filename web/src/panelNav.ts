@@ -1,14 +1,23 @@
 /**
- * 右侧面板（账本 / 子代理列表 / 子代理详情）的导航栈，和浏览器历史一一对应：每一层一个历史条目。
+ * 右侧面板（账本 / 子代理列表 / 团队 / 子代理详情）的导航栈，和浏览器历史一一对应：每一层一个历史条目。
  * 回退类操作只调 history.go()，状态一律在 popstate 里应用，避免同一拍里先退再压。
  * Navigation stack of the side panel mirrored into the History API: one entry per level. Backward moves only call
  * history.go() and the popstate handler applies the state, so a back and a push never race in the same tick.
  */
 
+export type PanelTab = "agents" | "team" | "ledger";
+
 export type PanelView =
   | { kind: "ledger" }
-  | { kind: "agents" }
+  // The two agent tabs share the parent-session subscription and refresh lifecycle.
+  | { kind: "agents"; tab?: "team" }
   | { kind: "agent"; childId: string; parentId?: string };
+
+export function panelTab(view: PanelView | undefined): PanelTab | undefined {
+  return view?.kind === "agents" ? view.tab ?? "agents" : view?.kind === "ledger" ? "ledger" : undefined;
+}
+
+const tabView = (tab: PanelTab): PanelView => tab === "team" ? { kind: "agents", tab } : { kind: tab };
 
 export type PanelStack = PanelView[];
 
@@ -28,7 +37,8 @@ export const panelTop = (stack: readonly PanelView[]): PanelView | undefined => 
 function isView(value: unknown): value is PanelView {
   if (!value || typeof value !== "object") return false;
   const view = value as Record<string, unknown>;
-  if (view.kind === "ledger" || view.kind === "agents") return true;
+  if (view.kind === "ledger") return true;
+  if (view.kind === "agents") return view.tab === undefined || view.tab === "team";
   return view.kind === "agent" && typeof view.childId === "string" && view.childId.length > 0
     && (view.parentId === undefined || typeof view.parentId === "string");
 }
@@ -49,12 +59,9 @@ export function panelHistoryState(state: unknown, token: string, stack: PanelSta
   return base;
 }
 
-const sameView = (a: PanelView, b: PanelView) =>
-  a.kind === b.kind && (a.kind !== "agent" || (a.childId === (b as typeof a).childId && a.parentId === (b as typeof a).parentId));
-
-function lastIndexOfKind(stack: readonly PanelView[], kind: PanelView["kind"]): number {
-  for (let i = stack.length - 1; i >= 0; i -= 1) if (stack[i].kind === kind) return i;
-  return -1;
+function sameView(a: PanelView, b: PanelView): boolean {
+  if (a.kind === "agent") return b.kind === "agent" && a.childId === b.childId && a.parentId === b.parentId;
+  return panelTab(a) === panelTab(b);
 }
 
 /**
@@ -70,9 +77,17 @@ export function openStep(stack: PanelStack, view: PanelView): PanelStep {
       ? { type: "replace", stack: [...stack.slice(0, -1), view] }
       : { type: "push", stack: [...stack, view] };
   }
-  const below = lastIndexOfKind(stack, view.kind);
-  if (below >= 0) return { type: "go", delta: below - (stack.length - 1) };
+  for (let below = stack.length - 2; below >= 0; below -= 1) {
+    if (sameView(stack[below], view)) return { type: "go", delta: below - (stack.length - 1) };
+  }
   return { type: "replace", stack: [...stack.slice(0, -1), view] };
+}
+
+/** Header tabs change only the current entry; the Back button remains a separate action. */
+export function selectTabStep(stack: PanelStack, tab: PanelTab): PanelStep {
+  const current = panelTab(panelTop(stack));
+  if (!current || current === tab) return NONE;
+  return { type: "replace", stack: [...stack.slice(0, -1), tabView(tab)] };
 }
 
 export const backStep = (stack: PanelStack): PanelStep => (stack.length ? { type: "go", delta: -1 } : NONE);
@@ -96,7 +111,7 @@ export function backLabel(stack: readonly PanelView[]): string | undefined {
   const top = panelTop(stack);
   if (!top) return undefined;
   const below = stack[stack.length - 2];
-  if (below?.kind === "agents") return "返回列表";
+  if (below?.kind === "agents") return below.tab === "team" ? "返回团队" : "返回列表";
   if (below?.kind === "ledger") return "返回账本";
   if (below?.kind === "agent") return "返回上一个";
   return top.kind === "agent" ? "返回对话" : undefined;
@@ -165,6 +180,7 @@ export function createPanelNav(options: PanelNavOptions) {
   return {
     stack: () => stack,
     open: (view: PanelView) => run(openStep(stack, view)),
+    selectTab: (tab: PanelTab) => run(selectTabStep(stack, tab)),
     back: () => run(backStep(stack)),
     close: () => run(closeStep(stack)),
     showAllAgents: () => run(allAgentsStep(stack)),

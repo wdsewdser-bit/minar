@@ -210,7 +210,7 @@ export function ModelPoolDropdown(props: {
     <div class="pool-row">
       <div class="row-l">
         <div>可用模型</div>
-        <div class="row-d">关闭的模型在聊天栏“模型 · 思考”和档位选择里都会隐藏；历史会话不受影响。设置存在服务端，命令行与网页共用。</div>
+        <div class="row-d">关闭的模型会从聊天和档位的备选列表隐藏，不会删除历史记录。设置存在服务端，命令行与网页共用。</div>
       </div>
       <Popover
         ariaLabel="管理可用模型"

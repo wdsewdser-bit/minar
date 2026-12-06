@@ -72,15 +72,16 @@ test("W3: session choice override expires once view lastSeq catches up", () => {
   assert.equal(isChoiceOverrideActive(override, "9007199254740996"), false);
 });
 
-// W4: 375px 窄屏媒体段允许 composer-bar 换行且保持按钮尺寸
-test("W4: mobile media query wraps composer-bar and composer-actions without shrinking buttons", () => {
+// W4: 手机底栏保持一行（右组不换行，只缩模型名），极窄时整条换行兜底，按钮尺寸不变
+test("W4: mobile composer bar stays on one row, wraps only as a fallback, and keeps button sizes", () => {
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   const mobileIdx = css.lastIndexOf("@media (max-width: 767px)");
   assert.ok(mobileIdx !== -1, "mobile media query missing");
   const mobileBlock = css.slice(mobileIdx, mobileIdx + 900);
 
   assert.match(mobileBlock, /\.composer-bar\s*\{[^}]*flex-wrap:\s*wrap/);
-  assert.match(mobileBlock, /\.composer-actions\s*\{[^}]*flex-wrap:\s*wrap/);
+  assert.match(mobileBlock, /\.composer-actions\s*\{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(mobileBlock, /\.mt-pill\s*\{[^}]*flex:\s*0 1 auto/);
   assert.match(mobileBlock, /\.send-btn\s*\{[^}]*width:\s*40px;\s*height:\s*40px/);
   assert.match(mobileBlock, /\.stop-btn\.active\s*\{[^}]*height:\s*36px/);
 });

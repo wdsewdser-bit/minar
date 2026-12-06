@@ -91,8 +91,8 @@ try {
   await js(button("放弃") + ".click()");
   await fill("主会话次数上限", "8");
   await fill("额度使用阈值（%）", "55");
-  await js(button("外观与语言") + ".click()");
-  await js(button("功能与预设") + ".click()");
+  await js(button("通用") + ".click()");
+  await js(button("功能开关") + ".click()");
   assert.equal(await value("主会话次数上限"), "8");
   assert.equal(await value("额度使用阈值（%）"), "55");
   assert.equal(await js("probe.dirty"), true);
@@ -101,7 +101,7 @@ try {
   assert.deepEqual(await js("[probe.keep, probe.quota]"), [[8], [55]]);
   console.log("keepalive and quota drafts survived navigation and saved together");
 
-  await js(button("模型档位") + ".click()");
+  await js(button("模型与档位") + ".click()");
   const scope = select('[aria-label="作用范围"]');
   const project = '[...document.querySelectorAll("[role=option]")].find(b=>b.textContent.includes("当前项目"))';
   await js(scope + ".click()");

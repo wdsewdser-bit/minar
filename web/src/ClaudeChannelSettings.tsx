@@ -27,7 +27,7 @@ export function ClaudeChannelSettings(props: { load: () => Promise<ClaudeChannel
   }
   return <section>
     <h3 class="group-h">Claude 通道</h3>
-    <div class="card">
+    <div class="settings-group">
       <For each={channels}>{(channel) => <label class="row">
         <div class="row-l"><div>{channel.label}</div><div class="row-d">{channel.detail}</div></div>
         <input type="radio" name="claude-channel" value={channel.id} checked={draft() === channel.id}

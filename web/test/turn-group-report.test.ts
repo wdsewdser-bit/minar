@@ -98,7 +98,7 @@ test("renders report outside group as progress text (not tool card), and old ses
   assert.match(html, /2 步/);
   assert.match(html, /搜索符号 B/);
   assert.match(html, /class="flow-report"[^>]*>[\s\S]*?已找到问题根因，接下来运行测试。/);
-  assert.ok(!/<span class="k">report<\/span>/.test(html), "report must not render as a tool-card");
+  assert.ok(!/<span class="k" title="report">/.test(html), "report must not render as a tool-card");
 
   // Legacy session without any report
   const legacyEvents = [

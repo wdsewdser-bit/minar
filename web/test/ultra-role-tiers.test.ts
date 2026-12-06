@@ -25,7 +25,7 @@ const render = (roles: UltraDefaultTiers) => renderToString(() => Settings({
 
 test("settings: each Ultra dropdown resolves its own tier's model and default thinking, beside the four bindings", () => {
   const html = render(defaults);
-  const marker = 'aria-label="Ultra 角色档位"';
+  const marker = 'aria-label="Ultra 角色默认档位"';
   assert.ok(html.indexOf('data-tier="xhigh"') >= 0 && html.indexOf(marker) > html.indexOf('data-tier="xhigh"'));
   const rows = html.slice(html.indexOf(marker)).split('data-ultra-role="').slice(1);
   assert.equal(rows.length, 5);

@@ -10,7 +10,7 @@ const {Thinking}=await vite.ssrLoadModule("/src/Thinking.tsx");
 test("real Thinking component renders public summaries safely; live and finalized both collapse to one line",()=>{
  // 改版后思考默认折叠成一行，流式时摘要显示“进行中”和最新一行 / Thinking collapses by default; live shows progress in the summary.
  const html=renderToString(()=>Thinking({reasoning:"public <script> summary",live:true}));
- assert.match(html,/<details/);assert(!/<details[^>]*\sopen/.test(html));assert.match(html,/思考过程/);assert.match(html,/进行中/);assert.match(html,/&lt;script/);assert(!html.includes("<script>"));
+ assert.match(html,/<details/);assert(!/<details[^>]*\sopen/.test(html));assert.match(html,/class="k">思考</);assert.match(html,/进行中/);assert.match(html,/&lt;script/);assert(!html.includes("<script>"));
  const finished=renderToString(()=>Thinking({reasoning:"public summary"}));assert.match(finished,/<details[^>]*>/);assert(!/<details[^>]*open/.test(finished));
 });
 test("real Thinking fallback renders counts without inventing text, and recognizes aliases/backend",()=>{

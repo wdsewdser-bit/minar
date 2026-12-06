@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatToolDisplay, formatToolOutput } from "../src/toolOutputCore.ts";
+import { formatToolDisplay, formatToolOutput, toolVerb } from "../src/toolOutputCore.ts";
 
 test("read 结果只显示带行号正文", () => {
   const raw = JSON.stringify({ blake3: "x", bytes: 10, content: "a\r\nb", end_line: 2, start_line: 1, path: "src/a.rs", numbered_content: "1: a\r\n2: b" });
@@ -57,4 +57,19 @@ test("MCP 卡片兼容裸 content 数组、纯文本及无文本块的结果", (
   assert.equal(formatToolOutput(nonText, tool), JSON.stringify(nonText, null, 2));
   assert.equal(formatToolOutput([{ type: "text", text: "[1,2]" }], "bash"),
     JSON.stringify([{ type: "text", text: "[1,2]" }], null, 2));
+});
+
+test("activity rows lead with a two-character verb and keep unknown tools generic", () => {
+  assert.equal(toolVerb("read"), "读取");
+  assert.equal(toolVerb("bash"), "运行");
+  assert.equal(toolVerb("run_code"), "运行");
+  assert.equal(toolVerb("edit"), "编辑");
+  assert.equal(toolVerb("apply_patch"), "编辑");
+  assert.equal(toolVerb("write"), "写入");
+  assert.equal(toolVerb("grep"), "搜索");
+  assert.equal(toolVerb("glob"), "搜索");
+  assert.equal(toolVerb("web_fetch"), "联网");
+  assert.equal(toolVerb("mcp__anode_seat_status"), "工具");
+  assert.equal(toolVerb("thread_read_all"), "读取");
+  assert.equal(toolVerb("spreadsheet"), "工具");
 });
