@@ -1461,6 +1461,57 @@ async fn replay_features(ws: &mut Ws, features: &[&str]) {
 }
 
 #[tokio::test]
+async fn device_list_only_returns_active_user_devices() {
+    let f = Fixture::new();
+    f.server.auth.store.write_with(|tx, _| {
+        tx.execute_batch("INSERT INTO device
+            (id, label, client_kind, token_hash, scopes_json, created_at_ms, expires_at_ms, revoked_at_ms)
+            VALUES ('internal-test', 'internal test', 'internal', 'internal-test', '[]', 1, NULL, NULL),
+                   ('expired', 'Phone', 'native', 'expired', '[]', 1, 2, NULL),
+                   ('revoked', 'Browser', 'web', 'revoked', '[]', 1, NULL, 2),
+                   ('user-tools', 'harness-tools', 'native', 'user-tools', '[]', 1, NULL, NULL)")?;
+        Ok(())
+    }).unwrap();
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    let reply = call(&mut ws, "list", "device.list", json!({})).await;
+    let ids: Vec<_> = reply["result"]["items"].as_array().unwrap().iter()
+        .map(|item| item["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["local-admin", "user-tools"]);
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_rpc_reply_returns_error_without_closing_connection() {
+    let f = Fixture::new();
+    let label = "x".repeat(harness_types::rpc::MAX_WS_FRAME_BYTES);
+    f.server.auth.store.register_device(
+        harness_types::DeviceId::new("oversized"), label, "native", "oversized-test", &[], 1,
+    ).unwrap();
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    let reply = call(&mut ws, "large", "device.list", json!({})).await;
+    assert_eq!(reply["id"], "large");
+    assert_eq!(reply["error"]["data"]["code_name"], "RESULT_TOO_LARGE");
+    assert!(reply.get("result").is_none());
+
+    f.server.auth.store.write_with(|tx, _| {
+        tx.execute("UPDATE device SET label = 'Phone' WHERE id = 'oversized'", [])?;
+        Ok(())
+    }).unwrap();
+    let next = call(&mut ws, "next", "device.list", json!({})).await;
+    assert_eq!(next["id"], "next");
+    assert_eq!(next["result"]["items"].as_array().unwrap().len(), 2);
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
+}
+
+#[tokio::test]
 async fn websocket_read_reply_arrives_before_replay_synced() {
     let f = Fixture::new();
     let rows = 4 * harness_server::replay::PAGE_ROWS;

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use harness_store::{AppendEventRequest, IdempotentCommand, Store};
 use harness_types::events::{JobNotificationPayload, PersistentEvent};
 use harness_types::{
-    BlobRef, CallId, CommandId, DeviceId, DeviceScope, EventId, JobId, SessionId, StreamId,
+    BlobRef, CallId, CommandId, DeviceId, EventId, JobId, SessionId, StreamId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -727,25 +727,8 @@ impl JobRegistry {
 
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let now_ms = now_unix_ms();
-        let device_id = match ctx.device_id.clone().or_else(|| crate::journal::input_device(store,ctx.session_id.as_str())) {
-            Some(id) => id,
-            None => {
-                let fallback = DeviceId::new(crate::journal::persistent_id(&format!("tools-job-dev-{seq}"), seq));
-                if store
-                    .register_device(
-                        fallback.clone(),
-                        "harness-tools",
-                        "native",
-                        crate::journal::persistent_id(&format!("tools-job-tok-{seq}"), seq),
-                        &[DeviceScope::Exec],
-                        now_ms,
-                    )
-                    .is_err()
-                {
-                    return;
-                }
-                fallback
-            }
+        let Ok(device_id) = crate::journal::audit_device(store, ctx.device_id.as_ref(), &ctx.session_id, now_ms) else {
+            return;
         };
 
         let ev = PersistentEvent::JobChanged {

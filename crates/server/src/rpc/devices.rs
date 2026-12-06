@@ -23,7 +23,29 @@ pub(super) const ROUTES: &[Route] = &[
         DeviceList,
         Manage,
         handler!(|server, _, _, _| {
-            let items=server.auth.store.read_with(|c|{let mut q=c.prepare("SELECT id,label,scopes_json,created_at_ms,last_seen_at_ms,revoked_at_ms FROM device ORDER BY id")?;let mut rows=q.query([])?;let mut out=Vec::new();while let Some(r)=rows.next()? {out.push(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"scopes":serde_json::from_str::<Value>(&r.get::<_,String>(2)?)?,"created_at_ms":r.get::<_,i64>(3)?,"last_seen_ms":r.get::<_,Option<i64>>(4)?,"revoked_at_ms":r.get::<_,Option<i64>>(5)?}));}Ok(out)})?;
+            let now = auth::now_ms();
+            let items = server.auth.store.read_with(|c| {
+                let mut q = c.prepare(
+                    "SELECT id, label, scopes_json, created_at_ms, last_seen_at_ms, revoked_at_ms
+                     FROM device
+                     WHERE client_kind != 'internal' AND revoked_at_ms IS NULL
+                       AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+                     ORDER BY id",
+                )?;
+                let mut rows = q.query([now])?;
+                let mut out = Vec::new();
+                while let Some(r) = rows.next()? {
+                    out.push(json!({
+                        "id": r.get::<_, String>(0)?,
+                        "label": r.get::<_, String>(1)?,
+                        "scopes": serde_json::from_str::<Value>(&r.get::<_, String>(2)?)?,
+                        "created_at_ms": r.get::<_, i64>(3)?,
+                        "last_seen_ms": r.get::<_, Option<i64>>(4)?,
+                        "revoked_at_ms": r.get::<_, Option<i64>>(5)?,
+                    }));
+                }
+                Ok(out)
+            })?;
             Ok(json!({"items":items}))
         }),
     ),

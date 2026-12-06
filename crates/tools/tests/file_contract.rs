@@ -1101,6 +1101,48 @@ fn grep_regex_avoids_exponential_backtracking_and_supports_class_escapes_and_bou
 }
 
 #[test]
+fn repeated_tool_sessions_and_preflights_reuse_one_internal_device() {
+    let fx = TestFixture::new();
+    let store = fx.open_store();
+    for i in 0..3 {
+        let root = fx.workspace_root.join(format!("workspace-{i}"));
+        fs::create_dir(&root).unwrap();
+        let mut gw = ToolGateway::with_checker(
+            root,
+            store.clone(),
+            HarnessFeatures {
+                enable_silent_preflight: true,
+                ..Default::default()
+            },
+            Arc::new(FakePreflightChecker::new(
+                TierCheckResult::Passed,
+                TierCheckResult::Passed,
+            )),
+        );
+        let (workspace_id, session_id) = gw.bootstrap_session().unwrap();
+        // Exercise the same no-input fallback as a runtime-attached gateway.
+        gw.attach_session(workspace_id, session_id.clone());
+        for j in 0..2 {
+            gw.execute_batch(BatchOptions::with_two_tier(), |g| {
+                g.write(&format!("change-{j}.rs"), "fn main() {}\n", WriteOptions::default())
+            })
+            .unwrap();
+        }
+        let counts: (i64, i64) = store.read_with(|c| {
+            Ok((
+                c.query_row("SELECT COUNT(*) FROM device", [], |r| r.get(0))?,
+                c.query_row(
+                    "SELECT COUNT(*) FROM event WHERE stream_id = ?1 AND type = 'file.preflight'",
+                    [session_id.as_str()],
+                    |r| r.get(0),
+                )?,
+            ))
+        }).unwrap();
+        assert_eq!(counts, (1, 2));
+    }
+}
+
+#[test]
 fn two_phase_journal_persists_prepared_uncertain_preflight_event_and_rolls_back_on_store_failure() {
     // Part A + C: prepared phase persisted before disk write; post-write store failure triggers rollback.
     let fx = TestFixture::new();
