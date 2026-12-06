@@ -2980,6 +2980,12 @@ async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retrie
     let resumed: Vec<_> = resumed_calls.iter().filter(only_lead).collect();
     assert_eq!(resumed.len(), 3, "one explicit resume, the pending report, and the other member from the old actor");
     assert_eq!(resumed.iter().map(|r| &r.run_id).collect::<std::collections::HashSet<_>>().len(), 3);
+    let copies = |r: &PreparedRequest| r.messages.iter().flat_map(|m| &m.blocks).map(|b| match b {
+        Block::Text { text } => text.matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(),
+        _ => 0,
+    }).sum::<usize>();
+    assert_eq!(copies(resumed[0]), 0, "the failed wake must not leak into explicit resume's context");
+    assert_eq!(copies(resumed[1]), 1, "the retry appends the durable notice once");
     assert_eq!(latest_text(resumed[2]).matches("<result>SYNTHETIC_REMAINING_MEMBER</result>").count(), 1);
     assert_eq!(latest_text(resumed[1]).matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(), 1);
     assert_eq!((resumed[1].provider_id.as_str(), resumed[1].model_id.as_str(), resumed[1].tier), ("tiered", "model-med", Tier::Med));

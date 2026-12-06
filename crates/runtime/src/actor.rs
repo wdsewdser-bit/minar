@@ -2425,6 +2425,11 @@ where
         }
     }
 
+    fn is_lead_member_wake(&self, request: &TurnRequest) -> bool {
+        self.in_turn_rollover_limit.is_some() && !request.job_notification_ids.is_empty()
+            && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent")
+    }
+
     fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
         if let Some(store) = self.store.as_ref().filter(|_| !queued.request.job_notification_ids.is_empty()) {
             let request = &queued.request;
@@ -2721,7 +2726,9 @@ where
             self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
             return true;
         }
-        if self.in_turn_rollover_limit.is_some() {
+        // The accepted member notice already has an inbox record. Don't put it into
+        // the delegation checkpoint before the lead processes it successfully.
+        if self.in_turn_rollover_limit.is_some() && !self.is_lead_member_wake(&turn.request) {
             if let Err(error) = self.persist_delegation_segment(&mut turn) {
                 self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
                 return true;
@@ -3964,12 +3971,13 @@ where
             usage: None,
         };
         let notification_turn = !turn.request.job_notification_ids.is_empty();
-        let lead_member_wake = notification_turn && self.in_turn_rollover_limit.is_some()
-            && turn.request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent");
+        let lead_member_wake = self.is_lead_member_wake(&turn.request);
         let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
             || (status == RunStatus::Failed && turn.provider_failed && !turn.quota_recovery_scheduled)
             || (lead_member_wake && status != RunStatus::Succeeded));
-        if self.in_turn_rollover_limit.is_some() && status != RunStatus::Succeeded {
+        // A member wake uses the atomic notification checkpoint below even on
+        // failure. It persists completed tool actions without the unprocessed notice.
+        if self.in_turn_rollover_limit.is_some() && !lead_member_wake && status != RunStatus::Succeeded {
             if let Err(error) = self.persist_delegation_segment(&mut turn) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
