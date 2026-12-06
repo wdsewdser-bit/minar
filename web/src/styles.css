@@ -464,6 +464,19 @@ pre.fold-body { margin-left: 30px; }
   display: inline-block; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
   background: var(--ac); color: var(--ac-on); font-size: 10px; line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
 }
+.team-board { margin-bottom: var(--s4); overflow-wrap: anywhere; }
+.team-board h3 { margin: 0 0 var(--s2); font-size: var(--fs-ui); }
+.team-board small { color: var(--sub); font-size: var(--fs-xs); font-weight: normal; }
+.team-board ul { list-style: none; margin: 0; padding: 0; }
+.team-card { margin-bottom: var(--s2); padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r1); font-size: var(--fs-sm); }
+.team-card h4, .team-card p { margin: 0 0 var(--s1); }
+.team-states { display: flex; gap: var(--s2); flex-wrap: wrap; }
+.team-states .card-accepted { color: var(--ac-text); }
+.team-states .card-needs_work { color: var(--warn-text); }
+.team-card dl { display: grid; grid-template-columns: auto minmax(0,1fr); gap: var(--s1) var(--s2); margin: var(--s2) 0 0; }
+.team-card dt { color: var(--sub); }
+.team-card dd { margin: 0; white-space: pre-wrap; }
+.team-artifact { display: block; }
 .subagent-summary { margin: 0 0 var(--s3); color: var(--sub); font-size: var(--fs-sm); }
 .subagent-summary .sum-running { color: var(--ac-text); font-weight: 600; }
 .subagent-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }

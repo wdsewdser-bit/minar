@@ -113,15 +113,24 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 
 
 const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, withImage = false, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, withImage = false, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
   const calls = [], ops = [], events = [];
-  let executionCount = 0;
+  const teamOps = [], candidatePrompts = [];
+  let sentThrough = 0, executionCount = 0;
   let committed = false;
   const endpoint = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const raw = Buffer.concat(chunks);
     const args = JSON.parse(raw.toString('utf8'));
+    if (req.url === '/team') {
+      assert.equal(req.headers['x-harness-mcp-token'], 'test');
+      teamOps.push(args);
+      if (args.op === 'sent') sentThrough = args.through;
+      const offer = ['offer', 'offer_window'].includes(args.op) && !sentThrough && teamText ? { through: 9, text: teamText } : {};
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify(offer));
+    }
     assert.equal(req.headers['x-harness-window-nonce'], 'private');
     ops.push(args);
     if (args.op === 'commit' && raw.length > commitBodyLimit) {
@@ -150,11 +159,13 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
     const idx = calls.push(options);
     const fresh = resumed ? idx === 1 : automatic || idx === 2 || idx === 4;
     const id = fresh ? 'new-native' : 'old-native';
-    if (fresh && withImage) {
+    if (fresh) {
       const { value } = await prompt[Symbol.asyncIterator]().next();
-      assert.deepEqual(value.message.content, [
-        {type:'text',text:ops.find(op => op.op === 'prepare_auto') ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed'}, pixel,
+      candidatePrompts.push(value.message.content);
+      if (withImage && teamText === undefined) assert.deepEqual(value.message.content, [
+        {type:'text',text:automatic ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed'}, pixel,
       ]);
+      if (teamText !== undefined) assert.equal(sentThrough, 0, 'queueing the SDK prompt does not acknowledge delivery');
     }
     if (failCandidate && (automatic || idx === (resumed ? 1 : 2))) throw Error('candidate startup failed');
     yield { type: 'system', subtype: 'init', session_id: id };
@@ -165,6 +176,14 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
     ] : [{ type: 'text', text: 'DONE' }] };
     yield { type: 'stream_event', session_id: id, event: { type: 'message_start', message } };
     yield { type: 'assistant', session_id: id, uuid: 'uuid-' + idx, message };
+    if (fresh && teamText !== undefined) {
+      // A cut with no successful candidate never consumes an offer. A successful
+      // one must not inject that same offer again at its first completed batch.
+      assert.equal(sentThrough, teamText ? 9 : 0);
+      assert.deepEqual(await options.hooks.PostToolBatch[0].hooks[0]({
+        session_id: id, tool_calls: [{ tool_use_id: 'synthetic-tool' }],
+      }), {});
+    }
     if (usedTool) {
       if (enabled) await options.hooks.PreToolUse[0].hooks[0]({ session_id: id });
       executionCount++;
@@ -194,7 +213,9 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
   try {
     await bridge.initialize({ model: 'claude-haiku-5-5', cwd: config, ...(automatic || resumed ? { session_id: 'old-native' } : {}) });
     const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: withImage ? [{ type:'text', text:'Initial request' }, pixel] : 'Initial request', system_prompt: systemPrompt, poll_quota: false,
-      mcp_servers: server('base'), ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
+      mcp_servers: server('base'),
+      ...(teamText === undefined ? {} : {team_updates_endpoint: 'http://127.0.0.1:' + endpoint.address().port + '/team'}),
+      ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
         endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumed, resume_input_tokens: resumeInputTokens,
       } } : {}) });
     if (automatic && failCandidate) {
@@ -215,7 +236,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
     assert.equal(events.filter(e => e.event === 'turn_completed').length, 1);
     assert.equal(events.filter(e => e.event === 'stream_message' && e.data.type === 'result').length, 1);
     assert.equal(executionCount, automatic || resumed ? 0 : retryHard ? 2 : 1);
-    return { calls, ops, events, summary };
+    return { calls, ops, events, summary, teamOps, candidatePrompts };
   } finally {
     await bridge.stop();
     rmSync(config, { recursive: true, force: true });
@@ -422,4 +443,36 @@ test('commit keeps optional metrics at 2 MiB and drops only metrics one byte ove
     if (over) delete expected.first_sdk_request;
     assert.deepEqual(commits[0], expected);
   }
+});
+
+test('rollover appends the pending team offer once; empty mailbox leaves original first request unchanged', async () => {
+  const marker = '[Team updates]\n接口使用 UTF-8 🧪';
+  const plain = await exercise({ withImage: true });
+  const empty = await exercise({ withImage: true, teamText: '' });
+  const offered = await exercise({ withImage: true, teamText: marker });
+  assert.deepEqual(empty.candidatePrompts, plain.candidatePrompts);
+  assert.deepEqual(offered.candidatePrompts, [[...plain.candidatePrompts[0], {type:'text',text:'\n\n' + marker}]]);
+  const sent = offered.teamOps;
+  assert.deepEqual(sent, [{op:'offer_window'}, {op:'sent', through:9}, {op:'offer'}]);
+  const commit = run => run.ops.find(op => op.op === 'commit');
+  assert.equal(commit(offered).system_prompt, commit(plain).system_prompt);
+  assert.deepEqual(commit(empty).first_sdk_request, commit(plain).first_sdk_request);
+  const suffix = Buffer.byteLength('\n\n' + marker);
+  assert.deepEqual(commit(offered).first_sdk_request, {
+    image_count: 1, team_bytes: suffix, text_utf8_bytes: commit(plain).first_sdk_request.text_utf8_bytes + suffix,
+  });
+});
+
+test('startup failure re-offers the update on the next candidate, not on the old resumed prompt', async () => {
+  const marker = '[Team updates]\nFollow the published synthetic contract.';
+  const run = await exercise({ failCandidate: true, retryHard: true, teamText: marker });
+  assert.deepEqual(run.teamOps, [{op:'offer_window'}, {op:'offer_window'}, {op:'sent',through:9}, {op:'offer'}]);
+  assert.equal(run.candidatePrompts.length, 2);
+  assert.deepEqual(run.candidatePrompts[0], run.candidatePrompts[1]);
+  assert.equal(JSON.stringify(run.candidatePrompts[1]).split(marker.split('\n')[1]).length, 2);
+});
+
+test('rejected activation does not consume an offer even when the model answered', async () => {
+  const run = await exercise({ rejectCommit: true, teamText: '[Team updates]\nSynthetic decision' });
+  assert.deepEqual(run.teamOps, [{op:'offer_window'}]);
 });

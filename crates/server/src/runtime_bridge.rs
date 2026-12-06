@@ -105,6 +105,7 @@ use tool_dispatch::is_mutating_tool;
 use tool_dispatch::is_supported_gateway_tool;
 use tool_dispatch::tool_permission_preview;
 mod run_code_host;
+mod team_receipts;
 use run_code_host::format_run_code_failure_json;
 mod session_actor;
 mod sessions;
@@ -339,6 +340,7 @@ pub struct SessionToolRunner {
     readonly_tool_access: Option<bool>,
     is_subagent: bool,
     api_parent_id: Option<String>,
+    team_job: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
     child_event_session_id: Option<String>,
     /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.

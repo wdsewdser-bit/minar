@@ -44,6 +44,7 @@ impl SessionToolRunner {
             readonly_tool_access: None,
             is_subagent: false,
             api_parent_id: None,
+            team_job: None,
             api_child: None,
             child_event_session_id: None,
             quota_notes: None,
@@ -345,6 +346,17 @@ impl SessionToolRunner {
     fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
         cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
+        if name == "team" {
+            let allowed = if self.is_subagent {
+                self.team_job.is_some()
+            } else {
+                crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id)
+            };
+            let result = if allowed {
+                crate::agy_mcp::team::execute_for_actor(&self.store, &self.dispatcher, &self.session_id, run.as_str(), input)
+            } else { jobs::failure("Team tools require an Ultra root or a child with a team card") };
+            return Box::pin(async move { result });
+        }
         if let Some(child) = self.api_child.clone() {
             let allowed = !matches!(name.as_str(), "subagent" | "effort")
                 && (is_supported_gateway_tool(&name)
@@ -357,10 +369,18 @@ impl SessionToolRunner {
             if !allowed {
                 return Box::pin(async { ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("subagent tool not allowed") } });
             }
+            let artifact = (name == "read" && child.claude.is_none()).then(|| self.receipt_job()).flatten();
+            let original_call = call_id.clone();
             let future = self.execute(call_id, name.clone(), input.clone(), cancel);
             return Box::pin(async move {
                 let _active = child.activity.start();
-                let result = future.await;
+                let mut result = future.await;
+                if let Some(job) = artifact.filter(|_| !result.is_error) {
+                    if let Some(handle) = crate::agy_mcp::team::evidence_for_actor(&job.store, &job.child, &job.job, original_call.as_str()) {
+                        result.output.push('\n');
+                        result.output.push_str(&handle);
+                    }
+                }
                 if name != "report" {
                     child.tool_finding(&name, &input, &result);
                 }
@@ -717,6 +737,7 @@ impl SessionToolRunner {
                 let worker_features = features.clone();
                 let worker_browser = self_subagent.browser.clone();
                 let worker_store = self_subagent.store.clone();
+                let receipt_job = self_subagent.receipt_job();
                 let mut worker = tokio::task::spawn_blocking(move || {
                     // Serialize the entire batch, not just the Node exchange. Never
                     // hold the gateway lock while waiting for the runner or a host callback.
@@ -746,7 +767,7 @@ impl SessionToolRunner {
                         tracked_op_succeeded: false,
                         slump_outcomes: Vec::new(),
                         observations: observations_clone,
-                        h_summary: Default::default(),
+                        h_summary: super::run_code_host::HSummaryTracker::with_team_job(receipt_job),
                     };
                     let exec_res = runner.exec(
                         &call_id_str,
@@ -1443,14 +1464,15 @@ impl SessionToolRunner {
             } else { None };
             if cancel.is_cancelled() { tool_cancel.cancel(); }
             let terminal = running_job.as_ref().map(|job| job.exec_status.clone());
+            let receipt_job = self_subagent.receipt_job();
             let mut worker = tokio::task::spawn_blocking(move || {
                 if matches!(exec_name.as_str(), "bash" | "h.bash") {
-                    let execute = {
+                    let (root, execute) = {
                         let mut gw = gateway.lock().expect("gateway");
                         gw.set_features(worker_features);
-                        gw.prepare_bash_call(exec_input, Some(worker_cancel))?
+                        (gw.workspace_root().to_owned(), gw.prepare_bash_call(exec_input.clone(), Some(worker_cancel))?)
                     };
-                    let mut result = execute()?;
+                    let mut result = team_receipts::bash(receipt_job.as_ref(), &root, &exec_input, execute)?;
                     if let Some(terminal) = terminal { *terminal.lock().unwrap() = Some((result.status, result.exit_code)); }
                     gateway.lock().expect("gateway").finish_bash(&mut result);
                     return Ok((serde_json::to_value(result)?, (0usize, 0usize), None, Vec::new(), Vec::new()));
@@ -1465,6 +1487,9 @@ impl SessionToolRunner {
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {
                             let report = gw.commit_batch()?;
+                            if let Some(job) = &receipt_job {
+                                if report.changes.iter().any(|c| !c.is_unchanged()) { job.record_write()?; }
+                            }
                             let mut hot_files = Vec::new();
                             for change in &report.changes {
                                 if !change.is_unchanged() {

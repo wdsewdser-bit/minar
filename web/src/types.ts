@@ -328,6 +328,20 @@ export interface SubagentItem {
   latest_report?: LatestReport | null;
 }
 
+export interface TeamBoard {
+  cards: {
+    child: string;
+    owner: string;
+    label: string | null;
+    task: string;
+    job_state: string;
+    card_state: "running" | "ready_to_verify" | "needs_work" | "accepted";
+    acceptance: { kind: "named_test"; command: string; cwd: string } | { kind: "judgment"; criterion: string };
+    artifacts: string[];
+    open_questions: { id: number; asker: string; owner: string; text: string }[];
+  }[];
+}
+
 export interface LatestReport {
   text: string;
   images?: unknown[];

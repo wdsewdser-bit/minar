@@ -11,7 +11,7 @@ import {
   type ChildSessionViewData,
   type ChildViewState,
 } from "./subagentCore.ts";
-import type { SubagentItem } from "./types.ts";
+import type { SubagentItem, TeamBoard } from "./types.ts";
 import { buildLedgerModel } from "./ledgerView.ts";
 import { LedgerTasks } from "./Ledger.tsx";
 import { isFoldOpen, ledgerTaskActive, setFoldOpen } from "./uiCore.ts";
@@ -103,8 +103,38 @@ export interface ListMemory {
   reveal?: boolean;
 }
 
+const cardStateLabel = {
+  running: "进行中", ready_to_verify: "待验收", needs_work: "需修改", accepted: "已验收",
+} as const;
+
+function TeamCards(props: { board: TeamBoard; sessionId: string }) {
+  const names = createMemo(() => new Map(props.board.cards.map(card => [card.child, card.label])));
+  const name = (id: string) => id === props.sessionId ? "主会话" : names().get(id) || id;
+  return <section class="team-board" aria-label="Ultra 团队看板">
+    <h3>团队看板 <small>{props.board.cards.length} 张卡</small></h3>
+    <ul><For each={props.board.cards}>{card => <li class="team-card">
+      <h4>{card.task}</h4>
+      <p class="muted">负责人：{name(card.owner)} · 执行：{name(card.child)}</p>
+      <p class="team-states">
+        <span>作业：{card.job_state === "succeeded" ? "完成" : subagentStateLabel(card.job_state)}</span>
+        <strong class={'card-' + card.card_state}>验收状态：{cardStateLabel[card.card_state]}</strong>
+      </p>
+      <dl>
+        <dt>验收条件</dt><dd>{card.acceptance.kind === "named_test"
+          ? <><code>{card.acceptance.command}</code><br /><span class="muted">目录：<code>{card.acceptance.cwd}</code></span></>
+          : card.acceptance.criterion || "由负责人审阅交付物"}</dd>
+        <dt>产物引用</dt><dd><For each={card.artifacts} fallback={<span class="muted">暂无</span>}>{ref => <code class="team-artifact">{ref}</code>}</For></dd>
+        <dt>待决问题</dt><dd><Show when={card.open_questions.length} fallback={<span class="muted">无</span>}>
+          <ul><For each={card.open_questions}>{q => <li>{q.text} <span class="muted">（{name(q.asker)} 提问，{name(q.owner)} 决定）</span></li>}</For></ul>
+        </Show></dd>
+      </dl>
+    </li>}</For></ul>
+  </section>;
+}
+
 export function SubagentList(props: {
   sessionId: string;
+  board?: TeamBoard;
   items: SubagentItem[];
   loading: boolean;
   error?: string;
@@ -194,8 +224,9 @@ export function SubagentList(props: {
   return <div class="panel-scroll agent-list-scroll" ref={scroller} onScroll={remember}>
     <Show when={props.loading}><p class="muted" role="status">正在加载子代理列表…</p></Show>
     <Show when={props.error}>{(error) => <p class="inline-note" role="alert">列表加载失败：{error()}{props.items.length > 0 ? "。下面只显示本地已知的子代理。" : ""} <button type="button" class="btn-secondary btn-sm" disabled={props.loading || !props.onRetry} onClick={() => props.onRetry?.()}>重试</button></p>}</Show>
+    <Show when={props.board?.cards.length}><TeamCards board={props.board!} sessionId={props.sessionId} /></Show>
     <Show when={props.serverTotal > props.items.length}><p class="muted">服务端记录了 {props.serverTotal} 个子代理，这里只拿到 {props.items.length} 个，请点“刷新”。</p></Show>
-    <Show when={!props.loading && !props.error && !props.serverTotal && props.items.length === 0}><p class="muted">当前会话暂无子代理记录。</p></Show>
+    <Show when={!props.loading && !props.error && !props.serverTotal && !props.board?.cards.length && props.items.length === 0}><p class="muted">当前会话暂无子代理记录。</p></Show>
     <Show when={props.items.length > 0}>
       <p class="subagent-summary"><span class="sum-running">运行中 {groups().running.length}</span> · 已结束 {groups().finished.length} · 共 {props.items.length}</p>
       <Show when={runningKeys().length > 0}>

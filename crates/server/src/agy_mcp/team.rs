@@ -12,7 +12,7 @@ pub(crate) fn ultra_enabled(store: &Store, sid: &str) -> bool {
     )?)).unwrap_or(false)
 }
 
-pub(crate) fn card_spec(task: &str, input: &Value) -> Result<team::TeamCardSpec, &'static str> {
+pub(crate) fn card_spec(task: &str, input: &Value, workspace: &std::path::Path) -> Result<team::TeamCardSpec, String> {
     let needs = match input.as_object().ok_or("team_card must be an object")?.get("needs") {
         None => None,
         Some(value) => {
@@ -21,31 +21,78 @@ pub(crate) fn card_spec(task: &str, input: &Value) -> Result<team::TeamCardSpec,
             Some(team::TeamNeed { producer: name("producer")?, key: name("key")? })
         }
     };
-    Ok(team::TeamCardSpec { task: task.to_owned(), needs })
+    let acceptance = match input.get("acceptance") {
+        None => None,
+        Some(value) => {
+            let mut acceptance = serde_json::from_value::<team::TeamAcceptance>(value.clone()).map_err(|e| e.to_string())?;
+            match &mut acceptance {
+                team::TeamAcceptance::NamedTest { command, cwd } => {
+                    let resolved = harness_tools::files::resolve_workspace_path(workspace, cwd).map_err(|e| e.to_string())?;
+                    if command.trim().is_empty() || !resolved.abs.is_dir() {
+                        return Err("Named test needs a non-empty command and an existing workspace cwd".into());
+                    }
+                    *cwd = resolved.display;
+                }
+                team::TeamAcceptance::Judgment { criterion } if criterion.trim().is_empty() => {
+                    return Err("Judgment needs a non-empty criterion".into());
+                }
+                _ => {}
+            }
+            Some(acceptance)
+        }
+    };
+    Ok(team::TeamCardSpec { task: task.to_owned(), needs, acceptance })
+}
+
+fn card_definition() -> Value {
+    json!({
+        "type":"object",
+        "description":"Opt a background fresh Claude SDK or native API child into the team. Copy any producer name from team.read. Freeze a check before dispatch.",
+        "properties":{
+            "needs":{"type":"object","properties":{"producer":{"type":"string"},"key":{"type":"string"}},"required":["producer","key"],"additionalProperties":false},
+            "acceptance":{"oneOf":[
+                {"type":"object","properties":{"kind":{"const":"named_test"},"command":{"type":"string"},"cwd":{"type":"string"}},"required":["kind","command","cwd"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"judgment"},"criterion":{"type":"string"}},"required":["kind","criterion"],"additionalProperties":false}
+            ]}
+        },
+        "additionalProperties":false
+    })
 }
 
 pub(super) fn extend_catalog(tools: &mut [Value]) {
     if let Some(dispatch) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
-        dispatch["inputSchema"]["properties"]["team_card"] = json!({
-            "type":"object",
-            "description":"Opt this background fresh Claude child into the Ultra team's cards. Use {} for a producer. For a consumer, set needs once from naming on team.read.",
-            "properties":{"needs":{"type":"object","properties":{"producer":{"type":"string"},"key":{"type":"string"}},"required":["producer","key"],"additionalProperties":false}},
-            "additionalProperties":false
-        });
+        dispatch["inputSchema"]["properties"]["team_card"] = card_definition();
+    }
+}
+
+pub(crate) fn extend_native_schema(schema: &mut Value, root: bool, child: bool) {
+    let Some(tools) = schema["tools"].as_array_mut() else { return; };
+    if root {
+        if let Some(dispatch) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
+            dispatch["parameters"]["properties"]["team_card"] = card_definition();
+        }
+    }
+    if (root || child) && !tools.iter().any(|tool| tool["name"] == "team") {
+        let mut definition = tool_definition(child);
+        let inputs = definition["inputSchema"].take();
+        definition.as_object_mut().unwrap().remove("inputSchema");
+        definition["parameters"] = inputs;
+        tools.push(definition);
     }
 }
 
 pub(super) fn tool_definition(child: bool) -> Value {
-    let mut schema = json!({"type":"object","properties":{"action":{"enum":["read"]}},"required":["action"],"additionalProperties":false});
-    if child {
-        schema["properties"] = json!({
-            "action":{"enum":["read","post_fact"]},
-            "key":{"type":"string","description":"Omit for a uniquely declared contract; otherwise copy its key from team.read."},
-            "text":{"type":"string","description":"The interface change or decision the dependent needs (post_fact only)."},
-            "evidence":{"type":"string","description":"Optional exact Evidence handle printed after a successful read. Omit if unavailable."}
-        });
-    }
-    json!({"name":"team","description":"Read this Ultra team's cards or publish a fact to a dependent. Read does not acknowledge pending delivery.","inputSchema":schema})
+    let actions = if child { json!(["read","post_fact","ask","decide"]) } else { json!(["read","ask","decide","accept"]) };
+    let schema = json!({"type":"object","properties":{
+        "action":{"enum":actions},
+        "card":{"type":"string","description":"Card name from team.read; ask defaults to your own card."},
+        "owner":{"type":"string","description":"For ask, a card name from team.read or 'owner' for the direct owner."},
+        "question":{"type":"integer","description":"Question sequence from the board or the delivered question."},
+        "key":{"type":"string","description":"For post_fact, omit when there is only one declared contract."},
+        "text":{"type":"string","description":"Fact, question or decision text."},
+        "evidence":{"type":"string","description":"Exact Evidence handle printed after a successful read. Pass with read to inspect the artifact, or accept to accept a judgment card."}
+    },"required":["action"],"additionalProperties":false});
+    json!({"name":"team","description":"Read Ultra cards, publish facts, or ask and decide a specific question. Owners can accept judgment deliverables from current-job artifact evidence. Reading never marks updates as delivered.","inputSchema":schema})
 }
 
 fn failure(error: impl std::fmt::Display) -> ToolExecResult {
@@ -54,76 +101,129 @@ fn failure(error: impl std::fmt::Display) -> ToolExecResult {
 
 pub(super) fn execute(reg: &SessionMcpRegistration, args: Value) -> ToolExecResult {
     let Some(store) = reg.image_store.as_ref() else { return failure("Team store unavailable"); };
-    let sid = &reg.session_id;
-    let result = match args["action"].as_str() {
-        Some("read") if reg.team_child => store.read_with(|db| {
-            let run = team::team_for_child(db, sid)?.ok_or_else(|| StoreError::InvalidArgument("No Ultra card".into()))?;
-            team::read_board(db, &run, sid)
-        }),
-        Some("read") if reg.team_root => {
-            let Some(turn) = &reg.turn_jobs else { return failure("No active Ultra turn"); };
-            store.read_with(|db| team::read_root(db, sid, turn.run_id().as_str()))
-        }
-        Some("post_fact") if reg.team_child => {
-            let Some(text) = args["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return failure("post_fact requires text");
-            };
-            let key = args["key"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-            let evidence = match args.get("evidence") {
-                None => None,
-                Some(value) => match value.as_str().and_then(|handle| {
-                    let (seq, _) = handle.strip_prefix('e')?.split_once('-')?;
-                    let seq = seq.parse::<i64>().ok()?;
-                    (handle == team::evidence_handle(sid, seq)).then_some(seq)
-                }) {
-                    Some(seq) => Some(seq),
-                    None => return failure("Use the exact Evidence handle printed after read, or omit evidence"),
-                }
-            };
-            let sid = sid.clone();
-            let text = text.to_owned();
-            store.write_with(move |tx, _| {
-                if let Some(seq) = evidence {
-                    let valid: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq=?2 AND type='tool.state'
-                         AND json_extract(payload_json,'$.name')='read'
-                         AND json_extract(payload_json,'$.state')='completed')",
-                        (&sid, seq), |r| r.get(0),
-                    )?;
-                    if !valid { return Err(StoreError::InvalidArgument("Evidence handle is not a successful read from this child".into())); }
-                }
-                team::post_fact(tx, &sid, key.as_deref(), &text, evidence)
-            })
-        }
-        _ => return failure("Unsupported team action for this session"),
-    };
+    let run = reg.turn_jobs.as_ref().map(|turn| turn.run_id().to_string()).unwrap_or_default();
+    execute_action(store, reg.team_dispatcher.as_ref(), &reg.session_id, &run, reg.team_root, reg.team_child, args)
+}
+
+pub(crate) fn execute_for_actor(store: &Store, dispatcher: &crate::Dispatcher, sid: &str, run: &str, args: Value) -> ToolExecResult {
+    let child = store.read_with(|db| team::team_for_child(db, sid)).ok().flatten().is_some();
+    let root = !child && ultra_enabled(store, sid);
+    execute_action(store, Some(dispatcher), sid, run, root, child, args)
+}
+
+fn execute_action(store: &Store, dispatcher: Option<&crate::Dispatcher>, sid: &str, run: &str, root: bool, child: bool, args: Value) -> ToolExecResult {
+    if !root && !child { return failure("No active Ultra card or board"); }
+    let action = args["action"].as_str().unwrap_or("").to_owned();
+    if action == "read" {
+        let result = store.read_with(|db| {
+            if let Some(handle) = args["evidence"].as_str() {
+                let id = team::resolve_for_actor(db, sid, root, args["card"].as_str())?;
+                return team::read_artifact(db, sid, &id, handle);
+            }
+            if child {
+                let team_id = team::team_for_child(db, sid)?.ok_or_else(|| StoreError::InvalidArgument("No Ultra card".into()))?;
+                team::read_board(db, &team_id, sid)
+            } else {
+                team::read_root(db, sid, run)
+            }
+        });
+        return match result { Ok(v) => ToolExecResult::ok_readonly(v.to_string()), Err(e) => failure(e) };
+    }
+
+    let actor = sid.to_owned();
+    let result = store.write_with(move |tx, _| {
+        let bad = |text: &str| StoreError::InvalidArgument(text.into());
+        let text = || args["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad("This action requires text"));
+        let card = || team::resolve_for_actor(tx, &actor, root, args["card"].as_str());
+        let (value, card_id) = match action.as_str() {
+            "post_fact" if child => {
+                let key = args["key"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let evidence = match args.get("evidence") {
+                    None => None,
+                    Some(value) => {
+                        let seq = value.as_str().and_then(|handle| {
+                            let (seq, _) = handle.strip_prefix('e')?.split_once('-')?;
+                            let seq = seq.parse::<i64>().ok()?;
+                            (handle == team::evidence_handle(&actor, seq)).then_some(seq)
+                        }).ok_or_else(|| bad("Use the exact Evidence handle printed after read, or omit evidence"))?;
+                        let valid: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq=?2 AND type='tool.state'
+                             AND json_extract(payload_json,'$.name')='read'
+                             AND json_extract(payload_json,'$.state')='completed')",
+                            (&actor, seq), |r| r.get(0),
+                        )?;
+                        if !valid { return Err(bad("Evidence handle is not a successful read from this child")); }
+                        Some(seq)
+                    }
+                };
+                (team::post_fact(tx, &actor, key, text()?, evidence)?, actor.clone())
+            }
+            "ask" => {
+                let id = card()?;
+                let owner = args["owner"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| bad("Name a question owner"))?;
+                let direct = team::owner_for_card(tx, &id)?.ok_or_else(|| bad("No direct owner for this card"))?;
+                let owner = if owner == "owner" || owner == direct { direct } else {
+                    let board: String = tx.query_row("SELECT team FROM team_cards WHERE child=?1", [&id], |row| row.get(0))?;
+                    team::resolve_card(tx, &board, owner)?.ok_or_else(|| bad("Choose a question owner from team.read"))?
+                };
+                (team::ask(tx, &actor, &id, &owner, text()?)?, id)
+            }
+            "decide" => {
+                let question = args["question"].as_i64().ok_or_else(|| bad("Choose a question from team.read"))?;
+                let value = team::decide(tx, &actor, question, text()?)?;
+                let id = value["card"].as_str().unwrap_or(&actor).to_owned();
+                (value, id)
+            }
+            "accept" if root => {
+                let id = card()?;
+                (team::accept(tx, &actor, &id, args["evidence"].as_str().unwrap_or(""))?, id)
+            }
+            _ => return Err(bad("Unsupported team action for this session")),
+        };
+        let owner = if root { Some(actor) } else { team::owner_for_card(tx, &card_id)? };
+        Ok((value, owner))
+    });
     match result {
-        Ok(value) => ToolExecResult::ok_readonly(value.to_string()),
+        Ok((value, owner)) => {
+            if let (Some(dispatcher), Some(owner)) = (dispatcher, owner) {
+                crate::runtime_bridge::append_observed_event(dispatcher, &owner, "team.changed", None,
+                    json!({}), None, crate::auth::now_ms());
+            }
+            ToolExecResult::ok_readonly(value.to_string())
+        }
         Err(error) => failure(error),
     }
 }
 
 pub(super) fn evidence_handle(reg: &SessionMcpRegistration, call_id: &str) -> Option<String> {
-    let store = reg.image_store.as_ref()?;
-    store.read_with(|db| {
+    evidence_for_actor(reg.image_store.as_ref()?, &reg.session_id, reg.team_job.as_deref()?, call_id)
+}
+
+pub(crate) fn evidence_for_actor(store: &Store, sid: &str, job: &str, call_id: &str) -> Option<String> {
+    let seq = store.read_with(|db| {
         Ok(db.query_row(
             "SELECT (SELECT seq FROM event WHERE stream_id=?1 AND type='tool.state'
              AND json_extract(payload_json,'$.call_id')=?2 AND json_extract(payload_json,'$.name')='read'
              AND json_extract(payload_json,'$.state')='completed' ORDER BY seq DESC LIMIT 1)",
-            (&reg.session_id, call_id), |r| r.get::<_, Option<i64>>(0),
+            (sid, call_id), |r| r.get::<_, Option<i64>>(0),
         )?)
-    }).ok().flatten().map(|seq| format!("Evidence handle: {}", team::evidence_handle(&reg.session_id, seq)))
+    }).ok().flatten()?;
+    let handle = team::evidence_handle(sid, seq);
+    let (sid, job) = (sid.to_owned(), job.to_owned());
+    store.write_with(move |tx, _| team::register_read(tx, &sid, &job, seq)).ok()?
+        .then(|| format!("Evidence handle: {handle}"))
 }
 
 pub(super) async fn delivery(State(inner): State<Arc<AgyMcpInner>>, headers: HeaderMap, Json(args): Json<Value>) -> McpHttpReply {
     let reg = match authorized_session(&inner, &headers) { Ok(reg) => reg, Err(reply) => return reply };
-    let Some(store) = reg.image_store.filter(|_| reg.team_child) else {
+    let Some(store) = reg.image_store.filter(|_| reg.team_child || reg.team_root) else {
         return (StatusCode::NOT_FOUND, Json(json!({"error":"No active Ultra child"})));
     };
     let sid = reg.session_id;
     let result = match (args["op"].as_str(), args["through"].as_i64()) {
-        (Some("offer"), _) => store.read_with(|db| team::offer(db, &sid))
-            .map(|offer| offer.map_or_else(|| json!({"through":null,"text":""}), |o| json!({"through":o.through,"text":o.text}))),
+        (Some(op @ ("offer" | "offer_window")), _) => store.read_with(|db| {
+            if op == "offer_window" { team::offer_window(db, &sid) } else { team::offer(db, &sid) }
+        }).map(|offer| offer.map_or_else(|| json!({"through":null,"text":""}), |o| json!({"through":o.through,"text":o.text}))),
         (Some("sent"), Some(through)) if through > 0 => store.write_with(move |tx, _| team::advance(tx, &sid, through))
             .map(|()| json!({})),
         _ => return (StatusCode::BAD_REQUEST, Json(json!({"error":"Expected offer or sent with through"}))),

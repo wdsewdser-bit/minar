@@ -4,6 +4,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+mod verification;
+pub use verification::*;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TeamNeed {
     pub producer: String,
@@ -12,6 +15,8 @@ pub struct TeamNeed {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TeamCardSpec {
+    #[serde(default)]
+    pub acceptance: Option<TeamAcceptance>,
     pub task: String,
     pub needs: Option<TeamNeed>,
 }
@@ -39,8 +44,8 @@ pub(crate) fn bind(tx: &Transaction<'_>, job: &BackgroundSubagentJob, card: &Tea
             return Err(StoreError::InvalidArgument("needs.key cannot be empty".into()));
         }
     }
-    tx.execute("INSERT INTO team_card(child,job_id,task,needs_producer,needs_key) VALUES (?1,?2,?3,?4,?5)",
-        (&job.child, &job.id, &card.task, producer, key))?;
+    tx.execute("INSERT INTO team_card(child,job_id,task,needs_producer,needs_key,board_run,acceptance) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        (&job.child, &job.id, &card.task, producer, key, &job.origin_run, card.acceptance.as_ref().map(|a| json!(a).to_string())))?;
     Ok(())
 }
 
@@ -88,7 +93,7 @@ pub fn post_fact(tx: &Transaction<'_>, child: &str, key: Option<&str>, text: &st
 /// Unmatched publications ride the existing completion notice to the direct owner, not another wake.
 pub(crate) fn add_owner_notice(tx: &Transaction<'_>, job: &str, payload: &mut Value) -> Result<(), StoreError> {
     let mut stmt = tx.prepare("SELECT f.contract_key,f.body,f.evidence_seq,c.child FROM team_card c JOIN team_fact f
-        ON f.producer=c.child WHERE c.job_id=?1 AND f.owner_fallback ORDER BY f.seq")?;
+        ON f.producer=c.child WHERE c.job_id=?1 AND f.kind='fact' AND f.owner_fallback ORDER BY f.seq")?;
     let facts = stmt.query_map([job], |r| Ok(json!({"key":r.get::<_,Option<String>>(0)?,
         "text":r.get::<_,String>(1)?, "evidence":evidence(&r.get::<_,String>(3)?,r.get(2)?)})))?.collect::<Result<Vec<_>,_>>()?;
     if !facts.is_empty() {
@@ -98,6 +103,7 @@ pub(crate) fn add_owner_notice(tx: &Transaction<'_>, job: &str, payload: &mut Va
         let output = payload["output"].as_str().unwrap_or("");
         payload["output"] = json!(format!("{output}\n[Team: direct owner] {}", Value::Array(facts)));
     }
+    settlement_reminders(tx,job,payload)?;
     Ok(())
 }
 
@@ -116,19 +122,21 @@ pub fn read_root(conn: &Connection, root: &str, active_run: &str) -> Result<Valu
 
 pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Value, StoreError> {
     let mut cards = conn.prepare("SELECT child,label,task,state,needs_producer,needs_key FROM team_cards
-        WHERE team=?1 AND (owner=?2 OR child=?2 OR child=(SELECT needs_producer FROM team_card WHERE child=?2))
+        WHERE team=?1 AND (owner=?2 OR child=?2 OR child=(SELECT needs_producer FROM team_card WHERE child=?2)
+          OR EXISTS (SELECT 1 FROM team_fact q WHERE q.kind='question' AND q.producer=team_cards.child AND q.recipient=?2))
         ORDER BY admitted")?;
-    let cards = cards.query_map((team,recipient), |r| {
+    let mut cards = cards.query_map((team,recipient), |r| {
         let producer: Option<String> = r.get(4)?;
         let key: Option<String> = r.get(5)?;
         Ok(json!({"child":r.get::<_,String>(0)?, "label":r.get::<_,Option<String>>(1)?,
             "task":r.get::<_,String>(2)?,"job_state":r.get::<_,String>(3)?,
             "needs":producer.map(|p| json!({"producer":p,"key":key}))}))
     })?.collect::<Result<Vec<_>,_>>()?;
+    for card in &mut cards { extend_card(conn,card)?; }
     let mut facts = conn.prepare("SELECT f.seq,c.child,c.label,f.contract_key,f.body,f.evidence_seq,f.owner_fallback,
         (SELECT COUNT(*) FROM team_card d WHERE NOT f.owner_fallback AND d.needs_producer=c.child AND d.needs_key=f.contract_key),
         (SELECT COUNT(*) FROM team_card d WHERE NOT f.owner_fallback AND d.needs_producer=c.child AND d.needs_key=f.contract_key AND d.through_seq>=f.seq)
-        FROM team_fact f JOIN team_cards c ON c.child=f.producer WHERE c.team=?1
+        FROM team_fact f JOIN team_cards c ON c.child=f.producer WHERE c.team=?1 AND f.kind='fact'
         AND (c.owner=?2 OR c.child=?2 OR EXISTS(SELECT 1 FROM team_card d WHERE d.child=?2 AND
           NOT f.owner_fallback AND d.needs_producer=c.child AND d.needs_key=f.contract_key)) ORDER BY f.seq")?;
     let facts = facts.query_map((team,recipient), |r| Ok(json!({
@@ -142,27 +150,47 @@ pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Valu
 
 /// Offer a page in append order. Reading it does not mean any model request was sent.
 pub fn offer(conn: &Connection, child: &str) -> Result<Option<TeamOffer>, StoreError> {
-    let mut stmt = conn.prepare("SELECT f.seq,p.label,f.contract_key,f.body,f.evidence_seq,f.producer FROM team_cards d
-        JOIN team_fact f ON f.producer=d.needs_producer AND f.contract_key=d.needs_key
-        JOIN team_cards p ON p.child=f.producer
-        WHERE d.child=?1 AND d.state='running' AND NOT f.owner_fallback AND f.seq>d.through_seq ORDER BY f.seq LIMIT 8")?;
-    let mut rows = stmt.query([child])?;
+    offer_page(conn,child,8)
+}
+
+/// The new window's first request must include every pending directed update, not just one batch.
+pub fn offer_window(conn: &Connection, child: &str) -> Result<Option<TeamOffer>, StoreError> {
+    offer_page(conn,child,-1)
+}
+
+fn offer_page(conn: &Connection, child: &str, limit:i64) -> Result<Option<TeamOffer>, StoreError> {
+    let mut stmt = conn.prepare("SELECT f.seq,p.label,f.contract_key,f.body,f.evidence_seq,f.producer,f.kind,f.actor,f.question
+        FROM team_inbox i JOIN team_fact f ON f.seq=i.seq JOIN team_cards p ON p.child=f.producer
+        WHERE i.recipient=?1 AND (NOT EXISTS (SELECT 1 FROM team_card WHERE child=?1) OR
+          EXISTS (SELECT 1 FROM team_cards WHERE child=?1 AND state='running'))
+        AND f.seq>COALESCE((SELECT through_seq FROM team_card WHERE child=?1),
+            (SELECT through_seq FROM team_owner_cursor WHERE owner=?1),0) ORDER BY f.seq LIMIT ?2")?;
+    let mut rows = stmt.query((child,limit))?;
     let mut through = 0;
     let mut text = String::from("[Team updates]");
     while let Some(row) = rows.next()? {
         through = row.get(0)?;
-        let item = json!({"from":row.get::<_,Option<String>>(1)?,"key":row.get::<_,String>(2)?,
-            "text":row.get::<_,String>(3)?,
-            "evidence":evidence(&row.get::<_,String>(5)?,row.get(4)?)});
+        let kind:String=row.get(6)?;
+        let item = if kind == "fact" {
+            json!({"from":row.get::<_,Option<String>>(1)?,"key":row.get::<_,String>(2)?,
+                "text":row.get::<_,String>(3)?, "evidence":evidence(&row.get::<_,String>(5)?,row.get(4)?)})
+        } else {
+            json!({"kind":kind,"question":row.get::<_,Option<i64>>(8)?.unwrap_or(through),
+                "from":row.get::<_,String>(7)?,"card":row.get::<_,String>(5)?,"text":row.get::<_,String>(3)?})
+        };
         text.push('\n');
         text.push_str(&item.to_string());
     }
     Ok((through != 0).then_some(TeamOffer {through,text}))
 }
 
-pub fn advance(tx: &Transaction<'_>, child: &str, through: i64) -> Result<(), StoreError> {
-    tx.execute("UPDATE team_card SET through_seq=?2 WHERE child=?1 AND through_seq<?2 AND
-        EXISTS(SELECT 1 FROM team_fact f WHERE NOT f.owner_fallback AND f.seq=?2 AND f.producer=needs_producer AND f.contract_key=needs_key)",
-        (child,through))?;
+pub fn advance(tx: &Transaction<'_>, recipient: &str, through: i64) -> Result<(), StoreError> {
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM team_inbox WHERE recipient=?1 AND seq=?2)",(recipient,through),|r|r.get::<_,bool>(0))? {
+        return Ok(());
+    }
+    if tx.execute("UPDATE team_card SET through_seq=max(through_seq,?2) WHERE child=?1",(recipient,through))? == 0 {
+        tx.execute("INSERT INTO team_owner_cursor(owner,through_seq) VALUES (?1,?2) ON CONFLICT(owner)
+            DO UPDATE SET through_seq=max(through_seq,excluded.through_seq)",(recipient,through))?;
+    }
     Ok(())
 }

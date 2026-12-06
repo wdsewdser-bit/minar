@@ -1308,8 +1308,11 @@ export class ClaudeBridgeSession {
       };
       const control = {
         hooks, candidate: Boolean(candidate), budgetExhausted: () => budgetExhausted,
-        captureFirstRequest: candidate ? prompt => { firstSdkRequest = firstRequestSize(prompt); } : undefined,
-        frame: async msg => {
+        captureFirstRequest: candidate ? (prompt, teamBytes) => {
+          firstSdkRequest = firstRequestSize(prompt);
+          if (firstSdkRequest && teamBytes) firstSdkRequest.team_bytes = teamBytes;
+        } : undefined,
+        frame: async (msg, confirmFirstTeamOffer) => {
           if (!committed) {
             const sample = requestSample(msg);
             if (sample) candidateUsage = msg.message?.usage ?? msg.event?.message?.usage;
@@ -1341,6 +1344,9 @@ export class ClaudeBridgeSession {
               readyResolve(false);
               throw failed;
             }
+            // The new native model answered, and its window was activated. Confirm the
+            // offered prefix before releasing candidate tools (including the next batch).
+            await confirmFirstTeamOffer?.();
             this.activeTurn?.beginNativeWindow();
             if (this.activeTurn) this.activeTurn.windowTransition = false;
             this.emit('window_handoff', { session_id: sample.native, previous_session_id: candidate.old });
@@ -1418,7 +1424,20 @@ export class ClaudeBridgeSession {
     }
 
     const abortController = new AbortController();
-    const inputQueue = new AsyncInputQueue(p.prompt, p.sessionId || '');
+    const team = !interactive && teamUpdates(p.teamUpdatesEndpoint, p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN,
+      (code, text) => this.emitWarning(code, text));
+    let initialPrompt = p.prompt;
+    let teamTail = '', confirmFirstTeamOffer;
+    if (control?.candidate && team) {
+      const update = await team.offer('offer_window');
+      if (this.#turnGeneration !== turnGen || this.activeTurn?.interrupted) return;
+      if (update) {
+        teamTail = '\n\n' + update.text;
+        initialPrompt = Array.isArray(p.prompt) ? [...p.prompt, { type: 'text', text: teamTail }] : p.prompt + teamTail;
+        confirmFirstTeamOffer = () => team.sent(update.through);
+      }
+    }
+    const inputQueue = new AsyncInputQueue(initialPrompt, p.sessionId || '');
     const startupTimer = control?.candidate ? setTimeout(() => abortController.abort(), 90_000) : null;
     let detached = false;
 
@@ -1426,8 +1445,6 @@ export class ClaudeBridgeSession {
 
     const hooks = control?.hooks ?? {};
     const windowBatch = hooks.PostToolBatch?.[0];
-    const team = !interactive && teamUpdates(p.teamUpdatesEndpoint, p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN,
-      (code, text) => this.emitWarning(code, text));
     let requestedStop = false;
     let stoppedBatch = null;
     const tryBatchStop = async () => {
@@ -1488,8 +1505,8 @@ export class ClaudeBridgeSession {
     // Keep the exact options produced by the real-turn builder, including MCP and thinking.
     const { hooks: _turnHooks, ...cacheOptions } = sdkOptions;
     if (!interactive) this.#lastSdkOptions = cacheOptions;
-    const promptArg = !interactive && (p.streamingInput || p.quotaRunId) ? inputQueue : p.prompt;
-    if (!interactive) control?.captureFirstRequest?.(p.prompt);
+    const promptArg = !interactive && (p.streamingInput || p.quotaRunId) ? inputQueue : initialPrompt;
+    if (!interactive) control?.captureFirstRequest?.(initialPrompt, Buffer.byteLength(teamTail));
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
 
     // 若调用同步期内状态已被 stop() 推进，立刻关闭并丢弃，禁止写入成员句柄
@@ -1530,7 +1547,7 @@ export class ClaudeBridgeSession {
         } else if (!interactive && p.pollQuota && msg?.type === 'system' && msg.subtype === 'init') {
           void this.queryUsage();
         }
-        const accepted = !control || await control.frame(msg);
+        const accepted = !control || await control.frame(msg, confirmFirstTeamOffer);
         if (this.#turnGeneration !== turnGen) break;
         if (accepted) {
           const recording = team && team.frame(msg);
