@@ -310,3 +310,88 @@ fn nested_cards_keep_original_board_direct_owner_and_kind_on_resume() {
     assert!(team::resolve_card(&c, "root-run", "writer", "owner").is_err());
     assert_eq!(team::resolve_card(&c, "root-run", "member-b", "owner").unwrap().as_deref(), Some("member-b"));
 }
+
+#[test]
+fn lead_acceptance_waits_for_active_members_and_processed_results() {
+    fn insert(c: &mut Connection, parent: &str, child: &str, kind: TeamKind, acceptance: Option<team::TeamAcceptance>) -> BackgroundSubagentJob {
+        let mut j = spec("board", child, None);
+        j.parent = parent.into();
+        j.team.as_mut().unwrap().acceptance = acceptance;
+        let tx = c.transaction().unwrap();
+        session(&tx, child, Some(parent));
+        j.insert_with_kind(&tx, 0, kind).unwrap();
+        tx.commit().unwrap();
+        j
+    }
+    let mut c = db();
+    let named = insert(&mut c, "owner", "named", TeamKind::Lead,
+        Some(team::TeamAcceptance::NamedTest {command:"test fixture".into(), cwd:"src".into()}));
+    let judgment = insert(&mut c, "owner", "judgment", TeamKind::Lead, None);
+    let first = insert(&mut c, "named", "named-member", TeamKind::OneShot, None);
+    let second = insert(&mut c, "judgment", "judged-member", TeamKind::Resident, None);
+    let handle = team::evidence_handle("judgment", artifact(&mut c, &judgment));
+    let check = start(&mut c, &named);
+    end(&mut c, &check, Some(0));
+    settle(&mut c, &named, "succeeded");
+    settle(&mut c, &judgment, "succeeded");
+    let assert_blocked = |c: &mut Connection| {
+        assert!(team::lead_has_pending_members(c, "named").unwrap());
+        assert_eq!(state(c, "named"), "needs_work");
+        assert_eq!(state(c, "judgment"), "needs_work");
+        let tx = c.transaction().unwrap();
+        let err = team::accept(&tx, "owner", "judgment", &handle).unwrap_err();
+        assert!(err.to_string().contains("unprocessed member reports"));
+    };
+    assert_blocked(&mut c);
+    // Member success and terminal failure both have durable reports the lead must process.
+    settle(&mut c, &first, "succeeded");
+    settle(&mut c, &second, "failed");
+    assert_blocked(&mut c);
+
+    let tx = c.transaction().unwrap();
+    harness_store::mark_job_notification_delivered_in_tx(&tx, &format!("notif-subagent-{}",first.id), 20).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(state(&c, "named"), "accepted");
+    assert_eq!(state(&c, "judgment"), "needs_work", "another lead cannot acknowledge our member");
+    let tx = c.transaction().unwrap();
+    harness_store::mark_job_notification_delivered_in_tx(&tx, &format!("notif-subagent-{}",second.id), 20).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(state(&c, "judgment"), "ready_to_verify");
+    let tx = c.transaction().unwrap();
+    assert_eq!(team::accept(&tx, "owner", "judgment", &handle).unwrap()["accepted"], true);
+    tx.commit().unwrap();
+}
+
+#[test]
+fn lead_gate_tracks_the_actual_latest_member_attempt_even_if_its_card_stays_accepted() {
+    let mut c = db();
+    let mut lead = spec("board", "lead", None);
+    lead.team.as_mut().unwrap().acceptance = Some(team::TeamAcceptance::NamedTest {command:"test fixture".into(), cwd:"src".into()});
+    let mut member = spec("lead-turn", "member", None);
+    member.parent = "lead".into();
+    member.team.as_mut().unwrap().acceptance = lead.team.as_ref().unwrap().acceptance.clone();
+    let tx = c.transaction().unwrap();
+    session(&tx, "lead", Some("owner"));
+    lead.insert_with_kind(&tx, 0, TeamKind::Lead).unwrap();
+    session(&tx, "member", Some("lead"));
+    member.insert_with_kind(&tx, 0, TeamKind::OneShot).unwrap();
+    tx.commit().unwrap();
+    let check = start(&mut c, &member);
+    end(&mut c, &check, Some(0));
+    settle(&mut c, &member, "succeeded");
+    assert_eq!(state(&c, "member"), "accepted");
+    let tx = c.transaction().unwrap();
+    harness_store::mark_job_notification_delivered_in_tx(&tx, "notif-subagent-job-member", 11).unwrap();
+    tx.commit().unwrap();
+    assert!(!team::lead_has_pending_members(&c, "lead").unwrap());
+    let retry = resume(&mut c, &member, "retry-member");
+    assert_eq!(state(&c, "member"), "accepted");
+    assert!(team::lead_has_pending_members(&c, "lead").unwrap());
+    settle(&mut c, &retry, "cancelled");
+    assert!(team::lead_has_pending_members(&c, "lead").unwrap(), "Stop still leaves a report");
+    let tx = c.transaction().unwrap();
+    // Rollback invalidates the attempt and withdraws its notice; verified work stays accepted.
+    tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.rollback_cancel',json('true')) WHERE id=?1", [&retry.id]).unwrap();
+    tx.commit().unwrap();
+    assert!(!team::lead_has_pending_members(&c, "lead").unwrap());
+}

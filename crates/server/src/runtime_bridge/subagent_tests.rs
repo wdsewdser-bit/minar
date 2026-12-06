@@ -2882,13 +2882,14 @@ async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_car
             }
         }).await.unwrap()
     }};
+    let member=ultra_api::wait_for_ultra_card(&f,&id,"one_shot").await;
+    p.push_med(vec![ModelEvent::TextDelta{text:"Lead processed the member result".into()}]);
+    release.notify_one();
+    wait(member).await;
     wait(id.clone()).await;
     let accepted_job=|| f.service.store.read_with(|db| Ok(db.query_row(
         "SELECT job_id FROM team_cards WHERE child=?1 AND card_state='accepted'",[&id],|r|r.get::<_,String>(0))?)).unwrap();
     let original=accepted_job();
-    let member=f.service.store.read_with(|db| Ok(db.query_row(
-        "SELECT child FROM team_cards WHERE owner=?1 AND state='running'",[&id],|r|r.get::<_,String>(0))?)).unwrap();
-    release.notify_one(); wait(member).await;
     p.push_med(tool_call_events("get-member","subagent",json!({"action":"list"})));
     p.push_med(tool_call_events("new-member","subagent",json!({"kind":"resident","task":"Should not admit"})));
     p.push_med(vec![ModelEvent::TextDelta{text:"Collected".into()}]);
@@ -2904,4 +2905,83 @@ async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_car
         if call_id.as_str()=="get-member" && content.contains("SYNTHETIC_LATE_REPORT"))));
     assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,is_error:true,..}
         if call_id.as_str()=="new-member")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retries_same_route() {
+    let (f, p, sid) = setup_tiered_fixture("auto_approve").await;
+    let late_provider = Arc::new(RecordingSubagentProvider::default());
+    f.service.registry.register(ProviderEntry { id:"synthetic-late".into(),kind:"anthropic".into(),base_url:String::new(),
+        models:vec!["model-late".into()],has_key:true,provider:Some(late_provider.clone()) });
+    f.service.tier_set(&f.admin, command("late-tier", json!({"scope":"machine","tier":"xhigh",
+        "primary":{"provider_id":"synthetic-late","model_id":"model-late","default_thinking":"off"}}))).await.unwrap();
+    let root = sid.clone();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [root])?;
+        Ok(())
+    }).unwrap();
+    f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let call = |id: &str, args: Value| runner.dispatch_subagent(CallId::new(id), args,
+        CancellationToken::new(), Some(RunId::new("synthetic-board")));
+    let wait = |lead: String| {
+        let registry = f.service.registry.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while registry.subagent_runs.lock().unwrap().contains_key(&lead) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("lead settled");
+        }
+    };
+    p.push_med(tool_call_events("member", "subagent",
+        json!({"kind":"one_shot","tier":"high","task":"Check synthetic build"})));
+    p.push_med(tool_call_events("later-member", "subagent",
+        json!({"kind":"resident","tier":"xhigh","task":"Check second synthetic build"})));
+    p.push_med(vec![ModelEvent::TextDelta { text: "Initial lead report".into() }]);
+    p.push_med_error(ProviderError::Protocol { message: "synthetic wake rejected".into() });
+    p.push_high(vec![ModelEvent::TextDelta { text: "SYNTHETIC_RETRY_RECEIPT".into() }]);
+    let release = Arc::new(tokio::sync::Notify::new());
+    late_provider.low_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
+        vec![ModelEvent::TextDelta { text: "SYNTHETIC_REMAINING_MEMBER".into() }]));
+    let first = call("lead", json!({"kind":"lead","task":"Lead fixture"})).await;
+    assert!(!first.is_error, "{}", first.output);
+    let lead = first.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+    wait(lead.clone()).await;
+    let notice = f.service.store.list_undelivered_job_notifications(Some(&lead)).unwrap()
+        .into_iter().find(|row| row.kind == "job.subagent").expect("failed wake left the member report undelivered");
+    assert!(notice.payload.contains("SYNTHETIC_RETRY_RECEIPT"));
+    let only_lead = |r: &&PreparedRequest| r.session_id.as_str() == lead;
+    let latest_text = |r: &PreparedRequest| r.messages.iter().rev().find(|m| m.role == Role::User).unwrap()
+        .blocks.iter().filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None }).collect::<String>();
+    let first = p.take_requests();
+    let failed: Vec<_> = first.iter().filter(only_lead).collect();
+    assert_eq!(failed.len(), 4, "the failure must not spin up another automatic retry");
+    assert_eq!(failed.iter().map(|r| &r.run_id).collect::<std::collections::HashSet<_>>().len(), 2);
+    assert_eq!(latest_text(failed[3]).matches("<task-notification>").count(), 1);
+    assert_eq!(latest_text(failed[3]).matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(), 1);
+    assert_eq!(f.service.session_subagents(json!({"session_id":sid,"include_team_board":true})).unwrap()
+        ["team_board"]["cards"][0]["card_state"], "needs_work");
+
+    p.push_med(vec![ModelEvent::TextDelta { text: "Explicit resume accepted".into() }]);
+    p.push_med(vec![ModelEvent::TextDelta { text: "Member report processed on the same route".into() }]);
+    p.push_med(vec![ModelEvent::TextDelta { text: "Remaining member processed".into() }]);
+    let resumed = call("resume", json!({"resume":lead,"task":"Continue the lead"})).await;
+    assert!(!resumed.is_error, "{}", resumed.output);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("explicit resume processes first report before the other member finishes");
+    release.notify_one();
+    wait(lead.clone()).await;
+    let resumed_calls = p.take_requests();
+    let resumed: Vec<_> = resumed_calls.iter().filter(only_lead).collect();
+    assert_eq!(resumed.len(), 3, "one explicit resume, the pending report, and the other member from the old actor");
+    assert_eq!(resumed.iter().map(|r| &r.run_id).collect::<std::collections::HashSet<_>>().len(), 3);
+    assert_eq!(latest_text(resumed[2]).matches("<result>SYNTHETIC_REMAINING_MEMBER</result>").count(), 1);
+    assert_eq!(latest_text(resumed[1]).matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(), 1);
+    assert_eq!((resumed[1].provider_id.as_str(), resumed[1].model_id.as_str(), resumed[1].tier), ("tiered", "model-med", Tier::Med));
+    assert!(f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some());
 }

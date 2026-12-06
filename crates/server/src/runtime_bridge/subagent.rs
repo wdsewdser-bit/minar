@@ -293,7 +293,7 @@ impl BackgroundDispatch {
     fn admit(&mut self, name: &str, task_summary: &str) {
         if let (Some(job), Some(reply)) = (&self.job, self.admission.take()) {
             let identity = dispatch_identity(name, &job.child, task_summary);
-            let delivery = if self.by_lead { "成员已在后台派发。继续你的工作；需要结果时用 subagent(action:list) 查看。" }
+            let delivery = if self.by_lead { "成员已在后台派发。结果会沿现有作业通知直接送到你；继续你的工作，不用轮询。" }
                 else { "子代理已在后台派发。结果会自动送达，无需轮询。" };
             let _ = reply.send(ToolExecResult::ok_readonly(format!(
                 "{delivery}\n{identity}\n\n[subagent_id: {}]", job.child

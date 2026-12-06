@@ -150,7 +150,7 @@ async fn ultra_api_admitted_fresh_child_can_publish_on_its_card_without_reroutin
         .iter().any(|v|v=="post_fact"));
 }
 
-async fn wait_for_ultra_card(f: &Fixture, owner: &str, kind: &str) -> String {
+pub(super) async fn wait_for_ultra_card(f: &Fixture, owner: &str, kind: &str) -> String {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let found = f.service.store.read_with(|db| {
@@ -212,7 +212,7 @@ async fn ultra_native_lead_can_dispatch_one_layer_but_member_cannot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ultra_stop_finished_lead_stops_its_running_member() {
+async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
     let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
     let root = sid.clone();
     f.service.store.write_with(move |tx,_| {
@@ -236,10 +236,10 @@ async fn ultra_stop_finished_lead_stops_its_running_member() {
     let lead = wait_for_ultra_card(&f,&sid,"lead").await;
     let _member = wait_for_ultra_card(&f,&lead,"resident").await;
     tokio::time::timeout(Duration::from_secs(10), async {
-        while !started.load(Ordering::SeqCst) || f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead) {
+        while !started.load(Ordering::SeqCst) || f.events(&lead, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("lead finished, member still running");
+    }).await.expect("lead ended its first turn, member still running");
     assert!(!cancelled.load(Ordering::SeqCst));
     assert_eq!(f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":lead})).unwrap()["status"],"requested");
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -271,6 +271,9 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
   if(p.model==='synthetic-root' && !prompt.includes('<task-notification>')){
     const reply=await post('subagent',{task:'Synthetic lead objective',kind:'lead',context:'fresh',allow_write:false});
     text=reply.ok?'root admitted lead':reply.output;
+  } else if(p.model==='synthetic-lead' && prompt.includes('<task-notification>')) {
+    if(!prompt.includes('member completed'))throw Error('missing member result in lead wake');
+    text='lead consumed member report';
   } else if(p.model==='synthetic-lead'){
     if(env.HARNESS_DISABLE_SUBAGENT!=='false'||!p.team_updates_endpoint)throw Error('lead lost MCP capability');
     const server=p.mcp_servers.harness;
@@ -323,6 +326,11 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("readonly member posted its result");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.events(&lead,"message.finalized").iter().any(|e| e["text"]=="lead consumed member report") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("Claude lead received the same member completion through its bridge");
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
@@ -339,4 +347,73 @@ async fn ultra_nested_write_approval_still_reaches_the_main_session() {
     f.service.permission_reply(&f.admin, command("allow-nested-write",
         json!({"permission_id":id,"decision":"once"}))).unwrap();
     assert_eq!(receipt.await.unwrap().as_str(),"once");
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_member_result_wakes_the_idle_direct_lead_before_reporting_to_main() {
+    let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
+    let root = sid.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[&root])?;
+        Ok(())
+    }).unwrap();
+    p.push_low(tool_call_events("dispatch-lead","subagent",json!({
+        "task":"Lead synthetic interface work", "kind":"lead", "context":"fresh"
+    })));
+    p.push_low(vec![ModelEvent::TextDelta{text:"Main dispatched".into()}]);
+    p.push_med(tool_call_events("dispatch-member","subagent",json!({
+        "task":"Check synthetic contract", "kind":"one_shot", "context":"fresh", "tier":"high"
+    })));
+    p.push_med(vec![ModelEvent::TextDelta{text:"Lead ended initial turn".into()}]);
+    let release=Arc::new(tokio::sync::Notify::new());
+    p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
+        vec![ModelEvent::TextDelta{text:"SYNTHETIC_LATE_MEMBER_RESULT".into()}]));
+    let wake_release=Arc::new(tokio::sync::Notify::new());
+    p.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(wake_release.clone(),
+        vec![ModelEvent::TextDelta{text:"SYNTHETIC_INTEGRATED_BY_LEAD".into()}]));
+    send(&f,&sid,"idle-lead-wake").await;
+    let lead=wait_for_ultra_card(&f,&sid,"lead").await;
+    let member=wait_for_ultra_card(&f,&lead,"one_shot").await;
+    tokio::time::timeout(Duration::from_secs(10),async {
+        while f.events(&lead,"run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("first lead turn ended without waiting in a tool");
+    assert!(f.events(&lead,"input.enqueued").iter().all(|e| e["role"]!="system_notification"));
+    assert_eq!(f.service.store.read_with(|db| Ok(db.query_row(
+        "SELECT state FROM team_cards WHERE child=?1",[&lead],|r| r.get::<_,String>(0))?)).unwrap(),"running");
+    assert!(!f.service.store.read_with(|db| Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM job_notification WHERE session_id=?1 AND json_extract(payload,'$.child_id')=?2)",
+        (&sid,&lead),|r|r.get::<_,bool>(0))?)).unwrap(),"main should not receive the lead's initial report");
+
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10),async {
+        while !f.events(&lead,"input.enqueued").iter().any(|e| e["role"]=="system_notification") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("member result enqueued directly to lead");
+    assert!(f.service.store.read_with(|db| harness_store::team::lead_has_pending_members(db,&lead)).unwrap(),
+        "enqueueing a result is not the same as the lead processing it");
+    wake_release.notify_one();
+    let receipt = tokio::time::timeout(Duration::from_secs(10),async {
+        loop {
+            let result=f.service.store.read_with(|db| Ok(db.query_row(
+                "SELECT (SELECT delivered_at FROM job_notification WHERE session_id=?1 AND json_extract(payload,'$.child_id')=?2),
+                        (SELECT json_extract(payload,'$.output') FROM job_notification WHERE session_id=?3 AND json_extract(payload,'$.child_id')=?1)",
+                (&lead,&member,&sid), |r| Ok((r.get::<_,Option<i64>>(0)?,r.get::<_,Option<String>>(1)?)))?)).unwrap();
+            if let (Some(delivered),Some(output))=result {break (delivered,output);}
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the direct lead processes the report and then main receives its final report");
+    assert!(receipt.0>0);
+    assert_eq!(receipt.1,"SYNTHETIC_INTEGRATED_BY_LEAD");
+    let notices:Vec<_>=f.events(&lead,"input.enqueued").into_iter().filter(|e| e["role"]=="system_notification").collect();
+    assert_eq!(notices.len(),1);
+    assert_eq!(notices[0]["notification"]["child_id"],member);
+    let requests=p.take_requests();
+    assert!(requests.iter().filter(|r|r.session_id.as_str()==lead)
+        .flat_map(|r|&r.messages).flat_map(|m|&m.blocks).any(|b|matches!(b,
+            Block::Text{text} if text.contains("<task-notification>") && text.contains("SYNTHETIC_LATE_MEMBER_RESULT"))));
+    assert!(f.events(&sid,"input.enqueued").iter().all(|e|e["notification"]["child_id"]!=member));
 }

@@ -3964,8 +3964,11 @@ where
             usage: None,
         };
         let notification_turn = !turn.request.job_notification_ids.is_empty();
+        let lead_member_wake = notification_turn && self.in_turn_rollover_limit.is_some()
+            && turn.request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent");
         let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
-            || (status == RunStatus::Failed && turn.provider_failed && !turn.quota_recovery_scheduled));
+            || (status == RunStatus::Failed && turn.provider_failed && !turn.quota_recovery_scheduled)
+            || (lead_member_wake && status != RunStatus::Succeeded));
         if self.in_turn_rollover_limit.is_some() && status != RunStatus::Succeeded {
             if let Err(error) = self.persist_delegation_segment(&mut turn) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {

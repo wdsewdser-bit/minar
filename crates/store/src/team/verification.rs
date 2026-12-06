@@ -127,13 +127,21 @@ fn once(tx:&Transaction<'_>,child:&str,gap:&str)->Result<bool,StoreError> {
     Ok(tx.execute("INSERT OR IGNORE INTO team_reminder(child,gap) VALUES (?1,?2)",(child,gap))? != 0)
 }
 
+pub fn lead_has_pending_members(conn: &Connection, lead: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM team_member_pending WHERE owner=?1)",
+        [lead], |r| r.get(0))?)
+}
+
 pub fn accept(tx:&Transaction<'_>,actor:&str,child:&str,handle:&str)->Result<Value,StoreError> {
-    let (owner,job,state,kind,criterion):(String,String,String,Option<String>,String)=tx.query_row(
+    let (owner,job,state,kind,criterion,role):(String,String,String,Option<String>,String,TeamKind)=tx.query_row(
         "SELECT owner,job_id,card_state,json_extract(acceptance,'$.kind'),
-           coalesce(json_extract(acceptance,'$.criterion'),task) FROM team_cards WHERE child=?1",
-        [child],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or_else(||invalid("Unknown card"))?;
+           coalesce(json_extract(acceptance,'$.criterion'),task),kind FROM team_cards WHERE child=?1",
+        [child],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?.ok_or_else(||invalid("Unknown card"))?;
     if child==actor || owner!=actor {return Err(invalid("Only the direct owner can accept this card"));}
     if kind.as_deref()==Some("named_test"){return Err(invalid("Named tests are accepted from host process results only"));}
+    if role==TeamKind::Lead && lead_has_pending_members(tx,child)? {
+        return Err(invalid("The lead still has running members or unprocessed member reports"));
+    }
     if state!="ready_to_verify"{return Err(invalid("The current job is not ready to verify"));}
     let read = handle_seq(child,handle);
     let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM team_artifact WHERE job_id=?1 AND read_seq=?2)",(&job,read),|r|r.get(0))?;

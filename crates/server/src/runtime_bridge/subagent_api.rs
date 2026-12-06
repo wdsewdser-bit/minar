@@ -250,6 +250,11 @@ impl Report {
     }
 }
 
+fn uncollected_changes(registry: &ProviderRegistry, child: &str, claude: bool) -> usize {
+    if !claude { return 0; }
+    registry.agy_mcp().take_completed(child).into_iter().map(|(_, _, result)| result.applied_file_changes).sum()
+}
+
 impl SessionToolRunner {
     pub(super) async fn run_api_child(&self, mut dispatch: Dispatch<'_>) -> Report {
         let max_rollovers = match dispatch.max_rollovers.filter(|v| !v.is_null()) {
@@ -274,7 +279,8 @@ impl SessionToolRunner {
         };
         let _parent_pending = dispatch.background.is_none().then(||
             turns::PendingSubmission::new(Arc::clone(&submissions), self.session_id.clone()));
-        let pending = turns::PendingSubmission::new(submissions, child_id.clone());
+        let pending = || turns::PendingSubmission::new(Arc::clone(&submissions), child_id.clone());
+        let mut first_pending = Some(pending());
         let mut features = self.features.lock().expect("features").clone();
         settings.restrict(&mut features);
         if is_claude {
@@ -328,6 +334,17 @@ impl SessionToolRunner {
         // A closed lead can still read its members' reports on an explicit resume. Only its
         // currently bound team job can admit another member; see dispatch_subagent.
         let team_lead = dispatch.team_kind == Some(TeamKind::Lead);
+        if team_lead && team && dispatch.is_resume {
+            // An explicit resume, unlike a member completion, can retry a failed
+            // notification turn. Keep the open receipt and use the same next wake.
+            let key = format!("job_wake_paused:{child_id}");
+            if let Err(error) = self.store.write_with(move |tx, _| {
+                tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+                Ok(())
+            }) {
+                return Report::error(error);
+            }
+        }
         let info = json!({
             "call_id": dispatch.call_id, "child_id": child_id, "child_session": true,
             "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
@@ -513,7 +530,7 @@ impl SessionToolRunner {
                 None => "For a judgment deliverable, read the actual artifact and cite its host-printed evidence handle in a team fact or final report.".into(),
             };
             let members = if team_lead {
-                "\nYou may dispatch fresh one_shot or resident members. Their completion does not wake this lead. Use subagent(action:list) to read their results when needed."
+                "\nYou may dispatch fresh one_shot or resident members. Their reports arrive as direct task notifications; don't poll. Continue your card with the evidence each report adds."
             } else { "" };
             format!("{effective_brief}\n\n[Team card]\n{instructions}{members}")
         } else { effective_brief };
@@ -533,89 +550,135 @@ impl SessionToolRunner {
             .filter(|&n| n > 0)
             .unwrap_or(8_192)
             .min((window / 4).clamp(1, 16_384));
-        let mut reply = match handle.submit_turn_channel(request).await {
-            Ok(reply) => reply,
-            Err(error) => return Report::error(error),
-        };
-        let run_id = RunId::new(format!("{child_id}-run-{initial_run_seq}"));
-        let idle = super::subagent_timeout(&execution.activity, dispatch.timeout, dispatch.automatic);
-        tokio::pin!(idle);
+        let max_output = request.max_output_tokens;
         let mut timed_out = false;
         let mut stopped = None;
-        let outcome = tokio::select! {
-            result = &mut reply => result,
-            _ = dispatch.cancel.cancelled() => {
-                stopped = Some("子代理已取消 / cancelled");
-                let _ = handle.cancel_run(run_id.clone()).await;
-                reply.await
+        let mut changes = 0;
+        let mut failure;
+        let mut notification = false;
+        let outcome = loop {
+            let guard = first_pending.take().unwrap_or_else(&pending);
+            let mut reply = match handle.submit_turn_channel(request).await {
+                Ok(reply) => reply,
+                Err(error) => {
+                    let _ = handle.shutdown().await;
+                    let mut report = Report::error(error);
+                    report.child_session = true;
+                    report.changes = changes;
+                    return report;
+                }
+            };
+            execution.activity.touch();
+            let idle = super::subagent_timeout(&execution.activity, dispatch.timeout, dispatch.automatic);
+            tokio::pin!(idle);
+            let response = tokio::select! {
+                result = &mut reply => result,
+                _ = dispatch.cancel.cancelled() => {
+                    stopped = Some("子代理已取消 / cancelled");
+                    let _ = handle.cancel_active_turn().await;
+                    reply.await
+                }
+                _ = &mut idle => {
+                    timed_out = true;
+                    stopped = Some("未完成：子代理超时 / deadline exceeded");
+                    let _ = handle.cancel_active_turn().await;
+                    reply.await
+                }
+            };
+            let response = response.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string()));
+            let mut outcome = match response {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let _ = handle.shutdown().await;
+                    let mut report = Report::error(stopped.unwrap_or(&error));
+                    report.changes = changes + uncollected_changes(registry, child_id, is_claude);
+                    report.timed_out = timed_out;
+                    report.cancelled = !timed_out && dispatch.cancel.is_cancelled();
+                    report.child_session = true;
+                    let partial = execution.partial.lock().expect("partial");
+                    report.usage = partial.total_usage();
+                    report.usage_is_partial = partial.usage_is_partial();
+                    report.actual_model = partial.actual_model.clone();
+                    return report;
+                }
+            };
+            let run_id = outcome.run_id.clone();
+            // Completed steps are already written by the actor. Only salvage text
+            // from an interrupted stream, otherwise its ledger would be duplicated.
+            let uncommitted = {
+                let partial = execution.partial.lock().expect("partial");
+                let raw = partial.current_text.as_str();
+                if outcome.assistant_text.ends_with(raw) { String::new() } else { raw.to_owned() }
+            };
+            if is_claude {
+                if let Some(error) = stopped.or(outcome.error.as_deref()).filter(|error| !error.contains(ROLLOVER_PAUSE_PREFIX)) {
+                    let _ = append_internal_event(&self.dispatcher, child_id, "error.recorded", Some(run_id.as_str()), json!({
+                        "code": if timed_out { "TIMEOUT" } else if dispatch.cancel.is_cancelled() { "CANCELLED" } else { "SUBAGENT_FAILED" },
+                        "scope": "subagent", "session_id": child_id, "run_id": run_id,
+                        "message_key": error, "retryable": false, "terminal": true,
+                    }), None, auth::now_ms());
+                }
             }
-            _ = &mut idle => {
-                timed_out = true;
-                stopped = Some("未完成：子代理超时 / deadline exceeded");
-                let _ = handle.cancel_run(run_id.clone()).await;
-                reply.await
+            failure = turns::finalize_turn_outcome(&self.dispatcher, &self.store, registry, child_id,
+                run_id.as_str(), &features, &mut outcome, guard, notification, Some(&uncommitted))
+                .err().map(|error| error.to_string());
+            changes += outcome.applied_file_changes;
+            if !team_lead || team_job.is_none() || stopped.is_some() || failure.is_some() || outcome.status != RunStatus::Succeeded {
+                break outcome;
+            }
+            // No polling or secondary queue: hold this actor across idle, then reuse the
+            // regular durable job notification and same actor/provider when members report.
+            // Ask whether anyone is live before reading receipts: a member persists its
+            // receipt before removing the live slot, so the last result cannot be missed.
+            let follow_up = async {
+                loop {
+                    // A resumed lead can still have members launched by its previous
+                    // actor. Listen to the existing member lifetimes, not a parent-bound signal.
+                    let members: Vec<_> = registry.subagent_runs.lock().expect("subagent runs")
+                        .values().filter(|run| run.parent == *child_id).map(|run| run.done.clone()).collect();
+                    let rows = self.store.pending_subagent_notifications(child_id, auth::now_ms())?;
+                    if !rows.is_empty() {
+                        return super::job_notifications::accept_lead_notifications(&self.store, &self.dispatcher,
+                            registry, child_id, &dispatch.provider_id, &dispatch.model_id, &rows);
+                    }
+                    if members.is_empty() { return Ok(None); }
+                    futures_util::future::select_all(members.into_iter()
+                        .map(CancellationToken::cancelled_owned).map(Box::pin)).await;
+                }
+            };
+            match tokio::select! {
+                biased;
+                _ = dispatch.cancel.cancelled() => { stopped = Some("子代理已取消 / cancelled"); Ok(None) },
+                next = follow_up => next,
+            } {
+                Ok(Some(mut next)) => {
+                    next.max_output_tokens = max_output;
+                    request = next;
+                    notification = true;
+                }
+                Ok(None) => {
+                    if stopped.is_none() {
+                        match self.store.read_with(|db| harness_store::team::lead_has_pending_members(db, child_id)) {
+                            Ok(false) => {}
+                            Ok(true) => failure = Some("Lead has unprocessed member results; resume the lead when its route is available.".into()),
+                            Err(err) => failure = Some(err.to_string()),
+                        }
+                    }
+                    break outcome;
+                }
+                Err(err) => { failure = Some(err.to_string()); break outcome; }
             }
         };
         let _ = handle.shutdown().await;
         // On cancellation the actor may have stopped collecting before the MCP batch ended.
-        let remaining_changes = if is_claude {
-            registry.agy_mcp().take_completed(child_id).into_iter()
-                .map(|(_, _, result)| result.applied_file_changes).sum()
-        } else { 0 };
-        let outcome = outcome
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()));
-        let mut outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let mut report = Report::error(stopped.unwrap_or(&error));
-                report.changes = remaining_changes;
-                report.timed_out = timed_out;
-                report.cancelled = !timed_out && dispatch.cancel.is_cancelled();
-                report.child_session = true;
-                let partial = execution.partial.lock().expect("partial");
-                report.usage = partial.total_usage();
-                report.usage_is_partial = partial.usage_is_partial();
-                report.actual_model = partial.actual_model.clone();
-                return report;
-            }
-        };
+        changes += uncollected_changes(registry, child_id, is_claude);
         let partial = execution.partial.lock().expect("partial");
-        // Completed steps are already written by the actor. Only salvage text from
-        // an interrupted provider stream here, otherwise its ledger would be duplicated.
-        let raw = partial.current_text.as_str();
-        let uncommitted_text = if outcome.assistant_text.ends_with(raw) {
-            ""
-        } else {
-            raw
-        };
-        if is_claude {
-            if let Some(error) = stopped.or(outcome.error.as_deref()).filter(|error| !error.contains(ROLLOVER_PAUSE_PREFIX)) {
-                let _ = append_internal_event(&self.dispatcher, child_id, "error.recorded", Some(run_id.as_str()), json!({
-                    "code": if timed_out { "TIMEOUT" } else if dispatch.cancel.is_cancelled() { "CANCELLED" } else { "SUBAGENT_FAILED" },
-                    "scope": "subagent", "session_id": child_id, "run_id": run_id,
-                    "message_key": error, "retryable": false, "terminal": true,
-                }), None, auth::now_ms());
-            }
-        }
-        let finalized = turns::finalize_turn_outcome(
-            &self.dispatcher,
-            &self.store,
-            registry,
-            child_id,
-            run_id.as_str(),
-            &features,
-            &mut outcome,
-            pending,
-            false,
-            Some(uncommitted_text),
-        );
         let clean =
             |text: &str| extract_notes_with_seqs(text, &features, &BTreeSet::new()).cleaned_text;
         let report = clean(&outcome.final_assistant_text);
         let error = stopped
             .map(str::to_owned)
-            .or_else(|| finalized.err().map(|e| e.to_string()))
+            .or(failure)
             .or_else(|| {
                 if outcome.status != RunStatus::Succeeded {
                     Some(
@@ -686,7 +749,7 @@ impl SessionToolRunner {
         };
         Report {
             output,
-            changes: outcome.applied_file_changes + remaining_changes,
+            changes,
             usage: partial.total_usage(),
             usage_is_partial: partial.usage_is_partial(),
             actual_model: partial.actual_model.clone(),

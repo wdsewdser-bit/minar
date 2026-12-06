@@ -350,6 +350,20 @@ fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotifica
     accept_notifications(store, dispatcher, std::slice::from_ref(row), None)
 }
 
+/// A live Ultra lead has its own actor and no root wake worker. Turn its direct
+/// member receipts into the same ordinary notification input, without rerouting it.
+pub(super) fn accept_lead_notifications(
+    store: &Store, dispatcher: &Dispatcher, registry: &ProviderRegistry, sid: &str,
+    provider: &str, model: &str, rows: &[JobNotificationRecord],
+) -> Result<Option<TurnRequest>> {
+    let route = quota_automation::current_account(registry, provider, model)
+        .map(|account| (account, provider.to_owned(), model.to_owned()));
+    if let Some((account, provider, model)) = &route {
+        if quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? { return Ok(None); }
+    }
+    accept_notifications(store, dispatcher, rows, route)
+}
+
 fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord], route: Option<(String, String, String)>) -> Result<Option<TurnRequest>> {
     let row = &rows[0];
     if route.is_some() && !store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
