@@ -115,6 +115,7 @@ impl ChildUsageMeter {
 
 pub(in crate::runtime_bridge) struct ClaudeChild {
     pub team: bool,
+    pub team_resume: bool,
     pub max_rollovers: u64,
     pub fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
     pub readonly: bool,
@@ -268,6 +269,13 @@ impl SessionToolRunner {
         let registry = &dispatch.registry;
         let is_claude = registry.get_provider(&dispatch.provider_id)
             .is_some_and(|entry| matches!(entry.kind.as_str(), "claude" | "claude-bridge"));
+        let has_native_resume = is_claude && registry.get_provider(&dispatch.provider_id).is_some_and(|entry| {
+            registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child_id)).is_some()
+                || super::checkpoints::load_backend_resume(&self.store, &entry.kind, child_id).is_some()
+        });
+        if dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident) && is_claude && !has_native_resume {
+            return Report::error("The resident's native Claude session is unavailable; dispatch a fresh resident instead of silently resetting it");
+        }
         let settings = ChildSettings { readonly: dispatch.readonly, max_rollovers, native_claude: is_claude };
         let Some(submissions) = registry
             .pending_submissions
@@ -365,6 +373,7 @@ impl SessionToolRunner {
             None,
             now,
         );
+        if dispatch.team_kind == Some(TeamKind::Resident) { self.resident_board_changed(); }
         if let Some(bg) = dispatch.background.as_deref_mut() { bg.admit(dispatch.child_name, dispatch.task_summary); }
         let initial_run_seq = if dispatch.is_resume {
             sessions::next_run_seq_for_stream(&self.store, child_id)
@@ -384,10 +393,6 @@ impl SessionToolRunner {
         } else {
             None
         };
-        let has_native_resume = is_claude && registry.get_provider(&dispatch.provider_id).is_some_and(|entry| {
-            registry.claude_bridge().and_then(|bridge| bridge.claude_session_id(child_id)).is_some()
-                || super::checkpoints::load_backend_resume(&self.store, &entry.kind, child_id).is_some()
-        });
         // Rebuilt Harness messages are supplied directly to API providers. An
         // SDK turn without a native session sends only the latest user prompt,
         // so it still needs the public history fallback even if replay succeeded.
@@ -461,6 +466,7 @@ impl SessionToolRunner {
             team_lead,
             claude: is_claude.then(|| ClaudeChild {
                 team,
+                team_resume: team && dispatch.is_resume && dispatch.team_kind == Some(TeamKind::Resident),
                 max_rollovers,
                 fork_catalog: dispatch.fork_catalog.take(),
                 readonly: settings.readonly,
@@ -530,7 +536,7 @@ impl SessionToolRunner {
                 None => "For a judgment deliverable, read the actual artifact and cite its host-printed evidence handle in a team fact or final report.".into(),
             };
             let members = if team_lead {
-                "\nYou may dispatch fresh one_shot or resident members. Their reports arrive as direct task notifications; don't poll. Continue your card with the evidence each report adds."
+                "\nYou may dispatch fresh one_shot or resident members. Their reports arrive as direct task notifications; don't poll. Resume a resident by ID with the next task on the same route; board changes do not wake it. Finishing your card releases your residents."
             } else { "" };
             format!("{effective_brief}\n\n[Team card]\n{instructions}{members}")
         } else { effective_brief };

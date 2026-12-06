@@ -82,8 +82,15 @@ pub(crate) fn bind(tx: &Transaction<'_>, job: &BackgroundSubagentJob, card: &Tea
             return Err(StoreError::InvalidArgument("needs.key cannot be empty".into()));
         }
     }
-    tx.execute("INSERT INTO team_card(child,job_id,task,needs_producer,needs_key,board_run,acceptance,kind,needs_paths) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-        (&job.child, &job.id, &card.task, producer, key, &board, card.acceptance.as_ref().map(|a| json!(a).to_string()), kind.as_str(), (!paths.is_empty()).then(|| json!(paths).to_string())))?;
+    let resident_owner_job: Option<String> = if kind == TeamKind::Resident {
+        Some(tx.query_row("SELECT job_id FROM team_cards WHERE child=?1 AND kind='lead' AND state='running'",
+            [&job.parent], |r| r.get(0)).optional()?
+            .ok_or_else(|| StoreError::InvalidArgument("Only an active lead can dispatch a resident".into()))?)
+    } else { None };
+    tx.execute("INSERT INTO team_card(child,job_id,task,needs_producer,needs_key,board_run,acceptance,kind,needs_paths,resident_owner_job)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        (&job.child, &job.id, &card.task, producer, key, &board, card.acceptance.as_ref().map(|a| json!(a).to_string()),
+         kind.as_str(), (!paths.is_empty()).then(|| json!(paths).to_string()), resident_owner_job))?;
     Ok(())
 }
 
@@ -96,10 +103,16 @@ pub(crate) fn notice_applied_change(
         "INSERT INTO team_fact(producer,contract_key,body,owner_fallback,kind,recipient)
          SELECT ?1,c.needs_key,json_object('path',p.value,'version',substr(?3,1,12)),0,'contract_changed',c.child
          FROM team_card c JOIN job j ON j.id=c.job_id JOIN json_each(c.needs_paths) p ON p.key=?2
-         WHERE c.needs_producer=?1 AND c.needs_paths IS NOT NULL AND j.state='running'",
+         WHERE c.needs_producer=?1 AND c.needs_paths IS NOT NULL AND
+           ((c.kind<>'resident' AND j.state='running')
+              OR EXISTS(SELECT 1 FROM team_residents r WHERE r.child=c.child AND r.phase<>'released'))",
         (producer,path_key,after),
     )?;
     Ok(())
+}
+
+pub fn resident_phase(conn: &Connection, child: &str) -> Result<Option<String>, StoreError> {
+    Ok(conn.query_row("SELECT phase FROM team_residents WHERE child=?1", [child], |r| r.get(0)).optional()?)
 }
 
 pub fn kind_for_card(conn: &Connection, child: &str) -> Result<Option<TeamKind>, StoreError> {
@@ -121,7 +134,9 @@ fn evidence(child: &str, seq: Option<i64>) -> String {
 
 // Only an unfinished consumer can receive a new SDK delivery.
 fn declared_keys(conn: &Connection, producer: &str) -> Result<Vec<String>, StoreError> {
-    let mut q = conn.prepare("SELECT DISTINCT needs_key FROM team_cards WHERE needs_producer=?1 AND state='running' ORDER BY needs_key")?;
+    let mut q = conn.prepare("SELECT DISTINCT needs_key FROM team_cards WHERE needs_producer=?1 AND
+        ((kind<>'resident' AND state='running') OR EXISTS(SELECT 1 FROM team_residents r WHERE r.child=team_cards.child AND r.phase<>'released'))
+        ORDER BY needs_key")?;
     let keys = q.query_map([producer], |r| r.get(0))?.collect::<Result<Vec<_>,_>>()?;
     Ok(keys)
 }
@@ -180,6 +195,7 @@ pub fn read_root(conn: &Connection, root: &str, active_run: &str) -> Result<Valu
 pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Value, StoreError> {
     let mut cards = conn.prepare("SELECT child,label,task,state,needs_producer,needs_key,kind,needs_paths FROM team_cards
         WHERE team=?1 AND (owner=?2 OR child=?2 OR child=(SELECT needs_producer FROM team_card WHERE child=?2)
+          OR (kind='resident' AND owner IN (SELECT child FROM team_cards WHERE owner=?2 AND kind='lead' AND team=?1))
           OR EXISTS (SELECT 1 FROM team_fact q WHERE q.kind='question' AND q.producer=team_cards.child AND q.recipient=?2))
         ORDER BY admitted")?;
     let mut cards = cards.query_map((team,recipient), |r| {
@@ -236,7 +252,8 @@ fn offer_page(conn: &Connection, child: &str, limit:i64) -> Result<Option<TeamOf
         SELECT f.seq,p.label,f.contract_key,f.body,f.evidence_seq,f.producer,f.kind,f.actor,f.question
         FROM team_inbox i JOIN team_fact f ON f.seq=i.seq JOIN team_cards p ON p.child=f.producer
         WHERE i.recipient=?1 AND (NOT EXISTS (SELECT 1 FROM team_card WHERE child=?1) OR
-          EXISTS (SELECT 1 FROM team_cards WHERE child=?1 AND state='running'))
+          EXISTS (SELECT 1 FROM team_cards WHERE child=?1 AND state='running'
+            AND (kind<>'resident' OR EXISTS(SELECT 1 FROM team_residents r WHERE r.child=?1 AND r.phase<>'released'))))
         AND f.seq>COALESCE((SELECT through_seq FROM team_card WHERE child=?1),
             (SELECT through_seq FROM team_owner_cursor WHERE owner=?1),0)
     ), page AS (SELECT seq FROM pending ORDER BY seq LIMIT ?2)

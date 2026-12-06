@@ -703,6 +703,12 @@ impl SessionToolRunner {
         }
     }
 
+    pub(super) fn resident_board_changed(&self) {
+        if let Ok(Some(root)) = self.store.read_with(|db| harness_store::team::owner_for_card(db, &self.session_id)) {
+            append_observed_event(&self.dispatcher, &root, "team.changed", None, json!({}), None, auth::now_ms());
+        }
+    }
+
     pub(super) async fn dispatch_subagent(&self, call_id: CallId, input: Value, cancel: CancellationToken, origin: Option<RunId>) -> ToolExecResult {
         match input.get("action") {
             Some(action) if action == "list" => {
@@ -930,6 +936,17 @@ output,
         if lead && !matches!(fresh_kind.or(resumed_kind), Some(TeamKind::OneShot | TeamKind::Resident)) {
             return (subagent_error("A lead can dispatch or resume only its one_shot or resident members"), SubagentRunMeta::default());
         }
+        if fresh_kind == Some(TeamKind::Resident) && !lead {
+            return (subagent_error("Only an active lead can dispatch a resident"), SubagentRunMeta::default());
+        }
+        if resumed_kind == Some(TeamKind::Resident) {
+            let child = &resumed_meta.as_ref().expect("resident resume").child_id;
+            match self.store.read_with(|db| harness_store::team::resident_phase(db, child)) {
+                Ok(Some(phase)) if phase == "released" => return (subagent_error("This resident was released when its lead finished; dispatch a fresh resident"), SubagentRunMeta::default()),
+                Ok(_) => {},
+                Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
+            }
+        }
         let insert_row = resumed_meta.as_ref().is_none_or(|m| m.parent_session_id.is_none());
         let explicit_tier = input.get("tier").filter(|v| !v.is_null()).is_some()
             || input.get("preset").and_then(Value::as_str).is_some_and(|p| {
@@ -942,6 +959,9 @@ output,
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        if resumed_kind == Some(TeamKind::Resident) && (explicit_tier || explicit_model_opt.is_some() || thinking_override.is_some()) {
+            return (subagent_error("A resident resumes on its last route; omit tier, preset, model and thinking"), SubagentRunMeta::default());
+        }
         let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
         let parent_snap = registry.as_ref().filter(|_| !is_resume && requested_context == "fork").and_then(|registry| {
             registry.cache_keepalive.parents.lock().expect("cache parents").get(&self.session_id).cloned()
@@ -1720,6 +1740,14 @@ output,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(), hot_files: Vec::new(),
         };
+        let closing_lead = bg_job.filter(|job| {
+            (status == "succeeded" || explicitly_cancelled) &&
+                self.store.read_with(|db| harness_store::team::kind_for_card(db, &job.child))
+                    .ok().flatten() == Some(TeamKind::Lead)
+        });
+        if let (Some(job), Some(guard)) = (closing_lead, &live_guard) {
+            guard.registry.stop_residents(&self.store, &job.id).await;
+        }
         let wake = bg_job.is_some_and(|job| {
             // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
             let job_state = if explicitly_cancelled { "cancelled" } else { status };
@@ -1728,6 +1756,13 @@ output,
                 false
             })
         });
+        if let Some(job) = bg_job.filter(|_| wake) {
+            if let Some(guard) = &live_guard {
+                let kind = self.store.read_with(|db| harness_store::team::kind_for_card(db, &job.child)).ok().flatten();
+                if closing_lead.is_some() { guard.registry.release_resident_cache(&self.store, &job.id); }
+                if kind == Some(TeamKind::Resident) { self.resident_board_changed(); }
+            }
+        }
         if bg_job.is_none() || wake {
             append_observed_event(&self.dispatcher, &self.session_id, "tool.state", None, terminal_tool, None, finished_at);
         }

@@ -107,6 +107,10 @@ const cardStateLabel = {
   running: "进行中", ready_to_verify: "待验收", needs_work: "需修改", accepted: "已验收",
 } as const;
 
+const residentPhaseLabel = {
+  running: "运行中", standby: "待命", quota_paused: "额度暂停", released: "已释放",
+} as const;
+
 function TeamCards(props: { board: TeamBoard; sessionId: string }) {
   const names = createMemo(() => new Map(props.board.cards.map(card => [card.child, card.label])));
   const name = (id: string) => id === props.sessionId ? "主会话" : names().get(id) || id;
@@ -117,6 +121,7 @@ function TeamCards(props: { board: TeamBoard; sessionId: string }) {
       <p class="muted">负责人：{name(card.owner)} · 执行：{name(card.child)}</p>
       <p class="team-states">
         <span>作业：{card.job_state === "succeeded" ? "完成" : subagentStateLabel(card.job_state)}</span>
+        <Show when={card.resident_phase}>{phase => <span>驻留：{residentPhaseLabel[phase()]}</span>}</Show>
         <strong class={'card-' + card.card_state}>验收状态：{cardStateLabel[card.card_state]}</strong>
       </p>
       <dl>

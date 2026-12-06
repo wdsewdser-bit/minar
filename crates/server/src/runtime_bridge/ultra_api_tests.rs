@@ -202,7 +202,7 @@ async fn ultra_native_lead_can_dispatch_one_layer_but_member_cannot() {
     let req = p.take_requests();
     let first = |id:&str| req.iter().find(|r| r.session_id.as_str()==id).unwrap();
     let dispatch = |r:&PreparedRequest| r.tools_schema["tools"].as_array().unwrap().iter().find(|t| t["name"]=="subagent").cloned();
-    assert_eq!(dispatch(first(&sid)).unwrap()["parameters"]["properties"]["kind"]["enum"], json!(["lead","one_shot","resident","review"]));
+    assert_eq!(dispatch(first(&sid)).unwrap()["parameters"]["properties"]["kind"]["enum"], json!(["lead","one_shot","review"]));
     assert_eq!(first(&lead).tier,Tier::Med);
     assert_eq!(dispatch(first(&lead)).unwrap()["parameters"]["properties"]["kind"]["enum"], json!(["one_shot","resident"]));
     assert_eq!(first(&member).tier,Tier::High);
@@ -238,7 +238,7 @@ async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
     });
     send(&f,&sid,"stop-tree").await;
     let lead = wait_for_ultra_card(&f,&sid,"lead").await;
-    let _member = wait_for_ultra_card(&f,&lead,"resident").await;
+    let member = wait_for_ultra_card(&f,&lead,"resident").await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while !started.load(Ordering::SeqCst) || f.events(&lead, "run.finished").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -249,19 +249,40 @@ async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !cancelled.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(10)).await; }
     }).await.expect("member cancelled");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let phase = f.service.store.read_with(|db| harness_store::team::resident_phase(db,&member)).unwrap();
+            if phase.as_deref() == Some("released") { break }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("terminal lead releases its stopped resident");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_claude_mcp_lead_dispatches_readonly_member_on_its_own_turn() {
+    exercise_ultra_claude_member(false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_claude_resident_resume_reuses_persisted_native_session() {
+    exercise_ultra_claude_member(true).await;
+}
+
+async fn exercise_ultra_claude_member(resident: bool) {
     let f = Fixture::new();
     let script = f._dir.path().join("synthetic-ultra-depth.mjs");
     std::fs::write(&script,r#"
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 const emit = (x) => console.log(JSON.stringify(x));
+const resident = RESIDENT_TEST_MODE;
+let initializedNative = null;
+let memberId;
+
 readline.createInterface({input:process.stdin}).on('line', async line => {
   const r=JSON.parse(line), p=r.params??{};
   if(r.op==='initialize'){
+    initializedNative = p.session_id ?? null;
     emit({type:'response', id:r.id, ok:true, result:{state:'Idle',selfcheck:{sdk:{available:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});
     return;
   }
@@ -289,8 +310,15 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     text='root admitted lead';
   } else if(p.model==='synthetic-lead' && prompt.includes('<task-notification>')) {
     stage='lead reads result';
-    if(!prompt.includes('member completed'))throw Error('missing member result in lead wake');
-    text='lead consumed member report';
+    if (resident && prompt.includes('member completed') && !prompt.includes('resumed same native')) {
+      if (!memberId) throw Error('lost member identity');
+      const resumed=await post('subagent',{task:'RESIDENT_FOLLOW_UP',resume:memberId});
+      if(!resumed.ok)throw Error(resumed.output);
+      text='lead resumed resident';
+    } else {
+      if(!prompt.includes(resident ? 'resumed same native' : 'member completed'))throw Error('missing member result in lead wake');
+      text='lead consumed member report';
+    }
   } else if(p.model==='synthetic-lead'){
     if(env.HARNESS_DISABLE_SUBAGENT!=='false'||!p.team_updates_endpoint)throw Error('lead lost MCP capability');
     stage='lead reads pinned catalog';
@@ -306,11 +334,19 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     const forbidden=await post('subagent',{task:'Invalid nested leader',kind:'lead',context:'fresh'});
     if(forbidden.ok)throw Error('lead granted another lead');
     stage='lead dispatches member';
-    const reply=await post('subagent',{task:'Synthetic member objective',kind:'one_shot',context:'fresh',tier:'xhigh'});
+    const reply=await post('subagent',{task:'Synthetic member objective',kind:resident?'resident':'one_shot',context:'fresh',tier:'xhigh'});
     if(!reply.ok)throw Error(reply.output);
+    memberId = reply.output.match(/\[subagent_id: ([^\]]+)\]/)?.[1];
     text='lead admitted member';
   } else if (p.model==='synthetic-member') {
     if(env.HARNESS_DISABLE_SUBAGENT!=='true'||env.HARNESS_READONLY!=='true')throw Error('unexpected member environment');
+    if (resident && prompt.includes('RESIDENT_FOLLOW_UP')) {
+      stage='resident reuses the original native session';
+      if (p.team_resume !== true || (p.session_id ?? initializedNative) !== id) {
+        throw Error('resident did not resume the same native session: ' + JSON.stringify({resume:p.session_id, initializedNative}));
+      }
+      text='resumed same native';
+    } else {
     stage='member rejects a third layer';
     const denied=await post('subagent',{task:'Invalid third layer',kind:'one_shot',context:'fresh'});
     if(denied.ok)throw Error('member dispatched third layer');
@@ -318,6 +354,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     const result=await post('team',{action:'post_fact',text:'SYNTHETIC_DEPTH_OK'});
     if(!result.ok)throw Error(result.output);
     text='member completed';
+    }
   }
   } catch(error){
     failure=`${id}, ${stage}: ${error.message}`;
@@ -328,7 +365,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
   emit({type:'event',event:'turn_completed',data:{session_id:id,is_error:!!failure,error:failure}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
-"#).unwrap();
+"#.replace("RESIDENT_TEST_MODE",if resident {"true"} else {"false"})).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
     }));
@@ -346,7 +383,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
         "features_override":{"enable_rationale":false,"enable_prefetch":false}}))).unwrap()["session_id"].as_str().unwrap().to_owned();
     send(&f,&sid,"real-mcp-synthetic-sdk").await;
     let lead=wait_for_ultra_card(&f,&sid,"lead").await;
-    let member=wait_for_ultra_card(&f,&lead,"one_shot").await;
+    let member=wait_for_ultra_card(&f,&lead,if resident {"resident"} else {"one_shot"}).await;
     // The completion can wake the root before this test observes its first run.
     // Assert the admission milestone, not whichever response finalized last.
     f.finalized(&sid).await;
@@ -364,6 +401,11 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("Claude lead received the same member completion through its bridge");
+    if resident {
+        assert!(f.events(&member,"message.finalized").iter().any(|e| e["text"]=="resumed same native"));
+        assert_eq!(super::checkpoints::load_backend_resume(&f.service.store,"claude-bridge",&member).as_deref(),Some("synthetic-member"));
+        assert_eq!(f.events(&lead,"subagent.started").iter().filter(|e| e["child_id"]==member).count(),2);
+    }
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
@@ -448,4 +490,111 @@ async fn ultra_member_result_wakes_the_idle_direct_lead_before_reporting_to_main
         .flat_map(|r|&r.messages).flat_map(|m|&m.blocks).any(|b|matches!(b,
             Block::Text{text} if text.contains("<task-notification>") && text.contains("SYNTHETIC_LATE_MEMBER_RESULT"))));
     assert!(f.events(&sid,"input.enqueued").iter().all(|e|e["notification"]["child_id"]!=member));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_api_resident_first_resume_request_keeps_transcript_and_delivers_standby_updates() {
+    let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
+    let root = sid.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[&root])?;
+        Ok(())
+    }).unwrap();
+    let start = Arc::new(tokio::sync::Notify::new());
+    let follow_up = Arc::new(tokio::sync::Notify::new());
+    p.push_low(tool_call_events("dispatch-lead","subagent",json!({"task":"Lead fixture","kind":"lead"})));
+    p.push_low(vec![ModelEvent::TextDelta{text:"main delegated".into()}]);
+    p.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(start.clone(),
+        tool_call_events("dispatch-resident","subagent",json!({"task":"Read synthetic contract","kind":"resident","name":"shell","tier":"high",
+            "team_card":{"needs":{"producer":"fixture-ui","key":"ui-shell","paths":["types.ts","settings.ts"]}}}))));
+    p.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(follow_up.clone(),
+        tool_call_events("resume-resident","subagent",json!({"task":"Verify next contract revision","resume":"shell"}))));
+    p.push_med(vec![ModelEvent::TextDelta{text:"lead followed up".into()}]);
+    p.push_high(vec![ModelEvent::TextDelta{text:"RESIDENT_FIRST_REPLY".into()}]);
+    p.push_high(vec![ModelEvent::TextDelta{text:"RESIDENT_NEXT_REPLY".into()}]);
+    send(&f,&sid,"resident-api-board").await;
+    let lead = wait_for_ultra_card(&f,&sid,"lead").await;
+    let lead_fixture = lead.clone();
+    f.service.store.write_with(move |tx,_| {
+        use harness_store::{job_notifications::BackgroundSubagentJob,team::{TeamCardSpec,TeamKind}};
+        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('fixture-ui','session',0)",[])?;
+        tx.execute("INSERT INTO session(id,workspace_id,parent_session_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+          SELECT 'fixture-ui',workspace_id,id,'fixture','fixture','fixture','{}','{}','{}','idle',0,0 FROM session WHERE id=?1",[&lead_fixture])?;
+        // Source of the recorded writes, not an additional member task for the fake lead.
+        BackgroundSubagentJob { id:"fixture-ui-job".into(),parent:lead_fixture,child:"fixture-ui".into(),call:"fixture-ui-call".into(),
+            origin_run:"fixture-ui-run".into(),team:Some(TeamCardSpec{task:"Producer fixture".into(),needs:None,acceptance:None}) }
+            .insert_with_kind(tx,1,TeamKind::Review)?;
+        Ok(())
+    }).unwrap();
+    start.notify_one();
+    let child = wait_for_ultra_card(&f,&lead,"resident").await;
+    let phase = || f.service.store.read_with(|db| harness_store::team::resident_phase(db,&child)).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while phase().as_deref()!=Some("standby") || f.service.registry.subagent_runs.lock().unwrap().contains_key(&child) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("resident reached standby while lead is still running");
+    let first_count = || p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str()==child).count();
+    assert_eq!(first_count(),1);
+    f.service.store.write_with(|tx,_| harness_store::team::post_fact(tx,"fixture-ui",Some("ui-shell"),"STANDBY_FACT",None)).unwrap();
+    for path in ["types.ts","settings.ts"] {
+        use harness_store::RecordFileChangeRequest;
+        use harness_types::{ChangeId,EventId,SessionId,WorkspaceId};
+        f.service.store.record_file_change(RecordFileChangeRequest{
+            change_id:ChangeId::new(format!("fixture-change-{path}")),event_id:EventId::new(format!("fixture-event-{path}")),
+            workspace_id:WorkspaceId::new("isolated"),session_id:SessionId::new("fixture-ui"),call_id:None,source_checkpoint_id:None,
+            path_display:path.into(),path_key:path.into(),operation:"replace".into(),before_bytes:Some(b"v1".to_vec()),
+            after_bytes:Some(b"v2".to_vec()),unified_diff:String::new(),phase:"applied".into(),at_ms:1,
+        }).unwrap();
+    }
+    assert_eq!(phase().as_deref(),Some("standby"));
+    assert_eq!(first_count(),1,"board changes do not dispatch another request");
+    follow_up.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while phase().as_deref()!=Some("released") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("lead completion releases the resident");
+    let requests = p.take_requests();
+    let own = requests.iter().filter(|r| r.session_id.as_str()==child).collect::<Vec<_>>();
+    assert_eq!(own.len(),2);
+    assert_ne!(own[0].run_id,own[1].run_id);
+    assert_eq!(own[0].provider_id,own[1].provider_id);
+    assert_eq!(own[0].model_id,own[1].model_id);
+    assert_eq!(own[0].tier,own[1].tier);
+    assert!(own[1].messages.iter().flat_map(|m|&m.blocks)
+        .any(|b|matches!(b,Block::Text{text} if text.contains("RESIDENT_FIRST_REPLY"))),"prior API transcript must survive");
+    assert_eq!(team_note_count(own[0],"STANDBY_FACT"),0);
+    assert_eq!(team_note_count(own[1],"STANDBY_FACT"),1);
+    assert_eq!(team_note_count(own[1],"contract_changed"),1);
+    assert_eq!(team_note_count(own[1],"settings.ts"),1);
+    assert_eq!(team_note_count(own[1],"types.ts"),1);
+    let board=f.service.session_subagents(json!({"session_id":sid,"include_team_board":true})).unwrap();
+    let card=board["team_board"]["cards"].as_array().unwrap().iter().find(|card| card["child"]==child).unwrap();
+    assert_eq!(card["resident_phase"],"released");
+    assert_eq!(card["card_state"],"ready_to_verify","finishing is not acceptance");
+}
+
+#[harness_fixture_test::test]
+async fn ultra_stopping_failed_lead_releases_standby_resident_without_an_actor() {
+    let (f,_,sid) = setup_tiered_fixture("auto_approve").await;
+    seed_card(&f,&sid);
+    f.service.store.write_with(|tx,_| {
+        use harness_store::{job_notifications::BackgroundSubagentJob,team::{TeamCardSpec,TeamKind}};
+        tx.execute("UPDATE team_card SET kind='lead' WHERE child='author'",[])?;
+        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('standby','session',0)",[])?;
+        tx.execute("INSERT INTO session(id,workspace_id,parent_session_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+            SELECT 'standby',workspace_id,id,'fixture','fixture','fixture','{}','{}','{}','idle',0,0 FROM session WHERE id='author'",[])?;
+        BackgroundSubagentJob { id:"standby-job".into(),parent:"author".into(),child:"standby".into(),call:"child-call".into(),
+            origin_run:"child-run".into(),team:Some(TeamCardSpec{task:"Review synthetic result".into(),needs:None,acceptance:None}) }
+            .insert_with_kind(tx,1,TeamKind::Resident)?;
+        tx.execute("UPDATE job SET state='succeeded' WHERE id='standby-job'",[])?;
+        tx.execute("UPDATE job SET state='failed' WHERE id='author-job'",[])?;
+        Ok(())
+    }).unwrap();
+    let phase = || f.service.store.read_with(|db| harness_store::team::resident_phase(db,"standby")).unwrap();
+    assert_eq!(phase().as_deref(),Some("standby"));
+    assert_eq!(f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":"author"})).unwrap()["status"],"requested");
+    assert_eq!(phase().as_deref(),Some("released"));
+    assert_eq!(f.events(&sid,"team.changed").len(),1);
 }

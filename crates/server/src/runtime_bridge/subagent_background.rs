@@ -104,6 +104,44 @@ pub(super) struct LiveRun {
 }
 
 impl ProviderRegistry {
+    fn residents_of_job(store: &harness_store::Store, lead_job: &str) -> Vec<String> {
+        store.read_with(|db| {
+            let mut q = db.prepare("SELECT child FROM team_card WHERE resident_owner_job=?1")?;
+            let rows = q.query_map([lead_job], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+        }).unwrap_or_else(|err| {
+            eprintln!("could not read residents of lead job {lead_job}: {err}");
+            Vec::new()
+        })
+    }
+
+    pub(super) async fn stop_residents(&self, store: &harness_store::Store, lead_job: &str) {
+        let ids = Self::residents_of_job(store, lead_job);
+        let runs: Vec<_> = {
+            let live = self.subagent_runs.lock().expect("subagent runs");
+            ids.iter().filter_map(|id| live.get(id).cloned()).collect()
+        };
+        Self::stop_live_children(runs).await;
+    }
+
+    pub(super) fn release_resident_cache(&self, store: &harness_store::Store, lead_job: &str) {
+        for child in Self::residents_of_job(store, lead_job) {
+            self.release_resident_child(&child);
+        }
+    }
+
+    fn release_resident_child(&self, child: &str) {
+        self.clear_child_cache(child);
+        self.agy_mcp().unregister_session(child);
+        if let Some(bridge) = self.claude_bridge() { bridge.close_session(child); }
+    }
+
+    async fn stop_live_children(runs: Vec<LiveRun>) -> bool {
+        for run in &runs { run.cancel.cancel(); }
+        for run in &runs { run.done.cancelled().await; }
+        !runs.is_empty()
+    }
+
     /// Lifecycle operations wait for the child to stop writing before the revert/delete commits.
     pub(super) async fn cancel_subagents(&self, parent: Option<&str>, cutoff: Option<u64>) -> bool {
         self.cancel_matching_subagents(parent, cutoff, false).await
@@ -140,9 +178,7 @@ impl ProviderRegistry {
                     && (!writable_only || !run.readonly)))
                 .map(|(_, run)| run.clone()).collect()
         };
-        for run in &runs { run.cancel.cancel(); }
-        for run in &runs { run.done.cancelled().await; }
-        !runs.is_empty()
+        Self::stop_live_children(runs).await
     }
 }
 
@@ -154,6 +190,19 @@ impl RuntimeService {
             Ok(harness_store::team::kind_for_card(db, child)? == Some(harness_store::team::TeamKind::Lead)
                 && harness_store::team::owner_for_card(db, child)?.as_deref() == Some(parent))
         })?;
+        // A lead can be explicitly stopped after an interrupted attempt, even
+        // when its actor is gone and its residents are only on standby.
+        let detached = if is_owned_lead {
+            let child = child.to_owned();
+            let parent = parent.to_owned();
+            self.store.write_with(move |tx,_| {
+                let mut q = tx.prepare("UPDATE team_card SET resident_owner_job=NULL WHERE resident_owner_job=(
+                    SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead' AND state IN ('failed','uncertain'))
+                    RETURNING child")?;
+                let ids = q.query_map((&child, &parent), |r| r.get::<_, String>(0))?;
+                Ok(ids.collect::<std::result::Result<Vec<_>,_>>()?)
+            })?
+        } else { Vec::new() };
         let runs = self.registry.subagent_runs.lock().expect("subagent runs");
         let mut requested = runs.get(child).is_some_and(|run| {
             if run.parent != parent { return false; }
@@ -165,6 +214,15 @@ impl RuntimeService {
                 member.cancel.cancel();
                 requested = true;
             }
+        }
+        // Running children close their handles in the existing guard. Close
+        // retained caches here only for detached residents that were idle.
+        let idle = detached.iter().filter(|id| !runs.contains_key(*id)).cloned().collect::<Vec<_>>();
+        drop(runs);
+        for id in idle { self.registry.release_resident_child(&id); }
+        if !detached.is_empty() {
+            append_observed_event(&self.dispatcher, parent, "team.changed", None, json!({}), None, auth::now_ms());
+            requested = true;
         }
         Ok(json!({"status":if requested { "requested" } else { "already_terminal" }}))
     }
