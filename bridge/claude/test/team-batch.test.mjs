@@ -90,3 +90,55 @@ test('ledger and team contexts coexist in the same completed batch', () => exerc
 test('a stopped batch never offers or commits updates', () => exercise('stop'));
 test('no cursor commits when the query ends without another request', () => exercise('no-next'));
 test('buffered previous frames are not the next request witness', () => exercise('buffered'));
+
+test('a resident stays idle; the first explicit resume request carries accumulated updates on its native thread', async () => {
+  const calls = [], queries = [];
+  const pending = [];
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const arg = JSON.parse(raw);
+    calls.push(arg);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(arg.op === 'offer_window' && pending.length
+      ? { through: 12, text: pending.join('\n') } : {}));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const bridge = new ClaudeBridgeSession({ selfCheckFn,
+    sdkQuery: ({ options, prompt }) => (async function* () {
+      const input = (await prompt[Symbol.asyncIterator]().next()).value.message.content;
+      queries.push({ resume: options.resume, input: JSON.stringify(input) });
+      yield { type: 'system', subtype: 'init', session_id: native };
+      if (queries.length === 2) {
+        assert.deepEqual(calls, [{ op: 'offer_window' }]);
+        yield start('nested', native, 'side-task');
+        yield start('foreign', 'different-native');
+        yield start('synthetic', native, null, '<synthetic>');
+        assert.deepEqual(calls, [{ op: 'offer_window' }]);
+      }
+      yield start('top-' + queries.length);
+      yield { type: 'result', subtype: 'success', session_id: native,
+        stop_reason: 'end_turn', is_error: false, usage };
+    })() });
+  try {
+    await bridge.initialize({ model: 'synthetic-test-model' });
+    const params = { poll_quota: false, team_updates_endpoint: 'http://127.0.0.1:' + server.address().port,
+      mcp_servers: { harness: { env: { HARNESS_MCP_TOKEN: 'test-only' } } } };
+    await (await bridge.sendTurn({ ...params, prompt: 'Initial resident assignment' })).completion;
+    pending.push('[Team updates]\nSTANDBY_FACT', 'STANDBY_CONTRACT_NOTICE');
+    assert.equal(queries.length, 1, 'new board rows do not launch a query');
+    assert.deepEqual(calls, [], 'an idle resident does not poll its inbox');
+    await (await bridge.sendTurn({ ...params, prompt: 'Next task', team_resume: true })).completion;
+    assert.equal(queries.length, 2);
+    assert.equal(queries[1].resume, native);
+    assert.doesNotMatch(queries[0].input, /STANDBY_/);
+    for (const marker of ['STANDBY_FACT','STANDBY_CONTRACT_NOTICE']) {
+      assert.equal(queries[1].input.split(marker).length - 1, 1);
+    }
+    assert.deepEqual(calls, [{ op: 'offer_window' }, { op: 'sent', through: 12 }]);
+  } finally {
+    await bridge.stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

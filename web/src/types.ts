@@ -338,6 +338,7 @@ export interface TeamBoard {
     label: string | null;
     task: string;
     job_state: string;
+    resident_phase?: "running" | "standby" | "quota_paused" | "released";
     card_state: "running" | "ready_to_verify" | "needs_work" | "accepted";
     acceptance: { kind: "named_test"; command: string; cwd: string } | { kind: "judgment"; criterion: string };
     artifacts: string[];

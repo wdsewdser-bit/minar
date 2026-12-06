@@ -286,10 +286,13 @@ fn nested_cards_keep_original_board_direct_owner_and_kind_on_resume() {
     let member = insert(&mut c, "lead", "member", "lead-first-turn", TeamKind::Resident, None);
     insert(&mut c, "lead", "helper", "lead-later-turn", TeamKind::OneShot, Some("label-member"));
     insert(&mut c, "owner", "reviewer", "root-run", TeamKind::Review, None);
-    for j in [&lead, &member] {
-        settle(&mut c, j, "failed");
-        resume(&mut c, j, &format!("retry-{}", j.child));
-    }
+    settle(&mut c, &member, "failed");
+    resume(&mut c, &member, "retry-member");
+    assert_eq!(team::resident_phase(&c, &lead.child).unwrap(), None);
+    settle(&mut c, &lead, "failed");
+    assert_eq!(team::resident_phase(&c, "member").unwrap().as_deref(), Some("running"),
+        "a failed lead attempt is not a completed card");
+    resume(&mut c, &lead, "retry-lead");
     assert_eq!(team::team_for_child(&c, "member").unwrap().as_deref(), Some("root-run"));
     assert_eq!(team::owner_for_card(&c, "member").unwrap().as_deref(), Some("lead"));
     for (id, kind) in [("lead", TeamKind::Lead), ("member", TeamKind::Resident),
@@ -517,5 +520,113 @@ fn contract_notice_page_does_not_advance_past_intervening_facts() {
     assert!(!offer.text.contains(&blake3::hash(b"r2").to_hex().as_str()[..12]));
     store.write_with(move |tx,_| team::advance(tx,"shell",offer.through)).unwrap();
     assert!(notice_offer(&store).is_none());
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn resident_queues_standby_contract_updates_and_releases_per_lead_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+    let lead = store.write_with(|tx,_| {
+        tx.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('ws','synthetic','synthetic',0)", [])?;
+        session(tx, "owner", None);
+        session(tx, "lead", Some("owner"));
+        let lead = spec("board", "lead", None);
+        lead.insert_with_kind(tx, 1, TeamKind::Lead)?;
+        for (id,kind,need) in [("ui",TeamKind::OneShot,None),
+            ("shell",TeamKind::Resident,Some(("ui","ui-shell"))),("once",TeamKind::OneShot,Some(("ui","ui-shell")))] {
+            session(tx,id,Some("lead"));
+            let mut child = spec("lead-turn",id,need);
+            child.parent = "lead".into();
+            if let Some(need) = &mut child.team.as_mut().unwrap().needs {
+                need.paths = vec!["types.ts".into(),"settings.ts".into()];
+            }
+            child.insert_with_kind(tx,2,kind)?;
+        }
+        Ok(lead)
+    }).unwrap();
+    let phase = || store.read_with(|db| team::resident_phase(db,"shell")).unwrap().unwrap();
+    assert_eq!(phase(),"running");
+    let old = store.write_with(|tx,_| {
+        let seq = 1;
+        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+            VALUES ('read-old','shell',?1,'tool.state',1,0,'{\"name\":\"read\",\"state\":\"completed\",\"output\":\"old artifact\"}')",[seq])?;
+        assert!(team::register_read(tx,"shell","job-shell",seq)?);
+        tx.execute("INSERT INTO ledger_note(id,session_id,kind,content,source_event_id,created_at_ms,updated_at_ms)
+            VALUES ('resident-note','shell','progress','initial resident ledger','read-old',1,1)",[])?;
+        tx.execute("UPDATE job SET state='succeeded' WHERE id IN ('job-shell','job-once')",[])?;
+        let accepted = team::accept(tx,"lead","shell",&team::evidence_handle("shell",seq))?;
+        assert_eq!(accepted["accepted"],true);
+        Ok(seq)
+    }).unwrap();
+    assert_eq!(phase(),"standby");
+    store.write_with(|tx,_| {
+        tx.execute("INSERT INTO quota_wait VALUES ('shell','test','test','test',unixepoch()*1000+60000,1)",[])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(phase(),"quota_paused");
+    store.write_with(|tx,_| {
+        tx.execute("DELETE FROM quota_wait WHERE session_id='shell'",[])?;
+        assert_eq!(team::post_fact(tx,"ui",Some("ui-shell"),"STANDBY_FACT",None)?["route"],"contract");
+        Ok(())
+    }).unwrap();
+    applied(&store,"types.ts",1,b"v1",b"v2",false);
+    applied(&store,"settings.ts",1,b"s1",b"s2",false);
+    applied(&store,"types.ts",2,b"v2",b"v1",false);
+    assert!(notice_offer(&store).is_none(), "standby does not assemble a request");
+    assert!(store.read_with(|db| team::offer(db,"once")).unwrap().is_none());
+    let resumed = store.write_with(|tx,_| {
+        let mut next = spec("lead-next","shell",None);
+        next.id="shell-resume".into();
+        next.parent="lead".into();
+        next.team=None;
+        next.insert(tx,3)?;
+        Ok(next)
+    }).unwrap();
+    let ledger=store.read_with(|db| Ok(db.query_row("SELECT content FROM ledger_note WHERE session_id='shell'",[],|r| r.get::<_, String>(0))?)).unwrap();
+    assert_eq!(ledger,"initial resident ledger");
+    let offer=notice_offer(&store).unwrap();
+    assert_eq!(offer.text.matches("STANDBY_FACT").count(),1);
+    assert_eq!(offer.text.matches("contract_changed").count(),1);
+    assert!(offer.text.contains("settings.ts") && offer.text.contains("types.ts"));
+    assert!(!offer.text.contains(&blake3::hash(b"v2").to_hex().as_str()[..12]));
+    let lead_for_release=lead.clone();
+    store.write_with(move |tx,_| {
+        team::advance(tx,"shell",offer.through)?;
+        tx.execute("UPDATE job SET state='succeeded' WHERE id=?1",[&resumed.id])?;
+        let rejected=team::accept(tx,"lead","shell",&team::evidence_handle("shell",old))?;
+        assert_eq!(rejected["accepted"],false,"old evidence cannot accept a resumed job");
+        let mut next = spec("lead-next","once",None);
+        next.id="once-resume".into();
+        next.parent="lead".into();
+        next.team=None;
+        next.insert(tx,4)?;
+        tx.execute("UPDATE job SET state='succeeded' WHERE id IN ('once-resume','job-ui')",[])?;
+        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+            VALUES ('lead-read','lead',1,'tool.state',1,0,'{\"name\":\"read\",\"state\":\"completed\",\"output\":\"lead deliverable\"}')",[])?;
+        assert!(team::register_read(tx,"lead",&lead_for_release.id,1)?);
+        tx.execute("UPDATE job SET state='succeeded' WHERE id=?1",[&lead_for_release.id])?;
+        assert_eq!(team::resident_phase(tx,"shell")?.as_deref(),Some("standby"));
+        let accepted=team::accept(tx,"owner","lead",&team::evidence_handle("lead",1))?;
+        assert_eq!(accepted["accepted"],true);
+        assert_eq!(team::resident_phase(tx,"shell")?.as_deref(),Some("released"));
+        let mut reopened = lead_for_release;
+        reopened.id="lead-reopened".into();
+        reopened.team=None;
+        reopened.insert(tx,5)?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(phase(),"released","an old resident is not reattached when its lead reopens");
+    let rejected=store.write_with(|tx,_| {
+        let mut next=spec("reopened-turn","shell",None);
+        next.id="released-retry".into();
+        next.parent="lead".into();
+        next.team=None;
+        next.insert(tx,6)?;
+        Ok(())
+    }).unwrap_err();
+    assert!(rejected.to_string().contains("was released"));
+
+    assert!(store.read_with(|db| team::offer(db,"once")).unwrap().is_none(),"one-shot does not inherit standby deltas");
     store.shutdown().unwrap();
 }

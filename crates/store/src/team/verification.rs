@@ -12,11 +12,16 @@ fn invalid(s: &str) -> StoreError {
     StoreError::InvalidArgument(s.to_owned())
 }
 
-// insert() with no card is the existing explicit resume path if the child already has a card.
-// Ordinary fresh background children have no matching row. An accepted card stays closed.
+// A resident keeps the card and cursor, not the previous job's evidence.
 pub(crate) fn rebind(tx: &Transaction<'_>, job: &BackgroundSubagentJob) -> Result<(), StoreError> {
-    tx.execute("UPDATE team_card SET job_id=?2,accepted_read=NULL,check_number=0,check_exit=NULL
-        WHERE child=?1 AND EXISTS (SELECT 1 FROM team_cards WHERE child=?1 AND owner=?3 AND card_state<>'accepted')",
+    // A new attempt on a lead card awaiting verification or rework inherits
+    // residents, even when the previous job succeeded.
+    tx.execute("UPDATE team_card SET resident_owner_job=?3 WHERE kind='resident' AND resident_owner_job=(
+        SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead' AND state<>'cancelled' AND card_state<>'accepted')",
+        (&job.child,&job.parent,&job.id))?;
+    tx.execute("UPDATE team_card SET job_id=?2,accepted_read=NULL,check_number=0,check_exit=NULL,
+        through_seq=CASE WHEN kind='one_shot' THEN max(through_seq,COALESCE((SELECT max(seq) FROM team_fact),0)) ELSE through_seq END
+        WHERE child=?1 AND EXISTS (SELECT 1 FROM team_cards WHERE child=?1 AND owner=?3 AND (kind='resident' OR card_state<>'accepted'))",
         (&job.child,&job.id,&job.parent))?;
     Ok(())
 }
@@ -192,10 +197,12 @@ pub(super) fn extend_card(conn:&Connection,card:&mut Value)->Result<(),StoreErro
         WHERE q.producer=?1 AND q.kind='question' ORDER BY q.seq")?;
     let questions=q.query_map([child],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"asker":r.get::<_,String>(1)?,
         "owner":r.get::<_,String>(2)?,"text":r.get::<_,String>(3)?,"decision":r.get::<_,Option<String>>(4)?})))?.collect::<Result<Vec<_>,_>>()?;
+    let resident = resident_phase(conn, child)?;
     card["questions"]=json!(questions);
     card["open_questions"]=json!(questions.iter().filter(|q| q["decision"].is_null()).collect::<Vec<_>>());
     card["artifacts"]=json!(artifacts);
     card["owner"]=json!(owner);
+    if let Some(phase) = resident { card["resident_phase"] = json!(phase); }
     card["card_state"]=json!(state);
     card["acceptance"]=match acc {
         Some(raw)=>serde_json::from_str(&raw).map_err(|_|invalid("Invalid stored card acceptance"))?,

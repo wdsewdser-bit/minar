@@ -84,6 +84,12 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 25,
     sql: include_str!("../migrations/0025_team_contract_paths.sql"),
+}, Migration {
+    version: 26,
+    sql: include_str!("../migrations/0026_team_resident_owner.sql"),
+}, Migration {
+    version: 27,
+    sql: include_str!("../migrations/0027_team_resident_acceptance.sql"),
 }];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。

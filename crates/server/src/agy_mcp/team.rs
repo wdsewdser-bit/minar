@@ -80,10 +80,10 @@ fn dispatch_schema(dispatch: &mut Value, schema: &str, lead: bool, active_card: 
     dispatch[schema]["properties"]["team_card"] = card_definition();
     dispatch[schema]["properties"]["kind"] = if lead {
         json!({"type":"string","enum":["one_shot","resident"],
-            "description":"Fresh team member kind. Defaults to one_shot. Omit for resume."})
+            "description":"Fresh team member kind. Defaults to one_shot. A resident stays attached to your card until acceptance or stop; resume it with a new task, omitting route overrides."})
     } else {
-        json!({"type":"string","enum":["lead","one_shot","resident","review"],
-            "description":"Optional fresh team card kind; team cards default to one_shot (review for a review lens). Omit for resume."})
+        json!({"type":"string","enum":["lead","one_shot","review"],
+            "description":"Optional fresh team card kind. Leads, not the main session, dispatch residents. Omit for resume."})
     };
     if lead {
         dispatch["description"] = json!("Dispatch a fresh background team member with kind one_shot or resident and context fresh. Pass team_card to set acceptance or a dependency. Use list to recover results. Resume your existing member by name or ID without kind. Members cannot dispatch.");

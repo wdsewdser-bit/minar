@@ -1059,6 +1059,7 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                     }
                     last_report.clone()
                 } else { Value::Null };
+                let can_resume = !is_active && harness_store::team::resident_phase(c, &child_id)?.as_deref() != Some("released");
                 out.push(json!({
                     "child_id": child_id,
                     "latest_report": latest_report,
@@ -1067,7 +1068,7 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                     "status": status,
                     "last_activity_at_ms": last_activity_at_ms,
                     "failure_reason": listed_failure(&ev, status),
-                    "resumable": !is_active,
+                    "resumable": can_resume,
                     "call_id": ev["call_id"].as_str().or(call_id.as_deref()),
                     "child_session": true,
                     "state": if state == "cancelled" { state } else if status == "succeeded" { "completed" } else { status },

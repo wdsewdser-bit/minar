@@ -153,6 +153,7 @@ pub struct ClaudeTurnOptions {
     pub context_handoff: Option<ClaudeContextHandoff>,
     pub input_boundary_endpoint: Option<String>,
     pub team_updates_endpoint: Option<String>,
+    pub team_resume: bool,
 }
 
 impl Default for ClaudeTurnOptions {
@@ -174,6 +175,7 @@ impl Default for ClaudeTurnOptions {
             context_handoff:None,
             input_boundary_endpoint: None,
             team_updates_endpoint: None,
+            team_resume: false,
         }
     }
 }
@@ -3168,6 +3170,7 @@ impl ClaudeBridge {
             if let Some(handoff)=options.context_handoff.as_ref().filter(|_| channel != ClaudeChannel::InteractiveCli) { turn_params["context_handoff"]=handoff.0.clone(); }
             if let Some(endpoint) = &options.input_boundary_endpoint { turn_params["input_boundary_endpoint"] = json!(endpoint); }
             if let Some(endpoint) = &options.team_updates_endpoint { turn_params["team_updates_endpoint"] = json!(endpoint); }
+            if options.team_resume { turn_params["team_resume"] = json!(true); }
             if let Some(eff) = effort_opt {
                 turn_params["effort"] = json!(eff);
             }

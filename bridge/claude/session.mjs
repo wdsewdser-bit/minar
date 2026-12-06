@@ -1084,6 +1084,7 @@ export class ClaudeBridgeSession {
       contextHandoff: params.context_handoff,
       inputBoundaryEndpoint: params.input_boundary_endpoint,
       teamUpdatesEndpoint: params.team_updates_endpoint,
+      teamResume: params.team_resume === true,
       pollQuota: params.poll_quota !== false,
       legacyQuotaResultPoll: params.poll_quota === undefined,
       quotaRunId,
@@ -1428,7 +1429,7 @@ export class ClaudeBridgeSession {
       (code, text) => this.emitWarning(code, text));
     let initialPrompt = p.prompt;
     let teamTail = '', confirmFirstTeamOffer;
-    if (control?.candidate && team) {
+    if ((control?.candidate || p.teamResume) && team) {
       const update = await team.offer('offer_window');
       if (this.#turnGeneration !== turnGen || this.activeTurn?.interrupted) return;
       if (update) {
@@ -1550,6 +1551,14 @@ export class ClaudeBridgeSession {
         const accepted = !control || await control.frame(msg, confirmFirstTeamOffer);
         if (this.#turnGeneration !== turnGen) break;
         if (accepted) {
+          const start = msg?.type === 'stream_event' && msg.event?.type === 'message_start' && msg.event.message;
+          if (!control?.candidate && confirmFirstTeamOffer && !msg.parent_tool_use_id && start?.id &&
+              start.model !== '<synthetic>' && msg.session_id && (!p.sessionId || msg.session_id === p.sessionId)) {
+            const confirm = confirmFirstTeamOffer;
+            confirmFirstTeamOffer = undefined;
+            await confirm();
+            if (this.#turnGeneration !== turnGen) break;
+          }
           const recording = team && team.frame(msg);
           if (recording) {
             await recording;
