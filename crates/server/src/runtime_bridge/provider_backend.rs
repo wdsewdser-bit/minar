@@ -662,6 +662,9 @@ impl ProviderRegistry {
             if auto_handoff.is_some() && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
+            if !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
+                agy_mcp.set_team_access(&session_id, false, false);
+            }
             if entry.kind == "claude-bridge" || entry.kind == "claude" {
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "claude_bridge".to_owned(),
@@ -686,8 +689,13 @@ impl ProviderRegistry {
                 let turn_cancel_cb = cancel.clone();
                 let claude_child = child.as_ref().and_then(|child| child.claude.as_ref());
                 let fork_catalog = claude_child.and_then(|child| child.fork_catalog.as_ref());
+                let team_child = !interactive && claude_child.is_some_and(|child| child.team);
+                let team_root = !interactive && child.is_none() && resume_store.as_ref()
+                    .is_some_and(|store| crate::agy_mcp::team::ultra_enabled(store, &session_id));
+                let team_updates_endpoint = team_child.then(|| endpoint.replace("/mcp/tool", "/mcp/team-updates"));
+                agy_mcp.set_team_access(&session_id, team_root, team_child);
                 let catalog = if let Some(parent) = fork_catalog {
-                    agy_mcp.adopt_catalog(&session_id, parent).map(|()| parent.clone())
+                    agy_mcp.fork_catalog(&session_id, parent)
                 } else if claude_child.is_some() {
                     agy_mcp.pin_tools(&session_id, &request.tools_schema)
                 } else if !interactive {
@@ -934,6 +942,7 @@ impl ProviderRegistry {
                     opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(window.bridge_options(&mcp_env.endpoint, native).await));
                 }
                 opts.input_boundary_endpoint = input_boundary_endpoint;
+                opts.team_updates_endpoint = team_updates_endpoint;
                 if !reset {
                     if let Some((anchor, delta)) = pending_rewind {
                         opts.resume_session_at = Some(anchor);

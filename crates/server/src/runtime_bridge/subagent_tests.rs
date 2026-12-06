@@ -617,15 +617,20 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_subagent_path_works_end_to_end() {
-    exercise_claude_bridge_subagent(false).await;
+    exercise_claude_bridge_subagent(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_background_subagent_wakes_parent_via_mcp() {
-    exercise_claude_bridge_subagent(true).await;
+    exercise_claude_bridge_subagent(true, false).await;
 }
 
-async fn exercise_claude_bridge_subagent(background: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_ultra_team_admits_card_and_binds_evidence() {
+    exercise_claude_bridge_subagent(true, true).await;
+}
+
+async fn exercise_claude_bridge_subagent(background: bool, team: bool) {
     let f = Fixture::new();
     let ws = f._dir.path().join("data/workspaces/isolated");
     std::fs::create_dir_all(&ws).unwrap();
@@ -645,12 +650,14 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
   if (r.op !== 'send_turn') return;
   const env = Object.values(p.mcp_servers)[0].env;
+  const team = __TEAM__;
   if (p.model === 'claude-low') {
+    if (team && p.team_updates_endpoint) throw Error('root must not receive the child injection endpoint');
     const prompt = JSON.stringify(p.prompt ?? '');
     const out = prompt.includes('<task-notification>') ? { ok: true, output: 'NOTIFIED:' + prompt } : await (await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false } }),
+      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false, ...(team ? {team_card:{}} : {}) } }),
     })).json();
     const reply = out.ok ? 'PARENT_GOT:' + out.output : 'PARENT_ERR:' + out.output;
     emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'u1', message: { content: [{ type: 'text', text: reply }] } } });
@@ -666,7 +673,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     const discovery = spawnSync(server.command, server.args, {env:{...process.env,...env}, input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8'});
     if(discovery.status !== 0) throw Error(discovery.stderr);
     const listed = JSON.parse(discovery.stdout.trim()).result?.tools;
-    if(JSON.stringify(listed?.map(t=>t.name).sort()) !== JSON.stringify(['glob','grep','read','run_code','session_logs'])) throw Error('child tool table missing: '+discovery.stdout);
+    const names = ['glob','grep','read','run_code','session_logs', ...(team ? ['team'] : [])];
+    if (team !== !!p.team_updates_endpoint) throw Error('wrong team injection scope');
+    if(JSON.stringify(listed?.map(t=>t.name).sort()) !== JSON.stringify(names)) throw Error('child tool table missing: '+discovery.stdout);
     const runTool = listed.find(t => t.name === 'run_code');
     if (!runTool.description.includes('h.session_logs') || runTool.description.includes('h.write') || runTool.inputSchema.properties.squash_transaction) {
       throw Error('invalid readonly run_code schema: '+JSON.stringify(runTool));
@@ -694,6 +703,18 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       body: JSON.stringify({ call_id: 'cb-child-r', tool: 'read', arguments: { path: 'clue.txt' } }),
     });
     const readJson = await readRes.json();
+    if (team) {
+      const auth = {'Content-Type':'application/json', 'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN};
+      const post = args => fetch(env.HARNESS_MCP_ENDPOINT, {method:'POST', headers:auth,
+        body:JSON.stringify({tool:'team',arguments:args})}).then(r=>r.json());
+      const evidence = readJson.content.find(b => b.text?.startsWith('Evidence handle: '))?.text.split(' ').at(-1);
+      if (!evidence) throw Error('read did not publish a host handle');
+      if ((await post({action:'post_fact',text:'not bound',evidence:'e999999'})).ok) throw Error('forged evidence accepted');
+      const bound = await post({action:'post_fact',text:'fixture interface',evidence});
+      if (!bound.ok) throw Error('fact did not bind to admitted card: '+bound.output);
+      const empty = await fetch(p.team_updates_endpoint, {method:'POST',headers:auth,body:JSON.stringify({op:'offer'})}).then(r=>r.json());
+      if (empty.through !== null) throw Error('publisher received its own unmatched fact');
+    }
     const blockedWrite = await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
@@ -705,7 +726,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
   }
 });
-"#.replace("__BACKGROUND__", if background { "true" } else { "false" }),
+"#.replace("__BACKGROUND__", if background { "true" } else { "false" })
+   .replace("__TEAM__", if team { "true" } else { "false" }),
     )
     .unwrap();
 
@@ -766,6 +788,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         .unwrap()
         .to_owned();
 
+    if team {
+        let team_sid = sid.clone();
+        f.service.store.write_with(move |tx, _| {
+            tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [team_sid])?;
+            Ok(())
+        }).unwrap();
+    }
     f.service
         .turn_send(
             &f.admin,
@@ -786,7 +815,11 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         }).await.unwrap();
-        assert!(report["text"].as_str().unwrap().contains("CHILD_FOUND:") && report["text"].as_str().unwrap().contains("CLUE_42"));
+        let report = report["text"].as_str().unwrap();
+        assert!(report.contains("CHILD_FOUND:") && report.contains("CLUE_42"));
+        if team {
+            assert!(report.contains("[Team: direct owner]") && report.contains("fixture interface"), "{report}");
+        }
     } else {
         assert!(text.contains("PARENT_GOT:CHILD_FOUND:"), "{text}");
         assert!(text.contains("CLUE_42"), "{text}");
@@ -797,6 +830,17 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert_eq!(started.len(), 1);
     assert_eq!(started[0]["provider"], "cb");
     assert_eq!(started[0]["model"], "claude-med");
+    if team {
+        let child = started[0]["child_id"].as_str().unwrap();
+        f.service.store.read_with(|db| {
+            let run: String = db.query_row("SELECT team FROM team_cards WHERE child=?1", [child], |row| row.get(0))?;
+            let board = harness_store::team::read_root(db, &sid, &run)?;
+            let raw = board.to_string();
+            assert!(raw.contains("fixture interface") && raw.contains("direct_owner"), "{raw}");
+            assert!(!raw.contains("not bound"), "{raw}");
+            Ok(())
+        }).unwrap();
+    }
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 

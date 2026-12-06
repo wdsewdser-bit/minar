@@ -93,6 +93,7 @@ export class InvalidStateTransitionError extends Error {
   }
 }
 
+import { teamUpdates } from "./team-updates.mjs";
 import { addUsage, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
 
 export class BridgeError extends Error {
@@ -1082,6 +1083,7 @@ export class ClaudeBridgeSession {
       streamingInput: Array.isArray(prompt) || (params.streaming_input ?? true),
       contextHandoff: params.context_handoff,
       inputBoundaryEndpoint: params.input_boundary_endpoint,
+      teamUpdatesEndpoint: params.team_updates_endpoint,
       pollQuota: params.poll_quota !== false,
       legacyQuotaResultPoll: params.poll_quota === undefined,
       quotaRunId,
@@ -1424,6 +1426,8 @@ export class ClaudeBridgeSession {
 
     const hooks = control?.hooks ?? {};
     const windowBatch = hooks.PostToolBatch?.[0];
+    const team = !interactive && teamUpdates(p.teamUpdatesEndpoint, p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN,
+      (code, text) => this.emitWarning(code, text));
     let requestedStop = false;
     let stoppedBatch = null;
     const tryBatchStop = async () => {
@@ -1453,6 +1457,9 @@ export class ClaudeBridgeSession {
         stoppedBatch = args[0] ?? {};
       }
       if (windowBatch && decision.continue !== false && await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
+      if (team && decision.continue !== false && this.#turnGeneration === turnGen && !this.activeTurn?.interrupted) {
+        return team.append(decision, args[0]);
+      }
       return decision;
     };
     const sdkOptions = buildSdkOptions({
@@ -1526,6 +1533,11 @@ export class ClaudeBridgeSession {
         const accepted = !control || await control.frame(msg);
         if (this.#turnGeneration !== turnGen) break;
         if (accepted) {
+          const recording = team && team.frame(msg);
+          if (recording) {
+            await recording;
+            if (this.#turnGeneration !== turnGen) break;
+          }
           if (startupTimer) clearTimeout(startupTimer);
           // The batch hook is a dispatch barrier, not a transcript commit. Report
           // a boundary end only on the matching successful SDK result.

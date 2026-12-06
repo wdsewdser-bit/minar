@@ -112,6 +112,7 @@ impl ChildUsageMeter {
 }
 
 pub(in crate::runtime_bridge) struct ClaudeChild {
+    pub team: bool,
     pub max_rollovers: u64,
     pub fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
     pub readonly: bool,
@@ -285,6 +286,7 @@ impl SessionToolRunner {
             features.agy_gateway = true;
         }
         let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
+        let team = job.as_ref().is_some_and(|job| job.team.is_some());
         let meter = is_claude.then(|| ChildUsageMeter {
             store: self.store.clone(),
             parent: self.session_id.clone(),
@@ -423,6 +425,7 @@ impl SessionToolRunner {
         }
         let execution = Arc::new(Execution {
             claude: is_claude.then(|| ClaudeChild {
+                team,
                 max_rollovers,
                 fork_catalog: dispatch.fork_catalog.take(),
                 readonly: settings.readonly,

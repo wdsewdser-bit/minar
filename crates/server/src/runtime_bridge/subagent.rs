@@ -719,6 +719,9 @@ impl SessionToolRunner {
             Some(_) => return subagent_error("INVALID_ARGUMENT: subagent 'action' must be list (omit to dispatch or resume)"),
         }
         if let Err(error) = dispatch_task(&input) { return subagent_error(error); }
+        if input.get("team_card").is_some() && input["background"] == false {
+            return subagent_error("Team cards require a background fresh Claude SDK child");
+        }
         match input.get("background") {
             Some(Value::Bool(false)) => return self.execute_subagent(call_id, input, cancel).await,
             None | Some(Value::Bool(true)) => {},
@@ -1055,6 +1058,21 @@ output,
                         });
                         (t, None, None, false, None, full_brief)
                     };
+                let team = if let Some(card) = input.get("team_card") {
+                    let permitted = background.is_some() && !is_resume && requested_context == "fresh"
+                        && perspective.is_none()
+                        && registry.get_provider(&provider_id).is_some_and(|e| matches!(e.kind.as_str(), "claude" | "claude-bridge"))
+                        && registry.claude_bridge().is_some_and(|b| b.channel() != harness_providers::ClaudeChannel::InteractiveCli)
+                        && registry.agy_mcp().has_team_root(&self.session_id)
+                        && crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id);
+                    if !permitted {
+                        return (subagent_error("Team cards require Ultra and a background fresh Claude SDK child"), SubagentRunMeta::default());
+                    }
+                    match crate::agy_mcp::team::card_spec(brief_base, card) {
+                        Ok(spec) => Some(spec),
+                        Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
+                    }
+                } else { None };
                 resolved_provider = Some(provider_id.clone());
                 resolved_model = Some(model_id.clone());
                 let child_cancel = cancel.child_token();
@@ -1092,7 +1110,7 @@ output,
                     bg.job = Some(subagent_background::Job {
                         id: auth::random_secret().unwrap_or_else(|_| format!("{}-{child_id}-{call_id}", bg.origin_run)),
                         parent: self.session_id.clone(), origin_run: bg.origin_run.clone(),
-                        child: child_id.clone(), call: call_id.to_string(),
+                        child: child_id.clone(), call: call_id.to_string(), team,
                     });
                     approvals = Some(Arc::new(self.permissions.for_background_child(&self.session_id, &child_id)));
                 }

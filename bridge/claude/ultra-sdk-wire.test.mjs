@@ -1,0 +1,134 @@
+// Opt-in test of the actual pinned SDK/binary. The scripted endpoint never forwards.
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { ClaudeBridgeSession } from './session.mjs';
+
+const marker = 'MINAR-ULTRA-WIRE-只给下一请求';
+const toolId = 'toolu_01TESTULTRAMARKER00000001';
+const toolName = 'mcp__harness__read';
+const fakeKey = 'sk-ant-minar-synthetic-not-a-secret';
+const token = 'synthetic-team-mcp';
+const emit = (res, obj) => res.write(`event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`);
+
+function modelReply(res, model, turn) {
+  const first = turn === 1;
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'request-id': `req_minar_${turn}` });
+  emit(res, { type: 'message_start', message: { id: `msg_minar_${turn}`, model, type: 'message',
+    role: 'assistant', content: [], stop_reason: null, stop_sequence: null,
+    usage: { input_tokens: 80, output_tokens: 1 } } });
+  emit(res, { type: 'content_block_start', index: 0, content_block: first
+    ? { type: 'tool_use', id: toolId, name: toolName, input: {} } : { type: 'text', text: '' } });
+  emit(res, { type: 'content_block_delta', index: 0, delta: first
+    ? { type: 'input_json_delta', partial_json: '{"path":"fixture.txt"}' } : { type: 'text_delta', text: 'complete' } });
+  emit(res, { type: 'content_block_stop', index: 0 });
+  emit(res, { type: 'message_delta', delta: { stop_reason: first ? 'tool_use' : 'end_turn', stop_sequence: null },
+    usage: { output_tokens: 12 } });
+  emit(res, { type: 'message_stop' });
+  res.end();
+}
+
+test('locked SDK sends the Ultra fact in the next request body', {
+  skip: process.env.MINAR_ULTRA_WIRE_TEST !== '1', timeout: 45_000,
+}, async () => {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const packages = fileURLToPath(new URL('./node_modules/@anthropic-ai/', import.meta.url));
+  const manifest = dir => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+  const lock = JSON.parse(readFileSync(new URL('./package-lock.json', import.meta.url), 'utf8'));
+  const version = lock.packages['node_modules/@anthropic-ai/claude-agent-sdk'].version;
+  assert.equal(manifest(join(packages, 'claude-agent-sdk')).version, version);
+  const platformPackage = join(packages, `claude-agent-sdk-${process.platform}-${process.arch}`);
+  assert.equal(manifest(platformPackage).version, version);
+  const binary = join(platformPackage, process.platform === 'win32' ? 'claude.exe' : 'claude');
+  const cwd = mkdtempSync(join(tmpdir(), 'minar-ultra-wire-'));
+  const requests = [], operations = [], frames = [], failures = [];
+  let calls = 0, queries = 0, session;
+  const server = createServer(async (req, res) => {
+    try {
+      const route = new URL(req.url, 'http://127.0.0.1').pathname;
+      let raw = '';
+      req.setEncoding('utf8');
+      for await (const chunk of req) raw += chunk;
+      const body = raw ? JSON.parse(raw) : {};
+      if (req.method === 'POST' && route === '/team') {
+        assert.equal(req.headers['x-harness-mcp-token'], token);
+        operations.push({ ...body, requests: requests.length });
+        const reply = body.op === 'offer' && !operations.some(op => op.op === 'sent')
+          ? { through: 1, text: marker } : {};
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply));
+      } else if (route === '/mcp/tool') {
+        assert.equal(req.headers['x-harness-mcp-token'], token);
+        assert.equal(req.headers['x-harness-mcp-catalog'], 'fixture-catalog');
+        const reply = req.method === 'GET'
+          ? { tools: [{ name: 'read', description: 'Read synthetic fixture', inputSchema: {
+            type: 'object', properties: { path: { type: 'string' } }, required: ['path'],
+          } }] }
+          : { ok: true, output: 'tool result fixture' };
+        if (req.method === 'POST') {
+          assert.equal(body.name, 'read');
+          assert.deepEqual(body.arguments, { path: 'fixture.txt' });
+          calls++;
+        } else assert.equal(req.method, 'GET');
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply));
+      } else if (req.method === 'POST' && route === '/v1/messages') {
+        assert.equal(req.headers['x-api-key'], fakeKey);
+        assert.equal(body.stream, true);
+        requests.push(body);
+        assert.ok(requests.length <= 2, 'Unexpected extra model request');
+        modelReply(res, body.model, requests.length);
+      } else if (req.method === 'POST' && route === '/v1/messages/count_tokens') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"input_tokens":80}');
+      } else {
+        res.writeHead(404, { 'Content-Type': 'application/json' }).end('{"type":"error","error":{"type":"not_found_error","message":"synthetic fixture"}}');
+      }
+    } catch (error) { failures.push(error); if (!res.headersSent) res.writeHead(500); res.end(); }
+  });
+  try {
+    await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const env = Object.fromEntries(Object.keys(process.env).filter(key =>
+      /ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CONFIG_DIR|CLAUDE_CODE_(OAUTH_TOKEN|CUSTOM_OAUTH_URL|PROVIDER_MANAGED_BY_HOST)|.*_PROXY/i.test(key))
+      .map(key => [key, '']));
+    Object.assign(env, { ANTHROPIC_BASE_URL: origin, ANTHROPIC_API_KEY: fakeKey,
+      CLAUDE_CONFIG_DIR: join(cwd, 'config'), DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', ENABLE_TOOL_SEARCH: 'false', NO_PROXY: '127.0.0.1' });
+    const mcp = { type: 'stdio', command: process.execPath,
+      args: [fileURLToPath(new URL('../mcp/harness-tools.mjs', import.meta.url))],
+      env: { HARNESS_MCP_TOKEN: token, HARNESS_MCP_ENDPOINT: `${origin}/mcp/tool`,
+        HARNESS_MCP_CATALOG: 'fixture-catalog', HARNESS_MCP_BUILTINS_ONLY: 'true', HARNESS_READONLY: 'true' } };
+    session = new ClaudeBridgeSession({ cwd, env, channel: 'sdk', cliExecutable: binary,
+      sdkQuery: options => { queries++; return query(options); },
+      selfCheckFn: async () => ({ preferred_transport: 'sdk' }), emitEvent: event => frames.push(event) });
+    await session.initialize();
+    const turn = await session.sendTurn({ prompt: 'Use the supplied probe then finish.', model: 'claude-haiku-4-5-20251001',
+      poll_quota: false, mcp_servers: { harness: mcp }, team_updates_endpoint: `${origin}/team` });
+    const summary = await turn.completion;
+    assert.deepEqual(failures, []);
+    assert.equal(summary.is_error, false);
+    assert.equal(queries, 1);
+    assert.equal(calls, 1);
+    assert.equal(requests.length, 2);
+    assert.ok(requests[0].tools.some(t => t.name === toolName));
+    assert.equal(JSON.stringify(requests[0]).includes(marker), false);
+    assert.deepEqual(requests[1].system, requests[0].system);
+    assert.deepEqual(requests[1].tools, requests[0].tools);
+    const last = requests[1].messages.at(-1);
+    assert.equal(last.role, 'user');
+    assert.ok(last.content.some(b => b.type === 'tool_result' && b.tool_use_id === toolId));
+    assert.equal(JSON.stringify(last.content).split(marker).length - 1, 1);
+    const nativeFrames = frames.map(f => f.event === 'stream_message' && f.data).filter(m =>
+      m && m.type === 'stream_event' && m.event?.type === 'message_start' && /^msg_minar_[12]$/.test(m.event.message?.id));
+    assert.deepEqual(nativeFrames.map(x => x.event.message.id), ['msg_minar_1', 'msg_minar_2']);
+    assert.ok(summary.session_id && nativeFrames.every(x => x.session_id === summary.session_id));
+    assert.deepEqual(operations, [{ op: 'offer', requests: 1 }, { op: 'sent', through: 1, requests: 2 }]);
+  } finally {
+    await session?.stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});

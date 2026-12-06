@@ -533,6 +533,7 @@ mod tests {
 
     fn insert_subagent_job(f: &Fixture, sid: &str, id: &str, child: &str, at: i64) {
         let job = harness_store::job_notifications::BackgroundSubagentJob {
+            team: None,
             id: id.into(), parent: sid.into(), child: child.into(),
             origin_run: "origin".into(), call: id.into(),
         };

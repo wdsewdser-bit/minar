@@ -9,6 +9,7 @@ pub mod message_cleanup;
 pub mod part_compaction;
 pub mod session_cleanup;
 pub mod queries;
+pub mod team;
 pub mod writer;
 
 use harness_types::RpcErrorCode;
