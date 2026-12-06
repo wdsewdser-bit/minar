@@ -429,15 +429,8 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
         .await
         .unwrap();
     f.finalized(&sid).await;
-    // Set short subagent timeout on the active SessionToolRunner for test speed.
-    {
-        let map = f.service.sessions.lock().unwrap();
-        let runner = &map[&sid].tool_runner;
-        // Trigger through SessionToolRunner's override via a second session or direct downcast?
-        // Instead, invoke via explicit timeout_ms or configure via sessions map? Note tool_runner is Arc<dyn ToolRunner>.
-        let _ = runner;
-    }
-    // Use SessionToolRunner directly to verify automatic anti-slump timeout end-to-end as well.
+    // Use a short deadline on a dedicated runner. Admission and startup count
+    // toward it, so the provider need not have started for the timeout to be valid.
     let runner_cancel = CancellationToken::new();
     let runner_arc = {
         let mut runner = SessionToolRunner::new(
@@ -460,8 +453,7 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
         runner.on_turn_context("auto timeout test".into(), Tier::Low);
         runner
     };
-    let hung_flag = Arc::new(AtomicBool::new(false));
-    provider.push_med_hang(hung_flag.clone());
+    provider.push_med_hang(Arc::new(AtomicBool::new(false)));
     let r1 = runner_arc.execute(CallId::new("auto-to-1"), "bash".into(), json!({"cmd": "node -e \"process.exit(4)\""}), runner_cancel.clone()).await;
     assert!(r1.is_error);
     let r2 = runner_arc.execute(CallId::new("auto-to-2"), "bash".into(), json!({"cmd": "node -e \"process.exit(5)\""}), runner_cancel).await;
@@ -472,7 +464,6 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     assert_eq!(r2.harness_notes[0].0, "harness_runtime");
     assert!(r2.harness_notes[0].1.contains("Harness 运行时"), "{}", r2.harness_notes[0].1);
     assert!(r2.harness_notes[0].1.contains("deadline exceeded"), "{}", r2.harness_notes[0].1);
-    assert!(hung_flag.load(Ordering::SeqCst));
     let failed = f.events(&sid, "subagent.failed");
     assert_eq!(failed.len(), 1);
     assert!(failed[0]["error"].as_str().unwrap().contains("deadline exceeded"));

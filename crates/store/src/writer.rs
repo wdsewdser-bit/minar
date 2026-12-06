@@ -1592,6 +1592,11 @@ impl Store {
                 ],
             )?;
 
+            if req.phase == "applied" {
+                crate::team::notice_applied_change(tx, req.session_id.as_str(), &normalized_path_key,
+                    before_blake3.as_deref(), after_blake3.as_deref())?;
+            }
+
             Ok(gseq)
         })
     }
@@ -1806,6 +1811,8 @@ impl Store {
                     req.change_id.as_str(),
                 ],
             )?;
+            crate::team::notice_applied_change(tx, req.session_id.as_str(), &fc_path_key,
+                fc_before_blake3.as_deref(), after_blake3.as_deref())?;
             Ok(gseq)
         })
     }
@@ -2030,7 +2037,7 @@ fn validate_file_change_params(req: &RecordFileChangeRequest) -> Result<(), Stor
     }
 }
 
-fn normalize_workspace_path_key(raw: &str) -> Result<String, StoreError> {
+pub(crate) fn normalize_workspace_path_key(raw: &str) -> Result<String, StoreError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(StoreError::InvalidArgument(

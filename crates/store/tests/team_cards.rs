@@ -24,7 +24,7 @@ fn job(c:&mut Connection,run:&str,child:&str,need:Option<(&str,&str)>) -> Backgr
 }
 fn spec(run:&str,child:&str,need:Option<(&str,&str)>) -> BackgroundSubagentJob {
     BackgroundSubagentJob{id:format!("job-{child}"),parent:"owner".into(),child:child.into(),call:format!("call-{child}"),origin_run:run.into(),
-        team:Some(TeamCardSpec{acceptance:None,task:format!("Task {child}"),needs:need.map(|(producer,key)| TeamNeed{producer:producer.into(),key:key.into()})})}
+        team:Some(TeamCardSpec{acceptance:None,task:format!("Task {child}"),needs:need.map(|(producer,key)| TeamNeed{producer:producer.into(),key:key.into(),paths:Vec::new()})})}
 }
 fn publish(c:&mut Connection,producer:&str,key:Option<&str>,text:&str,e:Option<i64>)->Value{
     let tx=c.transaction().unwrap(); let fact=team::post_fact(&tx,producer,key,text,e).unwrap(); tx.commit().unwrap();fact
@@ -394,4 +394,128 @@ fn lead_gate_tracks_the_actual_latest_member_attempt_even_if_its_card_stays_acce
     tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.rollback_cancel',json('true')) WHERE id=?1", [&retry.id]).unwrap();
     tx.commit().unwrap();
     assert!(!team::lead_has_pending_members(&c, "lead").unwrap());
+}
+
+// Replay the event/request ordering with synthetic files and content. Use the
+// actual journal writers and directed reader; a failed send has no sent receipt.
+fn contract_replay_store() -> (tempfile::TempDir, harness_store::Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+    store.write_with(|tx, _| {
+        tx.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('ws','synthetic','synthetic',0)", [])?;
+        session(tx, "owner", None);
+        session(tx, "ui", Some("owner"));
+        session(tx, "shell", Some("owner"));
+        spec("board", "ui", None).insert(tx, 0)?;
+        let mut shell = spec("board", "shell", Some(("ui", "ui-shell")));
+        shell.team.as_mut().unwrap().needs.as_mut().unwrap().paths =
+            vec!["types.ts".into(), "settings.ts".into()];
+        shell.insert(tx, 0)
+    }).unwrap();
+    (dir, store)
+}
+
+fn applied(store: &harness_store::Store, path: &str, at: i64, before: &[u8], after: &[u8], prepared: bool) {
+    use harness_store::{CompletePreparedFileChangeRequest, RecordFileChangeRequest};
+    use harness_types::{ChangeId, EventId, SessionId, WorkspaceId};
+    let change_id = ChangeId::new(format!("change-{at}-{path}"));
+    let session_id = SessionId::new("ui");
+    store.record_file_change(RecordFileChangeRequest {
+        change_id:change_id.clone(), session_id:session_id.clone(), workspace_id:WorkspaceId::new("ws"),
+        call_id:None, source_checkpoint_id:None, path_display:path.into(), path_key:path.into(),
+        operation:"replace".into(), before_bytes:Some(before.to_vec()),
+        after_bytes:(!prepared).then(|| after.to_vec()), unified_diff:String::new(),
+        phase:if prepared {"prepared"} else {"applied"}.into(),
+        event_id:EventId::new(format!("write-{at}-{path}")), at_ms:at,
+    }).unwrap();
+    if prepared {
+        assert!(notice_offer(store).is_none(), "a prepared change is not a delivery");
+        store.complete_prepared_file_change(CompletePreparedFileChangeRequest {
+            change_id, session_id, after_bytes:Some(after.to_vec()), unified_diff:String::new(),
+            event_id:EventId::new(format!("applied-{at}-{path}")), at_ms:at,
+        }).unwrap();
+    }
+}
+
+fn notice_offer(store: &harness_store::Store) -> Option<team::TeamOffer> {
+    store.read_with(|db| team::offer(db,"shell")).unwrap()
+}
+
+fn assert_contract_offer(offer: &team::TeamOffer, types: &[u8], settings: &[u8]) {
+    let short = |bytes: &[u8]| blake3::hash(bytes).to_hex().as_str()[..12].to_owned();
+    let lines = offer.text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2, "expected one merged notice: {}", offer.text);
+    assert_eq!(lines[0], "[Team updates]");
+    let body: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(body, json!({"kind":"contract_changed","from":"label-ui","key":"ui-shell",
+        "revision":offer.through,"files":[{"path":"settings.ts","version":short(settings)},
+                                         {"path":"types.ts","version":short(types)}],
+        "text":"Reread these files before editing code that depends on them."}));
+}
+
+#[test]
+fn contract_notice_replay_sent_then_revert_and_unsent_then_revert() {
+    for forward_send in [Some(true), Some(false), None] {
+        let (_dir,store) = contract_replay_store();
+        assert!(notice_offer(&store).is_none());
+        applied(&store, "types.ts", 1, b"types r1", b"types r2", true);
+        applied(&store, "settings.ts", 1, b"settings r1", b"settings r2", false);
+        // Shell's next assembly before the stale write.
+        let through = if let Some(sent) = forward_send {
+            let forward = notice_offer(&store).unwrap();
+            assert_contract_offer(&forward, b"types r2", b"settings r2");
+            let through = forward.through;
+            if sent {
+                store.write_with(move |tx,_| team::advance(tx,"shell",through)).unwrap();
+                assert!(notice_offer(&store).is_none());
+            } else {
+                assert_eq!(notice_offer(&store).unwrap(), forward);
+            }
+            through
+        } else {
+            // No request boundary at all before the revert.
+            store.read_with(|db| Ok(db.query_row(
+                "SELECT max(seq) FROM team_fact WHERE kind='contract_changed'",[],|r|r.get(0))?)).unwrap()
+        };
+        applied(&store, "types.ts", 2, b"types r2", b"types r1", false);
+        applied(&store, "settings.ts", 2, b"settings r2", b"settings r1", false);
+        // Shell's first assembly after the revert: no stale version, even if r2 was offered.
+        let restored = notice_offer(&store).unwrap();
+        assert!(restored.through > through);
+        assert_contract_offer(&restored, b"types r1", b"settings r1");
+        assert_eq!(store.read_with(|db| team::offer_window(db,"shell")).unwrap().unwrap(),restored);
+        let stored: i64 = store.read_with(|db| Ok(db.query_row(
+            "SELECT count(*) FROM team_fact WHERE kind='contract_changed' AND seq<=?1",
+            [through], |r| r.get(0))?)).unwrap();
+        assert_eq!(stored, 2, "earlier notices are never rewritten");
+        store.write_with(move |tx,_| team::advance(tx,"shell",restored.through)).unwrap();
+        assert!(notice_offer(&store).is_none());
+        store.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn contract_notice_undeclared_file_sends_nothing() {
+    let (_dir,store) = contract_replay_store();
+    applied(&store,"unrelated.ts",1,b"before",b"after",false);
+    assert!(notice_offer(&store).is_none());
+    store.shutdown().unwrap();
+}
+
+#[test]
+fn contract_notice_page_does_not_advance_past_intervening_facts() {
+    let (_dir,store) = contract_replay_store();
+    applied(&store, "types.ts", 1, b"r1", b"r2", false);
+    store.write_with(|tx,_| {
+        for i in 0..9 { team::post_fact(tx,"ui",Some("ui-shell"),&format!("Explanation {i}"),None)?; }
+        Ok(())
+    }).unwrap();
+    applied(&store,"types.ts",2,b"r2",b"r1",false);
+    let offer = notice_offer(&store).unwrap();
+    assert_eq!(offer.text.matches("contract_changed").count(),1);
+    assert_eq!(offer.text.matches("Explanation").count(),9);
+    assert!(!offer.text.contains(&blake3::hash(b"r2").to_hex().as_str()[..12]));
+    store.write_with(move |tx,_| team::advance(tx,"shell",offer.through)).unwrap();
+    assert!(notice_offer(&store).is_none());
+    store.shutdown().unwrap();
 }

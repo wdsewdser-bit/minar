@@ -18,7 +18,19 @@ pub(crate) fn card_spec(task: &str, input: &Value, workspace: &std::path::Path) 
         Some(value) => {
             let name = |field: &str| value[field].as_str().map(str::trim).filter(|s| !s.is_empty())
                 .map(str::to_owned).ok_or("team_card.needs requires a producer and a key");
-            Some(team::TeamNeed { producer: name("producer")?, key: name("key")? })
+            let mut paths = Vec::new();
+            if let Some(list) = value.get("paths") {
+                for path in list.as_array().ok_or("needs.paths must be an array of file paths")? {
+                    let path = path.as_str().ok_or("needs.paths must contain file paths")?;
+                    let resolved = harness_tools::files::resolve_workspace_path(workspace, path)
+                        .map_err(|e| e.to_string())?;
+                    if resolved.abs.is_dir() {
+                        return Err("needs.paths must name files, not directories".into());
+                    }
+                    paths.push(resolved.display);
+                }
+            }
+            Some(team::TeamNeed { producer: name("producer")?, key: name("key")?, paths })
         }
     };
     let acceptance = match input.get("acceptance") {
@@ -49,7 +61,7 @@ fn card_definition() -> Value {
         "type":"object",
         "description":"Opt a background fresh Claude SDK or native API child into the team. Copy any producer name from team.read. Freeze a check before dispatch.",
         "properties":{
-            "needs":{"type":"object","properties":{"producer":{"type":"string"},"key":{"type":"string"}},"required":["producer","key"],"additionalProperties":false},
+            "needs":{"type":"object","properties":{"producer":{"type":"string"},"key":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"description":"Exact workspace-relative contract files this consumer depends on. Applied writes by the named producer trigger a reread notice; use post_fact to explain why."}},"required":["producer","key"],"additionalProperties":false},
             "acceptance":{"oneOf":[
                 {"type":"object","properties":{"kind":{"const":"named_test"},"command":{"type":"string"},"cwd":{"type":"string"}},"required":["kind","command","cwd"],"additionalProperties":false},
                 {"type":"object","properties":{"kind":{"const":"judgment"},"criterion":{"type":"string"}},"required":["kind","criterion"],"additionalProperties":false}
@@ -261,5 +273,26 @@ pub(super) async fn delivery(State(inner): State<Arc<AgyMcpInner>>, headers: Hea
     match result {
         Ok(data) => (StatusCode::OK, Json(data)),
         Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":error.to_string()}))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ultra_contract_paths_bind_as_workspace_relative_journal_paths() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("types.ts"), "").unwrap();
+        let absolute = workspace.path().join("types.ts");
+        let input = json!({"needs":{"producer":"ui","key":"ui-shell","paths":[absolute,"./settings.ts"]}});
+        let card = card_spec("Use contract", &input, workspace.path()).unwrap();
+        assert_eq!(card.needs.unwrap().paths, ["types.ts", "settings.ts"]);
+        assert!(card_spec("Use contract",
+            &json!({"needs":{"producer":"ui","key":"ui-shell","paths":["../elsewhere.ts"]}}),
+            workspace.path()).is_err());
+        assert!(card_spec("Use contract",
+            &json!({"needs":{"producer":"ui","key":"ui-shell","paths":["."]}}),
+            workspace.path()).is_err());
     }
 }
