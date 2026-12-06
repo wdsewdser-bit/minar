@@ -15,7 +15,7 @@ import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisi
 import type { ProviderStatus } from "./providerCore.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import { describeScopes } from "./pairingCore.ts";
-import { langPref, notifyPref, setLangPref, setNotifyPref, setShowTimePref, setThemePref, showTimePref, themePref, type ThemePref } from "./prefs.ts";
+import { ACCENTS, accentPref, notifyPref, setAccentPref, setNotifyPref, setShowTimePref, setThemePref, showTimePref, themePref, type ThemePref } from "./prefs.ts";
 import {
   FEATURE_FLAGS_META,
   PRESET_META,
@@ -43,39 +43,90 @@ import { Icon, Select, Toggle } from "./ui.tsx";
 
 export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance";
 export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
-  ["features", "功能与预设"],
-  ["tiers", "模型档位"],
-  ["decision", "决策 API"],
+  ["features", "功能开关"],
+  ["tiers", "模型与档位"],
+  ["decision", "自动化"],
   ["providers", "供应商与账户"],
   ["mcp", "MCP 服务器"],
-  ["devices", "手机与设备"],
-  ["appearance", "外观与语言"],
+  ["devices", "设备与配对"],
+  ["appearance", "通用"],
 ];
 
-/** 各功能开关的中文说明；原始 key 只在“高级”里显示 / Chinese descriptions; raw keys live under Advanced. */
+const SECTION_DESC: Record<SettingsSection, string> = {
+  features: "选择一套预设，再按需要调整功能开关。",
+  tiers: "管理可用模型、档位绑定和 Ultra 角色的默认档位。",
+  decision: "设置自动选档、提前停止后的续跑和回答前的代码预取。",
+  providers: "连接模型供应商，管理订阅登录和本机凭据。",
+  mcp: "连接外部 MCP 服务器，让助手使用它们提供的工具。",
+  devices: "查看当前连接、为手机配对或撤销已配对设备。",
+  appearance: "调整这台设备的浏览器偏好，改动立即生效。",
+};
+
+export function SettingsNav(props: { section: SettingsSection; onSection: (section: SettingsSection) => void; mobile?: boolean }) {
+  return (
+    <nav
+      class={props.mobile ? "settings-nav settings-nav-mobile" : "settings-nav"}
+      aria-label="设置分区"
+      ref={el => {
+        if (!props.mobile) return;
+        createEffect(() => {
+          const current = el.querySelector<HTMLElement>(`[data-section="${props.section}"]`);
+          if (!current || !el.clientWidth) return;
+          const { left, right } = current.getBoundingClientRect();
+          const bounds = el.getBoundingClientRect();
+          if (left < bounds.left) el.scrollLeft += left - bounds.left - 8;
+          else if (right > bounds.right) el.scrollLeft += right - bounds.right + 8;
+        });
+      }}
+    >
+      <For each={SETTINGS_SECTIONS}>{([id, label]) => (
+        <button type="button" data-section={id} class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
+          {label}
+        </button>
+      )}</For>
+    </nav>
+  );
+}
+
 const FLAG_DESC: Record<string, string> = {
-  enable_browser: "允许会话使用内置浏览器工具（默认开；在会话创建时固定）",
-  enable_chat_image_preview: "工具卡摘要行显示截图缩略图，悬停预览，点击打开会话图片灯箱（默认开）",
-  enable_turn_quota: "记录回合前后的账号级订阅额度读数，包含同期其他会话的消耗（默认开）",
-  enable_prefetch: "回答前先定位相关源码切片，减少主模型自己读文件",
-  enable_rewind_squash: "回退时把检查点之间的微事务折叠成摘要",
-  enable_thinking_tail_strip: "回合空闲后剥离末尾的思考块，缩短上下文",
-  enable_silent_preflight: "批量操作前做两层静默预检",
-  enable_skeletal_handoff: "上下文约 15k 时抽骨换窗，历史进入章节塔",
-  enable_claude_in_turn_handoff: "Claude SDK 在工具批次边界记账并换窗；关闭后仅保留原有回合间行为",
-  enable_inline_notes: "从回复正文的 <note> 中流式提取账本笔记",
-  enable_anti_slump: "low 档模型表现下滑时启用防滑坡保护",
-  enable_bash_compress: "bash 退出码为 0 时静默折叠日志",
-  soft_gate: "根据任务进展动态触发行为软闸门，减少无效循环（默认开）",
-  targeted_verify: "修改文件后启用受控的定向验证工具（默认关）",
-  trace_bundling: "报错时自动抽取失败堆栈帧附近的源码上下文（默认关）",
-  proof_carrying_patch: "将补丁修改与验证证据进行版本绑定校验（默认关）",
-  receipt_facts: "生成基于事实验证的操作回执投影（默认关）",
-  compact_edit_ack: "模型只看写入状态、路径、改动行范围和短版本号；不影响回滚（默认关）",
-  object_object_hint: "run_code 日志反复出现 [object Object] 时提示模型如何输出对象（默认关）",
-  edit_by_string: "h.edit 接受 {old, new} 唯一字符串替换、可省略 rev，宿主自己定位行号（默认关，A/B 实验用）",
-  agy_resident: "同会话复用后台常驻 AGY 交互进程，跳过每轮冷启动，异常自动回退单次模式（默认开）",
-  agy_gateway: "AGY 请求改走本地 Gemini 原生网关 sidecar（127.0.0.1:8790），完整重放思考签名复用缓存；失败直接报错不回退（默认关）",
+  enable_browser: "让助手在新建会话中使用内置浏览器；不会改变已有会话的权限。",
+  enable_chat_image_preview: "在聊天里显示工具截图缩略图，悬停预览，点击看大图。",
+  enable_turn_quota: "记录回合前后的账号订阅额度；同一账号下其他会话的用量也可能计入。",
+  enable_prefetch: "遇到适合预取的任务时，先找出相关代码，减少助手作答时自行查找的工作。",
+  enable_rewind_squash: "在后端支持且符合条件时，用短摘要代替检查点之间的中间步骤。",
+  enable_thinking_tail_strip: "在供应商和连接状态允许时，清理上一轮留在上下文末尾的思考。",
+  enable_silent_preflight: "在涉及文件写入的批量操作等场景中提前检查，尽早发现问题。",
+  enable_skeletal_handoff: "对话接近上下文上限时，用历史摘要在新的上下文中继续工作。",
+  enable_claude_in_turn_handoff: "启用历史压缩且通道和回合符合条件时，Claude 可在工具批次之间压缩历史并继续。",
+  enable_inline_notes: "把回复正文中标记的工作要点收进账本，跳过代码中的标签。",
+  enable_anti_slump: "轻量档遇到符合条件的失败时，请子代理帮忙或为下一轮临时借用主力档。",
+  enable_bash_compress: "折叠成功命令的长日志；助手仍可在调用时要求完整输出。",
+  soft_gate: "助手在任务中反复尝试却没进展时，提醒它调整做法。",
+  targeted_verify: "提供定向验证工具，助手可主动验证刚修改的部分。",
+  trace_bundling: "给可识别的失败堆栈附上出错位置附近的代码。",
+  proof_carrying_patch: "让助手检查验证证据是否对应文件的当前版本。",
+  receipt_facts: "给受支持的工具结果补充可确认的事实，并标明未知项。",
+  compact_edit_ack: "给助手看更简短的写入回执，保留内部变更记录和回滚能力。",
+  object_object_hint: "日志反复出现 [object Object] 时，提示助手怎样正确输出对象。",
+  edit_by_string: "助手可用唯一匹配的原文定位改动；不按行号编辑时可省略版本校验参数。",
+  agy_resident: "让可复用的原生 AGY 会话共用后台常驻 AGY 交互进程，异常时回退到单次运行。",
+  agy_gateway: "AGY 改走本地 Gemini 原生网关，可重放思考签名；网关失败会报错，不回退到 CLI。",
+};
+
+const PRESET_TITLE: Record<FeaturePreset, string> = {
+  ultra_saver: "ultra_saver · compact_2",
+  balanced: "balanced · classic_tools",
+  vanilla_classic: "vanilla_classic · classic_tools",
+};
+const DECISION_LABELS: Partial<Record<keyof ReturnType<typeof decisionPatch>, string>> = {
+  auto_tier: "自动决策", auto_tier_mode: "自动模式", auto_tier_shadow: "影子模式",
+  tier_upgrade_threshold: "升档置信门槛", tier_downgrade_threshold: "降档置信门槛",
+  tier_slump_protection_turns: "防滑坡保护轮数", tier_downgrade_confirmations: "降档保守策略",
+  api_key_env: "环境变量名", prefetch_backend: "预取分流后端", prefetch_mode: "预取方式",
+  prefetch_subagent_timeout_ms: "子代理超时", prefetch_threshold: "预取阈值",
+  relevance_threshold: "文件相关性阈值", prefetch_auto_off_window: "净收益自动关统计窗口",
+  early_stop: "提前停止时自动续跑一次", early_stop_threshold: "续跑阈值", early_stop_timeout_ms: "回合末决策超时",
+  prefetch_next: "省钱预取第二阶段（开发）", prefetch_cost_gate: "净成本门槛（开发）",
 };
 
 export interface SettingsProps {
@@ -119,13 +170,13 @@ export interface SettingsProps {
   onSaveTier: (scope: "machine" | "project", binding: TierBindingInfo, workspaceId?: string) => Promise<void>;
   onSaveFeatures: (req: { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> }, next: HarnessFeatures) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
+  onMcpDirtyChange?: (dirty: boolean) => void;
   devices: DevicesProps & { canManage: boolean; deviceId?: string; scopes: string[] };
-  runStrip?: JSX.Element;
+  logout?: JSX.Element;
 }
 
 /**
- * 设置外壳：左侧分区导航 + 底部吸附保存条 / Settings shell with section nav and a sticky save bar.
- * 所有配置先改草稿；切分区不丢草稿；保存逐接口执行并逐项报告 / Drafts survive section switches.
+ * Settings drafts survive section switches except for MCP, which has its own save flow.
  */
 export function Settings(props: SettingsProps) {
   const [selectedScope, setScope] = createSignal<"machine" | "project">("machine");
@@ -148,6 +199,7 @@ export function Settings(props: SettingsProps) {
   const [checkError, setCheckError] = createSignal("");
   const [saving, setSaving] = createSignal(false);
   const [results, setResults] = createSignal<SaveResult[]>([]);
+  const summary = () => summarizeSave(results());
 
   const [projectTierStatus, setProjectTierStatus] = createSignal<"loading" | "ready" | "error">("loading");
   const [projectTierRetry, retryProjectTiers] = createSignal(0);
@@ -227,20 +279,57 @@ export function Settings(props: SettingsProps) {
   const quota = createQuotaDraft(() => props.loadQuotaAutomation, () => props.saveQuotaAutomation);
   const automationBusy = () => keepalive.busy() || quota.busy();
   const [mcpDirty, setMcpDirty] = createSignal(false);
-  const dirtyLabels = createMemo(() => [
-    ...(decisionDirty() ? ["决策 API"] : []),
-    ...(ultraDirty() ? ["Ultra 角色档位（本机）"] : []),
-    ...dirtyTiers().map((t) => `档位 ${t}（${scopeLabel()}）`),
-    ...(featureReq() ? [presetDraft() && featureReq()?.kind === "preset" ? "功能预设" : "功能开关"] : []),
-    ...(globalWindowDirty() ? ["全局上下文上限"] : []),
-    ...(keepalive.dirty() ? ["提示缓存保活"] : []),
-    ...(quota.dirty() ? ["额度自动化"] : []),
-  ]);
-  createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0 || mcpDirty()));
-  const selectSection = (id: SettingsSection) => {
-    if (props.section === "mcp" && id !== "mcp" && mcpDirty() && !window.confirm("MCP 设置里有未保存的改动，切换标签会丢弃这些草稿。确定切换？")) return;
-    props.onSection(id);
+  const decisionLabels = createMemo(() => {
+    const d = decisionDraft(), s = decisionSaved();
+    if (!d || !s) return [];
+    const draft = decisionPatch(d), saved = decisionPatch(s);
+    const names = (Object.keys({ ...saved, ...draft }) as Array<keyof typeof draft>)
+      .filter(key => JSON.stringify(draft[key]) !== JSON.stringify(saved[key]))
+      .map(key => DECISION_LABELS[key] ?? "自动化");
+    if (decisionKey().trim()) names.push("决策 API 密钥");
+    return [...new Set(names)];
+  });
+  const featureLabels = createMemo(() => {
+    const req = featureReq();
+    if (!req) return [];
+    if (req.kind === "preset") return [`预设：${PRESET_META.find(p => p.id === req.preset)?.zh ?? "功能预设"}`];
+    return [
+      ...FEATURE_FLAGS_META.filter(f => f.key in req.patch).map(f => f.zh),
+      ...("anti_slump_mode" in req.patch ? ["防滑坡模式"] : []),
+      ...("tool_surface_mode" in req.patch ? ["工具面模式"] : []),
+    ];
+  });
+  const ultraLabels = () => ULTRA_ROLES.filter(([role]) => ultraDraft()?.[role] !== props.ultraDefaultTiers?.[role])
+    .map(([, label]) => `${label}默认档位`);
+  const tierLabels = (tier: Tier, where: string) => {
+    const current = binding(tier), saved = savedBinding(tier);
+    const label = `${TIER_LABELS[tier].zh}（${where}）`;
+    return [
+      ...(JSON.stringify(current.primary) !== JSON.stringify(saved.primary) ? [`${label} 主模型`] : []),
+      ...(JSON.stringify(current.fallback ?? null) !== JSON.stringify(saved.fallback ?? null) ? [`${label} 备选模型`] : []),
+    ];
   };
+  const dirtyLabels = createMemo(() => [
+    ...decisionLabels(),
+    ...(ultraDirty() ? ultraLabels() : []),
+    ...dirtyTiers().flatMap((t) => { const names = tierLabels(t, scopeLabel()); return names.length ? names : [`${TIER_LABELS[t].zh}（${scopeLabel()}）`]; }),
+    ...featureLabels(),
+    ...(globalWindowDirty() ? ["全局默认上下文上限"] : []),
+    ...keepalive.dirtyLabels(),
+    ...quota.dirtyLabels(),
+  ]);
+  const [savingLabels, setSavingLabels] = createSignal<string[]>([]);
+  const savebarVisible = () => dirtyLabels().length > 0 || saving() || results().length > 0;
+  createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0 || mcpDirty()));
+  const updateMcpDirty = (dirty: boolean) => {
+    setMcpDirty(dirty);
+    props.onMcpDirtyChange?.(dirty);
+  };
+  createEffect(() => {
+    if (summary().tone !== "ok" || !results().length) return;
+    const timer = setTimeout(() => setResults([]), 10000);
+    onCleanup(() => clearTimeout(timer));
+  });
 
   const discard = () => {
     keepalive.discard();
@@ -287,7 +376,7 @@ export function Settings(props: SettingsProps) {
       const secret = decisionKey();
       items.push({
         key: "decision",
-        label: "决策 API",
+        label: decisionLabels().join("、"),
         run: async () => {
           setDecisionKey(current => current === secret ? "" : current);
           const s = await props.saveDecision!(decisionPatch(draft), secret.trim() ? secret : undefined);
@@ -303,7 +392,7 @@ export function Settings(props: SettingsProps) {
       const next = tierDrafts()[tier]!;
       items.push({
         key: `tier:${tier}`,
-        label: `档位 ${tier}（${targetScope === "machine" ? "本机" : "项目"}）`,
+        label: tierLabels(tier, scopeLabel()).join("、") || `${TIER_LABELS[tier].zh}（${scopeLabel()}）`,
         run: async () => {
           await props.onSaveTier(targetScope, next, workspaceId);
           if (targetScope === "project" && workspaceId) {
@@ -316,7 +405,7 @@ export function Settings(props: SettingsProps) {
     if (ultraDirty() && props.onSaveUltraDefaultTiers) {
       const tiers = ultraDraft()!;
       items.push({
-        key: "ultra_default_tiers", label: "Ultra 角色档位（本机）",
+        key: "ultra_default_tiers", label: ultraLabels().join("、"),
         run: async () => {
           await props.onSaveUltraDefaultTiers!(tiers);
           setUltraDraft(current => current === tiers ? undefined : current);
@@ -328,7 +417,7 @@ export function Settings(props: SettingsProps) {
       const next = featureDraft()!;
       items.push({
         key: "features",
-        label: req.kind === "preset" ? "功能预设" : "功能开关",
+        label: featureLabels().join("、"),
         run: async () => {
           await props.onSaveFeatures(req, next);
           if (featureDraft() === next) {
@@ -348,15 +437,19 @@ export function Settings(props: SettingsProps) {
       setGlobalWindowError("");
       items.push({
         key: "global_context_window",
-        label: "全局上下文上限",
+        label: "全局默认上下文上限",
         run: async () => {
           await props.onSaveGlobalContextWindow!(gwParsed.value);
           setGlobalWindowInput(current => current === submittedWindowInput ? null : current);
         },
       });
     }
-    for (const item of [keepalive.saveItem(), quota.saveItem()]) if (item) items.push(item);
+    for (const state of [keepalive, quota]) {
+      const item = state.saveItem();
+      if (item) items.push({ ...item, label: state.dirtyLabels().join("、") || item.label });
+    }
     if (items.length === 0) return;
+    setSavingLabels(dirtyLabels());
     setSaving(true);
     try {
       setResults(await runSaveItems(items));
@@ -383,51 +476,43 @@ export function Settings(props: SettingsProps) {
     }
   };
 
-  const summary = () => summarizeSave(results());
   const currentPreset = () => presetDraft() ?? (featureDraft() ? detectPreset(featureDraft()!) : props.activePreset ?? detectPreset(props.features));
   const sectionTitle = () => SETTINGS_SECTIONS.find(([id]) => id === props.section)?.[1] ?? "";
 
   return (
     <div class="settings">
-      <nav class="settings-nav" aria-label="设置分区">
-        <For each={SETTINGS_SECTIONS}>
-          {([id, label]) => (
-            <button type="button" class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => selectSection(id)}>
-              <span>{label}</span>
-              <Show when={(id === "tiers" && (dirtyTiers().length > 0 || ultraDirty())) || (id === "features" && (!!featureReq() || globalWindowDirty() || keepalive.dirty() || quota.dirty())) || (id === "decision" && decisionDirty()) || (id === "mcp" && mcpDirty())}>
-                <span class="dirty-dot" aria-label="有未保存改动" />
-              </Show>
-            </button>
-          )}
-        </For>
-      </nav>
+      <SettingsNav section={props.section} onSection={props.onSection} mobile />
       <div class="settings-body">
-        <div class="settings-scroll">
+        <div class="settings-scroll" ref={el => createEffect(() => { if (props.section) el.scrollTop = 0; })}>
           <div class="settings-inner">
-            {props.runStrip}
-            <h2>{sectionTitle()}</h2>
+            <header class="settings-heading">
+              <h2>{sectionTitle()}</h2>
+              <p class="lead">{SECTION_DESC[props.section]}</p>
+            </header>
 
             <Show when={props.section === "features"}>
-              <p class="lead">先选预设，再按需微调。改动先进入草稿，点底部“保存”才生效。</p>
               <Show when={featuresUnavailable()}><p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p></Show>
-              <div class="presets">
+              <h3 class="group-h">预设</h3>
+              <div class="settings-group">
                 <For each={PRESET_META}>
                   {(preset) => (
                     <button
                       type="button"
-                      class={currentPreset() === preset.id ? "preset on" : "preset"}
+                      class="row settings-preset"
+                      title={PRESET_TITLE[preset.id]}
                       aria-pressed={currentPreset() === preset.id}
                       disabled={featuresUnavailable()}
                       onClick={() => { setFeatureDraft(applyPreset(preset.id)); setPresetDraft(preset.id); }}
                     >
-                      <b>{preset.zh}</b>
-                      <span>{preset.descZh}</span>
+                      <span class="row-l"><strong>{preset.zh}</strong><span class="row-d">{preset.descZh}</span></span>
+                      <span class="settings-choice" aria-hidden="true" />
                     </button>
                   )}
                 </For>
               </div>
               <Show when={presetDraft() && featureReq()?.kind === "preset"}><p class="muted">已在草稿里应用预设“{PRESET_META.find((p) => p.id === presetDraft())?.zh}”，保存后生效。</p></Show>
-              <div class="card">
+              <h3 class="group-h">常用功能</h3>
+              <div class="settings-group">
                 <For each={FEATURE_FLAGS_META.filter((f) => f.group === "core")}>
                   {(flag) => (
                     <div class="row">
@@ -437,18 +522,20 @@ export function Settings(props: SettingsProps) {
                   )}
                 </For>
                 <div class="row">
-                  <div class="row-l"><div>防滑坡模式</div><div class="row-d">low 档表现下滑时如何接手</div></div>
+                  <div class="row-l"><div>防滑坡模式</div><div class="row-d">轻量档遇到符合条件的失败时，选择如何接手</div></div>
                   <Select ariaLabel="防滑坡模式" placement="bottom-end" width={280} disabled={featuresUnavailable()} value={features().anti_slump_mode ?? "subagent"} onChange={(v) => { setFeatureDraft({ ...features(), anti_slump_mode: v as HarnessFeatures["anti_slump_mode"] }); setPresetDraft(null); }}
-                    options={[{ value: "subagent", label: "派 med 子代理接手，不换主模型" }, { value: "borrow", label: "旧版：下一回合临时升到 med 档" }]} />
+                    options={[{ value: "subagent", label: "请主力档子代理帮忙" }, { value: "borrow", label: "下一轮临时换到主力档" }]} />
                 </div>
                 <div class="row">
-                  <div class="row-l"><div>工具面模式</div><div class="row-d">提供给模型的工具集合</div></div>
-                  <Select ariaLabel="工具面模式" placement="bottom-end" disabled={featuresUnavailable()} value={features().tool_surface_mode} onChange={(v) => { setFeatureDraft({ ...features(), tool_surface_mode: v as HarnessFeatures["tool_surface_mode"] }); setPresetDraft(null); }}
-                    options={[{ value: "compact_2", label: "极限双工具" }, { value: "classic_tools", label: "经典 8 工具" }]} />
+                  <div class="row-l"><div>工具面模式</div><div class="row-d">选择给助手精简入口还是逐个工具。</div></div>
+                  <div title={features().tool_surface_mode}>
+                    <Select ariaLabel="工具面模式" placement="bottom-end" disabled={featuresUnavailable()} value={features().tool_surface_mode} onChange={(v) => { setFeatureDraft({ ...features(), tool_surface_mode: v as HarnessFeatures["tool_surface_mode"] }); setPresetDraft(null); }}
+                      options={[{ value: "compact_2", label: "精简工具入口" }, { value: "classic_tools", label: "传统工具集" }]} />
+                  </div>
                 </div>
                 <div class="row">
                   <div class="row-l"><div>全局默认上下文上限</div><div class="row-d">未配置供应商或模型单独上限时的兜底上限（支持 k 后缀，留空恢复默认 256k）</div></div>
-                  <div>
+                  <div class="settings-window">
                     <input
                       class="ctx-win-input"
                       type="text"
@@ -468,7 +555,7 @@ export function Settings(props: SettingsProps) {
                 </div>
               </div>
               <h3 class="group-h">实验功能</h3>
-              <div class="card">
+              <div class="settings-group">
                 <For each={FEATURE_FLAGS_META.filter((f) => f.group === "experimental")}>
                   {(flag) => (
                     <div class="row">
@@ -492,18 +579,21 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "tiers"}>
-              <p class="lead">四个档位各绑定一个主模型和可选备选模型。会话里选“自动”时，按任务难度在档位之间切换。</p>
-              <div class="card">
+              <Show when={props.listModels && props.setModelEnabled}>
+                <h3 class="group-h">模型池</h3>
+                <div class="row">
+                  <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} loadCacheKeepalive={props.loadCacheKeepalive} saveCacheKeepalive={props.saveCacheKeepalive} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
+                </div>
+              </Show>
+
+              <h3 class="group-h">档位绑定</h3>
+              <p class="row-d">每个档位绑定一个主模型和可选备选模型。会话里的“自动”可以只调思考，也可以切换档位，取决于自动化设置。</p>
+              <div class="settings-group">
                 <div class="row">
                   <div class="row-l"><div>保存目标</div><div class="row-d">切换不会丢草稿，只改变保存写到哪里</div></div>
                   <Select ariaLabel="作用范围" placement="bottom-end" value={scope()} onChange={(v) => setScope(v as "machine" | "project")}
                     options={[{ value: "machine", label: "本机（所有项目）" }, { value: "project", label: "当前项目", disabled: !props.workspaceId, hint: props.workspaceId ? undefined : "请先打开一个项目会话" }]} />
                 </div>
-                <Show when={props.listModels && props.setModelEnabled}>
-                  <div class="row">
-                    <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} loadCacheKeepalive={props.loadCacheKeepalive} saveCacheKeepalive={props.saveCacheKeepalive} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
-                  </div>
-                </Show>
               </div>
               <Show when={tierRpcUnavailable()}><p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p></Show>
               <Show when={scope() === "project" && projectTierStatus() === "loading"}><p role="status">正在读取项目档位…</p></Show>
@@ -513,17 +603,16 @@ export function Settings(props: SettingsProps) {
               <div class="tier-grid">
                 <For each={TIER_ORDER}>
                   {(tier) => (
-                    <div class="card tier-card" data-tier={tier}>
+                    <section class="tier-card" data-tier={tier}>
                       <div class="tier-head">
-                        <strong>{TIER_LABELS[tier].zh}</strong>
-                        <Show when={dirtyTiers().includes(tier)}><span class="tag ac">未保存</span></Show>
+                        <h4>{TIER_LABELS[tier].zh}</h4>
                       </div>
                       <div class="tier-row">
                         <span class="tier-k">主模型</span>
                         <div class="tier-v"><ModelChoice target={binding(tier).primary} providers={props.providers} pool={props.pool} disabled={tierUnavailable() || saving()} onChange={(t) => editTier(tier, "primary", t)} onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} /></div>
                       </div>
                       <div class="tier-row">
-                        <span class="tier-k">备选</span>
+                        <span class="tier-k">备选模型</span>
                         <div class="tier-v">
                           <Show
                             when={binding(tier).fallback}
@@ -542,14 +631,14 @@ export function Settings(props: SettingsProps) {
                           </Show>
                         </div>
                       </div>
-                    </div>
+                    </section>
                   )}
                 </For>
               </div>
-              <Show when={ultraTiers()}>{tiers => <section aria-label="Ultra 角色档位">
-                <h3>Ultra 角色档位</h3>
-                <p class="lead">默认档位保存在本机；下方按上面选定的范围预览模型。只影响新建 Ultra 主会话和新成员；恢复成员沿用上次档位，派发时可指定其他档位。</p>
-                <div class="card">
+              <Show when={ultraTiers()}>{tiers => <section aria-label="Ultra 角色默认档位">
+                <h3 class="group-h">Ultra 角色默认档位</h3>
+                <p class="row-d">默认档位保存在本机，下方按上面选定的范围预览模型。未指定或继承档位的新 Ultra 主会话及未指定档位的新成员使用这里的设置；恢复成员沿用上次档位。</p>
+                <div class="settings-group">
                   <For each={ULTRA_ROLES}>{([role, label]) => {
                     const target = () => binding(tiers()[role]).primary;
                     return <div class="row" data-ultra-role={role}>
@@ -559,7 +648,7 @@ export function Settings(props: SettingsProps) {
                           : "该档位未绑定模型"}</div>
                       </div>
                       <Select ariaLabel={`${label}默认档位`} value={tiers()[role]}
-                        options={TIER_ORDER.map(t => ({ value: t, label: t }))}
+                        options={TIER_ORDER.map(t => ({ value: t, label: TIER_LABELS[t].zh }))}
                         disabled={saving() || featuresUnavailable() || !props.onSaveUltraDefaultTiers}
                         onChange={t => setUltraDraft(setUltraRoleTier(tiers(), role, t as Tier))} />
                     </div>;
@@ -590,19 +679,23 @@ export function Settings(props: SettingsProps) {
             <Show when={props.section === "providers"}>
               <Show when={props.chatgptAction}>{(action) => <ChatGptLogin action={action()} canManage={props.devices.canManage} />}</Show>
               <Show when={props.loadClaudeChannel && props.saveClaudeChannel}><ClaudeChannelSettings load={props.loadClaudeChannel!} save={props.saveClaudeChannel!} canManage={props.devices.canManage}/></Show>
-            <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={props.onSaveProvider} onDelete={props.deleteProvider} />
+              <h3 class="group-h">供应商</h3>
+              <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={props.onSaveProvider} onDelete={props.deleteProvider} />
             </Show>
 
             <Show when={props.section === "mcp"}>
-              <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} onDirtyChange={setMcpDirty} />
+              <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} onDirtyChange={updateMcpDirty} />
             </Show>
 
             <Show when={props.section === "devices"}>
               <h3 class="group-h">当前设备</h3>
-              <div class="card">
+              <div class="settings-group">
                 <div class="row"><div class="row-l"><div>设备 ID</div></div><span class="mono">{props.devices.deviceId ? props.devices.deviceId.slice(0, 8) : "—"}</span></div>
                 <div class="row"><div class="row-l"><div>权限</div></div><span>{describeScopes(props.devices.scopes)}</span></div>
                 <div class="row"><div class="row-l"><div>连接</div></div><span>{props.devices.connected ? "已连接" : "未连接"}</span></div>
+                <Show when={props.logout}>
+                  <div class="row"><div class="row-l"><div>注销</div><div class="row-d">撤销这台设备的登录凭据并断开连接，再次使用需要重新登录或配对。</div></div>{props.logout}</div>
+                </Show>
               </div>
               <Show when={props.devices.canManage} fallback={<p class="muted">当前设备没有管理（manage）权限，不能生成配对码或撤销设备。</p>}>
                 <Devices {...props.devices} />
@@ -610,10 +703,10 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "appearance"}>
-              <p class="lead">外观偏好只保存在这台设备的浏览器里，立即生效，不需要保存。</p>
-              <div class="card">
+              <h3 class="group-h">外观</h3>
+              <div class="settings-group">
                 <div class="row">
-                  <div class="row-l"><div>主题</div></div>
+                  <div class="row-l"><div>主题</div><div class="row-d">深色、浅色，或跟随系统设置。</div></div>
                   <div class="segmented" role="radiogroup" aria-label="主题">
                     <For each={[["dark", "深色"], ["light", "浅色"], ["system", "跟随系统"]] as Array<[ThemePref, string]>}>
                       {([id, label]) => <button type="button" role="radio" aria-checked={themePref() === id} class={themePref() === id ? "on" : ""} onClick={() => setThemePref(id)}>{label}</button>}
@@ -621,10 +714,20 @@ export function Settings(props: SettingsProps) {
                   </div>
                 </div>
                 <div class="row">
-                  <div class="row-l"><div>语言</div><div class="row-d">界面只用中文；英文界面将在这里切换，目前尚未提供</div></div>
-                  <Select ariaLabel="界面语言" placement="bottom-end" value={langPref()} onChange={(v) => setLangPref(v as "zh" | "en")}
-                    options={[{ value: "zh", label: "中文" }, { value: "en", label: "English", hint: "暂未提供", disabled: true }]} />
+                  <div class="row-l"><div>强调色</div><div class="row-d">用于主按钮和当前项等界面提示。</div></div>
+                  <div class="settings-accents" role="radiogroup" aria-label="强调色">
+                    <For each={ACCENTS}>{([id, label]) => (
+                      <label data-swatch={id}>
+                        <input type="radio" name="settings-accent" value={id} checked={accentPref() === id} onChange={() => setAccentPref(id)} />
+                        <span class="settings-swatch" aria-hidden="true" />
+                        <span>{label}</span>
+                      </label>
+                    )}</For>
+                  </div>
                 </div>
+              </div>
+              <h3 class="group-h">消息与通知</h3>
+              <div class="settings-group">
                 <div class="row">
                   <div class="row-l"><div>消息时间</div><div class="row-d">在每条消息旁显示发送时间，按本机时区</div></div>
                   <Toggle label="消息时间" checked={showTimePref()} onChange={setShowTimePref} />
@@ -647,26 +750,30 @@ export function Settings(props: SettingsProps) {
           </div>
         </div>
 
-        <div class={`savebar tone-${saving() ? "saving" : summary().tone}`} role="region" aria-label="保存">
-          <div class="savebar-msg" role="status">
-            <Show when={!saving()} fallback={<span>正在保存…</span>}>
-              <Show when={dirtyLabels().length > 0} fallback={<span class="muted">{results().length > 0 ? "" : "没有未保存的改动"}</span>}>
-                <span>有 {dirtyLabels().length} 项未保存：{dirtyLabels().join("、")}</span>
+        <Show when={savebarVisible()}>
+          <div class={`savebar tone-${saving() ? "saving" : summary().tone}`} role="region" aria-label="保存">
+            <div class="savebar-msg" role="status">
+              <Show when={!saving()} fallback={<span>正在保存：{savingLabels().join("、")}</span>}>
+                <Show when={dirtyLabels().length > 0}>
+                  <span>有 {dirtyLabels().length} 项未保存：{dirtyLabels().join("、")}</span>
+                </Show>
+                <Show when={results().length > 0}>
+                  <span class={`save-summary ${summary().tone}`}>{summary().text}</span>
+                  <details class="save-details">
+                    <summary>逐项结果</summary>
+                    <ul>
+                      <For each={results()}>{(r) => <li class={r.ok ? "ok" : "fail"}><Icon name={r.ok ? "check" : "alert"} size={13} /> {r.label}：{r.message}</li>}</For>
+                    </ul>
+                  </details>
+                </Show>
               </Show>
-              <Show when={results().length > 0}>
-                <span class={`save-summary ${summary().tone}`}>{summary().text}</span>
-                <details class="save-details">
-                  <summary>逐项结果</summary>
-                  <ul>
-                    <For each={results()}>{(r) => <li class={r.ok ? "ok" : "fail"}><Icon name={r.ok ? "check" : "alert"} size={13} /> {r.label}：{r.message}</li>}</For>
-                  </ul>
-                </details>
-              </Show>
+            </div>
+            <Show when={saving() || dirtyLabels().length > 0} fallback={<button type="button" class="btn-ghost btn-sm" onClick={() => setResults([])}>关闭</button>}>
+              <button type="button" class="btn-secondary btn-sm" disabled={saving() || automationBusy()} onClick={discard}>放弃</button>
+              <button type="button" class="btn-primary btn-sm" disabled={saving() || automationBusy()} onClick={() => void save()}>保存</button>
             </Show>
           </div>
-          <button type="button" class="btn-secondary btn-sm" disabled={saving() || automationBusy() || dirtyLabels().length === 0} onClick={discard}>放弃</button>
-          <button type="button" class="btn-primary btn-sm" disabled={saving() || automationBusy() || dirtyLabels().length === 0} onClick={() => void save()}>保存</button>
-        </div>
+        </Show>
       </div>
     </div>
   );

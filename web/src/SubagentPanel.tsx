@@ -11,7 +11,8 @@ import {
   type ChildSessionViewData,
   type ChildViewState,
 } from "./subagentCore.ts";
-import type { SubagentItem, TeamBoard } from "./types.ts";
+import type { DurableEvent, SubagentItem, TeamBoard } from "./types.ts";
+import { AgentAvatar } from "./AgentAvatar.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
 import { LedgerTasks } from "./Ledger.tsx";
 import { isFoldOpen, ledgerTaskActive, setFoldOpen } from "./uiCore.ts";
@@ -83,7 +84,7 @@ export function RunningAgents(props: { items: SubagentItem[]; now: number; onOpe
       <ul class="agents-bar-list">
         <For each={keys()}>{(key) => <Show when={byKey().get(key)}>{(item) => <li>
           <button type="button" disabled={!item().child_session || !item().child_id} onClick={() => props.onOpen(item().child_id)}>
-            <span class="ab-name">{name(item())}</span>
+            <span class="ab-name"><AgentAvatar name={name(item())} size={16} />{name(item())}</span>
             <span class="ab-time">{formatSubagentDuration(item(), props.now)}</span>
             <span class="ab-line">{firstLine(item().latest_report?.text || item().task_summary) || "尚无汇报"}</span>
           </button>
@@ -111,35 +112,48 @@ const residentPhaseLabel = {
   running: "运行中", standby: "待命", quota_paused: "额度暂停", released: "已释放",
 } as const;
 
-function TeamCards(props: { board: TeamBoard; sessionId: string }) {
-  const names = createMemo(() => new Map(props.board.cards.map(card => [card.child, card.label])));
+export function TeamCards(props: { board?: TeamBoard; sessionId: string }) {
+  const cards = createMemo(() => props.board?.cards ?? []);
+  const names = createMemo(() => new Map(cards().map(card => [card.child, card.label])));
   const name = (id: string) => id === props.sessionId ? "主会话" : names().get(id) || id;
-  return <section class="team-board" aria-label="Ultra 团队看板">
-    <h3>团队看板 <small>{props.board.cards.length} 张卡</small></h3>
-    <ul><For each={props.board.cards}>{card => <li class="team-card">
+  return <Show when={cards().length}><section class="team-board" aria-label="Ultra 团队看板">
+    <h3 class="panel-section-title">团队看板 <small>· {cards().length} 张卡</small></h3>
+    <ul><For each={cards()}>{card => <li class="team-card">
       <h4>{card.task}</h4>
-      <p class="muted">负责人：{name(card.owner)} · 执行：{name(card.child)}</p>
+      <p class="team-assignment">{card.owner === props.sessionId ? "主会话" : "组长 " + name(card.owner)} → 执行 {name(card.child)}</p>
       <p class="team-states">
-        <span>作业：{card.job_state === "succeeded" ? "完成" : subagentStateLabel(card.job_state)}</span>
-        <Show when={card.resident_phase}>{phase => <span>驻留：{residentPhaseLabel[phase()]}</span>}</Show>
-        <strong class={'card-' + card.card_state}>验收状态：{cardStateLabel[card.card_state]}</strong>
+        <span class="team-tag" classList={{ "job-running": card.job_state === "running" }}>作业：{card.job_state === "succeeded" ? "完成" : subagentStateLabel(card.job_state)}</span>
+        <span class="team-tag">驻留：{card.resident_phase ? residentPhaseLabel[card.resident_phase] : "未驻留"}</span>
+        <strong class={"team-tag card-" + card.card_state}>
+          <Show when={card.card_state === "accepted"}><Icon name="check" size={12} /></Show>
+          {cardStateLabel[card.card_state]}
+        </strong>
       </p>
       <dl>
         <dt>验收条件</dt><dd>{card.acceptance.kind === "named_test"
           ? <><code>{card.acceptance.command}</code><br /><span class="muted">目录：<code>{card.acceptance.cwd}</code></span></>
           : card.acceptance.criterion || "由负责人审阅交付物"}</dd>
-        <dt>产物引用</dt><dd><For each={card.artifacts} fallback={<span class="muted">暂无</span>}>{ref => <code class="team-artifact">{ref}</code>}</For></dd>
+        <dt>产物</dt><dd><For each={card.artifacts} fallback={<span class="muted">暂无</span>}>{ref => <code class="team-artifact">{ref}</code>}</For></dd>
         <dt>待决问题</dt><dd><Show when={card.open_questions.length} fallback={<span class="muted">无</span>}>
           <ul><For each={card.open_questions}>{q => <li>{q.text} <span class="muted">（{name(q.asker)} 提问，{name(q.owner)} 决定）</span></li>}</For></ul>
         </Show></dd>
       </dl>
     </li>}</For></ul>
-  </section>;
+  </section></Show>;
+}
+
+export function SubagentListStatus(props: { loading: boolean; error?: string; hasItems: boolean; onRetry?: () => void }) {
+  return <>
+    {/* 已有列表时静默刷新：插一行占位会把列表顶下去，返回时滚动位置就对不上 / Refreshing a populated list stays silent so rows don't shift. */}
+    <Show when={props.loading && !props.hasItems}><p class="muted" role="status">正在加载子代理列表…</p></Show>
+    <Show when={props.error}>{(error) => <p class="inline-note" role="alert">列表加载失败：{error()}{props.hasItems ? "。下面只显示本地已知的子代理。" : ""} <button type="button" class="btn-secondary btn-sm" disabled={props.loading || !props.onRetry} onClick={() => props.onRetry?.()}>重试</button></p>}</Show>
+  </>;
 }
 
 export function SubagentList(props: {
   sessionId: string;
   board?: TeamBoard;
+  events?: readonly DurableEvent[];
   items: SubagentItem[];
   loading: boolean;
   error?: string;
@@ -152,6 +166,16 @@ export function SubagentList(props: {
   memory: ListMemory;
 }) {
   const groups = createMemo(() => splitSubagents(props.items));
+  const residentPhases = createMemo(() => new Map(props.board?.cards.map(card => [card.child, card.resident_phase])));
+  const resumed = createMemo(() => {
+    const byChild = new Map<string, boolean>();
+    for (const event of props.events ?? []) {
+      if (event.type === "subagent.started" && typeof event.data.child_id === "string") {
+        byChild.set(event.data.child_id, event.data.resumed === true);
+      }
+    }
+    return byChild;
+  });
   const byKey = createMemo(() => new Map(props.items.map((item) => [subagentKey(item), item])));
   // 按 id 做 key：5 秒刷新换了对象也不重建行，焦点和展开状态才留得住 / Keyed by id so refreshes keep rows, focus and thumbnails.
   const runningKeys = createMemo(() => groups().running.map(subagentKey));
@@ -188,7 +212,9 @@ export function SubagentList(props: {
       const row = scroller.querySelector<HTMLElement>(`[data-child="${CSS.escape(childId)}"]`);
       if (!row) return;
       if (reveal) row.scrollIntoView({ block: "center" });
-      row.focus({ preventScroll: true });
+      memory.childId = undefined;
+      memory.reveal = false;
+      if (!document.activeElement?.matches(".panel-tab")) row.focus({ preventScroll: true });
     });
   });
 
@@ -196,29 +222,33 @@ export function SubagentList(props: {
     const openable = () => !!item().child_session && !!item().child_id;
     const duration = () => formatSubagentDuration(item(), props.now);
     const task = () => item().task_summary || item().trigger_reason || item().brief || "子代理任务";
+    const name = () => item().name || "子代理";
+    const report = () => item().latest_report?.text;
+    const resident = () => residentPhases().get(item().child_id);
     return <li class="agent-item">
       <button
         type="button"
         class="subagent-row"
-        classList={{ "is-running": item().state === "running", "is-failed": item().state === "failed" || item().state === "paused" }}
         data-child={item().child_id || undefined}
         disabled={!openable()}
         onClick={() => open(item(), rowProps.finished)}
       >
+        <AgentAvatar name={name()} />
         <span class="subagent-row-top">
+          <strong class="agent-name" title={name()}>{name()}</strong>
           <StateBadge state={item().state} />
-          <strong class="agent-name">{item().name || "子代理"}</strong>
           <Show when={duration()}><span class="subagent-dur">{duration()}</span></Show>
         </span>
-        <span class="subagent-row-brief">{task()}</span>
-        <Show when={item().latest_report?.text}>{(text) => <span class="subagent-row-report"><span class="flow-report-dot" aria-hidden="true" /><span>{text()}</span></span>}</Show>
-        <Show when={item().error}><span class="subagent-row-err">{item().error}</span></Show>
         <span class="subagent-row-meta">
-          <Show when={modelText(item())}><span class="subagent-model mono">{modelText(item())}</span></Show>
           <Show when={item().readonly}><span class="subagent-tag">只读</span></Show>
+          <Show when={resumed().get(item().child_id)}><span class="subagent-tag">续跑</span></Show>
+          <Show when={resident()}>{phase => <span class="subagent-tag">驻留：{residentPhaseLabel[phase()]}</span>}</Show>
           <Show when={triggerTag(item())}>{(tag) => <span class="subagent-tag">{tag()}</span>}</Show>
+          <Show when={modelText(item())}><span class="subagent-model mono" title={modelText(item())}>{modelText(item())}</span></Show>
           <Show when={openable()} fallback={<span class="muted">旧记录无独立子会话</span>}><span class="agent-open" aria-hidden="true">查看<Icon name="chevron" size={13} /></span></Show>
         </span>
+        <span class="subagent-row-brief" title={report() ? task() + "\n" + report() : task()}>{report() || task()}</span>
+        <Show when={item().error}><span class="subagent-row-err">{item().error}</span></Show>
       </button>
       <Show when={(item().latest_report?.images?.length ?? 0) > 0}>
         <div class="subagent-row-images"><ChatImageThumbs name={() => item().name || "子代理汇报"} images={item().latest_report?.images} grid /></div>
@@ -227,19 +257,17 @@ export function SubagentList(props: {
   }}</Show>;
 
   return <div class="panel-scroll agent-list-scroll" ref={scroller} onScroll={remember}>
-    <Show when={props.loading}><p class="muted" role="status">正在加载子代理列表…</p></Show>
-    <Show when={props.error}>{(error) => <p class="inline-note" role="alert">列表加载失败：{error()}{props.items.length > 0 ? "。下面只显示本地已知的子代理。" : ""} <button type="button" class="btn-secondary btn-sm" disabled={props.loading || !props.onRetry} onClick={() => props.onRetry?.()}>重试</button></p>}</Show>
-    <Show when={props.board?.cards.length}><TeamCards board={props.board!} sessionId={props.sessionId} /></Show>
+    <SubagentListStatus loading={props.loading} error={props.error} hasItems={props.items.length > 0} onRetry={props.onRetry} />
     <Show when={props.serverTotal > props.items.length}><p class="muted">服务端记录了 {props.serverTotal} 个子代理，这里只拿到 {props.items.length} 个，请点“刷新”。</p></Show>
-    <Show when={!props.loading && !props.error && !props.serverTotal && !props.board?.cards.length && props.items.length === 0}><p class="muted">当前会话暂无子代理记录。</p></Show>
+    <Show when={!props.loading && !props.error && !props.serverTotal && props.items.length === 0}><p class="muted">这个会话还没有派过子代理。</p></Show>
     <Show when={props.items.length > 0}>
-      <p class="subagent-summary"><span class="sum-running">运行中 {groups().running.length}</span> · 已结束 {groups().finished.length} · 共 {props.items.length}</p>
       <Show when={runningKeys().length > 0}>
+        <h3 class="panel-section-title">运行中 · {runningKeys().length}</h3>
         <ul class="subagent-list subagent-running" aria-label="运行中的子代理"><For each={runningKeys()}>{(id) => <Row id={id} finished={false} />}</For></ul>
       </Show>
       <Show when={finishedKeys().length > 0}>
         <details class="fold subagent-done" open={doneOpen()} onToggle={(event) => { if (event.currentTarget.open !== doneOpen()) props.onDoneToggle(event.currentTarget.open); }}>
-          <summary><span class="chev" aria-hidden="true" /><span class="k">已结束 {finishedKeys().length} 个</span></summary>
+          <summary><span class="chev" aria-hidden="true" /><span class="k">已结束 · {finishedKeys().length}</span></summary>
           <ul class="subagent-list" aria-label="已结束的子代理"><For each={finishedKeys()}>{(id) => <Row id={id} finished />}</For></ul>
         </details>
       </Show>
@@ -331,11 +359,10 @@ export function SubagentDetail(props: {
   const running = () => status() === "running";
   const ledger = createMemo(() => buildLedgerModel([...data().earlier.flatMap((round) => round.notes), ...data().notes]));
   const taskCount = () => ledger().open.length + ledger().closed.length;
-  const hasLedger = () => taskCount() + ledger().loose.length > 0;
   const activeTask = () => ledger().open.find((card) => ledgerTaskActive(card.status));
   const latestReport = () => data().latestReport ?? props.item?.latest_report;
   const duration = () => (props.item ? formatSubagentDuration(props.item, props.now) : "");
-  const tab = () => (hasLedger() ? props.tab : "log");
+  const tab = () => props.tab;
   const [reportOpen, setReportOpen] = createSignal(false);
   const id = createUniqueId();
   let head!: HTMLDivElement;
@@ -372,16 +399,14 @@ export function SubagentDetail(props: {
         </Show>
       </Show>
       <div class="agent-tabs-row">
-        <Show when={hasLedger()}>
-          <div class="cs-tabs" role="tablist" aria-label="子代理会话详情" onKeyDown={(event) => {
-            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-            event.preventDefault();
-            focusTab(event.key === "Home" ? "log" : event.key === "End" ? "ledger" : tab() === "log" ? "ledger" : "log");
-          }}>
-            <button type="button" role="tab" id={id + "-log"} aria-selected={tab() === "log"} aria-controls={id + "-log-panel"} tabIndex={tab() === "log" ? 0 : -1} onClick={() => props.onTab("log")}>记录</button>
-            <button type="button" role="tab" id={id + "-ledger"} aria-selected={tab() === "ledger"} aria-controls={id + "-ledger-panel"} tabIndex={tab() === "ledger" ? 0 : -1} onClick={() => props.onTab("ledger")}>账本 {taskCount()}</button>
-          </div>
-        </Show>
+        <div class="cs-tabs" role="tablist" aria-label="子代理会话详情" onKeyDown={(event) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+          event.preventDefault();
+          focusTab(event.key === "Home" ? "log" : event.key === "End" ? "ledger" : tab() === "log" ? "ledger" : "log");
+        }}>
+          <button type="button" role="tab" id={id + "-log"} aria-selected={tab() === "log"} aria-controls={id + "-log-panel"} tabIndex={tab() === "log" ? 0 : -1} onClick={() => props.onTab("log")}>记录</button>
+          <button type="button" role="tab" id={id + "-ledger"} aria-selected={tab() === "ledger"} aria-controls={id + "-ledger-panel"} tabIndex={tab() === "ledger" ? 0 : -1} onClick={() => props.onTab("ledger")}>账本 {taskCount()}</button>
+        </div>
         <span class="spacer" />
         <Show when={props.onShowAll}><button type="button" class="btn-ghost btn-sm agent-all" onClick={() => props.onShowAll?.()}>全部子代理<Icon name="chevron" size={13} /></button></Show>
       </div>
@@ -390,7 +415,7 @@ export function SubagentDetail(props: {
       <Show when={!props.view.loading} fallback={<p class="muted">正在读取…</p>}>
         <Show when={!(props.view.error && !props.view.events.length)} fallback={<p role="alert">{props.view.error}</p>}>
           <Show when={props.view.error}><p class="inline-alert" role="alert">更早的内容没有读完（{props.view.error}）。下面是已读到的部分，点“刷新”重试。</p></Show>
-          <div id={id + "-log-panel"} role={hasLedger() ? "tabpanel" : undefined} aria-labelledby={hasLedger() ? id + "-log" : undefined} hidden={tab() !== "log"}>
+          <div id={id + "-log-panel"} role="tabpanel" aria-labelledby={id + "-log"} hidden={tab() !== "log"}>
             <div class="child-session-view">
               <ToolContentReader.Provider value={props.readTool}>
                 <For each={earlierKeys()}>{(key, index) => {

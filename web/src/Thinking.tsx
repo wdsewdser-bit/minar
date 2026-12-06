@@ -87,7 +87,7 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
       >
         <summary>
           <span class="chev" aria-hidden="true" />
-          <span class="k">思考过程</span>
+          <span class="k">思考</span>
           <span class="s">{props.live ? "进行中 · " : ""}{preview(props.reasoning ?? "", props.live)}</span>
           <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={props.live}><span class="t thinking-len">{(props.reasoning ?? "").length} 字</span></Show>}><span class="t">{props.tokens} tok</span></Show>
         </summary>

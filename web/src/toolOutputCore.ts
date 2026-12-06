@@ -30,6 +30,20 @@ export function toolDisplayName(name: string): string {
   return anode ? `mcp__anode__${anode[1]}` : unwrapped;
 }
 
+/** 活动行最左的两字动作；认不出的工具统一写“工具”，原名放悬停提示 / Two-character verb that leads an activity row. */
+export function toolVerb(name: string): string {
+  const shown = toolDisplayName(name).toLowerCase();
+  if (shown.startsWith("mcp__")) return "工具";
+  const base = shown.replace(/^.*[.:/]/, "");
+  if (/(^|_)(read|view|cat|open)(_|$)/.test(base)) return "读取";
+  if (/(edit|patch|replace)/.test(base)) return "编辑";
+  if (/(write|create)/.test(base)) return "写入";
+  if (/(grep|glob|search|find)/.test(base) || /^(ls|list)(_|$)/.test(base)) return "搜索";
+  if (/(fetch|browser|http|web)/.test(base)) return "联网";
+  if (/(bash|shell|exec|run|command|powershell|terminal)/.test(base)) return "运行";
+  return "工具";
+}
+
 const isMcpTool=(name:string|undefined)=>name && toolDisplayName(name).startsWith("mcp__");
 
 function parseJson(text:string):unknown{

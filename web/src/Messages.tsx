@@ -1,6 +1,6 @@
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
@@ -31,6 +31,8 @@ export interface MessageListProps {
   live: LiveBlock[];
   loading?: boolean;
   noProvider: boolean;
+  /** 没有选中会话时代替空状态的首页内容 / Shown instead of the empty state when no session is selected. */
+  home?: JSX.Element;
   waiting: { seconds: number; phase: string | null; activity?: string; lastOutputSeconds?: number | null } | null;
   /** 主会话空闲但子代理在后台运行时的说明 / Idle note while background children run. */
   idleNote?: string | null;
@@ -171,10 +173,12 @@ export function MessageList(props: MessageListProps) {
         fallback={
           <Show when={!props.noProvider}>
             <Show when={!props.loading} fallback={<div class="empty-state" role="status"><span class="spinner" aria-hidden="true" /><p class="muted">正在加载历史消息…</p></div>}>
+            <Show when={props.session || !props.home} fallback={props.home}>
             <div class="empty-state">
               <p class="empty-title">{props.session ? "开始对话" : "未选择会话"}</p>
               <p class="muted">{props.session ? "在下方输入问题后发送。" : "选择一个会话，或直接输入消息自动新建。"}</p>
             </div>
+            </Show>
             </Show>
           </Show>
         }
@@ -247,10 +251,7 @@ export function MessageList(props: MessageListProps) {
         <For each={[...live().keys()]}>
           {(id) => <Show when={live().get(id)}>{(block) => (
             <article class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} aria-live="polite" title={`流式块 rev ${block().rev}`}>
-              <div class="msg-meta">
-                <span class="role">{roleLabel(block().role)}</span>
-                <span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span>
-              </div>
+              <span class="sr-only">{roleLabel(block().role)}：</span>
               <Thinking reasoning={block().reasoning} live foldId={thinkingFoldId(id)} scrollPositions={thinkingScroll} />
               <div class="msg-body"><Markdown text={block().text} /></div>
             </article>
@@ -505,7 +506,8 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
         <ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} settle={(tool) => settledTool(tool, !!props.idle || !!props.runEnded?.(String(tool.call_id ?? "")), !!props.inBackground?.(String(tool.call_id ?? "")))} />
       </>}>
         <article class="msg msg-assistant turn-flow">
-          <div class="msg-meta"><span class="role">助手</span><MessageTime at={turnAux().firstAt} /><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
+          {/* 运行状态在输入框下的状态行；时间在回合末尾 / Run state lives in the status line; the time sits at the end of the turn. */}
+          <span class="sr-only">助手：</span>
           <For each={flowKeys()}>
             {(id) => {
               const seg = createMemo(() => flow().get(id));
@@ -620,7 +622,7 @@ function MessageItem(props: {
       >
         <Show when={!props.footer} fallback={<Show when={!m().reasoning}><Thinking tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus ?? "unknown"} /></Show>}>
           <div class="msg-meta">
-            <span class="role">{roleLabel(m().role)}</span>
+            <span class="role" classList={{ "sr-only": (m().role ?? "assistant") === "assistant" }}>{roleLabel(m().role)}</span>
             <Show when={m().actualModel}><span class="muted" title="实际响应的模型">{m().actualModel}</span></Show>
             <MessageTime at={m().at_ms} />
             <Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show>
@@ -646,8 +648,8 @@ function MessageItem(props: {
       </Show>
       <Show when={props.turnUsage || props.turnQuota}><TurnUsageLine usage={props.turnUsage} quota={props.turnQuota} /></Show>
       <div class="msg-actions" hidden={m().role === "tool"}>
-        <Show when={props.footer && (m().actualModel || props.pinned)}>
-          <span class="msg-foot-meta"><Show when={m().actualModel}><span title="实际响应的模型">{m().actualModel}</span></Show><Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show></span>
+        <Show when={props.footer && (m().actualModel || props.pinned || (showTimePref() && m().at_ms))}>
+          <span class="msg-foot-meta"><Show when={m().actualModel}><span title="实际响应的模型">{m().actualModel}</span></Show><MessageTime at={m().at_ms} /><Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show></span>
         </Show>
         <div class="hover-ops" role="toolbar" aria-label="消息操作">
           <For each={actions()}>

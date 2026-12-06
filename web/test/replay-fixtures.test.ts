@@ -45,7 +45,7 @@ test("MCP card renders the text of tool.state display and legacy output", () => 
 test("legacy and current MCP tool events render the same canonical card label", () => {
   for (const name of ["mcp__anode__seat_status", "mcp__anode_seat_status", "mcp_harness_mcp__anode__seat_status", "mcp__harness__mcp__anode__seat_status"]) {
     const html = renderToString(() => ToolCard({ now: 0, tool: { name, call_id: "legacy", state: "completed" } }));
-    assert.match(html, /class="k">mcp__anode__seat_status<\/span>/, name);
+    assert.match(html, /class="k" title="mcp__anode__seat_status">工具<\/span>/, name);
   }
 });
 
@@ -104,7 +104,7 @@ test("read-rpc: renders numbered source, not raw JSON", () => {
   const raw = String(session.events.find((e) => e.type === "tool.state" && e.data.state === "completed" && e.data.name === "read")?.data.output);
   // Protect the negative control from a fixture edited into already-formatted text.
   assert.ok(raw.includes("blake3") && raw.includes("\\r\\n"), "expected the real JSON wire shape");
-  const read = cards(render("read-rpc"), "tool-card").find((card) => /<span class="k">read<\/span>/.test(card));
+  const read = cards(render("read-rpc"), "tool-card").find((card) => /<span class="k" title="read">读取<\/span>/.test(card));
   assert.ok(read, "read card not rendered");
   const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
   assert.ok(pre, "no expanded-body output in read card");
@@ -169,10 +169,10 @@ test("prefetch-subagent: renders the actual subagent and its injected slice", ()
 });
 
 test("bash-failure: two failed calls retain diagnostic output and the last call succeeds", () => {
-  const bash = cards(render("bash-failure"), "tool-card").filter((card) => /<span class="k">bash<\/span>/.test(card));
+  const bash = cards(render("bash-failure"), "tool-card").filter((card) => /<span class="k" title="bash">运行<\/span>/.test(card));
   assert.equal(bash.length, 3);
   assert.ok(bash.slice(0, 2).every((card) => /is-failed/.test(card) && /<pre\b[^>]*>[^<]+/.test(card)));
-  assert.match(visible(bash[2]), /bash 完成/);
+  assert.match(visible(bash[2]), /运行 完成/);
 });
 
 test("attachments: the actual image and text metadata produce separate attachment UI", () => {
@@ -189,7 +189,7 @@ test("read-rpc: legacy tool.state without display falls back cleanly to toolOutp
   }
   const legacySession = replaySession(cloned);
   const html = renderToString(() => ReplayTimeline({ session: legacySession })).replace(/<!--[\s\S]*?-->/g, "");
-  const read = cards(html, "tool-card").find((card) => /<span class="k">read<\/span>/.test(card));
+  const read = cards(html, "tool-card").find((card) => /<span class="k" title="read">读取<\/span>/.test(card));
   assert.ok(read);
   const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
   assert.ok(pre);
@@ -203,7 +203,7 @@ test("read-rpc and prefetch-subagent: render per-turn usage lines and server-for
   assert.match(visible(readHtml), /输入 6k · 缓存读 97% · 写 0 · 输出 320/);
 
   const subHtml = render("prefetch-subagent");
-  const grepCard = cards(subHtml, "tool-card").find((card) => /<span class="k">grep<\/span>/.test(card));
+  const grepCard = cards(subHtml, "tool-card").find((card) => /<span class="k" title="grep">搜索<\/span>/.test(card));
   assert.ok(grepCard);
   assert.match(grepCard, /data-tool-kind="grep"/);
   assert.match(grepCard, /命中 1 处/);

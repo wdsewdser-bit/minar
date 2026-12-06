@@ -106,22 +106,22 @@ export const PRESET_META: PresetMeta[] = [
     id: "ultra_saver",
     zh: "节省上下文",
     en: "Context Saver",
-    descZh: "启用上下文优化与 compact_2 双工具面，默认关闭预取",
-    descEn: "Context optimizations and compact_2 tool surface; prefetch off by default",
+    descZh: "以 run_code 为主要工具入口，压缩上下文，不预取代码。",
+    descEn: "Use a compact tool set and compress context without prefetching code.",
   },
   {
     id: "balanced",
     zh: "均衡模式",
     en: "Balanced",
-    descZh: "保留后台压缩与护栏，关闭预取/rationale + classic_tools",
-    descEn: "Background compaction & guards ON, prefetch/rationale OFF + classic_tools",
+    descZh: "用读、写、改、执行命令等独立工具，保留历史压缩，不预取代码。",
+    descEn: "Use separate tools and keep history compaction without prefetching code.",
   },
   {
     id: "vanilla_classic",
     zh: "原生经典模式",
     en: "Vanilla Classic",
-    descZh: "全部优化关闭 + classic_tools 传统 8 工具",
-    descEn: "All optimizations OFF + classic_tools surface",
+    descZh: "用读、写、改、执行命令等独立工具；关闭历史压缩，保留浏览器、截图预览和订阅额度记录。",
+    descEn: "Use separate tools without history compaction; keep the browser, screenshot previews, and quota tracking.",
   },
 ];
 
@@ -142,12 +142,12 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "enable_browser", zh: "内置浏览器工具", en: "Browser Tool", group: "core" },
   { key: "enable_chat_image_preview", zh: "聊天内图片预览", en: "Chat Image Preview", group: "core" },
   { key: "enable_turn_quota", zh: "按回合记录订阅额度", en: "Per-turn Subscription Quota", group: "core" },
-  { key: "enable_prefetch", zh: "前置源码切片预取", en: "Smart Slice Prefetch", group: "core" },
-  { key: "enable_rationale", zh: "剥离过期思考", en: "Strip Outdated Thinking", descZh: "在后端支持时剥离已封口的历史思考；工具调用理由始终选填。", descEn: "Strip sealed historical thinking on supported backends. Tool rationales are always optional.", group: "core" },
-  { key: "enable_rewind_squash", zh: "微事务检查点闪回折叠", en: "Rewind-Squash Compaction", group: "core" },
+  { key: "enable_prefetch", zh: "回答前先找相关代码", en: "Smart Slice Prefetch", group: "core" },
+  { key: "enable_rationale", zh: "回合结束后清掉旧的思考内容", en: "Strip Outdated Thinking", descZh: "在后端支持时，不再把已结束的旧思考带入后续回合；工具调用理由始终选填。", descEn: "Omit sealed historical thinking from later turns on supported backends. Tool rationales are always optional.", group: "core" },
+  { key: "enable_rewind_squash", zh: "回退时折叠中间步骤", en: "Rewind-Squash Compaction", group: "core" },
   { key: "enable_thinking_tail_strip", zh: "Idle 尾部思考块剥离", en: "Idle Thinking Tail Strip", group: "core" },
   { key: "enable_silent_preflight", zh: "批次双层静默预检", en: "Batch Silent Preflight", group: "core" },
-  { key: "enable_skeletal_handoff", zh: "15k 抽骨换窗与章节塔", en: "15k Skeletal Handoff & Tower", group: "core" },
+  { key: "enable_skeletal_handoff", zh: "长对话历史压缩", en: "Long Conversation History Compaction", group: "core" },
   { key: "enable_claude_in_turn_handoff", zh: "Claude 回合内换窗", en: "Claude In-turn Handoff", group: "core" },
   { key: "enable_inline_notes", zh: "正文 <note> 流式顺手记", en: "Inline <note> Extraction", group: "core" },
   { key: "enable_anti_slump", zh: "low 档防滑坡保护", en: "Anti-Slump Guard", group: "core" },
@@ -167,7 +167,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];
 
 export const ULTRA_ROLES: ReadonlyArray<[UltraRole, string]> = [
-  ["main", "主会话"], ["lead", "组长"], ["one_shot", "单次成员"], ["resident", "驻留成员"], ["review", "审查成员"],
+  ["main", "主会话"], ["lead", "组长"], ["one_shot", "一次性成员"], ["resident", "驻留成员"], ["review", "审查"],
 ];
 
 export function setUltraRoleTier(tiers: UltraDefaultTiers, role: UltraRole, tier: Tier): UltraDefaultTiers {
@@ -175,10 +175,10 @@ export function setUltraRoleTier(tiers: UltraDefaultTiers, role: UltraRole, tier
 }
 
 export const TIER_LABELS: Record<Tier, { zh: string; en: string }> = {
-  low: { zh: "极速轻量 (low)", en: "Lightweight (low)" },
-  med: { zh: "主力腰部 (med)", en: "Workhorse (med)" },
-  high: { zh: "旗舰攻坚 (high)", en: "Flagship (high)" },
-  xhigh: { zh: "超旗舰极限 (xhigh)", en: "Extreme (xhigh)" },
+  low: { zh: "轻量 (low)", en: "Lightweight (low)" },
+  med: { zh: "主力 (med)", en: "Workhorse (med)" },
+  high: { zh: "旗舰 (high)", en: "Flagship (high)" },
+  xhigh: { zh: "极限 (xhigh)", en: "Extreme (xhigh)" },
 };
 
 export const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];

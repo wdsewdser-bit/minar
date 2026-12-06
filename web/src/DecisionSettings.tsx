@@ -3,7 +3,7 @@ import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Setting
 import { Icon, Select, Toggle } from "./ui.tsx";
 
 /**
- * 决策 API 分区，只编辑草稿；持久化统一走设置页底部保存条 / Decision API section; edits a draft only,
+ * 自动化分区，只编辑草稿；持久化统一走设置页底部保存条 / Decision API section; edits a draft only,
  * persistence goes through the settings save bar. 密钥不回显 / keys are never echoed back.
  */
 export function DecisionSection(props: {
@@ -19,7 +19,7 @@ export function DecisionSection(props: {
   const [keyBusy, setKeyBusy] = createSignal("");
   const [keyError, setKeyError] = createSignal("");
   const removeKey = async (keyId: string, label: string) => {
-    if (!props.onDeleteKey || !window.confirm(`删除 ${label}？保存态密钥会从本机加密存储中移除，环境变量引用只是不再使用该编号。`)) return;
+    if (!props.onDeleteKey || !window.confirm(`删除 ${label}？保存态密钥会从本机加密存储中移除，环境变量引用会尝试删除本机用户环境变量，不会撤销远端密钥。`)) return;
     setKeyBusy(keyId); setKeyError("");
     try { await props.onDeleteKey(keyId); } catch (e) { setKeyError("删除失败：" + (e instanceof Error ? e.message : String(e))); } finally { setKeyBusy(""); }
   };
@@ -27,7 +27,7 @@ export function DecisionSection(props: {
   return (
     <>
       <div class="note-box">
-        可选的共享决策后端，默认不使用。启用自动选档、Gemini 预取或提前停止续跑后，会把相关用户消息、回合末回答（预取还含账本与代码片段）发送给 Google Gemini；请确认允许这些数据外发。
+        使用 Gemini 做决策时，可能按请求发送相关对话、账本或代码片段。开启前请确认允许将这些数据发给 Google。
       </div>
       <Show when={props.loadError}><p class="warn-text" role="alert">{props.loadError}</p></Show>
       <Show when={props.settings}>
@@ -45,7 +45,7 @@ export function DecisionSection(props: {
               </div>
             </Show>
             <h3 class="group-h">后端</h3>
-            <div class="card">
+            <div class="settings-group">
               <div class="row">
                 <div class="row-l"><div>预取分流后端</div><div class="row-d">回答前的预取分流由谁来判断</div></div>
                 <Select ariaLabel="预取分流后端" placement="bottom-end" value={s().prefetch_backend} onChange={(v) => props.patch({ prefetch_backend: v as Settings["prefetch_backend"] })}
@@ -54,7 +54,7 @@ export function DecisionSection(props: {
             </div>
 
             <h3 class="group-h">自动选档</h3>
-            <div class="card">
+            <div class="settings-group">
               <div class="row">
                 <div class="row-l"><div>自动决策</div><div class="row-d">默认关闭；仅在会话选择器设为“自动”时生效。开启并保存后，会话的档位或思考选择器里会出现“自动”项。</div></div>
                 <Toggle label="自动选档" checked={s().auto_tier ?? false} onChange={(v) => props.patch({ auto_tier: v })} />
@@ -81,9 +81,9 @@ export function DecisionSection(props: {
             </div>
 
             <h3 class="group-h">自动续跑</h3>
-            <div class="card">
+            <div class="settings-group">
               <div class="row">
-                <div class="row-l"><div>提前停止时自动续跑一次</div><div class="row-d">默认关闭；需要用户信息时不续跑</div></div>
+                <div class="row-l"><div>提前停止时自动续跑一次</div><div class="row-d">只在符合提前停止条件且不需要用户补充信息时续跑。</div></div>
                 <Toggle label="提前停止自动续跑" checked={s().early_stop ?? false} onChange={(v) => props.patch({ early_stop: v })} />
               </div>
               <Show when={s().early_stop}>
@@ -99,14 +99,14 @@ export function DecisionSection(props: {
             </div>
 
             <Show when={s().prefetch_backend === "gemini" || s().early_stop || s().auto_tier}>
-              <h3 class="group-h">密钥</h3>
-              <div class="card">
+              <h3 class="group-h">决策 API 密钥</h3>
+              <div class="settings-group">
                 <div class="row">
                   <div class="row-l"><div>密钥状态</div><div class="row-d">不回显明文</div></div>
                   <span class={s().configured ? "tag ok" : "tag warn"}>{s().configured ? "已配置" : "未配置"}</span>
                 </div>
                 <div class="row">
-                  <div class="row-l"><div>环境变量名</div><div class="row-d">按顺序读取 User 环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2、GEMINI_API_KEY_3…，遇到第一个缺失序号停止。每日限额在太平洋时间零点恢复。</div></div>
+                  <div class="row-l"><div>环境变量名</div><div class="row-d">读取 Windows 用户环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2 等，跳过空值。每日限额在太平洋时间零点恢复。</div></div>
                   <input aria-label="决策密钥环境变量" value={s().api_key_env} placeholder="GEMINI_API_KEY" onInput={(e) => props.patch({ api_key_env: e.currentTarget.value })} />
                 </div>
                 <div class="row stack">
@@ -144,9 +144,9 @@ export function DecisionSection(props: {
               </div>
 
               <h3 class="group-h">预取方式</h3>
-              <div class="card">
+              <div class="settings-group">
                 <div class="row">
-                  <div class="row-l"><div>先判断要不要预取，需要时由低价模型只读调查</div><div class="row-d">决策 API 不可用时自动改用本地定位兜底，无需手动选择。</div></div>
+                  <div class="row-l"><div>先判断要不要预取，需要时由低价模型只读调查</div><div class="row-d">决策 API 不可用时，按当前配置和任务条件走其他预取路径，也可能跳过预取。</div></div>
                   <Show when={(s().prefetch_mode ?? "agent") !== "agent"} fallback={<span class="tag ok">默认</span>}>
                     <button type="button" class="btn-secondary btn-sm" onClick={() => props.patch({ prefetch_mode: "agent" })}>恢复默认</button>
                   </Show>
@@ -156,14 +156,14 @@ export function DecisionSection(props: {
 
             <details class="advanced">
               <summary>高级：技术参数与开发开关</summary>
-              <div class="card">
+              <div class="settings-group">
                 <div class="row">
                   <div class="row-l"><div>省钱预取第二阶段（开发）</div><div class="row-d">本地优先、显示进度并可跳过；默认关闭</div></div>
                   <Toggle label="省钱预取第二阶段" checked={s().prefetch_next ?? false} onChange={(v) => props.patch({ prefetch_next: v })} />
                 </div>
                 <Show when={s().prefetch_next}>
                   <div class="row">
-                    <div class="row-l"><div>净成本门槛（开发）</div><div class="row-d">同价不派子代理；仅故障验收时关闭</div></div>
+                    <div class="row-l"><div>净成本门槛（开发）</div><div class="row-d">价格未知、主模型并不更贵或预计没有净收益时，不派调查子代理。</div></div>
                     <Toggle label="预取净成本门槛" checked={s().prefetch_cost_gate ?? true} onChange={(v) => props.patch({ prefetch_cost_gate: v })} />
                   </div>
                 </Show>

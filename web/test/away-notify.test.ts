@@ -63,7 +63,7 @@ test("away notification evaluates completed, failed and permission events when h
     sessionTitle: "",
   });
   assert.equal(permission?.kind, "permission");
-  assert.equal(permission?.title, "Harness 会话");
+  assert.equal(permission?.title, "Minar 会话");
   assert.equal(permission?.body, "需要确认权限：bash");
 });
 

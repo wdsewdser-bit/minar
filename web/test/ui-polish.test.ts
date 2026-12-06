@@ -20,9 +20,11 @@ test("old Local browser records collapse by last use, without deleting or hiding
   assert.equal(groupLocalBrowsers([rows[0]]).older.length, 0);
 });
 
-test("logout uses the shared confirmation dialog and a separate divider", () => {
+test("logout uses the shared confirmation dialog and lives under device settings", () => {
   const sidebar = source("Sidebar.tsx");
-  assert.match(sidebar, /<hr class="logout-divider"/);
+  // 2026-12 改版：注销从侧栏底部搬到「设置 › 设备与配对」，不再需要分隔线。
+  assert.match(source("App.tsx"), /logout=\{authSession\(\) \? <LogoutButton /);
+  assert.match(source("Settings.tsx"), /props\.section === "devices"[\s\S]*?<Show when=\{props\.logout\}>[\s\S]*?\{props\.logout\}/);
   assert.ok(sidebar.includes("onClick={openLogout}") || sidebar.includes("onClick={() => setConfirmLogout(true)}"));
   assert.match(sidebar, /<Dialog title="确认注销？"/);
   assert.match(sidebar, /await props\.onLogout\(\);\s*setConfirmLogout\(false\)/);

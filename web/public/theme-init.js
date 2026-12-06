@@ -4,4 +4,6 @@ try {
   var t = localStorage.getItem("harness.theme") || "dark";
   if (t === "system") t = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
+  var a = localStorage.getItem("harness.accent");
+  if (a === "teal" || a === "indigo" || a === "terra" || a === "graphite") document.documentElement.dataset.accent = a;
 } catch (e) {}

@@ -5,14 +5,28 @@ import { Toggle } from './ui.tsx';
 
 export function createKeepaliveDraft(load: () => (() => Promise<CacheKeepaliveConfig>) | undefined, save: () => ((config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>) | undefined) {
   const fromConfig = (c: CacheKeepaliveConfig) => ({ config: c, interval: formatDurationInput(c.keepalive_interval_secs), overrides: JSON.stringify({providers:c.providers,models:c.models,provider_keepalive_intervals:c.provider_keepalive_intervals??{},model_keepalive_intervals:c.model_keepalive_intervals??{},provider_max_idle_keepalives:c.provider_max_idle_keepalives,model_max_idle_keepalives:c.model_max_idle_keepalives},null,2) });
-  return createSettingsDraft({ key: 'keepalive', label: '提示缓存保活', canSave: () => !!save(),
-    load: () => load()?.().then(fromConfig),
+  let baseline: ReturnType<typeof fromConfig> | undefined;
+  const remember = (config: CacheKeepaliveConfig) => (baseline = fromConfig(config));
+  const state = createSettingsDraft({ key: 'keepalive', label: '提示缓存保活', canSave: () => !!save(),
+    load: () => load()?.().then(remember),
     persist: async draft => {
       const parsed = parseDurationInput(draft.interval, { min: 30, max: 604799 });
       if (!parsed.ok) throw new Error(parsed.error);
-      return fromConfig(await save()!({ ...draft.config, keepalive_interval_secs: parsed.value, ...JSON.parse(draft.overrides) }));
+      return remember(await save()!({ ...draft.config, keepalive_interval_secs: parsed.value, ...JSON.parse(draft.overrides) }));
     },
   });
+  const dirtyLabels = () => {
+    const draft = state.draft();
+    if (!state.dirty() || !draft || !baseline) return [];
+    return [
+      ...(draft.config.enabled !== baseline.config.enabled ? ['开启空闲保活'] : []),
+      ...(draft.config.max_idle_keepalives !== baseline.config.max_idle_keepalives ? ['主会话次数上限'] : []),
+      ...(draft.config.subagent_max_idle_keepalives !== baseline.config.subagent_max_idle_keepalives ? ['每个子代理次数上限'] : []),
+      ...(draft.interval !== baseline.interval ? ['全局保活间隔'] : []),
+      ...(draft.overrides !== baseline.overrides ? ['供应商 / 模型 TTL、间隔与次数覆盖（JSON）'] : []),
+    ];
+  };
+  return { ...state, dirtyLabels };
 }
 
 export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
@@ -22,7 +36,7 @@ export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createK
  onMount(() => void s.load());
  return <section class="keepalive">
   <h3 class="group-h">提示缓存保活</h3>
-  <Show when={draft()} fallback={<p class="muted">{error()||'正在读取服务端设置…'}</p>}>{c=><div class="card">
+  <Show when={draft()} fallback={<p class="muted">{error()||'正在读取服务端设置…'}</p>}>{c=><div class="settings-group">
    <div class="row"><div class="row-l"><div>开启空闲保活</div><div class="row-d">空闲时按 TTL 发极小请求续住提示缓存；后台任务运行时主会话次数不限（0 仍关闭），任务结束后重新计数。</div></div>
     <Toggle label="开启空闲保活" checked={c().config.enabled} disabled={disabled()} onChange={v=>s.edit({ config: {...c().config,enabled:v} })}/></div>
    <div class="row"><div class="row-l"><div>主会话次数上限</div><div class="row-d">默认 1，0 = 关闭</div></div>

@@ -4,27 +4,28 @@ import { randomUuid } from "./uuid.ts";
 import { selectContextUsage } from "./turnCore.ts";
 import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
-import { Settings, type SettingsSection } from "./Settings.tsx";
+import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
-import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
+import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
+import { hasActiveModal } from "./modalStack.ts";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
-import { idleBackgroundNote, runActivity } from "./runStatusCore.ts";
+import { formatElapsed, idleBackgroundNote, runActivity } from "./runStatusCore.ts";
 import { lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
 import { MessageList } from "./Messages.tsx";
 import { ChildSessionOpener, SubagentLive, ToolContentReader, type SubagentLiveInfo } from "./ToolActivity.tsx";
-import { RunningAgents, SubagentDetail, SubagentList, childNearBottom, childScroller, followChildSessionEvents, type ChildTab, type ListMemory } from "./SubagentPanel.tsx";
+import { SubagentDetail, SubagentList, SubagentListStatus, TeamCards, childNearBottom, childScroller, followChildSessionEvents, type ChildTab, type ListMemory } from "./SubagentPanel.tsx";
 import { SidePanel, createDocked } from "./SidePanel.tsx";
-import { backLabel, createPanelNav, panelTop, type PanelStack } from "./panelNav.ts";
+import { backLabel, createPanelNav, panelTab, panelTop, type PanelStack } from "./panelNav.ts";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
-import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
+import { ApprovalCards, Composer, ContextRing, PermissionTag, QuotaShortcut, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
-import { applyTheme, notifyPref, themePref, zhOnly, zhReason } from "./prefs.ts";
+import { applyTheme, notifyPref, setSidebarCollapsed, sidebarCollapsed, themePref, zhOnly, zhReason } from "./prefs.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
 import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
@@ -123,8 +124,13 @@ export function App() {
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
   const [settingsDirty, setSettingsDirty] = createSignal(false);
+  const [settingsMcpDirty, setSettingsMcpDirty] = createSignal(false);
+  const selectSettingsSection = (section: SettingsSection) => {
+    if (settingsSection() === "mcp" && section !== "mcp" && settingsMcpDirty() && !window.confirm("MCP 设置里有未保存的改动，切换标签会丢弃这些草稿。确定切换？")) return;
+    setSettingsSection(section);
+  };
   /** 进入设置的某个分区 / Open a settings section. */
-  const openSettings = (section: SettingsSection = settingsSection()) => { setSettingsSection(section); setView("settings"); setSheet(null); };
+  const openSettings = (section: SettingsSection = settingsSection()) => { selectSettingsSection(section); setView("settings"); setSheet(null); };
   /** 离开设置前确认未保存改动 / Confirm before leaving settings with unsaved drafts. */
   const leaveSettings = () => { if (settingsDirty() && !window.confirm("设置里有未保存的改动，离开会丢弃这些草稿。确定离开？")) return false; setSettingsDirty(false); setView("chat"); return true; };
   const [authSession, setAuthSession] = createSignal<AuthSessionInfo | null>(null);
@@ -231,6 +237,25 @@ export function App() {
       if (previous.length && !stack.length) restoreFocusAfterPanel();
     },
   });
+  /** 全局快捷键：新建、搜索、收起侧栏、开关右面板 / Global shortcuts. */
+  onMount(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing) return;
+      const key = e.key.toLowerCase();
+      if (e.shiftKey ? key !== "o" : !["k", "b", "j"].includes(key)) return;
+      if (showLogin() || hasActiveModal() || createModalOpen()) return;
+      e.preventDefault();
+      if (key === "o") { if (view() === "chat" && ready()) openCreateModal(); return; }
+      if (key === "b") { setSidebarCollapsed(!sidebarCollapsed()); return; }
+      if (view() !== "chat") return;
+      if (key === "j") { if (panelView()) panelNav.close(); else panelNav.open(subagentCount() > 0 ? { kind: "agents" } : { kind: "ledger" }); return; }
+      const focusSearch = () => document.querySelector<HTMLInputElement>("[data-session-search]")?.focus();
+      if (matchMedia("(max-width: 767px)").matches) setSheet("sessions"); else if (sidebarCollapsed()) setSidebarCollapsed(false);
+      queueMicrotask(focusSearch);
+    };
+    window.addEventListener("keydown", onShortcut);
+    onCleanup(() => window.removeEventListener("keydown", onShortcut));
+  });
   onMount(() => {
     const onPopState = (event: PopStateEvent) => panelNav.popstate(event.state);
     window.addEventListener("popstate", onPopState);
@@ -286,8 +311,8 @@ export function App() {
   let unreadCount = 0;
   const baseTitle =
     typeof document !== "undefined"
-      ? document.title.replace(/^\(\d+\)\s+/, "").trim() || "Harness"
-      : "Harness";
+      ? document.title.replace(/^\(\d+\)\s+/, "").trim() || "Minar"
+      : "Minar";
   const setUnreadCount = (next: number) => {
     unreadCount = next;
     if (typeof document !== "undefined") {
@@ -554,15 +579,12 @@ export function App() {
           });
         }
       }) : undefined;
-      const [{ count, listSupported }] = await Promise.all([boot, features]);
+      await Promise.all([boot, features]);
       if (connection !== client.initResult) return;
       bootstrapped = true;
       setTimelineEnabled(true);
+      // 没有会话时停在首页，等用户选好工作目录发第一条消息再建 / With no sessions we stay on the home screen; the first message creates one.
       if (!firstBootstrap) return;
-      if (listSupported && count === 0 && state().tiers.some((t) => tierReady(t.tier))) {
-        await createDefaultSession();
-      }
-      if (connection !== client.initResult) return;
       await safeRpc(async () => {
         const usageSession = state().activeSessionId;
         const usageRes = await client.call<{
@@ -765,6 +787,11 @@ export function App() {
     client.disconnect();
     setAuthSession(null);
   };
+  const logoutFromSettings = async () => {
+    if (settingsDirty() && !window.confirm("设置里有未保存的改动，注销会丢弃这些草稿。确定注销？")) return;
+    await handleLogout();
+    setSettingsDirty(false);
+  };
 
   const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
   const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
@@ -842,6 +869,12 @@ export function App() {
       if (!s) {
         await createDefaultSession();
         if (composerText().trim() || attachmentDrafts.items().length) {
+          // 首页直接说要做的事：会话建好后把这条消息发出去，只试一次 / Send the first message once the session exists; one attempt only.
+          if (activeSession() && !homeSendInFlight) {
+            homeSendInFlight = true;
+            try { await handleSendTurn(e); } finally { homeSendInFlight = false; }
+            return;
+          }
           setActionFeedback("已创建新会话，消息尚未发出，请再次点击发送");
         }
         return;
@@ -1309,6 +1342,14 @@ export function App() {
     state().tiers.find((t) => tierReady(t.tier))?.tier ??
     "low";
 
+  /** 首页选的工作目录；没选过就用第一个已知工作区 / Workspace picked on the home screen. */
+  const [homeWorkspacePick, setHomeWorkspacePick] = createSignal("");
+  const homeWorkspace = () => {
+    const known = state().workspaces;
+    const has = (id: string) => known.some((w) => w.workspace_id === id);
+    return has(homeWorkspacePick()) ? homeWorkspacePick() : has("default") ? "default" : known[0]?.workspace_id ?? "default";
+  };
+  let homeSendInFlight = false;
   const createDefaultSession = singleFlight(async () => {
     setCreating(true);
     setActionFeedback("正在新建会话…");
@@ -1316,7 +1357,7 @@ export function App() {
       const defaultTitle = `会话 ${Object.keys(state().sessions).length + 1}`;
       const res = await safeRpc(() =>
         client.mutate<{ session_id?: string }>("session.create", {
-          workspace_id: "default",
+          workspace_id: homeWorkspace(),
           title: defaultTitle,
           baseline_tier: defaultBaselineTier(),
           inherit_auto_selection:true,
@@ -1646,9 +1687,14 @@ export function App() {
         ? "正在连接服务，连接就绪前无法发送"
         : "连接已断开，正在自动重连，重连前无法发送";
     }
-    const parts = [running() ? "回合运行中" : "没有运行中的回合", pendingPermissions().length > 0 ? `${pendingPermissions().length} 个待审批权限` : "无待审批权限"];
-    return parts.join(" · ");
+    if (pendingPermissions().length > 0) return `等你批准 ${pendingPermissions().length} 项`;
+    if (!running()) return activeSession() ? "空闲" : "";
+    const w = waiting();
+    return `运行中${w ? ` ${formatElapsed(w.seconds)}` : ""}${w?.activity ? ` · ${w.activity}` : ""}`;
   };
+  /** 状态行左侧圆点的含义：琥珀 = 等你批准，青 = 运行中 / Tone of the status-line dot. */
+  const statusTone = () => (!ready() || actionFeedback() || sending() ? "" : pendingPermissions().length > 0 ? " attn" : running() ? " run" : "");
+  const expiringQuota = () => activeSession() ? selectExpiringQuotaWindow({ current: quotaProps().current, buckets: state().quotaBuckets, nowMs: nowMs() }) : null;
 
   const mobileSummary = () => {
     const s = activeSession();
@@ -1774,24 +1820,21 @@ export function App() {
 
   const globalActions = () => (
     <GlobalActions
-      canManage={canManage()}
-      hasAuth={!!authSession()}
-      ready={ready()}
-      onSettings={() => openSettings(settingsSection() === "providers" || settingsSection() === "devices" ? "features" : settingsSection())}
-      onProviders={() => openSettings("providers")}
-      onPairing={() => openSettings("devices")}
-      onLogout={() => handleLogout()}
+      quota={<QuotaIndicator {...quotaProps()} />}
+      settingsActive={view() === "settings"}
+      onSettings={() => (view() === "settings" ? void leaveSettings() : openSettings())}
     />
   );
 
-  const stopButton = (extraClass = "") => (
-    <button type="button" class={`stop-btn ${running() ? "active" : ""} ${extraClass}`} disabled={!ready() || stopping() || !running() || isUnsupported("turn.interrupt")} title={!ready() ? "连接已断开，等待重新连接" : isUnsupported("turn.interrupt") ? "当前服务不支持停止" : running() ? "停止当前回合（后台子代理继续运行）" : "当前没有运行中的回合"} onClick={handleStopRun}>
+  /** offline：断线浮层里的那一个，停止走 HTTP，不依赖消息连接 / The reconnect overlay's button stops over HTTP and stays enabled offline. */
+  const stopButton = (extraClass = "", offline = false) => (
+    <button type="button" class={`stop-btn ${running() ? "active" : ""} ${extraClass}`} disabled={(!offline && !ready()) || stopping() || !running() || isUnsupported("turn.interrupt")} title={!offline && !ready() ? "连接已断开，等待重新连接" : isUnsupported("turn.interrupt") ? "当前服务不支持停止" : running() ? "停止当前回合（后台子代理继续运行）" : "当前没有运行中的回合"} onClick={handleStopRun}>
       <Icon name="stop" size={14} /><span class="stop-text">{stopping() ? "正在停止…" : isUnsupported("turn.interrupt") ? "停止不可用" : "停止"}</span>
     </button>
   );
 
   const approvals = () => (
-    <ApprovalCards items={pendingPermissions()} submitting={submittingPermissions()} unsupported={isUnsupported("permission.reply")} onReply={(id, d) => void handlePermissionReply(id, d)} />
+    <ApprovalCards items={pendingPermissions()} submitting={submittingPermissions()} unsupported={isUnsupported("permission.reply")} nowMs={nowMs()} onReply={(id, d) => void handlePermissionReply(id, d)} />
   );
 
   const banners = () => (
@@ -1818,30 +1861,45 @@ export function App() {
   );
 
   const ledgerCount = () => (activeSession()?.pinnedItems.length ?? 0) + (activeSession()?.ledgerNotes.length ?? 0);
-  const ledgerPanel = () => (
-    <LedgerPanel
+  const ledgerPanel = () => {
+    // Ledger can open first; discover its sibling Team tab without opening the agent list.
+    const boardRevision = createMemo(() => {
+      const events = activeEvents();
+      for (let i = events.length - 1; i >= 0; i--) if (boardChanged(events[i].type)) return events[i].seq;
+    });
+    createEffect(on([activeSessionId, ready, boardRevision], ([sid, connected]) => {
+      if (!sid || !connected) return;
+      let current = true;
+      onCleanup(() => { current = false; });
+      void client.call<{ team_board?: TeamBoard }>("session.subagents", { session_id: sid, limit: 200, include_team_board: true })
+        .then(({ team_board }) => {
+          if (current && ledgerOpen() && state().activeSessionId === sid) setTeamBoards(prev => ({ ...prev, [sid]: team_board }));
+        }).catch(() => {}); // Optional tab: a failed discovery does not affect the ledger.
+    }));
+    return <LedgerPanel
       session={activeSession()}
       tower={tower()}
       towerBusy={towerBusy()}
       pinUnsupported={pinUnsupported()}
       onRefreshTower={() => void refreshTower()}
       onTogglePin={(kind, id, pinned) => void handleTogglePin(kind, id, pinned)}
-    />
-  );
+    />;
+  };
 
   const panelAgent = () => {
     const view = panelView();
     return view?.kind === "agent" ? activeSubagents().find((child) => child.child_id === view.childId) : undefined;
   };
-  const panelLabel = () => (ledgerOpen() ? "账本" : subagentListOpen() ? "子代理列表" : "子代理会话详情");
-  const panelTitle = () => ledgerOpen()
-    ? <><strong>账本</strong><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show></>
-    : subagentListOpen()
-      ? <><strong>子代理</strong><Show when={runningSubagents() > 0}><span class="count running">{runningSubagents()} 运行中</span></Show></>
-      : <strong class="truncate">{panelAgent()?.name || "子代理"}</strong>;
+  const panelBoard = () => teamBoards()[state().activeSessionId ?? ""];
+  const teamCount = () => panelBoard()?.cards.length ?? 0;
+  const selectedPanelTab = () => {
+    const tab = panelTab(panelView());
+    // Keep the selected team view in history so it can follow a session whose board is still loading.
+    return tab === "team" && teamCount() === 0 ? "agents" : tab;
+  };
   const panelViewKey = () => { const view = panelView(); return view ? view.kind + (view.kind === "agent" ? ":" + view.childId : "") : ""; };
 
-  const topTitle = () => (view() === "settings" ? "设置" : activeSession() ? activeSession()!.title || "未命名会话" : "Harness");
+  const topTitle = () => (view() === "settings" ? "设置" : activeSession() ? activeSession()!.title || "未命名会话" : "Minar");
 
   return (
     <Show
@@ -1850,8 +1908,8 @@ export function App() {
         <div class="login-page">
           {banners()}
           <form class="login-card" onSubmit={handlePair}>
-            <div class="brand"><span class="logo" aria-hidden="true">H</span>Harness</div>
-            <h1>电脑登录 / 手机配对</h1>
+            <div class="brand"><span class="logo" aria-hidden="true">M</span>Minar</div>
+            <h1>连接到 Minar</h1>
             <p class="muted">手机请扫电脑“手机配对”页上的二维码，配对一次即可；也可以在这里输入配对码。</p>
             <Show when={pairError()}><p role="alert" class="pair-error">{zhOnly(pairError())}</p></Show>
             <input
@@ -1871,21 +1929,28 @@ export function App() {
         </div>
       }
     >
-      <div class={`app view-${view()}${panelView() && view() === "chat" ? " panel-open" : ""}`}>
+      <div class={`app view-${view()}${panelView() && view() === "chat" ? " panel-open" : ""}${view() === "chat" && sidebarCollapsed() ? " side-collapsed" : ""}`}>
         <fieldset class="auth-controls" disabled={!ready()} data-region="sidebar" title={!ready() ? "先配对或等待重新连接" : ""}>
           <aside class="sidebar" aria-label="会话侧栏">
             <div class="brand">
-              <span class="logo" aria-hidden="true">H</span>
-              <span>Harness</span>
+              <span class="logo" aria-hidden="true">M</span>
+              <span>Minar</span>
               <span class={`status-dot status-${state().connection.status}`} role="img" aria-label={`连接：${connectionLabel(state().connection.status)}`} title={`连接：${connectionLabel(state().connection.status)}`} />
+              <span class="spacer" />
+              <Show when={view() === "chat"}>
+                <button type="button" class="icon-btn" aria-label="收起侧栏" title="收起侧栏（Ctrl+B）" onClick={() => setSidebarCollapsed(true)}><Icon name="sidebar" /></button>
+              </Show>
             </div>
             <Show
               when={view() === "chat"}
-              fallback={<button type="button" class="nav-item back-link" onClick={leaveSettings}><Icon name="back" /><span>返回对话</span></button>}
+              fallback={<>
+                <button type="button" class="nav-item back-link" onClick={leaveSettings}><Icon name="back" /><span>返回对话</span></button>
+                <SettingsNav section={settingsSection()} onSection={selectSettingsSection} />
+              </>}
             >
               {sessionPanel()}
+              {globalActions()}
             </Show>
-            {globalActions()}
           </aside>
         </fieldset>
 
@@ -1899,13 +1964,24 @@ export function App() {
             >
               <Icon name={view() === "settings" ? "back" : "menu"} size={20} />
             </button>
+            <Show when={view() === "chat" && sidebarCollapsed()}>
+              <button type="button" class="icon-btn desktop-only side-expand" aria-label="展开侧栏" title="展开侧栏（Ctrl+B）" onClick={() => setSidebarCollapsed(false)}><Icon name="sidebar" /></button>
+            </Show>
             <span class={`status-dot status-${state().connection.status} mobile-only`} role="img" aria-label={`连接：${connectionLabel(state().connection.status)}`} />
             <TitleButton title={topTitle()} details={view() === "chat" ? titleDetails() : undefined} />
             <Show when={view() === "chat" && activeSession()}>
               <span class="top-ws mono desktop-only" title={activeSession()?.workspacePath ?? activeSession()?.workspaceId}>{activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? ""}</span>
             </Show>
             <span class="spacer" />
-            <div class="desktop-only"><QuotaIndicator {...quotaProps()} /></div>
+            {/* 人在设置页时，运行和待审批在顶栏提示，点一下回到对话处理 / While in Settings, runs and approvals surface here. */}
+            <Show when={view() === "settings" && (running() || pendingPermissions().length > 0)}>
+              <button type="button" class={`top-alert${pendingPermissions().length > 0 ? " attn" : ""}`} onClick={() => void leaveSettings()}>
+                <span class="s-dot" aria-hidden="true" />
+                <span class="truncate">{pendingPermissions().length > 0 ? `${pendingPermissions().length} 项等你批准` : "会话运行中"} · 回到对话</span>
+              </button>
+              {/* 手机上停止键紧挨着「回到对话」容易误触，窄屏只留提示，回到对话后再停 / On phones the stop key would sit against the chip; keep it to wider screens. */}
+              <Show when={running()}><span class="desktop-only">{stopButton("compact")}</span></Show>
+            </Show>
             <Show when={view() === "chat"}>
               <Show when={subagentCount() > 0}>
                 <SubagentButtons running={runningSubagents()} total={subagentCount()} active={subagentListOpen() || panelView()?.kind === "agent"} onOpen={toggleSubagentList} />
@@ -1913,7 +1989,7 @@ export function App() {
               <button type="button" class={`ledger-btn desktop-only${ledgerOpen() ? " on" : ""}`} aria-pressed={ledgerOpen()} aria-label="账本" title="账本：任务、已钉住、记忆塔" onClick={toggleLedger}>
                 <Icon name="ledger" /><span>账本</span><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show>
               </button>
-              <button type="button" class="icon-btn touch mobile-only" aria-label="会话设置与更多" onClick={() => setSheet("controls")}>
+              <button type="button" class="icon-btn touch mobile-only" aria-label="会话选项" onClick={() => setSheet("controls")}>
                 <Icon name="more" size={20} />
                 <Show when={pendingPermissions().length > 0}><span class="badge-dot" aria-hidden="true" /></Show>
               </button>
@@ -1927,7 +2003,8 @@ export function App() {
               <fieldset class="auth-controls" disabled={!ready()} data-region="settings" title={!ready() ? "连接已断开，等待重新连接" : ""}>
               <Settings
                 section={settingsSection()}
-                onSection={setSettingsSection}
+                onSection={selectSettingsSection}
+                onMcpDirtyChange={setSettingsMcpDirty}
                 providers={providers()}
                 chatgptAction={async (method, params = {}) => { const value = await client.call<Record<string, unknown>>(method, params); if (method !== "chatgpt.login") await refreshProviders(); return value; }}
                 onRecheck={async (id) => { await client.call("provider.check", { provider_id: id }); await refreshProviders(); }}
@@ -1995,17 +2072,7 @@ export function App() {
                   deviceId: state().connection.device?.id,
                   scopes: state().connection.device?.scopes ?? authSession()?.scopes ?? [],
                 }}
-                runStrip={
-                  <Show when={running() || pendingPermissions().length > 0}>
-                    <div class="run-strip" role="status">
-                      <span class="spinner" aria-hidden="true" />
-                      <span>会话「{activeSession()?.title || "未命名会话"}」{running() ? "正在运行" : ""}{pendingPermissions().length > 0 ? ` · ${pendingPermissions().length} 个待审批` : ""}</span>
-                      <span class="spacer" />
-                      {stopButton()}
-                    </div>
-                    {approvals()}
-                  </Show>
-                }
+                logout={authSession() ? <LogoutButton ready={ready()} onLogout={logoutFromSettings} /> : undefined}
               />
               </fieldset>
             }
@@ -2035,6 +2102,15 @@ export function App() {
                     <SubagentLive.Provider value={subagentLive}>
                     <MessageList
                       session={activeSession()}
+                      home={<div class="home">
+                        <p class="home-title">今天做点什么？</p>
+                        <p class="muted">选好工作目录，直接在下面说要做的事，发送后自动新建会话。</p>
+                        <div class="home-row">
+                          <Select ariaLabel="工作目录" width={360} value={homeWorkspace()} onChange={setHomeWorkspacePick}
+                            options={state().workspaces.map((ws) => ({ value: ws.workspace_id, label: workspaceOptionLabel(ws) }))} />
+                          <button type="button" class="btn-ghost btn-sm" disabled={!ready() || creating() || isUnsupported("session.create")} onClick={openCreateModal}>填标题或其他目录…</button>
+                        </div>
+                      </div>}
                       turnQuotaReadings={turnQuotaBySession()[activeSession()?.session_id ?? ""]}
                       showTurnQuota={state().features.enable_turn_quota !== false && activeSession()?.turnQuotaEnabled !== false}
                       live={liveBlockList()}
@@ -2057,10 +2133,6 @@ export function App() {
                   </div>
                 </div>
                 <div class="composer-dock col">
-                  <Show when={subagentGroups().running.length > 0 && !subagentListOpen()}>
-                    <RunningAgents items={subagentGroups().running} now={subagentListNow()} onOpen={openSubagent} onShowAll={openSubagentList} />
-                  </Show>
-                  {approvals()}
                   <Show when={canUndoRevert()}>
                     <div class="revert-undo" role="status">
                       <span>已回退对话上下文，发送下一条消息前可以撤销。</span>
@@ -2068,6 +2140,7 @@ export function App() {
                     </div>
                   </Show>
                   <Composer
+                    approval={approvals()}
                     attachments={<AttachmentPicker part="drafts" items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry} notice={imageNotice()}/>}
                     attachButton={<AttachmentPicker part="button" items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry}/>}
                     hasAttachments={attachmentDrafts.items().length>0}
@@ -2088,34 +2161,46 @@ export function App() {
                     stopping={stopping()}
                     stopUnsupported={isUnsupported("turn.interrupt")}
                     onStop={() => void handleStopRun()}
-                    ultra={activeSession() ? (() => {
-                      const expiring = selectExpiringQuotaWindow({
-                        current: quotaProps().current,
-                        buckets: state().quotaBuckets,
-                        nowMs: nowMs(),
-                      });
-                      return {
-                        enabled: activeSession()?.ultra === true,
-                        untilMs: activeSession()?.ultraUntilMs ?? null,
-                        nowMs: nowMs(),
-                        disabled: !ready() || updatingSession() || isUnsupported("session.update"),
-                        onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
-                        expiring: expiring ? {
-                          ...expiring,
-                          onUseUntilReset: () => void changeSession({ ultra: true, ultra_until_ms: expiring.resetAtMs }),
-                        } : null,
-                      };
-                    })() : undefined}
+                    ultra={activeSession() ? {
+                      enabled: activeSession()?.ultra === true,
+                      untilMs: activeSession()?.ultraUntilMs ?? null,
+                      nowMs: nowMs(),
+                      disabled: !ready() || updatingSession() || isUnsupported("session.update"),
+                      onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
+                    } : undefined}
                     left={<Show when={activeSession()}><PermissionTag policyId={activeSession()?.policyId} disabled={!ready() || updatingSession()} onPolicy={controlsProps().onPolicy} /></Show>}
-                    right={<Show when={activeSession()}><ModelThinkingPill {...pillProps()} /><ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} /></Show>}
+                    right={<Show when={activeSession()}><ModelThinkingPill {...pillProps()} /></Show>}
                   />
-                  <div class="composer-status" role="status">{statusLine()}</div>
+                  {/* 状态行：上下文用量在最左，离停止键远；右侧是到期额度和手机上的额度入口 / Status line; context sits far from Stop. */}
+                  <div class="composer-status">
+                    <Show when={activeSession()}>
+                      <ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
+                    </Show>
+                    <span class={`status-live${statusTone()}`} role="status">{statusLine()}</span>
+                    <Show when={subagentCount() > 0}>
+                      <button type="button" class="status-link" aria-pressed={subagentListOpen()} title="打开子代理面板（Ctrl+J）" onClick={toggleSubagentList}>
+                        {runningSubagents() > 0 ? `${runningSubagents()} 个子代理运行中` : `${subagentCount()} 个子代理`}
+                      </button>
+                    </Show>
+                    <span class="spacer" />
+                    <Show when={expiringQuota()}>{(ex) => (
+                      <QuotaShortcut expiring={ex()} nowMs={nowMs()} ultraOn={activeSession()?.ultra === true} untilMs={activeSession()?.ultraUntilMs ?? null}
+                        disabled={!ready() || updatingSession() || isUnsupported("session.update")}
+                        onUse={() => void changeSession({ ultra: true, ultra_until_ms: ex().resetAtMs })} />
+                    )}</Show>
+                    <button type="button" class="status-link mobile-only" onClick={() => setSheet("quota")}>额度</button>
+                  </div>
                 </div>
               </div>
               <Show when={panelView()}>
                 <SidePanel
-                  label={panelLabel()}
-                  title={panelTitle()}
+                  label={selectedPanelTab() ? "右侧面板" : "子代理会话详情"}
+                  title={<strong class="truncate">{panelAgent()?.name || "子代理"}</strong>}
+                  tab={selectedPanelTab()}
+                  agentCount={subagentCount()}
+                  teamCount={teamCount()}
+                  ledgerCount={ledgerCount()}
+                  onTab={tab => panelNav.selectTab(tab)}
                   backLabel={backLabel(panelStack())}
                   onBack={() => panelNav.back()}
                   onClose={() => panelNav.close()}
@@ -2130,11 +2215,18 @@ export function App() {
                   <Show when={ledgerOpen()}>
                     <div class="panel-scroll ledger-scroll">{ledgerPanel()}</div>
                   </Show>
-                  <Show when={subagentListOpen() && state().activeSessionId} keyed>{(sid) =>
+                  <Show when={selectedPanelTab() === "team" && state().activeSessionId} keyed>{(sid) =>
+                    <div class="panel-scroll">
+                      <SubagentListStatus loading={subagentListLoading()} error={subagentListErrors()[sid]} hasItems={false} onRetry={ready() ? loadSubagentList : undefined} />
+                      <TeamCards board={panelBoard()} sessionId={sid} />
+                    </div>
+                  }</Show>
+                  <Show when={selectedPanelTab() === "agents" && state().activeSessionId} keyed>{(sid) =>
                     <SubagentList
                       sessionId={sid as string}
                       items={activeSubagents()}
-                      board={teamBoards()[sid as string]}
+                      board={panelBoard()}
+                      events={activeEvents()}
                       loading={subagentListLoading()}
                       error={subagentListErrors()[sid as string]}
                       serverTotal={serverSubagentTotal()}
@@ -2156,7 +2248,7 @@ export function App() {
                       onScroll={childScrolled}
                       showLatest={childHasNew()}
                       onLatest={scrollChildBottom}
-                      onShowAll={panelStack().some((v) => v.kind === "agents") ? undefined : () => { listMemory.sessionId = state().activeSessionId ?? ""; listMemory.scrollTop = 0; listMemory.childId = id as string; listMemory.reveal = true; panelNav.showAllAgents(); }}
+                      onShowAll={panelStack().some((v) => panelTab(v) === "agents") ? undefined : () => { listMemory.sessionId = state().activeSessionId ?? ""; listMemory.scrollTop = 0; listMemory.childId = id as string; listMemory.reveal = true; panelNav.showAllAgents(); }}
                       readTool={loadChildToolContent}
                       readMessage={loadChildMessageContent}
                       footer={(running) => <>
@@ -2179,7 +2271,7 @@ export function App() {
             </Sheet>
           </Show>
           <Show when={sheet() === "controls"}>
-            <Sheet title="会话设置" onClose={() => setSheet(null)}>
+            <Sheet title="会话选项" onClose={() => setSheet(null)}>
               <SessionControls layout="sheet" {...controlsProps()} />
               <div class="sheet-row">
                 <span class="sheet-k">当前回合</span>
@@ -2214,7 +2306,7 @@ export function App() {
         <Show when={authSession() && !ready() && running()}>
           <div class="reconnect-stop" role="group" aria-label="断线停止">
             <span>消息连接正在恢复，仍可停止当前回合</span>
-            {stopButton()}
+            {stopButton("", true)}
           </div>
         </Show>
 

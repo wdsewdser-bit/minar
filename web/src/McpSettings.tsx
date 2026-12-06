@@ -186,11 +186,6 @@ export function McpSettings(props: McpSettingsProps) {
 
   return (
     <section class="mcp-settings">
-      <p class="lead">
-        配置外部 stdio MCP 服务器。工具以 <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>{" "}
-        按稳定顺序注入模型工具表，写操作与执行类工具走现有权限审批。
-      </p>
-
       <Show when={error()}>
         <p class="inline-alert" role="alert">{error()}</p>
       </Show>
@@ -199,7 +194,8 @@ export function McpSettings(props: McpSettingsProps) {
       </Show>
 
       <Show when={state()} fallback={<p class="muted">{props.load ? "正在读取 MCP 配置…" : "当前连接不支持 MCP 管理"}</p>}>
-        <div class="card">
+        <h3 class="group-h">工具目录</h3>
+        <div class="settings-group">
           <div class="row">
             <div class="row-l">
               <div>工具目录指纹（缓存稳定校验）</div>
@@ -208,15 +204,19 @@ export function McpSettings(props: McpSettingsProps) {
                 {state()!.runtime.tools.length} 个 MCP 工具
               </div>
             </div>
-            <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void reconnect()}>
-              全部重连
-            </button>
-            <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={() => void saveConfig(draft())}>
-              {busy() ? "应用中…" : "保存并应用"}
-            </button>
+            <div class="settings-actions">
+              <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void reconnect()}>
+                全部重连
+              </button>
+              <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={() => void saveConfig(draft())}>
+                {busy() ? "应用中…" : "保存并应用"}
+              </button>
+            </div>
           </div>
         </div>
 
+        <h3 class="group-h">已配置服务器</h3>
+        <p class="row-d">修改服务器参数后，用上方的「保存并应用」提交 MCP 草稿。</p>
         <For each={serverNames()}>
           {(name) => {
             const srv = () => draft().servers[name]!;
@@ -257,84 +257,84 @@ export function McpSettings(props: McpSettingsProps) {
 
                 <details class="advanced inner">
                   <summary>参数、环境变量与工具过滤（{st()?.tool_count ?? 0} 个已加载工具）</summary>
+                  <label class="row">
+                    <span class="row-l">命令<span class="row-d">启动服务器时执行的程序。</span></span>
+                    <input
+                      type="text"
+                      value={srv().command}
+                      disabled={props.canManage === false}
+                      onInput={(e) => patchServer(name, { command: e.currentTarget.value })}
+                    />
+                  </label>
+                  <label class="row">
+                    <span class="row-l">参数<span class="row-d">每行一个参数，或填写 JSON 数组。</span></span>
+                    <textarea
+                      class="code-input"
+                      rows={2}
+                      value={rawDrafts()[name]?.args ?? JSON.stringify(srv().args)}
+                      disabled={props.canManage === false}
+                      onInput={(e) => {
+                        const v = e.currentTarget.value;
+                        setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], args: v } }));
+                        try {
+                          patchServer(name, { args: parseArgsText(v) });
+                          setError("");
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    />
+                  </label>
+                  <label class="row">
+                    <span class="row-l">环境变量<span class="row-d">以 JSON 对象填写。</span></span>
+                    <textarea
+                      class="code-input"
+                      rows={3}
+                      value={rawDrafts()[name]?.env ?? JSON.stringify(srv().env, null, 2)}
+                      disabled={props.canManage === false}
+                      onInput={(e) => {
+                        const v = e.currentTarget.value;
+                        setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], env: v } }));
+                        try {
+                          patchServer(name, { env: parseEnvJson(v) });
+                          setError("");
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                    />
+                  </label>
+                  <label class="row">
+                    <span class="row-l">工具白名单<span class="row-d">逗号分隔。留空不按白名单过滤。</span></span>
+                    <input
+                      type="text"
+                      value={srv().allowed_tools.join(", ")}
+                      disabled={props.canManage === false}
+                      onInput={(e) => patchServer(name, { allowed_tools: parseCommaList(e.currentTarget.value) })}
+                    />
+                  </label>
+                  <label class="row">
+                    <span class="row-l">屏蔽工具<span class="row-d">用逗号分隔工具名。</span></span>
+                    <input
+                      type="text"
+                      value={srv().blocked_tools.join(", ")}
+                      disabled={props.canManage === false}
+                      onInput={(e) => patchServer(name, { blocked_tools: parseCommaList(e.currentTarget.value) })}
+                    />
+                  </label>
+                  <label class="row">
+                    <span class="row-l">超时秒数<span class="row-d">建议至少 120 秒。</span></span>
+                    <input
+                      class="num"
+                      type="number"
+                      min="1"
+                      max="3600"
+                      value={srv().timeout_secs}
+                      disabled={props.canManage === false}
+                      onInput={(e) => patchServer(name, { timeout_secs: Number(e.currentTarget.value) || 120 })}
+                    />
+                  </label>
                   <div class="row stack">
-                    <label>
-                      <span class="row-d">命令（command）</span>
-                      <input
-                        type="text"
-                        value={srv().command}
-                        disabled={props.canManage === false}
-                        onInput={(e) => patchServer(name, { command: e.currentTarget.value })}
-                      />
-                    </label>
-                    <label>
-                      <span class="row-d">参数（args，每行一个或 JSON 数组）</span>
-                      <textarea
-                        class="code-input"
-                        rows={2}
-                        value={rawDrafts()[name]?.args ?? JSON.stringify(srv().args)}
-                        disabled={props.canManage === false}
-                        onInput={(e) => {
-                          const v = e.currentTarget.value;
-                          setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], args: v } }));
-                          try {
-                            patchServer(name, { args: parseArgsText(v) });
-                            setError("");
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          }
-                        }}
-                      />
-                    </label>
-                    <label>
-                      <span class="row-d">环境变量（env JSON）</span>
-                      <textarea
-                        class="code-input"
-                        rows={3}
-                        value={rawDrafts()[name]?.env ?? JSON.stringify(srv().env, null, 2)}
-                        disabled={props.canManage === false}
-                        onInput={(e) => {
-                          const v = e.currentTarget.value;
-                          setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], env: v } }));
-                          try {
-                            patchServer(name, { env: parseEnvJson(v) });
-                            setError("");
-                          } catch (err) {
-                            setError(err instanceof Error ? err.message : String(err));
-                          }
-                        }}
-                      />
-                    </label>
-                    <label>
-                      <span class="row-d">工具白名单（allowed_tools，逗号分隔，留空暴露全部）</span>
-                      <input
-                        type="text"
-                        value={srv().allowed_tools.join(", ")}
-                        disabled={props.canManage === false}
-                        onInput={(e) => patchServer(name, { allowed_tools: parseCommaList(e.currentTarget.value) })}
-                      />
-                    </label>
-                    <label>
-                      <span class="row-d">屏蔽工具（blocked_tools，逗号分隔）</span>
-                      <input
-                        type="text"
-                        value={srv().blocked_tools.join(", ")}
-                        disabled={props.canManage === false}
-                        onInput={(e) => patchServer(name, { blocked_tools: parseCommaList(e.currentTarget.value) })}
-                      />
-                    </label>
-                    <label>
-                      <span class="row-d">超时秒数（建议 ≥ 120）</span>
-                      <input
-                        class="num"
-                        type="number"
-                        min="1"
-                        max="3600"
-                        value={srv().timeout_secs}
-                        disabled={props.canManage === false}
-                        onInput={(e) => patchServer(name, { timeout_secs: Number(e.currentTarget.value) || 120 })}
-                      />
-                    </label>
                     <Show when={(st()?.tools.length ?? 0) > 0}>
                       <div>
                         <div class="row-d">已暴露工具：</div>
@@ -383,9 +383,10 @@ export function McpSettings(props: McpSettingsProps) {
           }}
         </For>
 
-        <div class="card">
-          <div class="row stack">
-            <div><strong>添加 stdio MCP 服务器</strong></div>
+        <h3 class="group-h">添加 stdio MCP 服务器</h3>
+        <div class="settings-group">
+          <label class="row">
+            <span class="row-l">服务器名</span>
             <input
               type="text"
               placeholder="服务器名（例如 mytools，不含 '__'）"
@@ -393,6 +394,9 @@ export function McpSettings(props: McpSettingsProps) {
               disabled={props.canManage === false}
               onInput={(e) => setNewName(e.currentTarget.value)}
             />
+          </label>
+          <label class="row">
+            <span class="row-l">命令路径</span>
             <input
               type="text"
               placeholder="命令路径（例如 node 或 npx）"
@@ -400,6 +404,9 @@ export function McpSettings(props: McpSettingsProps) {
               disabled={props.canManage === false}
               onInput={(e) => setNewCmd(e.currentTarget.value)}
             />
+          </label>
+          <label class="row">
+            <span class="row-l">参数</span>
             <input
               type="text"
               placeholder='参数（JSON 数组，例如 ["server.mjs"]，可留空）'
@@ -407,6 +414,9 @@ export function McpSettings(props: McpSettingsProps) {
               disabled={props.canManage === false}
               onInput={(e) => setNewArgs(e.currentTarget.value)}
             />
+          </label>
+          <label class="row">
+            <span class="row-l">环境变量</span>
             <input
               type="text"
               placeholder='环境变量 JSON（例如 {"FOO":"bar"}）'
@@ -414,29 +424,32 @@ export function McpSettings(props: McpSettingsProps) {
               disabled={props.canManage === false}
               onInput={(e) => setNewEnv(e.currentTarget.value)}
             />
+          </label>
+          <label class="row">
+            <span class="row-l">工具白名单</span>
             <input
               type="text"
-              placeholder="可选白名单工具（逗号分隔，留空暴露全部）"
+              placeholder="可选白名单工具（逗号分隔，留空不按白名单过滤）"
               value={newAllow()}
               disabled={props.canManage === false}
               onInput={(e) => setNewAllow(e.currentTarget.value)}
             />
-            <div class="row" style="padding: 4px 0 0; border-bottom: 0;">
-              <Show when={!draft().servers["anode"]}>
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  disabled={busy() || props.canManage === false}
-                  onClick={() => setDraft(upsertMcpServer(draft(), "anode", structuredClone(ANODE_DEFAULT_SERVER)))}
-                >
-                  添加 Anode 默认示例
-                </button>
-              </Show>
-              <span class="spacer" />
-              <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={addServer}>
-                添加并保存
+          </label>
+          <div class="row">
+            <Show when={!draft().servers["anode"]}>
+              <button
+                type="button"
+                class="btn-secondary btn-sm"
+                disabled={busy() || props.canManage === false}
+                onClick={() => setDraft(upsertMcpServer(draft(), "anode", structuredClone(ANODE_DEFAULT_SERVER)))}
+              >
+                添加 Anode 默认示例
               </button>
-            </div>
+            </Show>
+            <span class="spacer" />
+            <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={addServer}>
+              添加并保存
+            </button>
           </div>
         </div>
       </Show>

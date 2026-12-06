@@ -93,7 +93,7 @@ export function evaluateAwayNotification(input: AwayEvaluateInput): AwayEventDec
   const countUnread = input.hidden;
   const shouldNotify =
     input.hidden && input.notifyEnabled && input.permission === "granted";
-  const title = input.sessionTitle?.trim() || "Harness 会话";
+  const title = input.sessionTitle?.trim() || "Minar 会话";
 
   return {
     sessionId: classified.sessionId,
@@ -121,7 +121,7 @@ export function nextUnreadCount(
  * 纯函数：格式化带未读计数的标签页标题，如 "(2) Harness"。
  */
 export function formatDocumentTitle(baseTitle: string, unreadCount: number): string {
-  const cleanBase = baseTitle.replace(/^\(\d+\)\s+/, "").trim() || "Harness";
+  const cleanBase = baseTitle.replace(/^\(\d+\)\s+/, "").trim() || "Minar";
   const count = Math.max(0, Math.floor(unreadCount));
   return count > 0 ? `(${count}) ${cleanBase}` : cleanBase;
 }

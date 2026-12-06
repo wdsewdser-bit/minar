@@ -16,38 +16,69 @@ export const POLICY_OPTIONS: Array<[string, string, string]> = [
 export const policyLabel = (id: string | undefined) => POLICY_OPTIONS.find((p) => p[0] === (id ?? "default"))?.[1] ?? id ?? "每次询问";
 export const DELIVERY_LABELS = { queue: "排队", steer: "插话" } as const;
 
-/** 待审批卡片：出现即显眼，三种答复都在卡片上 / Approval cards; prominent with all three replies. */
+/** 权限动作的人话名称；没收录的按原名显示 / Plain-language names for permission actions. */
+const ACTION_LABELS: Record<string, string> = {
+  "shell.exec": "运行命令", shell: "运行命令", bash: "运行命令",
+  "fs.write": "写文件", write: "写文件",
+  "fs.edit": "修改文件", edit: "修改文件",
+  "fs.read": "读取文件", read: "读取文件",
+  "net.fetch": "访问网络", fetch: "访问网络",
+  browser: "使用浏览器", run_code: "运行代码", subagent: "派发子代理",
+};
+export const permissionActionLabel = (action: string) =>
+  ACTION_LABELS[action] ?? (action.startsWith("mcp__") ? `调用 MCP 工具 ${action.split("__").slice(1).join(" · ")}` : action);
+
+/**
+ * 审批卡：贴在输入框上沿，和输入框是同一张卡片；一次只显示一张，处理完自动换下一张。
+ * 出现时不抢焦点：正在打字的人按 Enter 不会批准。焦点在卡片本身时 Enter = 允许一次，Esc = 拒绝。/
+ * Approval card docked on the composer; one at a time; never steals focus.
+ */
 export function ApprovalCards(props: {
   items: PendingPermission[];
   submitting: Record<string, boolean>;
   unsupported: boolean;
+  nowMs?: number;
   onReply: (id: string, decision: PermissionDecision) => void;
 }) {
+  const busy = (perm: PendingPermission) => props.unsupported || !!props.submitting[perm.permission_id];
+  const expiresIn = (perm: PendingPermission) => {
+    if (!props.nowMs || !perm.expires_at_ms) return "";
+    const sec = Math.max(0, Math.round((perm.expires_at_ms - props.nowMs) / 1000));
+    return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")} 后过期`;
+  };
   return (
-    <Show when={props.items.length > 0}>
-      <div class="approvals" role="alert" aria-label={`${props.items.length} 个待审批权限`}>
-        <For each={props.items}>
-          {(perm) => (
-            <div class="approval">
-              <div class="approval-head">
-                <Icon name="shield" size={16} />
-                <strong>需要你的批准</strong>
-                <span class="mono muted" title={perm.permission_id}>请求 {perm.permission_id.slice(-8)}</span>
-              </div>
-              <div class="approval-what">
-                <span class="tag ac">{perm.action}</span>
-                <span class="mono wrap">{perm.resources.join(", ")}</span>
-              </div>
-              <Show when={perm.preview}><pre class="approval-preview">{perm.preview}</pre></Show>
-              <div class="approval-actions">
-                <button type="button" class="btn-primary btn-sm" disabled={props.unsupported || !!props.submitting[perm.permission_id]} onClick={() => props.onReply(perm.permission_id, "once")}>允许一次</button>
-                <button type="button" class="btn-secondary btn-sm" disabled={props.unsupported || !!props.submitting[perm.permission_id]} onClick={() => props.onReply(perm.permission_id, "always")}>总是允许</button>
-                <button type="button" class="btn-danger-ghost btn-sm" disabled={props.unsupported || !!props.submitting[perm.permission_id]} onClick={() => props.onReply(perm.permission_id, "reject")}>拒绝</button>
-              </div>
+    <Show when={props.items[0]}>
+      {(perm) => (
+        <div
+          class="approvals"
+          role="alert"
+          tabindex="0"
+          aria-label={`${props.items.length} 项等你批准`}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget || busy(perm()) || e.isComposing) return;
+            if (e.key === "Enter") { e.preventDefault(); props.onReply(perm().permission_id, "once"); }
+            if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); props.onReply(perm().permission_id, "reject"); }
+          }}
+        >
+          <div class="approval">
+            <div class="approval-head">
+              <Icon name="shield" size={15} />
+              <strong>需要你批准</strong>
+              <span class="approval-kind" title={`${perm().action} · 请求 ${perm().permission_id}`}>{permissionActionLabel(perm().action)}</span>
+              <span class="spacer" />
+              <Show when={expiresIn(perm())}><span class="approval-timer">{expiresIn(perm())}</span></Show>
+              <Show when={props.items.length > 1}><span class="approval-count" title={`还有 ${props.items.length - 1} 项排在后面`}>1 / {props.items.length}</span></Show>
             </div>
-          )}
-        </For>
-      </div>
+            <Show when={perm().resources.length > 0 && perm().resources.join(", ").trim() !== (perm().preview ?? "").trim()}><div class="approval-what mono wrap">{perm().resources.join(", ")}</div></Show>
+            <Show when={perm().preview}><pre class="approval-preview">{perm().preview}</pre></Show>
+            <div class="approval-actions">
+              <button type="button" class="btn-primary btn-sm" disabled={busy(perm())} onClick={() => props.onReply(perm().permission_id, "once")}>允许一次</button>
+              <button type="button" class="btn-secondary btn-sm" disabled={busy(perm())} title="本会话里同类操作不再询问" onClick={() => props.onReply(perm().permission_id, "always")}>本会话总是允许</button>
+              <button type="button" class="btn-danger-ghost btn-sm" disabled={busy(perm())} onClick={() => props.onReply(perm().permission_id, "reject")}>拒绝</button>
+            </div>
+          </div>
+        </div>
+      )}
     </Show>
   );
 }
@@ -156,7 +187,29 @@ export function DeliveryToggle(props: { value: "queue" | "steer"; onChange: (v: 
   );
 }
 
-/** 输入框右下的上下文用量圆环，悬停/点按显示具体用量 / Context usage ring with an on-hover detail. */
+/** 额度快到期时状态行里的快捷入口：把 Ultra 预算设到重置前 / Status-line shortcut shown when a quota window is about to reset. */
+export function QuotaShortcut(props: { expiring: ExpiringQuotaWindow; nowMs?: number; ultraOn: boolean; untilMs?: number | null; disabled: boolean; onUse: () => void }) {
+  const clock = () => formatQuotaResetClock(props.expiring.resetAtMs, props.nowMs);
+  return (
+    <span class="ultra-quota-shortcut">
+      <span class="ultra-quota-info" title={`${props.expiring.bucketLabel} · ${props.expiring.windowLabel} 剩余 ${props.expiring.remainingPercent}%，将于 ${clock()} 重置`}>
+        {props.expiring.bucketLabel} · {props.expiring.windowLabel}余 {props.expiring.remainingPercent}% · {clock()} 重置
+      </span>
+      <button
+        type="button"
+        class="ultra-until-btn"
+        aria-pressed={props.ultraOn && props.untilMs === props.expiring.resetAtMs}
+        disabled={props.disabled}
+        title={`开启 Ultra 并将预算设至 ${props.expiring.bucketLabel}（${props.expiring.windowLabel}）重置前`}
+        onClick={() => props.onUse()}
+      >
+        用到重置前
+      </button>
+    </span>
+  );
+}
+
+/** 状态行最左的上下文用量圆环，悬停/点按显示具体用量 / Context usage ring with an on-hover detail. */
 export function ContextRing(props: { usage?: ContextUsage | null }) {
   const info = () => contextRingInfo(props.usage);
   const R = 7;
@@ -171,6 +224,7 @@ export function ContextRing(props: { usage?: ContextUsage | null }) {
               <circle cx="9" cy="9" r={R} class="ctx-fill" stroke-dasharray={`${(C * i().percent!) / 100} ${C}`} transform="rotate(-90 9 9)" />
             </Show>
           </svg>
+          <Show when={i().percent !== null}><span class="ctx-pct">{Math.round(i().percent!)}%</span></Show>
         </span>
       )}
     </Show>
@@ -178,10 +232,13 @@ export function ContextRing(props: { usage?: ContextUsage | null }) {
 }
 
 /**
- * 输入框：Enter 发送（输入法组字中不发送）；上沿窄条放运行中发送方式和到期额度，左下附件与权限，右下 Ultra、模型·思考、上下文、停止与发送 /
- * Composer: a slim top strip for run delivery and expiring quota; the bar keeps attachments, policy, Ultra, model, context, stop and send.
+ * 输入框：Enter 发送（输入法组字中不发送）；上沿只可能有审批卡；底栏左侧附件、权限、运行中的排队 | 插话，
+ * 右侧 Ultra、模型·思考、停止与发送。上下文用量、额度和运行状态在输入框下面的状态行。/
+ * Composer: only an approval card may sit on top; the bar holds attachments, policy, queue|steer, Ultra, model, stop and send.
  */
 export function Composer(props: {
+  /** 贴在输入框上沿的审批卡 / Approval card docked on top. */
+  approval?: JSX.Element;
   attachments?: JSX.Element;
   attachButton?: JSX.Element;
   hasAttachments?: boolean;
@@ -208,7 +265,6 @@ export function Composer(props: {
     nowMs?: number;
     disabled: boolean;
     onToggle: () => void;
-    expiring?: (ExpiringQuotaWindow & { onUseUntilReset: () => void }) | null;
   };
   left?: JSX.Element;
   right?: JSX.Element;
@@ -241,33 +297,9 @@ export function Composer(props: {
   const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
   const sendLabel = () => props.sending ? "发送中" : props.retrySend ? "重试确认上一条" : "发送";
   const stopTitle = () => (props.stopUnsupported ? "当前服务不支持停止" : props.running ? "停止当前回合" : "当前没有运行中的回合");
-  const expiring = () => props.ultra?.expiring;
   return (
     <form ref={form} class="composer" onSubmit={props.onSubmit} onDragOver={e=>{if(e.dataTransfer?.types.includes("Files"))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer?.files.length){e.preventDefault();props.onFiles?.(Array.from(e.dataTransfer.files));}}}>
-      <Show when={props.running || expiring()}>
-        <div class="composer-strip">
-          <Show when={props.running}>
-            <div class="strip-delivery"><span class="strip-label" aria-hidden="true">运行中发送</span><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></div>
-          </Show>
-          <Show when={expiring()}>{(ex) => (
-            <div class="ultra-quota-shortcut">
-              <span class="ultra-quota-info" title={`${ex().bucketLabel} · ${ex().windowLabel} 剩余 ${ex().remainingPercent}%，将于 ${formatQuotaResetClock(ex().resetAtMs, props.ultra?.nowMs)} 重置`}>
-                {ex().bucketLabel} · {ex().windowLabel}余 {ex().remainingPercent}% · {formatQuotaResetClock(ex().resetAtMs, props.ultra?.nowMs)} 重置
-              </span>
-              <button
-                type="button"
-                class="ultra-until-btn"
-                aria-pressed={props.ultra?.enabled === true && props.ultra.untilMs === ex().resetAtMs}
-                disabled={props.ultra?.disabled}
-                title={`开启 Ultra 并将预算设至 ${ex().bucketLabel}（${ex().windowLabel}）重置前`}
-                onClick={() => ex().onUseUntilReset()}
-              >
-                用到重置前
-              </button>
-            </div>
-          )}</Show>
-        </div>
-      </Show>
+      {props.approval}
       {props.attachments}
       <textarea
         ref={area}
@@ -281,7 +313,10 @@ export function Composer(props: {
         onPaste={e=>{const files=Array.from(e.clipboardData?.files??[]);const plan=pasteHandling(files.length,e.clipboardData?.getData("text/plain")??"");if(plan.attach){if(!plan.keepDefault)e.preventDefault();props.onFiles?.(files);}}}
       />
       <div class="composer-bar">
-        <div class="bar-left">{props.attachButton}{props.left}</div>
+        <div class="bar-left">
+          {props.attachButton}{props.left}
+          <Show when={props.running}><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></Show>
+        </div>
         <div class="composer-actions">
           <Show when={props.ultra}>{(ultra) => (
             <div class="ultra-controls">

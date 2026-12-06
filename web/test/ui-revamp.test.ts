@@ -193,7 +193,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   assert.ok(settingsSrc.includes("实验功能"), "Settings.tsx should include 实验功能 group");
   assert.ok(settingsSrc.includes("常驻 AGY 交互进程"), "agy_resident description mismatch");
   assert.ok(settingsSrc.includes("本地 Gemini 原生网关"), "agy_gateway description mismatch");
-  assert.ok(settingsSrc.includes("默认开"), "soft_gate / enable_browser default-on note missing");
+  assert.doesNotMatch(settingsSrc.match(/const FLAG_DESC:[\s\S]*?\n};/)![0], /默认[开关]/, "feature descriptions must not claim default values");
   for (const f of FEATURE_FLAGS_META) {
     assert.ok((f.descZh && settingsSrc.includes("flag.descZh")) || settingsSrc.includes(`${f.key}:`), `Missing description for ${f.key}`);
   }
@@ -201,8 +201,10 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   assert.equal(contextSaver?.zh, "节省上下文");
   assert.equal(contextSaver?.en, "Context Saver");
   const stripThinking = FEATURE_FLAGS_META.find((flag) => flag.key === "enable_rationale");
-  assert.equal(stripThinking?.zh, "剥离过期思考");
+  assert.equal(stripThinking?.zh, "回合结束后清掉旧的思考内容");
   assert.equal(stripThinking?.en, "Strip Outdated Thinking");
+  assert.match(stripThinking?.descZh ?? "", /在后端支持时，不再把已结束的旧思考带入后续回合/);
+  assert.match(stripThinking?.descEn ?? "", /Omit sealed historical thinking from later turns on supported backends/);
   assert.match(stripThinking?.descZh ?? "", /理由始终选填/);
   assert.match(stripThinking?.descEn ?? "", /rationales are always optional/);
   assert.equal(normalizeFeatures({}).soft_gate, true);

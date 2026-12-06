@@ -11,35 +11,51 @@ const vite = await createServer({
   server: { middlewareMode: true }, appType: "custom",
 });
 after(() => vite.close());
-const { SubagentList } = await vite.ssrLoadModule("/src/SubagentPanel.tsx");
-const render = (board?: TeamBoard) => renderToString(() => SubagentList({
+const { SubagentList, TeamCards } = await vite.ssrLoadModule("/src/SubagentPanel.tsx");
+const { SidePanel } = await vite.ssrLoadModule("/src/SidePanel.tsx");
+const renderTeam = (board?: TeamBoard) => renderToString(() => TeamCards({ sessionId: "root", board }));
+const renderAgents = (board?: TeamBoard) => renderToString(() => SubagentList({
   sessionId: "root", items: [], board, loading: false, serverTotal: 0, now: 0,
   doneOpen: null, onDoneToggle() {}, onOpen() {}, memory: { sessionId: "root", scrollTop: 0 },
 }));
+const renderTabs = (teamCount: number) => renderToString(() => SidePanel({
+  tab: "agents", title: "", label: "右侧面板", docked: true, viewKey: "agents",
+  agentCount: 13, teamCount, ledgerCount: 81, approvals: 0, onApprovals() {}, onTab() {}, onBack() {}, onClose() {}, children: "",
+})).replace(/<!--.*?-->/gs, "");
 
-test("idle sidebar distinguishes a successful job from pending acceptance; renders evidence and open questions", () => {
-  const html = render({ cards: [{
+test("team tab distinguishes a successful job from pending acceptance; renders evidence and open questions", () => {
+  const board: TeamBoard = { cards: [{
     child: "reader", owner: "root", label: "接口审阅", task: "核对示例接口",
     job_state: "succeeded", card_state: "ready_to_verify",
     acceptance: { kind: "judgment", criterion: "能从示例重现返回结构" },
     artifacts: ["e7-cafebabe"], open_questions: [{ id: 3, asker: "reader", owner: "root", text: "采用哪种返回结构？" }],
   }, {
     child: "worker", owner: "root", label: "实现", task: "实现示例",
-    job_state: "succeeded", card_state: "accepted",
+    job_state: "succeeded", resident_phase: "released", card_state: "accepted",
     acceptance: { kind: "named_test", command: "node --test example.test.mjs", cwd: "demo" },
     artifacts: [], open_questions: [],
-  }] }).replace(/<!--.*?-->/gs, "");
-  for (const text of ["团队看板", "核对示例接口", "负责人：主会话 · 执行：接口审阅", "作业：完成", "验收状态：待验收",
-    "能从示例重现返回结构", "e7-cafebabe", "采用哪种返回结构？", "接口审阅 提问，主会话 决定", "验收状态：已验收",
+  }] };
+  const html = renderTeam(board).replace(/<!--.*?-->/gs, "");
+  for (const text of ["团队看板", "核对示例接口", "主会话 → 执行 接口审阅", "作业：完成", "驻留：未驻留", "驻留：已释放", "待验收",
+    "能从示例重现返回结构", "产物", "e7-cafebabe", "采用哪种返回结构？", "接口审阅 提问，主会话 决定", "已验收",
     "node --test example.test.mjs", "demo"]) assert.ok(html.includes(text), text);
-  assert.doesNotMatch(html, /当前会话暂无子代理记录|<button/);
+  assert.match(html, /class="team-tag card-ready_to_verify">\s*待验收/);
+  assert.match(html, /class="team-tag card-accepted">\s*<svg[^>]*>.*?<\/svg>\s*已验收/s);
+  assert.doesNotMatch(html, /这个会话还没有派过子代理。|<button/);
+  assert.doesNotMatch(renderAgents(board), /团队看板|核对示例接口/);
+  const tabs = renderTabs(board.cards.length);
+  assert.match(tabs, /data-panel-tab="agents"[^>]*aria-selected="true"[^>]*>子代理 <span class="panel-tab-count">13<\/span>/);
+  assert.match(tabs, /data-panel-tab="team"[^>]*aria-selected="false"[^>]*>团队 <span class="panel-tab-count">2<\/span>/);
+  assert.match(tabs, /data-panel-tab="ledger"[^>]*aria-selected="false"[^>]*>账本 <span class="panel-tab-count">81<\/span>/);
 });
 
-test("no team cards: ordinary sidebar and empty state remain unchanged", () => {
+test("no team cards: hide the team tab and show the agent-list empty state", () => {
   for (const board of [undefined, { cards: [] }]) {
-    const html = render(board);
+    const html = renderAgents(board);
     assert.doesNotMatch(html, /团队看板/);
-    assert.match(html, /当前会话暂无子代理记录/);
+    assert.match(html, /这个会话还没有派过子代理。/);
+    assert.doesNotMatch(renderTeam(board), /团队看板/);
+    assert.doesNotMatch(renderTabs(board?.cards.length ?? 0), /data-panel-tab="team"/);
   }
 });
 

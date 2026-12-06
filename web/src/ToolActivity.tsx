@@ -1,8 +1,9 @@
 import { isServer } from "solid-js/web";
 import { formatDurationMs, subagentEventState } from "./subagentCore.ts";
+import { AgentAvatar } from "./AgentAvatar.tsx";
 import {formatElapsed} from "./runStatusCore.ts";
 import {For,Show,createContext,createEffect,createMemo,createSignal,onCleanup,useContext} from "solid-js";
-import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
+import {formatToolDisplay,formatToolOutput,toolDisplayName,toolVerb} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
 import {ChatImageThumbs, chatImagePreviewOn} from "./ChatImagePreview.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
@@ -263,22 +264,24 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
     return typeof ms==="number"?formatDurationMs(ms):"";
   };
   const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":toolDisplayName(String(tool().name??"工具"));
+  // 行首只写动作，工具原名进悬停提示；没有任何说明时拿原名当对象 / The row leads with a verb; the raw tool name moves to the tooltip and stands in when there is nothing else to show.
+  const verb=()=>isPrefetch()?"预取":isSubagent()?"派发":toolVerb(String(tool().name??""));
   const detail=()=>{
     if(isPrefetch()) return {state:"", label:"", rest:prefetchSummary(tool())};
     const state=String(tool().state??"running");
     if(isSubagent()) return {state, label:stateLabel(state), rest:subagentSummary(tool())};
     return {state, label:tool().background===true&&isRunning()?"后台运行中":stateLabel(state),
-      rest:[isRunning()?firstLine(tool().command_summary):null,cleanRationale(tool().rationale)].filter(Boolean).join(" · ")};
+      rest:[isRunning()?firstLine(tool().command_summary):null,cleanRationale(tool().rationale)].filter(Boolean).join(" · ")||label()};
   };
   const summaryDetail=createMemo(detail);
   const stateChip=()=><Show when={summaryDetail().state}><span class={"st st-"+summaryDetail().state} classList={{"has-rest":!!summaryDetail().rest}}>{summaryDetail().label}</span></Show>;
   const fullRationale=()=>String(tool().rationale??"").trim().replace(RATIONALE_PREFIX, "");
   const showTime=()=>typeof tool().duration_ms==="number" || isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number");
-  const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:`${elapsed()} ms`;
+  const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:formatDurationMs(elapsed());
   const pass=()=>isPrefetch()&&final()?.action==="pass";
   return <div class={isSubagent()?"fold-wrap subagent-wrap":"fold-wrap"}>
     <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
-      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={agentName()&&isSubagent()}><span class="sa-name" title={agentName()}>{agentName()}</span></Show><Show when={isSubagent()&&agentLine()}><span class="sa-latest">{agentLine()}</span></Show><Show when={isSubagent()?agentTime():showTime()}><span class="t">{isSubagent()?agentTime():elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
+      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k" title={label()}>{verb()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={agentName()&&isSubagent()}><AgentAvatar name={agentName()} size={16}/><span class="sa-name" title={agentName()}>{agentName()}</span></Show><Show when={isSubagent()&&agentLine()}><span class="sa-latest">{agentLine()}</span></Show><Show when={isSubagent()?agentTime():showTime()}><span class="t">{isSubagent()?agentTime():elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
       <Show when={isServer||toggled()||isFoldOpen(foldId())}><Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&fullRationale()&&fullRationale()!==cleanRationale(tool().rationale)}><p>{fullRationale()}</p></Show>
       <Show when={openChild && childId()}>{id => <button type="button" class="btn-secondary" onClick={() => openChild?.(id())}>查看子会话</button>}</Show>

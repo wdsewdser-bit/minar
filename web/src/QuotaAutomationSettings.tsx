@@ -9,14 +9,25 @@ export interface QuotaAutomationConfig {
 
 export function createQuotaDraft(load: () => (() => Promise<QuotaAutomationConfig>) | undefined, save: () => ((config: QuotaAutomationConfig) => Promise<QuotaAutomationConfig>) | undefined) {
   const fromConfig = (value: QuotaAutomationConfig) => ({ enabled: value.enabled, threshold: String(value.threshold_percent) });
-  return createSettingsDraft({ key: 'quota_automation', label: '额度自动化', canSave: () => !!save(),
-    load: () => load()?.().then(fromConfig),
+  let baseline: ReturnType<typeof fromConfig> | undefined;
+  const remember = (config: QuotaAutomationConfig) => (baseline = fromConfig(config));
+  const state = createSettingsDraft({ key: 'quota_automation', label: '额度自动化', canSave: () => !!save(),
+    load: () => load()?.().then(remember),
     persist: async draft => {
       const percent = Number(draft.threshold);
       if (!Number.isInteger(percent) || percent < 1 || percent > 100) throw new Error("请输入 1–100 的整数百分比。");
-      return fromConfig(await save()!({ enabled: draft.enabled, threshold_percent: percent }));
+      return remember(await save()!({ enabled: draft.enabled, threshold_percent: percent }));
     },
   });
+  const dirtyLabels = () => {
+    const draft = state.draft();
+    if (!state.dirty() || !draft || !baseline) return [];
+    return [
+      ...(draft.enabled !== baseline.enabled ? ["开启额度自动化"] : []),
+      ...(draft.threshold !== baseline.threshold ? ["额度使用阈值（%）"] : []),
+    ];
+  };
+  return { ...state, dirtyLabels };
 }
 
 export function QuotaAutomationSettings(props: { state: ReturnType<typeof createQuotaDraft>; saving: boolean }) {
@@ -28,7 +39,7 @@ export function QuotaAutomationSettings(props: { state: ReturnType<typeof create
   return <section>
     <h3 class="group-h">额度收尾与自动唤醒</h3>
     <Show when={config()} fallback={<Show when={!error()}><p class="muted">正在读取服务端设置…</p></Show>}>
-      {draft => <div class="card">
+      {draft => <div class="settings-group">
         <div class="row">
           <div class="row-l"><div>开启额度自动化</div><div class="row-d">5 小时额度达到阈值时安排收尾，周额度达到阈值时请求交接；收尾或额度被拒后，在重置 90 秒后恢复。供应商故障暂停时不唤醒。</div></div>
           <Toggle label="开启额度自动化" checked={draft().enabled} disabled={disabled()} onChange={enabled => s.edit({ enabled })} />
