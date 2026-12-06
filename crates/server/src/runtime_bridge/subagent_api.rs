@@ -536,7 +536,7 @@ impl SessionToolRunner {
                 None => "For a judgment deliverable, read the actual artifact and cite its host-printed evidence handle in a team fact or final report.".into(),
             };
             let members = if team_lead {
-                "\nYou may dispatch fresh one_shot or resident members. Their reports arrive as direct task notifications; don't poll. Resume a resident by ID with the next task on the same route; board changes do not wake it. Finishing your card releases your residents."
+                "\nYou may dispatch fresh one_shot or resident members. Their reports arrive as direct task notifications; don't poll. Resume a resident by ID with the next task on the same route; board changes do not wake it. Your residents stay attached during verification and rework. They are released when your card is accepted or you are stopped."
             } else { "" };
             format!("{effective_brief}\n\n[Team card]\n{instructions}{members}")
         } else { effective_brief };

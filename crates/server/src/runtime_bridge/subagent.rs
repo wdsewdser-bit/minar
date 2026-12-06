@@ -310,6 +310,7 @@ struct ChildGuard {
     done: CancellationToken,
     approvals: Option<Arc<PermissionManager>>,
     keep_cache: bool,
+    resident: bool,
 }
 
 impl Drop for ChildGuard {
@@ -318,7 +319,9 @@ impl Drop for ChildGuard {
         if let Some(permissions) = &self.approvals { permissions.cancel_background_child(&self.id); }
         if let Some(n)=self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id){*n=n.saturating_sub(1);}
         self.registry.cache_keepalive.child_quota_notes.lock().expect("child quota notes").remove(&self.id);
-        let keep = self.keep_cache || self.registry.child_quota_held(&self.id);
+        // A standby resident keeps the persisted native ID, not an idle worker
+        // or scheduled cache traffic. The next real job reuses that thread.
+        let keep = !self.resident && (self.keep_cache || self.registry.child_quota_held(&self.id));
         if !keep || !self.registry.finish_child_cache(&self.id) {
             self.registry.clear_child_cache(&self.id);
             self.registry.agy_mcp().unregister_session(&self.id);
@@ -942,7 +945,7 @@ output,
         if resumed_kind == Some(TeamKind::Resident) {
             let child = &resumed_meta.as_ref().expect("resident resume").child_id;
             match self.store.read_with(|db| harness_store::team::resident_phase(db, child)) {
-                Ok(Some(phase)) if phase == "released" => return (subagent_error("This resident was released when its lead finished; dispatch a fresh resident"), SubagentRunMeta::default()),
+                Ok(Some(phase)) if phase == "released" => return (subagent_error("This resident was released when its lead was accepted or stopped; dispatch a fresh resident"), SubagentRunMeta::default()),
                 Ok(_) => {},
                 Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
             }
@@ -1232,6 +1235,7 @@ output,
                 live_guard = Some(ChildGuard {
                     parent_id: self.session_id.clone(), registry: registry.clone(), id: child_id.clone(),
                     cancel: child_cancel.clone(), done, approvals: approvals.clone(), keep_cache: background.is_none(),
+                    resident: team_kind.or(resumed_kind) == Some(TeamKind::Resident),
                 });
                 dispatched_child = Some(child_id.clone());
                 let legacy_events = resumed_meta.as_ref().map(|m| m.legacy_events.clone()).unwrap_or_default();
@@ -1740,12 +1744,12 @@ output,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(), hot_files: Vec::new(),
         };
-        let closing_lead = bg_job.filter(|job| {
-            (status == "succeeded" || explicitly_cancelled) &&
+        let stopped_lead = bg_job.filter(|job| {
+            explicitly_cancelled &&
                 self.store.read_with(|db| harness_store::team::kind_for_card(db, &job.child))
                     .ok().flatten() == Some(TeamKind::Lead)
         });
-        if let (Some(job), Some(guard)) = (closing_lead, &live_guard) {
+        if let (Some(job), Some(guard)) = (stopped_lead, &live_guard) {
             guard.registry.stop_residents(&self.store, &job.id).await;
         }
         let wake = bg_job.is_some_and(|job| {
@@ -1756,12 +1760,8 @@ output,
                 false
             })
         });
-        if let Some(job) = bg_job.filter(|_| wake) {
-            if let Some(guard) = &live_guard {
-                let kind = self.store.read_with(|db| harness_store::team::kind_for_card(db, &job.child)).ok().flatten();
-                if closing_lead.is_some() { guard.registry.release_resident_cache(&self.store, &job.id); }
-                if kind == Some(TeamKind::Resident) { self.resident_board_changed(); }
-            }
+        if wake && live_guard.as_ref().is_some_and(|guard| guard.resident) {
+            self.resident_board_changed();
         }
         if bg_job.is_none() || wake {
             append_observed_event(&self.dispatcher, &self.session_id, "tool.state", None, terminal_tool, None, finished_at);

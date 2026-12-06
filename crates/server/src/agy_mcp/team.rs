@@ -80,7 +80,7 @@ fn dispatch_schema(dispatch: &mut Value, schema: &str, lead: bool, active_card: 
     dispatch[schema]["properties"]["team_card"] = card_definition();
     dispatch[schema]["properties"]["kind"] = if lead {
         json!({"type":"string","enum":["one_shot","resident"],
-            "description":"Fresh team member kind. Defaults to one_shot. A resident stays attached to your card until it finishes; resume it with a new task, omitting route overrides."})
+            "description":"Fresh team member kind. Defaults to one_shot. A resident stays attached to your card until acceptance or stop; resume it with a new task, omitting route overrides."})
     } else {
         json!({"type":"string","enum":["lead","one_shot","review"],
             "description":"Optional fresh team card kind. Leads, not the main session, dispatch residents. Omit for resume."})

@@ -14,13 +14,10 @@ fn invalid(s: &str) -> StoreError {
 
 // A resident keeps the card and cursor, not the previous job's evidence.
 pub(crate) fn rebind(tx: &Transaction<'_>, job: &BackgroundSubagentJob) -> Result<(), StoreError> {
-    if resident_phase(tx, &job.child)?.as_deref() == Some("released") {
-        return Err(invalid("This resident was released when its lead finished; dispatch a fresh resident"));
-    }
-    // A failed/interrupted lead is not a completed card. A retry inherits
-    // residents from that attempt, but never from a completed/stopped lead.
+    // A new attempt on a lead card awaiting verification or rework inherits
+    // residents, even when the previous job succeeded.
     tx.execute("UPDATE team_card SET resident_owner_job=?3 WHERE kind='resident' AND resident_owner_job=(
-        SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead' AND state IN ('failed','uncertain'))",
+        SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead' AND state<>'cancelled' AND card_state<>'accepted')",
         (&job.child,&job.parent,&job.id))?;
     tx.execute("UPDATE team_card SET job_id=?2,accepted_read=NULL,check_number=0,check_exit=NULL,
         through_seq=CASE WHEN kind='one_shot' THEN max(through_seq,COALESCE((SELECT max(seq) FROM team_fact),0)) ELSE through_seq END

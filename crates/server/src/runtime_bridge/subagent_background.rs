@@ -124,18 +124,6 @@ impl ProviderRegistry {
         Self::stop_live_children(runs).await;
     }
 
-    pub(super) fn release_resident_cache(&self, store: &harness_store::Store, lead_job: &str) {
-        for child in Self::residents_of_job(store, lead_job) {
-            self.release_resident_child(&child);
-        }
-    }
-
-    fn release_resident_child(&self, child: &str) {
-        self.clear_child_cache(child);
-        self.agy_mcp().unregister_session(child);
-        if let Some(bridge) = self.claude_bridge() { bridge.close_session(child); }
-    }
-
     async fn stop_live_children(runs: Vec<LiveRun>) -> bool {
         for run in &runs { run.cancel.cancel(); }
         for run in &runs { run.done.cancelled().await; }
@@ -190,19 +178,18 @@ impl RuntimeService {
             Ok(harness_store::team::kind_for_card(db, child)? == Some(harness_store::team::TeamKind::Lead)
                 && harness_store::team::owner_for_card(db, child)?.as_deref() == Some(parent))
         })?;
-        // A lead can be explicitly stopped after an interrupted attempt, even
-        // when its actor is gone and its residents are only on standby.
+        // Stop also closes residents of a submitted lead whose actor already
+        // exited. These standby residents have no process or keeper to stop.
         let detached = if is_owned_lead {
             let child = child.to_owned();
             let parent = parent.to_owned();
             self.store.write_with(move |tx,_| {
-                let mut q = tx.prepare("UPDATE team_card SET resident_owner_job=NULL WHERE resident_owner_job=(
-                    SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead' AND state IN ('failed','uncertain'))
-                    RETURNING child")?;
-                let ids = q.query_map((&child, &parent), |r| r.get::<_, String>(0))?;
-                Ok(ids.collect::<std::result::Result<Vec<_>,_>>()?)
+                Ok(tx.execute("UPDATE team_card SET resident_owner_job=NULL WHERE resident_owner_job=(
+                    SELECT job_id FROM team_cards WHERE child=?1 AND owner=?2 AND kind='lead'
+                      AND state IN ('succeeded','failed','uncertain') AND card_state<>'accepted')",
+                    (&child, &parent))? > 0)
             })?
-        } else { Vec::new() };
+        } else { false };
         let runs = self.registry.subagent_runs.lock().expect("subagent runs");
         let mut requested = runs.get(child).is_some_and(|run| {
             if run.parent != parent { return false; }
@@ -215,12 +202,8 @@ impl RuntimeService {
                 requested = true;
             }
         }
-        // Running children close their handles in the existing guard. Close
-        // retained caches here only for detached residents that were idle.
-        let idle = detached.iter().filter(|id| !runs.contains_key(*id)).cloned().collect::<Vec<_>>();
         drop(runs);
-        for id in idle { self.registry.release_resident_child(&id); }
-        if !detached.is_empty() {
+        if detached {
             append_observed_event(&self.dispatcher, parent, "team.changed", None, json!({}), None, auth::now_ms());
             requested = true;
         }

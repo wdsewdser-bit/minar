@@ -192,6 +192,12 @@ impl BackgroundSubagentJob {
     }
 
     pub fn insert_with_kind(&self, tx: &Transaction<'_>, now: i64, kind: crate::team::TeamKind) -> std::result::Result<u64, StoreError> {
+        // Check before inserting a running member job: that row itself would
+        // make the owner look like it has unprocessed work and mask acceptance.
+        if self.team.is_none() && crate::team::resident_phase(tx, &self.child)?.as_deref() == Some("released") {
+            return Err(StoreError::InvalidArgument(
+                "This resident was released when its lead was accepted or stopped; dispatch a fresh resident".into()));
+        }
         let seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&self.parent], |r| r.get(0))?;
         // The turn is authoritative even if its metering row has not been projected yet.
         let spec = json!({"child_id":self.child,"call_id":self.call,"dispatch_seq":seq,"origin_run_id":self.origin_run});

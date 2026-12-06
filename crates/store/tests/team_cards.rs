@@ -601,7 +601,15 @@ fn resident_queues_standby_contract_updates_and_releases_per_lead_attempt() {
         next.parent="lead".into();
         next.team=None;
         next.insert(tx,4)?;
+        tx.execute("UPDATE job SET state='succeeded' WHERE id IN ('once-resume','job-ui')",[])?;
+        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+            VALUES ('lead-read','lead',1,'tool.state',1,0,'{\"name\":\"read\",\"state\":\"completed\",\"output\":\"lead deliverable\"}')",[])?;
+        assert!(team::register_read(tx,"lead",&lead_for_release.id,1)?);
         tx.execute("UPDATE job SET state='succeeded' WHERE id=?1",[&lead_for_release.id])?;
+        assert_eq!(team::resident_phase(tx,"shell")?.as_deref(),Some("standby"));
+        let accepted=team::accept(tx,"owner","lead",&team::evidence_handle("lead",1))?;
+        assert_eq!(accepted["accepted"],true);
+        assert_eq!(team::resident_phase(tx,"shell")?.as_deref(),Some("released"));
         let mut reopened = lead_for_release;
         reopened.id="lead-reopened".into();
         reopened.team=None;

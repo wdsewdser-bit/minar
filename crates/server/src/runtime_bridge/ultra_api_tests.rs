@@ -264,7 +264,7 @@ async fn ultra_claude_mcp_lead_dispatches_readonly_member_on_its_own_turn() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ultra_claude_resident_resume_reuses_persisted_native_session() {
+async fn ultra_claude_lead_needs_work_resumes_same_resident_native_session() {
     exercise_ultra_claude_member(true).await;
 }
 
@@ -277,7 +277,6 @@ import { pathToFileURL } from 'node:url';
 const emit = (x) => console.log(JSON.stringify(x));
 const resident = RESIDENT_TEST_MODE;
 let initializedNative = null;
-let memberId;
 
 readline.createInterface({input:process.stdin}).on('line', async line => {
   const r=JSON.parse(line), p=r.params??{};
@@ -303,22 +302,31 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     return response.json();
   };
   const prompt=JSON.stringify(p.prompt);
-  if(p.model==='synthetic-root' && !prompt.includes('<task-notification>')){
-    stage='root dispatches lead';
-    const reply=await post('subagent',{task:'Synthetic lead objective',kind:'lead',context:'fresh',allow_write:false});
-    if(!reply.ok)throw Error(reply.output);
-    text='root admitted lead';
+  if(p.model==='synthetic-root'){
+    const rework=prompt.match(/REWORK:([a-zA-Z0-9_-]+)/);
+    if (prompt.includes('<task-notification>')) {
+      text='root received lead report';
+    } else if (resident && rework) {
+      stage='root asks lead for rework';
+      const reply=await post('subagent',{task:'LEAD_REWORK',resume:rework[1]});
+      if(!reply.ok)throw Error(reply.output);
+      text='root resumed lead';
+    } else {
+      stage='root dispatches lead';
+      const acceptance=resident ? {team_card:{acceptance:{kind:'named_test',command:'echo synthetic-check',cwd:'.'}}} : {};
+      const reply=await post('subagent',{task:'Synthetic lead objective',kind:'lead',context:'fresh',allow_write:resident,...acceptance});
+      if(!reply.ok)throw Error(reply.output);
+      text='root admitted lead';
+    }
   } else if(p.model==='synthetic-lead' && prompt.includes('<task-notification>')) {
     stage='lead reads result';
-    if (resident && prompt.includes('member completed') && !prompt.includes('resumed same native')) {
-      if (!memberId) throw Error('lost member identity');
-      const resumed=await post('subagent',{task:'RESIDENT_FOLLOW_UP',resume:memberId});
-      if(!resumed.ok)throw Error(resumed.output);
-      text='lead resumed resident';
-    } else {
-      if(!prompt.includes(resident ? 'resumed same native' : 'member completed'))throw Error('missing member result in lead wake');
-      text='lead consumed member report';
-    }
+    if(!prompt.includes('member completed') && !prompt.includes('resumed same native')) throw Error('missing member result in lead wake');
+    text='lead consumed member report';
+  } else if(p.model==='synthetic-lead' && resident && prompt.includes('LEAD_REWORK')){
+    stage='lead resumes previously submitted resident';
+    const resumed=await post('subagent',{task:'RESIDENT_FOLLOW_UP',resume:'synthetic-helper'});
+    if(!resumed.ok)throw Error(resumed.output);
+    text='lead resumed resident';
   } else if(p.model==='synthetic-lead'){
     if(env.HARNESS_DISABLE_SUBAGENT!=='false'||!p.team_updates_endpoint)throw Error('lead lost MCP capability');
     stage='lead reads pinned catalog';
@@ -334,9 +342,8 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     const forbidden=await post('subagent',{task:'Invalid nested leader',kind:'lead',context:'fresh'});
     if(forbidden.ok)throw Error('lead granted another lead');
     stage='lead dispatches member';
-    const reply=await post('subagent',{task:'Synthetic member objective',kind:resident?'resident':'one_shot',context:'fresh',tier:'xhigh'});
+    const reply=await post('subagent',{task:'Synthetic member objective',name:'synthetic-helper',kind:resident?'resident':'one_shot',context:'fresh',tier:'xhigh',allow_write:false});
     if(!reply.ok)throw Error(reply.output);
-    memberId = reply.output.match(/\[subagent_id: ([^\]]+)\]/)?.[1];
     text='lead admitted member';
   } else if (p.model==='synthetic-member') {
     if(env.HARNESS_DISABLE_SUBAGENT!=='true'||env.HARNESS_READONLY!=='true')throw Error('unexpected member environment');
@@ -402,8 +409,30 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
         }
     }).await.expect("Claude lead received the same member completion through its bridge");
     if resident {
-        assert!(f.events(&member,"message.finalized").iter().any(|e| e["text"]=="resumed same native"));
-        assert_eq!(super::checkpoints::load_backend_resume(&f.service.store,"claude-bridge",&member).as_deref(),Some("synthetic-member"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("first lead job completed before rework");
+        let (job_state, card_state, phase) = f.service.store.read_with(|db| {
+            let (job,card): (String,String)=db.query_row(
+                "SELECT state,card_state FROM team_cards WHERE child=?1",[&lead],|r| Ok((r.get(0)?,r.get(1)?)))?;
+            Ok((job,card,harness_store::team::resident_phase(db,&member)?))
+        }).unwrap();
+        assert_eq!(job_state,"succeeded");
+        assert_eq!(card_state,"needs_work","the lead returned without passing its frozen check");
+        assert_eq!(phase.as_deref(),Some("standby"));
+        assert!(bridge.claude_session_id(&member).is_none(),"standby does not keep a bridge worker");
+        let native = super::checkpoints::load_backend_resume(&f.service.store,"claude-bridge",&member);
+        assert_eq!(native.as_deref(),Some("synthetic-member"));
+        f.service.turn_send(&f.admin, command("rework-sdk-ultra",json!({"session_id":sid,"skip_prefetch":true,
+            "content":[{"type":"text","text":format!("REWORK:{lead}")}]}))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !f.events(&member,"message.finalized").iter().any(|e| e["text"]=="resumed same native") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("second lead job resumed the original resident native thread");
+        assert_eq!(super::checkpoints::load_backend_resume(&f.service.store,"claude-bridge",&member),native);
         assert_eq!(f.events(&lead,"subagent.started").iter().filter(|e| e["child_id"]==member).count(),2);
     }
     bridge.shutdown(Duration::from_secs(2)).await;
@@ -551,10 +580,10 @@ async fn ultra_api_resident_first_resume_request_keeps_transcript_and_delivers_s
     assert_eq!(first_count(),1,"board changes do not dispatch another request");
     follow_up.notify_one();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while phase().as_deref()!=Some("released") {
+        while f.service.registry.subagent_runs.lock().unwrap().contains_key(&lead) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("lead completion releases the resident");
+    }).await.expect("lead finished its second member report");
     let requests = p.take_requests();
     let own = requests.iter().filter(|r| r.session_id.as_str()==child).collect::<Vec<_>>();
     assert_eq!(own.len(),2);
@@ -571,8 +600,10 @@ async fn ultra_api_resident_first_resume_request_keeps_transcript_and_delivers_s
     assert_eq!(team_note_count(own[1],"types.ts"),1);
     let board=f.service.session_subagents(json!({"session_id":sid,"include_team_board":true})).unwrap();
     let card=board["team_board"]["cards"].as_array().unwrap().iter().find(|card| card["child"]==child).unwrap();
-    assert_eq!(card["resident_phase"],"released");
+    assert_eq!(card["resident_phase"],"standby");
     assert_eq!(card["card_state"],"ready_to_verify","finishing is not acceptance");
+    assert_eq!(f.service.session_stop_subagent(json!({"session_id":sid,"subagent_id":lead})).unwrap()["status"],"requested");
+    assert_eq!(phase().as_deref(),Some("released"));
 }
 
 #[harness_fixture_test::test]
