@@ -104,7 +104,7 @@ test('locked SDK sends the Ultra fact in the next request body', {
       sdkQuery: options => { queries++; return query(options); },
       selfCheckFn: async () => ({ preferred_transport: 'sdk' }), emitEvent: event => frames.push(event) });
     await session.initialize();
-    const turn = await session.sendTurn({ prompt: 'Use the supplied probe then finish.', model: 'claude-haiku-4-5-20251001',
+    const turn = await session.sendTurn({ prompt: 'Use the supplied probe then finish.', model: 'claude-haiku-5-5',
       poll_quota: false, mcp_servers: { harness: mcp }, team_updates_endpoint: `${origin}/team` });
     const summary = await turn.completion;
     assert.deepEqual(failures, []);
@@ -116,10 +116,15 @@ test('locked SDK sends the Ultra fact in the next request body', {
     assert.equal(JSON.stringify(requests[0]).includes(marker), false);
     assert.deepEqual(requests[1].system, requests[0].system);
     assert.deepEqual(requests[1].tools, requests[0].tools);
-    const last = requests[1].messages.at(-1);
-    assert.equal(last.role, 'user');
-    assert.ok(last.content.some(b => b.type === 'tool_result' && b.tool_use_id === toolId));
-    assert.equal(JSON.stringify(last.content).split(marker).length - 1, 1);
+    const messages = requests[1].messages;
+    const toolResultIndex = messages.findIndex(m => m.role === 'user' && Array.isArray(m.content)
+      && m.content.some(b => b.type === 'tool_result' && b.tool_use_id === toolId));
+    assert.ok(toolResultIndex >= 0, 'The second request must contain the original tool result');
+    // Claude 5.5 places PostToolBatch additionalContext after the tool-result message.
+    assert.equal(JSON.stringify(messages.slice(toolResultIndex + 1)).split(marker).length - 1, 1,
+      'The marker must occur once in the messages after the tool result');
+    assert.equal(JSON.stringify(messages).split(marker).length - 1, 1,
+      'The marker must not also occur elsewhere in the request messages');
     const nativeFrames = frames.map(f => f.event === 'stream_message' && f.data).filter(m =>
       m && m.type === 'stream_event' && m.event?.type === 'message_start' && /^msg_minar_[12]$/.test(m.event.message?.id));
     assert.deepEqual(nativeFrames.map(x => x.event.message.id), ['msg_minar_1', 'msg_minar_2']);
