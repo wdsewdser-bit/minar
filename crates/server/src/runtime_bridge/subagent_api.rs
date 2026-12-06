@@ -76,6 +76,7 @@ impl ChildSettings {
 #[derive(Default)]
 pub(in crate::runtime_bridge) struct Execution {
     pub native_team: bool,
+    pub team_lead: bool,
     pub activity: ToolActivity,
     pub claude: Option<ClaudeChild>,
     partial: Mutex<SubagentPartialState>,
@@ -212,6 +213,7 @@ pub(super) struct Dispatch<'a> {
     pub context: &'a str,
     pub context_fallback_reason: Option<&'a str>,
     pub is_resume: bool,
+    pub team_kind: Option<TeamKind>,
     pub insert_row: bool,
     pub legacy_events: Vec<(String, String, i64)>,
 }
@@ -304,7 +306,7 @@ impl SessionToolRunner {
                     call_id: dispatch.call_id.as_str(), trigger: dispatch.trigger, trigger_reason: dispatch.trigger_reason,
                     brief: dispatch.task, readonly: dispatch.readonly, automatic: dispatch.automatic,
                     name_base: dispatch.name_base, task_summary: dispatch.task_summary,
-                }, job,
+                }, job, dispatch.team_kind,
             )
         } else {
             sessions::touch_resumed_child_session(
@@ -323,6 +325,9 @@ impl SessionToolRunner {
             harness_store::team::team_for_child(db, child_id)
         }).ok().flatten().is_some());
         let team = team_job.is_some();
+        // A closed lead can still read its members' reports on an explicit resume. Only its
+        // currently bound team job can admit another member; see dispatch_subagent.
+        let team_lead = dispatch.team_kind == Some(TeamKind::Lead);
         let info = json!({
             "call_id": dispatch.call_id, "child_id": child_id, "child_session": true,
             "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
@@ -398,6 +403,12 @@ impl SessionToolRunner {
             model_id: dispatch.model_id.clone(),
             default_thinking: dispatch.thinking,
         };
+        let mut tools = settings.schema_with_mcp(&features, &self.mcp_tools_schema());
+        if team_lead {
+            let mut dispatch_tool = harness_types::features::subagent_tool_schema();
+            harness_types::features::apply_rationale_schema(&mut dispatch_tool);
+            tools["tools"].as_array_mut().expect("child tool schema").push(dispatch_tool);
+        }
         let mut cfg = SessionActorConfig::new(
             SessionId::new(child_id),
             features.clone(),
@@ -423,13 +434,14 @@ impl SessionToolRunner {
         .with_in_turn_rollovers(
             settings.max_rollovers,
             dispatch.fork_prefix.take(),
-            settings.schema_with_mcp(&features, &self.mcp_tools_schema()),
+            tools,
         );
         if let Some(ctx) = reconstructed {
             cfg = cfg.with_reconstructed_context(ctx);
         }
         let execution = Arc::new(Execution {
             native_team: team && !is_claude,
+            team_lead,
             claude: is_claude.then(|| ClaudeChild {
                 team,
                 max_rollovers,
@@ -451,6 +463,7 @@ impl SessionToolRunner {
             dispatch.approvals.take().unwrap_or_else(|| Arc::clone(&self.permissions)),
         );
         settings.apply_runner(&mut runner, self.session_id.clone());
+        if team_lead { runner.subagent_registry = Some(Arc::downgrade(registry)); }
         if !settings.readonly {
             if let Some(host) = &self.mcp_host {
                 runner.attach_mcp_host(Arc::clone(host));
@@ -477,7 +490,7 @@ impl SessionToolRunner {
             mcp.register_session(child_id, self.workspace_root.clone(), runner);
             mcp.attach_actor(child_id, &handle);
             mcp.set_browser_enabled(child_id, features.enable_browser);
-            mcp.set_disable_subagent(child_id, true);
+            mcp.set_disable_subagent(child_id, !team_lead);
             mcp.set_is_subagent(child_id, true);
             mcp.set_team_job(child_id, team_job.clone());
             mcp.set_tool_activity(child_id, execution.activity.clone());
@@ -499,7 +512,10 @@ impl SessionToolRunner {
                 ),
                 None => "For a judgment deliverable, read the actual artifact and cite its host-printed evidence handle in a team fact or final report.".into(),
             };
-            format!("{effective_brief}\n\n[Team card]\n{instructions}")
+            let members = if team_lead {
+                "\nYou may dispatch fresh one_shot or resident members. Their completion does not wake this lead. Use subagent(action:list) to read their results when needed."
+            } else { "" };
+            format!("{effective_brief}\n\n[Team card]\n{instructions}{members}")
         } else { effective_brief };
         let mut request = TurnRequest::new(if is_claude && dispatch.is_resume {
             effective_brief

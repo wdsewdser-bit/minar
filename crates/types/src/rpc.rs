@@ -11,7 +11,7 @@ use crate::ids::{
     OperationId, PermissionId, PolicyId, ProviderId, QuotaBucketId, ServerInstanceId, SessionId,
     WorkspaceId,
 };
-use crate::tiers::{OverrideDuration, ThinkingLevel, Tier, TierBindingTarget};
+use crate::tiers::{OverrideDuration, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers};
 
 /// WebSocket 子协议名 / WebSocket subprotocol name.
 pub const RPC_SUBPROTOCOL: &str = "harness.rpc.v1";
@@ -348,7 +348,10 @@ pub struct SessionCreateParams {
     pub workspace_id: WorkspaceId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    pub baseline_tier: Tier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_tier: Option<Tier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,6 +451,8 @@ pub struct FeaturesGetResult {
     pub features: HarnessFeatures,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_preset: Option<FeaturePreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra_default_tiers: Option<UltraDefaultTiers>,
 }
 
 /// features.set 参数 / Parameters for features.set.
@@ -461,6 +466,8 @@ pub struct FeaturesSetParams {
     pub preset: Option<FeaturePreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<HarnessFeaturesPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultra_default_tiers: Option<UltraDefaultTiers>,
 }
 
 /// features.set 返回 / Result for features.set.

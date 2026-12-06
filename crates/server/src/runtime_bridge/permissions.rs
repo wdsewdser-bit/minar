@@ -32,7 +32,7 @@ impl PermissionManager {
     pub(super) fn for_background_child(&self, parent: &str, child: &str) -> Self {
         Self {
             dispatcher: self.dispatcher.clone(), entries: self.entries.clone(), always_rules: self.always_rules.clone(),
-            clock: self.clock.clone(), background_child: Some((parent.to_owned(), child.to_owned())),
+            clock: self.clock.clone(), background_child: Some((self.approval_session(parent).to_owned(), child.to_owned())),
         }
     }
 

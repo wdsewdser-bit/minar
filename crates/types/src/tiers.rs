@@ -18,6 +18,29 @@ pub enum Tier {
     XHigh,
 }
 
+/// Machine defaults for new Ultra participants. A running or resumed card never consults these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UltraDefaultTiers {
+    pub main: Tier,
+    pub lead: Tier,
+    pub one_shot: Tier,
+    pub resident: Tier,
+    pub review: Tier,
+}
+
+impl Default for UltraDefaultTiers {
+    fn default() -> Self {
+        Self {
+            main: Tier::High,
+            lead: Tier::Med,
+            one_shot: Tier::Low,
+            resident: Tier::Med,
+            review: Tier::High,
+        }
+    }
+}
+
 /// 模型思考强度档位 / Model reasoning / thinking intensity level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -25,9 +25,22 @@ pub fn owner_for_card(conn: &Connection, child:&str) -> Result<Option<String>, S
     Ok(conn.query_row("SELECT owner FROM team_cards WHERE child=?1",[child],|r|r.get(0)).optional()?)
 }
 
-pub fn resolve_card(conn:&Connection, team:&str, selector:&str) -> Result<Option<String>, StoreError> {
-    Ok(conn.query_row("SELECT child FROM team_cards WHERE team=?1 AND (child=?2 OR label=?2 COLLATE NOCASE)
-        ORDER BY (child=?2) DESC LIMIT 1",(team,selector),|r|r.get(0)).optional()?)
+pub fn resolve_card(conn:&Connection, team:&str, selector:&str, actor:&str) -> Result<Option<String>, StoreError> {
+    // Display names are unique only under a parent. Resolve in the caller's own team scope;
+    // an explicit session id still names any card on the board unambiguously.
+    let mut stmt = conn.prepare("SELECT child, CASE WHEN child=?2 THEN 0 WHEN owner=?3 THEN 1
+            WHEN owner=(SELECT owner FROM team_cards WHERE child=?3) THEN 2 ELSE 3 END AS priority
+        FROM team_cards WHERE team=?1 AND (child=?2 OR label=?2 COLLATE NOCASE) ORDER BY priority LIMIT 2")?;
+    let mut rows = stmt.query((team,selector,actor))?;
+    let Some(first) = rows.next()? else {return Ok(None)};
+    let id:String=first.get(0)?;
+    let priority:i32=first.get(1)?;
+    if let Some(second)=rows.next()? {
+        if second.get::<_,i32>(1)?==priority {
+            return Err(invalid("Several cards have that name; use the child id from team.read"));
+        }
+    }
+    Ok(Some(id))
 }
 
 pub fn resolve_owner_card(conn:&Connection,owner:&str,selector:&str)->Result<Option<String>,StoreError> {
@@ -40,7 +53,7 @@ pub fn resolve_for_actor(conn:&Connection,actor:&str,root:bool,selector:Option<&
         resolve_owner_card(conn,actor,selector.ok_or_else(||invalid("Choose a card name from team.read"))?)?
     } else {
         let board=team_for_child(conn,actor)?.ok_or_else(||invalid("No active team card"))?;
-        match selector { None=>Some(actor.to_owned()),Some(name)=>resolve_card(conn,&board,name)? }
+        match selector { None=>Some(actor.to_owned()),Some(name)=>resolve_card(conn,&board,name,actor)? }
     }.ok_or_else(||invalid("Choose a card name from team.read"))
 }
 

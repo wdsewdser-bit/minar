@@ -357,6 +357,13 @@ impl SessionToolRunner {
             } else { jobs::failure("Team tools require an Ultra root or a child with a team card") };
             return Box::pin(async move { result });
         }
+        if name == "subagent" {
+            if self.is_subagent && !self.api_child.as_ref().is_some_and(|child| child.team_lead) {
+                return Box::pin(async { jobs::failure("Only an active Ultra lead can dispatch from a child session") });
+            }
+            let execution = self.execute(call_id, name, input, cancel);
+            return Box::pin(SUBAGENT_ORIGIN.scope(run.clone(), execution));
+        }
         if let Some(child) = self.api_child.clone() {
             let allowed = !matches!(name.as_str(), "subagent" | "effort")
                 && (is_supported_gateway_tool(&name)
@@ -386,10 +393,6 @@ impl SessionToolRunner {
                 }
                 result
             });
-        }
-        if name == "subagent" {
-            let execution = self.execute(call_id, name, input, cancel);
-            return Box::pin(SUBAGENT_ORIGIN.scope(run.clone(), execution));
         }
         if name == "job" && self.bridge_job_registry().is_some() {
             // Same as the checked path, but a wait can see this turn's steer.
@@ -488,7 +491,7 @@ impl SessionToolRunner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
-            if self_subagent.is_subagent && name == "subagent" {
+            if self_subagent.is_subagent && name == "subagent" && !self_subagent.api_child.as_ref().is_some_and(|child| child.team_lead) {
                 return ToolExecResult {
                     images: Vec::new(),
                     output: format!("subagent tool '{name}' suppressed"),
@@ -587,7 +590,7 @@ impl SessionToolRunner {
                 if features.soft_gate && input["action"] != "list" {
                     self_subagent.behavior_gate_record_subagent_adoption();
                 }
-                return self_subagent.dispatch_subagent(call_id, input, cancel, SUBAGENT_ORIGIN.try_with(Clone::clone).ok()).await;
+                return Box::pin(self_subagent.dispatch_subagent(call_id, input, cancel, SUBAGENT_ORIGIN.try_with(Clone::clone).ok())).await;
             }
 
             if matches!(name.as_str(), "session_logs" | "h.session_logs") {

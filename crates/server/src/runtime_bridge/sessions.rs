@@ -190,25 +190,41 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .unwrap_or("New Session")
             .to_owned();
+        let ultra_until_ms = match params.get("ultra_until_ms") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_i64().filter(|&n| n > 0).ok_or_else(Error::invalid)?),
+        };
+        let ultra = params
+            .get("ultra")
+            .map(|v| v.as_bool().ok_or_else(Error::invalid))
+            .transpose()?
+            .unwrap_or(ultra_until_ms.is_some());
+        if !ultra && ultra_until_ms.is_some() {
+            return Err(Error::invalid());
+        }
         let inherited_selection = params
             .get("auto_tier_selection")
             .cloned()
             .map(serde_json::from_value::<harness_types::auto_tier::AutoSelection>)
             .transpose()?
             .or_else(|| {
-                if params["inherit_auto_selection"].as_bool() == Some(true)
+                // Ordinary sessions inherit the last choice; a new Ultra root uses its own default.
+                if !ultra && (params["inherit_auto_selection"].as_bool() == Some(true)
                     || ["baseline_tier", "thinking", "explicit_model"]
                         .iter()
-                        .all(|k| params.get(*k).is_none())
+                        .all(|k| params.get(*k).is_none()))
                 {
                     auto_selection::last(&self.store)
                 } else {
                     None
                 }
             });
+        let use_ultra_default = ultra && inherited_selection.is_none() && params["baseline_tier"].is_null();
         if let Some(s) = &inherited_selection {
             params["baseline_tier"] = json!(s.baseline_tier);
             params["thinking"] = json!(s.baseline_effort);
+        } else if use_ultra_default {
+            params["baseline_tier"] = json!(session_settings::ultra_default_tiers(&self.store)?.main);
         }
         let baseline_tier_str = params
             .get("baseline_tier")
@@ -242,18 +258,6 @@ impl RuntimeService {
         router
             .update_baseline(selector.clone())
             .map_err(|_| Error::invalid())?;
-        let ultra_until_ms = match params.get("ultra_until_ms") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(v.as_i64().filter(|&n| n > 0).ok_or_else(Error::invalid)?),
-        };
-        let ultra = params
-            .get("ultra")
-            .map(|v| v.as_bool().ok_or_else(Error::invalid))
-            .transpose()?
-            .unwrap_or(ultra_until_ms.is_some());
-        if !ultra && ultra_until_ms.is_some() {
-            return Err(Error::invalid());
-        }
         let mut settings = serde_json::to_value(&selector)?;
         settings["ultra"] = json!(ultra);
         settings["ultra_until_ms"] = json!(ultra_until_ms);
@@ -334,7 +338,10 @@ impl RuntimeService {
                         ),
                     )?;
                     tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("auto_selection:{sid}"),&selection_json))?;
-                    tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
+                    // An implicit Ultra role default is not a new ordinary-session preference.
+                    if !use_ultra_default {
+                        tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
+                    }
                     tx.execute(
                         "INSERT INTO event (
                             event_id, stream_id, seq, type, event_version, at_ms, payload_json
@@ -1173,6 +1180,7 @@ fn insert_child_session(
     meta: ChildSessionMeta<'_>,
     api_child: Option<subagent::api::ChildSettings>,
     background: Option<subagent_background::Job>,
+    team_kind: Option<harness_store::team::TeamKind>,
 ) -> Result<(Option<u64>, String)> {
     let name_base = meta.name_base.to_owned();
     let brief_excerpt: String = meta.brief.chars().take(2000).collect();
@@ -1217,12 +1225,14 @@ fn insert_child_session(
         let inserted = tx.execute("INSERT INTO session (id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,
                 features_json,policy_json,settings_json,current_thinking, state,created_at_ms,updated_at_ms,parent_session_id)
             SELECT ?1,workspace_id,'子代理',?2,?2,?3,?4,?5,policy_json,?6,?7,'idle',?8,?8,id
-            FROM session WHERE id=?9 AND state<>'deleted' AND parent_session_id IS NULL",
-            (&sid,tier_to_str(tier),&provider,&model,&features,&settings,thinking_to_str(thinking),now,&parent))?;
+            FROM session WHERE id=?9 AND state<>'deleted' AND (parent_session_id IS NULL OR
+                (?10 AND EXISTS(SELECT 1 FROM team_cards WHERE child=?9 AND kind='lead' AND state='running')))",
+            (&sid,tier_to_str(tier),&provider,&model,&features,&settings,thinking_to_str(thinking),now,&parent,
+             matches!(team_kind,Some(harness_store::team::TeamKind::OneShot | harness_store::team::TeamKind::Resident))))?;
         if inserted == 0 { return Err(harness_store::StoreError::NotFound { entity: "parent session", id: parent }); }
         tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
             VALUES (?1,?2,1,'session.created',1,?3,?4)", (&event,&sid,now,&created))?;
-        Ok((background.as_ref().map(|job| job.insert(tx, now)).transpose()?, name))
+        Ok((background.as_ref().map(|job| job.insert_with_kind(tx, now, team_kind.unwrap_or_default())).transpose()?, name))
     }).map_err(Error::from))
 }
 
@@ -1230,9 +1240,9 @@ fn insert_child_session(
 pub(super) fn insert_api_child_session(
     dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
-    meta: ChildSessionMeta<'_>, background: Option<subagent_background::Job>,
+    meta: ChildSessionMeta<'_>, background: Option<subagent_background::Job>, team_kind: Option<harness_store::team::TeamKind>,
 ) -> Result<(Option<u64>, String)> {
-    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, Some(child), background)
+    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, Some(child), background, team_kind)
 }
 
 
@@ -1269,10 +1279,15 @@ pub(in crate::runtime_bridge) fn lookup_resumable_child(
                 (&selector, &pid), |r| r.get::<_, String>(0),
             )?;
             let mut q = c.prepare(
-                "SELECT parent_session_id, active_tier, backend_id, model_id, current_thinking, settings_json
-                 FROM session WHERE id=?1 AND state<>'deleted'",
+                "WITH previous AS (SELECT j.spec_json AS route FROM job j
+                     WHERE j.session_id=?2 AND j.kind='subagent' AND json_extract(j.spec_json,'$.child_id')=?1
+                       AND EXISTS (SELECT 1 FROM team_card WHERE child=?1) ORDER BY j.rowid DESC LIMIT 1)
+                 SELECT parent_session_id,COALESCE(json_extract(route,'$.tier'),json_extract(settings_json,'$.tier'),active_tier),
+                     COALESCE(json_extract(route,'$.provider_id'),backend_id),COALESCE(json_extract(route,'$.model_id'),model_id),
+                     COALESCE(json_extract(route,'$.thinking'),current_thinking),settings_json
+                 FROM session LEFT JOIN previous ON TRUE WHERE id=?1 AND state<>'deleted'",
             )?;
-            let mut rows = q.query([&sid])?;
+            let mut rows = q.query((&sid,&pid))?;
             let row = if let Some(r) = rows.next()? {
                 Some((
                     r.get::<_, Option<String>>(0)?,
@@ -1292,8 +1307,7 @@ pub(in crate::runtime_bridge) fn lookup_resumable_child(
                     )));
                 }
                 let settings: Value = serde_json::from_str(&settings_raw).unwrap_or_else(|_| json!({}));
-                let tier: Tier = serde_json::from_value(settings["tier"].clone())
-                    .or_else(|_| serde_json::from_value(json!(tier_s))).unwrap_or(Tier::Med);
+                let tier: Tier = serde_json::from_value(json!(tier_s)).unwrap_or(Tier::Med);
                 let thinking: ThinkingLevel =
                     serde_json::from_value(json!(thinking_s)).unwrap_or(ThinkingLevel::Medium);
                 let readonly = settings
@@ -1677,7 +1691,7 @@ pub(super) fn insert_bridge_child_session(
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, meta: ChildSessionMeta<'_>,
     background: Option<subagent_background::Job>,
 ) -> Result<(Option<u64>, String)> {
-    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None, background)
+    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None, background, None)
 }
 
 /// 标题是否仍是创建时的占位符（服务端统一判定，避免各端各自猜测）。

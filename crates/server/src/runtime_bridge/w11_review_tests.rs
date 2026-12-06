@@ -251,9 +251,19 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     assert_eq!(&on.system_layers[off.system_layers.len()..], &[expected_suffix.as_str()]);
     assert!(on.system_layers.last().unwrap().contains("Ultra 模式 · 审查视角库"));
     assert_eq!((&on.provider_id, &on.model_id, on.thinking, on.tier), (&off.provider_id, &off.model_id, off.thinking, off.tier));
-    assert_eq!(on.tools_schema, off.tools_schema);
+    // Native Ultra can start a board immediately if the main tier is bound to an API.
+    // Its catalog changes only by the team tool and the two fresh-dispatch fields.
+    let mut stripped = on.tools_schema.clone();
+    let tools = stripped["tools"].as_array_mut().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "team"));
+    tools.retain(|t| t["name"] != "team");
+    let subagent = tools.iter_mut().find(|t| t["name"] == "subagent").unwrap();
+    let fields = subagent["parameters"]["properties"].as_object_mut().unwrap();
+    for name in ["kind", "team_card"] { assert!(fields.remove(name).is_some()); }
+    assert_eq!(stripped, off.tools_schema);
     let again = submit(f.service.clone(), 3).await;
     assert_eq!(again.system_layers, on.system_layers);
+    assert_eq!(again.tools_schema, on.tools_schema);
 
     // A regular settings write must not discard Ultra when it replaces the model selector JSON.
     update(f.service.clone(), "ultra-rename", json!({"title":"Ultra regression"})).await.unwrap();
@@ -268,6 +278,7 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     update(restarted.clone(), "ultra-off", json!({"ultra":false})).await.unwrap();
     let disabled = submit(restarted.clone(), 5).await;
     assert_eq!(disabled.system_layers, after_restart.system_layers[..after_restart.system_layers.len() - 1]);
+    assert_eq!(disabled.tools_schema, off.tools_schema);
     assert_eq!(get(&restarted)["summary"]["ultra"], false);
 }
 

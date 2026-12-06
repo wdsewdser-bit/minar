@@ -1,6 +1,16 @@
 //! Tier, feature, and per-session model settings and updates.
 
 use super::*;
+use harness_types::tiers::UltraDefaultTiers;
+
+pub(super) fn ultra_default_tiers(store: &Store) -> Result<UltraDefaultTiers> {
+    let saved: Option<String> = store.read_with(|c| Ok(c.query_row(
+        "SELECT (SELECT json_extract(body_json, '$.ultra_default_tiers') FROM config_entry
+                 WHERE scope='machine' AND owner_id='default')",
+        [], |row| row.get(0),
+    )?))?;
+    Ok(saved.map(|s| serde_json::from_str(&s)).transpose()?.unwrap_or_default())
+}
 
 impl RuntimeService {
     pub(super) fn seed_tiers_if_empty(&self) -> Result<()> {
@@ -410,6 +420,7 @@ impl RuntimeService {
             "active_preset": active_preset,
         });
         if scope == "machine" {
+            out["ultra_default_tiers"] = json!(ultra_default_tiers(&self.store)?);
             out["model_overrides"] = json!(self.registry.meta_model_overrides());
             out["global_context_window"] = json!(self.registry.global_context_window());
         }
@@ -447,6 +458,12 @@ impl RuntimeService {
                 .to_owned()
         };
 
+        let ultra_tiers = params.get("ultra_default_tiers").map(|value| {
+            if scope != "machine" {
+                return Err(Error::invalid());
+            }
+            serde_json::from_value::<UltraDefaultTiers>(value.clone()).map_err(|_| Error::invalid())
+        }).transpose()?;
         let mut features = self.load_features(&scope, &owner_id)?;
         let initial_browser = features.enable_browser;
         if let Some(preset_val) = params.get("preset").filter(|v| !v.is_null()) {
@@ -545,6 +562,9 @@ impl RuntimeService {
                     .unwrap_or_else(|| json!({}));
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("features".to_owned(), f_val);
+                    if let Some(tiers) = ultra_tiers {
+                        obj.insert("ultra_default_tiers".to_owned(), json!(tiers));
+                    }
                 }
                 let body_str = serde_json::to_string(&body)?;
                 tx.execute(
@@ -1215,6 +1235,77 @@ mod tests {
     use futures_util::StreamExt;
     use harness_providers::{AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyTurnOptions, SpawnedAgyTurn};
     use harness_types::{BackendEvent, ProviderError};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ultra_role_defaults_are_five_independent_machine_settings() {
+        let f = Fixture::new();
+        let read = |service: &RuntimeService| service.features_get(json!({"scope":"machine"})).unwrap();
+        let mut expected = json!({
+            "main":"high", "lead":"med", "one_shot":"low", "resident":"med", "review":"high"
+        });
+        let before = read(&f.service);
+        assert_eq!(before["ultra_default_tiers"], expected);
+        for (role, tier) in [("main","med"), ("lead","xhigh"), ("one_shot","high"),
+                             ("resident","low"), ("review","med")] {
+            expected[role] = json!(tier);
+            f.service.features_set(&f.admin, command(role, json!({
+                "scope":"machine", "ultra_default_tiers":expected
+            }))).await.unwrap();
+            let updated = read(&f.service);
+            assert_eq!(updated["ultra_default_tiers"], expected);
+            assert_eq!(updated["features"], before["features"]);
+        }
+        let mut bad = expected.clone();
+        bad["review"] = json!("max");
+        assert!(f.service.features_set(&f.admin, command("bad-tier", json!({
+            "scope":"machine", "ultra_default_tiers":bad
+        }))).await.is_err());
+        f.service.features_set(&f.admin, command("preset", json!({
+            "scope":"machine","preset":"balanced"
+        }))).await.unwrap();
+        assert_eq!(read(&f.restart())["ultra_default_tiers"], expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ultra_main_uses_role_only_at_creation_without_explicit_tier() {
+        let f = Fixture::new();
+        let create = |id: &str, mut params: Value| {
+            params["workspace_id"] = json!("isolated");
+            f.service.session_create(&f.admin, command(id, params)).unwrap()["session_id"]
+                .as_str().unwrap().to_owned()
+        };
+        let tier = |sid: &str| auto_selection::load(&f.service.store, sid).unwrap().baseline_tier;
+        create("ordinary-selection", json!({"baseline_tier":"low"}));
+        let root = create("ultra-root", json!({"ultra":true,"inherit_auto_selection":true}));
+        assert_eq!(tier(&root), Tier::High);
+        // Automatically starting Ultra shouldn't become the user's last manual selection.
+        assert_eq!(tier(&create("ordinary-next", json!({}))), Tier::Low);
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(gate);
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text:"working".into() }]);
+        f.service.turn_send(&f.admin, command("run", json!({
+            "session_id":root,"skip_prefetch":true,"content":[{"type":"text","text":"synthetic task"}]
+        }))).await.unwrap();
+        let run = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(id) = f.model.started_requests.lock().unwrap().first().cloned() { break id; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        let mut changed = UltraDefaultTiers::default();
+        changed.main = Tier::XHigh;
+        f.service.features_set(&f.admin, command("change-main", json!({
+            "scope":"machine","ultra_default_tiers":changed
+        }))).await.unwrap();
+        assert_eq!(f.service.ensure_session(&root).unwrap().snapshot().await.unwrap().baseline.tier, Tier::High);
+        assert_eq!(tier(&root), Tier::High);
+        assert_eq!(tier(&create("future-root", json!({"ultra":true}))), Tier::XHigh);
+        assert_eq!(tier(&create("explicit-root", json!({
+            "ultra":true,"inherit_auto_selection":true,"baseline_tier":"med"
+        }))), Tier::Med);
+        f.service.turn_interrupt(&f.admin, command("finish", json!({"session_id":root,"run_id":run}))).await.unwrap();
+    }
 
     struct PrintOnly;
 

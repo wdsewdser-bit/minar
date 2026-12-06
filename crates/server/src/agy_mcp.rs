@@ -56,6 +56,7 @@ struct SessionMcpRegistration {
     vision: bool,
     team_root: bool,
     team_child: bool,
+    team_lead: bool,
     team_dispatcher: Option<crate::Dispatcher>,
     team_job: Option<String>,
     token: String,
@@ -208,6 +209,7 @@ impl AgyMcpServer {
                 vision: false,
                 team_root: false,
                 team_child: false,
+                team_lead: false,
                 team_dispatcher: None,
                 team_job: None,
                 token: token.clone(),
@@ -241,9 +243,9 @@ impl AgyMcpServer {
     }
 
     pub fn set_image_delivery(&self,session:&str,store:Option<harness_store::Store>,vision:bool){if let Some(reg)=self.inner.sessions.lock().expect("sessions").get_mut(session){reg.image_store=store;reg.vision=vision;}}
-    pub(crate) fn set_team_access(&self, sid: &str, root: bool, child: bool) {
+    pub(crate) fn set_team_access(&self, sid: &str, root: bool, child: bool, lead: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
-            (reg.team_root, reg.team_child) = (root, child);
+            (reg.team_root, reg.team_child, reg.team_lead) = (root, child, lead);
         }
     }
     pub(crate) fn set_team_dispatcher(&self, sid: &str, dispatcher: &crate::Dispatcher) {
@@ -397,8 +399,8 @@ impl AgyMcpServer {
         if rollover_budget {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
         }
-        if reg.team_root { team::extend_catalog(&mut tools); }
-        if reg.team_root || reg.team_child { tools.push(team::tool_definition(reg.team_child)); }
+        if reg.team_root || reg.team_lead { team::extend_catalog(&mut tools, reg.team_lead, reg.team_child); }
+        if reg.team_root || reg.team_child { tools.push(team::tool_definition(reg.team_child, reg.team_child && reg.team_lead)); }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
             .to_hex().to_string();
         let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs")
@@ -605,7 +607,7 @@ async fn handle_mcp_tool(
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool)
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
-        || (!team_tool && window_tool.is_none() && readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs)))
+        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs)))
         || (reg.disable_subagent && req.tool == "subagent")
         // 子代理也可调用 report / Subagents may call report as well.
     {
@@ -941,7 +943,7 @@ mod tests {
         srv.set_disable_subagent("fork", true);
         srv.set_is_subagent("fork", true);
         let surface = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
-        srv.set_team_access("root", true, false);
+        srv.set_team_access("root", true, false, false);
         let team = srv.pin_claude_turn_tools("root", &surface, false).unwrap();
         assert!(team.tools.iter().any(|tool| tool["name"] == "team"));
         assert!(team.tools.iter().any(|tool| tool["name"] == "subagent"

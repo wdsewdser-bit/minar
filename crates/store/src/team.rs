@@ -1,4 +1,4 @@
-//! Flat Ultra cards. A card is admitted with its job, not when a model proposes it.
+//! Ultra cards. A card is admitted with its job, not when a model proposes it.
 use crate::{job_notifications::BackgroundSubagentJob, StoreError};
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,35 @@ pub use verification::*;
 pub struct TeamNeed {
     pub producer: String,
     pub key: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamKind {
+    Lead,
+    #[default]
+    OneShot,
+    Resident,
+    Review,
+}
+
+impl TeamKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lead => "lead",
+            Self::OneShot => "one_shot",
+            Self::Resident => "resident",
+            Self::Review => "review",
+        }
+    }
+}
+
+impl rusqlite::types::FromSql for TeamKind {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        use serde::de::value::{Error, StrDeserializer};
+        Self::deserialize(StrDeserializer::<Error>::new(value.as_str()?))
+            .map_err(|e| rusqlite::types::FromSqlError::Other(Box::new(e)))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -27,14 +56,16 @@ pub struct TeamOffer {
     pub text: String,
 }
 
-pub(crate) fn bind(tx: &Transaction<'_>, job: &BackgroundSubagentJob, card: &TeamCardSpec) -> Result<(), StoreError> {
+pub(crate) fn bind(tx: &Transaction<'_>, job: &BackgroundSubagentJob, card: &TeamCardSpec, kind: TeamKind) -> Result<(), StoreError> {
+    // A lead dispatches in its own turn, but its members belong to the original board.
+    let board = team_for_child(tx, &job.parent)?.unwrap_or_else(|| job.origin_run.clone());
     let mut producer = None;
     let mut key = None;
     if let Some(need) = &card.needs {
         let id: Option<String> = tx.query_row(
             "SELECT child FROM team_cards WHERE team=?1 AND owner=?2 AND (child=?3 OR label=?3 COLLATE NOCASE)
              ORDER BY (child=?3) DESC LIMIT 1",
-            (&job.origin_run, &job.parent, &need.producer), |r| r.get(0),
+            (&board, &job.parent, &need.producer), |r| r.get(0),
         ).optional()?;
         producer = Some(id.ok_or_else(|| StoreError::InvalidArgument(format!(
             "No producer named '{}' on this board; choose a producer from team.read", need.producer
@@ -44,9 +75,13 @@ pub(crate) fn bind(tx: &Transaction<'_>, job: &BackgroundSubagentJob, card: &Tea
             return Err(StoreError::InvalidArgument("needs.key cannot be empty".into()));
         }
     }
-    tx.execute("INSERT INTO team_card(child,job_id,task,needs_producer,needs_key,board_run,acceptance) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-        (&job.child, &job.id, &card.task, producer, key, &job.origin_run, card.acceptance.as_ref().map(|a| json!(a).to_string())))?;
+    tx.execute("INSERT INTO team_card(child,job_id,task,needs_producer,needs_key,board_run,acceptance,kind) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+        (&job.child, &job.id, &card.task, producer, key, &board, card.acceptance.as_ref().map(|a| json!(a).to_string()), kind.as_str()))?;
     Ok(())
+}
+
+pub fn kind_for_card(conn: &Connection, child: &str) -> Result<Option<TeamKind>, StoreError> {
+    Ok(conn.query_row("SELECT kind FROM team_card WHERE child=?1", [child], |r| r.get(0)).optional()?)
 }
 
 pub fn team_for_child(conn: &Connection, child: &str) -> Result<Option<String>, StoreError> {
@@ -121,7 +156,7 @@ pub fn read_root(conn: &Connection, root: &str, active_run: &str) -> Result<Valu
 }
 
 pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Value, StoreError> {
-    let mut cards = conn.prepare("SELECT child,label,task,state,needs_producer,needs_key FROM team_cards
+    let mut cards = conn.prepare("SELECT child,label,task,state,needs_producer,needs_key,kind FROM team_cards
         WHERE team=?1 AND (owner=?2 OR child=?2 OR child=(SELECT needs_producer FROM team_card WHERE child=?2)
           OR EXISTS (SELECT 1 FROM team_fact q WHERE q.kind='question' AND q.producer=team_cards.child AND q.recipient=?2))
         ORDER BY admitted")?;
@@ -129,7 +164,7 @@ pub fn read_board(conn: &Connection, team: &str, recipient: &str) -> Result<Valu
         let producer: Option<String> = r.get(4)?;
         let key: Option<String> = r.get(5)?;
         Ok(json!({"child":r.get::<_,String>(0)?, "label":r.get::<_,Option<String>>(1)?,
-            "task":r.get::<_,String>(2)?,"job_state":r.get::<_,String>(3)?,
+            "task":r.get::<_,String>(2)?,"job_state":r.get::<_,String>(3)?,"kind":r.get::<_,TeamKind>(6)?,
             "needs":producer.map(|p| json!({"producer":p,"key":key}))}))
     })?.collect::<Result<Vec<_>,_>>()?;
     for card in &mut cards { extend_card(conn,card)?; }

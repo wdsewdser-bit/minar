@@ -675,7 +675,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     const out = prompt.includes('<task-notification>') ? { ok: true, output: 'NOTIFIED:' + prompt } : await (await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false, ...(team ? {team_card:{}} : {}) } }),
+      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false, ...(team ? {tier:'med', team_card:{}} : {}) } }),
     })).json();
     const reply = out.ok ? 'PARENT_GOT:' + out.output : 'PARENT_ERR:' + out.output;
     emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'u1', message: { content: [{ type: 'text', text: reply }] } } });
@@ -2774,4 +2774,134 @@ async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
     assert!(start.elapsed() <= Duration::from_secs(61), "{:?}", start.elapsed());
     drop(runner);
     f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaults() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let root = sid.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [&root])?;
+        Ok(())
+    }).unwrap();
+    // The synthetic runner is invoked directly; a real request registers its channel before tools run.
+    f.service.registry.agy_mcp().set_team_access(&sid,true,false,false);
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let admit = |call: &str, args: Value| runner.dispatch_subagent(CallId::new(call), args,
+        CancellationToken::new(), Some(RunId::new("synthetic-board")));
+    async fn completed(f: &Fixture, result: ToolExecResult) -> String {
+        assert!(!result.is_error, "{}", result.output);
+        let id=result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("synthetic child settled");
+        id
+    }
+    let snapshots = |id: &str| f.service.store.read_with(|db| {
+        let mut q=db.prepare("SELECT json_array(json_extract(spec_json,'$.tier'),json_extract(spec_json,'$.provider_id'),
+            json_extract(spec_json,'$.model_id'),json_extract(spec_json,'$.thinking')) FROM job
+            WHERE kind='subagent' AND json_extract(spec_json,'$.child_id')=?1 ORDER BY rowid")?;
+        let rows=q.query_map([id],|r| r.get::<_,String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+    }).unwrap();
+    let first = completed(&f, admit("new",json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
+    let low = json!(["low","tiered","model-low","off"]).to_string();
+    let med = json!(["med","tiered","model-med","medium"]).to_string();
+    let high = json!(["high","tiered","model-high","high"]).to_string();
+    assert_eq!(snapshots(&first), [low.clone()]);
+    // A mutable child-session selector isn't the historical job's actual selector.
+    let mutable = first.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET backend_id='other',model_id='different',active_tier='xhigh',current_thinking='high',
+            settings_json=json_set(settings_json,'$.tier','xhigh') WHERE id=?1",[mutable])?;
+        Ok(())
+    }).unwrap();
+
+    f.service.features_set(&f.admin, command("role-defaults",json!({"scope":"machine",
+        "ultra_default_tiers":{"main":"high","lead":"med","one_shot":"high","resident":"med","review":"high"}
+    }))).await.unwrap();
+    f.service.registry.register(ProviderEntry { id:"other".into(),kind:"anthropic".into(),base_url:String::new(),
+        models:vec!["different".into()],has_key:true,provider:Some(provider) });
+    f.service.tier_set(&f.admin, command("new-low",json!({"scope":"machine","tier":"low",
+        "primary":{"provider_id":"other","model_id":"different","default_thinking":"high"}}))).await.unwrap();
+
+    for (call,tier) in [("same",None),("overridden",Some("med")),("inherit-override",None)] {
+        let result=admit(call,json!({"resume":first,"tier":tier,"task":"Continue card"})).await;
+        assert_eq!(completed(&f,result).await, first);
+    }
+    assert_eq!(snapshots(&first), [low.clone(),low,med.clone(),med.clone()]);
+    for (args,why) in [
+        (json!({"resume":first,"tier":"low","task":"Continue"}),"provider"),
+        (json!({"resume":first,"model":"other/different","task":"Continue"}),"provider"),
+        (json!({"resume":first,"kind":"lead","task":"Continue"}),"inherits"),
+    ] {
+        let result=admit("blocked",args).await;
+        assert!(result.is_error && result.output.contains(why),"{}",result.output);
+    }
+    assert_eq!(snapshots(&first).len(),4, "no rejected override created a job");
+    let next=completed(&f,admit("next",json!({"kind":"one_shot","task":"New default"})).await).await;
+    let explicit=completed(&f,admit("explicit",json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await).await;
+    assert_eq!(snapshots(&next), [high.clone()]);
+    assert_eq!(snapshots(&explicit), [med]);
+    let review=completed(&f,admit("old-lens",json!({"perspective":"correctness","task":"Review fixture"})).await).await;
+    assert_eq!(snapshots(&review), [high], "legacy Ultra lenses also use the review default");
+    assert_eq!(f.service.store.read_with(|db| harness_store::team::kind_for_card(db,&review)).unwrap(),
+        Some(harness_store::team::TeamKind::Review), "a fresh background lens retains identity on resume");
+    let denied=admit("review-reroute",json!({"resume":review,"tier":"low","task":"Follow up"})).await;
+    assert!(denied.is_error && denied.output.contains("provider"),"{}",denied.output);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_card() {
+    let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
+    let root=sid.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[root])?;
+        Ok(())
+    }).unwrap();
+    f.service.registry.agy_mcp().set_team_access(&sid,true,false,false);
+    let runner=f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let call=|id: &str, args: Value| runner.dispatch_subagent(CallId::new(id),args,
+        CancellationToken::new(),Some(RunId::new("synthetic-board")));
+    p.push_med(tool_call_events("member","subagent",json!({"kind":"one_shot","tier":"high","task":"Check contract"})));
+    p.push_med(tool_call_events("verify","bash",json!({"cmd":"node --version","cwd":"."})));
+    p.push_med(vec![ModelEvent::TextDelta{text:"Lead complete".into()}]);
+    let release=Arc::new(tokio::sync::Notify::new());
+    p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
+        vec![ModelEvent::TextDelta{text:"SYNTHETIC_LATE_REPORT".into()}]));
+    let first=call("start",json!({"kind":"lead","task":"Lead fixture","team_card":{"acceptance":{
+        "kind":"named_test","command":"node --version","cwd":"."}}})).await;
+    assert!(!first.is_error,"{}",first.output);
+    let id=first.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+    let wait=|id: String| { let registry=f.service.registry.clone(); async move {
+        tokio::time::timeout(Duration::from_secs(10),async {
+            while registry.subagent_runs.lock().unwrap().contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap()
+    }};
+    wait(id.clone()).await;
+    let accepted_job=|| f.service.store.read_with(|db| Ok(db.query_row(
+        "SELECT job_id FROM team_cards WHERE child=?1 AND card_state='accepted'",[&id],|r|r.get::<_,String>(0))?)).unwrap();
+    let original=accepted_job();
+    let member=f.service.store.read_with(|db| Ok(db.query_row(
+        "SELECT child FROM team_cards WHERE owner=?1 AND state='running'",[&id],|r|r.get::<_,String>(0))?)).unwrap();
+    release.notify_one(); wait(member).await;
+    p.push_med(tool_call_events("get-member","subagent",json!({"action":"list"})));
+    p.push_med(tool_call_events("new-member","subagent",json!({"kind":"resident","task":"Should not admit"})));
+    p.push_med(vec![ModelEvent::TextDelta{text:"Collected".into()}]);
+    let second=call("collect",json!({"resume":id,"task":"Collect member result"})).await;
+    assert!(!second.is_error,"{}",second.output); wait(id.clone()).await;
+    assert_eq!(accepted_job(),original);
+    assert_eq!(f.service.store.read_with(|db| Ok(db.query_row("SELECT count(*) FROM session WHERE parent_session_id=?1",
+        [&id],|r|r.get::<_,i64>(0))?)).unwrap(),1);
+    let requests=p.take_requests();
+    let reports:Vec<_>=requests.iter().filter(|r|r.session_id.as_str()==id)
+        .flat_map(|r|&r.messages).flat_map(|m|&m.blocks).collect();
+    assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,content,is_error:false,..}
+        if call_id.as_str()=="get-member" && content.contains("SYNTHETIC_LATE_REPORT"))));
+    assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,is_error:true,..}
+        if call_id.as_str()=="new-member")));
 }

@@ -1,4 +1,4 @@
-use harness_store::{apply_migrations, job_notifications::{BackgroundSubagentJob, settle_background_subagent_in_tx}, team::{self,TeamCardSpec,TeamNeed}};
+use harness_store::{apply_migrations, job_notifications::{BackgroundSubagentJob, settle_background_subagent_in_tx}, team::{self,TeamCardSpec,TeamKind,TeamNeed}};
 use rusqlite::Connection;
 use serde_json::{json,Value};
 
@@ -255,6 +255,7 @@ fn migration_keeps_version_21_boards_reports_and_cursor() {
          INSERT INTO team_fact(producer,body,owner_fallback) VALUES ('legacy','fixture fact',1);").unwrap();
     apply_migrations(&mut c).unwrap();
     let b=team::read_root(&c,"owner","old-board").unwrap();assert_eq!(b["active"],true);
+    assert_eq!(team::kind_for_card(&c,"legacy").unwrap(),Some(TeamKind::OneShot));
     assert_eq!(b["cards"][0]["card_state"],"ready_to_verify");assert_eq!(b["facts"][0]["text"],"fixture fact");
     assert_eq!(c.query_row("SELECT through_seq FROM team_card",[],|r|r.get::<_,i64>(0)).unwrap(),13);
 }
@@ -267,4 +268,45 @@ fn terminal_attempt_cannot_gain_a_late_green_or_an_artifact_from_a_stale_reader(
     let _next=resume(&mut c,&j,"retry");
     let seq=event(&c,"c","tool.state",json!({"name":"read","state":"completed"}));
     let tx=c.transaction().unwrap();assert!(!team::register_read(&tx,"c",&j.id,seq).unwrap());tx.commit().unwrap();
+}
+
+#[test]
+fn nested_cards_keep_original_board_direct_owner_and_kind_on_resume() {
+    let mut c = db();
+    let insert = |c: &mut Connection, parent: &str, child: &str, run: &str, kind, producer: Option<&str>| {
+        let mut j = spec(run, child, producer.map(|label| (label, "api")));
+        j.parent = parent.into();
+        let tx = c.transaction().unwrap();
+        session(&tx, child, Some(parent));
+        j.insert_with_kind(&tx, 0, kind).unwrap();
+        tx.commit().unwrap();
+        j
+    };
+    let lead = insert(&mut c, "owner", "lead", "root-run", TeamKind::Lead, None);
+    let member = insert(&mut c, "lead", "member", "lead-first-turn", TeamKind::Resident, None);
+    insert(&mut c, "lead", "helper", "lead-later-turn", TeamKind::OneShot, Some("label-member"));
+    insert(&mut c, "owner", "reviewer", "root-run", TeamKind::Review, None);
+    for j in [&lead, &member] {
+        settle(&mut c, j, "failed");
+        resume(&mut c, j, &format!("retry-{}", j.child));
+    }
+    assert_eq!(team::team_for_child(&c, "member").unwrap().as_deref(), Some("root-run"));
+    assert_eq!(team::owner_for_card(&c, "member").unwrap().as_deref(), Some("lead"));
+    for (id, kind) in [("lead", TeamKind::Lead), ("member", TeamKind::Resident),
+                       ("helper", TeamKind::OneShot), ("reviewer", TeamKind::Review)] {
+        assert_eq!(team::kind_for_card(&c, id).unwrap(), Some(kind));
+    }
+    assert_eq!(team::read_board(&c, "root-run", "lead").unwrap()["cards"].as_array().unwrap().len(), 3);
+    publish(&mut c, "member", Some("api"), "fixture contract", None);
+    assert!(team::offer(&c, "helper").unwrap().unwrap().text.contains("fixture contract"));
+    // Two leads may pick the same child label. Reading evidence or naming a question
+    // recipient must select our own writer, not whichever job SQLite encounters first.
+    insert(&mut c, "owner", "lead-b", "root-run", TeamKind::Lead, None);
+    insert(&mut c, "lead-b", "member-b", "b-turn", TeamKind::OneShot, None);
+    c.execute("UPDATE session SET settings_json=json_set(settings_json,'$.subagent_name','writer')
+        WHERE id IN ('member','member-b')", []).unwrap();
+    assert_eq!(team::resolve_for_actor(&c, "lead-b", false, Some("writer")).unwrap(), "member-b");
+    assert_eq!(team::resolve_card(&c, "root-run", "writer", "helper").unwrap().as_deref(), Some("member"));
+    assert!(team::resolve_card(&c, "root-run", "writer", "owner").is_err());
+    assert_eq!(team::resolve_card(&c, "root-run", "member-b", "owner").unwrap().as_deref(), Some("member-b"));
 }

@@ -114,11 +114,32 @@ impl ProviderRegistry {
     }
 
     async fn cancel_matching_subagents(&self, parent: Option<&str>, cutoff: Option<u64>, writable_only: bool) -> bool {
-        let runs: Vec<_> = self.subagent_runs.lock().expect("subagent runs").values().filter(|run| {
-            parent.is_none_or(|p| p == run.parent)
-                && (!writable_only || !run.readonly)
-                && cutoff.is_none_or(|seq| run.dispatch_seq.is_some_and(|start| start > seq))
-        }).cloned().collect();
+        // A lead may have finished its own turn before a background member.
+        let owned_leads = parent.and_then(|parent| {
+            let store = self.store.lock().expect("store").clone()?;
+            store.read_with(|db| {
+                let mut q = db.prepare("SELECT c.child FROM team_card c JOIN job j ON j.id=c.job_id
+                    WHERE j.session_id=?1 AND c.kind='lead'
+                    AND (?2 IS NULL OR json_extract(j.spec_json,'$.dispatch_seq')>?2)")?;
+                let rows = q.query_map((parent, cutoff), |r| r.get::<_, String>(0))?;
+                Ok(rows.collect::<std::result::Result<std::collections::HashSet<_>,_>>()?)
+            }).ok()
+        }).unwrap_or_default();
+        let runs: Vec<_> = {
+            let live = self.subagent_runs.lock().expect("subagent runs");
+            let selected: std::collections::HashSet<_> = live.iter().filter_map(|(id, run)| {
+                (parent.is_none_or(|p| p == run.parent)
+                    && (!writable_only || !run.readonly)
+                    && cutoff.is_none_or(|seq| run.dispatch_seq.is_some_and(|start| start > seq)))
+                    .then_some(id.as_str())
+            }).collect();
+            // Bridge children can hold edits after their lead receives Stop or a rewind.
+            // The tree only gained one layer; cancel descendants before waiting for either run.
+            live.iter().filter(|(id, run)| selected.contains(id.as_str())
+                || ((selected.contains(run.parent.as_str()) || owned_leads.contains(&run.parent))
+                    && (!writable_only || !run.readonly)))
+                .map(|(_, run)| run.clone()).collect()
+        };
         for run in &runs { run.cancel.cancel(); }
         for run in &runs { run.done.cancelled().await; }
         !runs.is_empty()
@@ -129,12 +150,22 @@ impl RuntimeService {
     pub fn session_stop_subagent(&self, params: Value) -> Result<Value> {
         let parent = params["session_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
         let child = params["subagent_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
+        let is_owned_lead = self.store.read_with(|db| {
+            Ok(harness_store::team::kind_for_card(db, child)? == Some(harness_store::team::TeamKind::Lead)
+                && harness_store::team::owner_for_card(db, child)?.as_deref() == Some(parent))
+        })?;
         let runs = self.registry.subagent_runs.lock().expect("subagent runs");
-        let requested = runs.get(child).is_some_and(|run| {
+        let mut requested = runs.get(child).is_some_and(|run| {
             if run.parent != parent { return false; }
             run.cancel.cancel();
             true
         });
+        if is_owned_lead {
+            for member in runs.values().filter(|member| member.parent == child) {
+                member.cancel.cancel();
+                requested = true;
+            }
+        }
         Ok(json!({"status":if requested { "requested" } else { "already_terminal" }}))
     }
 }

@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
-import { ModelChoice } from "./ModelChoice.tsx";
+import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import { ClaudeChannelSettings, type ClaudeChannel } from "./ClaudeChannelSettings.tsx";
 import { CacheKeepaliveSettings, createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
@@ -21,6 +21,8 @@ import {
   PRESET_META,
   TIER_LABELS,
   TIER_ORDER,
+  ULTRA_ROLES,
+  setUltraRoleTier,
   applyPreset,
   buildTierSetParams,
   detectPreset,
@@ -36,7 +38,7 @@ import {
   type SaveResult,
 } from "./settingsSave.ts";
 import { parseContextWindowInput } from "./turnCore.ts";
-import type { FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget } from "./types.ts";
+import type { FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget, UltraDefaultTiers } from "./types.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
 export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance";
@@ -92,6 +94,8 @@ export interface SettingsProps {
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
+  ultraDefaultTiers?: UltraDefaultTiers;
+  onSaveUltraDefaultTiers?: (tiers: UltraDefaultTiers) => Promise<void>;
   providers: ProviderStatus[];
   onRecheck: (id: string) => Promise<void>;
   onSaveProvider: (provider: Record<string, unknown>) => Promise<string>;
@@ -128,6 +132,9 @@ export function Settings(props: SettingsProps) {
   const scope = () => props.workspaceId ? selectedScope() : "machine";
   const [savedProjectTiers, setSavedProjectTiers] = createSignal<Record<string, Partial<Record<Tier, TierBindingInfo>>>>({});
   const [tierDrafts, setTierDrafts] = createSignal<Partial<Record<Tier, TierBindingInfo>>>({});
+  const [ultraDraft, setUltraDraft] = createSignal<UltraDefaultTiers>();
+  const ultraTiers = () => ultraDraft() ?? props.ultraDefaultTiers;
+  const ultraDirty = () => !!ultraDraft() && ULTRA_ROLES.some(([role]) => ultraDraft()![role] !== props.ultraDefaultTiers?.[role]);
   const [featureDraft, setFeatureDraft] = createSignal<HarnessFeatures | null>(null);
   const [presetDraft, setPresetDraft] = createSignal<FeaturePreset | null>(null);
   const [globalWindowInput, setGlobalWindowInput] = createSignal<string | null>(null);
@@ -222,6 +229,7 @@ export function Settings(props: SettingsProps) {
   const [mcpDirty, setMcpDirty] = createSignal(false);
   const dirtyLabels = createMemo(() => [
     ...(decisionDirty() ? ["决策 API"] : []),
+    ...(ultraDirty() ? ["Ultra 角色档位（本机）"] : []),
     ...dirtyTiers().map((t) => `档位 ${t}（${scopeLabel()}）`),
     ...(featureReq() ? [presetDraft() && featureReq()?.kind === "preset" ? "功能预设" : "功能开关"] : []),
     ...(globalWindowDirty() ? ["全局上下文上限"] : []),
@@ -238,6 +246,7 @@ export function Settings(props: SettingsProps) {
     keepalive.discard();
     quota.discard();
     setTierDrafts({});
+    setUltraDraft(undefined);
     setFeatureDraft(null);
     setPresetDraft(null);
     setGlobalWindowInput(null);
@@ -301,6 +310,16 @@ export function Settings(props: SettingsProps) {
             setSavedProjectTiers(saved => ({ ...saved, [workspaceId]: { ...saved[workspaceId], [tier]: next } }));
           }
           setTierDrafts((d) => { if (d[tier] !== next) return d; const n = { ...d }; delete n[tier]; return n; });
+        },
+      });
+    }
+    if (ultraDirty() && props.onSaveUltraDefaultTiers) {
+      const tiers = ultraDraft()!;
+      items.push({
+        key: "ultra_default_tiers", label: "Ultra 角色档位（本机）",
+        run: async () => {
+          await props.onSaveUltraDefaultTiers!(tiers);
+          setUltraDraft(current => current === tiers ? undefined : current);
         },
       });
     }
@@ -375,7 +394,7 @@ export function Settings(props: SettingsProps) {
           {([id, label]) => (
             <button type="button" class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => selectSection(id)}>
               <span>{label}</span>
-              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && (!!featureReq() || globalWindowDirty() || keepalive.dirty() || quota.dirty())) || (id === "decision" && decisionDirty()) || (id === "mcp" && mcpDirty())}>
+              <Show when={(id === "tiers" && (dirtyTiers().length > 0 || ultraDirty())) || (id === "features" && (!!featureReq() || globalWindowDirty() || keepalive.dirty() || quota.dirty())) || (id === "decision" && decisionDirty()) || (id === "mcp" && mcpDirty())}>
                 <span class="dirty-dot" aria-label="有未保存改动" />
               </Show>
             </button>
@@ -527,6 +546,26 @@ export function Settings(props: SettingsProps) {
                   )}
                 </For>
               </div>
+              <Show when={ultraTiers()}>{tiers => <section aria-label="Ultra 角色档位">
+                <h3>Ultra 角色档位</h3>
+                <p class="lead">默认档位保存在本机；下方按上面选定的范围预览模型。只影响新建 Ultra 主会话和新成员；恢复成员沿用上次档位，派发时可指定其他档位。</p>
+                <div class="card">
+                  <For each={ULTRA_ROLES}>{([role, label]) => {
+                    const target = () => binding(tiers()[role]).primary;
+                    return <div class="row" data-ultra-role={role}>
+                      <div class="row-l"><div>{label}</div>
+                        <div class="row-d">{target().model_id
+                          ? `${target().provider_id}/${target().model_id} · 默认思考：${thinkingLabel(target().default_thinking)}`
+                          : "该档位未绑定模型"}</div>
+                      </div>
+                      <Select ariaLabel={`${label}默认档位`} value={tiers()[role]}
+                        options={TIER_ORDER.map(t => ({ value: t, label: t }))}
+                        disabled={saving() || featuresUnavailable() || !props.onSaveUltraDefaultTiers}
+                        onChange={t => setUltraDraft(setUltraRoleTier(tiers(), role, t as Tier))} />
+                    </div>;
+                  }}</For>
+                </div>
+              </section>}</Show>
             </Show>
 
             <Show when={props.section === "decision"}>
