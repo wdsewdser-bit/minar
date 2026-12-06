@@ -277,25 +277,6 @@ impl AgyMcpServer {
         Ok(())
     }
 
-    pub(crate) fn fork_catalog(&self, session: &str, parent: &PinnedBridgeCatalog) -> Result<PinnedBridgeCatalog, String> {
-        if !parent.tools.iter().any(|tool| tool["name"] == "team") {
-            self.adopt_catalog(session, parent)?;
-            return Ok(parent.clone());
-        }
-        // An ordinary fork is not a fresh team child. Remove only the tools and arguments
-        // added by Package 1; advertising an unusable team tool makes it fail at runtime.
-        let mut tools: Vec<Value> = parent.tools.iter().filter(|tool| tool["name"] != "team").cloned().collect();
-        if let Some(properties) = tools.iter_mut().find(|tool| tool["name"] == "subagent")
-            .and_then(|tool| tool["inputSchema"]["properties"].as_object_mut())
-        {
-            properties.remove("team_card");
-        }
-        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
-        let catalog = PinnedBridgeCatalog { id, tools: tools.into() };
-        self.adopt_catalog(session, &catalog)?;
-        Ok(catalog)
-    }
-
     pub(crate) fn pinned_catalog(&self, session_id: &str, id: &str) -> Option<PinnedBridgeCatalog> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let tools = sessions.get(session_id)?.catalogs.lock().expect("mcp catalogs").get(id).cloned()?;
@@ -938,22 +919,40 @@ mod tests {
         assert!(with_notes.contains("receipt_facts") && with_notes.contains("h.verify_targets"));
     }
 
-    #[test]
-    fn ultra_team_actions_are_not_exposed_to_ordinary_forks() {
+    #[tokio::test]
+    async fn ultra_team_fork_keeps_sealed_catalog_and_rejects_team_actions() {
         let srv = AgyMcpServer::new();
-        for sid in ["root", "fork"] {
-            srv.register_session(sid, PathBuf::from("."), Arc::new(EchoToolRunner::default()));
-        }
+        srv.register_session("root", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let token = srv.register_session("fork", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        srv.set_disable_subagent("fork", true);
+        srv.set_is_subagent("fork", true);
         let surface = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
-        let ordinary = srv.pin_claude_turn_tools("root", &surface, false).unwrap();
-        assert_eq!(srv.fork_catalog("fork", &ordinary).unwrap().id, ordinary.id);
         srv.set_team_access("root", true, false);
         let team = srv.pin_claude_turn_tools("root", &surface, false).unwrap();
         assert!(team.tools.iter().any(|tool| tool["name"] == "team"));
         assert!(team.tools.iter().any(|tool| tool["name"] == "subagent"
             && tool["inputSchema"]["properties"]["team_card"].is_object()));
-        let fork = srv.fork_catalog("fork", &team).unwrap();
-        assert_eq!(fork.tools, ordinary.tools);
+
+        srv.adopt_catalog("fork", &team).unwrap();
+        let fork = srv.pinned_catalog("fork", &team.id).unwrap();
+        assert_eq!(fork.id, team.id);
+        assert!(Arc::ptr_eq(&fork.tools, &team.tools));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-token", token.parse().unwrap());
+        headers.insert("x-harness-mcp-catalog", fork.id.parse().unwrap());
+        let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
+        assert_eq!(serde_json::to_vec(&catalog["tools"]).unwrap(), serde_json::to_vec(&team.tools.as_ref()).unwrap());
+
+        for (tool, arguments) in [
+            ("team", json!({"action":"read"})),
+            ("subagent", json!({"context":"fresh","task":"synthetic nested dispatch","team_card":{}})),
+        ] {
+            let (status, Json(result)) = handle_mcp_tool(State(srv.inner.clone()), headers.clone(), Json(McpToolRequest {
+                tool: tool.into(), arguments, call_id: None,
+            })).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(result["output"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
+        }
     }
 
     #[tokio::test]

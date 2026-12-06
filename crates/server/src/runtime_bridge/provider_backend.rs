@@ -695,7 +695,7 @@ impl ProviderRegistry {
                 let team_updates_endpoint = team_child.then(|| endpoint.replace("/mcp/tool", "/mcp/team-updates"));
                 agy_mcp.set_team_access(&session_id, team_root, team_child);
                 let catalog = if let Some(parent) = fork_catalog {
-                    agy_mcp.fork_catalog(&session_id, parent)
+                    agy_mcp.adopt_catalog(&session_id, parent).map(|()| parent.clone())
                 } else if claude_child.is_some() {
                     agy_mcp.pin_tools(&session_id, &request.tools_schema)
                 } else if !interactive {
