@@ -107,6 +107,31 @@ pub struct AgyMcpServer {
     inner: Arc<AgyMcpInner>,
 }
 
+// Fetch's bad-port table (https://fetch.spec.whatwg.org/#port-blocking).
+// On systems with a low dynamic port range, port 0 can allocate one of these.
+const FETCH_BAD_PORTS: &[u16] = &[
+    0, 1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42,
+    43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115,
+    117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515,
+    526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995,
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+    6679, 6697, 10080,
+];
+
+fn bind_fetch_listener<L>(
+    mut bind: impl FnMut() -> std::io::Result<(L, std::net::SocketAddr)>,
+) -> std::io::Result<(L, std::net::SocketAddr)> {
+    let mut rejected = Vec::new();
+    loop {
+        let (listener, addr) = bind()?;
+        if FETCH_BAD_PORTS.binary_search(&addr.port()).is_err() {
+            return Ok((listener, addr));
+        }
+        // Keep it bound through selection so the OS cannot return the same port.
+        rejected.push(listener);
+    }
+}
+
 impl Default for AgyMcpServer {
     fn default() -> Self {
         Self::new()
@@ -144,14 +169,14 @@ impl AgyMcpServer {
 
         let rt = tokio::runtime::Handle::try_current()
             .map_err(|_| "tokio runtime not active for AgyMcpServer".to_owned())?;
-        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
-            .map_err(|e| format!("bind agy mcp loopback failed: {e}"))?;
+        let (std_listener, addr) = bind_fetch_listener(|| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+            Ok((listener, addr))
+        }).map_err(|e| format!("bind agy mcp loopback failed: {e}"))?;
         std_listener
             .set_nonblocking(true)
             .map_err(|e| format!("set_nonblocking failed: {e}"))?;
-        let addr = std_listener
-            .local_addr()
-            .map_err(|e| format!("local_addr failed: {e}"))?;
         let ep = format!("http://{addr}/mcp/tool");
 
         let inner = Arc::clone(&self.inner);
@@ -677,6 +702,20 @@ pub(crate) fn command_summary(name: &str, args: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mcp_listener_rebinds_when_fetch_would_reject_the_allocated_port() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        let mut candidates = [1719, 5060, 10080, 5062, 30000].into_iter();
+        let (chosen, addr) = super::bind_fetch_listener(|| {
+            let port = candidates.next().expect("expected an allowed candidate");
+            Ok((port, SocketAddr::from((Ipv4Addr::LOCALHOST, port))))
+        }).unwrap();
+        assert_eq!(chosen, 5062);
+        assert_eq!(addr.port(), 5062);
+        assert_eq!(candidates.next(), Some(30000));
+    }
+
+
     use super::*;
     use harness_runtime::actor::{BoxFuture, ToolExecResult};
 
