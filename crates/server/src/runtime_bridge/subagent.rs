@@ -720,7 +720,7 @@ impl SessionToolRunner {
         }
         if let Err(error) = dispatch_task(&input) { return subagent_error(error); }
         if input.get("team_card").is_some() && input["background"] == false {
-            return subagent_error("Team cards require a background fresh Claude SDK child");
+            return subagent_error("Team cards require a background fresh SDK or native API child");
         }
         match input.get("background") {
             Some(Value::Bool(false)) => return self.execute_subagent(call_id, input, cancel).await,
@@ -1058,18 +1058,34 @@ output,
                         });
                         (t, None, None, false, None, full_brief)
                     };
+                let team_route = registry.get_provider(&provider_id).is_some_and(|entry| match entry.kind.as_str() {
+                    "claude" | "claude-bridge" => registry.claude_bridge()
+                        .is_some_and(|bridge| bridge.channel() != harness_providers::ClaudeChannel::InteractiveCli),
+                    "agy" => false,
+                    _ => entry.provider.is_some(),
+                });
+                let was_team_child = if is_resume {
+                    self.store.read_with(|db| harness_store::team::owner_for_card(db, &child_id))
+                        .ok().flatten().is_some_and(|owner| owner == self.session_id)
+                } else { false };
+                if was_team_child && (background.is_none() || !team_route) {
+                    return (subagent_error("Resume a team card as a background SDK or native API child"), SubagentRunMeta::default());
+                }
                 let team = if let Some(card) = input.get("team_card") {
                     let permitted = background.is_some() && !is_resume && requested_context == "fresh"
-                        && perspective.is_none()
-                        && registry.get_provider(&provider_id).is_some_and(|e| matches!(e.kind.as_str(), "claude" | "claude-bridge"))
-                        && registry.claude_bridge().is_some_and(|b| b.channel() != harness_providers::ClaudeChannel::InteractiveCli)
+                        && perspective.is_none() && team_route
                         && registry.agy_mcp().has_team_root(&self.session_id)
                         && crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id);
                     if !permitted {
-                        return (subagent_error("Team cards require Ultra and a background fresh Claude SDK child"), SubagentRunMeta::default());
+                        return (subagent_error("Team cards require Ultra and a background fresh SDK or native API child"), SubagentRunMeta::default());
                     }
-                    match crate::agy_mcp::team::card_spec(brief_base, card) {
-                        Ok(spec) => Some(spec),
+                    match crate::agy_mcp::team::card_spec(brief_base, card, &self.workspace_root) {
+                        Ok(spec) => {
+                            if readonly && matches!(&spec.acceptance, Some(harness_store::team::TeamAcceptance::NamedTest { .. })) {
+                                return (subagent_error("Named test cards must allow host bash; use allow_write:true"), SubagentRunMeta::default());
+                            }
+                            Some(spec)
+                        }
                         Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
                     }
                 } else { None };

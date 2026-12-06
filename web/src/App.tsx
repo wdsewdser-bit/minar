@@ -29,7 +29,7 @@ import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "
 import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
-import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, ThinkingLevel, Tier, TierBindingTarget, UsageResult } from "./types.ts";
+import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UsageResult } from "./types.ts";
 import {
   buildChildSessionView,
   mergeChildEvents,
@@ -41,6 +41,7 @@ import {
   restartChildPollOnDispatch,
   hasRunningSubagent,
   SubagentRefreshGate,
+  boardChanged,
   childViewOpening,
   childViewLoadFailed,
   type ChildViewState,
@@ -163,6 +164,7 @@ export function App() {
   };
   const [stoppingChild, setStoppingChild] = createSignal<string>();
   const [subagentsBySession, setSubagentsBySession] = createSignal<Record<string, SubagentItem[]>>({});
+  const [teamBoards, setTeamBoards] = createSignal<Record<string, TeamBoard | undefined>>({});
   const [subagentCountsBySession, setSubagentCountsBySession] = createSignal<Record<string, number>>({});
   const [subagentListLoading, setSubagentListLoading] = createSignal(false);
   const [subagentListErrors, setSubagentListErrors] = createSignal<Record<string, string>>({});
@@ -353,10 +355,12 @@ export function App() {
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
           dispatch({ type: "event.received", event: note.event });
+          if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && subagentListOpen()) {
+            void refreshSubagents(note.event.stream_id, true);
+          }
           if (note.event.type === "subagent.started" || note.event.type === "subagent.completed" || note.event.type === "subagent.failed") {
             const sid = note.event.stream_id;
             if (sid && sid === state().activeSessionId) {
-              if (subagentListOpen()) void refreshSubagents(sid);
               restartChildPollOnDispatch(note.event, childView(), id => {
                 clearChildPoll();
                 void pollChildSession(id, childPollGen);
@@ -936,10 +940,13 @@ export function App() {
   };
 
   const subagentRefreshGate = new SubagentRefreshGate();
-  async function refreshSubagents(sessionId: string) {
-    if (!subagentRefreshGate.tryEnter(sessionId)) return;
+  async function refreshSubagents(sessionId: string, includeBoard = false) {
+    if (!subagentRefreshGate.tryEnter(sessionId, includeBoard)) return;
     try {
-      const res = await client.call<{ items: SubagentItem[] }>("session.subagents", { session_id: sessionId, limit: 200 });
+      const res = await client.call<{ items: SubagentItem[]; team_board?: TeamBoard }>("session.subagents", {
+        session_id: sessionId, limit: 200, ...(includeBoard ? { include_team_board: true } : {}),
+      });
+      if (includeBoard) setTeamBoards(prev => ({ ...prev, [sessionId]: res.team_board }));
       setSubagentsBySession(prev => ({ ...prev, [sessionId]: res.items ?? [] }));
       setSubagentCountsBySession(prev => ({ ...prev, [sessionId]: (res.items ?? []).length }));
       setSubagentListErrors(prev => { const next = { ...prev }; delete next[sessionId]; return next; });
@@ -948,7 +955,9 @@ export function App() {
       // 以前静默吞掉：列表退回到已加载事件拼出的部分卡片，徽标却是服务端总数 / No longer silent.
       setSubagentListErrors(prev => ({ ...prev, [sessionId]: error instanceof Error ? error.message : String(error) }));
     } finally {
-      subagentRefreshGate.leave(sessionId);
+      if (subagentRefreshGate.leave(sessionId) && subagentListOpen() && state().activeSessionId === sessionId) {
+        void refreshSubagents(sessionId, true);
+      }
     }
   }
 
@@ -959,7 +968,7 @@ export function App() {
     const key = `${state().connection.serverInstanceId ?? ""}:${sid}`;
     if (key === subagentFetchedKey) return;
     subagentFetchedKey = key;
-    void refreshSubagents(sid);
+    if (!subagentListOpen()) void refreshSubagents(sid);
   });
 
   const activeSubagents = createMemo(() => {
@@ -1034,13 +1043,13 @@ export function App() {
     if (!sid || !ready()) return;
     setSubagentListLoading(true);
     try {
-      await refreshSubagents(sid);
+      await refreshSubagents(sid, true);
     } finally {
       setSubagentListLoading(false);
     }
   }
 
-  createEffect(on(subagentListOpen, (open) => { if (open) void loadSubagentList(); }));
+  createEffect(on(() => subagentListOpen() && ready() && state().activeSessionId, (sid) => { if (sid) void loadSubagentList(); }));
   const openSubagentList = () => panelNav.open({ kind: "agents" });
   const toggleSubagentList = () => (subagentListOpen() ? panelNav.close() : openSubagentList());
   const toggleLedger = () => (ledgerOpen() ? panelNav.close() : panelNav.open({ kind: "ledger" }));
@@ -2114,6 +2123,7 @@ export function App() {
                     <SubagentList
                       sessionId={sid as string}
                       items={activeSubagents()}
+                      board={teamBoards()[sid as string]}
                       loading={subagentListLoading()}
                       error={subagentListErrors()[sid as string]}
                       serverTotal={serverSubagentTotal()}

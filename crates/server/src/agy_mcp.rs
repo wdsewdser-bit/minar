@@ -56,6 +56,8 @@ struct SessionMcpRegistration {
     vision: bool,
     team_root: bool,
     team_child: bool,
+    team_dispatcher: Option<crate::Dispatcher>,
+    team_job: Option<String>,
     token: String,
     scoped_token: Option<String>,
     workspace_root: PathBuf,
@@ -231,6 +233,8 @@ impl AgyMcpServer {
                 vision: false,
                 team_root: false,
                 team_child: false,
+                team_dispatcher: None,
+                team_job: None,
                 token: token.clone(),
                 scoped_token: None,
                 workspace_root,
@@ -265,6 +269,16 @@ impl AgyMcpServer {
     pub(crate) fn set_team_access(&self, sid: &str, root: bool, child: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
             (reg.team_root, reg.team_child) = (root, child);
+        }
+    }
+    pub(crate) fn set_team_dispatcher(&self, sid: &str, dispatcher: &crate::Dispatcher) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
+            reg.team_dispatcher = Some(dispatcher.clone());
+        }
+    }
+    pub(crate) fn set_team_job(&self, sid: &str, job: Option<String>) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(sid) {
+            reg.team_job = job;
         }
     }
     pub(crate) fn has_team_root(&self, sid: &str) -> bool {

@@ -158,6 +158,9 @@ fn confirm_first_sdk_request(
     prepared: Option<BridgeFirstRequestMetrics>, submitted: &Value,
 ) -> Option<BridgeFirstRequestMetrics> {
     let mut metrics = prepared?;
+    // A directed team offer is added at SDK submit, after this prompt was prepared.
+    let team_bytes = match submitted.get("team_bytes") { Some(n) => n.as_u64()?, None => 0 };
+    metrics.text_utf8_bytes = metrics.text_utf8_bytes.checked_add(team_bytes)?;
     if submitted["text_utf8_bytes"].as_u64()? != metrics.text_utf8_bytes {
         return None;
     }

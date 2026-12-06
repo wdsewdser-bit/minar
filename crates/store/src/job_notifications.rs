@@ -196,6 +196,8 @@ impl BackgroundSubagentJob {
             (&self.id, &self.parent, &self.origin_run, spec.to_string(), now))?;
         if let Some(card) = &self.team {
             crate::team::bind(tx, self, card)?;
+        } else {
+            crate::team::rebind(tx, self)?;
         }
         Ok(seq)
     }

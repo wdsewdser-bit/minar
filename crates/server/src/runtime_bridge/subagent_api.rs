@@ -75,6 +75,7 @@ impl ChildSettings {
 
 #[derive(Default)]
 pub(in crate::runtime_bridge) struct Execution {
+    pub native_team: bool,
     pub activity: ToolActivity,
     pub claude: Option<ClaudeChild>,
     partial: Mutex<SubagentPartialState>,
@@ -286,7 +287,7 @@ impl SessionToolRunner {
             features.agy_gateway = true;
         }
         let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
-        let team = job.as_ref().is_some_and(|job| job.team.is_some());
+        let admitted_job_id = job.as_ref().map(|job| job.id.clone());
         let meter = is_claude.then(|| ChildUsageMeter {
             store: self.store.clone(),
             parent: self.session_id.clone(),
@@ -318,6 +319,10 @@ impl SessionToolRunner {
             }
             Err(error) => return Report::error(error),
         }
+        let team_job = admitted_job_id.filter(|_| self.store.read_with(|db| {
+            harness_store::team::team_for_child(db, child_id)
+        }).ok().flatten().is_some());
+        let team = team_job.is_some();
         let info = json!({
             "call_id": dispatch.call_id, "child_id": child_id, "child_session": true,
             "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
@@ -424,6 +429,7 @@ impl SessionToolRunner {
             cfg = cfg.with_reconstructed_context(ctx);
         }
         let execution = Arc::new(Execution {
+            native_team: team && !is_claude,
             claude: is_claude.then(|| ClaudeChild {
                 team,
                 max_rollovers,
@@ -450,6 +456,7 @@ impl SessionToolRunner {
                 runner.attach_mcp_host(Arc::clone(host));
             }
         }
+        runner.team_job = team_job.clone();
         runner.api_child = Some(Arc::clone(&execution));
         runner.quota_notes = Some(Arc::clone(&registry.cache_keepalive.child_quota_notes));
         let backend = Arc::new(SessionBackend {
@@ -472,6 +479,7 @@ impl SessionToolRunner {
             mcp.set_browser_enabled(child_id, features.enable_browser);
             mcp.set_disable_subagent(child_id, true);
             mcp.set_is_subagent(child_id, true);
+            mcp.set_team_job(child_id, team_job.clone());
             mcp.set_tool_activity(child_id, execution.activity.clone());
             ChildMcpRegistration { mcp, id: child_id }
         });
@@ -481,6 +489,18 @@ impl SessionToolRunner {
         } else {
             "换窗前请用 <note kind=\"progress\">…</note> 保存关键发现。调查完成后只提交一份最终报告。"
         };
+        let effective_brief = if let Some(job) = team_job.as_deref() {
+            let check = self.store.read_with(|db| harness_store::team::named_check(db, child_id, job))
+                .ok().flatten();
+            let instructions = match check {
+                Some((command, cwd)) => format!(
+                    "Run the frozen host bash check after your final write. Use the exact cmd and cwd below; the host, not the final report, records the result.\n{}",
+                    json!({"cmd":command,"cwd":cwd})
+                ),
+                None => "For a judgment deliverable, read the actual artifact and cite its host-printed evidence handle in a team fact or final report.".into(),
+            };
+            format!("{effective_brief}\n\n[Team card]\n{instructions}")
+        } else { effective_brief };
         let mut request = TurnRequest::new(if is_claude && dispatch.is_resume {
             effective_brief
         } else {

@@ -32,7 +32,9 @@ function modelReply(res, model, turn) {
   res.end();
 }
 
-test('locked SDK sends the Ultra fact in the next request body', {
+for (const rollover of [false, true]) test(rollover
+  ? 'locked SDK sends a pending team offer once in the first request of the next window'
+  : 'locked SDK sends the Ultra fact in the next request body', {
   skip: process.env.MINAR_ULTRA_WIRE_TEST !== '1', timeout: 45_000,
 }, async () => {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
@@ -46,7 +48,12 @@ test('locked SDK sends the Ultra fact in the next request body', {
   const binary = join(platformPackage, process.platform === 'win32' ? 'claude.exe' : 'claude');
   const cwd = mkdtempSync(join(tmpdir(), 'minar-ultra-wire-'));
   const requests = [], operations = [], frames = [], failures = [];
-  let calls = 0, queries = 0, session;
+  let calls = 0, queries = 0, session, oldNative, switched = false;
+  const handoff = 'Continue the synthetic work in a new window.';
+  // Nine pending facts exercise the ordinary eight-item page boundary.
+  const facts = Array.from({ length: 9 }, (_, i) => `synthetic-directed-fact-${i + 1}:`);
+  facts[8] += marker;
+  const windowOffer = '[Team updates]\n' + facts.join('\n');
   const server = createServer(async (req, res) => {
     try {
       const route = new URL(req.url, 'http://127.0.0.1').pathname;
@@ -57,8 +64,23 @@ test('locked SDK sends the Ultra fact in the next request body', {
       if (req.method === 'POST' && route === '/team') {
         assert.equal(req.headers['x-harness-mcp-token'], token);
         operations.push({ ...body, requests: requests.length });
-        const reply = body.op === 'offer' && !operations.some(op => op.op === 'sent')
-          ? { through: 1, text: marker } : {};
+        const reply = !operations.some(op => op.op === 'sent') && body.op === (rollover ? 'offer_window' : 'offer')
+          ? (rollover ? { through: 9, text: windowOffer } : { through: 1, text: marker }) : {};
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply));
+      } else if (rollover && route === '/window') {
+        assert.equal(req.headers['x-harness-window-nonce'], 'fixture');
+        let reply = {};
+        if (body.op === 'prepare' && !switched) {
+          oldNative = body.native;
+          reply = { switch: true, token: 'candidate', prompt: handoff, limit_tokens: 100000, old: oldNative };
+        }
+        if (body.op === 'commit') {
+          assert.notEqual(body.native, oldNative);
+          assert.equal(body.first_sdk_request.team_bytes, Buffer.byteLength('\n\n' + windowOffer));
+          assert.equal(body.first_sdk_request.text_utf8_bytes, Buffer.byteLength(handoff + '\n\n' + windowOffer));
+          assert.equal(requests.length, 2, 'activation is after the second query actually sent its first request');
+          reply = { committed: switched = true };
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply));
       } else if (route === '/mcp/tool') {
         assert.equal(req.headers['x-harness-mcp-token'], token);
@@ -105,31 +127,42 @@ test('locked SDK sends the Ultra fact in the next request body', {
       selfCheckFn: async () => ({ preferred_transport: 'sdk' }), emitEvent: event => frames.push(event) });
     await session.initialize();
     const turn = await session.sendTurn({ prompt: 'Use the supplied probe then finish.', model: 'claude-haiku-5-5',
-      poll_quota: false, mcp_servers: { harness: mcp }, team_updates_endpoint: `${origin}/team` });
+      poll_quota: false, mcp_servers: { harness: mcp }, team_updates_endpoint: `${origin}/team`,
+      ...(rollover ? { context_handoff: { endpoint: `${origin}/window`, nonce: 'fixture', catalog_id: 'fixture-catalog' } } : {}) });
     const summary = await turn.completion;
     assert.deepEqual(failures, []);
     assert.equal(summary.is_error, false);
-    assert.equal(queries, 1);
+    assert.equal(queries, rollover ? 2 : 1);
     assert.equal(calls, 1);
     assert.equal(requests.length, 2);
     assert.ok(requests[0].tools.some(t => t.name === toolName));
     assert.equal(JSON.stringify(requests[0]).includes(marker), false);
-    assert.deepEqual(requests[1].system, requests[0].system);
-    assert.deepEqual(requests[1].tools, requests[0].tools);
     const messages = requests[1].messages;
-    const toolResultIndex = messages.findIndex(m => m.role === 'user' && Array.isArray(m.content)
-      && m.content.some(b => b.type === 'tool_result' && b.tool_use_id === toolId));
-    assert.ok(toolResultIndex >= 0, 'The second request must contain the original tool result');
-    // Claude 5.5 places PostToolBatch additionalContext after the tool-result message.
-    assert.equal(JSON.stringify(messages.slice(toolResultIndex + 1)).split(marker).length - 1, 1,
-      'The marker must occur once in the messages after the tool result');
+    if (rollover) {
+      assert.equal(switched, true);
+      assert.ok(JSON.stringify(messages).includes(handoff));
+      for (const fact of facts) assert.equal(JSON.stringify(messages).split(fact).length - 1, 1);
+      assert.ok(!JSON.stringify(messages).includes(toolId), 'an old-window tool result is not replayed');
+      assert.ok(!JSON.stringify(requests[1].system).includes(marker), 'the offer is not in the cached system');
+    } else {
+      assert.deepEqual(requests[1].system, requests[0].system);
+      const toolResultIndex = messages.findIndex(m => m.role === 'user' && Array.isArray(m.content)
+        && m.content.some(b => b.type === 'tool_result' && b.tool_use_id === toolId));
+      assert.ok(toolResultIndex >= 0, 'The second request must contain the original tool result');
+      // Claude 5.5 places PostToolBatch additionalContext after the tool-result message.
+      assert.equal(JSON.stringify(messages.slice(toolResultIndex + 1)).split(marker).length - 1, 1,
+        'The marker must occur once in the messages after the tool result');
+    }
+    assert.deepEqual(requests[1].tools, requests[0].tools);
     assert.equal(JSON.stringify(messages).split(marker).length - 1, 1,
       'The marker must not also occur elsewhere in the request messages');
     const nativeFrames = frames.map(f => f.event === 'stream_message' && f.data).filter(m =>
       m && m.type === 'stream_event' && m.event?.type === 'message_start' && /^msg_minar_[12]$/.test(m.event.message?.id));
     assert.deepEqual(nativeFrames.map(x => x.event.message.id), ['msg_minar_1', 'msg_minar_2']);
-    assert.ok(summary.session_id && nativeFrames.every(x => x.session_id === summary.session_id));
-    assert.deepEqual(operations, [{ op: 'offer', requests: 1 }, { op: 'sent', through: 1, requests: 2 }]);
+    assert.equal(nativeFrames[1].session_id, summary.session_id);
+    assert.equal(nativeFrames[0].session_id === summary.session_id, !rollover);
+    assert.deepEqual(operations, [{ op: rollover ? 'offer_window' : 'offer', requests: 1 },
+      { op: 'sent', through: rollover ? 9 : 1, requests: 2 }]);
   } finally {
     await session?.stop();
     server.closeAllConnections();

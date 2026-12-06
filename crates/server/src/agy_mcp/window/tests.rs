@@ -508,6 +508,12 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     assert_eq!(public["tower_bytes"], tower.len() + "\n\nMemory tower and prior decisions:\n".len());
     assert_eq!(public["image_count"], 2);
     assert_eq!(public["switch_mode"], 3);
+    assert!(public.get("team_bytes").is_none());
+    let tail_bytes = "\n\n[Team updates]\n决定".len();
+    let wit = json!({"text_utf8_bytes": prompt.len() + tail_bytes, "team_bytes":tail_bytes,"image_count":2});
+    let witnessed = confirm_first_sdk_request(metrics.clone(), &wit).unwrap();
+    assert_eq!(witnessed.text_utf8_bytes, (prompt.len() + tail_bytes) as u64);
+    assert_eq!(witnessed.image_count, 2);
     assert!(public.as_object().unwrap().values().all(Value::is_u64));
     assert!(confirm_first_sdk_request(metrics.clone(), &json!({})).is_none());
     assert!(confirm_first_sdk_request(metrics.clone(), &json!({"text_utf8_bytes":prompt.len(),"image_count":-1})).is_none());

@@ -21,7 +21,7 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
 
 /// 按会话开关把 Ultra 编排规则放在系统层末尾；可重复调用，续用的原生会话前缀里已有的规则先去掉。
 /// Puts the session's Ultra rules last in the system layers. Safe to repeat: a copy inside a resumed prefix is removed first.
-pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&Store>) {
+pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&Store>) -> bool {
     use harness_context::sandwich::{ultra_system_suffix, ULTRA_ORCHESTRATION_RULES};
     let suffix = ultra_system_suffix();
     for layer in &mut request.system_layers {
@@ -51,6 +51,7 @@ pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&S
     if enabled {
         request.system_layers.push(suffix);
     }
+    enabled
 }
 
 impl RuntimeBackend for SessionBackend {
@@ -400,7 +401,7 @@ impl RuntimeBackend for SessionBackend {
         let id = self.session_id.clone();
         child.begin_step();
         registry.child_cache_start(request.clone());
-        let stream = registry.run_step_with_origin(request, cancel, Some(Arc::clone(&child)), None, Default::default());
+        let stream = registry.run_step_with_origin(request, cancel, Some(Arc::clone(&child)), None, input_control);
         Box::pin(async move {
             let stream = stream.await?;
             Ok(Box::pin(stream.inspect(move |event| {
@@ -548,9 +549,7 @@ impl ProviderRegistry {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
             // Append at the wire boundary, after routing and the epoch-locked system layers.
-            if !api_child {
-                append_ultra_rules(&mut request, resume_store.as_ref());
-            }
+            let ultra_root = !api_child && append_ultra_rules(&mut request, resume_store.as_ref());
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
             let step_id = request.step_id.as_str().to_owned();
@@ -692,8 +691,9 @@ impl ProviderRegistry {
                 let team_child = !interactive && claude_child.is_some_and(|child| child.team);
                 let team_root = !interactive && child.is_none() && resume_store.as_ref()
                     .is_some_and(|store| crate::agy_mcp::team::ultra_enabled(store, &session_id));
-                let team_updates_endpoint = team_child.then(|| endpoint.replace("/mcp/tool", "/mcp/team-updates"));
+                let team_updates_endpoint = (team_child || team_root).then(|| endpoint.replace("/mcp/tool", "/mcp/team-updates"));
                 agy_mcp.set_team_access(&session_id, team_root, team_child);
+                if team_root || team_child { agy_mcp.set_team_dispatcher(&session_id, &dispatcher); }
                 let catalog = if let Some(parent) = fork_catalog {
                     agy_mcp.adopt_catalog(&session_id, parent).map(|()| parent.clone())
                 } else if claude_child.is_some() {
@@ -1349,6 +1349,26 @@ impl ProviderRegistry {
             if !api_child {
                 prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
             }
+            // An ordinary API Ultra session keeps its sealed catalog. The first cards
+            // are admitted on the SDK path; an API root can continue an existing board.
+            let team_root = ultra_root && resume_store.as_ref().is_some_and(|store| {
+                store.read_with(|db| Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM team_cards WHERE owner=?1)",
+                    [&session_id], |r| r.get::<_, bool>(0),
+                )?)).unwrap_or(false)
+            });
+            let team_child = child.as_ref().is_some_and(|c| c.native_team);
+            agy_mcp.set_team_access(&session_id, team_root, team_child);
+            // The surface is a property of the role, never of whether a delivery is pending.
+            crate::agy_mcp::team::extend_native_schema(&mut request.tools_schema, team_root, team_child);
+            let pending_team = if team_root || team_child {
+                if let Some(store) = resume_store.as_ref() {
+                    // This may be the only API send after a handoff. Do not leave item 9 behind.
+                    let offer = store.read_with(|db| harness_store::team::offer_window(db, &session_id))
+                        .map_err(team_delivery_error)?;
+                    append_team_offer(&mut request, offer)
+                } else { None }
+            } else { None };
             keeper.parents.lock().expect("cache parents").insert(
                 session_id.clone(),
                 crate::cache_keepalive::ParentTurnSnapshot {
@@ -1394,6 +1414,18 @@ impl ProviderRegistry {
                     return Err(error);
                 }
             };
+            // start returned the response stream for this exact prepared wire.
+            // A prepare failure, rejected send, preview or prefetch never advances the cursor.
+            if let Some((through, note)) = pending_team {
+                input_control.record_sent_team_note(note);
+                let sid = session_id.clone();
+                if let Err(error) = resume_store.as_ref().expect("team delivery store").write_with(move |tx, _| {
+                    harness_store::team::advance(tx, &sid, through)
+                }) {
+                    // The sent response is still valid. Keep it, as on the SDK path.
+                    eprintln!("Ultra team delivery cursor was not saved: {error}");
+                }
+            }
             let inner: ModelStream = Box::pin(crate::provider_catalog::HealthStream {
                 inner,
                 catalog,
@@ -1423,6 +1455,25 @@ impl ProviderRegistry {
             Ok(with_request_backend(wrapped, cache_identity))
         })
     }
+}
+
+fn team_delivery_error(error: harness_store::StoreError) -> ProviderError {
+    ProviderError::Protocol { message: format!("Ultra team delivery: {error}") }
+}
+
+pub(super) fn append_team_offer(request: &mut PreparedRequest, offer: Option<harness_store::team::TeamOffer>) -> Option<(i64, Message)> {
+    let offer = offer?;
+    let note = Message {
+        id: harness_types::MessageId::new(format!("team-{}-{}", request.session_id.as_str(), offer.through)),
+        seq: request.messages.last().map_or(1, |m| m.seq + 1),
+        role: Role::User,
+        blocks: vec![Block::HarnessNote { source: "team".into(), text: offer.text }],
+        source: Provenance::CoreSynthetic,
+        extracted_notes: vec![], skeletal_summary: String::new(), canonical_bytes_ref: None,
+        is_pinned: false, complete: true, native_items: vec![],
+    };
+    request.messages.push(note.clone());
+    Some((offer.through, note))
 }
 
 /// 真实预取决策模型适配器：调用 low 档位 RequestProvider 并解析 JSON 切片决策。

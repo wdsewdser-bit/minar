@@ -815,7 +815,13 @@ impl RuntimeService {
             .clamp(1, 500) as i64;
 
         let items = list_subagents(&self.store, Some(&self.registry), &session_id, Some(limit))?;
-        Ok(json!({ "items": items }))
+        let mut result = json!({ "items": items });
+        if params["include_team_board"] == true {
+            result["team_board"] = self.store.read_with(|db| {
+                harness_store::team::read_root(db, &session_id, "")
+            })?;
+        }
+        Ok(result)
     }
 }
 

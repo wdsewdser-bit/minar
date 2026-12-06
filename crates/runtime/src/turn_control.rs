@@ -10,10 +10,12 @@ pub struct TurnInputControl {
     /// Guards admission and counts the tool calls the native run still has open.
     fence: Mutex<usize>,
     state: watch::Sender<TurnInputState>,
+    // Only the actual API transport knows which note made it into a sent request.
+    sent_team_note: Mutex<Option<harness_types::Message>>,
 }
 
 impl Default for TurnInputControl {
-    fn default() -> Self { Self { fence: Mutex::new(0), state: watch::channel(TurnInputState::default()).0 } }
+    fn default() -> Self { Self { fence: Mutex::new(0), sent_team_note: Mutex::default(), state: watch::channel(TurnInputState::default()).0 } }
 }
 
 /// One tool call of a native run, from its arrival at the host until its result is returned.
@@ -28,6 +30,12 @@ impl Drop for OpenToolCall {
 }
 
 impl TurnInputControl {
+    pub fn record_sent_team_note(&self, note: harness_types::Message) {
+        *self.sent_team_note.lock().expect("sent team note") = Some(note);
+    }
+    pub(crate) fn take_sent_team_note(&self) -> Option<harness_types::Message> {
+        self.sent_team_note.lock().expect("sent team note").take()
+    }
     pub fn state(&self) -> TurnInputState { *self.state.borrow() }
     pub fn subscribe(&self) -> watch::Receiver<TurnInputState> { self.state.subscribe() }
     /// Marks an input as waiting and returns how many tool calls are open at that instant.

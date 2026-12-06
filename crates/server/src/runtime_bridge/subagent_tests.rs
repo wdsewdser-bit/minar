@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "subagent_background_tests.rs"]
 mod background;
+#[path = "ultra_api_tests.rs"]
+mod ultra_api;
 
 enum ScriptAction {
     Events(Vec<ModelEvent>),
@@ -652,8 +654,24 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   const env = Object.values(p.mcp_servers)[0].env;
   const team = __TEAM__;
   if (p.model === 'claude-low') {
-    if (team && p.team_updates_endpoint) throw Error('root must not receive the child injection endpoint');
+    if (team !== !!p.team_updates_endpoint) throw Error('wrong team delivery scope at root');
     const prompt = JSON.stringify(p.prompt ?? '');
+    if (team && prompt.includes('<task-notification>')) {
+      const auth = {'Content-Type':'application/json', 'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN};
+      const post = args => fetch(env.HARNESS_MCP_ENDPOINT, {method:'POST', headers:auth,
+        body:JSON.stringify({tool:'team',arguments:args})}).then(r=>r.json());
+      const board = await post({action:'read'});
+      if (!board.ok) throw Error(board.output);
+      const card = JSON.parse(board.output).cards[0];
+      if (card.card_state !== 'ready_to_verify' || card.job_state !== 'succeeded' || card.artifacts.length !== 1)
+        throw Error('finished card was not ready for judgment: '+JSON.stringify(card));
+      const decision = await post({action:'decide',question:card.open_questions[0].id,text:'Use the stable fixture'});
+      if (!decision.ok) throw Error(decision.output);
+      const artifact = await post({action:'read',card:card.label,evidence:card.artifacts[0]});
+      if (!artifact.ok || !artifact.output.includes('CLUE_42')) throw Error('owner cannot inspect the cited artifact');
+      const accepted = await post({action:'accept',card:card.label,evidence:card.artifacts[0]});
+      if (!accepted.ok || !JSON.parse(accepted.output).accepted) throw Error('judgment was not accepted: '+accepted.output);
+    }
     const out = prompt.includes('<task-notification>') ? { ok: true, output: 'NOTIFIED:' + prompt } : await (await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
@@ -712,6 +730,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
       if ((await post({action:'post_fact',text:'not bound',evidence:'e999999'})).ok) throw Error('forged evidence accepted');
       const bound = await post({action:'post_fact',text:'fixture interface',evidence});
       if (!bound.ok) throw Error('fact did not bind to admitted card: '+bound.output);
+      const question = await post({action:'ask',owner:'owner',text:'Which fixture should be used?'});
+      if (!question.ok) throw Error('child could not ask owner: '+question.output);
+      if ((await post({action:'accept',evidence})).ok) throw Error('child self-accepted');
       const empty = await fetch(p.team_updates_endpoint, {method:'POST',headers:auth,body:JSON.stringify({op:'offer'})}).then(r=>r.json());
       if (empty.through !== null) throw Error('publisher received its own unmatched fact');
     }
@@ -838,6 +859,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
             let raw = board.to_string();
             assert!(raw.contains("fixture interface") && raw.contains("direct_owner"), "{raw}");
             assert!(!raw.contains("not bound"), "{raw}");
+            assert_eq!(board["cards"][0]["card_state"], "accepted");
+            assert_eq!(board["cards"][0]["questions"][0]["decision"], "Use the stable fixture");
             Ok(())
         }).unwrap();
     }

@@ -3085,6 +3085,12 @@ where
 
     async fn on_inflight_completed(&mut self, mut turn: ActiveTurn, res: InFlightDone) {
         self.settle_step_input(&mut turn);
+        if let Some(note) = turn.input_control.take_sent_team_note() {
+            // Preserve the exact sent prefix for later requests, even if the
+            // response stream ended in an error. A handoff may later compact it.
+            self.next_msg_seq = self.next_msg_seq.max(note.seq + 1);
+            turn.messages.push(note);
+        }
         match res {
             InFlightDone::EarlyStop(context, decision) => {
                 let reason = if turn.cancel.is_cancelled() { "cancelled" }

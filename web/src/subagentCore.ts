@@ -535,15 +535,27 @@ export function shouldPollSubagents(open: boolean, items: readonly SubagentItem[
   return open && hasRunningSubagent(items);
 }
 
+/** Board reads follow committed parent-stream changes, including when no job is running. */
+export function boardChanged(type: string) {
+  return type === "team.changed" || type === "subagent.started" || type === "subagent.completed" || type === "subagent.failed";
+}
+
 export class SubagentRefreshGate {
   private readonly inFlight = new Set<string>();
-  tryEnter(sessionId: string): boolean {
-    if (!sessionId || this.inFlight.has(sessionId)) return false;
+  private readonly pendingBoard = new Set<string>();
+  tryEnter(sessionId: string, includeBoard = false): boolean {
+    if (!sessionId) return false;
+    if (this.inFlight.has(sessionId)) {
+      // A final board event can arrive while the previous read is in flight, after the workers stop.
+      if (includeBoard) this.pendingBoard.add(sessionId);
+      return false;
+    }
     this.inFlight.add(sessionId);
     return true;
   }
-  leave(sessionId: string): void {
+  leave(sessionId: string): boolean {
     this.inFlight.delete(sessionId);
+    return this.pendingBoard.delete(sessionId);
   }
   isInFlight(sessionId: string): boolean {
     return this.inFlight.has(sessionId);

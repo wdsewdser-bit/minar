@@ -24,7 +24,7 @@ fn job(c:&mut Connection,run:&str,child:&str,need:Option<(&str,&str)>) -> Backgr
 }
 fn spec(run:&str,child:&str,need:Option<(&str,&str)>) -> BackgroundSubagentJob {
     BackgroundSubagentJob{id:format!("job-{child}"),parent:"owner".into(),child:child.into(),call:format!("call-{child}"),origin_run:run.into(),
-        team:Some(TeamCardSpec{task:format!("Task {child}"),needs:need.map(|(producer,key)| TeamNeed{producer:producer.into(),key:key.into()})})}
+        team:Some(TeamCardSpec{acceptance:None,task:format!("Task {child}"),needs:need.map(|(producer,key)| TeamNeed{producer:producer.into(),key:key.into()})})}
 }
 fn publish(c:&mut Connection,producer:&str,key:Option<&str>,text:&str,e:Option<i64>)->Value{
     let tx=c.transaction().unwrap(); let fact=team::post_fact(&tx,producer,key,text,e).unwrap(); tx.commit().unwrap();fact
@@ -96,6 +96,8 @@ fn prior_unmatched_fact_stays_owner_only_and_ordered_pages_are_not_lost() {
           VALUES ('synthetic-result','p',7,'tool.state',1,0,'{}')",[]).unwrap();
     for i in 1..10 { publish(&mut c,"p",Some("schema"),&format!("item-{i}"),Some(7)); }
     let first=team::offer(&c,"c").unwrap().unwrap();
+    let rollover=team::offer_window(&c,"c").unwrap().unwrap();
+    assert_eq!(rollover.through,10);assert!(rollover.text.contains("item-1") && rollover.text.contains("item-9"));
     assert_eq!(first.through,9);assert!(!first.text.contains("already published"));
     let tx=c.transaction().unwrap();team::advance(&tx,"c",first.through).unwrap();tx.commit().unwrap();
     let second=team::offer(&c,"c").unwrap().unwrap();assert_eq!(second.through,10);
@@ -117,4 +119,152 @@ fn lone_finished_consumer_does_not_swallow_late_publications() {
     assert!(team::offer(&c,"c").unwrap().is_none());
     let row=team::read_root(&c,"owner","a").unwrap();
     assert_eq!(row["facts"][0]["matching_recipients"],0);assert_eq!(row["active"],true);
+}
+
+fn checked(c:&mut Connection, child:&str)->BackgroundSubagentJob {
+    use team::TeamAcceptance;
+    let tx=c.transaction().unwrap(); session(&tx,child,Some("owner"));
+    let mut j=spec("board",child,None);
+    j.team.as_mut().unwrap().acceptance=Some(TeamAcceptance::NamedTest{command:"test fixture".into(),cwd:"src".into()});
+    j.insert(&tx,0).unwrap();tx.commit().unwrap();j
+}
+fn settle(c:&mut Connection,j:&BackgroundSubagentJob,state:&str){
+    let tx=c.transaction().unwrap(); let _=settle_background_subagent_in_tx(&tx,j,state,json!({"call_id":j.call}),json!({"output":"report"}),10).unwrap();
+    tx.commit().unwrap();
+}
+fn state(c:&Connection,child:&str)->String {
+    c.query_row("SELECT card_state FROM team_cards WHERE child=?1",[child],|r|r.get(0)).unwrap()
+}
+fn resume(c:&mut Connection,j:&BackgroundSubagentJob,id:&str)->BackgroundSubagentJob {
+    let mut next=j.clone();next.id=id.into();next.call=format!("call-{id}");next.team=None;next.origin_run="later-owner-turn".into();
+    let tx=c.transaction().unwrap();next.insert(&tx,5).unwrap();tx.commit().unwrap();next
+}
+fn start(c:&mut Connection,j:&BackgroundSubagentJob)->team::CheckTicket {
+    let tx=c.transaction().unwrap();let t=team::begin_check(&tx,&j.child,&j.id,"test fixture","src").unwrap().unwrap();
+    tx.commit().unwrap();t
+}
+fn end(c:&mut Connection,t:&team::CheckTicket,code:Option<i32>) {
+    let tx=c.transaction().unwrap();team::finish_check(&tx,t,code).unwrap();tx.commit().unwrap();
+}
+fn event(c:&Connection,child:&str,kind:&str,body:Value)->i64 {
+    let seq:i64=c.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",[child],|r|r.get(0)).unwrap();
+    c.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,?2,?3,?4,1,1,?5)",
+        (format!("fixture-{child}-{seq}"),child,seq,kind,body.to_string())).unwrap();seq
+}
+fn artifact(c:&mut Connection,j:&BackgroundSubagentJob)->i64 {
+    let seq=event(c,&j.child,"tool.state",json!({"state":"completed","name":"read","meta":{"path":"notes.txt"},"output":"actual fixture body"}));
+    let tx=c.transaction().unwrap();team::register_read(&tx,&j.child,&j.id,seq).unwrap();tx.commit().unwrap();seq
+}
+
+#[test]
+fn latest_exact_check_after_current_attempt_writes_only_and_settlement_is_not_approval() {
+    let mut c=db(); let j=checked(&mut c,"a");
+    let tx=c.transaction().unwrap();
+    for (cmd,cwd) in [("TEST fixture","src"),("test fixture",".")] {
+        assert!(team::begin_check(&tx,"a",&j.id,cmd,cwd).unwrap().is_none());
+    }
+    tx.commit().unwrap();
+    let t=start(&mut c,&j);
+    let tx=c.transaction().unwrap();team::record_write(&tx,"a",&j.id).unwrap();tx.commit().unwrap();
+    event(&c,"a","file.change",json!({"phase":"applied"}));
+    end(&mut c,&t,Some(0)); // Out-of-order exit after a write: not a check of those bytes.
+    assert!(!team::has_green_check(&c,"a",&j.id).unwrap());
+    let older=start(&mut c,&j); let newer=start(&mut c,&j);
+    end(&mut c,&newer,Some(2));end(&mut c,&older,Some(0));
+    assert!(!team::has_green_check(&c,"a",&j.id).unwrap());
+    settle(&mut c,&j,"succeeded");assert_eq!(state(&c,"a"),"needs_work");
+    let j2=resume(&mut c,&j,"new");assert_eq!(state(&c,"a"),"running");
+    end(&mut c,&newer,Some(0)); settle(&mut c,&j,"failed");
+    assert_eq!(team::team_for_child(&c,"a").unwrap().as_deref(),Some("board"));
+    assert!(!team::has_green_check(&c,"a",&j2.id).unwrap());
+    let retry=start(&mut c,&j2);end(&mut c,&retry,Some(0));assert_eq!(state(&c,"a"),"running");
+    settle(&mut c,&j2,"succeeded");assert_eq!(state(&c,"a"),"accepted");
+    let later=resume(&mut c,&j2,"unrelated");assert_ne!(later.id,j2.id);
+    let tx=c.transaction().unwrap();team::record_write(&tx,"a",&later.id).unwrap();tx.commit().unwrap();
+    event(&c,"a","file.change",json!({"phase":"applied"}));assert_eq!(state(&c,"a"),"accepted");
+}
+
+#[test]
+fn late_terminal_result_of_old_attempt_does_not_move_resumed_card() {
+    let mut c=db();let a=job(&mut c,"board","a",None);let b=resume(&mut c,&a,"newer");
+    settle(&mut c,&a,"succeeded");assert_eq!(state(&c,"a"),"running");
+    settle(&mut c,&b,"failed");assert_eq!(state(&c,"a"),"needs_work");
+}
+
+#[test]
+fn judgment_requires_direct_owner_current_read_and_missing_gap_reminds_once() {
+    let mut c=db();let old=job(&mut c,"board","runner",None);
+    let n=artifact(&mut c,&old);let old_handle=team::evidence_handle("runner",n);
+    settle(&mut c,&old,"failed");let j=resume(&mut c,&old,"new-job");
+    let n=artifact(&mut c,&j);let current=team::evidence_handle("runner",n);
+    publish(&mut c,"runner",None,"The fixture is readable",Some(n));
+    settle(&mut c,&j,"succeeded");assert_eq!(state(&c,"runner"),"ready_to_verify");
+    let tx=c.transaction().unwrap();
+    assert_eq!(team::read_artifact(&tx,"owner","runner",&current).unwrap()["output"],"actual fixture body");
+    assert!(team::read_artifact(&tx,"owner","runner",&old_handle).is_err());
+    assert!(team::read_artifact(&tx,"unrelated","runner",&current).is_err());
+    assert!(team::accept(&tx,"runner","runner",&current).is_err());
+    assert!(team::accept(&tx,"unrelated","runner",&current).is_err());
+    let first=team::accept(&tx,"owner","runner","").unwrap();assert_eq!(first["accepted"],false);assert!(first["reminder"].is_string());
+    let again=team::accept(&tx,"owner","runner",&old_handle).unwrap();assert_eq!(again["accepted"],false);assert!(again["reminder"].is_null());
+    assert_eq!(team::accept(&tx,"owner","runner",&current).unwrap()["accepted"],true);
+    tx.commit().unwrap();assert_eq!(state(&c,"runner"),"accepted");
+    assert_eq!(team::read_root(&c,"owner","board").unwrap()["cards"][0]["artifacts"],json!([current]));
+}
+
+#[test]
+fn question_and_decision_share_fact_cursor_for_the_exact_named_recipients() {
+    let mut c=db();job(&mut c,"board","writer",None);
+    job(&mut c,"board","reader",Some(("writer","schema")));job(&mut c,"board","other",None);
+    publish(&mut c,"writer",None,"facts before questions",None);
+    let tx=c.transaction().unwrap();let q=team::ask(&tx,"reader","reader","owner","Use v2?").unwrap()["id"].as_i64().unwrap();
+    assert!(team::decide(&tx,"other",q,"v1").is_err());
+    assert!(team::ask(&tx,"other","reader","owner","not my card").is_err());tx.commit().unwrap();
+    let owner_offer=team::offer(&c,"owner").unwrap().unwrap();assert!(owner_offer.text.contains("Use v2?"));
+    let tx=c.transaction().unwrap();team::advance(&tx,"owner",owner_offer.through).unwrap();
+    team::decide(&tx,"owner",q,"yes, use v2").unwrap();assert!(team::decide(&tx,"owner",q,"no").is_err());
+    tx.commit().unwrap();assert!(team::offer(&c,"owner").unwrap().is_none());
+    let reader=team::offer(&c,"reader").unwrap().unwrap();assert!(reader.text.contains("facts before questions")&&reader.text.contains("yes, use v2"));
+    assert!(!reader.text.contains("Use v2?"));assert!(team::offer(&c,"other").unwrap().is_none());
+    let tx=c.transaction().unwrap();team::advance(&tx,"reader",reader.through).unwrap();tx.commit().unwrap();
+    assert!(team::offer(&c,"reader").unwrap().is_none());
+    let b=team::read_board(&c,"board","reader").unwrap();assert_eq!(b["cards"][1]["open_questions"],json!([]));
+    assert_eq!(b["cards"][1]["questions"][0]["decision"],"yes, use v2");
+}
+
+#[test]
+fn unfinished_contract_gap_and_acceptance_gap_do_not_repeat_across_resumes() {
+    let mut c=db();let p=checked(&mut c,"writer");job(&mut c,"board","waiting",Some(("writer","interface")));
+    publish(&mut c,"writer",Some("interface"),"No artifact handle yet",None);
+    settle(&mut c,&p,"succeeded");let next=resume(&mut c,&p,"fresh-attempt");settle(&mut c,&next,"succeeded");
+    let mut stmt=c.prepare("SELECT payload FROM job_notification WHERE session_id='owner' ORDER BY rowid").unwrap();
+    let notices=stmt.query_map([],|r|r.get::<_,String>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+    assert!(notices[0].contains("interface") && notices[0].contains("test fixture"));
+    assert!(!notices[1].contains("interface") && !notices[1].contains("test fixture"));
+}
+
+#[test]
+fn migration_keeps_version_21_boards_reports_and_cursor() {
+    use harness_store::{apply_migrations_with,MIGRATIONS};
+    let mut c=Connection::open_in_memory().unwrap();apply_migrations_with(&mut c,&MIGRATIONS[..21]).unwrap();
+    c.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('ws','test','test',0);").unwrap();
+    session(&c,"owner",None);session(&c,"legacy",Some("owner"));
+    c.execute_batch("INSERT INTO job(id,session_id,kind,state,spec_json,created_at_ms,updated_at_ms)
+         VALUES ('old','owner','subagent','succeeded','{\"origin_run_id\":\"old-board\"}',0,0);
+         INSERT INTO team_card(child,job_id,task,through_seq) VALUES ('legacy','old','fixture',13);
+         INSERT INTO team_fact(producer,body,owner_fallback) VALUES ('legacy','fixture fact',1);").unwrap();
+    apply_migrations(&mut c).unwrap();
+    let b=team::read_root(&c,"owner","old-board").unwrap();assert_eq!(b["active"],true);
+    assert_eq!(b["cards"][0]["card_state"],"ready_to_verify");assert_eq!(b["facts"][0]["text"],"fixture fact");
+    assert_eq!(c.query_row("SELECT through_seq FROM team_card",[],|r|r.get::<_,i64>(0)).unwrap(),13);
+}
+
+
+#[test]
+fn terminal_attempt_cannot_gain_a_late_green_or_an_artifact_from_a_stale_reader() {
+    let mut c=db();let j=checked(&mut c,"c");let ticket=start(&mut c,&j);
+    settle(&mut c,&j,"succeeded");end(&mut c,&ticket,Some(0));assert_eq!(state(&c,"c"),"needs_work");
+    let _next=resume(&mut c,&j,"retry");
+    let seq=event(&c,"c","tool.state",json!({"name":"read","state":"completed"}));
+    let tx=c.transaction().unwrap();assert!(!team::register_read(&tx,"c",&j.id,seq).unwrap());tx.commit().unwrap();
 }

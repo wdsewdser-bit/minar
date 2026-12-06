@@ -104,8 +104,10 @@ pub(super) fn extract_read_hot_file(val: &Value) -> Option<(&str, &str)> {
     Some((path, rev_short))
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(super) struct HSummaryTracker {
+    // This host-only observer is scoped to the same run_code batch as the summary.
+    receipt_job: Option<team_receipts::ReceiptJob>,
     summary: HSummary,
     /// In-memory only (not serialized): (normalized_path, rev) -> [(start_line, end_line)].
     seen_reads: HashMap<(String, String), Vec<(usize, usize)>>,
@@ -126,6 +128,10 @@ struct CallMeta {
 }
 
 impl HSummaryTracker {
+    pub(super) fn with_team_job(receipt_job: Option<team_receipts::ReceiptJob>) -> Self {
+        Self { receipt_job, ..Self::default() }
+    }
+
     fn extract_meta(canonical: &str, args: &Value) -> CallMeta {
         CallMeta {
             fallback_path: args
@@ -515,14 +521,23 @@ impl SessionRunCodeHost {
                     let gw = self.gateway.lock().expect("gateway");
                     (gw.features().clone(), gw.workspace_root().to_owned(), gw.prepare_bash_call(args, cancel)?)
                 };
-                let result = execute().and_then(|mut output| {
+                let result = team_receipts::bash(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, execute).and_then(|mut output| {
                     self.gateway.lock().expect("gateway").finish_bash(&mut output);
                     Ok((serde_json::to_value(output)?, Vec::new()))
                 });
                 (feat, root, result)
             } else {
                 let mut gw = self.gateway.lock().expect("gateway");
-                (gw.features().clone(), gw.workspace_root().to_owned(), gw.call_tool_with_images(tool, args, cancel))
+                let result = gw.call_tool_with_images(tool, args, cancel);
+                // Record the successful inner edit before allowing the next h.* call.
+                // run_code's JS value and end-of-batch report lose this ordering.
+                if let (Some(job), Ok((value, _))) = (&self.h_summary.receipt_job, &result) {
+                    if is_file_write_tool(tool) && value["after_blake3"].as_str().is_some()
+                        && value["after_blake3"] != value["before_blake3"] {
+                        job.record_write()?;
+                    }
+                }
+                (gw.features().clone(), gw.workspace_root().to_owned(), result)
             };
             result.map(|(value, images)| {
                     self.images.extend(images);
