@@ -397,8 +397,10 @@ export function buildCreateSessionParams(opts: {
   title: string;
   defaultTitle: string;
   baselineTier: Tier;
+  ultra?: boolean;
 }): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
   const title = opts.title.trim() || opts.defaultTitle;
+  const route = opts.ultra ? { ultra: true } : { baseline_tier: opts.baselineTier };
   if (opts.mode === "custom") {
     const custom = opts.customWorkspacePath.trim();
     if (!custom) {
@@ -410,7 +412,7 @@ export function buildCreateSessionParams(opts: {
         workspace_id: custom,
         workspace_path: custom,
         title,
-        baseline_tier: opts.baselineTier,
+        ...route,
         policy_id: "default",
       },
     };
@@ -421,7 +423,7 @@ export function buildCreateSessionParams(opts: {
     params: {
       workspace_id: wsId,
       title,
-      baseline_tier: opts.baselineTier,
+      ...route,
       policy_id: "default",
     },
   };

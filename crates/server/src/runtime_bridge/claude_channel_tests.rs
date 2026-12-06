@@ -1,7 +1,7 @@
 use super::{w11_review_tests::Fixture, *};
 use harness_providers::ClaudeChannel;
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn claude_channel_defaults_to_sdk_and_persists_without_starting_a_cli() {
     let f = Fixture::new();
     let registry = &f.service.registry;

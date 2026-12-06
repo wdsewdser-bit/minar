@@ -662,7 +662,7 @@ impl ProviderRegistry {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
             if !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
-                agy_mcp.set_team_access(&session_id, false, false);
+                agy_mcp.set_team_access(&session_id, false, false, false);
             }
             if entry.kind == "claude-bridge" || entry.kind == "claude" {
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -689,10 +689,11 @@ impl ProviderRegistry {
                 let claude_child = child.as_ref().and_then(|child| child.claude.as_ref());
                 let fork_catalog = claude_child.and_then(|child| child.fork_catalog.as_ref());
                 let team_child = !interactive && claude_child.is_some_and(|child| child.team);
+                let team_lead = !interactive && child.as_ref().is_some_and(|child| child.team_lead);
                 let team_root = !interactive && child.is_none() && resume_store.as_ref()
                     .is_some_and(|store| crate::agy_mcp::team::ultra_enabled(store, &session_id));
                 let team_updates_endpoint = (team_child || team_root).then(|| endpoint.replace("/mcp/tool", "/mcp/team-updates"));
-                agy_mcp.set_team_access(&session_id, team_root, team_child);
+                agy_mcp.set_team_access(&session_id, team_root, team_child, team_lead);
                 if team_root || team_child { agy_mcp.set_team_dispatcher(&session_id, &dispatcher); }
                 let catalog = if let Some(parent) = fork_catalog {
                     agy_mcp.adopt_catalog(&session_id, parent).map(|()| parent.clone())
@@ -752,7 +753,7 @@ impl ProviderRegistry {
                 let mcp_env = ClaudeMcpSessionEnv {
                     readonly: readonly_child,
                     allow_session_logs: readonly_child,
-                    disable_subagent: claude_child.is_some() && fork_catalog.is_none(),
+                    disable_subagent: claude_child.is_some() && fork_catalog.is_none() && !team_lead,
                     disable_browser: claude_child.is_some_and(|child| !child.parent_browser_enabled || readonly_child),
                     catalog_id: Some(catalog.id),
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
@@ -1349,18 +1350,12 @@ impl ProviderRegistry {
             if !api_child {
                 prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
             }
-            // An ordinary API Ultra session keeps its sealed catalog. The first cards
-            // are admitted on the SDK path; an API root can continue an existing board.
-            let team_root = ultra_root && resume_store.as_ref().is_some_and(|store| {
-                store.read_with(|db| Ok(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM team_cards WHERE owner=?1)",
-                    [&session_id], |r| r.get::<_, bool>(0),
-                )?)).unwrap_or(false)
-            });
+            // A new Ultra root may deliberately start on a native API tier.
+            let team_root = ultra_root;
             let team_child = child.as_ref().is_some_and(|c| c.native_team);
-            agy_mcp.set_team_access(&session_id, team_root, team_child);
-            // The surface is a property of the role, never of whether a delivery is pending.
-            crate::agy_mcp::team::extend_native_schema(&mut request.tools_schema, team_root, team_child);
+            let team_lead = child.as_ref().is_some_and(|c| c.team_lead);
+            agy_mcp.set_team_access(&session_id, team_root, team_child, team_lead);
+            crate::agy_mcp::team::extend_native_schema(&mut request.tools_schema, team_root, team_child, team_lead);
             let pending_team = if team_root || team_child {
                 if let Some(store) = resume_store.as_ref() {
                     // This may be the only API send after a handoff. Do not leave item 9 behind.

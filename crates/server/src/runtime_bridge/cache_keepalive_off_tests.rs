@@ -1,5 +1,5 @@
 use super::*;
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabled_protection_retains_normal_cache_ttl() {
     let f = super::w11_review_tests::Fixture::new();
     let sid = f.create();

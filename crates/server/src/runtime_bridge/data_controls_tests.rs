@@ -3,7 +3,7 @@ use super::w11_review_tests::Fixture;
 use harness_types::TokenUsage;
 fn ui2_command(id:&str,mut params:Value)->Value {params["command"]=json!({"id":id,"created_at_ms":auth::now_ms()});params}
 async fn ui2_wait(f:&Fixture,sid:&str) {for _ in 0..400 {if f.service.store.list_events(sid,0,1000).unwrap().iter().any(|e|e.event_type=="run.finished"){return;}tokio::time::sleep(Duration::from_millis(10)).await;}panic!("run did not finish");}
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion() {
     let f=Fixture::new();let sid=f.create();
     let a=f.service.store.put_attachment(&sid,"att_ui2","notes.txt","text/plain",b"untrusted file",auth::now_ms()).unwrap();
@@ -23,7 +23,7 @@ async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion(
     }
     assert!(serde_json::to_string(&f.model.requests.lock().unwrap()[0]).unwrap().contains("[User file attachment:"));let _=accepted;
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{session_id:sid.clone(),agy_gateway_route:None,message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,rev:0,text:String::new(),reasoning:String::new()}));
     let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into(),has_context_snapshot:false,pending_event:None,stream_open:Arc::new(AtomicBool::new(true))};
@@ -34,7 +34,7 @@ async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let events=f.service.store.list_events(&sid,0,1000).unwrap();let ordered:Vec<_>=events.iter().filter(|e|e.event_type=="message.part"||e.event_type=="tool.state").map(|e|if e.event_type=="tool.state"{"tool".into()}else{e.payload_json["text"].as_str().unwrap().to_owned()}).collect();assert_eq!(ordered,vec!["think","before","tool","after"]);
     let replay=f.service.store.list_events(&sid,0,1000).unwrap();assert_eq!(events,replay);
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
  let f=Fixture::new();let sid=f.create();
  f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"done".into()},ModelEvent::Usage{usage:TokenUsage{input_tokens:100,cache_read_tokens:200,cache_write_tokens:50,cache_write_known:true,..Default::default()}}]);
@@ -45,7 +45,7 @@ async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
  assert_eq!(f.service.registry.model_window("agy","gemini-4-hydrogen"),Some(512_000));
  assert_eq!(f.service.registry.model_window("openai","gpt-6.1-sol"),Some(256_000));
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_local_estimate_keeps_system_and_tool_overhead() {
  let f=Fixture::new();let sid=f.create();
  f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 9000 }]);
@@ -58,7 +58,7 @@ async fn ui2_local_estimate_keeps_system_and_tool_overhead() {
  assert_eq!(super::context_usage::local_context_estimate(&f.service.store,&sid,provider,"other",None,&[]).unwrap(),0);
  f.shutdown().await;
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_turn() {
  let f=Fixture::new();let sid=f.create();
  let before=f.service.usage_get(json!({"session_id":sid})).unwrap();
@@ -71,7 +71,7 @@ async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_t
  assert_eq!(after["context_usage"]["source"],"local_estimated");
  assert!(after["context_usage"]["context_tokens"].as_u64().unwrap_or(0)>0);
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     let f = Fixture::new();
     let sid = f.create();
@@ -137,7 +137,7 @@ async fn ui2_interrupted_turn_keeps_last_reported_usage() {
     assert_eq!(restarted.usage_get(json!({"session_id":sid})).unwrap()["context_usage"]["context_tokens"], 56);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_window() {
     let f = Fixture::new();
     let sid = f.create();
@@ -169,7 +169,7 @@ async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_wi
     assert_ne!(newer["context_usage_view_revision"], after["context_usage_view_revision"]);
     assert_eq!(newer["context_usage"]["context_tokens"], 2_000);
 }
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn ui2_context_and_provider_class_queries() {
  let f=Fixture::new();let sid=f.create();let value=f.service.usage_get(json!({"session_id":sid})).unwrap();assert_eq!(value["current_provider"]["provider_class"],"custom_api");assert_eq!(value["current_provider"]["cache_only"],true);assert!(value["current_provider"]["quota_bucket_ids"].as_array().unwrap().is_empty());assert_eq!(value["context_usage"]["source"],"none");assert!(value["context_usage"]["context_tokens"].is_null());assert!(value["context_usage"]["used_percent"].is_null());assert_eq!(value["context_usage"]["context_window"],256_000);assert_eq!(value["context_usage"]["context_window_source"],"global");assert!(value["context_usage"]["physical_window"].is_null());assert_eq!(value["context_usage"]["clamped"],false);
  assert_eq!(crate::usage::provider_class("claude-bridge"),"claude-bridge");assert_eq!(crate::usage::provider_class("chatgpt"),"gpt");assert_eq!(crate::usage::provider_class("agy"),"agy");
@@ -177,7 +177,7 @@ async fn ui2_context_and_provider_class_queries() {
  f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn ui2_models_default_enabled_filter_persist_and_protect_tier() {
     let f=Fixture::new();
     assert_eq!(f.service.model_list(json!({}))["items"].as_array().unwrap().len(),2);
@@ -190,7 +190,7 @@ async fn ui2_models_default_enabled_filter_persist_and_protect_tier() {
     assert!(!registry.model_enabled("test","two"));assert!(registry.model_enabled("test","new-model"));
     assert_eq!(f.service.tier_list().unwrap()["available_models"].as_array().unwrap().len(),1);
 }
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn tier_list_returns_only_saved_overrides_for_requested_workspace() {
     let f = Fixture::new();
     f.service.tier_set(&f.admin, ui2_command("project-tier", json!({
@@ -212,7 +212,7 @@ async fn tier_list_returns_only_saved_overrides_for_requested_workspace() {
     assert_eq!(restarted.tier_list_for_workspace(Some("other")).unwrap()["project_tiers"], json!([]));
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     let f=Fixture::new();let sid=f.create();
     let path=f._dir.path().join("config.json");
@@ -247,13 +247,13 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     let disk:Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();assert_eq!(disk["providers"],json!([]));
     f.shutdown().await;
 }
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn ui2_pending_submission_blocks_force_delete() {
     let f=Fixture::new();f.service.pending_submissions.lock().unwrap().insert("pending".into(),1);
     assert_eq!(f.service.provider_delete(&f.admin,json!({"provider_id":"test","force":true})).await.unwrap_err().message,"PROVIDER_BUSY");
 }
 #[cfg(windows)]
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn ui2_delete_single_saved_decision_key() {
     let f=Fixture::new();let path=f._dir.path().join("config.json");std::fs::write(&path,"{}").unwrap();
     f.service.registry.configure_catalog(path,vec![]);
@@ -264,7 +264,7 @@ async fn ui2_delete_single_saved_decision_key() {
 }
 
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_table_folds_variants_and_expands_on_request() {
     let f = Fixture::new();
     f.service.registry.register(ProviderEntry {
@@ -317,7 +317,7 @@ async fn unified_table_folds_variants_and_expands_on_request() {
     assert_eq!(reqs.last().unwrap().model_id, "gemini-4-argon-high");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_table_override_precedence_and_rpc_persistence() {
     let f = Fixture::new();
     f.service.registry.register(ProviderEntry {
@@ -452,7 +452,7 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_tier_context_window_inheritance_validation_and_restart_persistence() {
     let f = Fixture::new();
     let sid = f.create();
@@ -542,7 +542,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     assert_eq!(u6["context_usage"]["context_window_source"], "global");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
     let f = Fixture::new();
     f.service.registry.register(ProviderEntry {

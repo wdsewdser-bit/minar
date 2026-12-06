@@ -1,7 +1,7 @@
 use super::w11_review_tests::Fixture;
 use super::*;
 use harness_providers::ImageResolver;
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_not_mint_images() {
     let f = Fixture::new();
     let sid = f.create();
@@ -64,7 +64,7 @@ fn run_code_text_cannot_be_parsed_into_images() {
     assert!(result.images.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_history_images_state_their_origin() {
     use harness_types::events::{Message, Provenance, Role};
     let f = Fixture::new();

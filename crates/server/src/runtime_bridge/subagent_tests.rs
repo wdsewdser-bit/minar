@@ -234,7 +234,7 @@ fn tool_call_events(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_subagent_success_preserves_main_cache_read_and_uses_med_model() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -387,7 +387,7 @@ anchor line 2
     assert!(tool_states.iter().any(|e| e["state"] == "completed" && e["model"] == "model-med" && e["summary"].is_string()));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_low(tool_call_events("f1", "bash", json!({"cmd": "node -e \"process.exit(2)\""})));
@@ -421,7 +421,7 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
     assert!(sub_states[0]["output"].as_str().unwrap().contains("子代理失败，主会话保持原模型继续"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     f.service
@@ -481,7 +481,7 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     assert!(sub_states[0]["error"].as_str().unwrap().contains("deadline exceeded"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -530,7 +530,7 @@ async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
     assert_eq!(output.matches(marker).count(), 1, "no duplicate file body in the timeout excerpt");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     let (f, provider, sid) = setup_tiered_fixture("ask").await;
 
@@ -617,17 +617,17 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     assert!(cancel_flag.load(Ordering::SeqCst), "cancelling parent turn must cancel child subagent");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_subagent_path_works_end_to_end() {
     exercise_claude_bridge_subagent(false, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_background_subagent_wakes_parent_via_mcp() {
     exercise_claude_bridge_subagent(true, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_ultra_team_admits_card_and_binds_evidence() {
     exercise_claude_bridge_subagent(true, true).await;
 }
@@ -675,7 +675,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     const out = prompt.includes('<task-notification>') ? { ok: true, output: 'NOTIFIED:' + prompt } : await (await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false, ...(team ? {team_card:{}} : {}) } }),
+      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false, ...(team ? {tier:'med', team_card:{}} : {}) } }),
     })).json();
     const reply = out.ok ? 'PARENT_GOT:' + out.output : 'PARENT_ERR:' + out.output;
     emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'u1', message: { content: [{ type: 'text', text: reply }] } } });
@@ -956,7 +956,7 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     assert!(tail_msg["content"].as_str().unwrap().contains("<harness_note source=\"harness_runtime\">"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_brief_includes_files_named_by_failed_commands() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -1017,7 +1017,7 @@ fn machine_model(f: &Fixture, tier: &str) -> String {
 /// 而不是 DB 里旧的（等于内置默认的）med；界面改过、config 没变的档位不被覆盖。
 /// Regression: after the DB was seeded, a config.json med edit must drive the anti-slump subagent;
 /// tiers changed via tier.set with an unchanged config are kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_follows_user_config_med_over_stale_db_binding() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     // DB 现状：med=model-med（等于内置默认）；low 被界面改成 model-ui-low。
@@ -1066,7 +1066,7 @@ async fn subagent_follows_user_config_med_over_stale_db_binding() {
     assert_eq!(machine_model(&f, "med"), "model-high");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_images_but_cannot_nest() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -1164,7 +1164,7 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
     assert!(system.contains("REPORT_SPEC"), "main session prompt asks for periodic reports");
 }
 
-#[tokio::test(start_paused = true)]
+#[harness_fixture_test::test(start_paused = true)]
 async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
     use futures_util::stream;
     struct PacedStreamProvider;
@@ -1276,7 +1276,7 @@ fn initialize_rollover_file(f: &Fixture) {
     std::fs::write(f._dir.path().join("data/workspaces/isolated/rollover.txt"), "RECENT_TOOL_EVIDENCE").unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resume_says_so() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1316,7 +1316,7 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
     assert!(last.contains("上次是被换窗上限中断的") && last.contains("CARRY_ON") && last.contains("ALL_CHECKS_GREEN"), "{last}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_child_interruption_is_reported_and_listed_as_paused() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1336,7 +1336,7 @@ async fn background_child_interruption_is_reported_and_listed_as_paused() {
     assert_eq!(list["items"][0]["state"], "paused", "{list}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_progressing_windows_run_to_the_hard_cap() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1350,7 +1350,7 @@ async fn api_child_progressing_windows_run_to_the_hard_cap() {
     assert!(text.contains("换窗预算已用尽（12 次）") && text.contains("LEDGER_STEP_13"), "{text}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-low");
@@ -1384,7 +1384,7 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     assert!(first_new_window.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("RECENT_TOOL_EVIDENCE"))));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_provider_failure_returns_partial_and_child_lifecycle_is_private() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     initialize_rollover_file(&f);
@@ -1458,7 +1458,7 @@ fn assert_note_followup(request: &PreparedRequest) {
     assert!(last.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("请继续原任务"))));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_at_force() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1475,7 +1475,7 @@ async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_a
     assert!(summary.contains("换窗预算已用尽（0 次）") && summary.contains("URGE_LEDGER") && summary.contains("FORCE_LEDGER"), "{summary}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_note_only_rolls_at_urge_not_hint_and_resets_streak_in_new_window() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1496,7 +1496,7 @@ async fn api_child_note_only_rolls_at_urge_not_hint_and_resets_streak_in_new_win
     assert_eq!(reports[0]["partial"], false);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_two_note_only_responses_without_rollover_return_partial_ledger() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1514,7 +1514,7 @@ async fn api_child_two_note_only_responses_without_rollover_return_partial_ledge
     assert!(!summary.contains("换窗预算已用尽"), "{summary}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_tool_step_breaks_the_note_only_streak_without_rollover() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1541,7 +1541,7 @@ fn prose_with_note_step(prose: &str, marker: &str, input_tokens: u64) -> Vec<Mod
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_soft_watermark_is_silent_and_prose_with_note_still_rolls() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1574,7 +1574,7 @@ async fn api_child_soft_watermark_is_silent_and_prose_with_note_still_rolls() {
     assert_eq!(f.events(&child, "run.finished")[0]["status"], "succeeded");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1591,7 +1591,7 @@ async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used
     assert_eq!(f.events(&child, "run.finished")[0]["status"], "failed");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_subagent_child_session_lifecycle_list_readonly_and_cleanup() {
     let f = Fixture::new();
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -1814,7 +1814,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_image_delivery_and_writable_tools_parity() {
     struct NoVisionProvider;
     impl RequestProvider for NoVisionProvider {
@@ -2022,7 +2022,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_latest() {
     let f = Fixture::new();
     let script = f._dir.path().join("claude-child-window.mjs");
@@ -2221,7 +2221,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_resume_claude_native_restart_and_legacy_fallback() {
     let f = Fixture::new();
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -2473,7 +2473,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_resume_api_history_and_errors() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let other_sid = f.service.session_create(&f.admin, command("create-other", json!({
@@ -2587,7 +2587,7 @@ async fn subagent_resume_api_history_and_errors() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     let f = Fixture::new();
     let chars = |s: &str| s.chars().count();
@@ -2654,7 +2654,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     assert!(summary.contains("earlier entries omitted") && summary.contains("第11轮任务") && !summary.contains("第0轮任务"), "{summary}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspective() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     f.service.session_update(&f.admin, command("ultra-on", json!({
@@ -2709,7 +2709,7 @@ async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspec
     assert_eq!(started[1]["context"], "fresh");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parent_receives_final_subagent_report_tail_and_can_page_the_full_report() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let prefix = "证".repeat(16_000);
@@ -2743,7 +2743,7 @@ END_OF_SUBAGENT_REPORT";
     assert_eq!(restored, format!("{prefix}{conclusion}"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_fork_rejects_conflicting_route_options_before_starting_child() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_low(tool_call_events("bad-fork", "subagent", json!({
@@ -2759,7 +2759,7 @@ async fn default_fork_rejects_conflicting_route_options_before_starting_child() 
     assert!(received.contains("conflicting tier, model, thinking") && received.contains("context=fresh"), "{received}");
 }
 
-#[tokio::test(start_paused = true)]
+#[harness_fixture_test::test(start_paused = true)]
 async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
@@ -2774,4 +2774,220 @@ async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
     assert!(start.elapsed() <= Duration::from_secs(61), "{:?}", start.elapsed());
     drop(runner);
     f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaults() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let root = sid.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [&root])?;
+        Ok(())
+    }).unwrap();
+    // The synthetic runner is invoked directly; a real request registers its channel before tools run.
+    f.service.registry.agy_mcp().set_team_access(&sid,true,false,false);
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let admit = |call: &str, args: Value| runner.dispatch_subagent(CallId::new(call), args,
+        CancellationToken::new(), Some(RunId::new("synthetic-board")));
+    async fn completed(f: &Fixture, result: ToolExecResult) -> String {
+        assert!(!result.is_error, "{}", result.output);
+        let id=result.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.service.registry.subagent_runs.lock().unwrap().contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("synthetic child settled");
+        id
+    }
+    let snapshots = |id: &str| f.service.store.read_with(|db| {
+        let mut q=db.prepare("SELECT json_array(json_extract(spec_json,'$.tier'),json_extract(spec_json,'$.provider_id'),
+            json_extract(spec_json,'$.model_id'),json_extract(spec_json,'$.thinking')) FROM job
+            WHERE kind='subagent' AND json_extract(spec_json,'$.child_id')=?1 ORDER BY rowid")?;
+        let rows=q.query_map([id],|r| r.get::<_,String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+    }).unwrap();
+    let first = completed(&f, admit("new",json!({"kind":"one_shot","task":"First synthetic card"})).await).await;
+    let low = json!(["low","tiered","model-low","off"]).to_string();
+    let med = json!(["med","tiered","model-med","medium"]).to_string();
+    let high = json!(["high","tiered","model-high","high"]).to_string();
+    assert_eq!(snapshots(&first), [low.clone()]);
+    // A mutable child-session selector isn't the historical job's actual selector.
+    let mutable = first.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET backend_id='other',model_id='different',active_tier='xhigh',current_thinking='high',
+            settings_json=json_set(settings_json,'$.tier','xhigh') WHERE id=?1",[mutable])?;
+        Ok(())
+    }).unwrap();
+
+    f.service.features_set(&f.admin, command("role-defaults",json!({"scope":"machine",
+        "ultra_default_tiers":{"main":"high","lead":"med","one_shot":"high","resident":"med","review":"high"}
+    }))).await.unwrap();
+    f.service.registry.register(ProviderEntry { id:"other".into(),kind:"anthropic".into(),base_url:String::new(),
+        models:vec!["different".into()],has_key:true,provider:Some(provider) });
+    f.service.tier_set(&f.admin, command("new-low",json!({"scope":"machine","tier":"low",
+        "primary":{"provider_id":"other","model_id":"different","default_thinking":"high"}}))).await.unwrap();
+
+    for (call,tier) in [("same",None),("overridden",Some("med")),("inherit-override",None)] {
+        let result=admit(call,json!({"resume":first,"tier":tier,"task":"Continue card"})).await;
+        assert_eq!(completed(&f,result).await, first);
+    }
+    assert_eq!(snapshots(&first), [low.clone(),low,med.clone(),med.clone()]);
+    for (args,why) in [
+        (json!({"resume":first,"tier":"low","task":"Continue"}),"provider"),
+        (json!({"resume":first,"model":"other/different","task":"Continue"}),"provider"),
+        (json!({"resume":first,"kind":"lead","task":"Continue"}),"inherits"),
+    ] {
+        let result=admit("blocked",args).await;
+        assert!(result.is_error && result.output.contains(why),"{}",result.output);
+    }
+    assert_eq!(snapshots(&first).len(),4, "no rejected override created a job");
+    let next=completed(&f,admit("next",json!({"kind":"one_shot","task":"New default"})).await).await;
+    let explicit=completed(&f,admit("explicit",json!({"kind":"one_shot","tier":"med","task":"Explicit override"})).await).await;
+    assert_eq!(snapshots(&next), [high.clone()]);
+    assert_eq!(snapshots(&explicit), [med]);
+    let review=completed(&f,admit("old-lens",json!({"perspective":"correctness","task":"Review fixture"})).await).await;
+    assert_eq!(snapshots(&review), [high], "legacy Ultra lenses also use the review default");
+    assert_eq!(f.service.store.read_with(|db| harness_store::team::kind_for_card(db,&review)).unwrap(),
+        Some(harness_store::team::TeamKind::Review), "a fresh background lens retains identity on resume");
+    let denied=admit("review-reroute",json!({"resume":review,"tier":"low","task":"Follow up"})).await;
+    assert!(denied.is_error && denied.output.contains("provider"),"{}",denied.output);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_card() {
+    let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
+    let root=sid.clone();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[root])?;
+        Ok(())
+    }).unwrap();
+    f.service.registry.agy_mcp().set_team_access(&sid,true,false,false);
+    let runner=f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let call=|id: &str, args: Value| runner.dispatch_subagent(CallId::new(id),args,
+        CancellationToken::new(),Some(RunId::new("synthetic-board")));
+    p.push_med(tool_call_events("member","subagent",json!({"kind":"one_shot","tier":"high","task":"Check contract"})));
+    p.push_med(tool_call_events("verify","bash",json!({"cmd":"node --version","cwd":"."})));
+    p.push_med(vec![ModelEvent::TextDelta{text:"Lead complete".into()}]);
+    let release=Arc::new(tokio::sync::Notify::new());
+    p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
+        vec![ModelEvent::TextDelta{text:"SYNTHETIC_LATE_REPORT".into()}]));
+    let first=call("start",json!({"kind":"lead","task":"Lead fixture","team_card":{"acceptance":{
+        "kind":"named_test","command":"node --version","cwd":"."}}})).await;
+    assert!(!first.is_error,"{}",first.output);
+    let id=first.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+    let wait=|id: String| { let registry=f.service.registry.clone(); async move {
+        tokio::time::timeout(Duration::from_secs(10),async {
+            while registry.subagent_runs.lock().unwrap().contains_key(&id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap()
+    }};
+    let member=ultra_api::wait_for_ultra_card(&f,&id,"one_shot").await;
+    p.push_med(vec![ModelEvent::TextDelta{text:"Lead processed the member result".into()}]);
+    release.notify_one();
+    wait(member).await;
+    wait(id.clone()).await;
+    let accepted_job=|| f.service.store.read_with(|db| Ok(db.query_row(
+        "SELECT job_id FROM team_cards WHERE child=?1 AND card_state='accepted'",[&id],|r|r.get::<_,String>(0))?)).unwrap();
+    let original=accepted_job();
+    p.push_med(tool_call_events("get-member","subagent",json!({"action":"list"})));
+    p.push_med(tool_call_events("new-member","subagent",json!({"kind":"resident","task":"Should not admit"})));
+    p.push_med(vec![ModelEvent::TextDelta{text:"Collected".into()}]);
+    let second=call("collect",json!({"resume":id,"task":"Collect member result"})).await;
+    assert!(!second.is_error,"{}",second.output); wait(id.clone()).await;
+    assert_eq!(accepted_job(),original);
+    assert_eq!(f.service.store.read_with(|db| Ok(db.query_row("SELECT count(*) FROM session WHERE parent_session_id=?1",
+        [&id],|r|r.get::<_,i64>(0))?)).unwrap(),1);
+    let requests=p.take_requests();
+    let reports:Vec<_>=requests.iter().filter(|r|r.session_id.as_str()==id)
+        .flat_map(|r|&r.messages).flat_map(|m|&m.blocks).collect();
+    assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,content,is_error:false,..}
+        if call_id.as_str()=="get-member" && content.contains("SYNTHETIC_LATE_REPORT"))));
+    assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,is_error:true,..}
+        if call_id.as_str()=="new-member")));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retries_same_route() {
+    let (f, p, sid) = setup_tiered_fixture("auto_approve").await;
+    let late_provider = Arc::new(RecordingSubagentProvider::default());
+    f.service.registry.register(ProviderEntry { id:"synthetic-late".into(),kind:"anthropic".into(),base_url:String::new(),
+        models:vec!["model-late".into()],has_key:true,provider:Some(late_provider.clone()) });
+    f.service.tier_set(&f.admin, command("late-tier", json!({"scope":"machine","tier":"xhigh",
+        "primary":{"provider_id":"synthetic-late","model_id":"model-late","default_thinking":"off"}}))).await.unwrap();
+    let root = sid.clone();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [root])?;
+        Ok(())
+    }).unwrap();
+    f.service.registry.agy_mcp().set_team_access(&sid, true, false, false);
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let call = |id: &str, args: Value| runner.dispatch_subagent(CallId::new(id), args,
+        CancellationToken::new(), Some(RunId::new("synthetic-board")));
+    let wait = |lead: String| {
+        let registry = f.service.registry.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while registry.subagent_runs.lock().unwrap().contains_key(&lead) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.expect("lead settled");
+        }
+    };
+    p.push_med(tool_call_events("member", "subagent",
+        json!({"kind":"one_shot","tier":"high","task":"Check synthetic build"})));
+    p.push_med(tool_call_events("later-member", "subagent",
+        json!({"kind":"resident","tier":"xhigh","task":"Check second synthetic build"})));
+    p.push_med(vec![ModelEvent::TextDelta { text: "Initial lead report".into() }]);
+    p.push_med_error(ProviderError::Protocol { message: "synthetic wake rejected".into() });
+    p.push_high(vec![ModelEvent::TextDelta { text: "SYNTHETIC_RETRY_RECEIPT".into() }]);
+    let release = Arc::new(tokio::sync::Notify::new());
+    late_provider.low_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
+        vec![ModelEvent::TextDelta { text: "SYNTHETIC_REMAINING_MEMBER".into() }]));
+    let first = call("lead", json!({"kind":"lead","task":"Lead fixture"})).await;
+    assert!(!first.is_error, "{}", first.output);
+    let lead = first.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+    wait(lead.clone()).await;
+    let notice = f.service.store.list_undelivered_job_notifications(Some(&lead)).unwrap()
+        .into_iter().find(|row| row.kind == "job.subagent").expect("failed wake left the member report undelivered");
+    assert!(notice.payload.contains("SYNTHETIC_RETRY_RECEIPT"));
+    let only_lead = |r: &&PreparedRequest| r.session_id.as_str() == lead;
+    let latest_text = |r: &PreparedRequest| r.messages.iter().rev().find(|m| m.role == Role::User).unwrap()
+        .blocks.iter().filter_map(|b| match b { Block::Text { text } => Some(text.as_str()), _ => None }).collect::<String>();
+    let first = p.take_requests();
+    let failed: Vec<_> = first.iter().filter(only_lead).collect();
+    assert_eq!(failed.len(), 4, "the failure must not spin up another automatic retry");
+    assert_eq!(failed.iter().map(|r| &r.run_id).collect::<std::collections::HashSet<_>>().len(), 2);
+    assert_eq!(latest_text(failed[3]).matches("<task-notification>").count(), 1);
+    assert_eq!(latest_text(failed[3]).matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(), 1);
+    assert_eq!(f.service.session_subagents(json!({"session_id":sid,"include_team_board":true})).unwrap()
+        ["team_board"]["cards"][0]["card_state"], "needs_work");
+
+    p.push_med(vec![ModelEvent::TextDelta { text: "Explicit resume accepted".into() }]);
+    p.push_med(vec![ModelEvent::TextDelta { text: "Member report processed on the same route".into() }]);
+    p.push_med(vec![ModelEvent::TextDelta { text: "Remaining member processed".into() }]);
+    let resumed = call("resume", json!({"resume":lead,"task":"Continue the lead"})).await;
+    assert!(!resumed.is_error, "{}", resumed.output);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("explicit resume processes first report before the other member finishes");
+    release.notify_one();
+    wait(lead.clone()).await;
+    let resumed_calls = p.take_requests();
+    let resumed: Vec<_> = resumed_calls.iter().filter(only_lead).collect();
+    assert_eq!(resumed.len(), 3, "one explicit resume, the pending report, and the other member from the old actor");
+    assert_eq!(resumed.iter().map(|r| &r.run_id).collect::<std::collections::HashSet<_>>().len(), 3);
+    let copies = |r: &PreparedRequest| r.messages.iter().flat_map(|m| &m.blocks).map(|b| match b {
+        Block::Text { text } => text.matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(),
+        _ => 0,
+    }).sum::<usize>();
+    assert_eq!(copies(resumed[0]), 0, "the failed wake must not leak into explicit resume's context");
+    assert_eq!(copies(resumed[1]), 1, "the retry appends the durable notice once");
+    assert_eq!(latest_text(resumed[2]).matches("<result>SYNTHETIC_REMAINING_MEMBER</result>").count(), 1);
+    assert_eq!(latest_text(resumed[1]).matches("<result>SYNTHETIC_RETRY_RECEIPT</result>").count(), 1);
+    assert_eq!((resumed[1].provider_id.as_str(), resumed[1].model_id.as_str(), resumed[1].tier), ("tiered", "model-med", Tier::Med));
+    assert!(f.service.store.get_job_notification(&notice.id).unwrap().unwrap().delivered_at.is_some());
 }

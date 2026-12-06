@@ -29,7 +29,7 @@ import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "
 import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
-import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UsageResult } from "./types.ts";
+import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
 import {
   buildChildSessionView,
   mergeChildEvents,
@@ -108,6 +108,7 @@ export function App() {
   /** usage.get 返回的当前供应商归属与上下文用量 / Current-provider attribution and context usage from usage.get. */
   const [currentProvider,setCurrentProvider]=createSignal<CurrentProvider|null>(null);
   const [usageContext,setUsageContext]=createSignal<{ usage: ContextUsage; revision?: string } | null>(null);
+  const [ultraDefaultTiers, setUltraDefaultTiers] = createSignal<UltraDefaultTiers>();
   const [globalContextWindow,setGlobalContextWindow]=createSignal<number>(256_000);
   const [turnQuotaBySession, setTurnQuotaBySession] = createSignal<Record<string, import("./types.ts").TurnQuotaReadings>>({});
   const applyUsage = (res: Partial<UsageResult>) => {
@@ -250,6 +251,7 @@ export function App() {
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
   const [creating,setCreating]=createSignal(false);
   const [createModalOpen, setCreateModalOpen] = createSignal(false);
+  const [createUltra, setCreateUltra] = createSignal(false);
   const [createTitle, setCreateTitle] = createSignal("");
   const [createWsMode, setCreateWsMode] = createSignal<"existing" | "custom">("existing");
   const [createWsSelected, setCreateWsSelected] = createSignal("default");
@@ -536,9 +538,11 @@ export function App() {
         const featRes = await client.call<{
           features: HarnessFeatures;
           active_preset?: FeaturePreset;
+          ultra_default_tiers?: UltraDefaultTiers;
           global_context_window?: number;
         }>("features.get", { scope: "machine" });
         if (connection !== client.initResult) return;
+        setUltraDefaultTiers(featRes.ultra_default_tiers);
         if (typeof featRes?.global_context_window === "number") {
           setGlobalContextWindow(featRes.global_context_window);
         }
@@ -1336,6 +1340,7 @@ export function App() {
   });
 
   const openCreateModal = () => {
+    setCreateUltra(false);
     setCreateTitle("");
     setCreateError("");
     const currentWs = activeSession()?.workspaceId;
@@ -1361,6 +1366,7 @@ export function App() {
       title: createTitle(),
       defaultTitle: `会话 ${Object.keys(state().sessions).length + 1}`,
       baselineTier: defaultBaselineTier(),
+      ultra: createUltra(),
     });
     if (!built.ok) {
       setCreateError(built.error);
@@ -1932,6 +1938,11 @@ export function App() {
                   return p ? `已保存；检测：${p.available ? "可连通" : "不可用"}（${zhReason(p.reason, p.available)}），模型 ${p.models.length} 个` : "已保存；尚未取得检测结果";
                 }}
                 tiers={state().tiers}
+                ultraDefaultTiers={ultraDefaultTiers()}
+                onSaveUltraDefaultTiers={async tiers => {
+                  await client.mutate("features.set", { scope: "machine", ultra_default_tiers: tiers });
+                  setUltraDefaultTiers(tiers);
+                }}
                 availableModels={state().availableModels}
                 features={state().features}
                 activePreset={state().activePreset}
@@ -2242,6 +2253,10 @@ export function App() {
                   options={state().workspaces.map((ws) => ({ value: ws.workspace_id, label: workspaceOptionLabel(ws) }))} />
               </Show>
             </div>
+            <label class="inline-field">
+              <input type="checkbox" checked={createUltra()} onChange={e => setCreateUltra(e.currentTarget.checked)} />
+              以 Ultra 模式创建（使用主会话默认档位）
+            </label>
             <Show when={createError()}><p class="inline-alert" role="alert">{zhOnly(createError())}</p></Show>
           </Dialog>
         </Show>

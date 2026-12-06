@@ -2,7 +2,7 @@ use super::*;
 use std::time::Duration;
 use harness_providers::{ClaudeBridge,ClaudeBridgeConfig};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn review_claude_handoff_prefix_survives_resume_and_bridge_restart() {
     use super::w11_review_tests::{Fixture, command};
     let f = Fixture::new();
@@ -58,12 +58,12 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
 }
 
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn rewind_then_stop_then_restart_resumes_first_turn_at_sealed_anchor() {
     rewind_then_stop_and_restart(false).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn rewind_then_stop_then_missing_anchor_recovers_with_durable_reason() {
     rewind_then_stop_and_restart(true).await;
 }
@@ -144,7 +144,7 @@ if(r.op==='send_turn'||r.op==='rewind'){
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 // 管理权限和秘密存储边界保持不变 / Manage authorization and env-name-only secret storage remain unchanged.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn provider_save_requires_manage_preserves_config_and_checks_immediately(){
     let clock = Arc::new(harness_types::ManualClock::new(1_000));
     let f=super::w11_review_tests::Fixture::with_clock(clock.clone());let path=f._dir.path().join("config.json");
@@ -160,7 +160,7 @@ async fn provider_save_requires_manage_preserves_config_and_checks_immediately()
 
 // /models 成功不证明可对话；401 置灰，显式检测仅清回待验证，不发对话探测。
 // Successful model discovery is not chat authorization; 401 disables selection, recheck returns to unverified without chat probes.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models(){
     use std::io::{Read,Write};
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();
@@ -175,7 +175,7 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
     let restored=f.service.registry.recheck_provider("command").await.unwrap();assert_eq!(restored["available"],true);assert_eq!(restored["connectivity"],"reachable");assert_eq!(restored["conversation_status"],"unverified");worker.join().unwrap();
 }
 // 原生 HTTP 401 必须经实际发送路径反馈，不仅是状态辅助函数 / Exercise auth feedback through a real native HTTP request.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn native_http_401_preserves_input_and_marks_provider_auth_invalid(){
     use std::io::{Read,Write};
     let f=super::w11_review_tests::Fixture::new();let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
@@ -195,7 +195,7 @@ async fn native_http_401_preserves_input_and_marks_provider_auth_invalid(){
 }
 // 接受与定稿共用一条用户消息；幂等重试也不能再创建一条。
 // Acceptance and finalization share one user message, including idempotent retries.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_successful_turn_has_one_canonical_user_message_even_after_retry(){
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();
     let params=super::w11_review_tests::command("r2-one-input",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"one canonical message"}]}));
@@ -209,7 +209,7 @@ async fn r2_successful_turn_has_one_canonical_user_message_even_after_retry(){
 
 // 配对设备确实没有 exec；仅文件/双回退拒绝不是供应商问题，不能放宽安全边界。
 // Paired phone scopes lack exec; file revert denial is real authorization, not provider health.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_file_revert_requires_exec_but_context_revert_does_not(){
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();f.service.turn_send(&f.admin,super::w11_review_tests::command("r2-revert-seed",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}))).await.unwrap();f.finalized(&sid).await;
     let mut paired=f.admin.clone();paired.scopes=vec![harness_types::DeviceScope::Read,harness_types::DeviceScope::Send,harness_types::DeviceScope::Approve];
@@ -218,7 +218,7 @@ async fn r2_file_revert_requires_exec_but_context_revert_does_not(){
     f.service.session_context_mutate(&paired,"session.revert",super::w11_review_tests::command("r2-context",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}))).await.unwrap();
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_permission_request_includes_file_path_and_bounded_preview(){
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();let details=tool_permission_preview(&json!({"path":"preview.txt","content":"hello preview"}));
     let (id,_rx,_deadline)=f.service.permissions.request_permission_details(&sid,"r2-call","write",json!(["preview.txt"]),details).unwrap();
@@ -227,7 +227,7 @@ async fn r2_permission_request_includes_file_path_and_bounded_preview(){
 }
 // 第一次停止必须取消匹配的活动回合，且保留已输出部分。
 // The first stop cancels the matching active run and retains already emitted text.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r2_first_stop_cancels_streaming_turn_and_retains_partial_text() {
     use super::w11_review_tests::{command, Fixture};
     let raw = r#"partial output <note kind="progress" status="active">keep this note</note>"#;
@@ -316,7 +316,7 @@ fn r2_repeated_input_concurrent_write_child() {
     for worker in workers { worker.join().unwrap(); }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once() {
     const SENDS: usize = 4;
     let f = super::w11_review_tests::Fixture::new();
@@ -396,7 +396,7 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
 }
 
 // The durable idempotency key is (device_id, command_id), never message text.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
     let f = super::w11_review_tests::Fixture::new();
     let sid = f.create();
@@ -429,7 +429,7 @@ async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
     assert_eq!(finalized[0]["message_id"], accepted);
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_user_message_upsert_by_canonical_id_is_idempotent() {
     use harness_runtime::{persist_turn_commit, StoreTurnCommitRequest, TowerStateSnapshot};
     let f = super::w11_review_tests::Fixture::new();
@@ -463,7 +463,7 @@ async fn r2_user_message_upsert_by_canonical_id_is_idempotent() {
     }
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_paired_single_user_device_can_revert_files_and_both() {
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();
     let now=auth::now_ms();
@@ -484,7 +484,7 @@ async fn r2_paired_single_user_device_can_revert_files_and_both() {
     }
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn e_fable_dropdown_id_survives_session_storage_and_sdk_wire_without_alias() {
     let f=super::w11_review_tests::Fixture::new();
     let script=f._dir.path().join("fake-fable.mjs");
@@ -509,7 +509,7 @@ if(r.op==='send_turn'){fs.appendFileSync(new URL('./model-wire.jsonl',import.met
     let assistant=f.events(&sid,"message.finalized").into_iter().find(|e|e["role"]=="assistant").unwrap();assert_eq!(assistant["actual_model"],*selected);bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn e_usage_ttl_reads_persisted_last_request_and_actual_model_survives_reload() {
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();
     assert!(f.service.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].is_null());
@@ -520,7 +520,7 @@ async fn e_usage_ttl_reads_persisted_last_request_and_actual_model_survives_relo
     let ttl=replay.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].as_i64().unwrap();assert!(ttl>0 && ttl<=300_000);
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn e_reasoning_delta_reaches_live_web_snapshot_before_finalization() {
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();let gate=Arc::new(tokio::sync::Notify::new());
     *f.model.pause_after_first.lock().unwrap()=Some(gate.clone());
@@ -534,7 +534,7 @@ async fn e_reasoning_delta_reaches_live_web_snapshot_before_finalization() {
     assert!(f.events(&sid,"message.finalized").iter().any(|m|m["role"]=="assistant"&&m["reasoning"]=="visible thinking"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_finished_turn_wakes_once_in_a_fresh_native_window() {
     use super::w11_review_tests::{Fixture, command};
     use crate::agy_mcp::window::AUTO_WAKE_KIND;
@@ -641,7 +641,7 @@ text = 'Ran HANDOFF_ONLY_TESTS once from the ledger.';
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_notification_turn_keeps_the_in_turn_window_controller() {
     use super::w11_review_tests::{Fixture, command};
     use harness_tools::{JobKind, JobState};

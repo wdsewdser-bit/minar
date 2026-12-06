@@ -50,6 +50,9 @@ export interface CurrentProvider {provider_id:string;provider_class:ProviderClas
 export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
 export interface UsageResult {
   cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;context_usage_view_revision?:string;cache_ttl_remaining_ms:number|null;cache_backend?:string}
+export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
+export type UltraDefaultTiers = Record<UltraRole, Tier>;
+
 export interface TierBindingTarget {
   selection_status?: SelectionStatus;
   provider_id: string;

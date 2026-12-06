@@ -47,7 +47,7 @@ fn find_tool_result_content(req: &PreparedRequest, call_id: &str) -> String {
     panic!("missing ToolResult for call_id={call_id}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d4_soft_gate_off_is_byte_for_byte_identical_and_never_constructs_gate() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -162,7 +162,7 @@ line 3
     assert!(st_def.session_tool_runner.behavior_gate.lock().unwrap().is_some());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d4_soft_gate_on_consecutive_micro_hint_only_run_code_attaches_hint_only_to_model_view() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -259,7 +259,7 @@ delta
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -377,7 +377,7 @@ async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump
     actor.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but_invalid_argsionale_does_not() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -483,7 +483,7 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
     assert_eq!(parsed["value"]["ok_without_rationale"], true);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d4_mcp_bridge_path_run_code_shares_behavior_gate_and_isolates_slump() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -592,7 +592,7 @@ bridge line 2
     assert!(soft_entry.is_some(), "MCP completed tools must preserve is_behavior_soft_reject() for actor slump isolation");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d4_micro_hint_only_capped_at_three_per_session_and_stall_unaffected() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -699,7 +699,7 @@ line3
     assert_eq!(rej_out["rule_id"], "high_context_stall");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d4_soft_gate_whole_file_read_only_hints_for_large_files() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -824,7 +824,7 @@ line 4
     );
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn d4_report_exempts_rationale_ignores_behavior_gate_and_persists_text() {
     let f = Fixture::new();
     let sid = create_isolated_session(&f, "c-report", true, "auto_approve", true, false);

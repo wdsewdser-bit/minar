@@ -17,7 +17,7 @@ async fn wait(f: &Fixture, sid: &str, n: usize) {
     .await
     .unwrap();
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hard_delete_collects_admission_bodies_without_deleting_shared_content() {
     let f = Fixture::new();
     let a = f.create();
@@ -63,7 +63,7 @@ async fn hard_delete_collects_admission_bodies_without_deleting_shared_content()
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn image_only_turn_preserves_blocks_text_and_restart() {
     let f = Fixture::new();
     *f.model.caps.lock().unwrap() = Some(RequestCapabilities::native_api(3600));
@@ -152,7 +152,7 @@ async fn image_only_turn_preserves_blocks_text_and_restart() {
             .claimed
     );
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_session_refs_and_unsupported_vision_rejected_before_acceptance() {
     let f = Fixture::new();
     let sid = f.create();
@@ -187,7 +187,7 @@ async fn cross_session_refs_and_unsupported_vision_rejected_before_acceptance() 
             .claimed
     );
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_images_marked_skipped() {
     let f = Fixture::new();
     let sid = f.create();

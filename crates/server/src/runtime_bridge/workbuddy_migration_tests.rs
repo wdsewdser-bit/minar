@@ -1,4 +1,4 @@
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn workbuddy_migration_only_changes_complete_old_machine_default() {
  for (thinking,fallback,expected) in [("off",false,"workbuddy"),("high",false,"command"),("off",true,"command")] {
   let f=super::w11_review_tests::Fixture::new();f.service.registry.configure_catalog(f._dir.path().join("config.json"),vec![harness_providers::catalog::ProviderConfig{id:"workbuddy".into(),kind:"chat_completions".into(),base_url:"http://127.0.0.1:8788/v1".into(),api_key_env:"UNSET_FIXTURE".into(),models:vec!["deepseek-v4.1-flash".into()]}]);

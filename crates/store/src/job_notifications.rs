@@ -188,14 +188,23 @@ impl BackgroundSubagentJob {
     // Written in the same transaction as the child session so an acknowledged
     // ID always remains resumable, even if no provider request has started yet.
     pub fn insert(&self, tx: &Transaction<'_>, now: i64) -> std::result::Result<u64, StoreError> {
+        self.insert_with_kind(tx, now, crate::team::TeamKind::default())
+    }
+
+    pub fn insert_with_kind(&self, tx: &Transaction<'_>, now: i64, kind: crate::team::TeamKind) -> std::result::Result<u64, StoreError> {
         let seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&self.parent], |r| r.get(0))?;
         // The turn is authoritative even if its metering row has not been projected yet.
         let spec = json!({"child_id":self.child,"call_id":self.call,"dispatch_seq":seq,"origin_run_id":self.origin_run});
         tx.execute("INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
                     VALUES (?1,?2,(SELECT id FROM run WHERE id=?3 AND session_id=?2),'subagent','running',?4,?5,?5)",
             (&self.id, &self.parent, &self.origin_run, spec.to_string(), now))?;
+        // Session admission has just written the effective selector. Preserve it before another
+        // resume updates that mutable row; settings edits must never rewrite an old job's route.
+        tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.tier',s.active_tier,
+            '$.provider_id',s.backend_id,'$.model_id',s.model_id,'$.thinking',s.current_thinking)
+            FROM session s WHERE job.id=?1 AND s.id=?2", (&self.id, &self.child))?;
         if let Some(card) = &self.team {
-            crate::team::bind(tx, self, card)?;
+            crate::team::bind(tx, self, card, kind)?;
         } else {
             crate::team::rebind(tx, self)?;
         }

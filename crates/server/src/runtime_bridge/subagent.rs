@@ -4,6 +4,7 @@ pub(super) mod api;
 use super::*;
 use harness_types::features::{AntiSlumpMode, tool_surface_for_features};
 use harness_types::TokenUsage;
+use harness_store::team::TeamKind;
 
 #[derive(Clone)]
 pub(super) struct SlumpContext {
@@ -282,6 +283,7 @@ fn dispatch_identity(name: &str, child_id: &str, task_summary: &str) -> Value {
 }
 
 struct BackgroundDispatch {
+    by_lead: bool,
     origin_run: String,
     admission: Option<oneshot::Sender<ToolExecResult>>,
     job: Option<subagent_background::Job>,
@@ -291,8 +293,10 @@ impl BackgroundDispatch {
     fn admit(&mut self, name: &str, task_summary: &str) {
         if let (Some(job), Some(reply)) = (&self.job, self.admission.take()) {
             let identity = dispatch_identity(name, &job.child, task_summary);
+            let delivery = if self.by_lead { "成员已在后台派发。结果会沿现有作业通知直接送到你；继续你的工作，不用轮询。" }
+                else { "子代理已在后台派发。结果会自动送达，无需轮询。" };
             let _ = reply.send(ToolExecResult::ok_readonly(format!(
-                "子代理已在后台派发。结果会自动送达，无需轮询。\n{identity}\n\n[subagent_id: {}]", job.child
+                "{delivery}\n{identity}\n\n[subagent_id: {}]", job.child
             )));
         }
     }
@@ -705,11 +709,32 @@ impl SessionToolRunner {
                 let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
                 return match sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None) {
                     Ok(items) => {
-                        let items: Vec<_> = items.into_iter().map(|item| json!({
+                        // Temporary lead actors do not own a wake worker. On an explicit list,
+                        // expose the current member attempt's existing bounded result, not an earlier resume.
+                        let reports = if self.api_child.as_ref().is_some_and(|c| c.team_lead) {
+                            self.store.read_with(|db| {
+                                let mut stmt = db.prepare("SELECT c.child,json_object('output',json_extract(n.payload,'$.output'),
+                                    'handle',json_extract(n.payload,'$.report_handle'),'output_truncated',json_extract(n.payload,'$.output_truncated'))
+                                    FROM team_cards c JOIN job_notification n ON n.id='notif-subagent-'||(
+                                        SELECT j.id FROM job j WHERE j.session_id=c.owner AND j.kind='subagent'
+                                          AND json_extract(j.spec_json,'$.child_id')=c.child ORDER BY j.rowid DESC LIMIT 1)
+                                    WHERE c.owner=?1")?;
+                                let rows = stmt.query_map([&self.session_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                                Ok(rows.collect::<std::result::Result<std::collections::HashMap<_,_>,_>>()?)
+                            })
+                        } else { Ok(Default::default()) };
+                        let reports = match reports { Ok(reports) => reports, Err(error) => return subagent_error(error) };
+                        let items: Vec<_> = items.into_iter().map(|item| {
+                            let mut value = json!({
                             "name": item["name"], "child_id": item["child_id"], "status": item["status"],
                             "task_summary": item["task_summary"], "last_activity_at_ms": item["last_activity_at_ms"],
                             "failure_reason": item["failure_reason"], "resumable": item["resumable"],
-                        })).collect();
+                            });
+                            if let Some(report) = item["child_id"].as_str().and_then(|id| reports.get(id)) {
+                                value["report"] = serde_json::from_str(report).expect("SQL json_object");
+                            }
+                            value
+                        }).collect();
                         ToolExecResult::ok_readonly(json!({"items": items}).to_string())
                     }
                     Err(error) => subagent_error(error),
@@ -717,6 +742,9 @@ impl SessionToolRunner {
             }
             None => {},
             Some(_) => return subagent_error("INVALID_ARGUMENT: subagent 'action' must be list (omit to dispatch or resume)"),
+        }
+        if self.is_subagent && (self.team_job.is_none() || !self.api_child.as_ref().is_some_and(|child| child.team_lead)) {
+            return subagent_error("Only the Ultra main session or a team lead can dispatch");
         }
         if let Err(error) = dispatch_task(&input) { return subagent_error(error); }
         if input.get("team_card").is_some() && input["background"] == false {
@@ -734,7 +762,7 @@ impl SessionToolRunner {
         let runner = self.clone();
         let (send, receive) = oneshot::channel();
         tokio::spawn(async move {
-            let mut bg = BackgroundDispatch { origin_run, admission: Some(send), job: None };
+            let mut bg = BackgroundDispatch { by_lead: runner.api_child.as_ref().is_some_and(|c| c.team_lead), origin_run, admission: Some(send), job: None };
             let (result, _) = runner.run_subagent(call_id, input, CancellationToken::new(), Some(&mut bg)).await;
             if let Some(reply) = bg.admission.take() { let _ = reply.send(result); }
         });
@@ -822,7 +850,18 @@ output,
             },
             None => None,
         };
-        let requested_context = if (automatic || perspective.is_some()) && input.get("context").is_none() {
+        let lead = self.api_child.as_ref().is_some_and(|child| child.team_lead);
+        if self.is_subagent && (!lead || self.team_job.is_none()) {
+            return (subagent_error("Only the Ultra main session or a team lead can dispatch"), SubagentRunMeta::default());
+        }
+        let supplied_kind: Option<TeamKind> = match input.get("kind") {
+            None => None,
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(kind) => Some(kind),
+                Err(_) => return (subagent_error("kind must be lead, one_shot, resident, or review"), SubagentRunMeta::default()),
+            }
+        };
+        let requested_context = if (automatic || perspective.is_some() || supplied_kind.is_some() || lead) && input.get("context").is_none() {
             "fresh"
         } else {
             match parse_context_mode(&input) {
@@ -876,6 +915,21 @@ output,
             None
         };
         let is_resume = resumed_meta.is_some();
+        if is_resume && (supplied_kind.is_some() || input.get("team_card").is_some()) {
+            return (subagent_error("Resume inherits the existing card; omit kind and team_card"), SubagentRunMeta::default());
+        }
+        let resumed_kind = match resumed_meta.as_ref() {
+            Some(meta) => match self.store.read_with(|db| harness_store::team::kind_for_card(db, &meta.child_id)) {
+                Ok(kind) => kind,
+                Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
+            },
+            None => None,
+        };
+        let fresh_kind = (!is_resume && (lead || supplied_kind.is_some() || input.get("team_card").is_some()))
+            .then(|| supplied_kind.unwrap_or(if perspective.is_some() { TeamKind::Review } else { TeamKind::OneShot }));
+        if lead && !matches!(fresh_kind.or(resumed_kind), Some(TeamKind::OneShot | TeamKind::Resident)) {
+            return (subagent_error("A lead can dispatch or resume only its one_shot or resident members"), SubagentRunMeta::default());
+        }
         let insert_row = resumed_meta.as_ref().is_none_or(|m| m.parent_session_id.is_none());
         let explicit_tier = input.get("tier").filter(|v| !v.is_null()).is_some()
             || input.get("preset").and_then(Value::as_str).is_some_and(|p| {
@@ -924,7 +978,11 @@ output,
             timeout_ms = ov.clamp(100, 3_600_000);
         }
         let trigger = input["trigger"].as_str().unwrap_or(if automatic { "anti_slump" } else { "manual" });
-        let readonly = automatic || explicit_allow_write.map(|aw| !aw).unwrap_or_else(|| {
+        let parent_readonly = lead && self.readonly_tool_access.is_some();
+        if parent_readonly && explicit_allow_write == Some(true) {
+            return (subagent_error("A read-only lead cannot dispatch a writable member"), SubagentRunMeta::default());
+        }
+        let readonly = parent_readonly || automatic || explicit_allow_write.map(|aw| !aw).unwrap_or_else(|| {
             resumed_meta.as_ref().map(|m| m.readonly).unwrap_or(false)
         });
         let rationale_opt = input.get("rationale").and_then(Value::as_str).map(str::to_owned);
@@ -950,11 +1008,29 @@ output,
                 }))
             });
         let name_base = if is_resume && insert_row { sessions::legacy_child_name(&child_id) } else { name_base };
-        let mut resolved_tier = if !explicit_tier {
-            resumed_meta.as_ref().map(|m| m.tier).unwrap_or(tier)
-        } else {
+        let ultra_root = !self.is_subagent && (fresh_kind.is_some() || perspective.is_some())
+            && crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id);
+        if fresh_kind.is_some() && !lead && !ultra_root {
+            return (subagent_error("Team cards require an Ultra root or active lead"), SubagentRunMeta::default());
+        }
+        let review_lens = !is_resume && ultra_root && perspective.is_some() && requested_context == "fresh";
+        let default_kind = fresh_kind.or_else(|| review_lens.then_some(TeamKind::Review));
+        let mut resolved_tier = if explicit_tier {
             tier
-        };
+        } else if let Some(meta) = resumed_meta.as_ref() {
+            meta.tier
+        } else if let Some(kind) = default_kind {
+            let defaults = match super::session_settings::ultra_default_tiers(&self.store) {
+                Ok(defaults) => defaults,
+                Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
+            };
+            match kind {
+                TeamKind::Lead => defaults.lead,
+                TeamKind::OneShot => defaults.one_shot,
+                TeamKind::Resident => defaults.resident,
+                TeamKind::Review => defaults.review,
+            }
+        } else { tier };
 
         append_observed_event(
             &self.dispatcher,
@@ -1015,6 +1091,9 @@ output,
 
         let result = if let Ok((mut provider_id, mut model_id, default_thinking)) = target {
             if let Some(registry) = registry {
+                if resumed_kind.is_some() && explicit_tier && resumed_meta.as_ref().is_some_and(|m| provider_id != m.provider_id) {
+                    return (subagent_error("Cannot resume a team card on a tier bound to another provider; choose a tier on the original provider or dispatch fresh"), SubagentRunMeta::default());
+                }
                 let fork_snap = if !is_resume && requested_context == "fork" {
                     match parent_snap {
                         Some(snap) if snap.supports_fork => {
@@ -1064,21 +1143,21 @@ output,
                     "agy" => false,
                     _ => entry.provider.is_some(),
                 });
-                let was_team_child = if is_resume {
-                    self.store.read_with(|db| harness_store::team::owner_for_card(db, &child_id))
-                        .ok().flatten().is_some_and(|owner| owner == self.session_id)
-                } else { false };
-                if was_team_child && (background.is_none() || !team_route) {
+                if resumed_kind.is_some() && resumed_meta.as_ref().is_some_and(|m| provider_id != m.provider_id) {
+                    return (subagent_error("Cannot change provider when resuming a team card; choose a tier on the original provider or dispatch fresh"), SubagentRunMeta::default());
+                }
+                if resumed_kind.is_some() && (background.is_none() || !team_route) {
                     return (subagent_error("Resume a team card as a background SDK or native API child"), SubagentRunMeta::default());
                 }
-                let team = if let Some(card) = input.get("team_card") {
-                    let permitted = background.is_some() && !is_resume && requested_context == "fresh"
-                        && perspective.is_none() && team_route
-                        && registry.agy_mcp().has_team_root(&self.session_id)
-                        && crate::agy_mcp::team::ultra_enabled(&self.store, &self.session_id);
-                    if !permitted {
-                        return (subagent_error("Team cards require Ultra and a background fresh SDK or native API child"), SubagentRunMeta::default());
+                let team_root = ultra_root && registry.agy_mcp().has_team_root(&self.session_id);
+                let team_kind = fresh_kind.or_else(|| (review_lens && team_root && background.is_some() && team_route).then_some(TeamKind::Review));
+                let team = if let Some(kind) = team_kind {
+                    if (!lead && !team_root) || background.is_none() || requested_context != "fresh" || !team_route ||
+                        (perspective.is_some() && kind != TeamKind::Review) {
+                        return (subagent_error("Team cards require a background fresh SDK or native API child; perspective requires kind:review"), SubagentRunMeta::default());
                     }
+                    let empty = json!({});
+                    let card = input.get("team_card").unwrap_or(&empty);
                     match crate::agy_mcp::team::card_spec(brief_base, card, &self.workspace_root) {
                         Ok(spec) => {
                             if readonly && matches!(&spec.acceptance, Some(harness_store::team::TeamAcceptance::NamedTest { .. })) {
@@ -1168,6 +1247,7 @@ output,
                         context: actual_context,
                         context_fallback_reason: context_fallback_reason.as_deref(),
                         is_resume,
+                        team_kind: team_kind.or(resumed_kind),
                         insert_row,
                         legacy_events,
                     }).await;

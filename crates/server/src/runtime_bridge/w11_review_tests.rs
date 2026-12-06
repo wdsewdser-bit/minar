@@ -56,51 +56,111 @@ impl RequestProvider for Model {
         })
     }
 }
-pub(super) struct CleanTempDir(Option<tempfile::TempDir>);
-impl std::ops::Deref for CleanTempDir {
-    type Target = tempfile::TempDir;
-    fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("tempdir active")
+// Keep directory ownership outside the test future, until the Tokio runtime itself
+// has shut down. A canceled input can still be finalizing on its detached task when
+// the actor returns shutdown; that task may hold the last SQLite read connection.
+static FIXTURE_TESTS: std::sync::LazyLock<Mutex<HashMap<tokio::runtime::Id, Vec<FixtureResources>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+type Restarts = Arc<Mutex<Vec<Arc<RuntimeService>>>>;
+
+struct FixtureResources {
+    service: Arc<RuntimeService>,
+    restarts: Restarts,
+    dir: tempfile::TempDir,
+}
+
+async fn shutdown_services(service: &RuntimeService, restarts: &Restarts) {
+    let extra = std::mem::take(&mut *restarts.lock().unwrap());
+    service.shutdown().await;
+    for svc in extra {
+        svc.shutdown().await;
     }
 }
-impl Drop for CleanTempDir {
+
+pub(crate) fn run_fixture_test<T>(
+    multi: bool,
+    workers: Option<usize>,
+    paused: bool,
+    body: impl std::future::Future<Output = T>,
+) -> T {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    let mut builder = if multi {
+        tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    if let Some(workers) = workers {
+        builder.worker_threads(workers);
+    }
+    let runtime = builder.enable_all().start_paused(paused).build().unwrap();
+    let id = runtime.handle().id();
+    FIXTURE_TESTS.lock().unwrap().insert(id, Vec::new());
+
+    let body = catch_unwind(AssertUnwindSafe(|| runtime.block_on(body)));
+    let fixtures = FIXTURE_TESTS.lock().unwrap().remove(&id).unwrap();
+    let shutdown = catch_unwind(AssertUnwindSafe(|| runtime.block_on(async {
+        for fixture in &fixtures {
+            shutdown_services(&fixture.service, &fixture.restarts).await;
+        }
+    })));
+
+    // This joins/aborts even detached work not owned by a SessionActor. Only now
+    // can dropping the last service/Store reliably release all Windows handles.
+    drop(runtime);
+    let dirs: Vec<_> = fixtures.into_iter().map(|f| f.dir).collect();
+    let errors: Vec<_> = dirs.into_iter().filter_map(|dir| {
+        let path = dir.path().to_owned();
+        dir.close().err().map(|error| format!("{path:?}: {error}"))
+    }).collect();
+    if !errors.is_empty() {
+        if body.is_err() || shutdown.is_err() {
+            eprintln!("could not close runtime fixtures: {}", errors.join("; "));
+        } else {
+            panic!("could not close runtime fixtures: {}", errors.join("; "));
+        }
+    }
+    if let Err(panic) = shutdown {
+        if body.is_ok() {
+            resume_unwind(panic);
+        }
+        eprintln!("fixture shutdown also panicked");
+    }
+    body.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+pub(super) struct FixtureDir {
+    path: PathBuf,
+    // Synchronous Store-only tests have no runtime scope and own their directory.
+    owned: Option<tempfile::TempDir>,
+}
+impl FixtureDir {
+    pub(super) fn path(&self) -> &Path { &self.path }
+}
+impl Drop for FixtureDir {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
-            let path = dir.path().to_owned();
+        if let Some(dir) = self.owned.take() {
             if let Err(error) = dir.close() {
                 if std::thread::panicking() {
-                    eprintln!("could not close runtime fixture {path:?}: {error}");
+                    eprintln!("could not close runtime fixture {:?}: {error}", self.path);
                 } else {
-                    panic!("could not close runtime fixture {path:?}: {error}");
+                    panic!("could not close runtime fixture {:?}: {error}", self.path);
                 }
             }
         }
     }
 }
+
 pub(super) struct Fixture {
     pub(super) service: Arc<RuntimeService>,
     pub(super) model: Arc<Model>,
     pub(super) admin: Device,
-    restarts: Mutex<Vec<Arc<RuntimeService>>>,
-    pub(super) _dir: CleanTempDir,
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| rt.block_on(self.shutdown()));
-            }
-        }
-    }
+    restarts: Restarts,
+    pub(super) _dir: FixtureDir,
 }
 impl Fixture {
-    // Current-thread tests that start sessions must await this before dropping the fixture.
+    // Use explicitly only to exercise shutdown/restart as part of a test scenario.
     pub(super) async fn shutdown(&self) {
-        let extra = std::mem::take(&mut *self.restarts.lock().unwrap());
-        self.service.shutdown().await;
-        for svc in extra {
-            svc.shutdown().await;
-        }
+        shutdown_services(&self.service, &self.restarts).await;
     }
 
     pub(super) fn new() -> Self {
@@ -140,13 +200,24 @@ impl Fixture {
         let key = auth::load_or_create_key(&dir.path().join("auth")).unwrap();
         auth.bootstrap(&key, auth::now_ms()).unwrap();
         let admin = auth.by_token(&key, auth::now_ms()).unwrap();
-        Self {
-            service,
-            model,
-            admin,
-            restarts: Mutex::new(Vec::new()),
-            _dir: CleanTempDir(Some(dir)),
-        }
+        let restarts = Restarts::default();
+        let path = dir.path().to_owned();
+        let owned = if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mut tests = FIXTURE_TESTS.lock().unwrap();
+            let Some(resources) = tests.get_mut(&runtime.id()) else {
+                drop(tests);
+                panic!("async tests with Fixture must use #[harness_fixture_test::test]");
+            };
+            resources.push(FixtureResources {
+                service: Arc::clone(&service),
+                restarts: Arc::clone(&restarts),
+                dir,
+            });
+            None
+        } else {
+            Some(dir)
+        };
+        Self { service, model, admin, restarts, _dir: FixtureDir { path, owned } }
     }
     pub(super) fn create(&self) -> String {
         self.service
@@ -210,7 +281,64 @@ impl Fixture {
         .unwrap()
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
+fn fixture_teardown_joins_detached_store_holder_before_removing_directory() {
+    struct StoreHolder {
+        _store: Store,
+        path: PathBuf,
+        released_before_cleanup: Arc<AtomicBool>,
+    }
+    impl Drop for StoreHolder {
+        fn drop(&mut self) {
+            self.released_before_cleanup.store(self.path.exists(), Ordering::SeqCst);
+        }
+    }
+    for (multi, paused) in [(false, true), (true, false)] {
+        let (path, released) = run_fixture_test(multi, multi.then_some(2), paused, async {
+            let f = Fixture::new();
+            f.create();
+            let path = f._dir.path().to_owned();
+            let released = Arc::new(AtomicBool::new(false));
+            let holder = StoreHolder {
+                _store: f.service.store.clone(),
+                path: path.clone(),
+                released_before_cleanup: released.clone(),
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                tx.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(holder);
+            });
+            rx.await.unwrap();
+            if paused {
+                let now = tokio::time::Instant::now();
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert_eq!(now.elapsed(), Duration::from_secs(1));
+            }
+            (path, released)
+        });
+        assert!(released.load(Ordering::SeqCst), "a detached Store must drop before its directory");
+        assert!(!path.exists(), "runtime fixture did not remove its directory");
+    }
+}
+
+#[test]
+fn fixture_teardown_preserves_the_body_panic_and_deletes_directory() {
+    let mut path = None;
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_fixture_test(false, None, false, async {
+            let f = Fixture::new();
+            f.create();
+            path = Some(f._dir.path().to_owned());
+            panic!("synthetic fixture test assertion");
+        });
+    })).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"synthetic fixture test assertion"));
+    assert!(!path.unwrap().exists());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     use harness_context::sandwich::{ultra_system_suffix, ULTRA_ORCHESTRATION_RULES};
     let expected_suffix = ultra_system_suffix();
@@ -251,9 +379,19 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     assert_eq!(&on.system_layers[off.system_layers.len()..], &[expected_suffix.as_str()]);
     assert!(on.system_layers.last().unwrap().contains("Ultra 模式 · 审查视角库"));
     assert_eq!((&on.provider_id, &on.model_id, on.thinking, on.tier), (&off.provider_id, &off.model_id, off.thinking, off.tier));
-    assert_eq!(on.tools_schema, off.tools_schema);
+    // Native Ultra can start a board immediately if the main tier is bound to an API.
+    // Its catalog changes only by the team tool and the two fresh-dispatch fields.
+    let mut stripped = on.tools_schema.clone();
+    let tools = stripped["tools"].as_array_mut().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "team"));
+    tools.retain(|t| t["name"] != "team");
+    let subagent = tools.iter_mut().find(|t| t["name"] == "subagent").unwrap();
+    let fields = subagent["parameters"]["properties"].as_object_mut().unwrap();
+    for name in ["kind", "team_card"] { assert!(fields.remove(name).is_some()); }
+    assert_eq!(stripped, off.tools_schema);
     let again = submit(f.service.clone(), 3).await;
     assert_eq!(again.system_layers, on.system_layers);
+    assert_eq!(again.tools_schema, on.tools_schema);
 
     // A regular settings write must not discard Ultra when it replaces the model selector JSON.
     update(f.service.clone(), "ultra-rename", json!({"title":"Ultra regression"})).await.unwrap();
@@ -268,10 +406,11 @@ async fn ultra_is_a_durable_api_system_suffix_without_routing_changes() {
     update(restarted.clone(), "ultra-off", json!({"ultra":false})).await.unwrap();
     let disabled = submit(restarted.clone(), 5).await;
     assert_eq!(disabled.system_layers, after_restart.system_layers[..after_restart.system_layers.len() - 1]);
+    assert_eq!(disabled.tools_schema, off.tools_schema);
     assert_eq!(get(&restarted)["summary"]["ultra"], false);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_rules_follow_the_switch_on_a_resumed_prefix_on_every_channel() {
     let suffix = harness_context::sandwich::ultra_system_suffix();
     let rules = suffix.as_str();
@@ -303,7 +442,7 @@ async fn ultra_rules_follow_the_switch_on_a_resumed_prefix_on_every_channel() {
     assert_eq!(off.system_layers, ["base".to_owned()]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_deadline_persists_delivers_harness_note_only_and_auto_expires() {
     use harness_context::sandwich::ultra_system_suffix;
 
@@ -397,7 +536,7 @@ async fn ultra_deadline_persists_delivers_harness_note_only_and_auto_expires() {
     assert!(!req3.system_layers.iter().any(|l| l.contains("Ultra 模式 · 编排规则")));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn soft_watermarks_do_not_prompt_or_emit_advice_before_or_after_restart() {
     use harness_types::TokenUsage;
     let f=Fixture::new();
@@ -451,7 +590,7 @@ fn assert_soft_watermarks_leave_request_unchanged(previous: &PreparedRequest, cu
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
     let f = Fixture::new();
     f.service.provider_set_context_window(&f.admin, json!({"provider_id":"test","context_window":216_000})).await.unwrap();
@@ -488,7 +627,7 @@ async fn soft_watermarks_stay_silent_in_a_fresh_epoch_after_restart() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_handoff_advice_replay_keeps_only_epoch_scoped_status() {
     for source in ["activation", "checkpoint", "malformed", "missing"] {
         let f = Fixture::new();
@@ -540,7 +679,7 @@ pub(super) fn command(id: &str, mut value: Value) -> Value {
     value
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_first_restore_has_one_actor_and_unique_run_ids() {
     let f = Fixture::new();
     let sid = f.create();
@@ -589,7 +728,7 @@ async fn concurrent_first_restore_has_one_actor_and_unique_run_ids() {
     assert_eq!(restored.sessions.lock().unwrap().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_and_thinking_persist_validate_and_restore() {
     let f = Fixture::new();
     let sid = f.create();
@@ -652,7 +791,7 @@ async fn model_and_thinking_persist_validate_and_restore() {
     assert_eq!(requests.last().unwrap().thinking, ThinkingLevel::Low);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tier_set_on_other_tier_keeps_session_explicit_selection() {
     let f = Fixture::new();
     let sid = f.create();
@@ -693,7 +832,7 @@ async fn tier_set_on_other_tier_keeps_session_explicit_selection() {
     assert_eq!(requests.last().unwrap().thinking, ThinkingLevel::High);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actor_apply_failure_is_reported_and_next_access_recovers_settings() {
     let f = Fixture::new();
     let sid = f.create();
@@ -730,7 +869,7 @@ async fn actor_apply_failure_is_reported_and_next_access_recovers_settings() {
     assert_eq!(requests.last().unwrap().thinking, ThinkingLevel::High);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_deadline_matches_event_and_cancellation_is_retained() {
     let now_ms = auth::now_ms();
     let clock = Arc::new(harness_types::ManualClock::new(now_ms));
@@ -828,7 +967,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
     assert_eq!(f.events(&sid, "permission.resolved").last().unwrap()["reason"], "timeout");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restricted_always_rule_is_rejected_without_resolving_or_broadening() {
     let f = Fixture::new();
     let sid = f.create();
@@ -864,7 +1003,7 @@ async fn restricted_always_rule_is_rejected_without_resolving_or_broadening() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tier_update_preserves_explicit_model_and_synchronizes_idle_active_tier() {
     let f=Fixture::new();let sid=f.create();
     for (id,patch) in [("select",json!({"explicit_model":"test/two","thinking":"high"})),("tier",json!({"baseline_tier":"low"}))] {
@@ -875,7 +1014,7 @@ async fn tier_update_preserves_explicit_model_and_synchronizes_idle_active_tier(
     assert_eq!(serde_json::from_str::<Value>(&values.3).unwrap()["explicit_model"],"test/two");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_evidence_preserves_done_and_blocked_status() {
     let f=Fixture::new();let sid=f.create();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"Answer<note kind="progress" status="done" evidence="change-42">written</note><note kind="progress" status="blocked" evidence="99999">blocked</note>"#.into()}]);
@@ -888,7 +1027,7 @@ async fn invalid_evidence_preserves_done_and_blocked_status() {
     assert_eq!(states,vec!["done","blocked"]);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_note_attributes_do_not_rollback_finalization() {
     let f = Fixture::new();
     let sid = f.create();
@@ -923,7 +1062,7 @@ async fn invalid_note_attributes_do_not_rollback_finalization() {
     assert_eq!(notes[1]["content"], "kept two");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_finalization_records_error_and_explicit_terminal() {
     let f = Fixture::new();
     let sid = f.create();
@@ -956,7 +1095,7 @@ async fn failed_finalization_records_error_and_explicit_terminal() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1011,7 +1150,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
 }
 
 #[cfg(windows)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1072,7 +1211,7 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
     assert!(!root.join("late.txt").exists());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1160,7 +1299,7 @@ async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
     assert_eq!(parsed["value"], 42);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tools_execute_each_call_with_missing_short_or_supplied_rationale() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1198,7 +1337,7 @@ fn rationale_is_optional_in_both_tool_surfaces_regardless_of_thinking_strip() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w12_run_code_permission_denied_and_cancel() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1260,7 +1399,7 @@ async fn w12_run_code_permission_denied_and_cancel() {
 }
 
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w12_review_timeout_cancels_permission_wait_and_blocks_late_approval() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1327,7 +1466,7 @@ async fn w12_review_timeout_cancels_permission_wait_and_blocks_late_approval() {
     assert_eq!(res.applied_file_changes, 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w12_review_unawaited_write_drained_on_approve_reject_and_timeout() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1463,7 +1602,7 @@ async fn w12_review_unawaited_write_drained_on_approve_reject_and_timeout() {
     assert!(res3.output.contains("TIMEOUT"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w12_review_failure_preserves_batch_report_preflight_and_structured_error_detail() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1821,7 +1960,7 @@ fn agy_metering_steps() -> Vec<String> {
     lines
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_prefers_whole_terminal_summary() {
     let mut lines = agy_metering_steps();
     // Deliberately smaller in some fields: the summary must replace, not merge or take maxima.
@@ -1831,12 +1970,12 @@ async fn direct_agy_subagent_usage_prefers_whole_terminal_summary() {
     assert_direct_agy_subagent_usage(lines, true, (16, 10, 8, 3), false, true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_keeps_step_subtotal_without_result() {
     assert_direct_agy_subagent_usage(agy_metering_steps(), false, (18, 8, 11, 5), true, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_keeps_step_subtotal_on_zero_error_summary() {
     let mut lines = agy_metering_steps();
     lines.push(json!({"event":"result", "result":{"status":"ERROR", "error":"fixture error", "usage":{
@@ -1845,7 +1984,7 @@ async fn direct_agy_subagent_usage_keeps_step_subtotal_on_zero_error_summary() {
     assert_direct_agy_subagent_usage(lines, false, (18, 8, 11, 5), true, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_uses_nonzero_error_summary() {
     let mut lines = agy_metering_steps();
     lines.push(json!({"event":"result", "result":{"status":"ERROR", "error":"fixture error", "usage":{
@@ -1854,7 +1993,7 @@ async fn direct_agy_subagent_usage_uses_nonzero_error_summary() {
     assert_direct_agy_subagent_usage(lines, false, (0, 0, 17, 0), false, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_uses_rate_limit_summary_without_retry() {
     let mut lines = agy_metering_steps();
     lines.push(json!({"event":"result", "result":{"status":"ERROR", "error":"RESOURCE_EXHAUSTED", "usage":{
@@ -1863,13 +2002,13 @@ async fn direct_agy_subagent_usage_uses_rate_limit_summary_without_retry() {
     assert_direct_agy_subagent_usage(lines, false, (1, 2, 3, 4), false, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_replays_lean_fixture() {
     let fixture = include_str!("../../../../bridge/agy/fixtures/sanitized/01-lean.jsonl");
     assert_direct_agy_subagent_usage(fixture.lines().map(str::to_owned).collect(), true, (415, 43, 0, 37), false, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_agy_subagent_usage_replays_write_fixture() {
     let fixture = include_str!("../../../../bridge/agy/fixtures/w14c/p2-write-default.jsonl");
     assert_direct_agy_subagent_usage(fixture.lines().map(str::to_owned).collect(), true, (12244, 264, 7805, 135), false, false).await;
@@ -1881,7 +2020,7 @@ fn register_mcp(registry: &ProviderRegistry, sid: &str) {
         .register_session(sid, PathBuf::from("."), Arc::new(NoopTools));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_images_are_skipped_with_replayable_warning() {
     let f=Fixture::new();
     let mock=Arc::new(AgyMock::new());
@@ -1969,7 +2108,7 @@ async fn create_agy_session(f: &Fixture) -> String {
 }
 
 // 取消后立即回退：终态前正文和笔记已完成 / Finalize partial text and notes before an immediate post-cancel revert.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
     let f = Fixture::new(); let sid = f.create();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "seed".into() }]);
@@ -2005,7 +2144,7 @@ async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
 }
 
 // W17: 后端发件箱失败不确认；重启仍可重试 / Failed backend streams never acknowledge the durable outbox.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart() {
     let f=Fixture::new(); let sid=f.create();
     f.service.session_context_mutate(&f.admin,"session.compact",command("handoff",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}))).await.unwrap();
@@ -2034,7 +2173,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
 }
 
 // RPC 省略目标时也必须解析最近 squash，并在提交前拒绝不可交付锚点 / Validate the fallback squash boundary before an implicit RPC commit.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
     let f=Fixture::new();let sid=f.create();
     *f.model.caps.lock().unwrap()=Some(RequestCapabilities::native_api(200_000));
@@ -2056,7 +2195,7 @@ async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
 }
 
 // 不安全的订阅检查点必须在 RPC 变更之前拒绝 / Reject unsafe subscription checkpoints before RPC mutation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_unsafe_native_checkpoint_rpc_has_no_side_effects() {
     let f = Fixture::new();
     let sid = f.create();
@@ -2088,7 +2227,7 @@ async fn w17_unsafe_native_checkpoint_rpc_has_no_side_effects() {
 }
 
 // 白名单丢失必须作为持久失败暴露，不能悄悄继续 / Whitelist loss must be a durable failure, never silent continuation.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_rewind_whitelist_loss_is_a_durable_user_visible_failure() {
     let f = Fixture::new();
     let sid = f.create();
@@ -2116,7 +2255,7 @@ async fn w17_rewind_whitelist_loss_is_a_durable_user_visible_failure() {
 
 // AGY 明确退化为抽骨换窗，新 conversation 必须携带前缀并告警。
 // AGY explicitly degrades to skeletal handoff, with a prefixed new conversation and warnings.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     let f=Fixture::new();let mock=Arc::new(AgyMock::new());let initial=install_agy(&f.service.registry,mock.clone());
     let agents=f._dir.path().join("agents-w17");
@@ -2156,7 +2295,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     bridge.close_session(&sid);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_resumes_persisted_agy_conversation() {
     let f = Fixture::new();
     let sid = f.create();
@@ -2232,7 +2371,7 @@ async fn restart_resumes_persisted_agy_conversation() {
     service2.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unarchive_re_registers_mcp_and_turn_succeeds() {
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
@@ -2291,7 +2430,7 @@ async fn unarchive_re_registers_mcp_and_turn_succeeds() {
     assert_eq!(mock.call_count(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_interrupt_does_not_cancel_started_agy_turn() {
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
@@ -2375,7 +2514,7 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
 
 // Both interrupt and steer use this exact await/fallback path. The controlled
 // cancel stub cannot return until A has exited and B's receiver is installed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
     for (was_cancelling, actor_cancelled) in [(true, true), (true, false), (false, false)] {
         let f = Fixture::new();
@@ -2426,7 +2565,7 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_resident_stop_overtakes_blocked_rpc_on_same_websocket() {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
@@ -2494,7 +2633,7 @@ async fn agy_resident_stop_overtakes_blocked_rpc_on_same_websocket() {
     let _ = serving.await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch() {
  let f=Fixture::new();let mock=Arc::new(AgyMock::new());
  let bridge=Arc::new(AgyBridge::with_runner(AgyBridgeConfig{agents_dir:None,auto_register_mcp:false,idle_timeout:Duration::from_millis(50),turn_timeout:Duration::from_secs(2),..Default::default()},mock.clone()));
@@ -2516,7 +2655,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
  bridge.shutdown(Duration::from_secs(1)).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallback() {
  let f=Fixture::new();let mock=Arc::new(AgyMock::new());
  let bridge=Arc::new(AgyBridge::with_runner(AgyBridgeConfig{agents_dir:None,auto_register_mcp:false,settings_path:None,..Default::default()},mock.clone()));
@@ -2541,7 +2680,7 @@ async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallb
  bridge.shutdown(Duration::from_secs(1)).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_without_fallback() {
  use tokio::io::{AsyncReadExt, AsyncWriteExt};
  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2731,7 +2870,7 @@ async fn agy_gateway_routes_to_sidecar_runs_tools_replays_signatures_and_errors_
  bridge.shutdown(Duration::from_secs(1)).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_turn() {
  use tokio::io::{AsyncReadExt, AsyncWriteExt};
  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2932,7 +3071,7 @@ async fn agy_gateway_mid_session_switch_both_directions_and_pins_route_during_tu
  bridge.shutdown(Duration::from_secs(1)).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn agy_gateway_prefetch_uses_parent_session_flag_with_isolated_classifier_id() {
  use harness_runtime::prefetch::{HotFile, PrefetchDecision, PrefetchPrompt};
  use harness_runtime::tier_router::ResolvedModelTarget;
@@ -3014,7 +3153,7 @@ async fn agy_gateway_prefetch_uses_parent_session_flag_with_isolated_classifier_
  server_task.await.unwrap();
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
  let f=Fixture::new();let mock=Arc::new(AgyMock::new());install_agy(&f.service.registry,mock.clone());
  let sid=f.create();
@@ -3032,7 +3171,7 @@ async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
 
 // run_code 说明里的每个示例都在真实沙箱和宿主工具上跑一遍，防止说明与接口脱节。
 // Every example in the run_code description runs against the real sandbox and host helpers.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_description_examples_execute_against_real_helpers() {
     let f = Fixture::new();
     let sid = f.create();
@@ -3056,7 +3195,7 @@ async fn run_code_description_examples_execute_against_real_helpers() {
 }
 
 // D0: run_code v2 行为范式说明里的每个示例也在真实沙箱和宿主工具上跑一遍，并校验三套 Schema 一致性。
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_and_integrity() {
     let f = Fixture::new();
     let sid_a = f.create();
@@ -3186,7 +3325,7 @@ async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn p3_server_targeted_verify_toggle_byte_stability_and_evidence_slice_recovery() {
     use harness_types::features::{tool_surface_for_features, HarnessFeatures};
 
@@ -3304,7 +3443,7 @@ node mock_pytest.js %*
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
     use harness_types::features::HarnessFeatures;
 
@@ -3450,7 +3589,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
 }
 
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn p1a_evidence_slice_classic_ptc_quota_metering_and_raw_failed_bash() {
     use harness_types::features::{tool_surface_for_features, HarnessFeatures};
 
@@ -3654,7 +3793,7 @@ async fn p1b_receipt_facts_default_off_and_cache_prefix_stable() {
     same_but_run_code_note(&off, &on);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_h_bash_carries_js_additive_fields() {
     let f = Fixture::new();
     let sid = f.create();
@@ -3709,7 +3848,7 @@ async fn run_code_logs_case(code: &str, call: &str) -> (String, Vec<Value>) {
     (res.output, states)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_dropped_logs_reach_model_output() {
     let (out, states) = run_code_logs_case(
         "console.log('x'.repeat(256 * 1024 + 1)); console.error('TAIL_ERROR'); return 1;",
@@ -3733,7 +3872,7 @@ async fn run_code_dropped_logs_reach_model_output() {
     assert!(clean_states[0].get("logs_truncated").is_none(), "{:?}", clean_states[0]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[harness_fixture_test::test(flavor = "multi_thread")]
 async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
     let f = Fixture::new();
     let sid = f.create();

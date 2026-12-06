@@ -25,9 +25,22 @@ pub fn owner_for_card(conn: &Connection, child:&str) -> Result<Option<String>, S
     Ok(conn.query_row("SELECT owner FROM team_cards WHERE child=?1",[child],|r|r.get(0)).optional()?)
 }
 
-pub fn resolve_card(conn:&Connection, team:&str, selector:&str) -> Result<Option<String>, StoreError> {
-    Ok(conn.query_row("SELECT child FROM team_cards WHERE team=?1 AND (child=?2 OR label=?2 COLLATE NOCASE)
-        ORDER BY (child=?2) DESC LIMIT 1",(team,selector),|r|r.get(0)).optional()?)
+pub fn resolve_card(conn:&Connection, team:&str, selector:&str, actor:&str) -> Result<Option<String>, StoreError> {
+    // Display names are unique only under a parent. Resolve in the caller's own team scope;
+    // an explicit session id still names any card on the board unambiguously.
+    let mut stmt = conn.prepare("SELECT child, CASE WHEN child=?2 THEN 0 WHEN owner=?3 THEN 1
+            WHEN owner=(SELECT owner FROM team_cards WHERE child=?3) THEN 2 ELSE 3 END AS priority
+        FROM team_cards WHERE team=?1 AND (child=?2 OR label=?2 COLLATE NOCASE) ORDER BY priority LIMIT 2")?;
+    let mut rows = stmt.query((team,selector,actor))?;
+    let Some(first) = rows.next()? else {return Ok(None)};
+    let id:String=first.get(0)?;
+    let priority:i32=first.get(1)?;
+    if let Some(second)=rows.next()? {
+        if second.get::<_,i32>(1)?==priority {
+            return Err(invalid("Several cards have that name; use the child id from team.read"));
+        }
+    }
+    Ok(Some(id))
 }
 
 pub fn resolve_owner_card(conn:&Connection,owner:&str,selector:&str)->Result<Option<String>,StoreError> {
@@ -40,7 +53,7 @@ pub fn resolve_for_actor(conn:&Connection,actor:&str,root:bool,selector:Option<&
         resolve_owner_card(conn,actor,selector.ok_or_else(||invalid("Choose a card name from team.read"))?)?
     } else {
         let board=team_for_child(conn,actor)?.ok_or_else(||invalid("No active team card"))?;
-        match selector { None=>Some(actor.to_owned()),Some(name)=>resolve_card(conn,&board,name)? }
+        match selector { None=>Some(actor.to_owned()),Some(name)=>resolve_card(conn,&board,name,actor)? }
     }.ok_or_else(||invalid("Choose a card name from team.read"))
 }
 
@@ -114,13 +127,21 @@ fn once(tx:&Transaction<'_>,child:&str,gap:&str)->Result<bool,StoreError> {
     Ok(tx.execute("INSERT OR IGNORE INTO team_reminder(child,gap) VALUES (?1,?2)",(child,gap))? != 0)
 }
 
+pub fn lead_has_pending_members(conn: &Connection, lead: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM team_member_pending WHERE owner=?1)",
+        [lead], |r| r.get(0))?)
+}
+
 pub fn accept(tx:&Transaction<'_>,actor:&str,child:&str,handle:&str)->Result<Value,StoreError> {
-    let (owner,job,state,kind,criterion):(String,String,String,Option<String>,String)=tx.query_row(
+    let (owner,job,state,kind,criterion,role):(String,String,String,Option<String>,String,TeamKind)=tx.query_row(
         "SELECT owner,job_id,card_state,json_extract(acceptance,'$.kind'),
-           coalesce(json_extract(acceptance,'$.criterion'),task) FROM team_cards WHERE child=?1",
-        [child],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?.ok_or_else(||invalid("Unknown card"))?;
+           coalesce(json_extract(acceptance,'$.criterion'),task),kind FROM team_cards WHERE child=?1",
+        [child],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional()?.ok_or_else(||invalid("Unknown card"))?;
     if child==actor || owner!=actor {return Err(invalid("Only the direct owner can accept this card"));}
     if kind.as_deref()==Some("named_test"){return Err(invalid("Named tests are accepted from host process results only"));}
+    if role==TeamKind::Lead && lead_has_pending_members(tx,child)? {
+        return Err(invalid("The lead still has running members or unprocessed member reports"));
+    }
     if state!="ready_to_verify"{return Err(invalid("The current job is not ready to verify"));}
     let read = handle_seq(child,handle);
     let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM team_artifact WHERE job_id=?1 AND read_seq=?2)",(&job,read),|r|r.get(0))?;

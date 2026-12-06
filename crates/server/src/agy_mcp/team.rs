@@ -59,21 +59,48 @@ fn card_definition() -> Value {
     })
 }
 
-pub(super) fn extend_catalog(tools: &mut [Value]) {
-    if let Some(dispatch) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
-        dispatch["inputSchema"]["properties"]["team_card"] = card_definition();
+fn dispatch_schema(dispatch: &mut Value, schema: &str, lead: bool, active_card: bool) {
+    if lead && !active_card {
+        dispatch["description"] = json!("Read the completed lead's existing member results. Use action:list; new dispatches require an active lead card.");
+        dispatch[schema] = json!({"type":"object","properties":{"action":{"const":"list"}},"required":["action"],"additionalProperties":false});
+        return;
+    }
+    dispatch[schema]["properties"]["team_card"] = card_definition();
+    dispatch[schema]["properties"]["kind"] = if lead {
+        json!({"type":"string","enum":["one_shot","resident"],
+            "description":"Fresh team member kind. Defaults to one_shot. Omit for resume."})
+    } else {
+        json!({"type":"string","enum":["lead","one_shot","resident","review"],
+            "description":"Optional fresh team card kind; team cards default to one_shot (review for a review lens). Omit for resume."})
+    };
+    if lead {
+        dispatch["description"] = json!("Dispatch a fresh background team member with kind one_shot or resident and context fresh. Pass team_card to set acceptance or a dependency. Use list to recover results. Resume your existing member by name or ID without kind. Members cannot dispatch.");
     }
 }
 
-pub(crate) fn extend_native_schema(schema: &mut Value, root: bool, child: bool) {
+pub(super) fn extend_catalog(tools: &mut Vec<Value>, lead: bool, active_card: bool) {
+    if lead && !tools.iter().any(|tool| tool["name"] == "subagent") {
+        tools.push(super::mcp_definition(&harness_types::features::subagent_tool_schema()));
+        super::advertise_subagent_rollover_budget(tools, "inputSchema");
+    }
+    if let Some(dispatch) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
+        dispatch_schema(dispatch, "inputSchema", lead, active_card);
+    }
+}
+
+pub(crate) fn extend_native_schema(schema: &mut Value, root: bool, child: bool, lead: bool) {
     let Some(tools) = schema["tools"].as_array_mut() else { return; };
-    if root {
+    if root || lead {
+        if lead && !tools.iter().any(|tool| tool["name"] == "subagent") {
+            tools.push(harness_types::features::subagent_tool_schema());
+            super::advertise_subagent_rollover_budget(tools, "parameters");
+        }
         if let Some(dispatch) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
-            dispatch["parameters"]["properties"]["team_card"] = card_definition();
+            dispatch_schema(dispatch, "parameters", lead, child);
         }
     }
     if (root || child) && !tools.iter().any(|tool| tool["name"] == "team") {
-        let mut definition = tool_definition(child);
+        let mut definition = tool_definition(child, child && lead);
         let inputs = definition["inputSchema"].take();
         definition.as_object_mut().unwrap().remove("inputSchema");
         definition["parameters"] = inputs;
@@ -81,8 +108,10 @@ pub(crate) fn extend_native_schema(schema: &mut Value, root: bool, child: bool) 
     }
 }
 
-pub(super) fn tool_definition(child: bool) -> Value {
-    let actions = if child { json!(["read","post_fact","ask","decide"]) } else { json!(["read","ask","decide","accept"]) };
+pub(super) fn tool_definition(child: bool, lead: bool) -> Value {
+    let actions = if lead { json!(["read","post_fact","ask","decide","accept"]) }
+        else if child { json!(["read","post_fact","ask","decide"]) }
+        else { json!(["read","ask","decide","accept"]) };
     let schema = json!({"type":"object","properties":{
         "action":{"enum":actions},
         "card":{"type":"string","description":"Card name from team.read; ask defaults to your own card."},
@@ -102,16 +131,17 @@ fn failure(error: impl std::fmt::Display) -> ToolExecResult {
 pub(super) fn execute(reg: &SessionMcpRegistration, args: Value) -> ToolExecResult {
     let Some(store) = reg.image_store.as_ref() else { return failure("Team store unavailable"); };
     let run = reg.turn_jobs.as_ref().map(|turn| turn.run_id().to_string()).unwrap_or_default();
-    execute_action(store, reg.team_dispatcher.as_ref(), &reg.session_id, &run, reg.team_root, reg.team_child, args)
+    execute_action(store, reg.team_dispatcher.as_ref(), &reg.session_id, &run, reg.team_root, reg.team_child, reg.team_lead, args)
 }
 
 pub(crate) fn execute_for_actor(store: &Store, dispatcher: &crate::Dispatcher, sid: &str, run: &str, args: Value) -> ToolExecResult {
     let child = store.read_with(|db| team::team_for_child(db, sid)).ok().flatten().is_some();
     let root = !child && ultra_enabled(store, sid);
-    execute_action(store, Some(dispatcher), sid, run, root, child, args)
+    let lead = child && store.read_with(|db| team::kind_for_card(db, sid)).ok().flatten() == Some(team::TeamKind::Lead);
+    execute_action(store, Some(dispatcher), sid, run, root, child, lead, args)
 }
 
-fn execute_action(store: &Store, dispatcher: Option<&crate::Dispatcher>, sid: &str, run: &str, root: bool, child: bool, args: Value) -> ToolExecResult {
+fn execute_action(store: &Store, dispatcher: Option<&crate::Dispatcher>, sid: &str, run: &str, root: bool, child: bool, lead: bool, args: Value) -> ToolExecResult {
     if !root && !child { return failure("No active Ultra card or board"); }
     let action = args["action"].as_str().unwrap_or("").to_owned();
     if action == "read" {
@@ -164,7 +194,7 @@ fn execute_action(store: &Store, dispatcher: Option<&crate::Dispatcher>, sid: &s
                 let direct = team::owner_for_card(tx, &id)?.ok_or_else(|| bad("No direct owner for this card"))?;
                 let owner = if owner == "owner" || owner == direct { direct } else {
                     let board: String = tx.query_row("SELECT team FROM team_cards WHERE child=?1", [&id], |row| row.get(0))?;
-                    team::resolve_card(tx, &board, owner)?.ok_or_else(|| bad("Choose a question owner from team.read"))?
+                    team::resolve_card(tx, &board, owner, &actor)?.ok_or_else(|| bad("Choose a question owner from team.read"))?
                 };
                 (team::ask(tx, &actor, &id, &owner, text()?)?, id)
             }
@@ -174,8 +204,8 @@ fn execute_action(store: &Store, dispatcher: Option<&crate::Dispatcher>, sid: &s
                 let id = value["card"].as_str().unwrap_or(&actor).to_owned();
                 (value, id)
             }
-            "accept" if root => {
-                let id = card()?;
+            "accept" if root || lead => {
+                let id = team::resolve_for_actor(tx, &actor, true, args["card"].as_str())?;
                 (team::accept(tx, &actor, &id, args["evidence"].as_str().unwrap_or(""))?, id)
             }
             _ => return Err(bad("Unsupported team action for this session")),

@@ -1,5 +1,5 @@
 use super::*;
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovery_fallback_never_removes_configured_or_saved_subscription_models() {
  let f=super::w11_review_tests::Fixture::new();let sid=f.create();
  let stored_sid=sid.clone();

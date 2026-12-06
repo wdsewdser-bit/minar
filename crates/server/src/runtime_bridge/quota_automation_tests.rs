@@ -123,7 +123,7 @@ fn notices(f: &Fixture, sid: &str, kind: &str) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn crosses_once_per_period_and_ignores_inactive_sessions() {
     let (f, sid, inactive, first_reset, next_reset) = fixture().await;
     let rt = &f.service;
@@ -183,7 +183,7 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
     assert_eq!(wait_reset(&rt.store, &sid), Some(next_reset));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
     let (f, sid, _, reset, _) = fixture().await;
     let rt = &f.service;
@@ -231,7 +231,7 @@ async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
     assert!(summary.contains("scan") && summary.contains("resume"), "{summary}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hard_quota_rejection_holds_receipts_for_one_main_wake_after_reset() {
     let (f, sid, other, reset, _) = fixture().await;
     let rt = &f.service;
@@ -282,7 +282,7 @@ async fn hard_quota_rejection_holds_receipts_for_one_main_wake_after_reset() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peer_cooldown_is_limited_to_the_rejected_model() {
     let (f, sid, other, reset, _) = fixture().await;
     let rt = &f.service;
@@ -300,7 +300,7 @@ async fn peer_cooldown_is_limited_to_the_rejected_model() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn successful_retry_before_reset_lifts_the_peer_cooldown() {
     let (f, sid, other, reset, _) = fixture().await;
     let rt = &f.service;
@@ -331,7 +331,7 @@ async fn successful_retry_before_reset_lifts_the_peer_cooldown() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejected_turn_persists_across_restart_and_obeys_pause_and_deadline() {
     let (f, sid, _, reset, _) = fixture().await;
     send(&f, &f.service, &sid, "reject").await;
@@ -394,7 +394,7 @@ async fn rejected_turn_persists_across_restart_and_obeys_pause_and_deadline() {
     assert_eq!(notices(&f, &sid, "quota.resume").len(), 1);
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
     let f = Fixture::new();
     let now = 1_000;
@@ -428,7 +428,7 @@ async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn settings_are_enabled_by_default_and_patch_persisted() {
     let f = Fixture::new();
     let defaults = json!({"config":{"enabled":true,"threshold_percent":90}});
@@ -450,7 +450,7 @@ async fn settings_are_enabled_by_default_and_patch_persisted() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keeper_quota_wake_only_for_subscription_waits_and_expires() {
     let (f, sid, _, reset, _) = fixture().await;
     let reg = &f.service.registry;
@@ -477,7 +477,7 @@ async fn keeper_quota_wake_only_for_subscription_waits_and_expires() {
 
 /// The 90% wrap-up notice must not wait for a long turn to finish: quota_deliver_due wakes the
 /// worker urgently, which steers the notice in at the next step boundary and delivers it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
     use crate::runtime_bridge::job_notifications::notification_policy;
     let (f, _, _, reset, _) = fixture().await;

@@ -5,6 +5,8 @@ import type {
   Tier,
   TierBindingInfo,
   TierBindingTarget,
+  UltraDefaultTiers,
+  UltraRole,
 } from "./types.ts";
 
 export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
@@ -163,6 +165,14 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
 ];
 
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];
+
+export const ULTRA_ROLES: ReadonlyArray<[UltraRole, string]> = [
+  ["main", "主会话"], ["lead", "组长"], ["one_shot", "单次成员"], ["resident", "驻留成员"], ["review", "审查成员"],
+];
+
+export function setUltraRoleTier(tiers: UltraDefaultTiers, role: UltraRole, tier: Tier): UltraDefaultTiers {
+  return { ...tiers, [role]: tier };
+}
 
 export const TIER_LABELS: Record<Tier, { zh: string; en: string }> = {
   low: { zh: "极速轻量 (low)", en: "Lightweight (low)" },

@@ -20,7 +20,7 @@ pub(super) fn load(store:&Store,sid:&str)->Option<AutoSelection> {
 #[cfg(test)]mod tests {
  use super::*;
  use super::super::w11_review_tests::{Fixture,command};
- #[tokio::test(flavor="multi_thread",worker_threads=2)]
+ #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
  async fn metadata_and_repeated_selection_do_not_change_new_session_defaults() {
      let f = Fixture::new();
      let create = |id, tier, effort| f.service.session_create(&f.admin, command(id, json!({
@@ -44,7 +44,7 @@ pub(super) fn load(store:&Store,sid:&str)->Option<AutoSelection> {
      f.shutdown().await;
  }
 
- #[tokio::test(flavor="multi_thread",worker_threads=2)]
+ #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
  async fn manual_auto_lock_and_new_session_inheritance_are_explicit_and_durable() {
   let f=Fixture::new();let sid=f.create();
   f.service.session_update(&f.admin,command("manual-high",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"baseline_tier":"high","thinking":"high"}}))).await.unwrap();

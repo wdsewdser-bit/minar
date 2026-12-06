@@ -2,7 +2,7 @@ use super::w11_review_tests::{command, Fixture};
 use super::*;
 use harness_types::{NativeItem, TokenUsage};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_every_round_has_usage_and_terminal_run() {
     let f = Fixture::new();
     let sid = f.create();
@@ -54,7 +54,7 @@ async fn metering_every_round_has_usage_and_terminal_run() {
     }).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_run_persists_partial_usage_without_a_context_sample() {
     let f = Fixture::new();
     let sid = f.create();
@@ -78,7 +78,7 @@ async fn failed_run_persists_partial_usage_without_a_context_sample() {
     assert!(!f.events(&sid, "context.usage").iter().any(|e| e["source"] == "reported_canonical"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_usage_replaces_one_row_and_survives_cancellation() {
     for cancel in [false, true] {
         let f = Fixture::new();
@@ -141,7 +141,7 @@ async fn live_usage_replaces_one_row_and_survives_cancellation() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
     let f = Fixture::new();
     let sid = f.create();
@@ -223,7 +223,7 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
     assert_eq!(ledger, (1, 21, 80, 39, 8));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_claude_cache_keepalive_refreshes_during_a_single_long_step() {
     use harness_types::{Clock, ManualClock};
 
@@ -395,7 +395,7 @@ createInterface({input:process.stdin}).on('line', async line => {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
     let f = Fixture::new();
     let sid = f.create();
@@ -447,7 +447,7 @@ async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
     }).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_dropped_request_keeps_partial_usage_idempotently() {
     let f = Fixture::new();
     let sid = f.create();
@@ -508,7 +508,7 @@ async fn metering_dropped_request_keeps_partial_usage_idempotently() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_sql_errors_roll_back_event_and_are_logged() {
     let f = Fixture::new();
     let sid = f.create();
@@ -528,7 +528,7 @@ async fn metering_sql_errors_roll_back_event_and_are_logged() {
     assert_eq!(errors[0]["scope"], "run.started"); // Raw SQLite cause is logged before RPC redaction.
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keepalive() {
     let f = Fixture::new();
     let sample_path = f._dir.path().join("sample.rs");
@@ -698,7 +698,7 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
         .unwrap();
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn tool_state_meta_records_edit_success_and_stale_failure() {
     let f = Fixture::new();
     std::fs::write(f._dir.path().join("target.txt"), "fn old_fn() {}\n").unwrap();

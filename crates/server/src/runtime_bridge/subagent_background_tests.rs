@@ -9,7 +9,7 @@ async fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
     }).await.expect("subagent test condition did not become ready")
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let runner = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
@@ -96,7 +96,7 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn upstream_safeguard_notice_keeps_model_tag_and_original_excerpt_without_retry() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let original = format!("safeguards flagged / Details: [reasoning_extraction] {}", "原".repeat(160));
@@ -154,7 +154,7 @@ fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
     f.events(parent, "input.enqueued").into_iter().find(|e| e["notification"]["status"] == status)
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn running_subagent_reads_the_quota_notice_with_its_next_tool_result() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let release = Arc::new(tokio::sync::Notify::new());
@@ -176,7 +176,7 @@ async fn running_subagent_reads_the_quota_notice_with_its_next_tool_result() {
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn background_subagents_return_before_children_and_wake_parent_with_results() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let release = Arc::new(tokio::sync::Notify::new());
@@ -228,7 +228,7 @@ async fn background_subagents_return_before_children_and_wake_parent_with_result
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_med_hang(Arc::new(AtomicBool::new(false)));
@@ -267,7 +267,7 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_background_usage_survives_restart_and_final_replaces_live_snapshot() {
     for completes in [false, true] {
         let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
@@ -343,7 +343,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     }
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraws_result() {
     let (f, provider, sid) = setup_tiered_fixture("ask").await;
     provider.push_low(vec![ModelEvent::TextDelta { text: "rewind anchor".into() }]);
@@ -377,7 +377,7 @@ async fn background_subagent_permission_survives_parent_stop_and_rewind_withdraw
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn files_only_restores_running_child_writes_and_keeps_its_notification() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_low(vec![ModelEvent::TextDelta { text: "file anchor".into() }]);
@@ -427,7 +427,7 @@ async fn files_only_restores_running_child_writes_and_keeps_its_notification() {
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn both_reverts_sync_child_files_without_overwriting_external_changes() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_low(vec![ModelEvent::TextDelta { text: "before child".into() }]);
@@ -455,7 +455,7 @@ async fn both_reverts_sync_child_files_without_overwriting_external_changes() {
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn queued_dispatch_uses_invocation_origin_even_before_its_run_row_exists() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let shared = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();

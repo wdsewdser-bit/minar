@@ -350,6 +350,20 @@ fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotifica
     accept_notifications(store, dispatcher, std::slice::from_ref(row), None)
 }
 
+/// A live Ultra lead has its own actor and no root wake worker. Turn its direct
+/// member receipts into the same ordinary notification input, without rerouting it.
+pub(super) fn accept_lead_notifications(
+    store: &Store, dispatcher: &Dispatcher, registry: &ProviderRegistry, sid: &str,
+    provider: &str, model: &str, rows: &[JobNotificationRecord],
+) -> Result<Option<TurnRequest>> {
+    let route = quota_automation::current_account(registry, provider, model)
+        .map(|account| (account, provider.to_owned(), model.to_owned()));
+    if let Some((account, provider, model)) = &route {
+        if quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? { return Ok(None); }
+    }
+    accept_notifications(store, dispatcher, rows, route)
+}
+
 fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord], route: Option<(String, String, String)>) -> Result<Option<TurnRequest>> {
     let row = &rows[0];
     if route.is_some() && !store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
@@ -547,7 +561,7 @@ mod tests {
         assert!(f.service.store.enqueue_job_notification(&format!("notif-subagent-{job}"),sid,"job.subagent",&payload.to_string(),at).unwrap());
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn long_turn_coalesces_fresh_subagent_results_and_skips_superseded_failure() {
         let f = Fixture::new();
         let sid = f.create();
@@ -588,7 +602,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn deferred_retry_after_quota_failure_skips_superseded_cards_without_replay() {
         let f = Fixture::new();
         let sid = f.create();
@@ -616,7 +630,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn bridge_completions_coalesce_and_recovery_emits_interrupted() {
         let f = Fixture::new();
         let sid = f.create();
@@ -656,7 +670,7 @@ mod tests {
     }
 
     /// A command that ends while a turn runs is queued at once; it does not wait for an idle actor.
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn native_completion_is_queued_while_the_turn_runs() {
         let f = Fixture::new();
         let sid = f.create();
@@ -690,7 +704,7 @@ mod tests {
     }
 
     /// The run does not go on to its next model step with a finished command still waiting behind it.
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn a_finished_command_is_delivered_after_the_current_tool_batch() {
         let f = Fixture::new();
         let sid = f.create();
@@ -733,7 +747,7 @@ mod tests {
 
     /// The turn that read a job's result with job wait is not cut short by that job's notice,
     /// and a job that changed no files gets no notice turn afterwards either.
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn a_result_read_by_job_wait_is_not_delivered_mid_run() {
         let f = Fixture::new();
         let sid = f.create();
@@ -777,7 +791,7 @@ mod tests {
         for kind in ["job.subagent", "quota.wrap", "quota.resume", AUTO_WAKE_KIND] { assert!(!delivers_at_tool_boundary(kind), "{kind}"); }
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
         let f = Fixture::new();
         let sid = f.create();
@@ -845,7 +859,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test(flavor="multi_thread", worker_threads=2)]
+    #[harness_fixture_test::test(flavor="multi_thread", worker_threads=2)]
     async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_for_holder() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let f = Fixture::new();
@@ -903,7 +917,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_wins() {
         use crate::agy_mcp::jobs::{self, TurnJobs};
         let f = Fixture::new();
@@ -999,7 +1013,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn bridge_recovery_reconciles_notification_and_terminal_event_failpoints() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1055,7 +1069,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn no_op_files_rewind_preserves_cancelled_job_notification() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1093,7 +1107,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn a_job_wait_ends_when_the_user_steers_and_marks_a_result_it_returns_as_read() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1139,7 +1153,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn bridge_job_cache_evicts_lru_and_wait_reads_persisted_blob() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1197,7 +1211,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1261,7 +1275,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1320,7 +1334,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn stale_notification_batch_is_refused_without_accepting_pending_member() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1339,7 +1353,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user_succeeds() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1414,7 +1428,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn explicitly_deferred_subagent_result_waits_for_a_real_user_turn() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1438,7 +1452,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn subagent_completions_keep_waking_without_user_input_after_twenty_turns() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1489,7 +1503,7 @@ mod tests {
         }).collect()
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn deferred_results_are_bounded_and_the_paused_backlog_stays_parked() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1530,7 +1544,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving_origins() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1591,7 +1605,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn idle_actor_is_woken_by_job_completion() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1627,7 +1641,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn failed_delivery_receipt_rolls_back_the_metered_terminal_event() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1665,7 +1679,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn cancelled_wake_seals_checkpoint_with_receipt() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1693,7 +1707,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn user_stop_keeps_old_and_late_receipts_without_starting_turns() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1743,7 +1757,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn busy_actor_queues_the_notice_and_delivers_it_after_the_active_turn() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1774,7 +1788,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn startup_resumes_pending_notification_without_a_second_card() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1797,7 +1811,7 @@ mod tests {
         f.shutdown().await;
     }
 
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn repeated_completion_and_queue_rescan_do_not_repeat_the_model_turn() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1827,7 +1841,7 @@ mod tests {
 
     /// 线上：会话忙了一小时，攒下十几条守护进程结束通知，空闲后一条一个回合地送，白开了十几轮。
     /// A backlog of finished daemons and commands is delivered as one notice in one turn.
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn a_backlog_of_daemon_and_command_notices_is_delivered_in_one_turn() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1863,7 +1877,7 @@ mod tests {
 
     /// 结果已经被 job wait 读过、又没有文件改动要记的通知，不再为它单开一个回合。
     /// A result the model already read, with no file changes to checkpoint, is settled without a turn.
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn a_read_result_without_file_changes_is_settled_without_a_turn() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1894,7 +1908,7 @@ mod tests {
 
     /// 模型自己停掉的守护进程，终态已经在工具结果里：不再发结束通知。自己退出的照常通知。
     /// A daemon stopped on request already reported its final state as the tool result: no completion notice. One that exits by itself still notifies.
-    #[tokio::test]
+    #[harness_fixture_test::test]
     async fn a_daemon_stopped_on_request_sends_no_completion_notice() {
         let f = Fixture::new();
         let sid = f.create();
