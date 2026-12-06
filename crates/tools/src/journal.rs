@@ -12,7 +12,7 @@ use harness_store::{
     RecordFileChangeRequest, Store, StoreError,
 };
 use harness_types::{
-    BlobRef, ChangeId, CommandId, DeviceId, DeviceScope, EventId, JobId, RejectionCode, RunId, SessionId,
+    BlobRef, ChangeId, CommandId, DeviceId, EventId, JobId, RejectionCode, RunId, SessionId,
     StreamId, Tier, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,32 @@ use crate::ToolsError;
 /// 工具审计复用发起输入的真实设备，不制造已配对设备 / Attribute tool audit to the real input device, not a synthetic paired device.
 pub(crate) fn input_device(store:&Store,session:&str)->Option<DeviceId>{
     store.read_with(|c|{let mut q=c.prepare("SELECT json_extract(payload_json,'$.device_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_type(payload_json,'$.device_id')='text' ORDER BY seq DESC LIMIT 1")?;let mut rows=q.query([session])?;Ok(if let Some(r)=rows.next()?{r.get::<_,Option<String>>(0)?}else{None})}).ok().flatten().map(DeviceId::new)
+}
+
+// Internal events need a device row for command_dedupe, not a login credential.
+fn internal_tool_device(store: &Store, at_ms: i64) -> Result<DeviceId, StoreError> {
+    const ID: &str = "internal:harness-tools";
+    store.write_with(move |tx, _| {
+        tx.execute(
+            "INSERT INTO device (id, label, client_kind, token_hash, scopes_json, created_at_ms, revoked_at_ms)
+             VALUES (?1, 'harness-tools', 'internal', ?1, '[]', ?2, ?2)
+             ON CONFLICT(id) DO NOTHING",
+            (ID, at_ms),
+        )?;
+        Ok(DeviceId::new(ID))
+    })
+}
+
+pub(crate) fn audit_device(
+    store: &Store,
+    attached: Option<&DeviceId>,
+    session_id: &SessionId,
+    at_ms: i64,
+) -> Result<DeviceId, StoreError> {
+    match attached.cloned().or_else(|| input_device(store, session_id.as_str())) {
+        Some(id) => Ok(id),
+        None => internal_tool_device(store, at_ms),
+    }
 }
 
 static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -231,7 +257,6 @@ impl ChangeJournal {
         workspace_root: &Path,
     ) -> Result<(WorkspaceId, SessionId), ToolsError> {
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let device_id = DeviceId::new(crate::journal::persistent_id(&format!("tools-dev-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
         let workspace_id = WorkspaceId::new(crate::journal::persistent_id(&format!("tools-ws-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
         let session_id = SessionId::new(crate::journal::persistent_id(&format!("tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
         let now_ms = now_unix_ms();
@@ -243,14 +268,7 @@ impl ChangeJournal {
             root_display.clone()
         };
 
-        self.store.register_device(
-            device_id.clone(),
-            "harness-tools",
-            "native",
-            crate::journal::persistent_id(&format!("tools-tok-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)),
-            &[DeviceScope::Read, DeviceScope::Send, DeviceScope::Exec],
-            now_ms,
-        )?;
+        let device_id = internal_tool_device(&self.store, now_ms)?;
         self.store
             .create_workspace(workspace_id.clone(), root_display, root_key, now_ms)?;
         self.store.create_session(CreateSessionRequest {
@@ -521,26 +539,8 @@ impl ChangeJournal {
                 .update_file_change_preflight_status(&change_ids, outcome.status.as_str());
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let now_ms = now_unix_ms();
-            let device_id = match ctx.device_id.clone().or_else(|| input_device(&self.store,ctx.session_id.as_str())) {
-                Some(id) => id,
-                None => {
-                    let fallback = DeviceId::new(crate::journal::persistent_id(&format!("tools-preflight-dev-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
-                    if self
-                        .store
-                        .register_device(
-                            fallback.clone(),
-                            "harness-tools",
-                            "native",
-                            crate::journal::persistent_id(&format!("tools-pf-tok-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)),
-                            &[DeviceScope::Send],
-                            now_ms,
-                        )
-                        .is_err()
-                    {
-                        return;
-                    }
-                    fallback
-                }
+            let Ok(device_id) = audit_device(&self.store, ctx.device_id.as_ref(), &ctx.session_id, now_ms) else {
+                return;
             };
             let payload_json = json!({
                 "batch_id": batch_id,

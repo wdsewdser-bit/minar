@@ -179,8 +179,22 @@ impl Connection<'_> {
                 .is_some_and(|e| auth::now_ms() >= e)
     }
 
+    async fn send_reply(&mut self, reply: Value) -> std::result::Result<bool, CloseReason> {
+        let text = reply.to_string();
+        if text.len() > MAX_WS_FRAME_BYTES {
+            let error = response(reply["id"].clone(), Err(Error::rpc(-32020, "RESULT_TOO_LARGE")));
+            self.send(error).await?;
+            return Ok(false);
+        }
+        self.send_text(text).await?;
+        Ok(true)
+    }
+
     async fn send(&mut self, value: Value) -> std::result::Result<(), CloseReason> {
-        let text = value.to_string();
+        self.send_text(value.to_string()).await
+    }
+
+    async fn send_text(&mut self, text: String) -> std::result::Result<(), CloseReason> {
         if text.len() > MAX_WS_FRAME_BYTES {
             return Err(CloseReason::Protocol);
         }
@@ -487,11 +501,11 @@ async fn serve(
                     }
                 }
             },
-            Some(reply) = interrupts.recv() => conn.send(reply).await?,
-            Some(reply) = reads.next(), if !reads.is_empty() => conn.send(reply?).await?,
+            Some(reply) = interrupts.recv() => { conn.send_reply(reply).await?; }
+            Some(reply) = reads.next(), if !reads.is_empty() => { conn.send_reply(reply?).await?; }
             reply = async { normal.as_mut().expect("pending RPC").await }, if normal.is_some() => {
                 normal = None;
-                conn.send(reply).await?;
+                conn.send_reply(reply).await?;
             }
             message = requests.recv(), if normal.is_none() && reads.len() < PARALLEL_READ_CAP => {
                 let (text, received_at) = match message {
@@ -502,7 +516,7 @@ async fn serve(
                 let (id, method, mut params) = match parse(&text) {
                     Ok(r) => r,
                     Err(e) => {
-                        conn.send(response(Value::Null, Err(e))).await?;
+                        conn.send_reply(response(Value::Null, Err(e))).await?;
                         continue;
                     }
                 };
@@ -557,7 +571,9 @@ async fn serve(
                     match replay {
                         Ok(replay) => {
                             log_slow_request(&method, &id, device, received_at, started_at);
-                            conn.send(response(json!(id), Ok(replay.acceptance))).await?;
+                            if !conn.send_reply(response(json!(id), Ok(replay.acceptance))).await? {
+                                continue;
+                            }
                             drain = !replay.notifications.is_empty() && replay.subscription.replay_pending();
                             for message in replay.notifications {
                                 conn.send(message).await?;
@@ -578,7 +594,7 @@ async fn serve(
                 };
                 log_slow_request(&method, &id, device, received_at, started_at);
                 if initialized { ready.store(true, Ordering::Release); }
-                conn.send(response(json!(id), result)).await?;
+                conn.send_reply(response(json!(id), result)).await?;
             }
         }
     }
