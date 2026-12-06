@@ -620,7 +620,7 @@ mod tool_image_tests;
 #[cfg(test)]
 mod d4_behavior_gate_tests;
 #[cfg(test)]
-mod w11_review_tests;
+pub(crate) mod w11_review_tests;
 #[cfg(test)]
 mod w16d_tests;
 #[cfg(test)]

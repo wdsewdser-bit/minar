@@ -203,7 +203,7 @@ impl Drop for BrowserShutdown {
 mod tests {
     use super::*;
     use crate::runtime_bridge::w11_review_tests::Fixture;
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn approval_is_once_per_session_domain_not_per_click() {
         let f = Fixture::new();
         let sid = f.create();
@@ -274,7 +274,7 @@ mod tests {
         .is_err());
         assert_eq!(service.shutdown()["cleanup_complete"], true);
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn synchronous_browser_host_does_not_hold_gateway_and_preserves_partial_timeout() {
         let f = Fixture::new();
         let sid = f.create();

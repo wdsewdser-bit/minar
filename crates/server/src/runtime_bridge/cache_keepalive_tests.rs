@@ -2,7 +2,7 @@ use super::w11_review_tests::Fixture;
 use super::*;
 use harness_runtime::cache_keepalive::Settings;
 use harness_types::{TokenUsage, WireRequest};
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_settings_persist_and_reject_unknown_fields() {
     let f = Fixture::new();
     let r=f.service.registry.cache_keepalive_set(&f.admin,json!({"config":{"max_idle_keepalives":0,"providers":{"test":3600},"models":{"test":{"one":300}},"model_max_idle_keepalives":{"test":{"one":7}}}})).unwrap();
@@ -31,7 +31,7 @@ async fn shared_settings_persist_and_reject_unknown_fields() {
         )
         .is_err());
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keepalive_event_metered_once_not_in_message_history() {
     let f = Fixture::new();
     let sid = f.create();
@@ -95,7 +95,7 @@ async fn keepalive_event_metered_once_not_in_message_history() {
         })
         .unwrap();
 }
-#[tokio::test(start_paused = true)]
+#[harness_fixture_test::test(start_paused = true)]
 async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
     let clock = Arc::new(harness_types::ManualClock::new(1_000));
     let f = Fixture::with_clock(clock.clone());
@@ -185,7 +185,7 @@ fn probe_request(sid: &str, provider: &str) -> PreparedRequest {
         max_output_tokens: 100,
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_is_disabled_and_never_launches_probe_even_when_configured() {
     let f = Fixture::new();
     let sid = f.create();
@@ -247,7 +247,7 @@ impl RequestProvider for KeeperRecorder {
         })
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
     let f = Fixture::new();
     let sid = f.create();
@@ -312,7 +312,7 @@ fn override_defaults_fixed_count() {
         "provider"
     );
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keepalive_interval_validation_and_persistence() {
     let f = Fixture::new();
     // Invalid < 30s
@@ -355,7 +355,7 @@ async fn keepalive_interval_validation_and_persistence() {
     assert_eq!(cfg["config"]["provider_keepalive_intervals"]["test"], 90);
     assert_eq!(cfg["config"]["model_keepalive_intervals"]["test"]["one"], 45);
 }
-#[tokio::test(start_paused = true)]
+#[harness_fixture_test::test(start_paused = true)]
 async fn subagent_keeper_uses_custom_interval() {
     let clock = Arc::new(harness_types::ManualClock::new(1_000));
     let f = Fixture::with_clock(clock.clone());
@@ -393,7 +393,7 @@ async fn subagent_keeper_uses_custom_interval() {
     registry.stop_child_keepers();
 }
 
-#[tokio::test(start_paused = true)]
+#[harness_fixture_test::test(start_paused = true)]
 async fn subagent_cache_rollover_uses_only_the_latest_window_sample() {
     let f = Fixture::with_clock(Arc::new(harness_types::ManualClock::new(1_000)));
     let registry = &f.service.registry;
@@ -426,7 +426,7 @@ async fn subagent_cache_rollover_uses_only_the_latest_window_sample() {
     drop(baselines);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_cache_keepalive_restart_probe_expiry_and_child_quota() {
     let now = 10_000_000;
     let clock = Arc::new(harness_types::ManualClock::new(now));

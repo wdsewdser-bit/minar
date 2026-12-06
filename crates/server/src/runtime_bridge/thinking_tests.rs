@@ -1,6 +1,6 @@
 use super::*;
 use super::w11_review_tests::{Fixture,command};
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn thinking_summary_streams_persists_tokens_and_survives_restart() {
  let f=Fixture::new();let sid=f.create();let script=f._dir.path().join("thinking-bridge.mjs");
  std::fs::write(&script,r#"

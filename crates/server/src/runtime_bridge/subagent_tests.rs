@@ -234,7 +234,7 @@ fn tool_call_events(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_subagent_success_preserves_main_cache_read_and_uses_med_model() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -387,7 +387,7 @@ anchor line 2
     assert!(tool_states.iter().any(|e| e["state"] == "completed" && e["model"] == "model-med" && e["summary"].is_string()));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_low(tool_call_events("f1", "bash", json!({"cmd": "node -e \"process.exit(2)\""})));
@@ -421,7 +421,7 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
     assert!(sub_states[0]["output"].as_str().unwrap().contains("子代理失败，主会话保持原模型继续"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     f.service
@@ -481,7 +481,7 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     assert!(sub_states[0]["error"].as_str().unwrap().contains("deadline exceeded"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -530,7 +530,7 @@ async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
     assert_eq!(output.matches(marker).count(), 1, "no duplicate file body in the timeout excerpt");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     let (f, provider, sid) = setup_tiered_fixture("ask").await;
 
@@ -617,17 +617,17 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     assert!(cancel_flag.load(Ordering::SeqCst), "cancelling parent turn must cancel child subagent");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_subagent_path_works_end_to_end() {
     exercise_claude_bridge_subagent(false, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_background_subagent_wakes_parent_via_mcp() {
     exercise_claude_bridge_subagent(true, false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_ultra_team_admits_card_and_binds_evidence() {
     exercise_claude_bridge_subagent(true, true).await;
 }
@@ -956,7 +956,7 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     assert!(tail_msg["content"].as_str().unwrap().contains("<harness_note source=\"harness_runtime\">"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn anti_slump_brief_includes_files_named_by_failed_commands() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -1017,7 +1017,7 @@ fn machine_model(f: &Fixture, tier: &str) -> String {
 /// 而不是 DB 里旧的（等于内置默认的）med；界面改过、config 没变的档位不被覆盖。
 /// Regression: after the DB was seeded, a config.json med edit must drive the anti-slump subagent;
 /// tiers changed via tier.set with an unchanged config are kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_follows_user_config_med_over_stale_db_binding() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     // DB 现状：med=model-med（等于内置默认）；low 被界面改成 model-ui-low。
@@ -1066,7 +1066,7 @@ async fn subagent_follows_user_config_med_over_stale_db_binding() {
     assert_eq!(machine_model(&f, "med"), "model-high");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_images_but_cannot_nest() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -1164,7 +1164,7 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_child_reports_with_im
     assert!(system.contains("REPORT_SPEC"), "main session prompt asks for periodic reports");
 }
 
-#[tokio::test(start_paused = true)]
+#[harness_fixture_test::test(start_paused = true)]
 async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
     use futures_util::stream;
     struct PacedStreamProvider;
@@ -1276,7 +1276,7 @@ fn initialize_rollover_file(f: &Fixture) {
     std::fs::write(f._dir.path().join("data/workspaces/isolated/rollover.txt"), "RECENT_TOOL_EVIDENCE").unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resume_says_so() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1316,7 +1316,7 @@ async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resu
     assert!(last.contains("上次是被换窗上限中断的") && last.contains("CARRY_ON") && last.contains("ALL_CHECKS_GREEN"), "{last}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_child_interruption_is_reported_and_listed_as_paused() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1336,7 +1336,7 @@ async fn background_child_interruption_is_reported_and_listed_as_paused() {
     assert_eq!(list["items"][0]["state"], "paused", "{list}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_progressing_windows_run_to_the_hard_cap() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1350,7 +1350,7 @@ async fn api_child_progressing_windows_run_to_the_hard_cap() {
     assert!(text.contains("换窗预算已用尽（12 次）") && text.contains("LEDGER_STEP_13"), "{text}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-low");
@@ -1384,7 +1384,7 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     assert!(first_new_window.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("RECENT_TOOL_EVIDENCE"))));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_provider_failure_returns_partial_and_child_lifecycle_is_private() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     initialize_rollover_file(&f);
@@ -1458,7 +1458,7 @@ fn assert_note_followup(request: &PreparedRequest) {
     assert!(last.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("请继续原任务"))));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_at_force() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1475,7 +1475,7 @@ async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_a
     assert!(summary.contains("换窗预算已用尽（0 次）") && summary.contains("URGE_LEDGER") && summary.contains("FORCE_LEDGER"), "{summary}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_note_only_rolls_at_urge_not_hint_and_resets_streak_in_new_window() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1496,7 +1496,7 @@ async fn api_child_note_only_rolls_at_urge_not_hint_and_resets_streak_in_new_win
     assert_eq!(reports[0]["partial"], false);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_two_note_only_responses_without_rollover_return_partial_ledger() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1514,7 +1514,7 @@ async fn api_child_two_note_only_responses_without_rollover_return_partial_ledge
     assert!(!summary.contains("换窗预算已用尽"), "{summary}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_tool_step_breaks_the_note_only_streak_without_rollover() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1541,7 +1541,7 @@ fn prose_with_note_step(prose: &str, marker: &str, input_tokens: u64) -> Vec<Mod
     ]
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_soft_watermark_is_silent_and_prose_with_note_still_rolls() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1574,7 +1574,7 @@ async fn api_child_soft_watermark_is_silent_and_prose_with_note_still_rolls() {
     assert_eq!(f.events(&child, "run.finished")[0]["status"], "succeeded");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -1591,7 +1591,7 @@ async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used
     assert_eq!(f.events(&child, "run.finished")[0]["status"], "failed");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_subagent_child_session_lifecycle_list_readonly_and_cleanup() {
     let f = Fixture::new();
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -1814,7 +1814,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_image_delivery_and_writable_tools_parity() {
     struct NoVisionProvider;
     impl RequestProvider for NoVisionProvider {
@@ -2022,7 +2022,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_latest() {
     let f = Fixture::new();
     let script = f._dir.path().join("claude-child-window.mjs");
@@ -2221,7 +2221,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_resume_claude_native_restart_and_legacy_fallback() {
     let f = Fixture::new();
     let ws = f._dir.path().join("data/workspaces/isolated");
@@ -2473,7 +2473,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_resume_api_history_and_errors() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let other_sid = f.service.session_create(&f.admin, command("create-other", json!({
@@ -2587,7 +2587,7 @@ async fn subagent_resume_api_history_and_errors() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     let f = Fixture::new();
     let chars = |s: &str| s.chars().count();
@@ -2654,7 +2654,7 @@ async fn resume_fallback_summary_keeps_the_task_and_the_latest_entries() {
     assert!(summary.contains("earlier entries omitted") && summary.contains("第11轮任务") && !summary.contains("第0轮任务"), "{summary}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspective() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     f.service.session_update(&f.admin, command("ultra-on", json!({
@@ -2709,7 +2709,7 @@ async fn ultra_review_subagents_share_prefix_with_fresh_context_and_tail_perspec
     assert_eq!(started[1]["context"], "fresh");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parent_receives_final_subagent_report_tail_and_can_page_the_full_report() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let prefix = "证".repeat(16_000);
@@ -2743,7 +2743,7 @@ END_OF_SUBAGENT_REPORT";
     assert_eq!(restored, format!("{prefix}{conclusion}"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_fork_rejects_conflicting_route_options_before_starting_child() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_low(tool_call_events("bad-fork", "subagent", json!({
@@ -2759,7 +2759,7 @@ async fn default_fork_rejects_conflicting_route_options_before_starting_child() 
     assert!(received.contains("conflicting tier, model, thinking") && received.contains("context=fresh"), "{received}");
 }
 
-#[tokio::test(start_paused = true)]
+#[harness_fixture_test::test(start_paused = true)]
 async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
@@ -2776,7 +2776,7 @@ async fn automatic_api_diagnosis_releases_caller_after_one_minute() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaults() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let root = sid.clone();
@@ -2853,7 +2853,7 @@ async fn ultra_dispatch_snapshots_actual_route_and_resume_never_reapplies_defaul
     assert!(denied.is_error && denied.output.contains("provider"),"{}",denied.output);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_card() {
     let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
     let root=sid.clone();
@@ -2907,7 +2907,7 @@ async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_car
         if call_id.as_str()=="new-member")));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_failed_member_wake_is_not_acknowledged_and_explicit_resume_retries_same_route() {
     let (f, p, sid) = setup_tiered_fixture("auto_approve").await;
     let late_provider = Arc::new(RecordingSubagentProvider::default());

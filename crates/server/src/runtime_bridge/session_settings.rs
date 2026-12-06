@@ -1236,7 +1236,7 @@ mod tests {
     use harness_providers::{AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyTurnOptions, SpawnedAgyTurn};
     use harness_types::{BackendEvent, ProviderError};
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ultra_role_defaults_are_five_independent_machine_settings() {
         let f = Fixture::new();
         let read = |service: &RuntimeService| service.features_get(json!({"scope":"machine"})).unwrap();
@@ -1266,7 +1266,7 @@ mod tests {
         assert_eq!(read(&f.restart())["ultra_default_tiers"], expected);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ultra_main_uses_role_only_at_creation_without_explicit_tier() {
         let f = Fixture::new();
         let create = |id: &str, mut params: Value| {
@@ -1327,7 +1327,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn both_committed_session_feature_updates_retire_agy_but_rejected_cas_does_not() {
         let f = Fixture::new();
         let sid = f.create();

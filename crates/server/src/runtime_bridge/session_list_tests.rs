@@ -2,7 +2,7 @@ use super::*;
 use super::w11_review_tests::{command, Fixture};
 use harness_types::DeviceScope;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backdated_job_advances_directory_cursor_without_regressing_activity() {
     let f = Fixture::new();
     let other = create_named(&f, "activity-other", "Other");
@@ -58,7 +58,7 @@ fn list_ids(svc: &RuntimeService, params: Value) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_list_delta_pages_activity_and_reports_running_without_history() {
     let f = Fixture::new();
     let since = f.service.session_list(json!({})).unwrap()["directory_gseq"].clone();
@@ -88,7 +88,7 @@ async fn session_list_delta_pages_activity_and_reports_running_without_history()
     assert_eq!(empty["items"], json!([]));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_list_sorts_by_last_event_time_and_reorders_on_activity() {
     let f = Fixture::new();
     let s1 = create_named(&f, "create-s1", "First");
@@ -129,7 +129,7 @@ async fn session_list_sorts_by_last_event_time_and_reorders_on_activity() {
     assert!(after_items[0]["last_active_at_ms"].as_i64().unwrap() > s1_initial_active);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_and_unarchive_persist_across_restart() {
     let f = Fixture::new();
     let s1 = create_named(&f, "arch-create-1", "Keep");
@@ -186,7 +186,7 @@ async fn archive_and_unarchive_persist_across_restart() {
     restarted.store.shutdown().unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
     let f = Fixture::new();
     let s1 = create_named(&f, "del-create-1", "Active Turn");
@@ -340,7 +340,7 @@ async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_create_validates_explicit_workspace_path_and_lists_workspaces() {
     let f = Fixture::new();
     let custom_dir = f._dir.path().join("custom-project");
@@ -440,7 +440,7 @@ async fn session_create_validates_explicit_workspace_path_and_lists_workspaces()
     assert!(workspaces.iter().any(|w| w["workspace_id"] == "default"));
     assert!(workspaces.iter().any(|w| w["workspace_id"] == ws1));
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_user_message_sets_server_title_once_and_explicit_titles_stay() {
     let f = Fixture::new();
     let sid = create_named(&f, "title-create-1", "会话 9");
@@ -524,7 +524,7 @@ async fn first_user_message_sets_server_title_once_and_explicit_titles_stay() {
         .unwrap();
     assert_eq!(explicit_item["title"], "Deploy fix");
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_list_workspaces_follow_recent_activity_include_archived_and_mark_missing_dirs() {
     let f = Fixture::new();
     let custom = f._dir.path().join("recent-project");
@@ -705,7 +705,7 @@ fn title_of(svc: &RuntimeService, sid: &str) -> String {
         .to_owned()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_session_with_first_message_is_backfilled_on_startup() {
     let f = Fixture::new();
     let sid = create_named(&f, "legacy-title-1", "会话 7");
@@ -721,7 +721,7 @@ async fn legacy_session_with_first_message_is_backfilled_on_startup() {
     assert_eq!(changed[0]["revision_reason"], "legacy_title_backfill");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn renamed_session_is_not_overwritten_by_backfill() {
     let f = Fixture::new();
     let sid = create_named(&f, "legacy-title-2", "Deploy fix");
@@ -733,7 +733,7 @@ async fn renamed_session_is_not_overwritten_by_backfill() {
     assert!(f.events(&sid, "session.changed").is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn title_backfill_is_marked_done_and_never_runs_twice() {
     let f = Fixture::new();
     let sid = create_named(&f, "legacy-title-3", "Session 3");
@@ -782,7 +782,7 @@ async fn title_backfill_is_marked_done_and_never_runs_twice() {
 /// 线上曾因这两条语句对每个会话扫一遍事件再排序，一次目录请求近 1 秒并占满读池。
 /// These two statements once scanned and sorted every session's events, costing about a second
 /// per directory request and exhausting the read pool.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn directory_queries_use_event_indexes() {
     let f = Fixture::new();
     let plans = f.service.store.read_with(|c| {
@@ -817,7 +817,7 @@ async fn directory_queries_use_event_indexes() {
 /// 子代理列表每 5 秒取一次；它的事件查询只能按类型走索引，不能把整条流读一遍。
 /// The subagent list is fetched every 5 seconds; its event query must go through the type index
 /// and never read the whole stream.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subagent_event_query_uses_the_type_index() {
     let f = Fixture::new();
     let plan = f.service.store.read_with(|c| {
@@ -835,7 +835,7 @@ async fn subagent_event_query_uses_the_type_index() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archived_session_rejects_new_input_until_unarchived() {
     let f = Fixture::new();
     let sid = create_named(&f, "arch-send-create", "Archived");

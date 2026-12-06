@@ -1,6 +1,6 @@
 use super::w11_review_tests::Fixture;
 use super::*;
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn chatgpt_credential_actions_require_manage_and_never_touch_vault_for_readers() {
     let f = Fixture::new();
     let mut reader = f.admin.clone();
@@ -30,7 +30,7 @@ async fn chatgpt_credential_actions_require_manage_and_never_touch_vault_for_rea
         -32602
     );
 }
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn builtin_chatgpt_cannot_be_replaced_with_custom_endpoint_and_quota_is_dynamic() {
     let f = Fixture::new();
     let path = f._dir.path().join("test-config.json");
@@ -59,7 +59,7 @@ async fn builtin_chatgpt_cannot_be_replaced_with_custom_endpoint_and_quota_is_dy
     assert_eq!(bucket["windows"][0]["used_percent"], 1.0);
     assert_eq!(usage["unknown_fields"]["chatgpt"], false);
 }
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn chatgpt_rpc_methods_are_registered_dispatched_and_manage_scoped() {
     let f = Fixture::new();
     let allowlist = crate::auth::Allowlist::new(
@@ -99,7 +99,7 @@ async fn chatgpt_rpc_methods_are_registered_dispatched_and_manage_scoped() {
         -32602
     );
 }
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn builtin_chatgpt_delete_returns_logout_guidance_without_modifying_catalog_or_tombstones() {
     let f = Fixture::new();
     let path = f._dir.path().join("protected-catalog.json");
@@ -143,7 +143,7 @@ async fn builtin_chatgpt_delete_returns_logout_guidance_without_modifying_catalo
         -32002
     );
 }
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn gpt_compatibility_aliases_derive_from_one_authoritative_dynamic_bucket() {
     let f = Fixture::new();
     let update = |windows: Value| {

@@ -14,7 +14,7 @@ fn input(sid: &str, command_id: &str, text: &str, delivery: &str) -> Value {
     command(command_id, json!({"session_id":sid,"content":[{"type":"text","text":text}],"skip_prefetch":true,"delivery":delivery}))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_hands_off_the_same_shell_and_does_not_start_the_unopened_call() {
     let f = Fixture::new();
     let sid = f.create();
@@ -62,7 +62,7 @@ async fn steer_hands_off_the_same_shell_and_does_not_start_the_unopened_call() {
 }
 
 /// The usual shape on the scripted tool surface: the shell command runs inside run_code.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_hands_off_a_script_that_is_waiting_on_its_shell_command() {
     let f = Fixture::new();
     let sid = f.create();
@@ -121,7 +121,7 @@ async fn approve(f: &Fixture, sid: &str, nth: usize) {
 
 /// Writing a file first does not pin a script to the foreground: it is handed off while it
 /// waits on its command, and what it wrote before and after the steer stays revertible.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_hands_off_a_script_that_already_wrote_a_file() {
     let f = Fixture::new();
     let sid = f.create();
@@ -188,7 +188,7 @@ async fn steer_hands_off_a_script_that_already_wrote_a_file() {
 
 /// A steer that lands while the script waits for an approval cannot hand it off at that
 /// moment. It is tried again, so the script moves to the background once its command runs.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_refused_during_an_approval_hands_off_once_the_command_runs() {
     let f = Fixture::new();
     let sid = f.create();
@@ -252,19 +252,19 @@ async fn script_that_wrote_keeps_the_foreground(policy: Option<&str>, before: us
     assert_eq!(f.events(&sid,"permission.requested").len(), before + after);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_script_whose_writes_need_approval_is_not_handed_off() {
     // Both writes and the command ask.
     script_that_wrote_keeps_the_foreground(None, 2, 1).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_script_under_auto_edits_is_not_handed_off_after_a_write() {
     // Writes pass on their own, the command asks; detached, a later command could not.
     script_that_wrote_keeps_the_foreground(Some("auto_edits"), 1, 0).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_claim_failure_falls_back_but_post_dispatch_failure_is_uncertain() {
     use tokio::sync::Notify;
     for reject in ["input.dispatching", "input.delivered"] {

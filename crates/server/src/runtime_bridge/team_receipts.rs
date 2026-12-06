@@ -78,7 +78,7 @@ mod tests {
     use harness_store::job_notifications::BackgroundSubagentJob;
 
     // Actual gateway process and run_code IPC, not a script-provided "exit_code".
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn named_check_orders_inner_tools_and_invalidates_shell_source_changes() {
         let f = Fixture::new();
         let parent = f.create();

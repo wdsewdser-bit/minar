@@ -14,7 +14,7 @@ fn timing_reports_resolved_path_instead_of_configured_agent_mode() {
 }
 use super::w11_review_tests::Fixture;
 
-#[tokio::test(flavor="multi_thread", worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread", worker_threads=2)]
 async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies() {
     let f = Fixture::new(); let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -58,7 +58,7 @@ fn prefetch_invalid_citations_reach_runtime_validation_without_basename_remappin
     assert_eq!(coords[2].start_line, 0);
     assert_eq!((coords[3].start_line, coords[3].end_line), (8, 4));
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_rules_only_reject_empty_workset_never_keywords() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
  let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned(),timings:Default::default(),tool_runner:None};
@@ -70,7 +70,7 @@ async fn skip_rules_only_reject_empty_workset_never_keywords() {
   assert!(prefetch_skip_reason(&prompt).is_none(),"keyword rule must not skip {query}");
  }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() {
     use super::decision_settings_tests::{config,mock};
     for mode in ["missing","invalid","timeout","exhausted","positive","pass"] {
@@ -93,7 +93,7 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         task.abort();let _=task.await;
     }
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_classifier_exceeding_ten_seconds_is_skipped_and_turn_can_continue() {
     let f = Fixture::new();
     let sid = f.create();
@@ -138,7 +138,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     assert!(f.events(&sid,"message.finalized").is_empty());
     bridge.shutdown(Duration::from_secs(2)).await;
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_low_binding_is_called_in_isolated_toolless_classifier() {
     let f=Fixture::new();let sid=f.create();
     let script=f._dir.path().join("classifier.mjs");
@@ -167,7 +167,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     assert!(f.events(&sid,"message.finalized").is_empty());
     bridge.shutdown(Duration::from_secs(2)).await;
 }
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn low_locate_setting_keeps_the_legacy_low_model_coordinate_path() {
     use super::decision_settings_tests::{config,mock};
     let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
@@ -186,7 +186,7 @@ async fn low_locate_setting_keeps_the_legacy_low_model_coordinate_path() {
 
 // 观察缓冲只覆盖真实成功的 read / h.read 调用，并留档工具入参供覆盖判定。
 // Observation buffers only see successful read / h.read calls, plus tool arguments for coverage.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
     let f=Fixture::new();let sid=f.create();
     let root=f.service.resolve_workspace_path("isolated").unwrap();
@@ -218,7 +218,7 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
 }
 // 事件只在真的注入了切片时写；未做预取的回合不写。
 // The event is written only when slices were injected; no-prefetch turns write nothing.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     let f=Fixture::new();let sid=f.create();
     let read=|path:&str,start:Option<u32>,end:Option<u32>|crate::prefetch_outcome::ObservedRead{path:path.into(),start_line:start,end_line:end};
@@ -302,7 +302,7 @@ fn brief_assembly_includes_user_turns_errors_ledger_candidates_and_seed_clues() 
     assert!(brief.contains("判断"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recursive_candidate_collection_supports_git_nested_session_files_and_cap() {
     let f = Fixture::new();
     let dir = f._dir.path();
@@ -348,7 +348,7 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     assert!(fallback_collected.iter().any(|h| h.path == "sub/dir/target.rs"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_slices() {
     use super::decision_settings_tests::{config, mock};
     let f = Fixture::new();
@@ -535,7 +535,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     let _ = task.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_uses_30s_budget() {
     use super::decision_settings_tests::{config, mock};
     let f = Fixture::new();
@@ -619,7 +619,7 @@ async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_us
     let _ = task.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_mode_switches_between_agent_local_and_low_and_unavailable_fallback() {
     use super::decision_settings_tests::{config, mock};
     let f = Fixture::new();
@@ -676,7 +676,7 @@ async fn prefetch_mode_switches_between_agent_local_and_low_and_unavailable_fall
     let _ = bad_task.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prefetch_harness_note_is_injected_at_tail_without_mutating_cached_prefix() {
     let f = Fixture::new();
     let sid = f.create();
@@ -714,7 +714,7 @@ async fn prefetch_harness_note_is_injected_at_tail_without_mutating_cached_prefi
     assert!(matches!(&tail.blocks[0], Block::HarnessNote { source, text } if source == "harness_runtime" && text.contains("src/app.rs:210-215")));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
     let f = Fixture::new();
     let sid = f.create();
@@ -759,7 +759,7 @@ async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
     assert!(res.output.contains("src/app.py:210"));
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     use harness_providers::decision::{DecisionConfig,DecisionResult};
     use tokio::io::{AsyncReadExt,AsyncWriteExt};
@@ -789,7 +789,7 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
     use super::decision_settings_tests::{config, mock};
     for prefetch_next in [false, true] {
@@ -859,7 +859,7 @@ async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
     use super::decision_settings_tests::{config, mock};
     let f = Fixture::new();
@@ -913,7 +913,7 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
     let _ = task.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     use super::decision_settings_tests::{config, mock};
     let now_ms = auth::now_ms();

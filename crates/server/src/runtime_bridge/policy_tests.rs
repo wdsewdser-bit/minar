@@ -1,6 +1,6 @@
 use super::*;
 use super::w11_review_tests::{Fixture,command};
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn permission_modes_persist_and_apply_to_the_next_tool_call() {
  let f=Fixture::new();let sid=f.create();
  for (id,policy) in [("edits","auto_edits"),("all","auto_approve"),("ask","default")] {

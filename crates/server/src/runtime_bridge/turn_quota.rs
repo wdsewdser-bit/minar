@@ -374,7 +374,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn records_runs_and_leaves_next_turn_unblocked() {
         use super::super::w11_review_tests::{command, Fixture};
 

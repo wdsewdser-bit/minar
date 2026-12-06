@@ -1,7 +1,7 @@
 use super::*;
 use super::w11_review_tests::{Fixture, command};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() {
     let f = Fixture::new();
     let sid = f.create();
@@ -43,7 +43,7 @@ fn abandon(f: &Fixture, sid: &str, run: &str) -> String {
     permission
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs() {
     let f=Fixture::new(); let sid=f.create();
     append_internal_event(&f.service.dispatcher,&sid,"run.started",Some("done"),json!({"run_id":"done"}),None,auth::now_ms()).unwrap();
@@ -66,7 +66,7 @@ async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs(
     assert!(restored.permissions.entries.lock().unwrap().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_without_actor_repairs_residual_state_even_when_backend_cannot_be_loaded() {
     let f=Fixture::new(); let sid=f.create(); let permission=abandon(&f,&sid,"old-run");
     let previous=f.service.sessions.lock().unwrap().remove(&sid).unwrap();
@@ -83,7 +83,7 @@ async fn stop_without_actor_repairs_residual_state_even_when_backend_cannot_be_l
     assert_eq!(late["status"],"already_resolved");
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn restarted_claude_bridge_approval_continues_and_stop_retires_blocked_approval() {
     let mut f=Fixture::new();let sid=f.create();abandon(&f,&sid,"before-restart");f.service=f.restart();
     let script=f._dir.path().join("approval-bridge.mjs");
@@ -124,7 +124,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
     bridge.shutdown(Duration::from_millis(100)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn part_compaction_preserves_history_resume_and_startup_watermark() {
     use harness_store::part_compaction as parts;
     use crate::replay::{Cursor, Subscribe};
@@ -195,7 +195,7 @@ async fn part_compaction_preserves_history_resume_and_startup_watermark() {
     assert!(after.iter().any(|e|e.run_id.as_ref().is_some_and(|r|r.as_str()=="next") && e.event_type=="run.finished" && e.payload_json["status"]=="cancelled"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marker() {
     let f=Fixture::new();
     let sid=f.create();
@@ -221,7 +221,7 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
     assert_eq!(state("retry"),(1,1,0));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_transaction() {
     let f = Fixture::new();
     let sid = f.create();
@@ -254,7 +254,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     assert_eq!(physical, (2, 0));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
     use crate::replay::{HISTORY_PAGE_ROWS, PAGE_BYTES};
     let f = Fixture::new();
@@ -335,7 +335,7 @@ async fn history_pages_widen_rows_filter_child_types_and_defer_tool_content() {
 }
 
 /// 单会话恢复在写线程里跑，不能扫整张事件表 / Single-session recovery runs on the writer thread and must not scan the event table.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_recovery_statements_use_the_stream_index() {
     let f = Fixture::new();
     use super::recovery::{SESSION_OPEN_INPUTS_SQL, SESSION_OPEN_PERMISSIONS_SQL, SESSION_OPEN_RUNS_SQL};
@@ -360,7 +360,7 @@ async fn session_recovery_statements_use_the_stream_index() {
     }
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn recovery_matches_terminal_ids_without_a_correlated_event_scan() {
     use super::recovery::{ALL_OPEN_INPUTS_SQL, ALL_OPEN_PERMISSIONS_SQL, SESSION_OPEN_INPUTS_SQL, SESSION_OPEN_PERMISSIONS_SQL};
     let f = Fixture::new();
@@ -381,7 +381,7 @@ async fn recovery_matches_terminal_ids_without_a_correlated_event_scan() {
     }).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_returns_an_interrupted_session_to_its_baseline_tier() {
     let f = Fixture::new();
     let sid = f.create();

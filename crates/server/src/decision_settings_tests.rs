@@ -82,7 +82,7 @@ async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
         task.abort();let _=task.await;
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn decision_warm_rpc_returns_immediately_and_never_touches_the_generation_endpoint() {
     let f=Fixture::new();
     let allowlist=crate::auth::Allowlist::new(vec!["127.0.0.1:8787".into()],vec!["http://127.0.0.1:8787".into()]).unwrap();
@@ -110,7 +110,7 @@ fn negative_prefetch_outcome(f: &Fixture, sid: &str) {
         None, crate::auth::now_ms());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_off_on_invalid_json_is_memory_only() {
     let f = Fixture::new();
     let sid = f.create();
@@ -130,7 +130,7 @@ async fn auto_off_on_invalid_json_is_memory_only() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_off_does_not_persist_effective_model_prices() {
     use harness_providers::prefetch_cost::TokenPrices;
     let f = Fixture::new();
@@ -160,7 +160,7 @@ async fn auto_off_does_not_persist_effective_model_prices() {
     f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext() {
     let f=Fixture::new();let path=f._dir.path().join("config.json");std::fs::write(&path,r#"{"schema_version":20,"custom":"keep"}"#).unwrap();
     f.service.registry.configure_catalog(path.clone(),vec![]);
@@ -178,7 +178,7 @@ async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext
     let state=f.service.registry.decision_set(&f.admin,json!({"config":{"prefetch_backend":"low"}})).unwrap();assert_eq!(state["prefetch_backend"],"low");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_rotation_daily_minute_all_exhausted_and_restart_state() {
     use harness_providers::decision::next_pacific_midnight_ms;
     for kind in ["PerDay","PerMinute","all"] {

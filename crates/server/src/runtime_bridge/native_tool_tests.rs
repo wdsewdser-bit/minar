@@ -3,7 +3,7 @@ use super::w11_review_tests::{Fixture,command};
 
 // Use the real session actor, gateway and native provider boundary. Model records
 // the PreparedRequest; the Anthropic renderer below exposes the actual wire blocks.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_bytes() {
     let f = Fixture::new();
     let sid = f.service.session_create(&f.admin, command("create-model-view", json!({
@@ -128,7 +128,7 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
     f.shutdown().await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn native_bash_auto_background_job_wakes_model_with_full_output() {
     use std::time::Duration;
 
@@ -206,7 +206,7 @@ fn model_view_wire_block<'a>(wire: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {id} in {wire}"))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() {
     let f = Fixture::new();
     let sid = f.service.session_create(&f.admin, command("create-ptc-model-view", json!({
@@ -301,7 +301,7 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
 
 
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_mcp_effort_changes_next_turn_params() {
     let f = Fixture::new();
     let script = f._dir.path().join("effort-bridge.mjs");
@@ -377,7 +377,7 @@ for await (const line of readline.createInterface({input: process.stdin})) {
     bridge.shutdown(Duration::from_millis(100)).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn native_mcp_two_exit3_failures_escalate_without_reexecution() {
  let f=Fixture::new();
  let sid=f.service.session_create(&f.admin,command("low",json!({"workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve","features_override":{"anti_slump_mode":"borrow"}}))).unwrap()["session_id"].as_str().unwrap().to_owned();
@@ -417,7 +417,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  bridge.shutdown(Duration::from_millis(100)).await;
 }
 
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn native_write_sets_checkpoint_applied_writes() {
  let f=Fixture::new();let sid=f.create();
  let runner=f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
@@ -432,7 +432,7 @@ async fn native_write_sets_checkpoint_applied_writes() {
  for e in f.events(&sid,"preflight.checked") {assert_eq!(e["tier1_syntax_passed"],false);assert_eq!(e["tier2_compile_status"],"skipped");}
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_claude_mcp_namespace_on_the_actual_model_wire() {
     use axum::{extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::post, Json, Router};
     use harness_providers::ClaudeBridgeConfig;
@@ -565,7 +565,7 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     api_task.abort();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and_isolating_subagent() {
     let f = Fixture::new();
     let sid = f.service.session_create(&f.admin, command("create-hotfile-e2e", json!({

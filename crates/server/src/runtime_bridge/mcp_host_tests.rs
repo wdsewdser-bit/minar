@@ -24,7 +24,7 @@ async fn wait_mcp_connected(registry: &ProviderRegistry, name: &str) -> Value {
     }).await.expect("fake MCP server never connected")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
     let f = Fixture::new();
     let allowlist = crate::auth::Allowlist::new(vec!["127.0.0.1:1".into()], vec!["http://127.0.0.1:1".into()]).unwrap();
@@ -85,7 +85,7 @@ async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
 
 // Exercise production stdio framing, the authenticated loopback, the real SessionToolRunner
 // (and its permission gate), and the configured fake server running under McpHost.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_loopback_serializes_concurrent_run_code_batches() {
     let f = Fixture::new();
     let sid = f.service.session_create(&f.admin, command("run-code-concurrent", json!({
@@ -148,7 +148,7 @@ async fn claude_loopback_serializes_concurrent_run_code_batches() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     struct StdioMcp {
         child: std::process::Child,
@@ -298,7 +298,7 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     assert!(stale_call["result"]["content"][0]["text"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability() {
     let f = Fixture::new();
 
@@ -668,7 +668,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
 }
 
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
     let f = Fixture::new();
     let allowlist = crate::auth::Allowlist::new(

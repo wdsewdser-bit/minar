@@ -63,7 +63,7 @@ fn configure(f: &Fixture, url: String, gate: bool, timeout: u64) {
     );
     f.service.registry.configure_decision(c);
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn precise_traceback_line_and_definition_skip_child_even_for_opus() {
     for (user, outputs) in [
         (
@@ -104,7 +104,7 @@ async fn precise_traceback_line_and_definition_skip_child_even_for_opus() {
         let _ = task.await;
     }
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn same_price_multi_hop_no_code_and_missing_api_never_spend_child_tokens() {
     for (multi, pass, missing) in [(0.9, false, false), (0.1, true, false), (0.1, false, true)] {
         let f = Fixture::new();
@@ -170,7 +170,7 @@ async fn run_and_commit(
     out
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_session_explicit_request_injects_and_records_exact_window() {
     let f = Fixture::new();
     let sid = f.create();
@@ -198,7 +198,7 @@ async fn fresh_session_explicit_request_injects_and_records_exact_window() {
     let _ = task.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cost_gate_injects_only_ranked_anchor_hits_within_max_files() {
     let f = Fixture::new();
     let sid = f.create();
@@ -235,7 +235,7 @@ async fn cost_gate_injects_only_ranked_anchor_hits_within_max_files() {
     let _ = task.await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn positive_net_multi_hop_dispatches_and_timeout_continues() {
     let f = Fixture::new();
     let sid = f.create();
@@ -265,7 +265,7 @@ async fn positive_net_multi_hop_dispatches_and_timeout_continues() {
     task.abort();
     let _ = task.await;
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_is_scoped_idempotent_and_does_not_cancel_main() {
     assert!(harness_types::rpc::RpcMethod::ALL.iter().any(|m|m.as_str()=="prefetch.skip"));
     let f = Fixture::new();

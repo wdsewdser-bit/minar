@@ -939,7 +939,7 @@ mod tests {
         assert!(!serialized.contains("c.rs"));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn h_summary_e2e_ipc_attaches_to_tool_state_without_changing_model_output() {
         let f = Fixture::new();
         let sid = f.create();

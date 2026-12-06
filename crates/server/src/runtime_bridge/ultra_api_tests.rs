@@ -38,7 +38,7 @@ async fn wait_for_requests(provider:&RecordingSubagentProvider, count:usize) {
     }).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_api_sends_directed_tail_after_tool_result_and_keeps_prefix() {
     let (f,p,sid)=setup_tiered_fixture("auto_approve").await;
     seed_card(&f,&sid);
@@ -67,7 +67,7 @@ async fn ultra_api_sends_directed_tail_after_tool_result_and_keeps_prefix() {
     assert!(f.service.store.read_with(|db| harness_store::team::offer(db,&sid)).unwrap().is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_api_first_request_after_skeletal_rollover_uses_durable_offer() {
     let (f,p,sid)=setup_tiered_fixture("auto_approve").await;
     seed_card(&f,&sid);
@@ -94,7 +94,7 @@ async fn ultra_api_first_request_after_skeletal_rollover_uses_durable_offer() {
     assert_eq!(serde_json::to_vec(&untouched).unwrap(),before);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_api_failed_transport_does_not_commit_delivery_cursor() {
     let (f,p,sid)=setup_tiered_fixture("auto_approve").await; seed_card(&f,&sid);
     ask(&f,&sid,"NOT_SENT");
@@ -107,7 +107,7 @@ async fn ultra_api_failed_transport_does_not_commit_delivery_cursor() {
     assert!(f.service.store.read_with(|db| harness_store::team::offer(db,&sid)).unwrap().is_some());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_api_cursor_write_error_keeps_the_already_sent_response() {
     let (f,p,sid)=setup_tiered_fixture("auto_approve").await; seed_card(&f,&sid);
     ask(&f,&sid,"SENT_BEFORE_WRITE");
@@ -123,7 +123,7 @@ async fn ultra_api_cursor_write_error_keeps_the_already_sent_response() {
     assert!(f.service.store.read_with(|db| harness_store::team::offer(db,&sid)).unwrap().is_some());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_api_admitted_fresh_child_can_publish_on_its_card_without_rerouting() {
     let (f,p,sid)=setup_tiered_fixture("auto_approve").await;
     seed_card(&f,&sid); // A board already exists; this is not API-first board creation.
@@ -163,10 +163,14 @@ pub(super) async fn wait_for_ultra_card(f: &Fixture, owner: &str, kind: &str) ->
             if let Some(child) = found { break child }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }).await.expect("team child admitted")
+    }).await.unwrap_or_else(|_| panic!(
+        "Ultra admission timed out waiting for {kind}; owner: {} started / {} finished, errors: {:?}",
+        f.events(owner, "run.started").len(), f.events(owner, "run.finished").len(),
+        f.events(owner, "error.recorded"),
+    ))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_native_lead_can_dispatch_one_layer_but_member_cannot() {
     let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
     let root = sid.clone();
@@ -211,7 +215,7 @@ async fn ultra_native_lead_can_dispatch_one_layer_but_member_cannot() {
     )?)).unwrap(),0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
     let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
     let root = sid.clone();
@@ -247,12 +251,13 @@ async fn ultra_stop_lead_after_its_first_turn_stops_its_running_member() {
     }).await.expect("member cancelled");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_claude_mcp_lead_dispatches_readonly_member_on_its_own_turn() {
     let f = Fixture::new();
     let script = f._dir.path().join("synthetic-ultra-depth.mjs");
     std::fs::write(&script,r#"
 import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
 const emit = (x) => console.log(JSON.stringify(x));
 readline.createInterface({input:process.stdin}).on('line', async line => {
   const r=JSON.parse(line), p=r.params??{};
@@ -262,40 +267,65 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
   }
   emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
   if(r.op!=='send_turn')return;
-  const env=Object.values(p.mcp_servers)[0].env;
-  const post=(tool,args)=>fetch(env.HARNESS_MCP_ENDPOINT,{method:'POST',
-    headers:{'Content-Type':'application/json','X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN},
-    body:JSON.stringify({tool,arguments:args})}).then(r=>r.json());
+  const id=p.model;
+  let stage='request envelope';
+  let text='';
+  let failure;
+  try {
+  const server=p.mcp_servers.harness;
+  const env=server.env;
+  const post=async (tool,args)=>{
+    const response=await fetch(env.HARNESS_MCP_ENDPOINT,{method:'POST',
+      headers:{'Content-Type':'application/json','X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN,
+        'X-Harness-Mcp-Catalog':env.HARNESS_MCP_CATALOG},
+      body:JSON.stringify({tool,arguments:args})});
+    return response.json();
+  };
   const prompt=JSON.stringify(p.prompt);
-  let text='', id=p.model;
   if(p.model==='synthetic-root' && !prompt.includes('<task-notification>')){
+    stage='root dispatches lead';
     const reply=await post('subagent',{task:'Synthetic lead objective',kind:'lead',context:'fresh',allow_write:false});
-    text=reply.ok?'root admitted lead':reply.output;
+    if(!reply.ok)throw Error(reply.output);
+    text='root admitted lead';
   } else if(p.model==='synthetic-lead' && prompt.includes('<task-notification>')) {
+    stage='lead reads result';
     if(!prompt.includes('member completed'))throw Error('missing member result in lead wake');
     text='lead consumed member report';
   } else if(p.model==='synthetic-lead'){
     if(env.HARNESS_DISABLE_SUBAGENT!=='false'||!p.team_updates_endpoint)throw Error('lead lost MCP capability');
-    const server=p.mcp_servers.harness;
-    const {spawnSync}=await import('node:child_process');
-    const child=spawnSync(server.command,server.args,{env:{...process.env,...env},
-      input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8'});
-    const catalog=JSON.parse(child.stdout.trim()).result.tools;
+    stage='lead reads pinned catalog';
+    // Exercise the same MCP JSON-RPC handler and authenticated loopback GET
+    // without launching an extra Node process and waiting synchronously on its stdio.
+    const {createMcpHandler}=await import(pathToFileURL(server.args[0]).href);
+    const listed=await createMcpHandler(env)({jsonrpc:'2.0',id:1,method:'tools/list'});
+    if(listed.error)throw Error(listed.error.message);
+    const catalog=listed.result.tools;
     const kinds=catalog.find(t=>t.name==='subagent').inputSchema.properties.kind.enum;
     if(JSON.stringify(kinds)!=='["one_shot","resident"]')throw Error('wrong lead catalog');
+    stage='lead rejects a nested lead';
     const forbidden=await post('subagent',{task:'Invalid nested leader',kind:'lead',context:'fresh'});
     if(forbidden.ok)throw Error('lead granted another lead');
+    stage='lead dispatches member';
     const reply=await post('subagent',{task:'Synthetic member objective',kind:'one_shot',context:'fresh',tier:'xhigh'});
-    text=reply.ok?'lead admitted member':reply.output;
+    if(!reply.ok)throw Error(reply.output);
+    text='lead admitted member';
   } else if (p.model==='synthetic-member') {
     if(env.HARNESS_DISABLE_SUBAGENT!=='true'||env.HARNESS_READONLY!=='true')throw Error('unexpected member environment');
+    stage='member rejects a third layer';
     const denied=await post('subagent',{task:'Invalid third layer',kind:'one_shot',context:'fresh'});
     if(denied.ok)throw Error('member dispatched third layer');
+    stage='member publishes result';
     const result=await post('team',{action:'post_fact',text:'SYNTHETIC_DEPTH_OK'});
-    text=result.ok?'member completed':result.output;
+    if(!result.ok)throw Error(result.output);
+    text='member completed';
+  }
+  } catch(error){
+    failure=`${id}, ${stage}: ${error.message}`;
+    console.error(failure);
+    text=failure;
   }
   emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:id,uuid:'u',message:{content:[{type:'text',text}]}}});
-  emit({type:'event',event:'turn_completed',data:{session_id:id,is_error:false}});
+  emit({type:'event',event:'turn_completed',data:{session_id:id,is_error:!!failure,error:failure}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
 "#).unwrap();
@@ -317,7 +347,10 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     send(&f,&sid,"real-mcp-synthetic-sdk").await;
     let lead=wait_for_ultra_card(&f,&sid,"lead").await;
     let member=wait_for_ultra_card(&f,&lead,"one_shot").await;
-    assert_eq!(f.finalized(&sid).await["text"],"root admitted lead");
+    // The completion can wake the root before this test observes its first run.
+    // Assert the admission milestone, not whichever response finalized last.
+    f.finalized(&sid).await;
+    assert!(f.events(&sid, "message.finalized").iter().any(|event| event["text"] == "root admitted lead"));
     tokio::time::timeout(Duration::from_secs(10),async {
         loop {
             if f.service.store.read_with(|db| Ok(db.query_row(
@@ -334,7 +367,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-#[tokio::test]
+#[harness_fixture_test::test]
 async fn ultra_nested_write_approval_still_reaches_the_main_session() {
     let (f,_,sid) = setup_tiered_fixture("prompt").await;
     let root_permissions = &f.service.permissions;
@@ -347,10 +380,9 @@ async fn ultra_nested_write_approval_still_reaches_the_main_session() {
     f.service.permission_reply(&f.admin, command("allow-nested-write",
         json!({"permission_id":id,"decision":"once"}))).unwrap();
     assert_eq!(receipt.await.unwrap().as_str(),"once");
-    f.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_member_result_wakes_the_idle_direct_lead_before_reporting_to_main() {
     let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
     let root = sid.clone();
