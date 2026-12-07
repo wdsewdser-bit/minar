@@ -1,9 +1,10 @@
 //! Ownership transfer at the existing hot boundary; the keeper itself never parses this manifest.
-use harness_process::keeper::KeeperProcesses;
 use super::*;
+use harness_process::keeper::KeeperProcesses;
 use harness_tools::{
     browser::{BrowserHandoff, BrowserService, BrowserSession},
     daemon::DaemonHandoff,
+    jobs::KeeperBashHandoff,
 };
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ pub(super) struct KeeperToolServices {
 pub struct KeeperToolHandoff {
     browser: BrowserHandoff,
     daemons: Vec<(String, DaemonHandoff)>,
+    bash: Vec<(String, Vec<KeeperBashHandoff>)>,
 }
 
 impl ProviderRegistry {
@@ -53,6 +55,12 @@ impl ProviderRegistry {
         gateway.jobs().set_keeper_daemons(daemon_jobs);
     }
 
+    pub(super) fn configure_keeper_bash(&self, runner: &SessionToolRunner) {
+        if let Some(keeper) = self.keeper_tools.lock().expect("keeper tools").as_ref() {
+            runner.jobs.set_keeper_processes(keeper.process.clone());
+        }
+    }
+
     pub(super) fn browser_tool_session(
         &self,
         sid: &str,
@@ -82,6 +90,7 @@ impl RuntimeService {
         };
         let runners = self.hot_sessions();
         let mut daemons = Vec::new();
+        let mut bash = Vec::new();
         // Finish the CDP queue and disconnect the old brain before taking its daemon offsets.
         let browser = keeper.browser.detach_for_hot()?;
         for (sid, _, runner) in runners {
@@ -91,10 +100,18 @@ impl RuntimeService {
                     .daemons()
                     .detach_for_handoff()
                     .map_err(|e| e.to_string())?;
-                daemons.push((sid, state));
+                daemons.push((sid.clone(), state));
+            }
+            let jobs = runner.jobs.pause_keeper_bash();
+            if !jobs.is_empty() {
+                bash.push((sid, jobs));
             }
         }
-        Ok(Some(KeeperToolHandoff { browser, daemons }))
+        Ok(Some(KeeperToolHandoff {
+            browser,
+            daemons,
+            bash,
+        }))
     }
 
     /// Before staging actors, bind their stable browser owner IDs without connecting to CDP.
@@ -114,6 +131,12 @@ impl RuntimeService {
                 .prepare(keeper.process.as_ref())
                 .map_err(|e| e.to_string())?;
         }
+        for (_, jobs) in &handoff.bash {
+            for job in jobs {
+                job.prepare(keeper.process.as_ref())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         handoff.browser.prepare(keeper.process.clone())?;
         keeper.browser.prepare_hot(&handoff.browser)
     }
@@ -122,6 +145,7 @@ impl RuntimeService {
     pub fn restore_keeper_tools_after_go(
         &self,
         handoff: KeeperToolHandoff,
+        adopt_bash: bool,
     ) -> std::result::Result<(), String> {
         let keeper = self
             .registry
@@ -131,16 +155,13 @@ impl RuntimeService {
             .clone()
             .ok_or_else(|| "keeper tools were not configured".to_owned())?;
         keeper.browser.restore_hot(handoff.browser)?;
-        let runners: HashMap<_, _> = self.hot_sessions().into_iter()
-            .map(|(sid, _, runner)| (sid, runner)).collect();
+        let runners: HashMap<_, _> = self
+            .hot_sessions()
+            .into_iter()
+            .map(|(sid, _, runner)| (sid, runner))
+            .collect();
         for (sid, state) in handoff.daemons {
-            let runner = match runners.get(&sid) {
-                Some(runner) => runner.clone(), // includes the original child dispatch actor
-                None => {
-                    self.ensure_session(&sid).map_err(|e| e.to_string())?;
-                    self.sessions.lock().expect("sessions")[&sid].session_tool_runner.clone()
-                }
-            };
+            let runner = self.keeper_handoff_runner(&runners, &sid)?;
             runner
                 .gateway
                 .lock()
@@ -149,6 +170,93 @@ impl RuntimeService {
                 .attach_after_go(state)
                 .map_err(|e| e.to_string())?;
         }
+        if adopt_bash {
+            for (sid, jobs) in handoff.bash {
+                let runner = self.keeper_handoff_runner(&runners, &sid)?;
+                for job in jobs {
+                    runner.adopt_keeper_bash(job)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn keeper_handoff_runner(
+        &self,
+        runners: &HashMap<String, Arc<SessionToolRunner>>,
+        sid: &str,
+    ) -> std::result::Result<Arc<SessionToolRunner>, String> {
+        if let Some(runner) = runners.get(sid) {
+            return Ok(runner.clone()); // includes the original child dispatch actor
+        }
+        self.ensure_session(sid).map_err(|e| e.to_string())?;
+        Ok(self.sessions.lock().expect("sessions")[sid]
+            .session_tool_runner
+            .clone())
+    }
+}
+
+impl SessionToolRunner {
+    fn adopt_keeper_bash(&self, saved: KeeperBashHandoff) -> std::result::Result<(), String> {
+        // The original invocation held this slot through completion. Reserve it
+        // before opening tool admission, including for an otherwise idle session.
+        let execution = self
+            .execution_slot
+            .clone()
+            .try_lock_owned()
+            .map_err(|e| e.to_string())?;
+        let job = self.jobs.adopt_keeper_bash(saved);
+        let runner = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _execution = execution;
+            let write_lock = runner.gateway.lock().expect("gateway").write_lock();
+            let _write = write_lock.lock().expect("workspace write lock");
+            let (state, exit, output, payload) = match job.collect(&runner.jobs, &runner.store) {
+                Ok(mut result) => {
+                    runner
+                        .gateway
+                        .lock()
+                        .expect("gateway")
+                        .finish_bash(&mut result);
+                    let state = match result.status {
+                        harness_tools::ExecStatus::Succeeded => harness_tools::JobState::Succeeded,
+                        harness_tools::ExecStatus::Failed => harness_tools::JobState::Failed,
+                        harness_tools::ExecStatus::TimedOut => harness_tools::JobState::TimedOut,
+                        harness_tools::ExecStatus::Cancelled => harness_tools::JobState::Cancelled,
+                    };
+                    let val = serde_json::to_value(&result).expect("serializable bash result");
+                    let output = val.to_string();
+                    let display = super::tool_display::build_tool_display("bash", &val);
+                    let payload = json!({"state":"completed", "output":output.chars().take(16000).collect::<String>(),
+                        "output_truncated":output.chars().count() > 16000, "display":display});
+                    (state, result.exit_code, output, payload)
+                }
+                Err(error) => {
+                    let output = error.to_string();
+                    let display = super::tool_display::build_tool_error_display("bash", &output);
+                    let payload = json!({"state":"failed","error":output,"display":display});
+                    (harness_tools::JobState::Failed, None, output, payload)
+                }
+            };
+            if let Some(call_id) = job.call_id {
+                let mut payload = payload;
+                payload["call_id"] = json!(call_id);
+                payload["name"] = json!("bash");
+                payload["effect_class"] = json!("exec");
+                append_observed_event(
+                    &runner.dispatcher,
+                    &runner.session_id,
+                    "tool.state",
+                    None,
+                    payload,
+                    None,
+                    auth::now_ms(),
+                );
+            }
+            runner
+                .jobs
+                .finish_job_with_result(&job.id, state, exit, vec![], None, Some(output), 0);
+        });
         Ok(())
     }
 }

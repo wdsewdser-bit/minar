@@ -43,7 +43,7 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-fn stage(root: &Path, repo: &Path, label: &str) -> PathBuf {
+fn stage(root: &Path, repo: &Path, label: &str, link_only: bool) -> PathBuf {
     let release = root.join(label);
     fs::create_dir_all(release.join("web/dist")).unwrap();
     fs::write(release.join("web/dist/index.html"), "synthetic").unwrap();
@@ -58,8 +58,10 @@ fn stage(root: &Path, repo: &Path, label: &str) -> PathBuf {
     } else {
         "harness"
     });
-    if fs::hard_link(HARNESS, &exe).is_err() {
-        fs::copy(HARNESS, &exe).unwrap();
+    match fs::hard_link(HARNESS, &exe) {
+        Ok(()) => (),
+        Err(error) if link_only => panic!("expected a same-volume harness link: {error}"),
+        Err(_) => { fs::copy(HARNESS, &exe).unwrap(); }
     }
     for part in ["claude", "mcp"] {
         copy_tree(
@@ -234,6 +236,12 @@ async fn hot_deploy_keeper_daemon_wait_reattaches_to_the_same_launch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_keeper_bash_keeps_process_and_notifies_owner_once() {
+    run_hot_deploy(FixtureMode::KeeperBash).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
 async fn hot_deploy_foreground_dispatch_preserves_private_child_and_parent_reply() {
     run_hot_deploy(FixtureMode::Child).await;
 }
@@ -271,6 +279,7 @@ enum FixtureMode {
     KeeperProcesses,
     Approval,
     KeeperWait,
+    KeeperBash,
     Child,
     BackgroundChild,
 }
@@ -281,6 +290,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let with_child = matches!(mode, FixtureMode::Child | FixtureMode::BackgroundChild);
     let background = mode == FixtureMode::BackgroundChild;
     let with_keeper_wait = mode == FixtureMode::KeeperWait;
+    let with_keeper_bash = mode == FixtureMode::KeeperBash;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -292,10 +302,16 @@ async fn run_hot_deploy(mode: FixtureMode) {
             .is_dir(),
         "Run npm ci --include=optional in bridge/claude"
     );
-    let tmp = tempfile::tempdir().unwrap();
+    // Stage beside the built binary for this test so release executables can
+    // always be hard links. The fixture uses the installed node in place.
+    let tmp = if with_keeper_bash {
+        tempfile::tempdir_in(Path::new(HARNESS).parent().unwrap()).unwrap()
+    } else {
+        tempfile::tempdir().unwrap()
+    };
     let root = tmp.path();
-    let old = stage(root, &repo, OLD);
-    let new = stage(root, &repo, NEW);
+    let old = stage(root, &repo, OLD, with_keeper_bash);
+    let new = stage(root, &repo, NEW, with_keeper_bash);
     let auth = root.join("auth");
     let data = root.join("data");
     let home = root.join("home");
@@ -315,6 +331,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
             include_str!("fixtures/hot-dev-server.cjs"),
         )
         .unwrap();
+    }
+    if with_keeper_bash {
+        fs::write(work.join("synthetic-hot-bash.cjs"), include_str!("fixtures/hot-bash.cjs")).unwrap();
     }
     let mut upstream_cmd = Command::new("node");
     upstream_cmd
@@ -336,6 +355,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     if with_keeper_wait {
         upstream_cmd.arg("--keeper-wait");
+    }
+    if with_keeper_bash {
+        upstream_cmd.arg("--keeper-bash");
     }
     let mut upstream = ChildGuard(upstream_cmd.stdout(Stdio::piped()).spawn().unwrap());
     let mut origin = String::new();
@@ -390,7 +412,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
         root.file_name().unwrap().to_string_lossy()
     );
     #[cfg(unix)]
-    let endpoint = root.join("keeper.sock").to_string_lossy().into_owned();
+    let pipe_dir = tempfile::tempdir().unwrap(); // Unix socket names have a short OS limit.
+    #[cfg(unix)]
+    let endpoint = pipe_dir.path().join("keeper.sock").to_string_lossy().into_owned();
 
     let mut keeper_command = Command::new(HARNESS);
     for (key, _) in env::vars() {
@@ -484,7 +508,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         .next()
         .unwrap();
     let mut ws = connect(port, &http, cookie, "hot-deploy-synthetic-old").await;
-    let policy_id = if with_processes || with_keeper_wait || with_child {
+    let policy_id = if with_processes || with_keeper_wait || with_child || with_keeper_bash {
         "auto_approve"
     } else {
         "default"
@@ -643,6 +667,28 @@ async fn run_hot_deploy(mode: FixtureMode) {
             .error_for_status().unwrap().text().await.unwrap(), "finishing original daemon");
     }
 
+    let mut bash_pid = None;
+    if with_keeper_bash {
+        let started = fixture_report(&report, 2, "bash_started").await;
+        assert!(started["bash_job_id"].is_string());
+        let witness = work.join("hot-bash-pid.txt");
+        bash_pid = Some(tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let view = rpc(&mut ws, "idle-bash-owner", "session.get",
+                    json!({"session_id":sid,"include":"timeline"})).await;
+                if view["summary"]["state"] == "idle" && view["messages"].to_string().contains("original bash turn done") {
+                    if let Ok(pid) = fs::read_to_string(&witness) {
+                        if let Ok(pid) = pid.trim().parse::<u32>() { break pid; }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.expect("bash did not start before the original turn ended"));
+        external_hot(&new, &endpoint).await;
+        assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
+        fs::write(work.join("finish-hot-bash"), "").unwrap();
+    }
+
     if with_child {
         fixture_report(&report, 2, "child_live").await;
         if background {
@@ -717,6 +763,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
             "approved after GO"
         );
         Some(json!(["mcp__harness__write", null]))
+    } else if with_keeper_bash {
+        Some(json!(["mcp__harness__bash", null, null]))
     } else if with_keeper_wait {
         assert_eq!(wire["one_keeper_wait_result"], true, "{wire}");
         Some(json!(["mcp__harness__run_code", "mcp__harness__job", null]))
@@ -743,11 +791,12 @@ async fn run_hot_deploy(mode: FixtureMode) {
         Some(json!(["mcp__harness__deploy_hot", "mcp__harness__read", null]))
     };
     if let Some(expected) = expected_tools { assert_eq!(wire["tools"], expected); }
-    for flag in ["same_prefix", "catalog_has_deploy", "catalog_has_read"] {
+    if !with_keeper_bash { assert_eq!(wire["same_prefix"], true, "{wire}"); }
+    for flag in ["catalog_has_deploy", "catalog_has_read"] {
         assert_eq!(wire[flag], true, "{wire}");
     }
 
-    if !with_approval && !with_keeper_wait && !with_child {
+    if !with_approval && !with_keeper_wait && !with_child && !with_keeper_bash {
         for flag in [
             "second_has_queued",
             "second_has_verdict",
@@ -839,6 +888,22 @@ async fn run_hot_deploy(mode: FixtureMode) {
             "{events:?}"
         );
     }
+    if let Some(pid) = bash_pid {
+        let id = wire["bash_job_id"].as_str().unwrap();
+        let result_ref: String = store.read_with(|db| {
+            let receipt_count: u32 = db.query_row(
+                "SELECT COUNT(*) FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NOT NULL",
+                (format!("notif-job-{id}"), sid), |r| r.get(0))?;
+            assert_eq!(receipt_count, 1);
+            Ok(db.query_row("SELECT json_extract(result_json,'$.output_refs[0].blake3')
+                FROM job WHERE id=?1 AND session_id=?2 AND state='succeeded'", (id, sid), |r| r.get(0))?)
+        }).unwrap();
+        let result: Value = serde_json::from_slice(&store.get_blob(&result_ref).unwrap().unwrap()).unwrap();
+        assert_eq!(result["job_id"], id);
+        assert_eq!(result["stdout"], format!("before:{pid}\nafter:{pid}\n"));
+        assert_eq!(result["stderr"], "before-err\nafter-err\n");
+        assert_eq!(fs::read_to_string(work.join("hot-bash-pid.txt")).unwrap(), format!("{pid}\n"));
+    }
     let started: Vec<_> = events
         .iter()
         .filter(|(kind, _, _)| kind == "run.started")
@@ -847,7 +912,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         .iter()
         .filter(|(kind, _, _)| kind == "run.finished")
         .collect();
-    let expected_runs = if background { 2 } else { 1 }; // dispatch turn + exactly one owner notification
+    let expected_runs = if background || with_keeper_bash { 2 } else { 1 }; // dispatch turn + exactly one owner notification
     assert_eq!(started.len(), expected_runs, "{events:?}");
     assert_eq!(finished.len(), expected_runs, "{events:?}");
     for (begin, end) in started.iter().zip(&finished) { assert_eq!(begin.1, end.1); }

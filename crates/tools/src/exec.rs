@@ -18,6 +18,8 @@ use crate::windows_process::{
 };
 use crate::ToolsError;
 
+pub mod keeper;
+
 /// 默认 h.bash 命令超时（30 秒）/ Default h.bash timeout (30 seconds).
 pub const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -238,7 +240,7 @@ pub(crate) fn build_shell_command(
                     ));
                 }
                 let mut c = harness_process::command("cmd.exe");
-                c.raw_arg(format!("/D /S /C \"chcp 65001 >nul & {cmd_str}\""));
+                c.raw_arg(cmd_raw_arg(cmd_str));
                 c
             }
             #[cfg(not(windows))]
@@ -270,6 +272,11 @@ pub(crate) fn build_shell_command(
     command.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     command.current_dir(cwd);
     Ok(command)
+}
+
+#[cfg(windows)]
+fn cmd_raw_arg(cmd: &str) -> String {
+    format!("/D /S /C \"chcp 65001 >nul & {cmd}\"")
 }
 
 /// 按特性开关与阈值对 exit 0 清洁输出执行静默折叠 / Fold clean exit-0 output when enabled and above threshold.
@@ -465,7 +472,7 @@ pub fn execute_bash(
         .timeout_ms
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_BASH_TIMEOUT);
-    let cancel = opts.cancel.unwrap_or_default();
+    let cancel = opts.cancel.clone().unwrap_or_default();
     let max_capture_bytes = opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES);
 
     let owns_job = cancel.managed_bash.is_none();
@@ -476,30 +483,48 @@ pub fn execute_bash(
     };
 
     let cleanup_timeout = opts.cleanup_timeout.unwrap_or(DEFAULT_CLEANUP_TIMEOUT);
-    let outcome = run_command_in_job(
-        command,
-        ProcessTreeRunConfig {
-            timeout,
-            deadline: None,
-            cleanup_timeout,
-            max_capture_bytes,
-            stdin_bytes: None,
-            hooks: opts.hooks.clone(),
-        },
-        &cancel,
-        Some(&on_pid),
-    )
+    let outcome = if let Some(host) = cancel.managed_bash.as_ref().and_then(|id| jobs.keeper_for_bash(id)) {
+        keeper::capture(command, cmd_str, &job_id, &opts, features, jobs, host.as_ref(), &cancel, timeout)
+    } else {
+        run_command_in_job(
+            command,
+            ProcessTreeRunConfig {
+                timeout,
+                deadline: None,
+                cleanup_timeout,
+                max_capture_bytes,
+                stdin_bytes: None,
+                hooks: opts.hooks.clone(),
+            },
+            &cancel,
+            Some(&on_pid),
+        ).map_err(ToolsError::Io)
+    }
     .map_err(|err| {
-        if owns_job { jobs.finish_job(
-            &job_id,
-            JobState::Failed,
-            None,
-            Vec::new(),
-            Some(json!({ "spawn_error": err.to_string() })),
-        ); }
-        ToolsError::Io(err)
+        if owns_job {
+            jobs.finish_job(
+                &job_id,
+                JobState::Failed,
+                None,
+                Vec::new(),
+                Some(json!({ "spawn_error": err.to_string() })),
+            );
+        }
+        err
     })?;
+    Ok(render_bash(outcome, opts, features, jobs, store, job_id, owns_job))
+}
 
+fn render_bash(
+    outcome: crate::windows_process::ProcessTreeOutcome,
+    opts: BashOptions,
+    features: &HarnessFeatures,
+    jobs: &JobRegistry,
+    store: Option<&Store>,
+    job_id: JobId,
+    owns_job: bool,
+) -> BashResult {
+    let max_capture_bytes = opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES);
     let status = match outcome.status {
         ProcessTreeStatus::Completed => {
             if outcome.exit_code == Some(0) {
@@ -629,7 +654,7 @@ pub fn execute_bash(
     }
     if owns_job { jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err); }
 
-    Ok(BashResult {
+    BashResult {
         job_id,
         status,
         exit_code: outcome.exit_code,
@@ -653,5 +678,5 @@ pub fn execute_bash(
         output_meta_ref,
         evidence_handle: None,
         evidence_hint: None,
-    })
+    }
 }

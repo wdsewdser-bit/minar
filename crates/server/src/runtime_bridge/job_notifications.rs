@@ -808,7 +808,7 @@ mod tests {
             fn spawn(&self, _: SpawnProcess) -> std::io::Result<ProcessStatus> { self.status("") }
             fn status(&self, _: &str) -> std::io::Result<ProcessStatus> {
                 let exited = self.0.load(Ordering::Acquire);
-                Ok(ProcessStatus { pid: 42, running: !exited, exit_code: exited.then_some(0), endpoint: None })
+                Ok(ProcessStatus { pid: 42, running: !exited, exit_code: exited.then_some(0), timed_out: false, endpoint: None })
             }
             fn read(&self, _: &str, _: OutputStream, offset: u64) -> std::io::Result<OutputChunk> {
                 Ok(OutputChunk { start: offset, end: offset, data: vec![], eof: self.0.load(Ordering::Acquire) })

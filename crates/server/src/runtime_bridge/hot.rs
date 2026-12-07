@@ -4,7 +4,7 @@ use harness_providers::claude_bridge::{ClaudeRunningBatch, PreparedClaudeBatch};
 use harness_runtime::actor::ActorHandoff;
 use serde::{Deserialize, Serialize};
 
-pub const HOT_HANDOFF_VERSION: u32 = 4;
+pub const HOT_HANDOFF_VERSION: u32 = 5;
 type Hot<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -200,7 +200,7 @@ impl RuntimeService {
             return Ok(Some("prefetch has not settled"));
         }
         for (sid, actor, runner) in self.hot_sessions() {
-            if runner.jobs.list().iter().any(|j| !j.state.is_terminal())
+            if runner.jobs.has_hot_job_blocker()
                 || runner.gateway.try_lock().is_err()
             {
                 return Ok(Some("brain-owned job has not settled"));
@@ -362,6 +362,11 @@ impl RuntimeService {
             // Keep a local copy until old exit, for a standby refusal before detach.
             let keeper_tools = self.detach_keeper_tools()?;
             *self.hot_detached_tools.lock().unwrap() = keeper_tools.clone();
+            // If a collector reached EOF just before the pause, its old brain still
+            // owns the final receipt. Let it publish before flushing the store.
+            while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             self.store.flush().map_err(serr)?;
             serde_json::to_vec(&Manifest {
                 version: HOT_HANDOFF_VERSION,
@@ -380,9 +385,12 @@ impl RuntimeService {
     }
 
     pub async fn hot_abort(&self, id: u64, deployer: Option<&str>, line: &str) -> Hot<()> {
+        for (_, _, runner) in self.hot_sessions() {
+            runner.jobs.resume_keeper_bash();
+        }
         let keeper_tools = self.hot_detached_tools.lock().unwrap().take();
         if let Some(tools) = keeper_tools {
-            self.restore_keeper_tools_after_go(tools)?;
+            self.restore_keeper_tools_after_go(tools, false)?;
         }
         self.registry.agy_mcp().hot_set_admission(true);
         self.hot_resume_native(id, deployer, Some(line)).await?;
@@ -573,7 +581,7 @@ impl RuntimeService {
             return Err("wrong prepared release".into());
         }
         if let Some(tools) = manifest.keeper_tools {
-            self.restore_keeper_tools_after_go(tools)?;
+            self.restore_keeper_tools_after_go(tools, true)?;
         }
         for turn in turns {
             self.attach_parked(turn).await?;

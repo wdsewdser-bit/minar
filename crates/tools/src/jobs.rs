@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 
 use crate::files::compute_blake3;
 
+mod keeper_bash;
+pub use keeper_bash::{AdoptedBash, KeeperBashHandoff};
+
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Bounded recent output shared by a running command and its promotion response.
@@ -304,11 +307,13 @@ struct JobEntry {
     record: JobRecord,
     cancel: CancelToken,
     background: bool,
+    explicit_background: bool,
     result: Option<String>,
     result_ref: Option<BlobRef>,
     origin_run: Option<String>,
     call_id: Option<CallId>,
     settled: bool,
+    keeper_bash: Option<crate::exec::keeper::BashSlot>,
 }
 
 /// In the hot manifest only: the launch is immutable (the user-facing daemon name is not).
@@ -346,6 +351,7 @@ pub struct JobRegistry {
     updates: tokio::sync::watch::Sender<()>,
     keeper_daemons: Arc<std::sync::OnceLock<crate::daemon::KeeperDaemonJobs>>,
     keeper_waits: JobWaits,
+    keeper_processes: Arc<std::sync::OnceLock<Arc<dyn harness_process::keeper::KeeperProcesses>>>,
 }
 
 impl Default for JobRegistry {
@@ -366,6 +372,7 @@ impl JobRegistry {
             updates: tokio::sync::watch::channel(()).0,
             keeper_daemons: Default::default(),
             keeper_waits: Default::default(),
+            keeper_processes: Default::default(),
         }
     }
 
@@ -476,11 +483,13 @@ impl JobRegistry {
                     record: record.clone(),
                     cancel,
                     background,
+                    explicit_background: false,
                     result: None,
                     result_ref: None,
                     origin_run: origin_run.map(str::to_owned),
                     call_id: call_id.cloned(),
                     settled: false,
+                    keeper_bash: None,
                 },
             );
         }
@@ -577,6 +586,7 @@ impl JobRegistry {
         if let Some(execution) = execution.as_mut() { execution.steered = true; }
         drop(execution);
         entry.background = true;
+        entry.explicit_background = reason == "explicit";
         let snapshot = entry.record.clone();
         let run = run.clone();
         let call = entry.call_id.clone();

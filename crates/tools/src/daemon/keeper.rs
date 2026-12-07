@@ -1,6 +1,6 @@
 //! Daemon semantics stay in the brain. Only the shell process and raw byte tails live in the keeper.
 use super::*;
-use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput, SpawnProcess};
+use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput};
 use std::sync::atomic::AtomicBool;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -262,38 +262,9 @@ impl KeeperDaemons {
             }
         }
         let key = crate::journal::persistent_id("notif-daemon", 0);
-        #[cfg(windows)]
-        let raw = matches!(opts.shell, BashShell::Auto | BashShell::Cmd)
-            .then(|| format!("/D /S /C \"chcp 65001 >nul & {cmd}\""));
-        #[cfg(not(windows))]
-        let raw = None;
-        let process = self.remote.host.spawn(SpawnProcess {
-            id: key.clone(),
-            program: PathBuf::from(command.get_program()),
-            // std::process::Command::get_args does not preserve raw Windows command-line quoting.
-            args: if raw.is_some() {
-                vec![]
-            } else {
-                command
-                    .get_args()
-                    .map(|arg| arg.to_string_lossy().into_owned())
-                    .collect()
-            },
-            cwd: Some(cwd),
-            windows_raw_arg: raw,
-            env: command
-                .get_envs()
-                .filter_map(|(key, value)| {
-                    value.map(|v| {
-                        (
-                            key.to_string_lossy().into_owned(),
-                            v.to_string_lossy().into_owned(),
-                        )
-                    })
-                })
-                .collect(),
-            output: ProcessOutput::Capture,
-        })?;
+        let process = self.remote.host.spawn(crate::exec::keeper::shell_process_spec(
+            command, cmd, opts.shell, key.clone(), ProcessOutput::Capture,
+        ))?;
         let status = DaemonStatus {
             job_id: Some(key.clone()),
             daemon_id: DaemonId::new(id),
