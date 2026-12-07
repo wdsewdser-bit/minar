@@ -47,10 +47,10 @@ pub(super) fn load_claude_resume_system_prompt(store: &Store, kind: &str, sid: &
 }
 
 /// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
-pub(super) fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str, run: &str) {
+pub(super) fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str, run: &str) -> bool {
     let native_ref = native_ref.trim();
     if native_ref.is_empty() {
-        return;
+        return false;
     }
     let key = backend_resume_key(backend_kind, session_id);
     let value = json!({ "native_ref": native_ref }).to_string();
@@ -69,9 +69,10 @@ pub(super) fn persist_backend_resume(store: &Store, backend_kind: &str, session_
         )?;
         Ok(())
     });
-    if let Err(e) = res {
+    if let Err(e) = &res {
         eprintln!("failed to persist backend resume ref ({backend_kind}/{session_id}): {e}");
     }
+    res.is_ok()
 }
 
 /// 清除某会话持久化的后端原生会话引用（用于路由切换后强制新开原生会话）。
@@ -87,14 +88,14 @@ pub(super) fn clear_backend_resume(store: &Store, backend_kind: &str, session_id
 }
 
 impl BackendCheckpointSink {
-    pub(super) fn persist(&self, native_ref: &str, run: &str) {
+    pub(super) fn persist(&self, native_ref: &str, run: &str) -> bool {
         persist_backend_resume(
             &self.store,
             &self.backend_kind,
             &self.session_id,
             native_ref,
             run,
-        );
+        )
     }
 }
 

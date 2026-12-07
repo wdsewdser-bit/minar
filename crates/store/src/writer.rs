@@ -1,7 +1,7 @@
 use std::fs;
 use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -428,6 +428,7 @@ impl ReadPool {
 }
 
 struct StoreInner {
+    writes_enabled: Arc<AtomicBool>,
     config: StoreConfig,
     tx: Mutex<Option<SyncSender<StoreCommand>>>,
     writer_handle: Mutex<Option<JoinHandle<()>>>,
@@ -463,34 +464,49 @@ pub struct Store {
 
 impl Store {
     pub fn open(config: StoreConfig) -> Result<Self, StoreError> {
+        Self::open_mode(config, false)
+    }
+
+    /// The previous writer has exited. Do not migrate, create directories,
+    /// delete temp files, or clean old messages while the new brain waits for GO.
+    pub fn open_hot(config: StoreConfig) -> Result<Self, StoreError> {
+        crate::migrate::check_hot_schema(&config.root_dir.join("database.sqlite"))?;
+        Self::open_mode(config, true)
+    }
+
+    fn open_mode(config: StoreConfig, hot: bool) -> Result<Self, StoreError> {
         if config.queue_capacity == 0 {
             return Err(StoreError::InvalidArgument(
                 "queue_capacity must be > 0".to_owned(),
             ));
         }
 
-        fs::create_dir_all(&config.root_dir)?;
-        let blobs_dir = config.root_dir.join("blobs");
-        fs::create_dir_all(&blobs_dir)?;
-        fs::create_dir_all(config.root_dir.join("exports"))?;
-        cleanup_stale_tmp_files(&blobs_dir);
+        if !hot {
+            fs::create_dir_all(&config.root_dir)?;
+            let blobs_dir = config.root_dir.join("blobs");
+            fs::create_dir_all(&blobs_dir)?;
+            fs::create_dir_all(config.root_dir.join("exports"))?;
+            cleanup_stale_tmp_files(&blobs_dir);
+        }
 
         let db_path = config.root_dir.join("database.sqlite");
         let wal_path = config.root_dir.join("database.sqlite-wal");
         let mut write_conn = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
+                | if hot { OpenFlags::empty() } else { OpenFlags::SQLITE_OPEN_CREATE }
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         write_conn.execute_batch(
             "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA busy_timeout = 5000;",
         )?;
-        apply_migrations(&mut write_conn)?;
-        crate::message_cleanup::cleanup_duplicate_user_messages(&mut write_conn, &config.root_dir)?;
+        if !hot {
+            write_conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            apply_migrations(&mut write_conn)?;
+            crate::message_cleanup::cleanup_duplicate_user_messages(&mut write_conn, &config.root_dir)?;
+        }
 
         let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
         let (tx, rx) = sync_channel::<StoreCommand>(config.queue_capacity);
@@ -510,6 +526,8 @@ impl Store {
                 }
             })?;
 
+        let writes_enabled = Arc::new(AtomicBool::new(!hot));
+        let write_permission = writes_enabled.clone();
         let handle = thread::Builder::new()
             .name("harness-store-writer".to_owned())
             .spawn(move || {
@@ -557,7 +575,7 @@ impl Store {
                                 drop(wake);
                                 let _ = worker.join();
                             }
-                            let res = checkpoint_truncate(&conn);
+                            let res = if write_permission.load(Ordering::Acquire) {checkpoint_truncate(&conn)} else {Ok(())};
                             let _ = ack.send(res);
                             for extra in extra_acks {
                                 let _ = extra.send(Ok(()));
@@ -570,6 +588,7 @@ impl Store {
 
         Ok(Self {
             inner: Arc::new(StoreInner {
+                writes_enabled,
                 config,
                 tx: Mutex::new(Some(tx)),
                 writer_handle: Mutex::new(Some(handle)),
@@ -614,6 +633,7 @@ impl Store {
         uri.push_str("?immutable=1");
         let root = db.parent().ok_or_else(invalid)?.to_path_buf();
         Ok(Self { inner: Arc::new(StoreInner {
+            writes_enabled: Arc::new(AtomicBool::new(false)),
             config: StoreConfig::new(root),
             tx: Mutex::new(None),
             writer_handle: Mutex::new(None),
@@ -626,6 +646,9 @@ impl Store {
     pub fn root_dir(&self) -> &Path {
         &self.inner.config.root_dir
     }
+
+    /// Called only on the keeper's irreversible GO (after port/MCP readiness).
+    pub fn activate_hot_writer(&self) {self.inner.writes_enabled.store(true,Ordering::Release);}
 
     pub fn read_pool_size(&self) -> usize {
         READ_POOL_SIZE
@@ -668,6 +691,7 @@ impl Store {
             + 'static,
         T: Send + 'static,
     {
+        if !self.inner.writes_enabled.load(Ordering::Acquire) {return Err(StoreError::ChannelClosed);}
         let at = Location::caller();
         let asked = Instant::now();
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
@@ -703,6 +727,7 @@ impl Store {
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
+        if !self.inner.writes_enabled.load(Ordering::Acquire) {return Err(StoreError::ChannelClosed);}
         let (ack_tx, ack_rx) = sync_channel(1);
         {
             let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());

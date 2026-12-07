@@ -64,7 +64,7 @@ impl RuntimeBackend for SessionBackend {
         &self,
         r: &PreparedRequest,
     ) -> Option<harness_runtime::cache_keepalive::Policy> {
-        self.api_child.is_none().then(|| self.registry.keeper_policy(r))
+        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire) && self.api_child.is_none()).then(|| self.registry.keeper_policy(r))
     }
     fn cache_keepalive_quota(&self, r: &PreparedRequest) -> Option<f64> {
         self.registry.keeper_quota(r)
@@ -84,7 +84,7 @@ impl RuntimeBackend for SessionBackend {
         self.registry.keeper_status(s, v);
     }
     fn cache_keepalive_restore(&self, session: &SessionId) -> Option<(PreparedRequest, harness_runtime::cache_keepalive::SavedKeeper)> {
-        self.api_child.is_none().then(|| self.registry.load_keeper(session.as_str())).flatten()
+        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire) && self.api_child.is_none()).then(|| self.registry.load_keeper(session.as_str())).flatten()
     }
     fn cache_keepalive_save(&self, request: &PreparedRequest, keeper: harness_runtime::cache_keepalive::SavedKeeper, fresh: bool) {
         if self.api_child.is_none() { self.registry.save_keeper(request, keeper, fresh); }
@@ -984,6 +984,7 @@ impl ProviderRegistry {
                     checkpoint_sink,
                     persisted_ref: None,
                     warned_divergence: false,
+                    checkpoints_committed:true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
                 });
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
@@ -1000,6 +1001,7 @@ impl ProviderRegistry {
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
+                    hot_durable: true,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1111,6 +1113,7 @@ impl ProviderRegistry {
                     clamped: gw_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
+                    hot_durable: true,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1323,6 +1326,7 @@ impl ProviderRegistry {
                     checkpoint_sink,
                     persisted_ref: None,
                     warned_divergence: false,
+                    checkpoints_committed:true,
                     pending_context_ack: transition.as_ref().map(|(seq, _)| *seq),
                 });
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
@@ -1339,6 +1343,7 @@ impl ProviderRegistry {
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
+                    hot_durable: true,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1445,7 +1450,8 @@ impl ProviderRegistry {
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                 run_id: run_id_ev.clone(),
                 has_context_snapshot: false,
-                pending_event: None,
+                hot_durable: true,
+                    pending_event: None,
                 stream_open: Arc::new(AtomicBool::new(true)),
             });
             Ok(with_request_backend(wrapped, cache_identity))

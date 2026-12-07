@@ -148,6 +148,13 @@ impl TierRouter {
         })
     }
 
+    pub(crate) fn restore_hot_route(&mut self, baseline: ResolvedModelTarget,
+        active: ResolvedModelTarget, duration: Option<OverrideDuration>) {
+        self.baseline = baseline;
+        self.active = active;
+        self.active_override_duration = duration;
+    }
+
     /// 返回会话基准档位与模型 / Return the session's persistent baseline target.
     pub fn baseline(&self) -> &ResolvedModelTarget {
         &self.baseline

@@ -2207,3 +2207,45 @@ fn d4_claude_history_restore_stable_after_soft_reject_and_hint() {
         .collect();
     assert_eq!(tool_calls, vec!["tu_soft_1".to_owned(), "tu_hint_2".to_owned()]);
 }
+
+#[test]
+fn hot_parser_checkpoint_does_not_repeat_the_previous_assistant_snapshot() {
+    fn assistant(text:&str)->Value {
+        json!({"type":"assistant","session_id":"native-test","uuid":"turn-u",
+            "message":{"id":"message-a","content":[{"type":"text","text":text}]}})
+    }
+    let mut old=ClaudeStreamParser::new().with_defer_finished(true);
+    let texts=|events:Vec<std::result::Result<BackendEvent,ProviderError>>| -> String {
+        events.into_iter().filter_map(|e| match e.unwrap() {
+            BackendEvent::Model(ModelEvent::TextDelta{text})=>Some(text),
+            _=>None
+        }).collect()
+    };
+    assert_eq!(texts(old.feed_value(&assistant("prefix"))),"prefix");
+    let mut new:ClaudeStreamParser=serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(new.claude_session_id(),old.claude_session_id());
+    assert_eq!(texts(new.feed_value(&assistant("prefix"))),"");
+    assert_eq!(texts(new.feed_value(&assistant("prefix suffix")))," suffix");
+}
+
+#[test]
+fn hot_ready_reserves_the_existing_transport_without_spawning_reading_or_killing() {
+    struct Unread;
+    impl Read for Unread {
+        fn read(&mut self,_:&mut[u8])->std::io::Result<usize>{panic!("pre-GO consumed the suffix")}
+    }
+    struct Runner;
+    impl ClaudeBridgeRunner for Runner {
+        fn supports_hot_attach(&self)->bool {true}
+        fn spawn(&self,_:&Path,_:&Path,_:&Path,_:&[(String,String)])->Result<SpawnedClaudeBridge,ProviderError>{
+            panic!("a missing retained transport must not cause a new Claude turn")
+        }
+        fn attach_session(&self,s:&str)->Result<SpawnedClaudeBridge,ProviderError>{
+            if s!="retained" {return Err(ProviderError::Protocol{message:"no retained bridge".into()})}
+            Ok(SpawnedClaudeBridge{stdin:Box::new(std::io::sink()),stdout:Box::new(Unread),kill:Arc::new(||panic!("aborted candidate killed the SDK"))})
+        }
+    }
+    let bridge=ClaudeBridge::with_runner(ClaudeBridgeConfig::default(),Arc::new(Runner));
+    assert!(bridge.prepare_running_batch("missing").is_err());
+    drop(bridge.prepare_running_batch("retained").unwrap());
+}

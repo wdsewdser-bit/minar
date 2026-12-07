@@ -2155,7 +2155,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),run_id:"failed".into(),
         expected_resume_ref:None,resume_ref_of:Arc::new(|_|None),
         checkpoint_sink:Some(BackendCheckpointSink{store:f.service.store.clone(),session_id:sid.clone(),backend_kind:"claude".into()}),
-        persisted_ref:None,warned_divergence:false,pending_context_ack:Some(seq),
+        persisted_ref:None,warned_divergence:false,checkpoints_committed:true,pending_context_ack:Some(seq),
     };
     assert!(failed.next().await.unwrap().is_err());
     let restarted=f.restart();
@@ -2165,7 +2165,7 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
         dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),run_id:"success".into(),
         expected_resume_ref:None,resume_ref_of:Arc::new(|_|None),
         checkpoint_sink:Some(BackendCheckpointSink{store:f.service.store.clone(),session_id:sid.clone(),backend_kind:"claude".into()}),
-        persisted_ref:None,warned_divergence:false,pending_context_ack:Some(seq),
+        persisted_ref:None,warned_divergence:false,checkpoints_committed:true,pending_context_ack:Some(seq),
     };
     assert!(succeeded.next().await.unwrap().is_ok());
     assert!(pending_backend_context(&restarted.store,&sid,"claude").unwrap().is_none());

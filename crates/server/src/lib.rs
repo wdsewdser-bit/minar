@@ -108,8 +108,33 @@ pub struct Ingress {
     pub lan: bool,
 }
 
+/// Admission for external requests at the *final* rendezvous only. A permit
+/// spans an in-flight mutation so a settings change cannot cross the snapshot.
+#[derive(Default, Clone)]
+pub struct HotWriteGate {
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    writers: Arc<tokio::sync::RwLock<()>>,
+}
+impl HotWriteGate {
+    async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        use std::sync::atomic::Ordering;
+        if self.closed.load(Ordering::Acquire) {return Err(Error::rpc(-32006,"HOT_DEPLOY_DRAINING"))}
+        let permit=self.writers.clone().read_owned().await;
+        if self.closed.load(Ordering::Acquire) {return Err(Error::rpc(-32006,"HOT_DEPLOY_DRAINING"))}
+        Ok(permit)
+    }
+    pub async fn close(&self) {
+        self.closed.store(true,std::sync::atomic::Ordering::Release);
+        drop(self.writers.write().await);
+    }
+    pub fn reopen(&self) {
+        self.closed.store(false,std::sync::atomic::Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct Server {
+    hot_ingress: Option<HotWriteGate>,
     pub(crate) store: Store,
     pub auth: Auth,
     pub dispatcher: Dispatcher,
@@ -127,13 +152,23 @@ pub(crate) async fn blocking<T: Send + 'static>(
 }
 
 impl Server {
+    pub fn with_hot_write_gate(mut self, gate:HotWriteGate)->Self { self.hot_ingress=Some(gate); self }
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
         store.expire_attachments(auth::now_ms())?;
-        let auth = Auth::new(store.clone());
         let dispatcher = Dispatcher::new(store.clone())?;
+        Self::with_dispatcher(store, allowlist, dispatcher)
+    }
+    /// Hot attach must neither expire rows nor bootstrap auth/epoch.
+    pub fn new_hot(store: Store, allowlist: Allowlist) -> Result<Self> {
+        let dispatcher = Dispatcher::new_hot(store.clone())?;
+        Self::with_dispatcher(store, allowlist, dispatcher)
+    }
+    fn with_dispatcher(store: Store, allowlist: Allowlist, dispatcher: Dispatcher) -> Result<Self> {
+        let auth = Auth::new(store.clone());
         // Cap the six parallel routes below the pool size; other traffic shares the pool.
         let rpc_read_slots = Arc::new(tokio::sync::Semaphore::new(Self::rpc_read_slot_count(&store)));
         Ok(Self {
+            hot_ingress:None,
             store,
             rpc: Arc::new(rpc::RpcService::new()),
             rpc_read_slots,
@@ -344,6 +379,12 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     if request.uri().query().is_some() {
         return Error::invalid().into_response();
     }
+    let _write = if let Some(gate)=&server.hot_ingress {
+        // GET /auth/session and /rpc may renew a cookie after the handler.
+        if request.method()==axum::http::Method::POST || matches!(request.uri().path(),"/auth/session"|"/rpc") {
+            match gate.enter().await {Ok(permit)=>Some(permit),Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()}
+        }else{None}
+    }else{None};
     let renew_headers = matches!(request.uri().path(), "/auth/session" | "/rpc").then(|| request.headers().clone());
     let asset = request.uri().path().starts_with("/assets/");
     let mut response = next.run(request).await;

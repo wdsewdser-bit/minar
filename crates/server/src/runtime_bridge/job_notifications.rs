@@ -41,6 +41,7 @@ impl Drop for NotificationWorker {
 
 /// Shared delivery state of one session's notification worker.
 struct Drain {
+    hot_drain: Arc<AtomicBool>,
     store: Store,
     dispatcher: Dispatcher,
     registry: Arc<ProviderRegistry>,
@@ -134,7 +135,7 @@ impl Drain {
         if !finished.is_empty() { groups.push(finished); }
         for rows in groups {
             let gate = self.update_gate.lock().await;
-            if self.rewinding.lock().unwrap().contains(sid) { break; }
+            if self.hot_drain.load(Ordering::Acquire) || self.rewinding.lock().unwrap().contains(sid) { break; }
             let rows: Vec<_> = if rows[0].kind == "quota.resume" {
                 if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
                 let children: BTreeSet<_> = store.pending_subagent_notifications(sid, auth::now_ms())?
@@ -224,6 +225,7 @@ impl NotificationWorker {
         mut busy_wake: mpsc::Receiver<()>,
     ) -> Self {
         let drain = Arc::new(Drain {
+            hot_drain: svc.hot_drain.clone(),
             store: svc.store.clone(),
             dispatcher: svc.dispatcher.clone(),
             registry: Arc::clone(&svc.registry),

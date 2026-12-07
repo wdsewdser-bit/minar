@@ -168,7 +168,7 @@ fn confirm_first_sdk_request(
     Some(metrics)
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Window {
     native: String,
@@ -183,9 +183,10 @@ struct Window {
     stalled: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct State {
     window: Window,
+    #[serde(skip)]
     pending: Option<Pending>,
     requested: bool,
     batch_ledger_failed: bool,
@@ -343,6 +344,57 @@ pub(crate) struct WindowTurn {
     budget_exhausted: std::sync::atomic::AtomicBool,
     exhausted_rollovers: std::sync::atomic::AtomicU64,
     state: tokio::sync::Mutex<State>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct HotWindowTurn {
+    catalog: String,
+    nonce: String,
+    session: String,
+    run: String,
+    backend: String,
+    route: Option<(String, String)>,
+    after_turn: Option<AutoHandoff>,
+    limit: u64,
+    thresholds: ContextThresholds,
+    cooldown: u64,
+    hourly: u64,
+    rollover_budget: Option<u64>,
+    budget_exhausted: bool,
+    exhausted_rollovers: u64,
+    state: State,
+}
+
+impl WindowTurn {
+    pub(super) async fn snapshot_hot(&self) -> Result<HotWindowTurn, String> {
+        let state = self.state.lock().await;
+        if state.pending.is_some() {
+            return Err("Claude window prepare has not committed or failed".into());
+        }
+        use std::sync::atomic::Ordering::Relaxed;
+        Ok(HotWindowTurn {
+            catalog: self.catalog.clone(), nonce: self.nonce.clone(),
+            session: self.session.clone(), run: self.run.clone(), backend: self.backend.clone(),
+            route: self.route.clone(), after_turn: self.after_turn.clone(),
+            limit: self.limit, thresholds: self.thresholds.clone(), cooldown: self.cooldown,
+            hourly: self.hourly, rollover_budget: self.rollover_budget,
+            budget_exhausted: self.budget_exhausted.load(Relaxed),
+            exhausted_rollovers: self.exhausted_rollovers.load(Relaxed),
+            state: state.clone(),
+        })
+    }
+
+    pub(super) fn restore_hot(saved: HotWindowTurn, store: Store, dispatcher: Dispatcher) -> Self {
+        Self {
+            catalog: saved.catalog, nonce: saved.nonce, session: saved.session, run: saved.run,
+            backend: saved.backend, route: saved.route, after_turn: saved.after_turn,
+            store, dispatcher, limit: saved.limit, thresholds: saved.thresholds,
+            cooldown: saved.cooldown, hourly: saved.hourly, rollover_budget: saved.rollover_budget,
+            budget_exhausted: saved.budget_exhausted.into(),
+            exhausted_rollovers: saved.exhausted_rollovers.into(),
+            state: tokio::sync::Mutex::new(saved.state),
+        }
+    }
 }
 
 fn number(key: &str, default: u64) -> u64 {

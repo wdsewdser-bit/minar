@@ -95,3 +95,83 @@ async fn hot_keeper_named_pipe_reconnect_preserves_pid_and_job_kills_on_keeper_e
         assert_eq!(ended, WAIT_OBJECT_0, "closing keeper Job should terminate Node");
     }).await.expect("keeper pipe fixture exceeded 30s");
 }
+
+#[tokio::test]
+async fn hot_keeper_cold_brain_loss_reaps_node_before_replacement() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("owner.cjs");
+        std::fs::write(
+            &fixture,
+            b"console.log(process.pid);process.stdin.resume();",
+        )
+        .unwrap();
+        let endpoint = format!(r"\\.\pipe\minar-keeper-cold-owner-{}", std::process::id());
+        let mut keeper = Command::new(env!("CARGO_BIN_EXE_harness"))
+            .args(["keeper", "run", &endpoint])
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        ready(&endpoint).await;
+        let (old, registered) = open(&endpoint, json!({"op":"brain_register_cold"}))
+            .await
+            .unwrap();
+        assert_eq!(registered["ok"], true);
+        let (_, spawned) = open(
+            &endpoint,
+            json!({"op":"bridge_spawn","bridge_id":"fixture",
+            "node_bin":"node","script_path":fixture,"cwd":dir.path(),"env_vars":[]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spawned["ok"], true);
+        let mut pipe = attach(&endpoint).await;
+        let mut pid = String::new();
+        pipe.read_line(&mut pid).await.unwrap();
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            System::Threading::{OpenProcess, WaitForSingleObject},
+        };
+        let node = unsafe { OpenProcess(0x0010_0000, 0, pid.trim().parse().unwrap()) };
+        assert!(!node.is_null());
+        let (_, refused) = open(&endpoint, json!({"op":"brain_register_cold"}))
+            .await
+            .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert_eq!(unsafe { WaitForSingleObject(node, 0) }, WAIT_TIMEOUT);
+        drop(old); // Simulate a cold brain disappearing while its bridge is still live.
+        // Mio cancels the named-pipe client's pending overlapped read on drop.
+        // Let Tokio service that IOCP completion, which relinquishes the last
+        // pipe handle, while we wait for the keeper to observe EOF and stop Node.
+        let node = node as usize;
+        let ended = tokio::task::spawn_blocking(move || {
+            let ended = unsafe { WaitForSingleObject(node as _, 5_000) };
+            unsafe { CloseHandle(node as _) };
+            ended
+        })
+        .await
+        .unwrap();
+        assert_eq!(ended, WAIT_OBJECT_0, "cold owner disconnect should terminate Node");
+        drop(pipe);
+        let _replacement = loop {
+            if let Ok((owner, result)) = open(&endpoint, json!({"op":"brain_register_cold"})).await
+            {
+                if result["ok"] == true {
+                    break owner;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let (_, gone) = open(
+            &endpoint,
+            json!({"op":"bridge_attach","bridge_id":"fixture"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gone["ok"], false);
+        assert_eq!(gone["error"], "unknown bridge");
+        keeper.kill().await.unwrap();
+    })
+    .await
+    .expect("cold brain fixture exceeded 30s");
+}

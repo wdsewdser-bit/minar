@@ -13,7 +13,7 @@ pub(super) struct KeeperToolServices {
     browser: BrowserService,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct KeeperToolHandoff {
     browser: BrowserHandoff,
     daemons: Vec<(String, DaemonHandoff)>,
@@ -123,6 +123,7 @@ impl RuntimeService {
                 .prepare(keeper.process.as_ref())
                 .map_err(|e| e.to_string())?;
         }
+        handoff.browser.prepare(keeper.process.clone())?;
         keeper.browser.prepare_hot(&handoff.browser)
     }
 

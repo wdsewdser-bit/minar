@@ -10,7 +10,24 @@ impl Stream for LiveBridgeStream {
             return self.poll_persisted(cx);
         }
         let poll = Pin::new(&mut self.inner).poll_next(cx);
-        if let Poll::Ready(Some(Ok(event))) = poll {
+        if let Poll::Ready(Some(Ok(mut event))) = poll {
+            if let ModelEvent::NativeItemCaptured { item } = &mut event {
+                if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
+                    // All earlier blocking writes have been polled to completion. A failed
+                    // commit invalidates this cut, never the original running turn.
+                    if !self.hot_durable {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    item.payload["live"] = json!({
+                        "state": *self.live_state.lock().unwrap(), "step":self.step_id,
+                        "session":self.session_id, "run":self.run_id,
+                        "provider":self.provider_id,"model":self.model_id,
+                        "window":self.context_window,"source":self.context_window_source,
+                        "physical":self.physical_window,"clamped":self.clamped,"sampled":self.has_context_snapshot,
+                    });
+                }
+            }
             let context_tokens = match &event {
                 ModelEvent::ContextSnapshot { input_tokens } if *input_tokens > 0 => {
                     self.has_context_snapshot = true;
@@ -69,18 +86,19 @@ impl Stream for LiveBridgeStream {
             let stream_open = self.stream_open.clone();
             let at = auth::now_ms();
             self.pending_event = Some(tokio::task::spawn_blocking(move || {
+                let mut committed = true;
                 if let Some(usage) = usage {
-                    persistence::append_stream_event(&dispatcher, &sid, "context.usage", &run, usage, at, &stream_open);
+                    committed &= persistence::append_stream_event(&dispatcher, &sid, "context.usage", &run, usage, at, &stream_open);
                 }
                 if let Some((snapshot, payload)) = part {
                     // Await durable persistence before sending the delta to the actor.
                     // Otherwise the next tool state or terminal could overtake it.
-                    persistence::append_stream_event(&dispatcher, &sid, "message.part", &run, payload, at, &stream_open);
+                    committed &= persistence::append_stream_event(&dispatcher, &sid, "message.part", &run, payload, at, &stream_open);
                     if stream_open.load(Ordering::Acquire) {
                         let _ = dispatcher.set_live(snapshot);
                     }
                 }
-                event
+                (event, committed)
             }));
             return self.poll_persisted(cx);
         }
@@ -94,7 +112,7 @@ impl LiveBridgeStream {
         let job = self.pending_event.as_mut().expect("pending stream event");
         let event = std::task::ready!(Pin::new(job).poll(cx));
         self.pending_event = None;
-        Poll::Ready(Some(event.map_err(|error| ProviderError::Transport {
+        Poll::Ready(Some(event.map(|(e, committed)| { self.hot_durable &= committed; e }).map_err(|error| ProviderError::Transport {
             message: format!("live persistence task failed: {error}"),
             retryable: false,
         })))
@@ -114,7 +132,10 @@ impl AgyModelStreamAdapter {
             return;
         }
         if let Some(ref sink) = self.checkpoint_sink {
-            sink.persist(&native_ref, &self.run_id);
+            if !sink.persist(&native_ref, &self.run_id) {
+                self.checkpoints_committed = false;
+                return;
+            }
         }
         self.persisted_ref = Some(native_ref);
     }
@@ -132,7 +153,7 @@ impl AgyModelStreamAdapter {
                 let value = json!({"anchor": raw_ref}).to_string();
                 if let Err(e) = sink.store.write_with(move |tx, _| {
                     tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (key,value))?; Ok(())
-                }) { eprintln!("anchor persistence failed: {e}"); }
+                }) { self.checkpoints_committed = false; eprintln!("anchor persistence failed: {e}"); }
             }
         }
         let Some(native_ref) = (self.resume_ref_of)(raw_ref) else {
@@ -173,7 +194,17 @@ impl Stream for AgyModelStreamAdapter {
                 Poll::Ready(Some(Ok(ev))) => match ev {
                     // MCP 工具已在 agy CLI 回合内经 SessionToolRunner 执行；绝不再交给 SessionActor 重复执行。
                     BackendEvent::Model(ModelEvent::ToolCall { .. }) => continue,
-                    BackendEvent::Model(m) => {
+                    BackendEvent::Model(mut m) => {
+                        if let ModelEvent::NativeItemCaptured { item } = &mut m {
+                            if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
+                                if !self.checkpoints_committed { continue; }
+                                item.payload["adapter"] = json!({
+                                    "expected":self.expected_resume_ref,"persisted":self.persisted_ref,
+                                    "warned":self.warned_divergence,"ack":self.pending_context_ack,
+                                    "kind":self.checkpoint_sink.as_ref().map(|s| &s.backend_kind)
+                                });
+                            }
+                        }
                         if let ModelEvent::NativeItemCaptured { item } = &m {
                             if item.backend == "claude-bridge" && item.kind == "window_handoff" {
                                 self.expected_resume_ref = item.payload["session_id"].as_str().map(str::to_owned);

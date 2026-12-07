@@ -676,6 +676,7 @@ impl RuntimeService {
                         let _ = self.registry.chatgpt.status().await;
                     }
                 } => {
+                    let Ok(_permit) = self.registry.cache_keepalive.hot_probes.enter().await else { continue; };
                     if let Err(error) = self.quota_tick(auth::now_ms()) { eprintln!("quota automation: {error}"); }
                 }
             }

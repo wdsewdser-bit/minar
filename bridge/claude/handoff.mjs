@@ -7,7 +7,7 @@ import path from 'node:path';
 // Match axum's default Json request-body limit on the /mcp/window route.
 const WINDOW_JSON_LIMIT = 2 * 1024 * 1024;
 
-export function windowClient(config, mcp) {
+export function windowClient(config, mcp, hostCall = work => work()) {
   const token = mcp?.harness?.env?.HARNESS_MCP_TOKEN;
   if (!config?.nonce || !token || !config.endpoint || !config.catalog_id) return null;
   const call = async (op, args = {}) => {
@@ -31,7 +31,7 @@ export function windowClient(config, mcp) {
   const servers = Object.fromEntries(Object.entries(mcp).map(([name, server]) => [name,
     { ...server, env: { ...server.env, HARNESS_MCP_CATALOG: config.catalog_id } },
   ]));
-  return { call, servers };
+  return { call: (op, args) => hostCall(() => call(op, args)), servers };
 }
 
 export class WindowRejected extends Error {}

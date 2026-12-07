@@ -734,6 +734,10 @@ impl DaemonManager {
                 "daemon keeper must be set only once");
     }
 
+    pub fn keeper_owned(&self) -> bool {
+        self.keeper.get().is_some()
+    }
+
     /// Called after tool admission has closed and outstanding starts/stops have settled.
     pub fn detach_for_handoff(&self) -> Result<DaemonHandoff, ToolsError> {
         match self.keeper.get() {

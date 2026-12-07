@@ -255,6 +255,19 @@ impl Dispatcher {
             )?;
             Ok(serde_json::from_str(&s)?)
         })?;
+        Self::with_log_epoch(store, log_epoch)
+    }
+
+    /// Hot generations reuse the existing epoch without a write transaction.
+    pub(crate) fn new_hot(store: Store) -> Result<Self> {
+        let log_epoch = store.read_with(|c| {
+            let raw: String = c.query_row("SELECT value_json FROM meta WHERE key='log_epoch'", [], |r|r.get(0))?;
+            Ok(serde_json::from_str(&raw)?)
+        })?;
+        Self::with_log_epoch(store, log_epoch)
+    }
+
+    fn with_log_epoch(store: Store, log_epoch: String) -> Result<Self> {
         let (changes, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             store,

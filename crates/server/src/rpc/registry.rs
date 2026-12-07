@@ -148,13 +148,18 @@ pub(super) fn dispatch_blocking(server: &Server, device: &Device, method: &str, 
 pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
     let route = authorized_route(device, method)?;
     let method = route.method.as_str();
+    // Reuse the existing known-pure read list. Read scope alone is insufficient
+    // (session.get can enqueue a decision warm-up).
+    let write=if !super::is_parallel_read(method) {
+        match &server.hot_ingress {Some(g)=>Some(g.enter().await?), None=>None}
+    } else {None};
     match route.handler {
         Some(Handler::Blocking(handler)) => {
             let server = server.clone();
             let device = device.clone();
-            crate::blocking(move || handler(&server, &device, method, params)).await
+            crate::blocking(move || {let _permit=write;handler(&server, &device, method, params)}).await
         }
-        Some(Handler::Async(handler)) => handler(server, device, method, params).await,
+        Some(Handler::Async(handler)) => {let _permit=write;handler(server, device, method, params).await},
         None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     }
 }

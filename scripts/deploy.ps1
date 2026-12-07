@@ -174,7 +174,19 @@ function BuildRelease([string]$Hash) {
             Copy-Item -LiteralPath (Join-Path $TargetDir 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
             CheckBridge $dir
             if (!(Test-Path -LiteralPath (Join-Path $dir 'web/dist/index.html'))) { throw 'Missing built web UI' }
-            JsonWrite $manifest ([ordered]@{commit=$Hash; built_at=[DateTime]::UtcNow.ToString('o'); release=$dir})
+            $releaseMeta = [ordered]@{commit=$Hash; built_at=[DateTime]::UtcNow.ToString('o'); release=$dir}
+            # Stage older cold-only commits without falsely advertising the invoking script's protocol.
+            if (Test-Path -LiteralPath (Join-Path $dir 'crates/cli/src/hot_managed.rs')) {
+                $reported = @(& (Join-Path $dir 'harness.exe') keeper protocol)
+                [uint32]$protocol = 0
+                if ($LASTEXITCODE -ne 0 -or $reported.Count -ne 1 -or
+                    ![uint32]::TryParse(([string]$reported[0]).Trim(), [Globalization.NumberStyles]::None,
+                        [Globalization.CultureInfo]::InvariantCulture, [ref]$protocol) -or $protocol -eq 0) {
+                    throw 'Staged executable did not report a positive hot protocol'
+                }
+                $releaseMeta['hot_protocol'] = $protocol
+            }
+            JsonWrite $manifest $releaseMeta
         } finally { Pop-Location }
     }
     foreach ($required in @('harness.exe','web/dist/index.html')) {

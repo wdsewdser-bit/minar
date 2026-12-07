@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
@@ -100,6 +100,7 @@ pub fn requested_domains_in(args: &Value, root: Option<&std::path::Path>) -> Res
 #[derive(Clone)]
 pub struct BrowserService {
     tx: channel::UnboundedSender<BrowserMessage>,
+    local_process_active: Arc<AtomicBool>,
     // Named sessions are needed only by the opt-in keeper service.
     owners: Arc<Mutex<HashMap<String, NamedOwner>>>,
 }
@@ -172,6 +173,8 @@ impl BrowserService {
         let (tx, mut rx) = channel::unbounded_channel::<BrowserMessage>();
         let owners = Arc::new(Mutex::new(HashMap::<String, NamedOwner>::new()));
         let named_owners = owners.clone();
+        let local_process_active = Arc::new(AtomicBool::new(false));
+        let active = local_process_active.clone();
         std::thread::Builder::new().name("harness-browser".into()).spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("browser runtime");
             rt.block_on(async move {
@@ -180,7 +183,7 @@ impl BrowserService {
                     let request = if browser.is_some() {
                         match tokio::time::timeout(idle,rx.recv()).await {
                             Ok(r) => r,
-                            Err(_) => { if let Some(mut b) = browser.take() { b.shutdown().await; } continue; }
+                            Err(_) => { if let Some(mut b) = browser.take() { b.shutdown().await; } active.store(false, Ordering::Release); continue; }
                         }
                     } else { rx.recv().await };
                     let r = match request {
@@ -192,8 +195,8 @@ impl BrowserService {
                             // Dropping the CDP connection here must not close any page or Chromium.
                             let state = handoff::snapshot(browser.as_ref(), &named_owners);
                             drop(browser.take());
-                            rx.close();
-                            let _=reply.send(Ok(state)); break;
+                            // Keep the mailbox alive for a pre-GO refusal on the same brain.
+                            let _=reply.send(Ok(state)); continue;
                         }
                         Some(BrowserMessage::Restore(state, reply)) => {
                             let result = match (&keeper, &browser) {
@@ -223,12 +226,14 @@ impl BrowserService {
                     let mut completed = Vec::new();
                     let mut error = None;
                     if browser.is_none() {
+                        active.store(keeper.is_none(), Ordering::Release);
                         match tokio::time::timeout(Duration::from_secs(8),Browser::start(profile.clone(),false,keeper.clone())).await {
                             Ok(Ok(b)) => browser=Some(b),
                             Ok(Err(e)) => error=Some(e),
                             Err(_) => error=Some("Browser startup timed out".into()),
                         }
                     }
+                    active.store(keeper.is_none() && browser.is_some(), Ordering::Release);
                     if let Some(b) = browser.as_mut() {
                         for (index,step) in r.steps.iter().enumerate() {
                             if r.cancel.is_cancelled() { error=Some("Cancelled; completed steps retained".into()); break; }
@@ -263,9 +268,10 @@ impl BrowserService {
                     } else { let _ = r.reply.send(json!({"completed":completed,"error":error})); }
                 }
                 if let Some(mut b) = browser { b.shutdown().await; }
+                active.store(false, Ordering::Release);
             });
         }).expect("browser thread");
-        Self { tx, owners }
+        Self { tx, owners, local_process_active }
     }
     /// Explicit lifecycle barrier for isolated tests and instance shutdown.
     pub fn shutdown(&self) -> Value {
@@ -349,6 +355,9 @@ impl BrowserService {
     }
 }
 impl BrowserSession {
+    pub fn local_process_active(&self) -> bool {
+        self.lease.service.local_process_active.load(Ordering::Acquire)
+    }
     /// Workspace root for file: URLs; None means file URLs are refused.
     pub fn with_root(mut self, root: Option<PathBuf>) -> Self {
         self.root = root.and_then(|r| std::fs::canonicalize(r).ok());

@@ -66,6 +66,12 @@ pub(crate) trait Participants: Send {
     /// One-way GO to this READY process. Ok at send, not on a later acknowledgement;
     /// Err means no complete GO frame was sent. After Ok no automatic fallback is possible.
     fn go(&mut self, target: Brain) -> impl Future<Output = Phase> + Send;
+    fn resume_old_after_refusal(&mut self, _reason: &str) -> impl Future<Output = Phase> + Send {
+        async { Ok(()) }
+    }
+    fn serving_after_go(&mut self) -> impl Future<Output = Phase> + Send {
+        async { Ok(()) }
+    }
     fn terminate_bridges(&mut self) -> impl Future<Output = ()> + Send;
 }
 
@@ -103,13 +109,29 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
             if let Err(err) = p.reap(Candidate).await {
                 reason.push_str(&format!("; standby cleanup: {err}"));
             }
-            return NotSwitched { reason };
+            return match until(
+                5,
+                "old release after refusal",
+                p.resume_old_after_refusal(&reason),
+            )
+            .await
+            {
+                Ok(()) => NotSwitched { reason },
+                Err(e) => RecoveryFailed {
+                    reason: format!("{reason}; {e}"),
+                },
+            };
         }
     };
 
     // Transfer of authority is the successful send of GO, not a reply from a running brain.
     let failed = match attach_and_go(p, Candidate, &manifest, "new ready").await {
-        Ok(()) => return Switched,
+        Ok(()) => {
+            return match until(30, "serving after GO", p.serving_after_go()).await {
+                Ok(()) => Switched,
+                Err(reason) => RecoveryFailed { reason },
+            }
+        }
         Err(reason) => reason,
     };
     // A failed-ready candidate may already hold the writer/ports.
@@ -119,7 +141,10 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
         };
     }
     match attach_and_go(p, Previous, &manifest, "old ready").await {
-        Ok(()) => NotSwitched { reason: failed },
+        Ok(()) => match until(30, "previous serving after GO", p.serving_after_go()).await {
+            Ok(()) => NotSwitched { reason: failed },
+            Err(reason) => RecoveryFailed { reason },
+        },
         Err(err) => {
             let _ = p.reap(Previous).await;
             RecoveryFailed {

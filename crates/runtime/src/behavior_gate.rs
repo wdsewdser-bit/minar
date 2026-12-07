@@ -238,6 +238,28 @@ pub struct BehaviorGate {
     seen_since_write: HashMap<String, HashSet<String>>,
 }
 
+// JSON keys cannot represent (session, rule) tuples or custom-rule variants.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct HotGateState {
+    states: Vec<((String, RuleId), RuleState)>,
+    policies: Vec<(RuleId, RulePolicy)>,
+    next_grant_id: u64,
+    no_write_streak: HashMap<String, u32>,
+    seen_since_write: HashMap<String, HashSet<String>>,
+}
+
+impl BehaviorGate {
+    pub(crate) fn hot_state(&self) -> HotGateState {
+        HotGateState { states: self.states.clone().into_iter().collect(),
+            policies: self.policies.clone().into_iter().collect(), next_grant_id: self.next_grant_id,
+            no_write_streak: self.no_write_streak.clone(), seen_since_write: self.seen_since_write.clone() }
+    }
+    pub(crate) fn restore_hot(&mut self, s: HotGateState) {
+        self.states = s.states.into_iter().collect(); self.policies = s.policies.into_iter().collect();
+        self.next_grant_id = s.next_grant_id; self.no_write_streak = s.no_write_streak;
+        self.seen_since_write = s.seen_since_write;
+    }
+}
 impl BehaviorGate {
     pub fn new() -> Self {
         Self::default()

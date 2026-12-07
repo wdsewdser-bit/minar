@@ -42,6 +42,7 @@ pub(crate) struct ChildBaseline {
     request_usage: bool,
 }
 pub(crate) struct State {
+    pub(crate) hot_probes: crate::HotWriteGate,
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
     pub children: Mutex<HashMap<String, ChildBaseline>>,
     pub child_parents: Mutex<HashMap<String, String>>,
@@ -59,6 +60,7 @@ pub(crate) struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            hot_probes: Default::default(),
             settings: Default::default(),
             native: Default::default(),
             status: Default::default(),
@@ -415,6 +417,12 @@ impl ProviderRegistry {
         let h = tokio::spawn(async move {
             if ready.await.is_err() { return; }
             while let Some(registry) = weak.upgrade() {
+                let Ok(permit) = registry.cache_keepalive.hot_probes.enter().await else {
+                    let clock = registry.clock.clone();
+                    drop(registry);
+                    harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
+                    continue;
+                };
                 let p = registry.child_keeper_policy(&request);
                 if p.ttl_secs != baseline_policy.ttl_secs || p.enabled != baseline_policy.enabled {
                     keeper.stop("ttl_configuration_changed");
@@ -430,6 +438,7 @@ impl ProviderRegistry {
                     keeper.apply_probe(started, &result, claude);
                     if let Some(saved) = keeper.snapshot(clock.as_ref()) { registry.save_keeper(&request, saved, false); }
                 }
+                drop(permit);
                 drop(registry);
                 harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
             }
