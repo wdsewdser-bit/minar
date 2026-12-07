@@ -1,5 +1,10 @@
 //! Harness CLI 入口（W11 装配 + W16a 局域网入口）/ Harness CLI entrypoint (W11 wiring + W16a LAN ingress).
 
+mod hot;
+mod hot_bridge;
+mod hot_ipc;
+mod hot_switch;
+
 use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use harness_cli::config::{resolve_lan_addresses, AppConfig};
@@ -15,6 +20,9 @@ use harness_store::{Store, StoreConfig};
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let command = args.next();
+    if command.as_deref() == Some("keeper") {
+        return hot::entry(args.collect()).await;
+    }
     if command.as_deref() != Some("serve") {
         let code = harness_cli::client::entry(command, args.collect()).await;
         std::process::exit(code);
@@ -24,6 +32,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut data = home.join("data");
     let mut auth_dir = home;
     let mut config_path: Option<PathBuf> = None;
+    let mut keeper_ipc = None;
     let mut web_dist_override: Option<PathBuf> = None;
     let mut hosts = Vec::new();
     let mut origins = Vec::new();
@@ -33,7 +42,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut lan_overrides: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
-            println!("Usage: harness serve [--port PORT] [--data-dir DIR] [--auth-dir DIR] [--config FILE] [--web-dist DIR] [--host HOST] [--origin ORIGIN] [--lan] [--lan-address IP] [--save-lan] [--no-open]");
+            println!("Usage: harness serve [--port PORT] [--data-dir DIR] [--auth-dir DIR] [--config FILE] [--keeper-ipc LOCAL-ENDPOINT] [--web-dist DIR] [--host HOST] [--origin ORIGIN] [--lan] [--lan-address IP] [--save-lan] [--no-open]");
             return Ok(());
         }
         // 布尔开关不带值 / Boolean switches take no value.
@@ -50,6 +59,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "--auth-dir" => auth_dir = PathBuf::from(value),
             "--config" => config_path = Some(PathBuf::from(value)),
             "--web-dist" => web_dist_override = Some(PathBuf::from(value)),
+            "--keeper-ipc" => keeper_ipc = Some(value),
             "--host" => hosts.push(value),
             "--origin" => origins.push(value),
             "--lan-address" => lan_overrides.push(value),
@@ -63,7 +73,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let cfg = AppConfig::load(config_path.as_deref(), &auth_dir)?;
     let effective_config=config_path.clone().unwrap_or_else(||auth_dir.join("config.json"));
-    if !effective_config.is_file(){std::fs::create_dir_all(&auth_dir)?;let mut value=serde_json::to_value(&cfg)?;value["schema_version"]=serde_json::json!(20);std::fs::write(&effective_config,serde_json::to_string_pretty(&value)?)?;}
+    if !effective_config.is_file(){std::fs::create_dir_all(&auth_dir)?;let mut value=serde_json::to_value(&cfg)?;value["schema_version"]=serde_json::json!(AppConfig::CURRENT_SCHEMA_VERSION);std::fs::write(&effective_config,serde_json::to_string_pretty(&value)?)?;}
     // 局域网地址必须显式登记进精确 Host/Origin 白名单 / LAN addresses join the exact Host/Origin allowlist.
     let lan_ips = resolve_lan_addresses(&cfg.lan, lan_enabled, &lan_overrides)?;
     for ip in &lan_ips {
@@ -89,6 +99,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let store = Store::open(StoreConfig::new(&data))?;
     let mut server = Server::new(store.clone(), Allowlist::new(hosts, origins)?)?;
     let registry = cfg.build_registry_for_data(server.dispatcher.clone(), Some(data));
+    if let Some(endpoint) = keeper_ipc {
+        registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::with_runner(
+            Default::default(), Arc::new(hot::KeeperClaudeRunner::new(endpoint)),
+        )));
+    }
     registry.set_store(store.clone());
     registry.configure_catalog(effective_config,cfg.providers.clone());
     registry.check_all().await;

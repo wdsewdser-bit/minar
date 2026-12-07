@@ -443,8 +443,36 @@ impl RuntimeService {
         registry: Arc<ProviderRegistry>,
         default_bindings: Vec<TierBindingInfo>,
     ) -> Result<Self> {
+        let svc = Self::assemble_pre_resume(store, dispatcher, registry, default_bindings);
+        let _ = std::fs::create_dir_all(&svc.workspaces_base_dir);
+        svc.seed_tiers_if_empty()?;
+        svc.backfill_legacy_session_titles()?;
+        svc.recover_interrupted(None)?;
+        // Each call below releases the writer transaction and dispatcher gate before the next run.
+        for (sid, run) in svc.store.read_with(harness_store::part_compaction::pending_runs)? {
+            if let Err(error) = persistence::compact_turn_parts(&svc.dispatcher, &sid, &run) {
+                eprintln!("startup part compaction failed for {sid}/{run}: {error}");
+            }
+        }
+        job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
+        subagent_background::recover(&svc.dispatcher)?;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            svc.resume_cache_keepers()?;
+            svc.resume_pending_inputs()?;
+            svc.resume_pending_job_notifications()?;
+        }
+        Ok(svc)
+    }
+
+    /// Assemble runtime state without cold recovery or waking any actors.
+    /// A hot adopter must hydrate continuations before opening admission.
+    pub fn assemble_pre_resume(
+        store: Store,
+        dispatcher: Dispatcher,
+        registry: Arc<ProviderRegistry>,
+        default_bindings: Vec<TierBindingInfo>,
+    ) -> Self {
         let workspaces_base_dir = store.root_dir().join("workspaces");
-        let _ = std::fs::create_dir_all(&workspaces_base_dir);
         let permissions = Arc::new(PermissionManager::with_clock(
             dispatcher.clone(),
             Arc::clone(&registry.clock),
@@ -484,23 +512,7 @@ impl RuntimeService {
         };
         *svc.registry.pending_submissions.lock().expect("pending submissions host") =
             Arc::downgrade(&svc.pending_submissions);
-        svc.seed_tiers_if_empty()?;
-        svc.backfill_legacy_session_titles()?;
-        svc.recover_interrupted(None)?;
-        // Each call below releases the writer transaction and dispatcher gate before the next run.
-        for (sid, run) in svc.store.read_with(harness_store::part_compaction::pending_runs)? {
-            if let Err(error) = persistence::compact_turn_parts(&svc.dispatcher, &sid, &run) {
-                eprintln!("startup part compaction failed for {sid}/{run}: {error}");
-            }
-        }
-        job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
-        subagent_background::recover(&svc.dispatcher)?;
-        if tokio::runtime::Handle::try_current().is_ok() {
-            svc.resume_cache_keepers()?;
-            svc.resume_pending_inputs()?;
-            svc.resume_pending_job_notifications()?;
-        }
-        Ok(svc)
+        svc
     }
 
     /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。

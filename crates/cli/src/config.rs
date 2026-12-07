@@ -274,8 +274,17 @@ impl AppConfig {
             value["schema_version"]=serde_json::json!(20);
             std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
         }
-        let config:Self=serde_json::from_value(value)?;
-        if !config.decision_api.valid(){return Err("invalid decision API configuration".into());}
+        Self::parse_current_config(value)
+    }
+
+    pub const CURRENT_SCHEMA_VERSION: u64 = 20;
+
+    // Used by the read-only release preflight; do not call the mutating loader.
+    pub fn parse_current_config(value: serde_json::Value) -> Result<Self, Box<dyn std::error::Error>> {
+        let config: Self = serde_json::from_value(value)?;
+        if !config.decision_api.valid() {
+            return Err("invalid decision API configuration".into());
+        }
         Ok(config)
     }
 

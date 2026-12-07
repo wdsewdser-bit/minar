@@ -1514,6 +1514,29 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
         cwd: &Path,
         env_vars: &[(String, String)],
     ) -> Result<SpawnedClaudeBridge, ProviderError> {
+        Self::spawn_system(node_bin, script_path, cwd, env_vars, false)
+    }
+}
+
+impl SystemClaudeBridgeRunner {
+    /// The keeper must own the whole Windows tree. Do not fall back to an
+    /// unmanaged spawn when the Job Object cannot be acquired or assigned.
+    pub fn spawn_keeper_owned(
+        node_bin: &Path,
+        script_path: &Path,
+        cwd: &Path,
+        env_vars: &[(String, String)],
+    ) -> Result<SpawnedClaudeBridge, ProviderError> {
+        Self::spawn_system(node_bin, script_path, cwd, env_vars, true)
+    }
+
+    fn spawn_system(
+        node_bin: &Path,
+        script_path: &Path,
+        cwd: &Path,
+        env_vars: &[(String, String)],
+        require_job: bool,
+    ) -> Result<SpawnedClaudeBridge, ProviderError> {
         if !script_path.is_file() {
             return Err(ProviderError::Protocol {
                 message: format!(
@@ -1542,8 +1565,12 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
             cmd
         };
 
-        let mut child: Child =
-            crate::process_job::spawn_child(build_cmd).map_err(|e| ProviderError::Transport {
+        let spawn = if require_job {
+            crate::process_job::spawn_child_required(build_cmd)
+        } else {
+            crate::process_job::spawn_child(build_cmd)
+        };
+        let mut child: Child = spawn.map_err(|e| ProviderError::Transport {
                 message: format!(
                     "failed to spawn claude-bridge ({} {}): {e}",
                     node_bin.display(),
