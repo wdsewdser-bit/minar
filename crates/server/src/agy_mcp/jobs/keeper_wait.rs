@@ -55,13 +55,20 @@ pub(super) async fn control(
     if args["action"] == "cancel" {
         return failure("Use h.daemon_stop with the daemon name to stop its process");
     }
-    let saved = call.and_then(|c| jobs.take_restored_keeper_wait(c));
+    let terminal_read = || mark_result_read(store, sid, id, "daemon");
+    let (saved, _restored) = call
+        .and_then(|c| jobs.claim_restored_keeper_wait(c))
+        .unzip();
     if let Some(s) = saved.as_ref().and_then(|w| w.finished.as_ref()) {
+        terminal_read();
         return ToolExecResult::ok_readonly(result(s).to_string());
     }
     let Some(changes) = jobs.keeper_daemon(id) else {
         return match prior_exit(store, sid, id) {
-            Some(value) => ToolExecResult::ok_readonly(value.to_string()),
+            Some(value) => {
+                terminal_read();
+                ToolExecResult::ok_readonly(value.to_string())
+            }
             None => failure("Unknown or no longer retained keeper launch in this session"),
         };
     };
@@ -78,6 +85,7 @@ pub(super) async fn control(
         cancel,
         input,
         call,
+        terminal_read,
     )
     .await
 }
@@ -90,8 +98,14 @@ async fn observe(
     cancel: CancellationToken,
     input: Option<&harness_runtime::TurnInputControl>,
     call: Option<&CallId>,
+    terminal_read: impl Fn(),
 ) -> ToolExecResult {
-    let reply = |status: &DaemonStatus| ToolExecResult::ok_readonly(result(status).to_string());
+    let reply = |status: &DaemonStatus| {
+        if status.state != DaemonState::Running {
+            terminal_read();
+        }
+        ToolExecResult::ok_readonly(result(status).to_string())
+    };
     if status_only || changes.borrow().state != DaemonState::Running {
         return reply(&changes.borrow());
     }
@@ -135,10 +149,11 @@ async fn observe(
         _ = &mut deadline => "wait_timed_out",
     };
     let s = changes.borrow();
-    let mut value = result(&s);
-    if s.state == DaemonState::Running {
-        value[flag] = json!(true);
+    if s.state != DaemonState::Running {
+        return reply(&s);
     }
+    let mut value = result(&s);
+    value[flag] = json!(true);
     ToolExecResult::ok_readonly(value.to_string())
 }
 
@@ -179,7 +194,7 @@ mod tests {
         assert_eq!(before.deadline_ms, Some(1));
         drop(original);
         jobs.restore_keeper_wait(&call, before);
-        let saved = jobs.take_restored_keeper_wait(&call).unwrap();
+        let (saved, _restored) = jobs.claim_restored_keeper_wait(&call).unwrap();
         let timeout = observe(
             &jobs,
             rx.clone(),
@@ -188,6 +203,7 @@ mod tests {
             CancellationToken::new(),
             None,
             Some(&call),
+            || {},
         )
         .await;
         let timed: Value = serde_json::from_str(&timeout.output).unwrap();
@@ -204,6 +220,7 @@ mod tests {
             CancellationToken::new(),
             None,
             None,
+            || {},
         )
         .await;
         assert_eq!(
@@ -212,8 +229,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hot_keeper_job_restart_looks_up_original_launch_and_session_only() {
+    #[tokio::test]
+    async fn hot_keeper_job_restart_looks_up_original_launch_and_session_only() {
         let temp = tempfile::tempdir().unwrap();
         let store =
             harness_store::Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
@@ -239,6 +256,24 @@ mod tests {
             Some(result(&status(id, DaemonState::Failed, Some(3))))
         );
         assert_eq!(prior_exit(Some(&store), "another-session", id), None);
+        let jobs = JobRegistry::default();
+        jobs.attach_session(sid.clone(), None);
+        let call = CallId::new("retry");
+        jobs.restore_keeper_wait(&call, KeeperJobWait {
+            job_id: id.into(), deadline_ms: Some(1), finished: None,
+        });
+        let done = control(
+            Some(&store), sid.as_str(), &jobs, &json!({"job_id":id,"action":"wait","wait_ms":1}),
+            CancellationToken::new(), None, Some(&call),
+        ).await;
+        assert_eq!(serde_json::from_str::<Value>(&done.output).unwrap()["job"]["exit_code"], 3);
+        let was_read = |id| {
+            let row = store.get_job_notification(id).unwrap().unwrap();
+            serde_json::from_str::<Value>(&row.payload).unwrap()["result_read"] == true
+        };
+        assert!(was_read(id));
+        assert!(!was_read("notif-daemon-second"));
+        assert!(jobs.hot_keeper_wait(&call).is_none());
         store.shutdown().unwrap();
     }
 }

@@ -50,6 +50,7 @@ struct Drain {
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     sid: String,
     handle: SessionActorHandle,
+    jobs: harness_tools::JobRegistry,
     features: Arc<Mutex<HarnessFeatures>>,
     /// Notification IDs admitted by either loop and not yet settled.
     inflight: Mutex<BTreeSet<String>>,
@@ -78,15 +79,21 @@ impl Drain {
     /// The undelivered notices this scope may admit, oldest first.
     fn pending(&self, scope: Scope) -> Result<Vec<JobNotificationRecord>> {
         let (store, sid) = (&self.store, &self.sid);
-        let mut rows = store.list_undelivered_job_notifications(Some(sid))?;
+        let mut rows = self.jobs.with_keeper_wait_jobs(|waiting| {
+            let mut rows = store.list_undelivered_job_notifications(Some(sid))?;
+            // The keeper queues completion before updating the wait's watch channel.
+            // Give an active (or transferred) wait first use of its result.
+            rows.retain(|row| row.kind != "daemon" || !waiting(&row.id));
+            Ok::<_, harness_store::StoreError>(rows)
+        })?;
         // 模型已经用 job wait 或 status 读到结果、又没有文件改动要做检查点的通知：直接结清，不为它开回合。
         // A result the model already read with job wait or status, with no file changes to checkpoint, is settled without a turn.
         // A notice that does not state its file changes (a job lost to a restart) is still delivered.
         let seen: Vec<String> = {
             let inflight = self.inflight.lock().unwrap();
-            rows.iter().filter(|row| row.kind == "job.bridge" && !inflight.contains(&row.id)
+            rows.iter().filter(|row| matches!(row.kind.as_str(), "job.bridge" | "daemon") && !inflight.contains(&row.id)
                 && serde_json::from_str::<Value>(&row.payload).is_ok_and(|payload|
-                    payload["result_read"] == true && payload["applied_file_changes"].as_u64() == Some(0)))
+                    payload["result_read"] == true && (row.kind == "daemon" || payload["applied_file_changes"].as_u64() == Some(0))))
                 .map(|row| row.id.clone()).collect()
         };
         if !seen.is_empty() {
@@ -220,6 +227,7 @@ impl NotificationWorker {
         svc: &RuntimeService,
         sid: String,
         handle: SessionActorHandle,
+        jobs: harness_tools::JobRegistry,
         features: Arc<Mutex<HarnessFeatures>>,
         mut wake: mpsc::Receiver<()>,
         mut busy_wake: mpsc::Receiver<()>,
@@ -234,6 +242,7 @@ impl NotificationWorker {
             rewinding: Arc::clone(&svc.rewinding),
             sid,
             handle,
+            jobs,
             features,
             inflight: Mutex::new(BTreeSet::new()),
         });
@@ -783,6 +792,101 @@ mod tests {
         // 没有文件改动要记：空闲后直接结清，不再补发。 / No file changes to checkpoint: settled once idle, not delivered again.
         assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
         assert!(f.events(&sid, "input.enqueued").iter().all(|event| event["role"] != "system_notification"));
+        f.shutdown().await;
+    }
+
+    #[harness_fixture_test::test]
+    async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
+        use harness_process::keeper::*;
+        use harness_tools::{DaemonStartOptions, jobs::KeeperJobWait};
+
+        // The fixture replaces only the keeper wire: daemon lifecycle, durable
+        // notification, top-level wait, and the notification drain are real.
+        #[derive(Default)]
+        struct Keeper(AtomicBool);
+        impl KeeperProcesses for Keeper {
+            fn spawn(&self, _: SpawnProcess) -> std::io::Result<ProcessStatus> { self.status("") }
+            fn status(&self, _: &str) -> std::io::Result<ProcessStatus> {
+                let exited = self.0.load(Ordering::Acquire);
+                Ok(ProcessStatus { pid: 42, running: !exited, exit_code: exited.then_some(0), endpoint: None })
+            }
+            fn read(&self, _: &str, _: OutputStream, offset: u64) -> std::io::Result<OutputChunk> {
+                Ok(OutputChunk { start: offset, end: offset, data: vec![], eof: self.0.load(Ordering::Acquire) })
+            }
+            fn stop(&self, id: &str) -> std::io::Result<ProcessStatus> {
+                self.0.store(true, Ordering::Release);
+                self.status(id)
+            }
+            fn forget(&self, _: &str) -> std::io::Result<()> { Ok(()) }
+        }
+
+        let f = Fixture::new();
+        let keeper = Arc::new(Keeper::default());
+        f.service.registry.set_keeper_processes(keeper.clone()).unwrap();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        let status = runner.gateway.lock().unwrap()
+            .daemon_start("keeper-test", "echo done", DaemonStartOptions::default()).unwrap();
+        let id = status.job_id.unwrap();
+        let call = CallId::new("keeper-retry");
+        let mut args = json!({"job_id":id,"action":"wait","wait_ms":1});
+        let timed = crate::agy_mcp::jobs::control_keyed_in_turn(
+            Some(&f.service.store), &sid, &jobs, &args, CancellationToken::new(), None, Some(&call),
+        ).await;
+        assert_eq!(serde_json::from_str::<Value>(&timed.output).unwrap()["wait_timed_out"], true);
+        assert!(f.service.store.get_job_notification(&id).unwrap().is_none());
+
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        f.model.scripts.lock().unwrap().extend([
+            vec![ModelEvent::ToolCall { call_id: CallId::new("read-missing"), name: "read".into(), input: json!({"path":"missing-file"}) }],
+            vec![ModelEvent::TextDelta { text: "DAEMON_WAIT_DID_NOT_INTERRUPT".into() }],
+        ]);
+        let first = handle.submit_turn_channel(TurnRequest::new("a long task")).await.unwrap();
+        // Reattach the timed-out wait. Let the daemon finish before the adapter retries.
+        jobs.restore_keeper_wait(&call, KeeperJobWait { job_id: id.clone(), deadline_ms: Some(1), finished: None });
+        keeper.0.store(true, Ordering::Release);
+        let drain = Drain {
+            hot_drain: f.service.hot_drain.clone(), store: f.service.store.clone(),
+            dispatcher: f.service.dispatcher.clone(), registry: f.service.registry.clone(),
+            submissions: f.service.pending_submissions.clone(), update_gate: f.service.update_gate.clone(),
+            rewinding: f.service.rewinding.clone(), sid: sid.clone(), handle: handle.clone(),
+            jobs: jobs.clone(), features: runner.features.clone(), inflight: Default::default(),
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while jobs.keeper_daemon(&id).unwrap().borrow().state == harness_types::events::DaemonState::Running {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("fixture daemon did not finish");
+        assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none());
+        assert!(drain.pending(Scope::Running).unwrap().is_empty(), "completion must wait for the adapter to claim it");
+        assert!(drain.pending(Scope::All).unwrap().is_empty());
+
+        args["wait_ms"] = json!(1000);
+        let done = crate::agy_mcp::jobs::control_keyed_in_turn(
+            Some(&f.service.store), &sid, &jobs, &args, CancellationToken::new(), None, Some(&call),
+        ).await;
+        let output: Value = serde_json::from_str(&done.output).unwrap();
+        assert_eq!(output["job"]["exit_code"], 0);
+        assert!(output.get("wait_timed_out").is_none());
+        let notice = f.service.store.get_job_notification(&id).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&notice.payload).unwrap()["result_read"], true);
+        assert!(drain.pending(Scope::Running).unwrap().is_empty());
+        assert!(drain.pending(Scope::All).unwrap().is_empty());
+        assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_some());
+
+        let before_idle = *rounds.borrow_and_update();
+        release.notify_one();
+        let first = first.await.unwrap().unwrap();
+        assert!(!first.events.iter().any(|event| matches!(event,
+            harness_types::events::PersistentEvent::RunFinished { reason, .. } if reason == "batch_boundary")));
+        wait_round(&mut rounds, before_idle + 1).await;
+        assert_eq!(f.model.requests.lock().unwrap().len(), 2, "two steps of the original turn, no wake turn");
+        assert!(f.events(&sid, "input.enqueued").is_empty());
+        drop(drain);
+        drop(runner);
         f.shutdown().await;
     }
 

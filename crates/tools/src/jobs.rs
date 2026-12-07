@@ -324,9 +324,13 @@ pub struct KeeperJobWait {
 type DaemonChanges = tokio::sync::watch::Receiver<crate::daemon::DaemonStatus>;
 type JobWaits = Arc<Mutex<HashMap<CallId, (KeeperJobWait, Option<DaemonChanges>)>>>;
 
-pub struct KeeperWaitRegistration(JobWaits, CallId);
+pub struct KeeperWaitRegistration(JobRegistry, CallId);
 impl Drop for KeeperWaitRegistration {
-    fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); }
+    fn drop(&mut self) {
+        let removed = self.0.keeper_waits.lock().unwrap().remove(&self.1);
+        // A completion notice may have been deferred while this wait was active.
+        if removed.is_some() { self.0.wake_notifications(); }
+    }
 }
 
 /// 线程安全的后台作业注册表，支持取消、列表查询与 job.changed 持久化事件。
@@ -374,7 +378,7 @@ impl JobRegistry {
     }
     pub fn track_keeper_wait(&self, call: &CallId, wait: KeeperJobWait, changes: &DaemonChanges) -> KeeperWaitRegistration {
         self.keeper_waits.lock().unwrap().insert(call.clone(), (wait, Some(changes.clone())));
-        KeeperWaitRegistration(self.keeper_waits.clone(), call.clone())
+        KeeperWaitRegistration(self.clone(), call.clone())
     }
     pub fn hot_keeper_wait(&self, call: &CallId) -> Option<KeeperJobWait> {
         let waits = self.keeper_waits.lock().unwrap();
@@ -391,8 +395,17 @@ impl JobRegistry {
     pub fn restore_keeper_wait(&self, call: &CallId, wait: KeeperJobWait) {
         self.keeper_waits.lock().unwrap().insert(call.clone(), (wait, None));
     }
-    pub fn take_restored_keeper_wait(&self, call: &CallId) -> Option<KeeperJobWait> {
-        self.keeper_waits.lock().unwrap().remove(call).map(|(wait, _)| wait)
+    pub fn claim_restored_keeper_wait(&self, call: &CallId) -> Option<(KeeperJobWait, KeeperWaitRegistration)> {
+        let waits = self.keeper_waits.lock().unwrap();
+        let (wait, changes) = waits.get(call)?;
+        changes.is_none().then(|| (wait.clone(), KeeperWaitRegistration(self.clone(), call.clone())))
+    }
+
+    /// Read the notification queue while a wait cannot disappear between reading
+    /// its durable receipt and deciding whether the owner should be woken.
+    pub fn with_keeper_wait_jobs<R>(&self, f: impl FnOnce(&dyn Fn(&str) -> bool) -> R) -> R {
+        let waits = self.keeper_waits.lock().unwrap();
+        f(&|id| waits.values().any(|(wait, _)| wait.job_id == id))
     }
 
     /// 注入会话空闲唤醒通知器 / Attach a session wake notifier signaled when background jobs finish.

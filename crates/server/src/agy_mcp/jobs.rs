@@ -105,13 +105,17 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
 /// The model now knows how this job ended, so its finished-job notice must not cut the running turn short.
 /// A job that changed files still gets its notice once the session is idle, where the turn checkpoints the changes.
 fn result_was_read(store: Option<&harness_store::Store>, sid: &str, id: &JobId) {
+    mark_result_read(store, sid, &format!("notif-job-{id}"), "job.bridge");
+}
+
+fn mark_result_read(store: Option<&harness_store::Store>, sid: &str, notice: &str, kind: &'static str) {
     let Some(store) = store else { return; };
-    let (sid, notice) = (sid.to_owned(), format!("notif-job-{id}"));
+    let (sid, notice) = (sid.to_owned(), notice.to_owned());
     if let Err(error) = store.write_with(move |tx, _| {
         tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.result_read',json('true'))
-            WHERE id=?1 AND session_id=?2 AND kind='job.bridge' AND delivered_at IS NULL", (&notice, &sid))?;
+            WHERE id=?1 AND session_id=?2 AND kind=?3 AND delivered_at IS NULL", (&notice, &sid, kind))?;
         Ok(())
-    }) { eprintln!("could not mark the notice of read job {id}: {error}"); }
+    }) { eprintln!("could not mark the notice of a read {kind} result: {error}"); }
 }
 
 pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value, cancel: CancellationToken) -> ToolExecResult {
