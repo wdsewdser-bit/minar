@@ -50,13 +50,13 @@ impl JobRegistry {
 
     pub(crate) fn keeper_for_bash(&self, id: &JobId) -> Option<&Arc<dyn KeeperProcesses>> {
         let host = self.keeper_processes.get()?;
-        // Strict foreground commands never get a managed ID. A promotable invocation
-        // must start with the keeper, even if it finishes before the foreground budget.
+        // Only the caller can select keeper ownership, before the process starts.
+        // Automatic promotion and steer do not change the local fast path.
         self.jobs
             .lock()
             .unwrap()
             .get(id.as_str())
-            .filter(|e| e.record.kind == JobKind::Exec && e.origin_run.is_some())?;
+            .filter(|e| e.record.kind == JobKind::Exec && e.explicit_background)?;
         Some(host)
     }
 
@@ -123,6 +123,7 @@ impl JobRegistry {
                 record: saved.record,
                 cancel: cancel.clone(),
                 background: true,
+                explicit_background: true,
                 result: None,
                 result_ref: None,
                 origin_run: Some(saved.origin_run),
@@ -137,5 +138,58 @@ impl JobRegistry {
             slot,
             cancel,
         }
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use harness_process::keeper::{OutputChunk, OutputStream, ProcessStatus, SpawnProcess};
+    use std::io;
+
+    struct Keeper;
+    impl KeeperProcesses for Keeper {
+        fn spawn(&self, _: SpawnProcess) -> io::Result<ProcessStatus> {
+            unreachable!()
+        }
+        fn status(&self, _: &str) -> io::Result<ProcessStatus> {
+            unreachable!()
+        }
+        fn read(&self, _: &str, _: OutputStream, _: u64) -> io::Result<OutputChunk> {
+            unreachable!()
+        }
+        fn stop(&self, _: &str) -> io::Result<ProcessStatus> {
+            unreachable!()
+        }
+        fn forget(&self, _: &str) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn keeper_bash_selects_explicit_background_only() {
+        let jobs = JobRegistry::new(None);
+        let id = jobs.register_bridge_job(JobKind::Exec, "test".into(), CancelToken::new(), "run");
+        let local = jobs.register_foreground_job(JobKind::Exec, "test", CancelToken::new());
+        jobs.set_keeper_processes(Arc::new(Keeper));
+        assert!(jobs.keeper_for_bash(&id).is_none());
+        jobs.jobs
+            .lock()
+            .unwrap()
+            .get_mut(id.as_str())
+            .unwrap()
+            .background = true;
+        assert!(
+            jobs.keeper_for_bash(&id).is_none(),
+            "automatic promotion never changes ownership"
+        );
+        jobs.jobs
+            .lock()
+            .unwrap()
+            .get_mut(id.as_str())
+            .unwrap()
+            .explicit_background = true;
+        assert!(jobs.keeper_for_bash(&id).is_some());
+        assert!(jobs.keeper_for_bash(&local).is_none());
     }
 }

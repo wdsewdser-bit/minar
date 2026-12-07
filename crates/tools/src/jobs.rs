@@ -307,6 +307,7 @@ struct JobEntry {
     record: JobRecord,
     cancel: CancelToken,
     background: bool,
+    explicit_background: bool,
     result: Option<String>,
     result_ref: Option<BlobRef>,
     origin_run: Option<String>,
@@ -482,6 +483,7 @@ impl JobRegistry {
                     record: record.clone(),
                     cancel,
                     background,
+                    explicit_background: false,
                     result: None,
                     result_ref: None,
                     origin_run: origin_run.map(str::to_owned),
@@ -584,6 +586,7 @@ impl JobRegistry {
         if let Some(execution) = execution.as_mut() { execution.steered = true; }
         drop(execution);
         entry.background = true;
+        entry.explicit_background = reason == "explicit";
         let snapshot = entry.record.clone();
         let run = run.clone();
         let call = entry.call_id.clone();
