@@ -719,8 +719,13 @@ impl RuntimeService {
         Ok(())
     }
 
+    fn tracks_hot_user_turns(&self) -> bool {
+        self.registry.agy_mcp().hot_native_deployer().is_some()
+            || self.registry.claude_bridge().is_some_and(|b| b.supports_hot_attach())
+    }
+
     fn track_user_epilogue(&self, sid: &str, user: &Arc<UserEpilogue>) {
-        if self.registry.claude_bridge().is_some_and(|b| b.supports_hot_attach()) {
+        if self.tracks_hot_user_turns() {
             self.hot_user_turns.lock().expect("hot supervisors")
                 .insert((sid.to_owned(), user.input_id.clone()), Arc::clone(user));
         }
@@ -770,7 +775,7 @@ impl RuntimeService {
         user: Arc<UserEpilogue>, pending: PendingSubmission,
         reply_rx: tokio::sync::oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>,
     ) {
-        let guard = self.registry.claude_bridge().is_some_and(|b| b.supports_hot_attach())
+        let guard = self.tracks_hot_user_turns()
             .then(|| UserSupervisorGuard(self, (sid.clone(), user.input_id.clone())));
         let (dispatcher, store, registry) = (self.dispatcher.clone(), self.store.clone(), self.registry.clone());
         let inp_id = user.input_id.clone();

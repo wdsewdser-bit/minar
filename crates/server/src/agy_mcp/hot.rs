@@ -47,7 +47,7 @@ pub(super) async fn admit_request(
     next.run(request).await
 }
 
-pub(super) type Deployer =
+pub(crate) type Deployer =
     Arc<dyn Fn(String, PathBuf) -> BoxFuture<Result<Value, String>> + Send + Sync>;
 
 pub(super) fn deploy_tool_definition() -> Value {
@@ -84,7 +84,7 @@ pub(super) fn deployer_for(
         .flatten()
 }
 
-pub(super) async fn enqueue_deploy(deploy: Deployer, sid: &str, args: &Value) -> ToolExecResult {
+pub(crate) async fn enqueue_deploy(deploy: Deployer, sid: &str, args: &Value) -> ToolExecResult {
     let Some(release) = args["release_dir"]
         .as_str()
         .map(PathBuf::from)
@@ -132,6 +132,11 @@ impl AgyMcpServer {
         deploy: impl Fn(String, PathBuf) -> BoxFuture<Result<Value, String>> + Send + Sync + 'static,
     ) {
         *self.inner.hot_deployer.lock().expect("hot deployer") = Some(Arc::new(deploy));
+    }
+
+    /// Only the explicitly managed brain installs this callback.
+    pub(crate) fn hot_native_deployer(&self) -> Option<Deployer> {
+        self.inner.hot_deployer.lock().expect("hot deployer").clone()
     }
 
     pub(crate) fn hot_port(&self) -> Option<u16> {

@@ -565,6 +565,7 @@ impl ProviderRegistry {
                         last_step_id: String::new(),
                         step_has_emitted: false,
                         run_started_emitted: false,
+                        hot_persist_failed: false,
                         rev: 0,
                         text: String::new(),
                         reasoning: String::new(),

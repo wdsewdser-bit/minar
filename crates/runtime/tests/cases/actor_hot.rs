@@ -230,3 +230,174 @@ async fn hot_actor_pending_once_applies_only_to_the_real_next_step() {
     assert_eq!(runner.executed_calls().len(), 1);
     fresh.shutdown().await.unwrap();
 }
+
+/// Synthetic host binds one provider kind to this actor; no credentials, network or clock races.
+struct NativeBackend(FakeBackend);
+impl harness_runtime::RuntimeBackend for NativeBackend {
+    fn capabilities(&self) -> RequestCapabilities {
+        self.0.capabilities()
+    }
+    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
+        "chatgpt".into()
+    }
+    fn run_step(
+        &self,
+        r: harness_types::PreparedRequest,
+        c: CancellationToken,
+    ) -> harness_runtime::actor::BoxFuture<Result<ModelStream, ProviderError>> {
+        self.0.run_step(r, c)
+    }
+}
+struct ManagedTools(FakeToolRunner);
+impl harness_runtime::ToolRunner for ManagedTools {
+    fn hot_deploy_tool_schema(&self) -> Option<serde_json::Value> {
+        Some(json!({"name":"deploy_hot","input_schema":{"type":"object"}}))
+    }
+    fn execute(
+        &self,
+        call: CallId,
+        name: String,
+        input: serde_json::Value,
+        cancel: CancellationToken,
+    ) -> harness_runtime::actor::BoxFuture<ToolExecResult> {
+        self.0.execute(call, name, input, cancel)
+    }
+}
+fn native_actor(backend: Arc<NativeBackend>, tools: Arc<ManagedTools>) -> SessionActorHandle {
+    SessionActorHandle::spawn(
+        SessionActorConfig::new(
+            SessionId("sess-test".into()),
+            HarnessFeatures::default(),
+            test_router_config(Tier::High),
+        ),
+        backend,
+        tools,
+    )
+    .unwrap()
+}
+
+// A controllable transport holds the first request open. No synthetic "checkpoint"
+// event can be fed to the stream: the real actor must get past the tool's return.
+async fn native_at_batch() -> (
+    SessionActorHandle,
+    Arc<NativeBackend>,
+    Arc<ManagedTools>,
+    tokio::sync::oneshot::Receiver<Result<harness_runtime::TurnOutcome, RuntimeError>>,
+) {
+    let backend = Arc::new(NativeBackend(FakeBackend::default()));
+    let tools = Arc::new(ManagedTools(FakeToolRunner::new()));
+    let stream_open = Arc::new(Notify::new());
+    let allow_finish = Arc::new(Notify::new());
+    backend.0.push_script(
+        FakeStepScript::tool_calls(vec![(
+            CallId("one-write".into()),
+            "write".into(),
+            json!({"path":"synthetic.txt"}),
+        )])
+        .with_barriers(stream_open.clone(), allow_finish.clone()),
+    );
+    let actor = native_actor(backend.clone(), tools.clone());
+    let open = stream_open.notified();
+    tokio::pin!(open);
+    open.as_mut().enable();
+    let caller = actor
+        .submit_turn_channel(TurnRequest::new("synthetic user"))
+        .await
+        .unwrap();
+    open.await;
+    assert!(!actor.hot_native_parked(7).await.unwrap());
+    let run = actor.hot_arm_native(7).await.unwrap().unwrap();
+    assert!(
+        matches!(actor.hot_snapshot(7).await, Err(RuntimeError::SessionBusy)),
+        "live native request is not transferable"
+    );
+    allow_finish.notify_one();
+    let saved = checkpoint(&actor, 7).await;
+    assert!(actor.hot_native_parked(7).await.unwrap());
+    assert!(saved.is_native_boundary());
+    assert_eq!(saved.run_id(), &run);
+    assert_eq!(saved.step_id(), &backend.0.recorded_requests()[0].step_id);
+    assert_eq!(tools.0.executed_calls().len(), 1);
+    assert_eq!(backend.0.recorded_requests().len(), 1);
+    (actor, backend, tools, caller)
+}
+
+#[tokio::test]
+async fn hot_native_boundary_same_turn_after_go_keeps_next_once_and_never_replays_write() {
+    let (old, old_backend, tools, _) = native_at_batch().await;
+    old.set_effort(ModelSelector {
+        tier: Some(Tier::XHigh),
+        explicit_model: None,
+        thinking: None,
+        duration: OverrideDuration::Once,
+    })
+    .await
+    .unwrap();
+    let wire = serde_json::to_vec(&checkpoint(&old, 7).await).unwrap();
+    old.hot_detach(7).await.unwrap();
+    old.shutdown().await.unwrap();
+    let new = Arc::new(NativeBackend(FakeBackend::default()));
+    new.0
+        .push_script(FakeStepScript::text("verified on replacement"));
+    let fresh = native_actor(new.clone(), tools.clone());
+    let saved: ActorHandoff = serde_json::from_slice(&wire).unwrap();
+    let id = saved.run_id().clone();
+    let control = saved.new_input_control();
+    let result = fresh
+        .hot_attach_native(7, saved, CancellationToken::new(), control)
+        .await
+        .unwrap();
+    assert!(fresh.hot_native_parked(7).await.unwrap());
+    assert!(
+        new.0.recorded_requests().is_empty(),
+        "standby attaches without sending"
+    );
+    fresh
+        .hot_release_with_verdict(7, Some("GO test-release".into()))
+        .await
+        .unwrap();
+    let outcome = result.await.unwrap().unwrap();
+    assert_eq!(outcome.run_id, id);
+    assert_eq!(outcome.steps_executed, 2);
+    assert_eq!(outcome.assistant_text, "verified on replacement");
+    assert_eq!(outcome.post_turn_target.tier, Tier::High);
+    let requests = new.0.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].run_id, id);
+    assert_eq!(requests[0].tier, Tier::XHigh);
+    assert_eq!(requests[0].step_id.0, format!("{}-step-2", id.0));
+    assert_eq!(
+        requests[0].tools_schema,
+        old_backend.0.recorded_requests()[0].tools_schema
+    );
+    let msgs = serde_json::to_string(&requests[0].messages).unwrap();
+    assert!(msgs.contains("one-write") && msgs.contains("synthetic user"));
+    assert_eq!(msgs.matches("GO test-release").count(), 1);
+    assert_eq!(tools.0.executed_calls().len(), 1);
+    fresh.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_native_boundary_abort_releases_original_once_without_reexecuting_tool() {
+    let (actor, backend, tools, caller) = native_at_batch().await;
+    backend.0.push_script(FakeStepScript::text("original"));
+    actor
+        .hot_release_with_verdict(7, Some("not switched".into()))
+        .await
+        .unwrap();
+    let outcome = caller.await.unwrap().unwrap();
+    assert_eq!(outcome.assistant_text, "original");
+    assert_eq!(outcome.steps_executed, 2);
+    let requests = backend.0.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].run_id, requests[1].run_id);
+    assert_eq!(
+        serde_json::to_string(&requests[1].messages)
+            .unwrap()
+            .matches("not switched")
+            .count(),
+        1
+    );
+    assert_eq!(tools.0.executed_calls().len(), 1);
+    actor.shutdown().await.unwrap();
+}

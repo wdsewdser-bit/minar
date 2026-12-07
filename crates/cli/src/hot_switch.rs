@@ -72,6 +72,11 @@ pub(crate) trait Participants: Send {
     fn serving_after_go(&mut self) -> impl Future<Output = Phase> + Send {
         async { Ok(()) }
     }
+    /// Release restored native actors only after the new listener is published.
+    fn release_native_after_go(&mut self, _reason: Option<&str>)
+        -> impl Future<Output = Phase> + Send {
+        async { Ok(()) }
+    }
     fn terminate_bridges(&mut self) -> impl Future<Output = ()> + Send;
 }
 
@@ -127,7 +132,10 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
     // Transfer of authority is the successful send of GO, not a reply from a running brain.
     let failed = match attach_and_go(p, Candidate, &manifest, "new ready").await {
         Ok(()) => {
-            return match until(30, "serving after GO", p.serving_after_go()).await {
+            return match until(30, "serving after GO", async {
+                p.serving_after_go().await?;
+                p.release_native_after_go(None).await
+            }).await {
                 Ok(()) => Switched,
                 Err(reason) => RecoveryFailed { reason },
             }
@@ -141,7 +149,10 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
         };
     }
     match attach_and_go(p, Previous, &manifest, "old ready").await {
-        Ok(()) => match until(30, "previous serving after GO", p.serving_after_go()).await {
+        Ok(()) => match until(30, "previous serving after GO", async {
+            p.serving_after_go().await?;
+            p.release_native_after_go(Some(&failed)).await
+        }).await {
             Ok(()) => NotSwitched { reason: failed },
             Err(reason) => RecoveryFailed { reason },
         },

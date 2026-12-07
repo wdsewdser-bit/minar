@@ -112,7 +112,9 @@ impl LiveBridgeStream {
         let job = self.pending_event.as_mut().expect("pending stream event");
         let event = std::task::ready!(Pin::new(job).poll(cx));
         self.pending_event = None;
-        Poll::Ready(Some(event.map(|(e, committed)| { self.hot_durable &= committed; e }).map_err(|error| ProviderError::Transport {
+        Poll::Ready(Some(event.map(|(e, committed)| { self.hot_durable &= committed;
+            if !committed { self.live_state.lock().expect("live state").hot_persist_failed = true; }
+            e }).map_err(|error| ProviderError::Transport {
             message: format!("live persistence task failed: {error}"),
             retryable: false,
         })))

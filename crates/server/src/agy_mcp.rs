@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 pub(crate) mod jobs;
-mod hot;
+pub(crate) mod hot;
 pub(crate) use hot::HotMcpSession;
 pub(crate) mod team;
 use harness_providers::tool_activity::ToolActivity;

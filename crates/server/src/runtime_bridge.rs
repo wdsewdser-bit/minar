@@ -154,6 +154,8 @@ struct TurnLiveState {
     last_step_id: String,
     step_has_emitted: bool,
     run_started_emitted: bool,
+    #[serde(default)]
+    hot_persist_failed: bool,
     rev: u64,
     text: String,
     reasoning: String,
@@ -430,6 +432,7 @@ pub struct RuntimeService {
     startup_warnings: Vec<String>,
     hot_drain: Arc<AtomicBool>,
     hot_user_turns: Arc<Mutex<HashMap<(String,String), Arc<turns::UserEpilogue>>>>,
+    hot_native_prepared: Arc<Mutex<Option<(u64, Vec<hot::NativePrepared>)>>>,
     hot_prepared: Arc<Mutex<Option<(u64, Vec<hot::Prepared>)>>>,
     hot_detached_tools: Arc<Mutex<Option<KeeperToolHandoff>>>,
     hot_deployer: Arc<Mutex<Option<(u64, String)>>>,
@@ -525,6 +528,7 @@ impl RuntimeService {
             hot_deployer: Default::default(),
             hot_detached_tools: Default::default(),
             hot_user_turns: Default::default(),
+            hot_native_prepared: Default::default(),
             hot_prepared: Default::default(),
             usage_projections: Default::default(),
         };
