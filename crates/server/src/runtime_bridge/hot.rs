@@ -55,6 +55,8 @@ struct Manifest {
     turns: Vec<Parked>,
     native_turns: Vec<NativeParked>,
     keeper_tools: Option<KeeperToolHandoff>,
+    #[serde(default)]
+    always_rules: BTreeSet<(String, String)>,
 }
 fn decode(bytes: &[u8]) -> Hot<Manifest> {
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| "invalid hot manifest")?;
@@ -368,6 +370,7 @@ impl RuntimeService {
                 turns,
                 native_turns,
                 keeper_tools,
+                always_rules: self.permissions.hot_always_rules(),
             })
             .map_err(serr)
         };
@@ -420,6 +423,7 @@ impl RuntimeService {
     pub async fn hot_bind_manifest(&self, bytes: &[u8]) -> Hot<()> {
         self.hot_drain.store(true, Ordering::Release);
         let manifest = decode(bytes)?;
+        self.permissions.restore_hot_always_rules(manifest.always_rules);
         if let Some(tools) = &manifest.keeper_tools {
             self.prepare_keeper_tools_before_go(tools)?;
         }

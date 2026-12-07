@@ -4029,3 +4029,68 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
         .filter(|event| event["call_id"] == "write-once" && event["state"] == "completed").count(), 1);
 
 }
+
+/// No keeper socket or real model: run the same fence/bind/GO calls as the keeper.
+#[harness_fixture_test::test]
+async fn hot_handoff_preserves_only_session_always_approval() {
+    let f = Fixture::new();
+    let old = &f.service;
+    let sid = f.create();
+    let other = old.session_create(
+        &f.admin, command("always-other-session", json!({"workspace_id":"isolated"})),
+    ).unwrap()["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(sid, other);
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let (permission, accepted, _) = old.permissions
+        .request_permission(&sid, "original", "bash", json!(["echo HOT_ALWAYS_OK"]))
+        .unwrap();
+    old.permission_reply(&f.admin, command("grant-always", json!({
+        "permission_id": permission, "decision": "always"
+    }))).unwrap();
+    assert_eq!(accepted.await.unwrap(), PermissionDecisionKind::Always);
+
+    let manifest = old.hot_fence_manifest(77, &crate::HotWriteGate::default()).await.unwrap();
+    let mut legacy: Value = serde_json::from_slice(&manifest).unwrap();
+    legacy.as_object_mut().unwrap().remove("always_rules").unwrap();
+    RuntimeService::hot_validate_manifest(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+    old.hot_commit_detach(77, &manifest).await.unwrap();
+
+    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let next = Arc::new(RuntimeService::assemble_pre_resume(
+        old.store.clone(), dispatcher, registry, old.default_bindings.lock().unwrap().clone(),
+    ));
+    f.restarts.lock().unwrap().push(next.clone());
+    next.hot_bind_manifest(&manifest).await.unwrap();
+    next.hot_attach_after_go(&manifest).await.unwrap();
+
+    let runner = |service: &RuntimeService, session: &str, policy: &str| SessionToolRunner::new(
+        session.into(), "isolated".into(), service.resolve_workspace_path("isolated").unwrap(),
+        service.store.clone(), Arc::new(Mutex::new(HarnessFeatures::vanilla_classic())),
+        Arc::new(Mutex::new(policy.into())), service.dispatcher.clone(), service.permissions.clone(),
+    );
+    let bash = json!({"cmd":"echo HOT_ALWAYS_OK","rationale":"Run the approved local fixture command."});
+    let result = tokio::time::timeout(Duration::from_secs(10), runner(&next, &sid, "default").execute(
+        CallId::new("after-hot"), "bash".into(), bash.clone(), CancellationToken::new(),
+    )).await.expect("hot adopter asked again instead of running the approved command");
+    assert!(!result.is_error && result.output.contains("HOT_ALWAYS_OK"), "{}", result.output);
+    assert_eq!(f.events(&sid, "permission.requested").len(), 1);
+
+    let result = runner(&next, &other, "deny_unapproved").execute(
+        CallId::new("other-session"), "bash".into(), bash.clone(), CancellationToken::new(),
+    ).await;
+    assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
+    let result = runner(&next, &sid, "deny_unapproved").execute(
+        CallId::new("other-action"), "write".into(),
+        json!({"path":"blocked.txt","content":"no","rationale":"Exercise the action scope of approval."}),
+        CancellationToken::new(),
+    ).await;
+    assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
+
+    let cold = f.restart();
+    let result = runner(&cold, &sid, "deny_unapproved").execute(
+        CallId::new("after-cold"), "bash".into(), bash, CancellationToken::new(),
+    ).await;
+    assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
+}
