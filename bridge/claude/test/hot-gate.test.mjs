@@ -115,3 +115,41 @@ test('the fence drains a late window.observe and defers the next buffered observ
     assert.deepEqual(observed,['first','late']);
   } finally { armed.resolve(); firstReply.resolve(); yieldSecond.resolve(); await session.stop(); }
 });
+
+test('waiting batch parks only after message_stop and exact SDK wait ID coverage', {timeout:3000}, async () => {
+  const armed=Promise.withResolvers(), tools=Promise.withResolvers(), stop=Promise.withResolvers(),
+    stopped=Promise.withResolvers(), release=Promise.withResolvers();
+  const params={deploy_id:7, turn_id:'fixture-run'};
+  const events=[];
+  const session=new ClaudeBridgeSession({channel:'sdk',selfCheckFn:async()=>({preferred_transport:'sdk'}),
+    emitEvent:e=>events.push(e), sdkQuery:()=> (async function*(){
+      yield {type:'system',subtype:'init',session_id:'fixture-native'};
+      await armed.promise;
+      yield {type:'stream_event', event:{type:'message_start',message:{id:'fixture-msg'}}};
+      yield {type:'assistant',message:{id:'fixture-msg',content:[
+        {type:'tool_use',id:'left',name:'mcp__harness__write'},
+        {type:'tool_use',id:'right',name:'mcp__harness__edit'}]}};
+      tools.resolve();
+      await stop.promise;
+      yield {type:'stream_event', event:{type:'message_stop'}};
+      stopped.resolve();
+      await release.promise;
+      yield {type:'result',subtype:'success',session_id:'fixture-native',is_error:false};
+    })()});
+  try {
+    await session.initialize();
+    const turn=await session.sendTurn({turn_id:'fixture-run',prompt:'Fixture',poll_quota:false});
+    assert.ok(session.hotArm(params).armed);
+    armed.resolve(); await tools.promise;
+    const park=ids=>session.hotParkWait({...params,tool_use_ids:ids}).parked;
+    assert.equal(park(['left','right']),false,'model stream still open');
+    stop.resolve(); await stopped.promise;
+    assert.equal(park(['left']),false,'another tool is not attached');
+    assert.equal(park(['left','wrong']),false,'count is not identity');
+    assert.equal(park(['right','left']),true);
+    assert.equal(events.filter(e=>e.event==='hot_parked').length,1);
+    await session.hotFreeze(params);
+    session.hotRelease(params); release.resolve();
+    await turn.completion;
+  } finally {armed.resolve();stop.resolve();release.resolve();await session.stop();}
+});

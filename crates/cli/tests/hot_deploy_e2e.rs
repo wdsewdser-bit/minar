@@ -154,7 +154,7 @@ async fn fixture_report(report: &Path, expected_requests: u64, gate: &str) -> Va
             if let Ok(raw) = fs::read(report) {
                 if let Ok(wire) = serde_json::from_slice::<Value>(&raw) {
                     assert!(wire["error"].is_null(), "fixture provider error: {wire}");
-                    if wire["requests"] == expected_requests && wire["gate"] == gate {
+                    if wire["requests"].as_u64().is_some_and(|n| n >= expected_requests) && wire["gate"] == gate {
                         return wire;
                     }
                 }
@@ -211,16 +211,76 @@ async fn chromium_pid(profile: &Path) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, bridge npm ci, a local IPC endpoint and Chrome/Edge; no real upstream calls"]
 async fn hot_deploy_transfers_claude_daemon_and_chromium_together() {
-    run_hot_deploy(true).await;
+    run_hot_deploy(FixtureMode::KeeperProcesses).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, bridge npm ci, and a local IPC endpoint; no real upstream calls"]
 async fn hot_deploy_retains_a_busy_claude_run_across_two_brain_processes() {
-    run_hot_deploy(false).await;
+    run_hot_deploy(FixtureMode::Batch).await;
 }
 
-async fn run_hot_deploy(with_processes: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_approval_resolves_on_new_brain_without_repeating_write() {
+    run_hot_deploy(FixtureMode::Approval).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_keeper_daemon_wait_reattaches_to_the_same_launch() {
+    run_hot_deploy(FixtureMode::KeeperWait).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_foreground_dispatch_preserves_private_child_and_parent_reply() {
+    run_hot_deploy(FixtureMode::Child).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_background_child_finishes_original_job_and_notifies_idle_owner_once() {
+    run_hot_deploy(FixtureMode::BackgroundChild).await;
+}
+
+async fn external_hot(new: &Path, endpoint: &str) {
+    let output = Command::new(HARNESS).args(["deploy", "--hot"]).arg(new)
+        .args(["--keeper-ipc", endpoint]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let queued: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(queued["status"], "queued", "{queued}");
+    let id = queued["deploy_id"].as_u64().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(230);
+    loop {
+        let output = Command::new(HARNESS).args(["keeper", "status", endpoint, &id]).output().unwrap();
+        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        match status["status"]["status"].as_str() {
+            Some("switched") => return,
+            Some("queued") => {}
+            _ => panic!("handoff did not transfer the wait: {status}"),
+        }
+        assert!(Instant::now() < deadline, "still waiting for handoff: {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FixtureMode {
+    Batch,
+    KeeperProcesses,
+    Approval,
+    KeeperWait,
+    Child,
+    BackgroundChild,
+}
+
+async fn run_hot_deploy(mode: FixtureMode) {
+    let with_processes = mode == FixtureMode::KeeperProcesses;
+    let with_approval = mode == FixtureMode::Approval;
+    let with_child = matches!(mode, FixtureMode::Child | FixtureMode::BackgroundChild);
+    let background = mode == FixtureMode::BackgroundChild;
+    let with_keeper_wait = mode == FixtureMode::KeeperWait;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -249,7 +309,7 @@ async fn run_hot_deploy(with_processes: bool) {
     fs::create_dir_all(&work).unwrap();
     fs::write(work.join("fixture.txt"), "after-go fixture").unwrap();
 
-    if with_processes {
+    if with_processes || with_keeper_wait {
         fs::write(
             work.join("synthetic-hot-dev-server.cjs"),
             include_str!("fixtures/hot-dev-server.cjs"),
@@ -267,6 +327,15 @@ async fn run_hot_deploy(with_processes: bool) {
         for gate in [&before_gate, &after_gate] {
             upstream_cmd.arg(harness_process::path_for_node(gate).as_os_str());
         }
+    }
+    if with_child {
+        upstream_cmd.arg(if background { "--background-child" } else { "--child" }).arg(harness_process::path_for_node(&after_gate).as_os_str());
+    }
+    if with_approval {
+        upstream_cmd.arg("--approval");
+    }
+    if with_keeper_wait {
+        upstream_cmd.arg("--keeper-wait");
     }
     let mut upstream = ChildGuard(upstream_cmd.stdout(Stdio::piped()).spawn().unwrap());
     let mut origin = String::new();
@@ -415,7 +484,7 @@ async fn run_hot_deploy(with_processes: bool) {
         .next()
         .unwrap();
     let mut ws = connect(port, &http, cookie, "hot-deploy-synthetic-old").await;
-    let policy_id = if with_processes {
+    let policy_id = if with_processes || with_keeper_wait || with_child {
         "auto_approve"
     } else {
         "default"
@@ -425,6 +494,21 @@ async fn run_hot_deploy(with_processes: bool) {
             "features_override":{"tool_surface_mode":"classic_tools","enable_browser":with_processes,"enable_rationale":false},
             "command":cmd("hot-new-session")})).await;
     let sid = session["session_id"].as_str().unwrap();
+    // Separate observer: the generic RPC helper may consume notifications while
+    // reading the turn.send reply on the command socket.
+    let watch = if with_approval {
+        let mut watch = connect(port, &http, cookie, "hot-deploy-permission-watcher").await;
+        rpc(
+            &mut watch,
+            "sub",
+            "event.subscribe",
+            json!({"session_ids":[sid],"include_global":false,"mode":"baseline"}),
+        )
+        .await;
+        Some(watch)
+    } else {
+        None
+    };
     rpc(
         &mut ws,
         "send",
@@ -434,6 +518,43 @@ async fn run_hot_deploy(with_processes: bool) {
         "delivery":"queue","skip_prefetch":true,"command":cmd("hot-test-turn")}),
     )
     .await;
+
+    let permission_id = if let Some(mut watch) = watch {
+        let id = tokio::time::timeout(Duration::from_secs(50), async {
+            loop {
+                if let Message::Text(raw) = watch.next().await.unwrap().unwrap() {
+                    let msg: Value = serde_json::from_str(&raw).unwrap();
+                    if msg["method"] == "event" && msg["params"]["type"] == "permission.requested" {
+                        break msg["params"]["data"]["permission_id"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("old brain never asked for write approval");
+        drop(watch);
+        external_hot(&new, &endpoint).await;
+        assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
+        assert!(
+            !work.join("approval-witness.txt").exists(),
+            "write ran without approval"
+        );
+        ws = connect(port, &http, cookie, "hot-deploy-approval-new").await;
+        let approved = rpc(
+            &mut ws,
+            "approve",
+            "permission.reply",
+            json!({"permission_id":id,"decision":"once","command":cmd("permit-one-write")}),
+        )
+        .await;
+        assert_eq!(approved["status"], "applied", "{approved}");
+        Some(id)
+    } else {
+        None
+    };
 
     if with_processes {
         let before = fixture_report(&report, 3, "before_deploy").await;
@@ -505,7 +626,46 @@ async fn run_hot_deploy(with_processes: bool) {
         fs::rename(&gate_tmp, &after_gate).unwrap();
     }
 
-    let request_count = if with_processes { 7 } else { 3 };
+    if with_keeper_wait {
+        let waiting = fixture_report(&report, 2, "keeper_wait_tool").await;
+        assert!(waiting["keeper_job_id"].as_str().is_some());
+        let port = fs::read_to_string(work.join("hot-dev-port.txt")).unwrap();
+        let server = format!("http://127.0.0.1:{}", port.trim());
+        let pid = async || {
+            client.get(format!("{server}/pid")).send().await.unwrap()
+                .error_for_status().unwrap().text().await.unwrap()
+        };
+        let expected_pid = pid().await;
+        external_hot(&new, &endpoint).await;
+        assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
+        assert_eq!(pid().await, expected_pid, "the keeper daemon was restarted");
+        assert_eq!(client.post(format!("{server}/finish")).send().await.unwrap()
+            .error_for_status().unwrap().text().await.unwrap(), "finishing original daemon");
+    }
+
+    if with_child {
+        fixture_report(&report, 2, "child_live").await;
+        if background {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let view = rpc(&mut ws, "idle-parent", "session.get", json!({"session_id":sid,"include":"timeline"})).await;
+                    if view["summary"]["state"] == "idle" && view["messages"].to_string().contains("waiting for synthetic background child") { break; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("owner did not go idle before the background child was transferred");
+        }
+        external_hot(&new, &endpoint).await;
+        assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
+        fs::write(&after_gate, "new brain serving").unwrap();
+    }
+
+    let request_count = if with_approval {
+        2
+    } else if with_processes {
+        7
+    } else {
+        3
+    };
     let deadline = Instant::now() + Duration::from_secs(145);
     let (wire, serving) = loop {
         if let Ok(raw) = fs::read(&report) {
@@ -514,7 +674,8 @@ async fn run_hot_deploy(with_processes: bool) {
                     wire["error"].is_null(),
                     "provider script encountered an unexpected request: {wire}"
                 );
-                if wire["requests"] == request_count {
+                if (with_child && wire["child_pair_finished"] == true)
+                    || (!with_child && wire["requests"] == request_count) {
                     let serving = keeper_status(&endpoint);
                     if serving["brain_commit"] == NEW {
                         break (wire, serving);
@@ -524,7 +685,7 @@ async fn run_hot_deploy(with_processes: bool) {
         }
         assert!(
             Instant::now() < deadline,
-            "three SDK requests under a single turn not reached: {:?}, keeper={}",
+            "expected SDK requests under a single turn not reached: {:?}, keeper={}",
             fs::read_to_string(&report).ok(),
             keeper_status(&endpoint)
         );
@@ -542,7 +703,24 @@ async fn run_hot_deploy(with_processes: bool) {
             fs::canonicalize(expected).unwrap()
         );
     }
-    let expected_tools = if with_processes {
+    if with_child {
+        assert_eq!(wire["child_read_after_go"], true, "{wire}");
+        let tools = wire["tools"].as_array().unwrap();
+        assert_eq!(tools.iter().filter(|t| **t == "mcp__harness__subagent").count(), 1, "{wire}");
+    }
+    let expected_tools = if with_child {
+        None // arbitrary number of real batch boundaries before the keeper reports switched
+    } else if with_approval {
+        assert_eq!(wire["one_approved_result"], true, "{wire}");
+        assert_eq!(
+            fs::read_to_string(work.join("approval-witness.txt")).unwrap(),
+            "approved after GO"
+        );
+        Some(json!(["mcp__harness__write", null]))
+    } else if with_keeper_wait {
+        assert_eq!(wire["one_keeper_wait_result"], true, "{wire}");
+        Some(json!(["mcp__harness__run_code", "mcp__harness__job", null]))
+    } else if with_processes {
         for flag in [
             "same_tab",
             "same_daemon_pid",
@@ -552,7 +730,7 @@ async fn run_hot_deploy(with_processes: bool) {
         ] {
             assert_eq!(wire[flag], true, "{wire}");
         }
-        json!([
+        Some(json!([
             "mcp__harness__run_code",
             "mcp__harness__browser",
             "mcp__harness__deploy_hot",
@@ -560,20 +738,23 @@ async fn run_hot_deploy(with_processes: bool) {
             "mcp__harness__browser",
             "mcp__harness__run_code",
             null
-        ])
+        ]))
     } else {
-        json!(["mcp__harness__deploy_hot", "mcp__harness__read", null])
+        Some(json!(["mcp__harness__deploy_hot", "mcp__harness__read", null]))
     };
-    assert_eq!(wire["tools"], expected_tools);
-    for flag in [
-        "second_has_queued",
-        "second_has_verdict",
-        "third_has_read_result",
-        "same_prefix",
-        "catalog_has_deploy",
-        "catalog_has_read",
-    ] {
+    if let Some(expected) = expected_tools { assert_eq!(wire["tools"], expected); }
+    for flag in ["same_prefix", "catalog_has_deploy", "catalog_has_read"] {
         assert_eq!(wire[flag], true, "{wire}");
+    }
+
+    if !with_approval && !with_keeper_wait && !with_child {
+        for flag in [
+            "second_has_queued",
+            "second_has_verdict",
+            "third_has_read_result",
+        ] {
+            assert_eq!(wire[flag], true, "{wire}");
+        }
     }
 
     // The old socket is gone. Wait for the successor to commit terminal
@@ -606,6 +787,58 @@ async fn run_hot_deploy(with_processes: bool) {
     drop(keeper);
     let store = Store::open(StoreConfig::new(data)).unwrap();
     let events = turn_records(&store, sid);
+    if with_child {
+        let related: Vec<_> = events.iter().filter(|(kind, _, _)| kind == "subagent.started").collect();
+        assert_eq!(related.len(), 1, "child dispatch admitted twice: {related:?}");
+        let evt: Value = serde_json::from_str(&related[0].2).unwrap();
+        let child_id = evt["child_id"].as_str().unwrap();
+        let child = turn_records(&store, child_id);
+        if background {
+            let counts = store.read_with(|db| {
+                let jobs: u64 = db.query_row("SELECT COUNT(*) FROM job WHERE session_id=?1 AND kind='subagent' AND json_extract(spec_json,'$.child_id')=?2", (sid,child_id), |r| r.get(0))?;
+                let receipts: u64 = db.query_row("SELECT COUNT(*) FROM job j JOIN job_notification n ON n.id='notif-subagent-'||j.id
+                    WHERE j.session_id=?1 AND json_extract(j.spec_json,'$.child_id')=?2 AND j.state='succeeded'
+                    AND n.session_id=?1 AND n.kind='job.subagent' AND n.delivered_at IS NOT NULL", (sid,child_id), |r| r.get(0))?;
+                Ok((jobs, receipts))
+            }).unwrap();
+            assert_eq!(counts, (1,1), "must settle and deliver the original parent job exactly once");
+        }
+        let runs: Vec<_> = child.iter().filter(|(kind, _, _)| kind == "run.started").collect();
+        let terminals: Vec<_> = child.iter().filter(|(kind, _, _)|
+            matches!(kind.as_str(), "run.finished" | "run.failed" | "run.cancelled")).collect();
+        assert_eq!((runs.len(), terminals.len()), (1, 1), "{child:?}");
+        assert_eq!(terminals[0].0, "run.finished");
+        assert_eq!(runs[0].1, terminals[0].1);
+    }
+    if let Some(permission_id) = permission_id {
+        let events_of = |name: &str| {
+            events
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (kind, _, raw))| {
+                    (kind == name).then(|| (idx, serde_json::from_str::<Value>(raw).unwrap()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let asked = events_of("permission.requested");
+        let resolved = events_of("permission.resolved");
+        let applied: Vec<_> = events_of("file.change")
+            .into_iter()
+            .filter(|(_, p)| p["phase"] == "applied")
+            .collect();
+        assert_eq!(
+            (asked.len(), resolved.len(), applied.len()),
+            (1, 1, 1),
+            "{events:?}"
+        );
+        assert_eq!(asked[0].1["permission_id"], permission_id.as_str());
+        assert_eq!(resolved[0].1["permission_id"], permission_id.as_str());
+        assert_eq!(resolved[0].1["decision"], "once");
+        assert!(
+            asked[0].0 < resolved[0].0 && resolved[0].0 < applied[0].0,
+            "{events:?}"
+        );
+    }
     let started: Vec<_> = events
         .iter()
         .filter(|(kind, _, _)| kind == "run.started")
@@ -614,9 +847,10 @@ async fn run_hot_deploy(with_processes: bool) {
         .iter()
         .filter(|(kind, _, _)| kind == "run.finished")
         .collect();
-    assert_eq!(started.len(), 1, "{events:?}");
-    assert_eq!(finished.len(), 1, "{events:?}");
-    assert_eq!(started[0].1, finished[0].1);
+    let expected_runs = if background { 2 } else { 1 }; // dispatch turn + exactly one owner notification
+    assert_eq!(started.len(), expected_runs, "{events:?}");
+    assert_eq!(finished.len(), expected_runs, "{events:?}");
+    for (begin, end) in started.iter().zip(&finished) { assert_eq!(begin.1, end.1); }
     assert!(events
         .iter()
         .any(|(_, _, payload)| payload.contains("hot deploy verified")));

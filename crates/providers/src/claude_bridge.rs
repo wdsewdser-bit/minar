@@ -3019,6 +3019,12 @@ impl ClaudeBridge {
         client.call_rpc(op, params, self.config.rpc_timeout).await
     }
 
+    /// Match the SDK's own top-level tool_use IDs, not JSON-RPC IDs or the adapter's UUID.
+    pub async fn hot_park_wait(&self, sid: &str, run: &str, deploy: u64, tools: Vec<String>) -> Result<(),ProviderError> {
+        let (client, _) = self.hot_turn(sid, run)?;
+        client.call_rpc("hot_park_wait",json!({"deploy_id":deploy,"tool_use_ids":tools}),self.config.rpc_timeout).await?;
+        Ok(())
+    }
     fn hot_turn(&self, sid:&str, run:&str) -> Result<(Arc<BridgeProcessClient>, Arc<tokio::sync::watch::Sender<Option<u64>>>),ProviderError> {
         self.active_turns.lock().unwrap().get(sid)
             .filter(|t| t.run_id == run && !t.cancel_started.load(Ordering::Acquire))

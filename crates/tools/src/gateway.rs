@@ -1357,7 +1357,11 @@ impl ToolGateway {
                         ..DaemonStartOptions::default()
                     },
                 )?;
-                Ok(serde_json::to_value(res)?)
+                let mut reply = serde_json::to_value(&res)?;
+                if res.job_id.is_some() {
+                    reply["wait_hint"] = serde_json::json!("If the top-level job tool is available, use action=wait with this job_id to await this launch. Read logs with h.daemon_logs.");
+                }
+                Ok(reply)
             }
             "daemon_logs" | "h.daemon_logs" => {
                 #[derive(Deserialize)]

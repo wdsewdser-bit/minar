@@ -258,3 +258,60 @@ test('tools/call handles unreachable endpoint cleanly with isError=true', async 
     await client.close();
   }
 });
+
+test('hot handoff resends only after keeper verdict; JSON-RPC id is not the key', async t => {
+  const { randomUUID } = await import('node:crypto');
+  const { default: net } = await import('node:net');
+  const { tmpdir } = await import('node:os');
+  const { forwardToolCall } = await import('./harness-tools.mjs');
+  const fixture = 'minar-mcp-' + randomUUID();
+  const address = process.platform === 'win32' ? '\\\\.\\pipe\\' + fixture : path.join(tmpdir(), fixture);
+  let status = 'switched', polls = 0, disposition = 'reattach';
+  const keeper = net.createServer(s => s.once('data', chunk => {
+    assert.deepEqual(JSON.parse(chunk), { op: 'keeper_status', deploy_id: 42 });
+    s.end(JSON.stringify({ok:true,status:{status:++polls===1?'queued':status,reason:'both failed'}})+'\n');
+  }));
+  // Keeper and brain use different sockets. This synthetic peer exercises the real
+  // line protocol over a loopback stream; the CLI e2e uses a real named pipe.
+  await new Promise((resolve,reject) => keeper.once('error',reject).listen(0,'127.0.0.1',resolve));
+  const connect = net.createConnection;
+  t.mock.method(net, 'createConnection', function(endpoint, ...rest) {
+    return endpoint === address ? connect.call(this, keeper.address().port, '127.0.0.1') :
+      connect.call(this, endpoint, ...rest);
+  });
+  t.after(() => new Promise(resolve => keeper.close(resolve)));
+  let seen = [];
+  const calls = http.createServer(async (req,res) => {
+    let body = ''; for await (const chunk of req) body += chunk;
+    seen.push({ key:req.headers['x-harness-mcp-call-key'], reattach:req.headers['x-harness-mcp-reattach'],
+      sdk:req.headers['x-harness-sdk-tool-use-id'], body });
+    if (status === 'reset') { req.socket.destroy(); return; }
+    res.end(JSON.stringify(seen.length === 1
+      ? {handoff:{resend:disposition,keeper:address,deploy_id:42}}
+      : {ok:true,content:[{type:'text',text:'one result'},{type:'text',text:'[#12]'}]}));
+  });
+  await new Promise(resolve=>calls.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>calls.close(resolve)));
+  const invoke=()=>forwardToolCall('http://127.0.0.1:'+calls.address().port,'test',
+    {name:'edit',arguments:{path:'fixture.txt'},call_id:'1'},'catalog','toolu_synthetic');
+  const success = await invoke();
+  assert.deepEqual(success,{content:[{type:'text',text:'one result'},{type:'text',text:'[#12]'}],isError:false});
+  assert.equal(seen.length,2);
+  assert.match(seen[0].key,/^[0-9a-f-]{36}$/);
+  assert.deepEqual(seen[1],{...seen[0],reattach:'1'});
+  assert.equal(seen[1].sdk,'toolu_synthetic');
+  const first=seen[0].key;
+  status='not_switched'; disposition='not_started'; seen=[];
+  assert.equal((await invoke()).isError,false);
+  assert.equal(seen.length,2);
+  assert.notEqual(seen[0].key,first);
+  assert.deepEqual(seen[1],seen[0]); // old release readmits a never-started invocation
+  status='recovery_failed';seen=[];
+  const terminal=await invoke();
+  assert.equal(terminal.isError,true);
+  assert.match(terminal.content[0].text,/HOT_RECOVERY_FAILED: both failed/);
+  assert.equal(seen.length,1);
+  status='reset';seen=[];
+  assert.equal((await invoke()).isError,true);
+  assert.equal(seen.length,1,'an ordinary disconnect is never an instruction to replay');
+});

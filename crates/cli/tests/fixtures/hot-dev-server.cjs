@@ -10,12 +10,15 @@ function emitPair() {
 }
 let heartbeat;
 
-createServer((req, res) => {
+const server = createServer((req, res) => {
   if (req.method === 'POST' && req.url === '/freeze') {
     clearInterval(heartbeat);
     // Flush a final explicit witness when the replacement brain is serving.
     emitPair();
     res.end(String(pairs));
+  } else if (req.method === 'POST' && req.url === '/finish') {
+    clearInterval(heartbeat);
+    res.end('finishing original daemon', () => server.close());
   } else if (req.url === '/pid') {
     res.end(String(process.pid));
   } else {

@@ -744,10 +744,16 @@ impl ProviderRegistry {
                         catalog: Some(window_catalog.unwrap_or_else(|| catalog.clone())),
                     },
                 );
-                let scope = if interactive || api_child { None } else {
+                // The managed Claude child needs the same ephemeral call identity as its
+                // parent so an Ultra lead waiting on a member can reattach. Keep child
+                // input-boundary and deploy permissions unchanged.
+                let managed_child = claude_child.is_some() && claude.supports_hot_attach()
+                    && agy_mcp.hot_managed_callbacks();
+                let scope = if interactive || (api_child && !managed_child) { None } else {
                     Some((auth::random_secret().map_err(|_| ProviderError::Protocol {message:"could not create Claude run credential".into()})?, input_control.clone()))
                 };
-                let input_boundary_endpoint = scope.as_ref().and_then(|_| endpoint.strip_suffix("/mcp/tool")).map(|base| format!("{base}/mcp/input-boundary"));
+                let input_boundary_endpoint = scope.as_ref().filter(|_| !api_child)
+                    .and_then(|_| endpoint.strip_suffix("/mcp/tool")).map(|base| format!("{base}/mcp/input-boundary"));
                 let token = scope.as_ref().map_or(token, |(token, _)| token.clone());
                 let window_cb = window.clone();
                 let readonly_child = claude_child.is_some_and(|child| child.readonly && fork_catalog.is_none());

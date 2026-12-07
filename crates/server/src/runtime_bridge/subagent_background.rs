@@ -101,6 +101,7 @@ pub(super) struct LiveRun {
     pub done: CancellationToken,
     pub dispatch_seq: Option<u64>,
     pub readonly: bool,
+    pub hot: Option<Arc<subagent::api::OwnedChild>>,
 }
 
 impl ProviderRegistry {

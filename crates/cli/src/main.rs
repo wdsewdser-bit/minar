@@ -182,6 +182,7 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
         registry.set_keeper_processes(Arc::new(hot_process::ProcessClient(endpoint.clone())))?;
         if managed.is_some(){
             let address=endpoint.clone();
+            registry.agy_mcp().set_hot_keeper_endpoint(endpoint.clone());
             registry.agy_mcp().set_hot_deployer(move |sid,release| {
                 let address=address.clone();
                 Box::pin(async move {hot::queue_deploy(&address,&release,Some(&sid)).await.map_err(|e|e.to_string())})

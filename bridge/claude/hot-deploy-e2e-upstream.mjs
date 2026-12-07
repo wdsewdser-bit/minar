@@ -5,7 +5,11 @@ import { once } from 'node:events';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 const [reportPath, releaseDir, beforeGate, afterGate] = process.argv.slice(2);
-const withProcesses = Boolean(beforeGate && afterGate);
+const withApproval = beforeGate === '--approval';
+const withKeeperWait = beforeGate === '--keeper-wait';
+const backgroundChild = beforeGate === '--background-child';
+const withChild = beforeGate === '--child' || backgroundChild;
+const withProcesses = Boolean(beforeGate && afterGate && !withChild);
 if (!reportPath || !releaseDir) throw Error('usage: hot-deploy-e2e-upstream.mjs <report-path> <candidate-release-dir>');
 
 const fixtureKey = 'sk-ant-minar-synthetic-not-a-secret';
@@ -15,7 +19,13 @@ const tool = (ordinal, name, input) => ({
   input,
 });
 const deploy = tool(1, 'deploy_hot', { release_dir: releaseDir });
+const write = tool(7, 'write', { path: 'approval-witness.txt', content: 'approved after GO', rationale: 'Write the synthetic approval witness.' });
 const read = tool(2, 'read', { path: 'fixture.txt' });
+const childCall = tool(20, 'subagent', {
+  task: 'Read fixture.txt and return the synthetic child witness.', tier: 'low', context: 'fresh',
+  background: backgroundChild, allow_write: false, timeout_ms: 240000,
+});
+const childAfterGo = tool(21, 'read', { path: 'fixture.txt' });
 const start = tool(3, 'run_code', { code: `
   const daemon = await h.daemon_start('hot-dev', 'node synthetic-hot-dev-server.cjs', { max_log_lines: 5000 });
   for (let attempt = 0; attempt < 100; attempt++) {
@@ -28,6 +38,18 @@ const start = tool(3, 'run_code', { code: `
   }
   throw Error('initial stdout/stderr not observed');
 ` });
+const startWaitDaemon = tool(8, 'run_code', { code: `
+  const daemon = await h.daemon_start('hot-dev', 'node synthetic-hot-dev-server.cjs');
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const logs = await h.daemon_logs('hot-dev');
+    if (logs.lines.some(line => line.text === 'stdout-hot-1')) {
+      console.log('keeper-job:' + daemon.job_id);
+      return;
+    }
+  }
+  throw Error('daemon did not open its test port');
+` });
+const waitJob = (id) => tool(9, 'job', { action: 'wait', job_id: id, wait_ms: 180000 });
 const open = tool(4, 'browser', { steps: [
   { action: 'open', url: 'about:blank' },
   { action: 'eval', js: 'window.__hotMarker = 73' },
@@ -35,7 +57,7 @@ const open = tool(4, 'browser', { steps: [
 const mutate = tool(5, 'browser', { steps: [
   { action: 'eval', js: 'window.__hotMarker += 5' },
 ] });
-const steps = withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null];
+const steps = withApproval ? [write, null] : withKeeperWait ? [startWaitDaemon, null, null] : withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null];
 const deployRequest = withProcesses ? 3 : 1;
 const report = {
   requests: 0, models: [], tools: [], same_prefix: true,
@@ -52,7 +74,7 @@ const save = () => {
 };
 const emit = (res, event) => res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 
-function reply(res, model, index, tool) {
+function reply(res, model, index, tool, answer = 'hot deploy verified') {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': `req_minar_hot_${index}` });
   emit(res, { type: 'message_start', message: {
     id: `msg_minar_hot_${index}`, model, type: 'message', role: 'assistant',
@@ -62,7 +84,7 @@ function reply(res, model, index, tool) {
     ? { type: 'tool_use', id: tool.id, name: tool.name, input: {} } : { type: 'text', text: '' } });
   emit(res, { type: 'content_block_delta', index: 0, delta: tool
     ? { type: 'input_json_delta', partial_json: JSON.stringify(tool.input) }
-    : { type: 'text_delta', text: 'hot deploy verified' } });
+    : { type: 'text_delta', text: answer } });
   emit(res, { type: 'content_block_stop', index: 0 });
   emit(res, { type: 'message_delta', delta: { stop_reason: tool ? 'tool_use' : 'end_turn', stop_sequence: null },
     usage: { output_tokens: 12 } });
@@ -126,6 +148,61 @@ function checkLogs(expected) {
   ` });
 }
 
+// Drive the private SDK and its parent's synchronous dispatch independently. Until the
+// test observes the NEW keeper commit, the child keeps offering a normal tool boundary;
+// no test-only hook and no assumption about the candidate's startup time.
+const childPrefixes = new Map();
+function childPair(body, res, index) {
+  const parentResults = body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+    .filter(block => block.type === 'tool_result' && block.tool_use_id === childCall.id);
+  const names = body.tools.map(t => t.name);
+  // A fresh readonly member cannot dispatch. The parent can, including on the
+  // new notification turn where the former SDK process may already be idle.
+  const parent = names.includes(childCall.name);
+  const prefix = JSON.stringify([body.system, body.tools]);
+  if (!childPrefixes.has(parent)) childPrefixes.set(parent, prefix);
+  if (!backgroundChild || !parent || !report.background_admitted)
+    report.same_prefix &&= childPrefixes.get(parent) === prefix;
+  let next = null, answer = 'hot deploy verified';
+  if (index === 1) {
+    if (!names.includes(childCall.name)) throw Error('parent lacks Harness subagent');
+    report.catalog_has_deploy = names.includes(deploy.name);
+    report.catalog_has_read = names.includes(read.name);
+    next = childCall;
+  } else if (parent && backgroundChild) {
+    if (!report.background_admitted) {
+      if (parentResults.length !== 1 || parentResults[0].is_error) throw Error('background child was not admitted');
+      report.background_admitted = true;
+      answer = 'waiting for synthetic background child';
+    } else {
+      if (!JSON.stringify(body.messages).includes('synthetic child original report')) throw Error('background wake has no report');
+      report.child_pair_finished = true;
+    }
+  } else if (parent) {
+    if (parentResults.length !== 1 || parentResults[0].is_error ||
+        !textOf(parentResults[0].content).includes('synthetic child original report')) {
+      throw Error('original foreground dispatch did not receive exactly one child report');
+    }
+    report.child_pair_finished = true;
+  } else {
+    if (!names.includes(read.name)) throw Error('fresh child lacks Harness read');
+    report.gate = 'child_live';
+    if (existsSync(afterGate)) {
+      if (textOf(resultFor(body.messages, childAfterGo.id)?.result?.content).includes('after-go fixture')) {
+        report.child_read_after_go = true;
+        answer = 'synthetic child original report';
+      } else {
+        next = childAfterGo;
+      }
+    } else {
+      next = tool(100 + index, 'read', { path: 'fixture.txt' });
+    }
+  }
+  report.tools.push(next?.name ?? null);
+  save();
+  reply(res, body.model, index, next, answer);
+}
+
 async function request(req, res) {
   const route = req.url.split('?')[0];
   if (req.method !== 'POST' || !['/v1/messages', '/v1/messages/count_tokens'].includes(route)) {
@@ -150,11 +227,12 @@ async function request(req, res) {
     req.setEncoding('utf8');
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
-    if (index > steps.length || body.stream !== true ||
+    if ((!withChild && index > steps.length) || body.stream !== true ||
         typeof body.model !== 'string' || !Array.isArray(body.messages)) {
       throw Error('unexpected request');
     }
     report.models.push(body.model);
+    if (withChild) return childPair(body, res, index);
     const prefix = JSON.stringify([body.system, body.tools]);
     firstPrefix ??= prefix;
     report.same_prefix &&= prefix === firstPrefix;
@@ -165,6 +243,7 @@ async function request(req, res) {
       report.catalog_has_run_code = names.has(start.name);
       report.catalog_has_browser = names.has(open.name);
       if (!report.catalog_has_deploy || !report.catalog_has_read ||
+          (withApproval && !names.has(write.name)) ||
           (withProcesses && (!report.catalog_has_run_code || !report.catalog_has_browser))) {
         throw Error('first request lacks a scripted Harness tool');
       }
@@ -179,7 +258,31 @@ async function request(req, res) {
       save();
       await waitFor(beforeGate);
     }
-    if (index === deployRequest + 1) {
+    if (withKeeperWait && index === 2) {
+      const started = textOf(resultFor(body.messages, startWaitDaemon.id)?.result?.content);
+      const id = started.match(/keeper-job:(notif-daemon-[0-9a-f-]{36})/)?.[1];
+      if (!id?.startsWith('notif-daemon-')) throw Error('no keeper daemon launch handle');
+      report.keeper_job_id = id;
+      report.gate = 'keeper_wait_tool';
+      nextTool = waitJob(id);
+      if (!body.tools?.some(t => t.name === nextTool.name)) throw Error('keeper wait tool is missing from the SDK catalog');
+    }
+    if (withKeeperWait && index === 3) {
+      const wait = waitJob(report.keeper_job_id);
+      const data = jsonResult(body.messages, wait);
+      const replies = body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+        .filter(b => b.type === 'tool_result' && b.tool_use_id === wait.id);
+      report.one_keeper_wait_result = replies.length === 1 &&
+        data.job?.job_id === report.keeper_job_id && data.job?.kind === 'daemon' &&
+        data.job?.state === 'succeeded' && data.job?.exit_code === 0;
+      if (!report.one_keeper_wait_result) throw Error('missing original daemon exit result');
+    }
+    if (withApproval && index === 2) {
+      const results = body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+        .filter(b => b.type === 'tool_result' && b.tool_use_id === write.id);
+      report.one_approved_result = results.length === 1 && !results[0].is_error &&
+        textOf(results[0].content).length > 0;
+    } else if (!withApproval && !withKeeperWait && index === deployRequest + 1) {
       const queued = resultFor(body.messages, deploy.id);
       // Both witnesses must name the same deploy. Only the second request
       // can prove the queued result was followed by a released SDK hook.
@@ -193,7 +296,7 @@ async function request(req, res) {
         }
       } catch { /* The report keeps the failed witness. */ }
       if (withProcesses && !report.second_has_verdict) throw Error('cutover did not complete');
-    } else if (index === deployRequest + 2) {
+    } else if (!withKeeperWait && index === deployRequest + 2) {
       const result = resultFor(body.messages, read.id);
       report.third_has_read_result = textOf(result?.result?.content).includes('after-go fixture');
     }

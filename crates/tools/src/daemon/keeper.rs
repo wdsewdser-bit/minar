@@ -55,11 +55,26 @@ struct EntrySnapshot {
 
 struct Entry {
     status: DaemonStatus,
+    changed: tokio::sync::watch::Sender<DaemonStatus>,
     ring: LogRingBuffer,
     capture: Option<Capture>,
 }
 
 type Slot = Arc<Mutex<Option<Entry>>>;
+
+/// Only the daemon manager for this session can produce a launch handle.
+#[derive(Clone)]
+pub struct KeeperDaemonJobs(std::sync::Weak<Remote>);
+
+impl KeeperDaemonJobs {
+    pub(crate) fn subscribe(&self, job_id: &str) -> Option<tokio::sync::watch::Receiver<DaemonStatus>> {
+        self.0.upgrade()?.slots().into_iter().find_map(|slot| {
+            let slot = slot.lock().unwrap();
+            let e = slot.as_ref()?;
+            (e.status.job_id.as_deref() == Some(job_id)).then(|| e.changed.subscribe())
+        })
+    }
+}
 
 struct Remote {
     host: Arc<dyn KeeperProcesses>,
@@ -153,6 +168,7 @@ impl Remote {
                 // The same identity crosses detach. The existing notification store is idempotent.
                 self.local.complete_daemon(&entry.status, &capture.id);
             }
+            entry.changed.send_replace(entry.status.clone());
             return Ok(false);
         }
         Ok(progress)
@@ -176,6 +192,10 @@ impl KeeperDaemons {
             monitor: Mutex::new(None),
             detached: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn job_source(&self) -> KeeperDaemonJobs {
+        KeeperDaemonJobs(Arc::downgrade(&self.remote))
     }
 
     fn start_monitor(&self) {
@@ -275,6 +295,7 @@ impl KeeperDaemons {
             output: ProcessOutput::Capture,
         })?;
         let status = DaemonStatus {
+            job_id: Some(key.clone()),
             daemon_id: DaemonId::new(id),
             cmd: cmd.to_owned(),
             state: DaemonState::Running,
@@ -287,6 +308,7 @@ impl KeeperDaemons {
             stopped_at_ms: None,
         };
         *slot = Some(Entry {
+            changed: tokio::sync::watch::channel(status.clone()).0,
             status: status.clone(),
             ring,
             capture: Some(Capture {
@@ -424,6 +446,7 @@ impl KeeperDaemons {
             slots.insert(
                 e.status.daemon_id.to_string(),
                 Arc::new(Mutex::new(Some(Entry {
+                    changed: tokio::sync::watch::channel(e.status.clone()).0,
                     status: e.status,
                     ring: LogRingBuffer {
                         inner: Arc::new(Mutex::new(e.ring)),

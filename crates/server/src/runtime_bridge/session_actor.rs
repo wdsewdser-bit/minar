@@ -278,7 +278,7 @@ impl RuntimeService {
             self.registry.agy_mcp().set_is_subagent(session_id, true);
         }
         let job_notifications = job_notifications::NotificationWorker::spawn(
-            self, session_id.to_owned(), handle.clone(), Arc::clone(&features_arc), idle_wake_rx, busy_wake_rx,
+            self, session_id.to_owned(), handle.clone(), session_tool_runner.jobs.clone(), Arc::clone(&features_arc), idle_wake_rx, busy_wake_rx,
         );
         sessions.insert(
             session_id.to_owned(),
