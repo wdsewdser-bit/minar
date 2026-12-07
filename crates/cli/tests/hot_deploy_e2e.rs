@@ -276,6 +276,17 @@ async fn run_hot_deploy(with_processes: bool) {
     let origin = origin.trim();
     assert!(origin.starts_with("http://127.0.0.1:"));
 
+    // The production bridge deliberately discards inherited Anthropic auth and
+    // endpoint env. The locked SDK loads project settings for this isolated cwd;
+    // use that real path without changing the provider's production launcher.
+    let project = work.join(".claude");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("settings.json"),
+        json!({"env":{"ANTHROPIC_BASE_URL": origin, "ANTHROPIC_API_KEY": KEY}}).to_string(),
+    )
+    .unwrap();
+
     let mut config = AppConfig::default();
     config.providers = vec![ProviderConfig {
         id: "claude-bridge".into(),
@@ -345,11 +356,12 @@ async fn run_hot_deploy(with_processes: bool) {
                 "CLAUDE_CONFIG_DIR",
                 harness_process::path_for_node(&home.join("claude")).as_os_str(),
             )
-            .env("ANTHROPIC_BASE_URL", origin)
-            .env("ANTHROPIC_API_KEY", KEY)
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .env("DISABLE_TELEMETRY", "1")
             .env("DISABLE_ERROR_REPORTING", "1")
+            // This scripted fixture calls classic tools directly, without a
+            // preliminary ToolSearch round trip.
+            .env("ENABLE_TOOL_SEARCH", "false")
             .env("NO_PROXY", "127.0.0.1")
             .env("HARNESS_LIVE_SMOKE", "0")
             .spawn()
@@ -410,6 +422,7 @@ async fn run_hot_deploy(with_processes: bool) {
     };
     let session = rpc(&mut ws, "session", "session.create",
         json!({"workspace_path":work,"title":"Synthetic hot deploy","baseline_tier":"low","policy_id":policy_id,
+            "features_override":{"tool_surface_mode":"classic_tools","enable_browser":with_processes,"enable_rationale":false},
             "command":cmd("hot-new-session")})).await;
     let sid = session["session_id"].as_str().unwrap();
     rpc(
@@ -521,7 +534,13 @@ async fn run_hot_deploy(with_processes: bool) {
         .as_u64()
         .is_some_and(|pid| pid != old_pid));
     let expected_tools = if with_processes {
-        for flag in ["same_tab", "same_daemon_pid", "complete_daemon_logs"] {
+        for flag in [
+            "same_tab",
+            "same_daemon_pid",
+            "complete_daemon_logs",
+            "catalog_has_run_code",
+            "catalog_has_browser",
+        ] {
             assert_eq!(wire[flag], true, "{wire}");
         }
         json!([
@@ -542,6 +561,8 @@ async fn run_hot_deploy(with_processes: bool) {
         "second_has_verdict",
         "third_has_read_result",
         "same_prefix",
+        "catalog_has_deploy",
+        "catalog_has_read",
     ] {
         assert_eq!(wire[flag], true, "{wire}");
     }

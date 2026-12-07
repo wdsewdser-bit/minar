@@ -824,6 +824,13 @@ mod tests {
             "fixture", "run".into(), &cancel, cancel.clone(),
             Some((scope.into(), Arc::new(harness_runtime::TurnInputControl::default()))),
         );
+        let features = harness_types::HarnessFeatures {
+            tool_surface_mode: harness_types::ToolSurfaceMode::ClassicTools,
+            ..harness_types::HarnessFeatures::ultra_saver()
+        };
+        let schema = harness_types::features::tool_surface_for_features(&features);
+        let catalog = first.pin_claude_turn_tools("fixture", &schema, false).unwrap();
+        assert!(catalog.tools.iter().any(|tool| tool["name"] == "read"));
         // Preserved even if the native batch already got its reply, since the host
         // still aggregates this result to close the same step.
         first.record_completed_for_test("fixture", CallId::new("once"), "read".into(),
@@ -831,6 +838,13 @@ mod tests {
         let base = first.inner.sessions.lock().unwrap().get("fixture").unwrap().token.clone();
         let address = first.ensure_started().unwrap();
         let port = first.hot_port().unwrap();
+        let target = format!("127.0.0.1:{port}");
+        let list_request = format!(
+            "GET /mcp/tool HTTP/1.1\r\nHost: {target}\r\nX-Harness-Mcp-Token: {scope}\r\nX-Harness-Mcp-Catalog: {}\r\nConnection: close\r\n\r\n",
+            catalog.id,
+        );
+        let (status, before) = raw_http(&target, &list_request).await;
+        assert_eq!(status, 200);
         first.hot_set_admission(false);
         let saved = first.snapshot_hot_session("fixture").await.unwrap();
         let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
@@ -844,10 +858,12 @@ mod tests {
         next.bind_hot_listener(port).unwrap();
         assert_eq!(next.ensure_started().unwrap(), address);
         next.restore_hot_session("fixture", saved, store, dispatcher).unwrap();
-        let target = format!("127.0.0.1:{port}");
         let request = r#"{"tool":"read","arguments":{}}"#;
         assert_eq!(raw_post(&target, scope, request).await.0, 503);
         next.hot_set_admission(true);
+        let (status, after) = raw_http(&target, &list_request).await;
+        assert_eq!(status, 200);
+        assert_eq!(after, before, "the original SDK catalog must discover the same tools");
         assert_eq!(raw_post(&target, "temporary-scope", request).await.0, 401);
         assert_eq!(raw_post(&target, &throwaway, request).await.0, 401);
         assert_eq!(raw_post(&target, &base, request).await.0, 401);
@@ -897,12 +913,16 @@ mod tests {
     }
 
     async fn raw_post(addr: &str, token: &str, body_json: &str) -> (u16, String) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let req = format!(
             "POST /mcp/tool HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Harness-Mcp-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
             body_json.len()
         );
+        raw_http(addr, &req).await
+    }
+
+    async fn raw_http(addr: &str, req: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await.unwrap();

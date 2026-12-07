@@ -83,6 +83,16 @@ function textOf(content) {
     Array.isArray(content) ? content.filter(b => b.type === 'text').map(b => b.text).join('\n') : '';
 }
 
+// Harness appends a separate [#N] history anchor text block to tool results.
+// Only the first text block is the tool's JSON result; the anchor is not JSON.
+function jsonResult(messages, call) {
+  const content = resultFor(messages, call.id)?.result?.content;
+  const primary = typeof content === 'string' ? content :
+    Array.isArray(content) ? content.find(block => block.type === 'text')?.text : null;
+  if (typeof primary !== 'string') throw Error('missing primary tool result');
+  return JSON.parse(primary);
+}
+
 async function waitFor(path) {
   const deadline = Date.now() + 40_000;
   while (!existsSync(path)) {
@@ -92,8 +102,7 @@ async function waitFor(path) {
 }
 
 function browserResult(messages, call) {
-  const output = textOf(resultFor(messages, call.id)?.result?.content);
-  const result = JSON.parse(output);
+  const result = jsonResult(messages, call);
   if (result.error) throw Error('browser call failed');
   return result.completed.at(-1).result;
 }
@@ -149,6 +158,17 @@ async function request(req, res) {
     const prefix = JSON.stringify([body.system, body.tools]);
     firstPrefix ??= prefix;
     report.same_prefix &&= prefix === firstPrefix;
+    if (index === 1) {
+      const names = new Set(body.tools?.map(tool => tool.name));
+      report.catalog_has_deploy = names.has(deploy.name);
+      report.catalog_has_read = names.has(read.name);
+      report.catalog_has_run_code = names.has(start.name);
+      report.catalog_has_browser = names.has(open.name);
+      if (!report.catalog_has_deploy || !report.catalog_has_read ||
+          (withProcesses && (!report.catalog_has_run_code || !report.catalog_has_browser))) {
+        throw Error('first request lacks a scripted Harness tool');
+      }
+    }
     if (withProcesses && index === 3) {
       const daemon = textOf(resultFor(body.messages, start.id)?.result?.content);
       report.daemon_pid_before = Number(daemon.match(/hot-daemon-start:(\d+)/)?.[1]);
@@ -164,7 +184,7 @@ async function request(req, res) {
       // Both witnesses must name the same deploy. Only the second request
       // can prove the queued result was followed by a released SDK hook.
       try {
-        const result = JSON.parse(textOf(queued?.result?.content));
+        const result = jsonResult(body.messages, deploy);
         report.second_has_queued = result.ok === true && result.status === 'queued' && Number.isSafeInteger(result.deploy_id);
         if (report.second_has_queued) {
           const marker = `[部署 ${result.deploy_id}] 已切换到 `;
