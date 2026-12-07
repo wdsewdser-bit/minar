@@ -40,6 +40,7 @@ impl ProviderRegistry {
             claude_channel_write: Mutex::new(()),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
             mcp_host: Arc::new(harness_tools::mcp::McpHost::new()),
+            keeper_tools: Mutex::new(None),
             store: Mutex::new(None),
             mcp_settings_write: Mutex::new(()),
             config_model_overrides: Mutex::new(BTreeMap::new()),

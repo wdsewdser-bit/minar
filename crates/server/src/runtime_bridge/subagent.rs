@@ -1290,6 +1290,7 @@ output,
                     let mut child = if let Some(approvals) = approvals {
                         let mut runner = Self::new(child_id.clone(), self.workspace_id.clone(), self.workspace_root.clone(),
                             self.store.clone(), self.features.clone(), self.policy_id.clone(), self.dispatcher.clone(), approvals);
+                        registry.configure_keeper_tool_runner(&mut runner);
                         runner.gateway.lock().expect("gateway").set_fallback_attachment_session(self.session_id.clone());
                         runner.mcp_host = self.mcp_host.clone();
                         runner
@@ -1309,7 +1310,7 @@ output,
                     child.behavior_gate_subagent_exposed = Default::default();
                     child.behavior_gate_forbids_delegation = Default::default();
                     child.behavior_gate_readonly_intent = Default::default();
-                    child.browser = harness_tools::browser::BrowserService::global().session(!readonly && self.browser.enabled()).with_root(Some(self.workspace_root.clone()));
+                    child.browser = registry.browser_tool_session(&child_id, !readonly && self.browser.enabled(), self.workspace_root.clone());
                     let mut features = child.features.lock().expect("features").clone();
                     features.enable_anti_slump = false;
                     features.soft_gate = false;

@@ -3,6 +3,9 @@ mod cdp;
 mod page;
 pub(crate) use page::image_dimensions;
 mod process;
+mod handoff;
+pub use handoff::BrowserHandoff;
+use harness_process::keeper::KeeperProcesses;
 
 use crate::{CancelToken, ToolsError};
 use cdp::Cdp;
@@ -13,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc, OnceLock,
+        mpsc, Arc, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -96,7 +99,20 @@ pub fn requested_domains_in(args: &Value, root: Option<&std::path::Path>) -> Res
 }
 #[derive(Clone)]
 pub struct BrowserService {
-    tx: channel::UnboundedSender<Request>,
+    tx: channel::UnboundedSender<BrowserMessage>,
+    // Named sessions are needed only by the opt-in keeper service.
+    owners: Arc<Mutex<HashMap<String, NamedOwner>>>,
+}
+type Domains = Arc<Mutex<HashSet<String>>>;
+struct NamedOwner {
+    id: u64,
+    lease: Weak<Lease>,
+    approved: Domains,
+}
+enum BrowserMessage {
+    Call(Request),
+    Detach(mpsc::Sender<Result<BrowserHandoff>>),
+    Restore(BrowserHandoff, mpsc::Sender<Result<()>>),
 }
 pub struct BrowserCall { pub value: Value, pub images: Vec<harness_types::ToolImage> }
 struct Request {
@@ -114,11 +130,16 @@ struct Request {
 struct Lease {
     service: BrowserService,
     id: u64,
+    name: Option<String>,
 }
 impl Drop for Lease {
     fn drop(&mut self) {
+        if let Some(name) = &self.name {
+            let mut owners = self.service.owners.lock().unwrap();
+            if owners.get(name).is_some_and(|e| e.id == self.id && e.lease.strong_count()==0) { owners.remove(name); }
+        }
         let (reply, _) = mpsc::channel();
-        let _ = self.service.tx.send(Request {
+        let _ = self.service.tx.send(BrowserMessage::Call(Request {
             images: Arc::new(std::sync::Mutex::new(Vec::new())),
             session: self.id,
             steps: vec![],
@@ -129,7 +150,7 @@ impl Drop for Lease {
             reply,
             close: true,
             root: None,
-        });
+        }));
     }
 }
 #[derive(Clone)]
@@ -142,7 +163,15 @@ pub struct BrowserSession {
 impl BrowserService {
     /// Custom profile/idle settings are for isolated tests; production uses global().
     pub fn new(profile: PathBuf, idle: Duration) -> Self {
-        let (tx, mut rx) = channel::unbounded_channel::<Request>();
+        Self::make(profile, idle, None)
+    }
+    pub fn new_with_keeper(profile: PathBuf, idle: Duration, keeper: Arc<dyn KeeperProcesses>) -> Self {
+        Self::make(profile, idle, Some(keeper))
+    }
+    fn make(profile: PathBuf, idle: Duration, keeper: Option<Arc<dyn KeeperProcesses>>) -> Self {
+        let (tx, mut rx) = channel::unbounded_channel::<BrowserMessage>();
+        let owners = Arc::new(Mutex::new(HashMap::<String, NamedOwner>::new()));
+        let named_owners = owners.clone();
         std::thread::Builder::new().name("harness-browser".into()).spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("browser runtime");
             rt.block_on(async move {
@@ -154,7 +183,27 @@ impl BrowserService {
                             Err(_) => { if let Some(mut b) = browser.take() { b.shutdown().await; } continue; }
                         }
                     } else { rx.recv().await };
-                    let Some(r) = request else { break; };
+                    let r = match request {
+                        None => break,
+                        Some(BrowserMessage::Call(r)) => r,
+                        Some(BrowserMessage::Detach(reply)) => {
+                            if keeper.is_none() { let _=reply.send(Err("browser is not keeper-owned".into())); continue; }
+                            // This mailbox serializes batches (including show_window) and handoff.
+                            // Dropping the CDP connection here must not close any page or Chromium.
+                            let state = handoff::snapshot(browser.as_ref(), &named_owners);
+                            drop(browser.take());
+                            rx.close();
+                            let _=reply.send(Ok(state)); break;
+                        }
+                        Some(BrowserMessage::Restore(state, reply)) => {
+                            let result = match (&keeper, &browser) {
+                                (Some(k),None) => handoff::restore(&state, profile.clone(), k.clone()).await,
+                                _ => Err("restore needs a fresh keeper browser service".into()),
+                            };
+                            let _ = reply.send(result.map(|restored| { browser=restored; }));
+                            continue;
+                        }
+                    };
                     if r.close {
                         if r.session == 0 {
                             let mut status=json!({"cleanup_complete":true});
@@ -170,11 +219,11 @@ impl BrowserService {
                         continue;
                     }
                     if r.cancel.is_cancelled() || Instant::now() >= r.deadline { continue; }
-                    if browser.as_mut().is_some_and(|b| !b.process.alive()) { browser = None; }
+                    if browser.as_mut().is_some_and(|b| b.process.exited()) { browser = None; }
                     let mut completed = Vec::new();
                     let mut error = None;
                     if browser.is_none() {
-                        match tokio::time::timeout(Duration::from_secs(8),Browser::start(profile.clone(),false)).await {
+                        match tokio::time::timeout(Duration::from_secs(8),Browser::start(profile.clone(),false,keeper.clone())).await {
                             Ok(Ok(b)) => browser=Some(b),
                             Ok(Err(e)) => error=Some(e),
                             Err(_) => error=Some("Browser startup timed out".into()),
@@ -216,14 +265,14 @@ impl BrowserService {
                 if let Some(mut b) = browser { b.shutdown().await; }
             });
         }).expect("browser thread");
-        Self { tx }
+        Self { tx, owners }
     }
     /// Explicit lifecycle barrier for isolated tests and instance shutdown.
     pub fn shutdown(&self) -> Value {
         let (reply, rx) = mpsc::channel();
         if self
             .tx
-            .send(Request {
+            .send(BrowserMessage::Call(Request {
                 images: Arc::new(std::sync::Mutex::new(Vec::new())),
                 session: 0,
                 steps: vec![],
@@ -234,7 +283,7 @@ impl BrowserService {
                 reply,
                 close: true,
             root: None,
-            })
+            }))
             .is_err()
         {
             return json!({"cleanup_complete":true});
@@ -256,11 +305,42 @@ impl BrowserService {
             })
             .clone()
     }
+    /// Stable logical owner used for restored gateways; CDP session ids are ephemeral.
+    pub fn session_for(&self, name: &str, enabled: bool) -> BrowserSession {
+        let mut owners = self.owners.lock().unwrap();
+        let owner = owners.entry(name.to_owned()).or_insert_with(|| NamedOwner {
+            id: SESSION_SEQ.fetch_add(1,Ordering::Relaxed), lease: Weak::new(), approved: Default::default(),
+        });
+        let lease = owner.lease.upgrade().unwrap_or_else(|| {
+            let lease = Arc::new(Lease {service:self.clone(),id:owner.id,name:Some(name.into())});
+            owner.lease = Arc::downgrade(&lease);
+            lease
+        });
+        BrowserSession {lease, enabled, approved:owner.approved.clone(), root:None}
+    }
+    /// Call after closing browser tool admission. Queued work settles before the snapshot.
+    pub fn detach_for_hot(&self) -> Result<BrowserHandoff> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(BrowserMessage::Detach(reply)).map_err(|_| "browser service stopped")?;
+        rx.recv().map_err(|_| "browser service stopped")?
+    }
+    /// In-memory only. Call before constructing staged actors; no keeper/CDP I/O before GO.
+    pub fn prepare_hot(&self, state: &BrowserHandoff) -> Result<()> {
+        state.restore_owners(&self.owners)
+    }
+    /// Called after GO. If no actors were staged yet, this also binds their logical owners.
+    pub fn restore_hot(&self, state: BrowserHandoff) -> Result<()> {
+        self.prepare_hot(&state)?;
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(BrowserMessage::Restore(state,reply)).map_err(|_| "browser service stopped")?;
+        rx.recv().map_err(|_| "browser service stopped")?
+    }
     pub fn session(&self, enabled: bool) -> BrowserSession {
         BrowserSession {
             lease: Arc::new(Lease {
                 service: self.clone(),
                 id: SESSION_SEQ.fetch_add(1, Ordering::Relaxed),
+                name: None,
             }),
             enabled,
             approved: Default::default(),
@@ -315,7 +395,7 @@ impl BrowserSession {
         self.lease
             .service
             .tx
-            .send(Request {
+            .send(BrowserMessage::Call(Request {
                 images: images.clone(),
                  session: self.lease.id,
                 steps: args["steps"].as_array().unwrap().clone(),
@@ -326,7 +406,7 @@ impl BrowserSession {
                 reply,
                 close: false,
                 root: self.root.clone(),
-            })
+            }))
             .map_err(|_| ToolsError::CapabilityUnsupported("browser service stopped".into()))?;
         let deadline = Instant::now() + BATCH_BUDGET + Duration::from_millis(500);
         let mut completed = json!([]);
@@ -354,10 +434,16 @@ struct Browser {
     headed: bool,
 }
 impl Browser {
-    async fn start(profile: PathBuf, headed: bool) -> Result<Self> {
-        let mut process = process::Process::spawn(&profile, headed)?;
+    async fn start(profile: PathBuf, headed: bool, keeper: Option<Arc<dyn KeeperProcesses>>) -> Result<Self> {
+        let process = process::Process::spawn(&profile, headed, keeper)?;
+        let mut guard = process::Starting(Some(process));
+        let process = guard.0.as_mut().unwrap();
         let endpoint = process.endpoint(&profile).await?;
-        let cdp = Cdp::connect(&endpoint).await?;
+        let cdp = Cdp::connect(&endpoint, Default::default(), None).await?;
+        Self::configure(&cdp).await?;
+        Ok(Self {cdp, process:guard.0.take().unwrap(), profile, pages:Default::default(), active:Default::default(), headed})
+    }
+    async fn configure(cdp: &Cdp) -> Result<()> {
         cdp.call(
             None,
             "Browser.setDownloadBehavior",
@@ -372,14 +458,7 @@ impl Browser {
             json!({"autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true}),
         )
         .await?;
-        Ok(Self {
-            cdp,
-            process,
-            profile,
-            pages: HashMap::new(),
-            active: HashMap::new(),
-            headed,
-        })
+        Ok(())
     }
     async fn shutdown(&mut self) {
         let _ = tokio::time::timeout(
@@ -393,6 +472,7 @@ impl Browser {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        if self.process.keeper().is_some() { self.process.terminate(); }
     }
     async fn close_session(&mut self, owner: u64) {
         let targets: Vec<_> = self

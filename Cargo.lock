@@ -631,7 +631,9 @@ dependencies = [
  "harness-runtime",
  "harness-server",
  "harness-store",
+ "harness-tools",
  "harness-types",
+ "libc",
  "ratatui",
  "reqwest",
  "serde",
@@ -666,6 +668,7 @@ dependencies = [
 name = "harness-process"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "windows-sys 0.61.2",
 ]
 

@@ -24,7 +24,7 @@ fn trim(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 impl Browser {
-    async fn attach(&mut self, owner: u64, id: String, allowed: &HashSet<String>) -> Result<()> {
+    pub(super) async fn attach(&mut self, owner: u64, id: String, allowed: &HashSet<String>) -> Result<()> {
         let sid = loop {
             if let Some((sid, _, true)) = self.cdp.events.lock().unwrap().attached.get(&id).cloned()
             {
@@ -359,7 +359,7 @@ impl Browser {
                 // Process RAII must release the old job/profile before spawning the replacement.
                 let profile = self.profile.clone();
                 let replacement =
-                    tokio::time::timeout(Duration::from_secs(6), Self::start(profile, headed))
+                    tokio::time::timeout(Duration::from_secs(6), Self::start(profile, headed, self.process.keeper()))
                         .await
                         .map_err(|_| "show_window startup phase timed out")??;
                 *self = replacement;

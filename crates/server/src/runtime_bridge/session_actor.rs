@@ -233,6 +233,7 @@ impl RuntimeService {
             self.dispatcher.clone(),
             Arc::clone(&self.permissions),
         );
+        self.registry.configure_keeper_tool_runner(&mut tool_runner_impl);
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
         tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
         if let Some(settings) = child_settings {

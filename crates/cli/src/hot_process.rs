@@ -1,0 +1,590 @@
+//! The keeper owns OS process trees and raw log bytes, never daemon or browser sessions.
+use harness_process::keeper::{
+    KeeperProcesses, OutputChunk, OutputStream, ProcessOutput, ProcessStatus, SpawnProcess,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::{self, Read},
+    path::Path,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+const LOG_LIMIT: usize = 8 * 1024 * 1024;
+const READ_LIMIT: usize = 64 * 1024;
+
+#[derive(Default)]
+struct ByteTail {
+    bytes: VecDeque<u8>,
+    start: u64,
+    eof: bool,
+}
+
+impl ByteTail {
+    fn append(&mut self, bytes: &[u8]) {
+        let evict = (self.bytes.len() + bytes.len()).saturating_sub(LOG_LIMIT);
+        self.bytes.drain(..evict);
+        self.start += evict as u64;
+        self.bytes.extend(bytes);
+    }
+
+    fn read(&self, offset: u64) -> io::Result<OutputChunk> {
+        let last = self.start + self.bytes.len() as u64;
+        if offset > last {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "offset beyond process output",
+            ));
+        }
+        let start = offset.max(self.start);
+        let data: Vec<u8> = self
+            .bytes
+            .iter()
+            .skip((start - self.start) as usize)
+            .take(READ_LIMIT)
+            .copied()
+            .collect();
+        let end = start + data.len() as u64;
+        Ok(OutputChunk {
+            start,
+            end,
+            data,
+            eof: self.eof && end == last,
+        })
+    }
+}
+
+type Tail = Arc<Mutex<ByteTail>>;
+
+fn drain(mut pipe: impl Read + Send + 'static) -> Tail {
+    let tail: Tail = Default::default();
+    let writer = tail.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        loop {
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => writer.lock().unwrap().append(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        writer.lock().unwrap().eof = true;
+    });
+    tail
+}
+
+struct Tree {
+    child: Child,
+    #[cfg(windows)]
+    job: harness_tools::JobObject,
+    stdout: Option<Tail>,
+    stderr: Option<Tail>,
+    endpoint: Option<String>,
+    stopped: bool,
+    #[cfg(windows)]
+    browser: bool,
+}
+
+impl Tree {
+    fn spawn(
+        cmd: &mut Command,
+        #[cfg_attr(not(windows), allow(unused_variables))] browser: bool,
+    ) -> io::Result<Self> {
+        #[cfg(windows)]
+        let job = harness_tools::JobObject::new()?;
+        #[cfg(windows)]
+        let mut child = harness_tools::spawn_in_job(cmd, &job)?;
+        #[cfg(not(windows))]
+        let mut child = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            cmd.spawn()?
+        };
+        let stdout = child.stdout.take().map(drain);
+        let stderr = child.stderr.take().map(drain);
+        Ok(Self {
+            child,
+            #[cfg(windows)]
+            job,
+            stdout,
+            stderr,
+            endpoint: None,
+            stopped: false,
+            #[cfg(windows)]
+            browser,
+        })
+    }
+
+    fn status(&mut self) -> io::Result<ProcessStatus> {
+        let exit = self.child.try_wait()?;
+        // Chromium's launcher can exit while the browser is still in its job.
+        #[cfg(windows)]
+        let running = if self.browser {
+            self.job.active_process_count()? > 0
+        } else {
+            exit.is_none()
+        };
+        #[cfg(not(windows))]
+        let running = exit.is_none();
+        Ok(ProcessStatus {
+            pid: self.child.id(),
+            running,
+            exit_code: if running {
+                None
+            } else {
+                exit.and_then(|s| s.code())
+            },
+            endpoint: self.endpoint.clone(),
+        })
+    }
+
+    fn terminate(&mut self) -> io::Result<ProcessStatus> {
+        if self.stopped {
+            return self.status();
+        }
+        #[cfg(windows)]
+        {
+            if self.job.active_process_count()? > 0 {
+                self.job.terminate(1)?;
+            }
+            if !self.job.wait_until_empty(Duration::from_secs(2)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "keeper process tree did not stop",
+                ));
+            }
+        }
+        #[cfg(unix)]
+        unsafe {
+            // Spawned above in its own group; shutdown stops descendants holding the pipes.
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        self.child.wait()?;
+        self.stopped = true;
+        self.status()
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if self.status().is_ok_and(|s| s.running) {
+            let _ = self.terminate();
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ProcessBroker(Arc<Mutex<HashMap<String, Arc<Mutex<Tree>>>>>);
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub(crate) enum CommandMessage {
+    ProcessSpawn {
+        spec: SpawnProcess,
+    },
+    ProcessStatus {
+        id: String,
+    },
+    ProcessRead {
+        id: String,
+        stream: OutputStream,
+        offset: u64,
+    },
+    ProcessStop {
+        id: String,
+    },
+    ProcessForget {
+        id: String,
+    },
+}
+
+impl ProcessBroker {
+    fn get(&self, id: &str) -> io::Result<Arc<Mutex<Tree>>> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown keeper process"))
+    }
+
+    pub(crate) fn run(&self, command: CommandMessage) -> io::Result<Value> {
+        use CommandMessage::*;
+        let result = match command {
+            ProcessSpawn { spec } => serde_json::to_value(self.spawn(spec)?),
+            ProcessStatus { id } => serde_json::to_value(self.status(&id)?),
+            ProcessRead { id, stream, offset } => {
+                serde_json::to_value(self.read(&id, stream, offset)?)
+            }
+            ProcessStop { id } => serde_json::to_value(self.stop(&id)?),
+            ProcessForget { id } => serde_json::to_value(self.forget(&id)?),
+        }?;
+        Ok(json!({"ok":true,"value":result}))
+    }
+
+    fn endpoint(tree: &mut Tree, profile: &Path) -> io::Result<String> {
+        let path = profile.join("DevToolsActivePort");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            if !tree.status()?.running {
+                return Err(io::Error::other(
+                    "browser exited before writing DevToolsActivePort",
+                ));
+            }
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let mut lines = text.lines();
+                if let (Some(port), Some(path)) = (
+                    lines.next().and_then(|s| s.parse::<u16>().ok()),
+                    lines.next(),
+                ) {
+                    if port != 0 && path.starts_with("/devtools/browser/") {
+                        return Ok(format!("ws://127.0.0.1:{port}{path}"));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "browser did not write DevToolsActivePort",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl KeeperProcesses for ProcessBroker {
+    fn spawn(&self, spec: SpawnProcess) -> io::Result<ProcessStatus> {
+        let mut cmd = harness_process::command(&spec.program);
+        cmd.args(spec.args).envs(spec.env).stdin(Stdio::null());
+        #[cfg(windows)]
+        if let Some(raw) = spec.windows_raw_arg {
+            use std::os::windows::process::CommandExt;
+            cmd.raw_arg(raw);
+        }
+        if let Some(cwd) = spec.cwd {
+            cmd.current_dir(cwd);
+        }
+        let browser_profile = match spec.output {
+            ProcessOutput::Capture => None,
+            ProcessOutput::Browser { profile } => Some(profile),
+        };
+        let handle = {
+            let mut processes = self.0.lock().unwrap();
+            if let Some(current) = processes.get(&spec.id) {
+                if current.lock().unwrap().status()?.running {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "keeper process already running",
+                    ));
+                }
+            }
+            match &browser_profile {
+                None => {
+                    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                }
+                Some(profile) => {
+                    std::fs::create_dir_all(profile)?;
+                    match std::fs::remove_file(profile.join("DevToolsActivePort")) {
+                        Ok(()) => (),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                        Err(e) => return Err(e),
+                    }
+                    cmd.stdout(Stdio::null())
+                        .stderr(std::fs::File::create(profile.join("browser-stderr.log"))?);
+                }
+            }
+            let handle = Arc::new(Mutex::new(Tree::spawn(
+                &mut cmd,
+                browser_profile.is_some(),
+            )?));
+            processes.insert(spec.id.clone(), handle.clone());
+            handle
+        };
+        let mut tree = handle.lock().unwrap();
+        if let Some(profile) = browser_profile {
+            match Self::endpoint(&mut tree, &profile) {
+                Ok(endpoint) => tree.endpoint = Some(endpoint),
+                Err(e) => {
+                    if tree.terminate().is_ok() {
+                        drop(tree);
+                        let _ = self.forget(&spec.id);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        tree.status()
+    }
+
+    fn status(&self, id: &str) -> io::Result<ProcessStatus> {
+        self.get(id)?.lock().unwrap().status()
+    }
+
+    fn read(&self, id: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+        let handle = self.get(id)?;
+        let tree = handle.lock().unwrap();
+        let tail = match stream {
+            OutputStream::Stdout => &tree.stdout,
+            OutputStream::Stderr => &tree.stderr,
+        };
+        let tail = tail
+            .clone()
+            .ok_or_else(|| io::Error::other("process has no captured output"))?;
+        drop(tree);
+        let chunk = tail.lock().unwrap().read(offset);
+        chunk
+    }
+
+    fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
+        let process = self.get(id)?;
+        let mut process = process.lock().unwrap();
+        process.terminate()
+    }
+
+    fn forget(&self, id: &str) -> io::Result<()> {
+        let mut processes = self.0.lock().unwrap();
+        if let Some(process) = processes.get(id) {
+            if process.lock().unwrap().status()?.running {
+                return Err(io::Error::other("keeper process is still running"));
+            }
+            processes.remove(id);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct ProcessClient(pub String);
+
+impl ProcessClient {
+    fn call<T: serde::de::DeserializeOwned>(&self, request: CommandMessage) -> io::Result<T> {
+        static IPC: OnceLock<io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+        let rt = IPC
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+            })
+            .as_ref()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let endpoint = self.0.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        rt.spawn(async move {
+            let response = async {
+                let msg = serde_json::to_value(request)?;
+                super::hot::request(&endpoint, &msg).await
+            }
+            .await;
+            let _ = tx.send(response);
+        });
+        let mut response = rx.recv().map_err(io::Error::other)??;
+        Ok(serde_json::from_value(response["value"].take())?)
+    }
+}
+
+impl KeeperProcesses for ProcessClient {
+    fn spawn(&self, spec: SpawnProcess) -> io::Result<ProcessStatus> {
+        self.call(CommandMessage::ProcessSpawn { spec })
+    }
+    fn status(&self, id: &str) -> io::Result<ProcessStatus> {
+        self.call(CommandMessage::ProcessStatus { id: id.into() })
+    }
+    fn read(&self, id: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+        self.call(CommandMessage::ProcessRead {
+            id: id.into(),
+            stream,
+            offset,
+        })
+    }
+    fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
+        self.call(CommandMessage::ProcessStop { id: id.into() })
+    }
+    fn forget(&self, id: &str) -> io::Result<()> {
+        self.call(CommandMessage::ProcessForget { id: id.into() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_process_log_tail_reports_expiry_and_resumes_by_byte() {
+        let mut tail = ByteTail::default();
+        for _ in 0..LOG_LIMIT / 8192 {
+            tail.append(&[b'x'; 8192]);
+        }
+        tail.append(b"tail");
+        let chunk = tail.read(0).unwrap();
+        assert_eq!((chunk.start, chunk.end), (4, 4 + READ_LIMIT as u64));
+        let last = LOG_LIMIT as u64;
+        tail.eof = true;
+        let chunk = tail.read(last).unwrap();
+        assert_eq!(chunk.data, b"tail");
+        assert_eq!(chunk.end, last + 4);
+        assert!(chunk.eof);
+    }
+
+    #[test]
+    fn hot_process_daemon_drains_both_pipes_with_no_brain_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("daemon.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require('node:fs');
+const block = 'x'.repeat(8192);
+async function write(stream, data) {
+  await new Promise((resolve, reject) => stream.write(data, err => err ? reject(err) : resolve()));
+}
+(async () => {
+  for (let i = 0; i < 128; i++) {
+    await write(process.stdout, 'o' + i + ':' + block + '\n');
+    await write(process.stderr, 'e' + i + ':' + block + '\n');
+  }
+  fs.writeFileSync('done', '');
+  setInterval(() => {}, 500);
+})();
+"#,
+        )
+        .unwrap();
+        let broker = ProcessBroker::default();
+        let pid = broker
+            .spawn(SpawnProcess {
+                id: "daemon".into(),
+                program: "node".into(),
+                args: vec![script.display().to_string()],
+                windows_raw_arg: None,
+                cwd: Some(dir.path().into()),
+                env: vec![],
+                output: ProcessOutput::Capture,
+            })
+            .unwrap()
+            .pid;
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !dir.path().join("done").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "process froze writing to a detached pipe"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reattached = broker.clone();
+        for (stream, prefix) in [(OutputStream::Stdout, 'o'), (OutputStream::Stderr, 'e')] {
+            let expected: String = (0..128)
+                .map(|i| format!("{prefix}{i}:{}\n", "x".repeat(8192)))
+                .collect();
+            let mut actual = Vec::new();
+            let mut offset = 0;
+            while actual.len() < expected.len() {
+                let chunk = reattached.read("daemon", stream, offset).unwrap();
+                assert_eq!(chunk.start, offset);
+                offset = chunk.end;
+                if chunk.data.is_empty() {
+                    assert!(Instant::now() < deadline, "daemon stream stopped draining");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                actual.extend(chunk.data);
+            }
+            assert_eq!(actual, expected.as_bytes());
+        }
+        assert_eq!(reattached.status("daemon").unwrap().pid, pid);
+        assert!(!reattached.stop("daemon").unwrap().running);
+        reattached.forget("daemon").unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires a locally installed Windows Edge or Chrome"]
+fn hot_process_windows_chromium_retains_tab_and_pid_over_named_pipe() {
+    use harness_tools::browser::BrowserService;
+    use std::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = format!(
+        r"\\.\pipe\minar-p1d-{}",
+        dir.path().file_name().unwrap().to_string_lossy()
+    );
+    let (ready, waiting) = mpsc::sync_channel(1);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let service_endpoint = endpoint.clone();
+    let broker = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = crate::hot_ipc::bind(&service_endpoint).unwrap();
+                ready.send(()).unwrap();
+                super::hot::serve(listener, Default::default(), Default::default(), async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+            });
+    });
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    let process = Arc::new(ProcessClient(endpoint));
+    let old = BrowserService::new_with_keeper(
+        dir.path().join("profile"),
+        Duration::from_secs(30),
+        process.clone(),
+    );
+    let session = old.session_for("fixture-session", true);
+    let opened = session
+        .call(
+            json!({"steps":[
+                {"action":"open","url":"about:blank"},
+                {"action":"eval","js":"window.__hotMarker = 73"}
+            ]}),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(opened["error"], Value::Null, "{opened}");
+    let tab = opened["completed"][0]["result"]["tab"].as_str().unwrap();
+    let before = process.status("browser").unwrap();
+    assert!(before.running);
+    let handoff =
+        serde_json::from_slice(&serde_json::to_vec(&old.detach_for_hot().unwrap()).unwrap())
+            .unwrap();
+    drop(session);
+    drop(old);
+    let new = BrowserService::new_with_keeper(
+        dir.path().join("profile"),
+        Duration::from_secs(30),
+        process.clone(),
+    );
+    new.restore_hot(handoff).unwrap();
+    let resumed = new.session_for("fixture-session", true);
+    let response = resumed
+        .call(
+            json!({"steps":[{"action":"eval","js":"window.__hotMarker"}]}),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(response["error"], Value::Null, "{response}");
+    assert_eq!(response["completed"][0]["result"]["tab"], tab);
+    assert_eq!(response["completed"][0]["result"]["data"], 73, "{response}");
+    let after = process.status("browser").unwrap();
+    assert_eq!(before.pid, after.pid);
+    assert_eq!(before.endpoint, after.endpoint);
+    assert_eq!(new.shutdown()["cleanup_complete"], true);
+    let _ = stop.send(());
+    broker.join().unwrap();
+}
+
+#[cfg(test)]
+mod daemon_handoff_tests;

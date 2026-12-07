@@ -30,6 +30,11 @@ use crate::windows_process::{
 };
 use crate::ToolsError;
 
+mod keeper;
+pub use keeper::DaemonHandoff;
+use keeper::KeeperDaemons;
+use harness_process::keeper::KeeperProcesses;
+
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 
@@ -70,7 +75,7 @@ pub struct LogLine {
     pub timestamp_ms: i64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RingBufferInner {
     capacity: usize,
     next_seq: u64,
@@ -195,6 +200,46 @@ pub fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
     }
 }
 
+fn feed_log_bytes(pending: &mut Vec<u8>, bytes: &[u8], stream: LogStream, ring: &LogRingBuffer, chunk_cap: usize) {
+    pending.extend_from_slice(bytes);
+    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+        let mut line = pending.drain(..=pos).collect::<Vec<u8>>();
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        // 单行本身超过上限时同样采用 UTF-8 安全切块。
+        while line.len() > chunk_cap {
+            let split_at = utf8_safe_split_index(&line, chunk_cap);
+            let part: Vec<u8> = line.drain(..split_at).collect();
+            ring.push_raw_line(stream, &part);
+        }
+        ring.push_raw_line(stream, &line);
+    }
+    while pending.len() >= chunk_cap {
+        let split_at = utf8_safe_split_index(pending, chunk_cap);
+        let chunk: Vec<u8> = pending.drain(..split_at).collect();
+        ring.push_raw_line(stream, &chunk);
+    }
+}
+
+fn finish_log_bytes(pending: &mut Vec<u8>, stream: LogStream, ring: &LogRingBuffer, chunk_cap: usize) {
+    if !pending.is_empty() {
+        if pending.last() == Some(&b'\r') {
+            pending.pop();
+        }
+        while pending.len() > chunk_cap {
+            let split_at = utf8_safe_split_index(pending, chunk_cap);
+            let part: Vec<u8> = pending.drain(..split_at).collect();
+            ring.push_raw_line(stream, &part);
+        }
+        ring.push_raw_line(stream, pending);
+    }
+    pending.clear();
+}
+
 fn pump_stream_to_ring<R: Read>(
     mut pipe: R,
     stream: LogStream,
@@ -217,43 +262,12 @@ fn pump_stream_to_ring<R: Read>(
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                pending.extend_from_slice(&buf[..n]);
-                while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-                    let mut line = pending.drain(..=pos).collect::<Vec<u8>>();
-                    if line.last() == Some(&b'\n') {
-                        line.pop();
-                    }
-                    if line.last() == Some(&b'\r') {
-                        line.pop();
-                    }
-                    // 单行本身超过上限时同样采用 UTF-8 安全切块。
-                    while line.len() > chunk_cap {
-                        let split_at = utf8_safe_split_index(&line, chunk_cap);
-                        let part: Vec<u8> = line.drain(..split_at).collect();
-                        ring.push_raw_line(stream, &part);
-                    }
-                    ring.push_raw_line(stream, &line);
-                }
-                while pending.len() >= chunk_cap {
-                    let split_at = utf8_safe_split_index(&pending, chunk_cap);
-                    let chunk: Vec<u8> = pending.drain(..split_at).collect();
-                    ring.push_raw_line(stream, &chunk);
-                }
+                feed_log_bytes(&mut pending, &buf[..n], stream, &ring, chunk_cap);
             }
             Err(_) => break,
         }
     }
-    if !pending.is_empty() {
-        if pending.last() == Some(&b'\r') {
-            pending.pop();
-        }
-        while pending.len() > chunk_cap {
-            let split_at = utf8_safe_split_index(&pending, chunk_cap);
-            let part: Vec<u8> = pending.drain(..split_at).collect();
-            ring.push_raw_line(stream, &part);
-        }
-        ring.push_raw_line(stream, &pending);
-    }
+    finish_log_bytes(&mut pending, stream, &ring, chunk_cap);
 
     #[cfg(windows)]
     if let Some(slot) = handle_slot {
@@ -691,6 +705,7 @@ impl DaemonManagerShared {
 /// Managed daemon supervisor with atomic Starting slot, active exit watcher, UTF-8-safe ring buffer,
 /// lock-free bounded teardown, and zero-orphan Drop cleanup.
 pub struct DaemonManager {
+    keeper: std::sync::OnceLock<KeeperDaemons>,
     shared: Arc<DaemonManagerShared>,
 }
 
@@ -698,6 +713,7 @@ impl DaemonManager {
     /// 创建守护进程管理器 / Create a new DaemonManager rooted at workspace_root.
     pub fn new(workspace_root: impl Into<PathBuf>, store: Option<Store>) -> Self {
         Self {
+            keeper: std::sync::OnceLock::new(),
             shared: Arc::new(DaemonManagerShared {
                 workspace_root: workspace_root.into(),
                 default_max_log_lines: DEFAULT_DAEMON_LOG_LINES,
@@ -709,6 +725,30 @@ impl DaemonManager {
                 }),
                 wake_notify: Mutex::new(None),
             }),
+        }
+    }
+
+    /// Set before this gateway is used. The default path keeps its existing local manager.
+    pub fn set_keeper(&self, processes: Arc<dyn KeeperProcesses>) {
+        assert!(self.keeper.set(KeeperDaemons::new(processes, Arc::clone(&self.shared))).is_ok(),
+                "daemon keeper must be set only once");
+    }
+
+    /// Called after tool admission has closed and outstanding starts/stops have settled.
+    pub fn detach_for_handoff(&self) -> Result<DaemonHandoff, ToolsError> {
+        match self.keeper.get() {
+            Some(keeper) => keeper.detach(),
+            None if self.list().is_empty() => Ok(DaemonHandoff::default()),
+            None => Err(ToolsError::InvalidArgument("brain-owned daemons cannot hand off".into())),
+        }
+    }
+
+    /// Restore the same raw streams and cursor positions; never issue another spawn.
+    pub fn attach_after_go(&self, handoff: DaemonHandoff) -> Result<(), ToolsError> {
+        match self.keeper.get() {
+            Some(keeper) => keeper.attach(handoff),
+            None if handoff.is_empty() => Ok(()),
+            None => Err(ToolsError::InvalidArgument("daemon handoff requires keeper".into())),
         }
     }
 
@@ -767,6 +807,9 @@ impl DaemonManager {
             .max_log_lines
             .unwrap_or(self.shared.default_max_log_lines);
         let ring = LogRingBuffer::new(capacity)?;
+        if let Some(keeper) = self.keeper.get() {
+            return keeper.start(id, cmd_str, opts, ring);
+        }
         let max_line_bytes = opts
             .max_line_bytes
             .unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES)
@@ -1037,6 +1080,9 @@ impl DaemonManager {
             ));
         }
 
+        if let Some(keeper) = self.keeper.get() {
+            return keeper.logs(id, opts);
+        }
         let (status, ring) = {
             let inner = self
                 .shared
@@ -1082,6 +1128,9 @@ impl DaemonManager {
             ));
         }
 
+        if let Some(keeper) = self.keeper.get() {
+            return keeper.stop(id);
+        }
         // 1. 仅在持锁瞬间提取运行时句柄并标记状态，绝不持全局锁等待！
         let (rt_opt, gen_tag, snapshot_if_already_stopped) = {
             let mut inner = self
@@ -1161,6 +1210,7 @@ impl DaemonManager {
 
     /// 查询单个守护进程状态 / Query status of a daemon.
     pub fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
+        if let Some(keeper) = self.keeper.get() { return keeper.status(id); }
         let inner = self
             .shared
             .registry
@@ -1177,6 +1227,7 @@ impl DaemonManager {
 
     /// 列出全部已登记守护进程 / List all managed daemons ordered by start time.
     pub fn list(&self) -> Vec<DaemonStatus> {
+        if let Some(keeper) = self.keeper.get() { return keeper.list(); }
         let inner = self
             .shared
             .registry
@@ -1196,6 +1247,7 @@ impl DaemonManager {
 
     /// 停止并清理全部正在运行的守护进程树（锁外逐个有界回收）/ Stop all running daemons without holding global lock.
     pub fn stop_all(&self) {
+        if let Some(keeper) = self.keeper.get() { keeper.stop_all(); return; }
         let pending: Vec<(String, u64, DaemonRuntime)> = {
             let mut inner = self
                 .shared
@@ -1316,6 +1368,7 @@ fn on_daemon_process_exited(
 
 impl Drop for DaemonManager {
     fn drop(&mut self) {
+        if self.keeper.get().is_some_and(|keeper| keeper.on_drop()) { return; }
         self.stop_all();
     }
 }

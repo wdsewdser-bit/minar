@@ -42,10 +42,17 @@ fn push(q: &mut VecDeque<Value>, v: Value) {
     q.push_back(v);
 }
 impl Cdp {
-    pub async fn connect(endpoint: &str) -> Result<Self> {
+    pub async fn connect(endpoint: &str, known_domains: HashMap<String,HashSet<String>>, root: Option<std::path::PathBuf>) -> Result<Self> {
         let (socket, _) = tokio_tungstenite::connect_async(endpoint)
             .await
             .map_err(|e| e.to_string())?;
+        Ok(Self::with_socket(socket, known_domains, root))
+    }
+    pub(super) fn with_socket<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+        socket: tokio_tungstenite::WebSocketStream<S>,
+        mut known_domains: HashMap<String,HashSet<String>>,
+        root: Option<std::path::PathBuf>,
+    ) -> Self {
         let (mut sink, mut stream) = socket.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<(
             String,
@@ -53,7 +60,7 @@ impl Cdp {
             Option<String>,
             oneshot::Sender<Result<Value>>,
         )>();
-        let events = Arc::new(Mutex::new(Events::default()));
+        let events = Arc::new(Mutex::new(Events {root,..Default::default()}));
         let shared = events.clone();
         let callback_tx = tx.clone();
         let task = tokio::spawn(async move {
@@ -92,7 +99,8 @@ impl Cdp {
                             let opener=p["targetInfo"]["openerId"].as_str().unwrap_or("").to_owned();
                             {
                                 let mut e=shared.lock().unwrap();
-                                let inherited=e.attached.get(&opener).and_then(|(s,_,_)|e.allowed.get(s)).cloned().unwrap_or_default();
+                                // Restore policy by stable target id before Fetch.enable and debugger release.
+                                let inherited=known_domains.remove(&target).or_else(||e.attached.get(&opener).and_then(|(s,_,_)|e.allowed.get(s)).cloned()).or_else(||known_domains.get(&opener).cloned()).unwrap_or_default();
                                 e.allowed.insert(session.clone(),inherited);
                                 e.attached.insert(target.clone(),(session.clone(),opener,false));
                             }
@@ -152,7 +160,7 @@ impl Cdp {
                 let _ = reply.send(Err("CDP connection closed".into()));
             }
         });
-        Ok(Self { tx, task, events })
+        Self { tx, task, events }
     }
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         let (tx, rx) = oneshot::channel();

@@ -74,6 +74,8 @@ mod provider_backend;
 use provider_backend::message_text;
 mod prefetch_model;
 mod provider_registry;
+mod keeper_tools;
+pub use keeper_tools::KeeperToolHandoff;
 #[cfg(test)]
 use prefetch_model::build_prefetch_agent_brief;
 #[cfg(test)]
@@ -218,6 +220,7 @@ pub struct ProviderRegistry {
     claude_channel_write: Mutex<()>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
+    keeper_tools: Mutex<Option<keeper_tools::KeeperToolServices>>,
     pub(crate) mcp_settings_write: Mutex<()>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
