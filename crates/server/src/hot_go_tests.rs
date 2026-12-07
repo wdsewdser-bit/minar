@@ -51,3 +51,56 @@ async fn hot_go_does_not_serve_http_until_activated() {
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn hot_final_ingress_waits_for_running_write_and_reopens_on_refusal() {
+    let gate = HotWriteGate::default();
+    let active = gate.enter().await.unwrap();
+    let other = gate.clone();
+    let close = tokio::spawn(async move { other.close().await });
+    while !gate.closed.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    assert!(!close.is_finished());
+    assert!(gate.enter().await.is_err());
+    drop(active);
+    close.await.unwrap();
+    gate.reopen();
+    assert!(gate.enter().await.is_ok());
+}
+
+#[test]
+fn hot_staged_server_reads_epoch_and_does_not_write_until_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = harness_store::StoreConfig::new(dir.path());
+    let cold = Store::open(config.clone()).unwrap();
+    let server = Server::new(
+        cold.clone(),
+        auth::Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
+    )
+    .unwrap();
+    drop(server);
+    cold.shutdown().unwrap();
+    drop(cold);
+    let hot = Store::open_hot(config).unwrap();
+    Server::new_hot(
+        hot.clone(),
+        auth::Allowlist::new(vec!["localhost".into()], vec![]).unwrap(),
+    )
+    .unwrap();
+    assert!(hot
+        .write_with(|tx, _| {
+            tx.execute("INSERT INTO meta VALUES('synthetic_canary','1')", [])?;
+            Ok(())
+        })
+        .is_err());
+    hot.activate_hot_writer();
+    hot.write_with(|tx, _| {
+        tx.execute(
+            "INSERT INTO meta(key,value_json) VALUES('synthetic_canary','1')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}

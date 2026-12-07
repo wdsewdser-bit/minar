@@ -666,6 +666,7 @@ impl TailStripGuard {
 
 /// Claude stdio 桥接与 `stream-json` 逐行解析器（可离线注入夹具测试）。
 /// Line-by-line parser for both Node bridge event envelopes and raw Claude `stream-json` fixtures.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClaudeStreamParser {
     quota_bucket_id: QuotaBucketId,
     defer_finished_until_idle: bool,
@@ -675,7 +676,7 @@ pub struct ClaudeStreamParser {
     partial_text_blocks: std::collections::HashSet<u64>,
     stream_message_id: String,
     streamed_text: HashMap<String, HashMap<u64,String>>,
-    snapshot_text: HashMap<(String,usize),String>,
+    snapshot_text: HashMap<String, HashMap<usize, String>>,
     partial_thinking_blocks: std::collections::HashSet<u64>,
     safe_rewind_anchor: Option<String>,
     observed_safe_anchors: Vec<String>,
@@ -1118,9 +1119,9 @@ impl ClaudeStreamParser {
                                     // SDK 快照可能压缩 thinking/tool 块后的索引；按原生消息身份和已发文本对齐。
                                     // SDK snapshots can compact thinking/tool indices; reconcile by native message identity and emitted text.
                                     let native_id=message["id"].as_str().or_else(||v["uuid"].as_str()).unwrap_or(&self.stream_message_id).to_owned();
-                                    let key=(native_id.clone(),index);
-                                    if self.snapshot_text.get(&key).is_some_and(|prior|prior==text){continue;}
-                                    let previous=self.snapshot_text.insert(key,text.to_owned());
+                                    let snapshots = self.snapshot_text.entry(native_id.clone()).or_default();
+                                    if snapshots.get(&index).is_some_and(|prior|prior==text){continue;}
+                                    let previous=snapshots.insert(index,text.to_owned());
                                     if previous.as_deref().is_some_and(|prior|prior.starts_with(text)){continue;}
                                     let streamed=self.streamed_text.get(&native_id).or_else(||if message["id"].is_null(){self.streamed_text.get(&self.stream_message_id)}else{None});
                                     let emitted=streamed.into_iter().flat_map(|blocks|blocks.values()).map(String::as_str).chain(previous.as_deref()).filter(|prior|text.starts_with(*prior)).map(str::len).max().unwrap_or(0);
@@ -1494,6 +1495,19 @@ pub struct SpawnedClaudeBridge {
 
 /// Claude Node 桥接启动抽象（支持测试注入离线 Mock / Fixture）/ Process runner trait for `ClaudeBridge`.
 pub trait ClaudeBridgeRunner: Send + Sync + 'static {
+    fn supports_hot_attach(&self) -> bool { false }
+
+    /// Only a keeper-owned SDK turn carries a stable bridge identity. Probes
+    /// remain anonymous, so they can never be mistaken for a parked query.
+    fn spawn_session(&self, _session_id: &str, node: &Path, script: &Path, cwd: &Path,
+        env: &[(String, String)]) -> Result<SpawnedClaudeBridge, ProviderError> {
+        self.spawn(node, script, cwd, env)
+    }
+
+    fn attach_session(&self, _session_id: &str) -> Result<SpawnedClaudeBridge, ProviderError> {
+        Err(ProviderError::CapabilityUnsupported { capability: "running Claude bridge attach".into() })
+    }
+
     fn spawn(
         &self,
         node_bin: &Path,
@@ -1757,14 +1771,21 @@ struct BridgeProcessClient {
     kill_fn: Arc<dyn Fn() + Send + Sync>,
     closed: Arc<AtomicBool>,
     req_seq: AtomicU64,
+    // A planned detach closes the IPC attachment, never the keeper-owned process.
+    detached: AtomicBool,
     terminated: Mutex<bool>,
 }
 
 impl BridgeProcessClient {
     fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<QuotaCache>>) -> Arc<Self> {
+        Self::start_with_channel(spawned, quota, None, 1)
+    }
+
+    fn start_with_channel(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<QuotaCache>>,
+        channel: Option<TurnChannel>, next_rpc: u64) -> Arc<Self> {
         let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let active_turn_tx: Arc<Mutex<Option<TurnChannel>>> = Arc::new(Mutex::new(None));
+        let active_turn_tx: Arc<Mutex<Option<TurnChannel>>> = Arc::new(Mutex::new(channel));
         let closed = Arc::new(AtomicBool::new(false));
 
         let client = Arc::new(Self {
@@ -1773,7 +1794,8 @@ impl BridgeProcessClient {
             active_turn_tx: Arc::clone(&active_turn_tx),
             kill_fn: spawned.kill,
             closed: Arc::clone(&closed),
-            req_seq: AtomicU64::new(1),
+            detached: AtomicBool::new(false),
+            req_seq: AtomicU64::new(next_rpc),
             terminated: Mutex::new(false),
         });
 
@@ -1956,7 +1978,7 @@ impl BridgeProcessClient {
         self.closed.store(true, Ordering::Release);
         // A second caller must wait for the first kill-and-reap, not just its start.
         let mut terminated = self.terminated.lock().expect("process termination");
-        if !*terminated {
+        if !*terminated && !self.detached.load(Ordering::Acquire) {
             (self.kill_fn)();
             *terminated = true;
         }
@@ -2140,6 +2162,11 @@ impl ClaudeSessionState {
         self.safe_rewind_anchors.clear();
         self.last_safe_rewind_anchor = None;
         if let Some(proc_client) = self.process.take() {
+            if proc_client.detached.load(Ordering::Acquire) {
+                // The running SDK still references this file. Its adopter becomes the cleanup owner.
+                self.mcp_config_file.take();
+                return;
+            }
             proc_client.kill();
         }
         if let Some(p) = self.mcp_config_file.take() {
@@ -2154,8 +2181,40 @@ impl Drop for ClaudeSessionState {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ClaudeRunningBatch {
+    pub session_id: String,
+    pub run_id: String,
+    channel: ClaudeChannel,
+    model_id: String,
+    system_layers: Vec<String>,
+    workspace_root: String,
+    thinking: ThinkingLevel,
+    selfcheck: ClaudeSelfCheckReport,
+    safe_rewind_anchors: Vec<String>,
+    last_safe_rewind_anchor: Option<String>,
+    last_assistant_uuid: Option<String>,
+    tail_guard: TailStripGuard,
+    mcp_file: Option<PathBuf>,
+    next_rpc: u64,
+    parser: ClaudeStreamParser,
+    capture_cache_baseline: bool,
+    strip_for_turn: bool,
+}
+
+/// Readiness reservation. Dropping it disconnects this brain, never kills the retained SDK.
+pub struct PreparedClaudeBatch {
+    transport: SpawnedClaudeBridge,
+    pub tool_cancel: CancellationToken,
+}
+
+impl ClaudeRunningBatch {
+    pub fn native_session_id(&self) -> Option<&str> { self.parser.claude_session_id() }
+}
+
 #[derive(Clone)]
 struct ActiveClaudeTurnControl {
+    parked: Arc<tokio::sync::watch::Sender<Option<u64>>>,
     run_id: String,
     cancel_tx: mpsc::UnboundedSender<()>,
     cancel_started: Arc<AtomicBool>,
@@ -2918,6 +2977,47 @@ impl ClaudeBridge {
         })
     }
 
+    pub async fn hot_control(&self, session_id:&str, run_id:&str, op:&str, id:u64, line:Option<&str>)
+        -> Result<Value, ProviderError> {
+        let (client, _) = self.hot_turn(session_id, run_id)?;
+        let mut params = json!({"deploy_id":id,"turn_id":run_id});
+        if let Some(line)=line { params["line"]=json!(line); }
+        client.call_rpc(op, params, self.config.rpc_timeout).await
+    }
+
+    fn hot_turn(&self, sid:&str, run:&str) -> Result<(Arc<BridgeProcessClient>, Arc<tokio::sync::watch::Sender<Option<u64>>>),ProviderError> {
+        self.active_turns.lock().unwrap().get(sid)
+            .filter(|t| t.run_id == run && !t.cancel_started.load(Ordering::Acquire))
+            .and_then(|t| Some((t.process.clone()?,t.parked.clone())))
+            .ok_or_else(|| ProviderError::Protocol{message:"Claude turn no longer active".into()})
+    }
+
+    pub fn hot_active_turns(&self)->Vec<(String,String)> {
+        self.active_turns.lock().unwrap().iter().map(|(sid,t)|(sid.clone(),t.run_id.clone())).collect()
+    }
+
+    pub async fn hot_wait_parked(&self, sid:&str, run:&str, id:u64) -> Result<(),ProviderError> {
+        let (_,state) = self.hot_turn(sid,run)?;
+        let mut rx = state.subscribe();
+        rx.wait_for(|v| *v == Some(id)).await.map(|_| ()).map_err(|_| ProviderError::Protocol{message:"Claude turn closed before batch boundary".into()})
+    }
+
+    /// Only after a durable, accepted fence; shutdown/drops may not terminate this SDK iterator.
+    pub fn supports_hot_attach(&self) -> bool { self.runner.supports_hot_attach() }
+
+    /// Open the retained keeper session before READY. No initialize, command or stream
+    /// parser is started, and the keeper still holds all bytes after the fence.
+    pub fn prepare_running_batch(&self, sid: &str) -> Result<PreparedClaudeBatch, ProviderError> {
+        let transport = self.runner.attach_session(sid)?;
+        Ok(PreparedClaudeBatch { transport, tool_cancel: CancellationToken::new() })
+    }
+
+    pub fn hot_preserve(&self, sid:&str, run:&str)->Result<(),ProviderError> {
+        let (p,_) = self.hot_turn(sid,run)?;
+        p.detached.store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub fn run_turn_with_options(
         &self,
         session_id: impl Into<String>,
@@ -2929,11 +3029,25 @@ impl ClaudeBridge {
         options: ClaudeTurnOptions,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<BackendStream, ProviderError>> {
-        let session_id = session_id.into();
-        let run_id = run_id.into();
-        let model_id = model_id.into();
-        let workspace_root = workspace_root.into();
-        let user_prompt = user_prompt.into();
+        self.run_or_attach_batch(session_id.into(), run_id.into(), model_id.into(), workspace_root.into(),
+            system_layers, user_prompt.into(), options, cancel, None)
+    }
+
+    /// Reuses the running iterator and its parser. No initialize, rewind or send_turn RPC.
+    pub fn attach_running_batch(&self, batch: ClaudeRunningBatch, prepared:PreparedClaudeBatch,
+        mcp_env: ClaudeMcpSessionEnv, cancel: CancellationToken) -> BoxFuture<Result<BackendStream, ProviderError>> {
+        let mut options = ClaudeTurnOptions::with_thinking(batch.thinking);
+        options.capture_cache_baseline = batch.capture_cache_baseline;
+        options.enable_thinking_tail_strip = Some(batch.strip_for_turn);
+        options.mcp_env = Some(mcp_env);
+        self.run_or_attach_batch(batch.session_id.clone(), batch.run_id.clone(), batch.model_id.clone(),
+            batch.workspace_root.clone(), batch.system_layers.clone(), String::new(), options, cancel, Some((batch,prepared)))
+    }
+
+    fn run_or_attach_batch(&self, session_id: String, run_id: String, model_id: String,
+        workspace_root: String, system_layers: Vec<String>, user_prompt: String,
+        options: ClaudeTurnOptions, cancel: CancellationToken, attach: Option<(ClaudeRunningBatch,PreparedClaudeBatch)>)
+        -> BoxFuture<Result<BackendStream, ProviderError>> {
         let strip_for_turn = options.enable_thinking_tail_strip.unwrap_or(true);
 
         let config = self.config.clone();
@@ -2942,7 +3056,7 @@ impl ClaudeBridge {
         let session_entry =
             self.ensure_session_entry(&session_id, &model_id, &workspace_root, &system_layers);
         let selected = Arc::clone(&self.channel);
-        let channel = self.channel();
+        let channel = attach.as_ref().map(|(b,_)| b.channel).unwrap_or_else(||self.channel());
         let env_vars = self.build_spawn_env(channel);
         let rewind_config_dir = self.rewind_config_dir().map(Path::to_path_buf);
         let startup_selfcheck_arc = Arc::clone(&self.startup_selfcheck);
@@ -2958,6 +3072,34 @@ impl ClaudeBridge {
             };
             let start_gate = session_entry.state.lock().await.start_gate.clone();
             let _start_guard = start_gate.lock().await;
+            let turn_tool_cancel = attach.as_ref().map(|(_,p)|p.tool_cancel.clone()).unwrap_or_default();
+            let turn_tool_guard = turn_tool_cancel.clone().drop_guard();
+
+            let (client, channel_owner, mut frame_rx, initial_parser, mut starting_turn,
+                 startup_warnings, ws_root_for_strip) = if let Some((batch, prepared)) = attach {
+            if let Some(cb) = options.mcp_env.as_ref().and_then(|mcp|mcp.on_turn_tool_cancel.as_ref()) {
+                cb(turn_tool_cancel.clone());
+            }
+                // Install the receiver before the pump reads even the first suffix byte.
+                let spawned = prepared.transport;
+                let (tx, rx) = mpsc::unbounded_channel();
+                let owner = batch.next_rpc;
+                let client = BridgeProcessClient::start_with_channel(spawned, quota.clone(), Some((owner, tx)), owner + 1);
+                let mut guard = session_entry.state.lock().await;
+                guard.thinking = batch.thinking;
+                guard.process_channel = batch.channel;
+                guard.process_selfcheck = Some(batch.selfcheck.clone());
+                publish_check(&batch.selfcheck);
+                guard.last_assistant_uuid = batch.last_assistant_uuid;
+                guard.safe_rewind_anchors = batch.safe_rewind_anchors;
+                guard.last_safe_rewind_anchor = batch.last_safe_rewind_anchor;
+                guard.claude_session_id = batch.parser.claude_session_id.clone();
+                guard.process = Some(client.clone());
+                guard.mcp_config_file = batch.mcp_file;
+                guard.emitted_startup_warnings = true;
+                *session_entry.tail_strip_guard.lock().unwrap() = batch.tail_guard;
+                (client, owner, rx, batch.parser, None, Vec::new(), batch.workspace_root)
+            } else {
             let prev_turn = {
                 active_turns
                     .lock()
@@ -3057,7 +3199,7 @@ impl ClaudeBridge {
                     ProviderError::Protocol { message: msg }
                 })?;
                 let node_bin = resolve_node_bin(config.node_bin.as_deref());
-                let spawned = match runner.spawn(&node_bin, script, &cwd_path, &env_vars) {
+                let spawned = match runner.spawn_session(&session_id, &node_bin, script, &cwd_path, &env_vars) {
                     Ok(s) => s,
                     Err(e) => {
                         let degraded = ClaudeSelfCheckReport::degraded(e.to_string());
@@ -3180,6 +3322,7 @@ impl ClaudeBridge {
                 "streaming_input": options.streaming_input,
                 "poll_quota": options.poll_quota,
             });
+            if runner.supports_hot_attach() { turn_params["turn_id"] = json!(run_id); }
             if options.poll_quota {
                 turn_params["quota_run_id"] = json!(run_id);
             }
@@ -3234,15 +3377,11 @@ impl ClaudeBridge {
                 "send_turn"
             };
 
-            let turn_tool_cancel = CancellationToken::new();
-            let turn_tool_guard = turn_tool_cancel.clone().drop_guard();
-            if let Some(mcp) = options.mcp_env.as_ref() {
-                if let Some(ref cb) = mcp.on_turn_tool_cancel {
-                    cb(turn_tool_cancel.clone());
-                }
+            if let Some(cb) = options.mcp_env.as_ref().and_then(|mcp|mcp.on_turn_tool_cancel.as_ref()) {
+                cb(turn_tool_cancel.clone());
             }
-            let (channel_owner, mut frame_rx) = client.install_turn_channel()?;
-            let mut starting_turn = StartingClaudeTurn {
+            let (channel_owner, frame_rx) = client.install_turn_channel()?;
+            let starting_turn = StartingClaudeTurn {
                 client: Arc::clone(&client),
                 channel_owner,
                 tool_cancel: turn_tool_cancel.clone(),
@@ -3265,6 +3404,9 @@ impl ClaudeBridge {
             };
             let ws_root_for_strip = guard.workspace_root.clone();
             drop(guard);
+            (client, channel_owner, frame_rx, ClaudeStreamParser::new().with_defer_finished(true),
+             Some(starting_turn), startup_warnings, ws_root_for_strip)
+            };
 
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
             for w in startup_warnings {
@@ -3273,6 +3415,7 @@ impl ClaudeBridge {
                 }));
             }
 
+            let parked = Arc::new(tokio::sync::watch::channel(None).0);
             let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
             let cancel_started_flag = Arc::new(AtomicBool::new(false));
             let done_notify = Arc::new(Notify::new());
@@ -3281,6 +3424,7 @@ impl ClaudeBridge {
                 active_turns.lock().expect("active_turns").insert(
                     session_id.clone(),
                     ActiveClaudeTurnControl {
+                        parked: parked.clone(),
                         run_id: run_id.clone(),
                         cancel_tx,
                         cancel_started: Arc::clone(&cancel_started_flag),
@@ -3302,9 +3446,10 @@ impl ClaudeBridge {
                 let _turn_tool_guard = turn_tool_guard;
                 let mut reached_idle = false;
                 let mut terminal_fault = false;
-                let mut parser = ClaudeStreamParser::new().with_defer_finished(true);
+                let mut parser = initial_parser;
                 let mut was_cancelled = false;
                 let mut cancel_count = 0usize;
+                let mut terminal_announced = false;
                 let mut cache_baseline_available = false;
                 let mut turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
 
@@ -3384,6 +3529,38 @@ impl ClaudeBridge {
                         }
                         BridgeOutputFrame::Event(val) => {
                             let ev_name = val.get("event").and_then(Value::as_str).unwrap_or("");
+                            if ev_name == "hot_parked" {
+                                parked.send_replace(val["data"]["deploy_id"].as_u64());
+                                continue;
+                            }
+                            if ev_name == "hot_fence" {
+                                let Some(deploy_id) = val["data"]["deploy_id"].as_u64() else { continue };
+                                // No half terminal, pending RPC, or rewind may cross the cut.
+                                let guard = session_entry_bg.state.lock().await;
+                                if *parked.borrow() == Some(deploy_id) && !was_cancelled && !terminal_fault &&
+                                   !parser.has_finished() && !terminal_announced && parser.pending_finished.is_none() &&
+                                   parser.claude_session_id.is_some() && guard.pending_rewind.is_none() &&
+                                   client.pending_rpcs.lock().unwrap().is_empty() {
+                                    let batch = ClaudeRunningBatch {
+                                        session_id:session_id_bg.clone(), run_id:run_id.clone(), channel,
+                                        model_id:guard.model_id.clone(), workspace_root:guard.workspace_root.clone(),
+                                        thinking:guard.thinking, system_layers:guard.system_layers.clone(),
+                                        safe_rewind_anchors:guard.safe_rewind_anchors.clone(),
+                                        last_safe_rewind_anchor:guard.last_safe_rewind_anchor.clone(),
+                                        last_assistant_uuid:guard.last_assistant_uuid.clone(),
+                                        selfcheck:guard.process_selfcheck.clone().expect("initialized active bridge"),
+                                        mcp_file:guard.mcp_config_file.clone(), parser:parser.clone(),
+                                        tail_guard:*session_entry_bg.tail_strip_guard.lock().unwrap(),
+                                        next_rpc:client.req_seq.load(Ordering::Relaxed),
+                                        capture_cache_baseline:options.capture_cache_baseline, strip_for_turn,
+                                    };
+                                    let _ = ev_tx.send(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured {
+                                        item:NativeItem { backend:"claude-bridge".into(), kind:"keeper_fence".into(),
+                                            payload:json!({"deploy_id":deploy_id,"provider":batch}) }
+                                    })));
+                                }
+                                continue;
+                            }
                             let is_idle_transition = ev_name == "state_changed"
                                 && val
                                     .get("data")
@@ -3399,6 +3576,7 @@ impl ClaudeBridge {
                                 );
 
                             if ev_name == "turn_completed" {
+                                terminal_announced = true;
                                 cache_baseline_available = val["data"]["cache_baseline_available"].as_bool() == Some(true);
                             }
                             let parsed = parser.feed_value(&val);
@@ -3551,7 +3729,7 @@ impl ClaudeBridge {
 
             // No await between spawn and disarm: ownership transfers atomically with
             // respect to cancellation of this future by an outer tokio::select!.
-            starting_turn.armed = false;
+            if let Some(ref mut start) = starting_turn { start.armed = false; }
             Ok(Box::pin(ChannelBackendStream { rx: ev_rx }) as BackendStream)
         })
     }
@@ -3772,6 +3950,7 @@ mod review_tests {
             kill_fn: Arc::new(|| {}),
             closed: Arc::new(AtomicBool::new(false)),
             req_seq: AtomicU64::new(1),
+            detached: AtomicBool::new(false),
             terminated: Mutex::new(false),
         };
         let (old, _rx) = client.install_turn_channel().unwrap();

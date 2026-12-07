@@ -1,0 +1,559 @@
+//! Only the explicit managed keeper launcher may replace a serving brain.
+//! The keeper supervises OS processes; it never opens SQLite or decodes an actor manifest.
+use crate::{
+    hot_bridge::{BridgeBroker, GateDecision},
+    hot_switch::{self, Brain, DeployStatus, Participants, StatusBook},
+};
+use serde_json::{json, Value};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::Mutex,
+};
+
+type Phase<T = ()> = Result<T, String>;
+
+#[derive(Clone)]
+pub(crate) struct Launch {
+    endpoint: String,
+    args: Vec<String>,
+}
+
+impl Launch {
+    pub fn new(endpoint: &str, args: &[String]) -> Phase<Self> {
+        // Relative data/config paths must not suddenly resolve inside the new release.
+        let mut iter = args.iter();
+        let mut out = Vec::new();
+        while let Some(flag) = iter.next() {
+            match flag.as_str() {
+                "--save-lan" | "--web-dist" | "--keeper-ipc" => {
+                    return Err(format!("{flag} is not a managed-serve option"))
+                }
+                "--no-open" => (),
+                "--lan" => out.push(flag.clone()),
+                "--port" | "--config" | "--data-dir" | "--auth-dir" | "--host" | "--origin"
+                | "--lan-address" => {
+                    let v = iter
+                        .next()
+                        .ok_or_else(|| format!("missing value for {flag}"))?;
+                    let value = if matches!(flag.as_str(), "--config" | "--data-dir" | "--auth-dir")
+                    {
+                        std::path::absolute(v)
+                            .map_err(|e| e.to_string())?
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        v.clone()
+                    };
+                    out.extend([flag.clone(), value]);
+                }
+                _ => return Err(format!("unknown managed serve option {flag}")),
+            }
+        }
+        let endpoint = if cfg!(unix) {
+            std::path::absolute(endpoint)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            endpoint.to_owned()
+        };
+        Ok(Self {
+            endpoint,
+            args: out,
+        })
+    }
+}
+
+struct Peer {
+    process: Child,
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+    release: PathBuf,
+    commit: String,
+    #[cfg(windows)]
+    _job: harness_tools::JobObject,
+}
+impl Peer {
+    fn spawn(release: &Path, launch: &Launch, mode: &str) -> Phase<Self> {
+        let release = std::fs::canonicalize(release).map_err(|e| e.to_string())?;
+        let meta: Value = serde_json::from_slice(
+            &std::fs::read(release.join("deploy-release.json")).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        let commit = meta["commit"]
+            .as_str()
+            .filter(|s| s.len() == 40 && s.bytes().all(|x| x.is_ascii_hexdigit()))
+            .ok_or("invalid staged release commit")?
+            .to_owned();
+        if meta["hot_protocol"] != harness_server::runtime_bridge::HOT_HANDOFF_VERSION {
+            return Err("release does not declare hot protocol 1; cold deployment required".into());
+        }
+        let mut cmd = Command::new(release.join(if cfg!(windows) {
+            "harness.exe"
+        } else {
+            "harness"
+        }));
+        cmd.current_dir(&release)
+            .args(["__keeper_brain", mode, &launch.endpoint])
+            .arg(&release)
+            .args(&launch.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW, not a second Job owner
+        #[cfg(windows)]
+        let job = harness_tools::JobObject::new().map_err(|e| e.to_string())?;
+        let mut process = cmd.spawn().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        job.assign_process(process.raw_handle().ok_or("brain handle missing")?.cast())
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            #[cfg(windows)]
+            _job: job,
+            input: process.stdin.take().unwrap(),
+            output: BufReader::new(process.stdout.take().unwrap()).lines(),
+            process,
+            release,
+            commit,
+        })
+    }
+    async fn send(&mut self, v: Value) -> Phase {
+        self.input
+            .write_all(format!("{v}\n").as_bytes())
+            .await
+            .map_err(|e| e.to_string())
+    }
+    async fn read(&mut self) -> Phase<Value> {
+        let line = self
+            .output
+            .next_line()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("brain control EOF")?;
+        serde_json::from_str(&line).map_err(|e| e.to_string())
+    }
+    async fn ack(&mut self) -> Phase<Value> {
+        let msg = self.read().await?;
+        if msg["ok"] != true {
+            return Err(msg["error"].as_str().unwrap_or("brain refused").to_owned());
+        }
+        Ok(msg)
+    }
+    async fn request(&mut self, v: Value) -> Phase<Value> {
+        self.send(v).await?;
+        self.ack().await
+    }
+    async fn reap(&mut self) -> Phase {
+        if self
+            .process
+            .try_wait()
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            self.process.start_kill().map_err(|e| e.to_string())?;
+        }
+        self.process.wait().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+pub(crate) struct Manager {
+    launch: Launch,
+    active: Arc<Mutex<Option<Peer>>>,
+    book: Arc<StatusBook>,
+    broker: BridgeBroker,
+    serving: std::sync::RwLock<Option<(u32, String)>>,
+}
+impl Manager {
+    pub async fn start(
+        launch: Launch,
+        release: &Path,
+        book: Arc<StatusBook>,
+        broker: BridgeBroker,
+    ) -> Phase<Arc<Self>> {
+        let mut peer = Peer::spawn(release, &launch, "initial")?;
+        peer.send(json!({"op":"start"})).await?;
+        let ready = peer.ack().await?;
+        if ready["phase"] != "serving" {
+            return Err("initial brain did not open admission".into());
+        }
+        let pid = peer.process.id().ok_or("initial brain exited")?;
+        let commit = peer.commit.clone();
+        Ok(Arc::new(Self {
+            launch,
+            active: Arc::new(Mutex::new(Some(peer))),
+            book,
+            broker,
+            serving: std::sync::RwLock::new(Some((pid, commit))),
+        }))
+    }
+    pub(crate) fn serving(&self) -> Option<(u32, String)> {
+        self.serving.read().unwrap().clone()
+    }
+
+    pub async fn queue(self: &Arc<Self>, release: &Path, deployer: Option<String>) -> Phase<Value> {
+        let mut slot = self
+            .active
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| "another hot deploy is in progress".to_string())?;
+        let old = slot.as_mut().ok_or("no serving brain")?;
+        let destination = std::fs::canonicalize(release).map_err(|e| e.to_string())?;
+        let id = self.book.queue();
+        if let Some(session) = &deployer {
+            if let Err(reason) = old
+                .request(json!({"op":"arm","deploy_id":id,"session":session}))
+                .await
+            {
+                self.book.finish(
+                    id,
+                    DeployStatus::NotSwitched {
+                        reason: reason.clone(),
+                    },
+                );
+                return Err(reason);
+            }
+        }
+        let manager = self.clone();
+        tokio::spawn(async move {
+            let old = slot.take().unwrap();
+            let mut p = Deployment {
+                manager: manager.clone(),
+                id,
+                deployer,
+                previous_release: old.release.clone(),
+                old_commit: old.commit.clone(),
+                active: Some(old),
+                candidate: None,
+                replacement: None,
+                destination,
+                released: false,
+                old_known_serving: true,
+            };
+            let result = hot_switch::switch(&manager.book, id, &mut p).await;
+            if !matches!(result, DeployStatus::RecoveryFailed { .. }) {
+                let line = match &result {
+                    DeployStatus::Switched => format!(
+                        "[部署 {id}] 已切换到 {}。可验证当前服务版本。",
+                        p.active.as_ref().unwrap().commit
+                    ),
+                    DeployStatus::NotSwitched { reason } => {
+                        format!("[部署 {id}] 未切换：{reason}；当前仍为 {}。", p.old_commit)
+                    }
+                    _ => unreachable!(),
+                };
+                // After GO, the next request must see a serving process first.
+                if p.released {
+                    manager
+                        .broker
+                        .release_all(id, p.deployer.as_deref(), &line, GateDecision::Release)
+                        .await;
+                }
+                *slot = p.active.take();
+            }
+        });
+        Ok(json!({"ok":true,"status":"queued","deploy_id":id}))
+    }
+}
+
+struct Deployment {
+    manager: Arc<Manager>,
+    id: u64,
+    deployer: Option<String>,
+    previous_release: PathBuf,
+    old_commit: String,
+    destination: PathBuf,
+    active: Option<Peer>,
+    candidate: Option<Peer>,
+    replacement: Option<Peer>,
+    released: bool,
+    old_known_serving: bool,
+}
+impl Deployment {
+    fn peer(&mut self, target: Brain) -> &mut Option<Peer> {
+        match target {
+            Brain::Candidate => &mut self.candidate,
+            Brain::Previous => &mut self.replacement,
+        }
+    }
+}
+impl Participants for Deployment {
+    async fn prepare(&mut self) -> Phase {
+        self.candidate = Some(Peer::spawn(
+            &self.destination,
+            &self.manager.launch,
+            "standby",
+        )?);
+        self.candidate
+            .as_mut()
+            .unwrap()
+            .send(json!({"op":"start"}))
+            .await?;
+        let ready = self.candidate.as_mut().unwrap().ack().await?;
+        if ready["phase"] != "prepared" {
+            return Err("candidate not prepared".into());
+        }
+        Ok(())
+    }
+    async fn release(&mut self) -> Phase<Vec<u8>> {
+        let old = self.active.as_mut().unwrap();
+        let fenced = old.request(json!({"op":"fence","deploy_id":self.id})).await;
+        let manifest = match fenced {
+            Ok(v) => v["manifest"]
+                .as_str()
+                .ok_or("missing handoff manifest")?
+                .as_bytes()
+                .to_vec(),
+            Err(reason) => return Err(reason),
+        };
+        // The new executable must recognize the manifest before the old writer is told to exit.
+        let m = std::str::from_utf8(&manifest).map_err(|e| e.to_string())?;
+        self.candidate
+            .as_mut()
+            .unwrap()
+            .request(json!({"op":"validate","manifest":m}))
+            .await?;
+        *self.manager.serving.write().unwrap() = None;
+        self.old_known_serving = false; // Lost reply after COMMIT is not evidence of an old serving brain.
+        old.request(json!({"op":"detach","deploy_id":self.id,"manifest":m}))
+            .await?;
+        let status = old.process.wait().await.map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("old writer did not exit cleanly".into());
+        }
+        self.active.take();
+        self.manager.broker.reap_unfenced(self.id).await;
+        self.released = true;
+        Ok(manifest)
+    }
+    async fn resume_old_after_refusal(&mut self, reason: &str) -> Phase {
+        if !self.old_known_serving {
+            return Err("old brain no longer confirmed serving".into());
+        }
+        let line = format!(
+            "[部署 {}] 未切换：{}；当前仍为 {}。",
+            self.id, reason, self.old_commit
+        );
+        self.active
+            .as_mut()
+            .unwrap()
+            .request(json!({"op":"abort","deploy_id":self.id,"deployer":self.deployer,"line":line}))
+            .await?;
+        Ok(())
+    }
+    async fn attach(&mut self, target: Brain, manifest: &[u8]) -> Phase {
+        if target == Brain::Previous {
+            self.replacement = Some(Peer::spawn(
+                &self.previous_release,
+                &self.manager.launch,
+                "standby",
+            )?);
+            self.replacement
+                .as_mut()
+                .unwrap()
+                .send(json!({"op":"start"}))
+                .await?;
+            self.replacement.as_mut().unwrap().ack().await?;
+        }
+        let ack=self.peer(target).as_mut().unwrap().request(json!({"op":"attach","manifest":std::str::from_utf8(manifest).map_err(|e|e.to_string())?})).await?;
+        if ack["phase"] != "ready" {
+            return Err("missing pre-GO ready".into());
+        }
+        Ok(())
+    }
+    async fn go(&mut self, target: Brain) -> Phase {
+        self.peer(target)
+            .as_mut()
+            .unwrap()
+            .send(json!({"op":"go"}))
+            .await?;
+        self.active = self.peer(target).take();
+        Ok(())
+    }
+    async fn serving_after_go(&mut self) -> Phase {
+        let ack = self.active.as_mut().unwrap().ack().await?;
+        if ack["phase"] != "serving" {
+            return Err("adopter did not start serving after GO".into());
+        }
+        let peer = self.active.as_ref().unwrap();
+        *self.manager.serving.write().unwrap() = Some((
+            peer.process.id().ok_or("adopter exited")?,
+            peer.commit.clone(),
+        ));
+        Ok(())
+    }
+    async fn reap(&mut self, target: Brain) -> Phase {
+        if let Some(mut peer) = self.peer(target).take() {
+            peer.reap().await?
+        }
+        Ok(())
+    }
+    async fn terminate_bridges(&mut self) {
+        *self.manager.serving.write().unwrap() = None;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.manager.broker.release_all(
+                self.id,
+                self.deployer.as_deref(),
+                "recovery_failed",
+                GateDecision::Terminate,
+            ),
+        )
+        .await;
+        // Give Node one bounded cleanup opportunity; never let a parked SDK reach its 600s timeout.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        self.manager.broker.stop_all().await;
+        if let Some(mut peer) = self.active.take() {
+            let _ = peer.reap().await;
+        }
+    }
+}
+
+pub(crate) fn frame(value: Value) -> io::Result<()> {
+    use std::io::Write;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{value}")?;
+    stdout.flush()
+}
+pub(crate) type Commands = tokio::sync::mpsc::Receiver<Value>;
+pub(crate) fn read_commands() -> Commands {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            let Ok(v) = serde_json::from_str(&line) else {
+                break;
+            };
+            if tx.blocking_send(v).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+pub(crate) fn reply(result: Result<(), String>) -> Value {
+    match result {
+        Ok(()) => json!({"ok":true}),
+        Err(error) => json!({"ok":false,"error":error}),
+    }
+}
+pub(crate) async fn serve_brain(
+    server: harness_server::Server,
+    runtime: Arc<harness_server::runtime_bridge::RuntimeService>,
+    store: harness_store::Store,
+    port: u16,
+    sockets: Vec<std::net::SocketAddr>,
+    manifest: Option<Vec<u8>>,
+    mut commands: Commands,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ingress = harness_server::HotWriteGate::default();
+    let server = server.with_hot_write_gate(ingress.clone());
+    let needs_go = manifest.is_some();
+    let (go, proceed) = tokio::sync::oneshot::channel::<()>();
+    let (bound, listening) = tokio::sync::oneshot::channel::<()>();
+    let (ready, serving) = tokio::sync::oneshot::channel::<()>();
+    let r = runtime.clone();
+    let writer = store.clone();
+    let mut http = tokio::spawn(server.serve_lan_after_go(
+        port,
+        sockets,
+        move |_| {
+            let _ = bound.send(());
+        },
+        async move {
+            proceed.await.map_err(io::Error::other)?;
+            if let Some(bytes) = manifest {
+                writer.activate_hot_writer();
+                r.hot_attach_after_go(&bytes)
+                    .await
+                    .map_err(io::Error::other)?;
+            }
+            Ok(())
+        },
+        move || {
+            let _ = ready.send(());
+        },
+        std::future::pending(),
+    ));
+    tokio::select! {
+        b=listening=>b?,
+        result=&mut http=>{result??;return Err("server exited before bind".into())}
+    }
+    if needs_go {
+        frame(json!({"ok":true,"phase":"ready"}))?;
+        if commands
+            .recv()
+            .await
+            .as_ref()
+            .and_then(|x| x["op"].as_str())
+            != Some("go")
+        {
+            return Err("adopter stopped before GO".into());
+        }
+    }
+    go.send(()).map_err(|_| "bound server exited")?;
+    tokio::select! {
+        x=serving=>x?,
+        result=&mut http=>{result??;return Err("server exited before admission".into())}
+    }
+    frame(json!({"ok":true,"phase":"serving"}))?;
+    while let Some(cmd) = commands.recv().await {
+        let id = cmd["deploy_id"].as_u64().ok_or("missing deployment id")?;
+        let result = match cmd["op"].as_str() {
+            Some("arm") => reply(
+                runtime
+                    .hot_arm_session(cmd["session"].as_str().ok_or("missing session")?, id)
+                    .await,
+            ),
+            Some("fence") => match runtime.hot_fence_manifest(id, &ingress).await {
+                Ok(bytes) => json!({"ok":true,"manifest":String::from_utf8(bytes)?}),
+                Err(e) => reply(Err(e)),
+            },
+            Some("abort") => {
+                let result = runtime
+                    .hot_abort(
+                        id,
+                        cmd["deployer"].as_str(),
+                        cmd["line"].as_str().unwrap_or("deployment not switched"),
+                    )
+                    .await;
+                if result.is_ok() { ingress.reopen(); }
+                reply(result)
+            }
+            Some("detach") => {
+                let bytes = cmd["manifest"]
+                    .as_str()
+                    .ok_or("missing handoff manifest")?
+                    .as_bytes();
+                runtime.hot_commit_detach(id, bytes).await?;
+                // Never run cold teardown here: the continuing SDK query belongs
+                // to the keeper. Close the writer before acknowledging, then exit
+                // (which also closes HTTP, WS and all other process-owned handles).
+                store.shutdown()?;
+                frame(json!({"ok":true,"phase":"released"}))?;
+                std::process::exit(0);
+            }
+            _ => return Err("unexpected active brain command".into()),
+        };
+        frame(result)?;
+    }
+    // Keeper gone/cold stop. Hot detach is the ONLY path that may skip cleanup.
+    http.abort();
+    runtime.shutdown_backends(Duration::from_secs(5)).await;
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "hot_fault_tests.rs"]
+mod hot_fault_tests;

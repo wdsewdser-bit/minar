@@ -2,21 +2,47 @@
 // and reports only counters/boolean witnesses from this synthetic conversation.
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
-const [reportPath, releaseDir] = process.argv.slice(2);
+const [reportPath, releaseDir, beforeGate, afterGate] = process.argv.slice(2);
+const withProcesses = Boolean(beforeGate && afterGate);
 if (!reportPath || !releaseDir) throw Error('usage: hot-deploy-e2e-upstream.mjs <report-path> <candidate-release-dir>');
 
 const fixtureKey = 'sk-ant-minar-synthetic-not-a-secret';
-const steps = [
-  { id: 'toolu_01TESTDEPLOY000000000001', name: 'mcp__harness__deploy_hot', input: { release_dir: releaseDir } },
-  { id: 'toolu_01TESTDEPLOY000000000002', name: 'mcp__harness__read', input: { path: 'fixture.txt' } },
-  null,
-];
+const tool = (ordinal, name, input) => ({
+  id: 'toolu_01TESTDEPLOY' + String(ordinal).padStart(12, '0'),
+  name: 'mcp__harness__' + name,
+  input,
+});
+const deploy = tool(1, 'deploy_hot', { release_dir: releaseDir });
+const read = tool(2, 'read', { path: 'fixture.txt' });
+const start = tool(3, 'run_code', { code: `
+  const daemon = await h.daemon_start('hot-dev', 'node synthetic-hot-dev-server.cjs', { max_log_lines: 5000 });
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const logs = await h.daemon_logs('hot-dev', { lines: 5000 });
+    if (logs.lines.some(line => line.text === 'stdout-hot-1') &&
+        logs.lines.some(line => line.text === 'stderr-hot-1')) {
+      console.log('hot-daemon-start:' + daemon.pid);
+      return;
+    }
+  }
+  throw Error('initial stdout/stderr not observed');
+` });
+const open = tool(4, 'browser', { steps: [
+  { action: 'open', url: 'about:blank' },
+  { action: 'eval', js: 'window.__hotMarker = 73' },
+] });
+const mutate = tool(5, 'browser', { steps: [
+  { action: 'eval', js: 'window.__hotMarker += 5' },
+] });
+const steps = withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null];
+const deployRequest = withProcesses ? 3 : 1;
 const report = {
   requests: 0, models: [], tools: [], same_prefix: true,
   second_has_queued: false, second_has_verdict: false, third_has_read_result: false,
-  error: null,
+  error: null, gate: null, same_tab: false,
+  daemon_pid_before: null, same_daemon_pid: false, complete_daemon_logs: false,
+
 };
 let firstPrefix;
 const save = () => {
@@ -57,6 +83,40 @@ function textOf(content) {
     Array.isArray(content) ? content.filter(b => b.type === 'text').map(b => b.text).join('\n') : '';
 }
 
+async function waitFor(path) {
+  const deadline = Date.now() + 40_000;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) throw Error('fixture gate timed out');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+function browserResult(messages, call) {
+  const output = textOf(resultFor(messages, call.id)?.result?.content);
+  const result = JSON.parse(output);
+  if (result.error) throw Error('browser call failed');
+  return result.completed.at(-1).result;
+}
+
+function checkLogs(expected) {
+  return tool(6, 'run_code', { code: `
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const logs = await h.daemon_logs('hot-dev', { lines: 5000 });
+      if (logs.total_lines < 2 * ${expected}) continue;
+      let complete = !logs.truncated && logs.dropped_lines === 0 &&
+        logs.total_lines === 2 * ${expected};
+      for (const stream of ['stdout', 'stderr']) {
+        const rows = logs.lines.filter(line => line.stream === stream);
+        complete &&= rows.length === ${expected} &&
+          rows.every((line, index) => line.text === stream + '-hot-' + (index + 1));
+      }
+      console.log('hot-daemon-finish:' + logs.pid + ':' + complete);
+      return;
+    }
+    throw Error('daemon watcher did not collect the expected output');
+  ` });
+}
+
 async function request(req, res) {
   const route = req.url.split('?')[0];
   if (req.method !== 'POST' || !['/v1/messages', '/v1/messages/count_tokens'].includes(route)) {
@@ -75,7 +135,7 @@ async function request(req, res) {
     return;
   }
   const index = ++report.requests;
-  const tool = steps[index - 1];
+  let nextTool = steps[index - 1];
   try {
     let raw = '';
     req.setEncoding('utf8');
@@ -86,12 +146,21 @@ async function request(req, res) {
       throw Error('unexpected request');
     }
     report.models.push(body.model);
-    report.tools.push(tool?.name ?? null);
     const prefix = JSON.stringify([body.system, body.tools]);
     firstPrefix ??= prefix;
     report.same_prefix &&= prefix === firstPrefix;
-    if (index === 2) {
-      const queued = resultFor(body.messages, steps[0].id);
+    if (withProcesses && index === 3) {
+      const daemon = textOf(resultFor(body.messages, start.id)?.result?.content);
+      report.daemon_pid_before = Number(daemon.match(/hot-daemon-start:(\d+)/)?.[1]);
+      if (!report.daemon_pid_before || browserResult(body.messages, open).data !== 73) {
+        throw Error('missing daemon and browser setup witnesses');
+      }
+      report.gate = 'before_deploy';
+      save();
+      await waitFor(beforeGate);
+    }
+    if (index === deployRequest + 1) {
+      const queued = resultFor(body.messages, deploy.id);
       // Both witnesses must name the same deploy. Only the second request
       // can prove the queued result was followed by a released SDK hook.
       try {
@@ -103,14 +172,36 @@ async function request(req, res) {
           report.second_has_verdict = tail.split(marker).length === 2;
         }
       } catch { /* The report keeps the failed witness. */ }
-    } else if (index === 3) {
-      const read = resultFor(body.messages, steps[1].id);
-      report.third_has_read_result = textOf(read?.result?.content).includes('after-go fixture');
+      if (withProcesses && !report.second_has_verdict) throw Error('cutover did not complete');
+    } else if (index === deployRequest + 2) {
+      const result = resultFor(body.messages, read.id);
+      report.third_has_read_result = textOf(result?.result?.content).includes('after-go fixture');
     }
+    if (withProcesses && index === 6) {
+      const initial = browserResult(body.messages, open);
+      const resumed = browserResult(body.messages, mutate);
+      if (!initial.tab || initial.tab !== resumed.tab || resumed.data !== 78) {
+        throw Error('resumed CDP did not mutate the original tab');
+      }
+      report.same_tab = true;
+      report.gate = 'after_browser';
+      save();
+      await waitFor(afterGate);
+      const expected = Number(readFileSync(afterGate, 'utf8'));
+      if (!Number.isSafeInteger(expected) || expected < 2) throw Error('invalid daemon witness count');
+      nextTool = checkLogs(expected);
+    }
+    if (withProcesses && index === 7) {
+      const logs = textOf(resultFor(body.messages, checkLogs(2).id)?.result?.content);
+      const [, pid, complete] = logs.match(/hot-daemon-finish:(\d+):(true|false)/) ?? [];
+      report.same_daemon_pid = Number(pid) === report.daemon_pid_before;
+      report.complete_daemon_logs = complete === 'true';
+    }
+    report.tools.push(nextTool?.name ?? null);
     save();
-    reply(res, body.model, index, tool);
-  } catch {
-    report.error = 'invalid or unexpected model request';
+    reply(res, body.model, index, nextTool);
+  } catch (error) {
+    report.error = 'invalid or unexpected model request: ' + error.message;
     save();
     if (!res.headersSent) res.writeHead(422);
     res.end();

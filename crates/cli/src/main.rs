@@ -3,6 +3,7 @@
 mod hot;
 mod hot_bridge;
 mod hot_ipc;
+mod hot_managed;
 mod hot_process;
 mod hot_switch;
 
@@ -24,7 +25,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if command.as_deref() == Some("keeper") {
         return hot::entry(args.collect()).await;
     }
-    if command.as_deref() != Some("serve") {
+    if command.as_deref()==Some("deploy") {
+        let v:Vec<_>=args.collect();
+        if v.len()==4 && v[0]=="--hot" && v[2]=="--keeper-ipc" {
+            println!("{}",hot::queue_deploy(&v[3],std::path::Path::new(&v[1]),None).await?);
+            return Ok(());
+        }
+        return Err("Usage: harness deploy --hot <staged-release> --keeper-ipc <local-endpoint>".into())
+    }
+    let mut managed=None;
+    if command.as_deref()==Some("__keeper_brain") {
+        let mode=args.next().ok_or("missing brain mode")?;
+        let endpoint=args.next().ok_or("missing keeper endpoint")?;
+        let release=PathBuf::from(args.next().ok_or("missing staged release")?);
+        let mut commands=hot_managed::read_commands();
+        if commands.recv().await.as_ref().and_then(|x|x["op"].as_str())!=Some("start") {
+            return Err("managed brain not started by supervisor".into())
+        }
+        managed=Some((mode,endpoint,release,commands));
+    } else if command.as_deref() != Some("serve") {
         let code = harness_cli::client::entry(command, args.collect()).await;
         std::process::exit(code);
     }
@@ -34,11 +53,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut auth_dir = home;
     let mut config_path: Option<PathBuf> = None;
     let mut keeper_ipc = None;
-    let mut web_dist_override: Option<PathBuf> = None;
+    let mut web_dist_override: Option<PathBuf> = managed.as_ref().map(|m|m.2.join("web/dist"));
     let mut hosts = Vec::new();
     let mut origins = Vec::new();
     let mut lan_enabled = false;
-    let mut no_open = false;
+    let mut no_open = managed.is_some();
     let mut save_lan = false;
     let mut lan_overrides: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
@@ -70,10 +89,44 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if port == 0 {
         return Err("serve requires a nonzero port".into());
     }
+    let _keeper_owner = match keeper_ipc.as_deref() {
+        Some(endpoint) if managed.is_none() => Some(hot::register_cold_brain(endpoint).await?),
+        _ => None,
+    };
+    if let Some((_,endpoint,_,_))=&managed { keeper_ipc=Some(endpoint.clone()); }
     Allowlist::add_loopback(port, &mut hosts, &mut origins);
 
-    let cfg = AppConfig::load(config_path.as_deref(), &auth_dir)?;
     let effective_config=config_path.clone().unwrap_or_else(||auth_dir.join("config.json"));
+    let mut hot_manifest=None;
+    if let Some((mode,_,release,commands))=&mut managed {
+        match mode.as_str() {
+            "initial"=>{},
+            "standby"=>{
+                hot::preflight(release,&data,&effective_config)?;
+                hot_managed::frame(serde_json::json!({"ok":true,"phase":"prepared"}))?;
+                while let Some(cmd)=commands.recv().await{
+                    let m=cmd["manifest"].as_str().ok_or("missing handoff manifest")?;
+                    match cmd["op"].as_str(){
+                        Some("validate")=>{
+                            let result=RuntimeService::hot_validate_manifest(m.as_bytes());
+                            hot_managed::frame(hot_managed::reply(result))?;
+                        }
+                        Some("attach")=>{
+                            RuntimeService::hot_validate_manifest(m.as_bytes())?;
+                            hot_manifest=Some(m.as_bytes().to_vec());break
+                        }
+                        _=>return Err("expected validate/attach before GO".into()),
+                    }
+                }
+                if hot_manifest.is_none(){return Err("standby cancelled before attach".into())}
+            }
+            _=>return Err("unknown brain mode".into()),
+        }
+    }
+    let cfg = if hot_manifest.is_some() {
+        let raw:serde_json::Value=serde_json::from_slice(&std::fs::read(&effective_config)?)?;
+        AppConfig::parse_current_config(raw)?
+    }else{AppConfig::load(config_path.as_deref(), &auth_dir)?};
     if !effective_config.is_file(){std::fs::create_dir_all(&auth_dir)?;let mut value=serde_json::to_value(&cfg)?;value["schema_version"]=serde_json::json!(AppConfig::CURRENT_SCHEMA_VERSION);std::fs::write(&effective_config,serde_json::to_string_pretty(&value)?)?;}
     // 局域网地址必须显式登记进精确 Host/Origin 白名单 / LAN addresses join the exact Host/Origin allowlist.
     let lan_ips = resolve_lan_addresses(&cfg.lan, lan_enabled, &lan_overrides)?;
@@ -97,17 +150,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let store = Store::open(StoreConfig::new(&data))?;
-    let mut server = Server::new(store.clone(), Allowlist::new(hosts, origins)?)?;
+    let store = if hot_manifest.is_some(){Store::open_hot(StoreConfig::new(&data))?}else{Store::open(StoreConfig::new(&data))?};
+    let allowlist=Allowlist::new(hosts,origins)?;
+    let mut server = if hot_manifest.is_some(){Server::new_hot(store.clone(),allowlist)?}else{Server::new(store.clone(), allowlist)?};
     let registry = cfg.build_registry_for_data(server.dispatcher.clone(), Some(data));
     if let Some(endpoint) = keeper_ipc {
         registry.set_keeper_processes(Arc::new(hot_process::ProcessClient(endpoint.clone())))?;
+        if managed.is_some(){
+            let address=endpoint.clone();
+            registry.agy_mcp().set_hot_deployer(move |sid,release| {
+                let address=address.clone();
+                Box::pin(async move {hot::queue_deploy(&address,&release,Some(&sid)).await.map_err(|e|e.to_string())})
+            });
+        }
         registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::with_runner(
             Default::default(), Arc::new(hot::KeeperClaudeRunner::new(endpoint)),
         )));
     }
     registry.set_store(store.clone());
     registry.configure_catalog(effective_config,cfg.providers.clone());
+    if hot_manifest.is_none() {
     registry.check_all().await;
     if let Some(agy) = registry.agy_bridge() {
         let sessions = store.read_with(|c| {
@@ -136,24 +198,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("Warning: claude-bridge [{}]: {}", w.code, w.message);
         }
     }
-    let runtime = Arc::new(RuntimeService::new(
-        store,
-        server.dispatcher.clone(),
-        registry,
-        cfg.to_tier_bindings(),
-    )?);
-    // config.json 改过的档位覆盖 DB 缓存 / Apply tier edits made in config.json over the DB cache.
-    let synced = runtime.sync_config_tiers(&AppConfig::builtin_tier_bindings())?;
-    if !synced.is_empty() {
-        eprintln!("config.json tier bindings applied: {synced:?}");
     }
+    let runtime = if let Some(bytes)=hot_manifest.as_deref() {
+        let r=Arc::new(RuntimeService::assemble_pre_resume(store.clone(),server.dispatcher.clone(),registry,cfg.to_tier_bindings()));
+        r.hot_bind_manifest(bytes).await?;
+        r
+    }else{
+        let r=Arc::new(RuntimeService::new(store.clone(),server.dispatcher.clone(),registry,cfg.to_tier_bindings())?);
+        let synced=r.sync_config_tiers(&AppConfig::builtin_tier_bindings())?;
+        if !synced.is_empty(){eprintln!("config.json tier bindings applied: {synced:?}");}
+        r
+    };
     let runtime_for_shutdown = Arc::clone(&runtime);
     server = server
         .with_runtime(runtime)
         .with_web_dist(web_dist);
-    server
-        .auth
-        .bootstrap(&load_or_create_key(&auth_dir)?, now_ms())?;
+    if hot_manifest.is_none(){
+        server.auth.bootstrap(&load_or_create_key(&auth_dir)?,now_ms())?;
+    }
     let auth = server.auth.clone();
     let ready = move || {
         eprintln!("Harness listening on 127.0.0.1:{port}");
@@ -166,6 +228,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     };
     let sockets: Vec<SocketAddr> = lan_ips.iter().map(|ip| lan::socket_for(*ip, port)).collect();
+    if let Some((_,_,_,commands))=managed {
+        return hot_managed::serve_brain(server,runtime_for_shutdown,store,port,sockets,hot_manifest,commands).await
+    }
     let serve_result = server
         .serve_lan_ready(
             port,

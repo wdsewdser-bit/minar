@@ -37,7 +37,7 @@ pub struct TierDecision {
  pub adopted:bool,pub reason:String,pub downgrade_streak:u8,
  pub switch_breaks_cache:bool,pub cache_rebuild:bool,
 }
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TierHistory {candidate:Option<(AutoTierMode,u8,u8)>,streak:u8}
 fn effort_rank(e:ThinkingLevel)->u8 {match e {ThinkingLevel::Off=>0,ThinkingLevel::Low=>1,ThinkingLevel::Medium=>2,ThinkingLevel::High=>3,ThinkingLevel::XHigh=>4,ThinkingLevel::Max=>5}}
 impl TierHistory {

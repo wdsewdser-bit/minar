@@ -6,10 +6,13 @@ use std::{
     collections::HashMap,
     io::{self, Read, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{mpsc, Mutex as AsyncMutex},
 };
 
@@ -26,9 +29,23 @@ pub(crate) enum BridgeCommand {
     BridgeAttach {
         bridge_id: String,
     },
+    /// Only the keeper needs this when the brain is no longer serving.
+    BridgeGate {
+        bridge_id: String,
+        deploy_id: u64,
+        decision: GateDecision,
+        line: Option<String>,
+    },
     BridgeStop {
         bridge_id: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GateDecision {
+    Release,
+    Terminate,
 }
 
 const CHUNK: usize = 8192;
@@ -37,16 +54,63 @@ const GAP_OUTPUT_CHUNKS: usize = (16 * 1024 * 1024) / CHUNK;
 struct ChildIo {
     stdin: mpsc::Sender<Vec<u8>>,
     stdout: AsyncMutex<Output>,
+    released: tokio::sync::watch::Sender<u64>,
 }
 
 struct Output {
-    queue: mpsc::Receiver<Vec<u8>>,
+    queue: mpsc::Receiver<RelayBlock>,
     pending: Vec<u8>,
     offset: usize,
+    fence: Option<u64>,
+}
+
+// Test a line prefix across OS reads; arbitrary SDK responses/results are never
+// parsed or accumulated here. Only the small, fixed-shape control record is read.
+const FENCE_PREFIX: &[u8] = br#"{"type":"event","event":"hot_fence","#;
+#[derive(Default)]
+struct FenceScanner {
+    matched: usize,
+    control: Vec<u8>,
+    skip_line: bool,
+}
+impl FenceScanner {
+    fn scan(&mut self, byte: u8) -> Option<u64> {
+        if byte == b'\n' {
+            let id = if self.matched == FENCE_PREFIX.len() {
+                serde_json::from_slice::<serde_json::Value>(&self.control)
+                    .ok()
+                    .and_then(|v| v["data"]["deploy_id"].as_u64())
+            } else {
+                None
+            };
+            self.matched = 0;
+            self.skip_line = false;
+            self.control.clear();
+            return id;
+        }
+        if !self.skip_line {
+            if self.matched == FENCE_PREFIX.len() {
+                self.control.push(byte);
+            } else if byte == FENCE_PREFIX[self.matched] {
+                self.matched += 1;
+                if self.matched == FENCE_PREFIX.len() {
+                    self.control.extend_from_slice(FENCE_PREFIX);
+                }
+            } else {
+                self.skip_line = true;
+            }
+        }
+        None
+    }
+}
+enum RelayBlock {
+    Bytes(Vec<u8>),
+    Fence(u64),
 }
 
 // Ownership of the kill handle stays in the keeper registry, never the IPC attachment.
 struct OwnedChild {
+    last_fence: Arc<AtomicU64>,
     io: Arc<ChildIo>,
     kill: Arc<dyn Fn() + Send + Sync>,
 }
@@ -67,11 +131,35 @@ impl OwnedChild {
         // Bounded in bytes even with no brain attached. Once full, the child's
         // OS stdout pipe supplies backpressure; no line parsing or spill log.
         let (out_tx, out_rx) = mpsc::channel(GAP_OUTPUT_CHUNKS);
+        let last_fence = Arc::new(AtomicU64::new(0));
+        let scanned = last_fence.clone();
         std::thread::spawn(move || {
             let mut buf = [0; CHUNK];
+            let mut scanner = FenceScanner::default();
             while let Ok(n) = stdout.read(&mut buf) {
-                if n == 0 || out_tx.blocking_send(buf[..n].to_vec()).is_err() {
+                if n == 0 {
                     break;
+                }
+                let mut start = 0;
+                for (i, byte) in buf[..n].iter().enumerate() {
+                    if let Some(id) = scanner.scan(*byte) {
+                        scanned.store(id, Ordering::Release);
+                        if out_tx
+                            .blocking_send(RelayBlock::Bytes(buf[start..=i].to_vec()))
+                            .is_err()
+                            || out_tx.blocking_send(RelayBlock::Fence(id)).is_err()
+                        {
+                            return;
+                        }
+                        start = i + 1;
+                    }
+                }
+                if start < n
+                    && out_tx
+                        .blocking_send(RelayBlock::Bytes(buf[start..n].to_vec()))
+                        .is_err()
+                {
+                    return;
                 }
             }
         });
@@ -84,13 +172,16 @@ impl OwnedChild {
             }
         });
         Self {
+            last_fence,
             kill,
             io: Arc::new(ChildIo {
                 stdin: in_tx,
+                released: tokio::sync::watch::channel(0).0,
                 stdout: AsyncMutex::new(Output {
                     queue: out_rx,
                     pending: Vec::new(),
                     offset: 0,
+                    fence: None,
                 }),
             }),
         }
@@ -98,7 +189,7 @@ impl OwnedChild {
 }
 
 #[derive(Default, Clone)]
-pub(crate) struct BridgeBroker(Arc<Mutex<HashMap<String, OwnedChild>>>);
+pub(crate) struct BridgeBroker(Arc<Mutex<HashMap<String, OwnedChild>>>, Arc<AsyncMutex<()>>);
 
 async fn status(
     link: &mut BufReader<impl AsyncRead + AsyncWrite + Unpin>,
@@ -114,6 +205,69 @@ async fn status(
 }
 
 impl BridgeBroker {
+    /// A cold brain is the unique owner until its control connection closes.
+    /// Detaching a single stdio link is *not* a brain exit. The owner connection
+    /// is opened before cold startup (including any probe that can spawn Node).
+    pub(crate) async fn cold_owner(
+        &self,
+        mut link: BufReader<impl AsyncRead + AsyncWrite + Unpin>,
+    ) -> io::Result<()> {
+        let Ok(_owner) = self.1.try_lock() else {
+            return status(
+                &mut link,
+                Some("keeper already has a brain or is reaping it".into()),
+            )
+            .await;
+        };
+        self.stop_all().await;
+        status(&mut link, None).await?;
+        // An unsolicited EOF is a cold shutdown/crash: no hot manifest to adopt.
+        let result = link.read_u8().await;
+        self.stop_all().await;
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected cold owner frame",
+            )),
+        }
+    }
+
+    pub(crate) fn own_managed(&self) -> io::Result<tokio::sync::OwnedMutexGuard<()>> {
+        self.1
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| io::Error::other("another brain owns the keeper"))
+    }
+    pub(crate) async fn release_all(
+        &self,
+        id: u64,
+        deployer: Option<&str>,
+        line: &str,
+        decision: GateDecision,
+    ) {
+        let children: Vec<_> = self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, c)| {
+                key.strip_prefix("session:")
+                    .map(|sid| (sid.to_owned(), c.io.clone()))
+            })
+            .collect();
+        let op = match decision {
+            GateDecision::Release => "hot_release",
+            GateDecision::Terminate => "hot_terminate",
+        };
+        for (sid, io) in children {
+            let msg = serde_json::json!({"id":format!("keeper-{op}-{id}"),"op":op,"params":{"deploy_id":id,"line":if deployer==Some(sid.as_str()) || matches!(decision, GateDecision::Terminate){Some(line)}else{None}}});
+            if io.stdin.send(format!("{msg}\n").into_bytes()).await.is_ok() {
+                io.released.send_replace(id);
+            }
+        }
+    }
     pub(crate) async fn serve(
         &self,
         cmd: BridgeCommand,
@@ -147,6 +301,37 @@ impl BridgeBroker {
                 .map_err(io::Error::other)?;
                 status(&mut link, result.err()).await
             }
+            BridgeCommand::BridgeGate {
+                bridge_id,
+                deploy_id,
+                decision,
+                line,
+            } => {
+                let io = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .get(&bridge_id)
+                    .map(|child| child.io.clone());
+                let Some(io) = io else {
+                    return status(&mut link, Some("unknown bridge".into())).await;
+                };
+                let op = match decision {
+                    GateDecision::Release => "hot_release",
+                    GateDecision::Terminate => "hot_terminate",
+                };
+                let frame = serde_json::json!({"op":op,"id":format!("keeper-{op}-{deploy_id}"),
+                    "params":{"deploy_id":deploy_id,"line":line}});
+                let result = io.stdin.send(format!("{frame}\n").into_bytes()).await;
+                if result.is_ok() {
+                    io.released.send_replace(deploy_id);
+                }
+                status(
+                    &mut link,
+                    result.err().map(|_| "bridge stdin closed".to_owned()),
+                )
+                .await
+            }
             BridgeCommand::BridgeStop { bridge_id } => {
                 let removed = self.0.lock().unwrap().remove(&bridge_id);
                 if let Some(child) = removed {
@@ -176,25 +361,72 @@ impl BridgeBroker {
                 // reader may already have pulled some pipelined bridge stdin.
                 let (mut from_brain, mut to_brain) = tokio::io::split(link);
                 let incoming = async {
-                    let mut buf = [0; CHUNK];
+                    let mut buf = Vec::new();
+                    let mut from_brain = BufReader::new(&mut from_brain);
                     loop {
-                        let n = from_brain.read(&mut buf).await?;
-                        if n == 0 {
+                        buf.clear();
+                        if from_brain.read_until(b'\n', &mut buf).await? == 0 {
                             return Ok(());
                         }
-                        io.stdin.send(buf[..n].to_vec()).await.map_err(|_| {
+                        if !buf.ends_with(b"\n") {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "partial bridge request",
+                            ));
+                        }
+                        // Never interleave keeper control bytes inside a normal stdin RPC.
+                        let release = if buf
+                            .windows(8)
+                            .any(|s| s == b"\"hot_rel" || s == b"\"hot_ter")
+                        {
+                            serde_json::from_slice::<serde_json::Value>(&buf)
+                                .ok()
+                                .and_then(|msg| {
+                                    matches!(
+                                        msg["op"].as_str(),
+                                        Some("hot_release" | "hot_terminate")
+                                    )
+                                    .then(|| msg["params"]["deploy_id"].as_u64())
+                                    .flatten()
+                                })
+                        } else {
+                            None
+                        };
+                        io.stdin.send(std::mem::take(&mut buf)).await.map_err(|_| {
                             io::Error::new(io::ErrorKind::BrokenPipe, "bridge stdin closed")
                         })?;
+                        if let Some(id) = release {
+                            io.released.send_replace(id);
+                        }
                     }
                 };
                 let outgoing = async {
+                    let mut released = io.released.subscribe();
                     loop {
+                        if let Some(id) = output.fence {
+                            released
+                                .wait_for(|finished| *finished == id)
+                                .await
+                                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+                            output.fence = None;
+                        }
                         if output.offset == output.pending.len() {
                             let Some(next) = output.queue.recv().await else {
                                 return Ok(());
                             };
-                            output.pending = next;
-                            output.offset = 0;
+                            match next {
+                                RelayBlock::Bytes(bytes) => {
+                                    output.pending = bytes;
+                                    output.offset = 0;
+                                }
+                                RelayBlock::Fence(id) => {
+                                    // Old brain has received the complete marker. Do not send
+                                    // *any* suffix into its prefetch buffers. Detach ends this
+                                    // link; on explicit rollback the old link can run again.
+                                    output.fence = Some(id);
+                                    continue;
+                                }
+                            }
                         }
                         let n = to_brain.write(&output.pending[output.offset..]).await?;
                         if n == 0 {
@@ -208,6 +440,19 @@ impl BridgeBroker {
                 tokio::select! {biased; result = incoming => result, result = outgoing => result}
             }
         }
+    }
+
+    // The old process exited without normal Drop. Active turns have an acknowledged
+    // fence; idle SDKs do not and otherwise occupy session:<id> forever.
+    pub(crate) async fn reap_unfenced(&self, id: u64) {
+        let idle = self
+            .0
+            .lock()
+            .unwrap()
+            .extract_if(|_, child| child.last_fence.load(Ordering::Acquire) != id)
+            .map(|(_, child)| child)
+            .collect::<Vec<_>>();
+        let _ = tokio::task::spawn_blocking(move || drop(idle)).await;
     }
 
     pub(crate) async fn stop_all(&self) {
@@ -238,6 +483,128 @@ mod tests {
         let mut buf = String::new();
         link.read_line(&mut buf).await.unwrap();
         buf
+    }
+
+    #[tokio::test]
+    async fn hot_fence_stops_suffix_across_attachments_until_release() {
+        let data = br#"{"type":"event","event":"delta","text":"not a marker: hot_fence"}
+{"type":"event","event":"hot_fence","data":{"deploy_id":23}}
+{"type":"event","event":"suffix"}
+"#;
+        let broker = BridgeBroker::default();
+        let child = SpawnedClaudeBridge {
+            stdin: Box::new(io::sink()),
+            stdout: Box::new(io::Cursor::new(data)),
+            kill: Arc::new(|| {}),
+        };
+        broker
+            .0
+            .lock()
+            .unwrap()
+            .insert("session:fixture".into(), OwnedChild::new(child));
+        let attach = || BridgeCommand::BridgeAttach {
+            bridge_id: "session:fixture".into(),
+        };
+        let (mut old, closed) = open(&broker, attach()).await;
+        assert_eq!(line(&mut old).await, "{\"ok\":true}\n");
+        assert!(line(&mut old).await.contains("not a marker"));
+        assert!(line(&mut old).await.contains("\"deploy_id\":23"));
+        let short = std::time::Duration::from_millis(25);
+        assert!(
+            tokio::time::timeout(short, line(&mut old)).await.is_err(),
+            "suffix forwarded to old reader"
+        );
+        drop(old);
+        closed.await.unwrap().unwrap();
+
+        let (killed, mut idle_gone) = tokio::sync::mpsc::unbounded_channel();
+        broker.0.lock().unwrap().insert(
+            "session:idle".into(),
+            OwnedChild::new(SpawnedClaudeBridge {
+                stdin: Box::new(io::sink()),
+                stdout: Box::new(io::empty()),
+                kill: Arc::new(move || {
+                    let _ = killed.send(());
+                }),
+            }),
+        );
+        broker.reap_unfenced(23).await;
+        assert_eq!(idle_gone.recv().await, Some(()));
+        assert!(!broker.0.lock().unwrap().contains_key("session:idle"));
+        let (mut new, ended) = open(&broker, attach()).await;
+        assert_eq!(line(&mut new).await, "{\"ok\":true}\n");
+        assert!(
+            tokio::time::timeout(short, line(&mut new)).await.is_err(),
+            "pre-GO adopter consumed suffix"
+        );
+        broker
+            .release_all(23, None, "", GateDecision::Release)
+            .await;
+        assert_eq!(
+            line(&mut new).await,
+            "{\"type\":\"event\",\"event\":\"suffix\"}\n"
+        );
+        assert_eq!(line(&mut new).await, "");
+        ended.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn hot_fence_scanner_does_not_parse_other_frames() {
+        let mut s = FenceScanner::default();
+        let huge = std::iter::repeat_n(b'x', 1024 * 1024);
+        assert!(huge.filter_map(|b| s.scan(b)).next().is_none());
+        assert!(s.control.is_empty());
+        let fence = br#"
+{"type":"event","event":"hot_fence","data":{"deploy_id":42}}
+"#;
+        assert_eq!(
+            fence
+                .chunks(3)
+                .flat_map(|chunk| chunk.iter())
+                .filter_map(|b| s.scan(*b))
+                .collect::<Vec<_>>(),
+            [42]
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_cold_owner_eof_reaps_old_bridges_without_stealing_a_live_brain() {
+        let broker = BridgeBroker::default();
+        let owner = || {
+            let (server, client) = tokio::io::duplex(4096);
+            let broker = broker.clone();
+            let task = tokio::spawn(async move { broker.cold_owner(BufReader::new(server)).await });
+            (BufReader::new(client), task)
+        };
+        let (mut old, old_gone) = owner();
+        assert_eq!(line(&mut old).await, "{\"ok\":true}\n");
+
+        let (killed, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let child = SpawnedClaudeBridge {
+            stdin: Box::new(io::sink()),
+            stdout: Box::new(io::empty()),
+            kill: Arc::new(move || {
+                let _ = killed.send(());
+            }),
+        };
+        broker
+            .0
+            .lock()
+            .unwrap()
+            .insert("old".to_owned(), OwnedChild::new(child));
+        let (mut rival, refused) = owner();
+        assert!(line(&mut rival).await.contains("already has a brain"));
+        refused.await.unwrap().unwrap();
+        assert!(seen.try_recv().is_err());
+        drop(old);
+        old_gone.await.unwrap().unwrap();
+        assert_eq!(seen.recv().await, Some(()));
+        assert!(!broker.0.lock().unwrap().contains_key("old"));
+
+        let (mut replacement, released) = owner();
+        assert_eq!(line(&mut replacement).await, "{\"ok\":true}\n");
+        drop(replacement);
+        released.await.unwrap().unwrap();
     }
 
     #[tokio::test]

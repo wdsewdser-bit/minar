@@ -144,6 +144,7 @@ pub fn project_subagent_usage_in_tx(
 /// Owns the request snapshot even if the stream errors, is cancelled, or its future is dropped.
 /// An unknown row is inserted before launch; Drop finalizes the latest observed counters.
 pub struct RequestMeter {
+    write_failed: std::cell::Cell<bool>,
     store: Option<std::sync::Arc<Store>>,
     request: PreparedRequest,
     pub usage: Option<TokenUsage>,
@@ -157,6 +158,7 @@ impl RequestMeter {
         epoch: u64,
     ) -> Self {
         let meter = Self {
+            write_failed: false.into(),
             store,
             request: request.clone(),
             usage: None,
@@ -170,16 +172,50 @@ impl RequestMeter {
                 project_event_in_tx(tx,req.session_id.as_str(),"run.started",Some(req.run_id.as_str()),&p,now_ms())?;
                 tx.execute("UPDATE run SET epoch_no=?2 WHERE id=?1",params![req.run_id.as_str(),epoch as i64])?;
                 record_usage_in_tx(tx,req.run_id.as_str(),req.step_id.as_str(),"main",req.provider_id.as_str(),&req.model_id,req.quota_bucket_id.as_str(),None,now_ms())
-            }) {eprintln!("metering request start failed for {}: {e}",request.run_id.as_str());}
+            }) {meter.write_failed.set(true); eprintln!("metering request start failed for {}: {e}",request.run_id.as_str());}
         }
         meter
     }
     /// Durably replace the request snapshot and publish the same cumulative counters.
     pub fn checkpoint(&self) {
-        self.persist(true);
+        if let Err(e) = self.persist(true) {
+            self.write_failed.set(true);
+            eprintln!("metering request checkpoint failed for {}: {e}", self.request.run_id.as_str());
+        }
     }
 
-    fn persist(&self, publish: bool) {
+    /// Identity for a replacement meter. The native SDK still owns the prompt; the
+    /// actor must never submit this request or copy the prompt into its handoff.
+    pub fn handoff_identity(&self) -> PreparedRequest {
+        let r = &self.request;
+        PreparedRequest {
+            session_id: r.session_id.clone(), run_id: r.run_id.clone(), step_id: r.step_id.clone(),
+            provider_id: r.provider_id.clone(), model_id: r.model_id.clone(), tier: r.tier,
+            thinking: r.thinking, quota_bucket_id: r.quota_bucket_id.clone(),
+            system_layers: vec![], messages: vec![], tools_schema: serde_json::Value::Null,
+            max_output_tokens: r.max_output_tokens,
+        }
+    }
+
+    /// Rebind an existing metered request without recording another request start.
+    pub fn attach_existing(store: Option<std::sync::Arc<Store>>, request: PreparedRequest,
+        usage: Option<TokenUsage>, usage_is_partial: bool, actual_model: Option<String>) -> Self {
+        Self { write_failed: false.into(), store, request, usage, usage_is_partial, actual_model }
+    }
+
+    /// Fence acknowledgment requires success. While parked, dropping this meter must not write.
+    pub fn pause_at_fence(&mut self) -> Result<(), StoreError> {
+        if self.write_failed.get() {
+            return Err(StoreError::InvalidArgument("request metering has an uncommitted write".into()));
+        }
+        self.persist(false)?;
+        self.store.take();
+        Ok(())
+    }
+
+    pub fn resume_after_fence(&mut self, store: Option<std::sync::Arc<Store>>) { self.store = store; }
+
+    fn persist(&self, publish: bool) -> Result<(), StoreError> {
         if let Some(store) = &self.store {
             let req = self.request.clone();
             let usage = self.usage.clone();
@@ -188,7 +224,7 @@ impl RequestMeter {
                 .actual_model
                 .clone()
                 .unwrap_or_else(|| req.model_id.clone());
-            if let Err(e) = store.write_with(move |tx, _| {
+            store.write_with(move |tx, _| {
                 let at = now_ms();
                 record_usage_in_tx(
                     tx,
@@ -237,19 +273,17 @@ impl RequestMeter {
                     )?;
                 }
                 Ok(())
-            }) {
-                eprintln!(
-                    "metering request checkpoint/finalization failed for {}: {e}",
-                    self.request.run_id.as_str()
-                );
-            }
+            })?;
         }
+        Ok(())
     }
 }
 
 impl Drop for RequestMeter {
     fn drop(&mut self) {
-        self.persist(false);
+        if let Err(err) = self.persist(false) {
+            eprintln!("metering request finalization failed for {}: {err}", self.request.run_id.as_str());
+        }
     }
 }
 

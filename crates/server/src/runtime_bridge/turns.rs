@@ -2,6 +2,39 @@
 
 use super::*;
 use super::persistence::lookup_dedupe_async;
+use crate::prefetch_outcome::{ObservedRead, TurnObservations};
+use serde::{Deserialize, Serialize};
+
+/// Captured at preparation, not reloaded from possibly edited settings at the end of the turn.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct UserEpilogue {
+    input_id: String,
+    features: HarnessFeatures,
+    prefetch_mode: String,
+    slices: Vec<harness_types::PrefetchedSlice>,
+    agent: Option<harness_runtime::prefetch::PrefetchAgentMeta>,
+}
+
+impl UserEpilogue {
+    fn tracks_observations(&self) -> bool {
+        !self.slices.is_empty() || self.agent.is_some()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct HotUserEpilogue {
+    user: UserEpilogue,
+    // Raw observations, not a computed verdict: post-GO calls can still change the outcome.
+    reads: Vec<ObservedRead>,
+    tool_inputs: Vec<String>,
+}
+
+struct UserSupervisorGuard<'a>(&'a RuntimeService, (String,String));
+impl Drop for UserSupervisorGuard<'_> {
+    fn drop(&mut self) {
+        self.0.hot_user_turns.lock().expect("hot supervisors").remove(&self.1);
+    }
+}
 
 // 预取期间的已接收输入也阻止回退，Drop 在所有失败路径归还计数。
 // Accepted inputs awaiting prefetch also block rewinds; Drop releases every failure path.
@@ -64,6 +97,7 @@ impl Drop for PendingSubmission {
 impl RuntimeService {
     pub async fn turn_send(&self, device: &Device, params: Value) -> Result<Value> {
         let update_guard = self.update_gate.clone().lock_owned().await;
+        if self.hot_drain.load(Ordering::Acquire) { return Err(Error::rpc(-32006, "HOT_DEPLOY_DRAINING")); }
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
@@ -322,8 +356,7 @@ impl RuntimeService {
         let pending = PendingSubmission::new(Arc::clone(&self.pending_submissions), sid.clone());
         // The caller serializes admission (update_gate or startup), not network preparation.
         let channels = handle.try_admit_turn(request, policy, device_id);
-        let update_gate = Arc::clone(&self.update_gate);
-        let rewinding = Arc::clone(&self.rewinding);
+        let service = self.clone();
         tokio::spawn(async move {
             let (disposition, prepared, reply_rx) = match channels {
                 Ok(channels) => channels,
@@ -670,165 +703,235 @@ impl RuntimeService {
 
             // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
             // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
+            let user = Arc::new(UserEpilogue {
+                input_id: inp_id,
+                features,
+                prefetch_mode: prefetch_mode_name,
+                slices: outcome_slices,
+                agent: prefetch_agent_meta,
+            });
+            // Publish supervisor identity before actor admission. Only the keeper-mode path
+            // needs a second reference at the batch fence.
+            service.track_user_epilogue(&sid, &user);
             let _ = prepared.send(req);
-            // 保留可回退屏障直到正文、笔记和终态全部落盘 / Keep the revert barrier through all finalization writes.
-            let mut outcome = match reply_rx.await {
-                Ok(Ok(o)) => o,
-                Ok(Err(RuntimeError::ActorClosed)) | Err(_) => return, // recovery uses the durable claim/start barrier
-                Ok(Err(err)) => {
-                    append_observed_event(
-                        &dispatcher,
-                        &sid,
-                        "input.cancelled",
-                        None,
-                        json!({"input_id": inp_id, "reason": err.to_string()}),
-                        None,
-                        auth::now_ms(),
-                    );
-                    return;
-                }
-            };
-
-            let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
-            if let (Ok(ctx), Ok(snap)) =
-                (handle.context_snapshot().await, handle.snapshot().await)
-            {
-                let source = serde_json::to_value(ctx.window_usage_source)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "local_estimated".into());
-                let provider = snap.active.provider_id.as_str();
-                let model = &snap.active.model_id;
-                let reported = if outcome.status != RunStatus::Succeeded || source == "local_estimated" {
-                    super::context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
-                } else {
-                    None
-                };
-                let mut value = if let Some((tokens, at_ms)) = reported {
-                    let mut value = registry.context_usage_value(provider, model, tokens, "reported_canonical");
-                    value["observed_at_ms"] = json!(at_ms);
-                    value
-                } else {
-                    registry.context_usage_value(provider, model, ctx.effective_window_tokens, &source)
-                };
-                value["settled"] = json!(outcome.status == RunStatus::Succeeded);
-                append_observed_event(
-                    &dispatcher,
-                    &sid,
-                    "context.usage",
-                    Some(outcome.run_id.as_str()),
-                    value,
-                    None,
-                    auth::now_ms(),
-                );
-            }
-            if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) =
-                &outcome.squash_outcome
-            {
-                append_observed_event(
-                    &dispatcher,
-                    &sid,
-                    "provider.warning",
-                    None,
-                    json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),
-                    None,
-                    auth::now_ms(),
-                );
-            }
-            let run_id_str = outcome.run_id.as_str().to_owned();
-            if registry.decision.config().prefetch_next {
-                append_observed_event(
-                    &dispatcher,
-                    &sid,
-                    "prefetch.turn_link",
-                    None,
-                    json!({"input_id":inp_id,"run_id":run_id_str}),
-                    None,
-                    auth::now_ms(),
-                );
-            }
-            // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
-            // Turn end: drain this turn's observations and write the verdict event.
-            if !outcome_slices.is_empty() || prefetch_agent_meta.is_some() {
-                let (reads, tool_inputs) = prefetch_observations.drain();
-                let status_str = serde_json::to_value(outcome.status)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                let meta = crate::prefetch_outcome::PrefetchOutcomeMeta {
-                    prefetch_mode: prefetch_mode_name.clone(),
-                    subagent: prefetch_agent_meta.clone(),
-                };
-                write_prefetch_outcome_with_meta(
-                    &dispatcher,
-                    &sid,
-                    &inp_id,
-                    &run_id_str,
-                    &status_str,
-                    &outcome_slices,
-                    &reads,
-                    crate::prefetch_outcome::TurnSignals {
-                        final_text: &outcome.assistant_text,
-                        tool_inputs: &tool_inputs,
-                    },
-                    Some(&meta),
-                );
-                let reg_ao = Arc::clone(&registry);
-                let sid_ao = sid.clone();
-                let inp_ao = inp_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))
-                })
-                .await;
-            }
-            let finalized = {
-                let (dispatcher, store, registry, sid, run_id) =
-                    (dispatcher.clone(), store.clone(), registry.clone(), sid.clone(), run_id_str.clone());
-                tokio::task::spawn_blocking(move || {
-                    if let Err(error) = finalize_turn_outcome(
-                        &dispatcher, &store, &registry, &sid, &run_id, &features,
-                        &mut outcome, pending, false, None,
-                    ) {
-                        record_runtime_error(&dispatcher, &sid, Some(&run_id), "run.terminal", &error.to_string());
-                        None
-                    } else {
-                        Some(outcome)
-                    }
-                }).await
-            };
-            if let Ok(Some(outcome)) = finalized {
-                if let Some(quota) = quota {
-                    quota.persist(store.clone(), sid.clone(), run_id_str.clone());
-                }
-                if let Some(window) = registry.agy_mcp.idle_claude_window(&sid) {
-                    use crate::agy_mcp::window::AUTO_WAKE_DELAY;
-                    match window.plan_auto_handoff(&run_id_str, &inp_id, outcome.status, &outcome.assistant_text).await {
-                        Ok(Some(wake)) => {
-                            tokio::time::sleep(AUTO_WAKE_DELAY).await;
-                            // Serialize against user input acceptance and rewinds. The queue checks again at delivery.
-                            let _gate = update_gate.lock().await;
-                            let queued = if !rewinding.lock().expect("rewinding").contains(&sid)
-                                && registry.agy_mcp.idle_claude_window(&sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
-                            {
-                                wake.enqueue(&store, &sid).unwrap_or_else(|error| {
-                                    eprintln!("automatic handoff enqueue for {sid}: {error}");
-                                    false
-                                })
-                            } else { false };
-                            if queued {
-                                registry.agy_mcp.wake_jobs(&sid);
-                            } else {
-                                append_observed_event(&dispatcher, &sid, "context.bridge_auto_handoff_cancelled",
-                                    Some(&run_id_str), json!({"source":"claude_sdk"}), None, auth::now_ms());
-                            }
-                        }
-                        Ok(None) => (),
-                        Err(error) => eprintln!("automatic handoff check for {sid}: {error}"),
-                    }
-                }
-            }
+            service.finish_user_reply(sid, handle, user, pending, reply_rx).await;
         });
         Ok(())
+    }
+
+    fn track_user_epilogue(&self, sid: &str, user: &Arc<UserEpilogue>) {
+        if self.registry.claude_bridge().is_some_and(|b| b.supports_hot_attach()) {
+            self.hot_user_turns.lock().expect("hot supervisors")
+                .insert((sid.to_owned(), user.input_id.clone()), Arc::clone(user));
+        }
+    }
+
+    // The original supervisor may still be committing terminal, persisting its quota sample,
+    // or waiting out the five-second automatic handoff cancellation window. An idle SDK alone
+    // does not mean its completion path is idle. Never block ordinary admissions for this.
+    pub(super) fn hot_user_epilogue_unsettled(&self, live: &[(String, String)]) -> bool {
+        let users = self.hot_user_turns.lock().expect("hot supervisors");
+        let mut seen = std::collections::HashSet::new();
+        users.keys().any(|(sid, _)| !seen.insert(sid) || !live.iter().any(|(s, _)| s == sid))
+    }
+
+    fn turn_observations(&self, sid: &str) -> Option<TurnObservations> {
+        self.sessions.lock().expect("sessions").get(sid).map(|s| s.observations.clone())
+    }
+
+    pub(super) fn hot_user_epilogue(&self, sid: &str, input_id: Option<&str>)
+        -> std::result::Result<HotUserEpilogue,String>
+    {
+        let unsupported = "active turn has no transferable user supervisor";
+        let user = self.hot_user_turns.lock().expect("hot supervisors")
+            .get(&(sid.to_owned(), input_id.ok_or(unsupported)?.to_owned()))
+            .cloned().ok_or(unsupported)?;
+        let (reads, tool_inputs) = if user.tracks_observations() {
+            self.turn_observations(sid).ok_or("missing parked session")?.at_fence()
+        } else { (vec![], vec![]) };
+        Ok(HotUserEpilogue { user: (*user).clone(), reads, tool_inputs })
+    }
+
+    pub(super) fn restore_user_epilogue(&self, sid: &str, saved: HotUserEpilogue)
+        -> std::result::Result<Arc<UserEpilogue>,String>
+    {
+        if saved.user.tracks_observations() {
+            self.turn_observations(sid).ok_or("missing adopted session")?
+                .adopt(saved.reads, saved.tool_inputs);
+        }
+        let user = Arc::new(saved.user);
+        self.track_user_epilogue(sid, &user);
+        Ok(user)
+    }
+
+    /// Both normal admission and AttachRunningStep feed this same terminal supervisor.
+    /// It does not re-run preparation, register a second request, or deliver two receipts.
+    pub(super) async fn finish_user_reply(&self, sid: String, handle: SessionActorHandle,
+        user: Arc<UserEpilogue>, pending: PendingSubmission,
+        reply_rx: tokio::sync::oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>,
+    ) {
+        let guard = self.registry.claude_bridge().is_some_and(|b| b.supports_hot_attach())
+            .then(|| UserSupervisorGuard(self, (sid.clone(), user.input_id.clone())));
+        let (dispatcher, store, registry) = (self.dispatcher.clone(), self.store.clone(), self.registry.clone());
+        let inp_id = user.input_id.clone();
+        let mut outcome = match reply_rx.await {
+            Ok(Ok(o)) => o,
+            Ok(Err(RuntimeError::ActorClosed)) | Err(_) => return, // recovery uses the durable claim/start barrier
+            Ok(Err(err)) => {
+                append_observed_event(
+                    &dispatcher,
+                    &sid,
+                    "input.cancelled",
+                    None,
+                    json!({"input_id": inp_id, "reason": err.to_string()}),
+                    None,
+                    auth::now_ms(),
+                );
+                return;
+            }
+        };
+
+        let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
+        if let (Ok(ctx), Ok(snap)) =
+            (handle.context_snapshot().await, handle.snapshot().await)
+        {
+            let source = serde_json::to_value(ctx.window_usage_source)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "local_estimated".into());
+            let provider = snap.active.provider_id.as_str();
+            let model = &snap.active.model_id;
+            let reported = if outcome.status != RunStatus::Succeeded || source == "local_estimated" {
+                super::context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
+            } else {
+                None
+            };
+            let mut value = if let Some((tokens, at_ms)) = reported {
+                let mut value = registry.context_usage_value(provider, model, tokens, "reported_canonical");
+                value["observed_at_ms"] = json!(at_ms);
+                value
+            } else {
+                registry.context_usage_value(provider, model, ctx.effective_window_tokens, &source)
+            };
+            value["settled"] = json!(outcome.status == RunStatus::Succeeded);
+            append_observed_event(
+                &dispatcher,
+                &sid,
+                "context.usage",
+                Some(outcome.run_id.as_str()),
+                value,
+                None,
+                auth::now_ms(),
+            );
+        }
+        if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) =
+            &outcome.squash_outcome
+        {
+            append_observed_event(
+                &dispatcher,
+                &sid,
+                "provider.warning",
+                None,
+                json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),
+                None,
+                auth::now_ms(),
+            );
+        }
+        let run_id_str = outcome.run_id.as_str().to_owned();
+        if registry.decision.config().prefetch_next {
+            append_observed_event(
+                &dispatcher,
+                &sid,
+                "prefetch.turn_link",
+                None,
+                json!({"input_id":inp_id,"run_id":run_id_str}),
+                None,
+                auth::now_ms(),
+            );
+        }
+        // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
+        // Turn end: drain this turn's observations and write the verdict event.
+        if let Some(prefetch_observations) = self.turn_observations(&sid).filter(|_| user.tracks_observations()) {
+            let (reads, tool_inputs) = prefetch_observations.drain();
+            let status_str = serde_json::to_value(outcome.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let meta = crate::prefetch_outcome::PrefetchOutcomeMeta {
+                prefetch_mode: user.prefetch_mode.clone(),
+                subagent: user.agent.clone(),
+            };
+            write_prefetch_outcome_with_meta(
+                &dispatcher,
+                &sid,
+                &inp_id,
+                &run_id_str,
+                &status_str,
+                &user.slices,
+                &reads,
+                crate::prefetch_outcome::TurnSignals {
+                    final_text: &outcome.assistant_text,
+                    tool_inputs: &tool_inputs,
+                },
+                Some(&meta),
+            );
+            let reg_ao = Arc::clone(&registry);
+            let sid_ao = sid.clone();
+            let inp_ao = inp_id.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))
+            })
+            .await;
+        }
+        let finalized = {
+            let user = Arc::clone(&user);
+            let (dispatcher, store, registry, sid, run_id) =
+                (dispatcher.clone(), store.clone(), registry.clone(), sid.clone(), run_id_str.clone());
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = finalize_turn_outcome(
+                    &dispatcher, &store, &registry, &sid, &run_id, &user.features,
+                    &mut outcome, pending, false, None,
+                ) {
+                    record_runtime_error(&dispatcher, &sid, Some(&run_id), "run.terminal", &error.to_string());
+                    None
+                } else {
+                    Some(outcome)
+                }
+            }).await
+        };
+        if let Ok(Some(outcome)) = finalized {
+            let quota_write = quota.map(|q| q.persist(store.clone(), sid.clone(), run_id_str.clone()));
+            if let Some(window) = registry.agy_mcp.idle_claude_window(&sid) {
+                use crate::agy_mcp::window::AUTO_WAKE_DELAY;
+                match window.plan_auto_handoff(&run_id_str, &inp_id, outcome.status, &outcome.assistant_text).await {
+                    Ok(Some(wake)) => {
+                        tokio::time::sleep(AUTO_WAKE_DELAY).await;
+                        // Serialize against user input acceptance and rewinds. The queue checks again at delivery.
+                        let _gate = self.update_gate.lock().await;
+                        let queued = if !self.rewinding.lock().expect("rewinding").contains(&sid)
+                            && registry.agy_mcp.idle_claude_window(&sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
+                        {
+                            wake.enqueue(&store, &sid).unwrap_or_else(|error| {
+                                eprintln!("automatic handoff enqueue for {sid}: {error}");
+                                false
+                            })
+                        } else { false };
+                        if queued {
+                            registry.agy_mcp.wake_jobs(&sid);
+                        } else {
+                            append_observed_event(&dispatcher, &sid, "context.bridge_auto_handoff_cancelled",
+                                Some(&run_id_str), json!({"source":"claude_sdk"}), None, auth::now_ms());
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(error) => eprintln!("automatic handoff check for {sid}: {error}"),
+                }
+            }
+            if guard.is_some() {
+                // Keep the managed drain barrier until the optional asynchronous write is done.
+                if let Some(write) = quota_write { let _ = write.await; }
+            }
+        }
     }
 }
 
@@ -1325,4 +1428,36 @@ fn load_session_seqs(store: &Store, session_id: &str) -> BTreeSet<u64> {
     store
         .read_with(|c| harness_store::part_compaction::session_seqs(c,&sid,u64::MAX))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod hot_epilogue_tests {
+    use super::*;
+    use crate::runtime_bridge::w11_review_tests::Fixture;
+
+    #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+    async fn hot_epilogue_retains_admission_features_and_blocks_until_finished() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let input = "synthetic-input".to_owned();
+        let key = (sid.clone(), input.clone());
+        let recipe = Arc::new(UserEpilogue {
+            input_id: input.clone(), features: HarnessFeatures::ultra_saver(),
+            prefetch_mode: "off".into(), slices: vec![], agent: None,
+        });
+        f.service.hot_user_turns.lock().unwrap().insert(key.clone(), recipe.clone());
+        let guard = UserSupervisorGuard(&f.service, key);
+        let live = vec![(sid.clone(), "synthetic-run".to_owned())];
+        assert!(!f.service.hot_user_epilogue_unsettled(&live));
+        assert!(f.service.hot_user_epilogue(&sid, Some("unrelated-wake")).is_err());
+        let saved = f.service.hot_user_epilogue(&sid, Some(&input)).unwrap();
+        let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let restored = f.service.restore_user_epilogue(&sid, saved).unwrap();
+        assert_eq!(restored.input_id, input);
+        assert_eq!(restored.features, recipe.features);
+        // SDK leaves the live list before terminal writes / the automatic handoff delay finish.
+        assert!(f.service.hot_user_epilogue_unsettled(&[]));
+        drop(guard);
+        assert!(!f.service.hot_user_epilogue_unsettled(&[]));
+    }
 }

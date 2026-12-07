@@ -8,6 +8,10 @@
 
 #[path="tool_image_history.rs"]
 mod tool_image_history;
+#[path = "actor_hot.rs"]
+mod hot;
+pub use hot::ActorHandoff;
+use hot::{FenceSlot, HotCommand};
 
 use std::collections::{BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
@@ -817,6 +821,7 @@ struct DeferredInput {
 }
 
 enum ActorCommand {
+    Hot(Box<HotCommand>),
     SubmitTurn {
         request: TurnRequest,
         deferred: Option<DeferredInput>,
@@ -1545,7 +1550,7 @@ impl QueuedTurn {
     fn steers(&self) -> bool { self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer) }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct StepModelOutput {
     native_items: Vec<harness_types::NativeItem>,
     text: String,
@@ -1558,7 +1563,7 @@ struct StepModelOutput {
     batch_boundary_end: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct CollectedToolCall {
     call_id: CallId,
     name: String,
@@ -1612,30 +1617,55 @@ fn render_deferred_job(kind: &str, receipt: &str, payload: &Value) -> String {
     text
 }
 
-struct ActiveTurn {
+// The two structs deliberately share a field list: adding live progress to ActiveTurn
+// must not silently omit it from a same-step handoff. Channels/handles stay process local.
+macro_rules! active_turn {
+    ($($field:ident: $ty:ty),* $(,)?) => {
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        struct ActiveProgress { $( $field: $ty, )* }
+
+        struct ActiveTurn {
+            $( $field: $ty, )*
+            fence: FenceSlot,
+            input_control: Arc<crate::TurnInputControl>,
+            end_reason: Option<&'static str>,
+            dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
+            reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
+            cancel: CancellationToken,
+            phase: InFlightPhase,
+            cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
+            context_sample: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl ActiveTurn {
+            fn progress(&self) -> ActiveProgress {
+                ActiveProgress { $( $field: self.$field.clone(), )* }
+            }
+        }
+        impl ActiveProgress {
+            fn attach(self, phase: InFlightPhase, fence: FenceSlot, input_control: Arc<crate::TurnInputControl>,
+                cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
+                observations: mpsc::Receiver<CacheRequestObservation>,
+                reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
+                ActiveTurn { $( $field: self.$field, )* phase, fence, input_control, cancel, context_sample,
+                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None }
+            }
+        }
+    }
+}
+active_turn! {
     run_id: RunId,
     request: TurnRequest,
     deferred_job_receipts: Option<(MessageId, Vec<String>)>,
     tool_boundary: bool,
-    input_control: Arc<crate::TurnInputControl>,
-    end_reason: Option<&'static str>,
     closed_for_steer: bool,
-    dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
     provider_failed: bool,
     quota_recovery_scheduled: bool,
-    reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
-    cancel: CancellationToken,
-    phase: InFlightPhase,
-    cache_observations: Option<mpsc::Receiver<CacheRequestObservation>>,
     messages: Vec<Message>,
     assistant_text: String,
     final_assistant_text: String,
     reasoning_text: String,
     last_usage: Option<TokenUsage>,
-    /// 当前步最近一次单请求输入量（0 = 未上报）；回合失败或取消也保留 / Latest single-request input size of the current step.
-    context_sample: Arc<std::sync::atomic::AtomicU64>,
     rollovers: u64,
-    /// 连续无进展窗口数与当前窗口起点 / Consecutive stalled windows and the current window's baseline.
     stalled_windows: u64,
     window_start_changes: usize,
     window_start_notes: u64,
@@ -2421,6 +2451,7 @@ where
                 }));
                 None
             }
+            ActorCommand::Hot(command) => self.handle_hot(*command).await,
             ActorCommand::Shutdown { reply } => Some(Some(reply)),
         }
     }
@@ -2660,6 +2691,7 @@ where
         let notified_changes = queued.request.job_notification_meta.as_ref().and_then(|value| value["applied_file_changes"].as_u64()).unwrap_or(0) as usize;
         let explicit_squash = queued.request.explicit_squash_requested;
         let mut turn = ActiveTurn {
+            fence: FenceSlot::default(),
             run_id,
             request: queued.request,
             deferred_job_receipts,
@@ -2988,7 +3020,7 @@ where
         turn.cache_observations = Some(receiver);
         let handle = tokio::spawn(execute_backend_step(
             backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink,
-            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations,
+            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(),
         ));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
@@ -5296,6 +5328,7 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::ReadyForJobWake { reply } => {
             let _ = reply.send(Err(error));
         }
+        ActorCommand::Hot(command) => command.closed(),
         // Shutdown observes the shared convergence status, not this acknowledgement.
         ActorCommand::Shutdown { reply } => {
             drop(reply);
@@ -5315,30 +5348,36 @@ async fn execute_backend_step<B: RuntimeBackend>(
     input_control: Arc<crate::TurnInputControl>,
     clock: Arc<dyn Clock>,
     cache_observations: mpsc::Sender<CacheRequestObservation>,
+    fence: FenceSlot,
 ) -> Result<StepModelOutput, ProviderError> {
-    let mut meter = harness_store::metering::RequestMeter::new(store, &req, epoch);
+    let meter = harness_store::metering::RequestMeter::new(store.clone(), &req, epoch);
     if cancel.is_cancelled() {
         return Err(ProviderError::Cancelled);
     }
 
     let usage_backend = req.provider_id.as_str().to_owned();
-    let mut stream = tokio::select! {
+    let stream = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
         res = backend.run_step_with_dispatch(req, cancel.clone(), dispatch.clone(), input_control) => res?,
     };
     if let Some(dispatch) = dispatch { dispatch.confirm()?; }
 
-    let mut text = String::new();
-    let mut final_window_text_start = 0;
-    let mut reasoning_text = String::new();
-    let mut native_items = Vec::new();
-    let mut tool_calls = Vec::new();
-    let mut last_usage: Option<TokenUsage> = None;
-    let mut has_usage_checkpoints = false;
-    let mut observed_request_usage = false;
-    let mut finished_normally = false;
-    let mut batch_boundary_end = false;
+    collect_step(stream, cancel, usage_backend, meter, store, bg_context_sink, context_sample, clock,
+        cache_observations, fence, StepModelOutput::default(), false).await
+}
+
+async fn collect_step(
+    mut stream: ModelStream, cancel: CancellationToken, usage_backend: String,
+    mut meter: harness_store::metering::RequestMeter, store: Option<Arc<Store>>,
+    bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>, context_sample: Arc<std::sync::atomic::AtomicU64>,
+    clock: Arc<dyn Clock>, cache_observations: mpsc::Sender<CacheRequestObservation>, fence: FenceSlot,
+    initial: StepModelOutput, mut has_usage_checkpoints: bool,
+) -> Result<StepModelOutput, ProviderError> {
+
+    let StepModelOutput { mut text, mut final_window_text_start, mut reasoning_text, mut native_items,
+        mut tool_calls, mut last_usage, mut observed_request_usage, mut finished_normally,
+        mut batch_boundary_end } = initial;
 
     loop {
         let next_item = tokio::select! {
@@ -5351,6 +5390,30 @@ async fn execute_backend_step<B: RuntimeBackend>(
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
             Some(Ok(ModelEvent::ReasoningDelta { text: chunk })) => reasoning_text.push_str(&chunk),
             Some(Ok(ModelEvent::NativeItemCaptured { item })) => {
+                if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
+                    let Some(deploy_id) = item.payload["deploy_id"].as_u64() else {
+                        return Err(ProviderError::Protocol { message: "keeper fence lacks a deployment id".into() });
+                    };
+                    // If the WAL write failed, the host will see no eligible fence and must
+                    // abandon this deployment. Do not end the model turn for a storage error.
+                    if meter.pause_at_fence().is_err() { continue; }
+                    let snapshot = hot::FencedStep { identity: meter.handoff_identity(), backend: item.payload,
+                        output: StepModelOutput { text: text.clone(), final_window_text_start,
+                            reasoning_text: reasoning_text.clone(), native_items: native_items.clone(),
+                            tool_calls: tool_calls.clone(), last_usage: last_usage.clone(),
+                            observed_request_usage, finished_normally, batch_boundary_end },
+                        meter_usage: meter.usage.clone(), partial: meter.usage_is_partial,
+                        actual_model: meter.actual_model.clone(), has_usage_checkpoints };
+                    let wake = fence.park(deploy_id, snapshot);
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        disposition = wake => if !matches!(disposition, Ok(hot::Disposition::Resume)) {
+                            return Err(ProviderError::Cancelled);
+                        },
+                    }
+                    meter.resume_after_fence(store.clone());
+                    continue;
+                }
                 if item.kind == "actual_model" { meter.actual_model = item.payload["model"].as_str().map(str::to_owned); }
                 if item.backend == "claude-bridge" && item.kind == "window_handoff" {
                     // Keep public history intact, but only the latest native window can give the final report.

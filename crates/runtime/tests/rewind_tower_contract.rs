@@ -3740,3 +3740,36 @@ async fn bridge_task_append_order_survives_sealed_checkpoint_and_replayed_tail()
     assert!(after.contains("step-m") && !after.contains("step-a") && !after.contains("step-z"));
     assert_eq!(after, render(live));
 }
+
+#[tokio::test]
+async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_turn() {
+    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("meter-fence-fixture");
+    let wid = WorkspaceId::new("meter-fence-workspace");
+    let store = init_store_and_session(temp.path(), &root, &sid, &wid);
+    store.write_with(|tx, _| {
+        tx.execute_batch("CREATE TRIGGER fail_meter BEFORE INSERT ON event WHEN new.type='usage.recorded'
+                          BEGIN SELECT RAISE(ABORT,'synthetic usage persistence failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
+    backend.push_script(FakeStepScript::from_events(vec![
+        Ok(ModelEvent::PartialUsage { usage: TokenUsage { input_tokens: 3, ..Default::default() } }),
+        Ok(ModelEvent::NativeItemCaptured { item: harness_types::NativeItem {
+            backend:"claude-bridge".into(), kind:"keeper_fence".into(), payload:json!({"deploy_id":1})
+        }}),
+        Ok(ModelEvent::TextDelta { text:"old brain still serves".into() }),
+        Ok(ModelEvent::Finished { finish_reason:"stop".into(), native_finish_reason:None }),
+    ]));
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid, root);
+    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).unwrap();
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), actor.submit_turn(TurnRequest::new("fixture"))).await.unwrap().unwrap();
+    assert_eq!(outcome.assistant_text, "old brain still serves");
+    assert!(actor.hot_snapshot(1).await.unwrap().is_none());
+    actor.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}

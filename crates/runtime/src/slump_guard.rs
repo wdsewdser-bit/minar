@@ -73,7 +73,7 @@ pub struct SlumpEscalation {
 }
 
 /// 防降智滑坡熔断器状态机 / Anti-slump consecutive-failure tracker.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlumpGuard {
     threshold: u32,
     consecutive_failures: u32,

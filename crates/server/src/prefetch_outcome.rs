@@ -29,7 +29,7 @@
 //! This module is pure computation; observation collection happens in runtime_bridge.
 
 use harness_types::PrefetchedSlice;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -64,7 +64,7 @@ const IGNORED_IDENTIFIERS: &[&str] = &[
 
 /// 一次 read 工具调用观察到的目标；行号为 None 表示整文件读取。
 /// One observed read-tool call; None line bounds mean a whole-file read.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedRead {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -149,6 +149,17 @@ impl TurnObservations {
         let reads = std::mem::take(&mut *self.reads.lock().expect("prefetch read log"));
         let inputs = std::mem::take(&mut *self.tool_inputs.lock().expect("prefetch tool log"));
         (reads, inputs.join("\n"))
+    }
+
+    /// Non-destructive: an aborted swap continues collecting in the original process.
+    pub(crate) fn at_fence(&self) -> (Vec<ObservedRead>, Vec<String>) {
+        (self.reads.lock().expect("prefetch read log").clone(),
+         self.tool_inputs.lock().expect("prefetch tool log").clone())
+    }
+
+    pub(crate) fn adopt(&self, reads: Vec<ObservedRead>, inputs: Vec<String>) {
+        *self.reads.lock().expect("prefetch read log") = reads;
+        *self.tool_inputs.lock().expect("prefetch tool log") = inputs;
     }
 
     #[cfg(test)]
@@ -713,6 +724,24 @@ mod tests {
             520,
             "fn schedule_wave(\n    let budget = RateLimiterBudget::load(&config);\n}\n",
         )
+    }
+
+    #[test]
+    fn hot_prefetch_fence_keeps_pre_and_post_swap_observations_once() {
+        let old = TurnObservations::default();
+        old.record_read_tool_call("read", &json!({"path":"before.rs"}));
+        old.record_tool_input(&json!({"key":"before"}));
+        let (reads, inputs) = old.at_fence();
+        // Candidate can abort before GO: obtaining an opaque snapshot must not drain the old logs.
+        assert_eq!(old.at_fence(), (reads.clone(), inputs.clone()));
+        let new = TurnObservations::default();
+        new.adopt(reads, inputs);
+        new.record_read_tool_call("read", &json!({"path":"after.rs"}));
+        new.record_tool_input(&json!({"key":"after"}));
+        let (all_reads, all_inputs) = new.drain();
+        assert_eq!(all_reads, vec![read("before.rs", None, None), read("after.rs", None, None)]);
+        assert_eq!(all_inputs.lines().collect::<Vec<_>>(), vec![r#"{"key":"before"}"#, r#"{"key":"after"}"#]);
+        assert_eq!(new.drain(), (vec![], String::new()));
     }
 
     #[test]

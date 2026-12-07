@@ -1,0 +1,212 @@
+//! The real keeper drives OS peers over their normal stdio. A staged Node executable
+//! interprets its first argument ("__keeper_brain") as the synthetic release's script.
+use super::*;
+use std::{fs, process::Command as HostCommand, time::Duration};
+
+const PEER: &str = r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const {DatabaseSync} = require('node:sqlite');
+const {createInterface} = require('node:readline');
+const stage = process.cwd(), root = path.dirname(stage), label = path.basename(stage);
+const scenario = fs.readFileSync(path.join(root, 'scenario'), 'utf8');
+const initial = process.argv[2] === 'initial', audit = path.join(root, 'audit');
+const file = path.join(root, 'proof.sqlite'), stamp = 'synthetic frozen step';
+const log = phase => fs.appendFileSync(audit, label + ':' + phase + '\n');
+const send = x => new Promise(resolve => process.stdout.write(JSON.stringify(x)+'\n', resolve));
+const yes = phase => send({ok:true,phase});
+const activeWriter = () => {
+  const probe = new DatabaseSync(file);
+  let busy = false;
+  try { probe.exec('BEGIN IMMEDIATE; ROLLBACK'); } catch(e) {
+    if (e.errcode !== 5) throw e;
+    busy = true;
+  } finally { probe.close(); }
+  if (!busy) throw Error('standby overlapped a writerless initial release');
+};
+(async () => {
+  let db;
+  const commands = createInterface({input:process.stdin})[Symbol.asyncIterator]();
+  const first = JSON.parse((await commands.next()).value);
+  if (first.op !== 'start') throw Error('missing post-Job start barrier');
+  if (initial) {
+    db = new DatabaseSync(file);
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE proof(value TEXT); BEGIN IMMEDIATE');
+    log('boot'); await yes('serving');
+  } else {
+    db = new DatabaseSync(file,{readOnly:true});
+    db.prepare('SELECT count(*) FROM proof').get();
+    if (label === 'new') activeWriter();
+    log('prepared'); await yes('prepared');
+  }
+  for await (const raw of commands) {
+    const m = JSON.parse(raw);
+    switch(m.op) {
+      case 'arm': log('arm'); await yes('armed'); break;
+      case 'fence':
+        log('fence');
+        if (scenario === 'fence_refused') await send({ok:false,error:'synthetic native turn still generating'});
+        else await send({ok:true,manifest:stamp});
+        break;
+      case 'abort': log('abort'); await yes('serving'); break;
+      case 'validate':
+        if (m.manifest !== stamp) throw Error('manifest changed before old release');
+        log('validate'); await yes('valid'); break;
+      case 'detach':
+        db.exec('COMMIT'); db.close(); log('detach');
+        await yes('detached'); return;
+      case 'attach':
+        if (m.manifest !== stamp) throw Error('replayed the wrong manifest');
+        db.close(); db = new DatabaseSync(file);
+        // Will fail if either the old brain or the replaced candidate still owns SQLite.
+        db.exec('BEGIN IMMEDIATE'); log('attached');
+        if (db.prepare('SELECT count(*) AS n FROM proof').get().n !== 0)
+          throw Error('fallback attempted after an irreversible GO write');
+        if (label === 'new' && scenario === 'pre_go') {
+          // Remain alive, holding the writer until the keeper reaps this process.
+          await send({ok:false,error:'synthetic attach refusal'});
+        } else await yes('ready');
+        break;
+      case 'go':
+        db.prepare('INSERT INTO proof(value) VALUES(?)').run(label);
+        db.exec('COMMIT'); log('go');
+        if (scenario === 'post_go' && label === 'new') process.exit(23);
+        await yes('serving'); break;
+      default: throw Error('unexpected keeper phase '+m.op);
+    }
+  }
+})().then(()=>process.exit(0)).catch(async e=>{log('error:'+e.message); await send({ok:false,error:e.message}); process.exit(1)});
+"#;
+
+fn stage(root: &Path, label: &str, commit: &str, node: &Path) -> PathBuf {
+    let dir = root.join(label);
+    fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(if cfg!(windows) {
+        "harness.exe"
+    } else {
+        "harness"
+    });
+    if fs::hard_link(node, &exe).is_err() {
+        fs::copy(node, &exe).unwrap();
+    }
+    fs::write(dir.join("__keeper_brain"), PEER).unwrap();
+    fs::write(
+        dir.join("deploy-release.json"),
+        json!({"hot_protocol":harness_server::runtime_bridge::HOT_HANDOFF_VERSION,"commit":commit}).to_string(),
+    )
+    .unwrap();
+    dir
+}
+
+async fn exercise(scenario: &str) -> (DeployStatus, Vec<String>, Vec<String>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let result = HostCommand::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let node = PathBuf::from(std::str::from_utf8(&result.stdout).unwrap().trim());
+    let old = stage(tmp.path(), "old", &"a".repeat(40), &node);
+    let new = stage(tmp.path(), "new", &"b".repeat(40), &node);
+    fs::write(tmp.path().join("scenario"), scenario).unwrap();
+    let book = Arc::new(StatusBook::default());
+    let launch = Launch::new("unused-fixture-ipc", &[]).unwrap();
+    let manager = Manager::start(launch, &old, book.clone(), BridgeBroker::default())
+        .await
+        .unwrap();
+    let queued = manager
+        .queue(&new, Some("synthetic-deployer".into()))
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+    let id = queued["deploy_id"].as_u64().unwrap();
+    let mut slot = tokio::time::timeout(Duration::from_secs(12), manager.active.lock())
+        .await
+        .expect("managed deployment did not settle");
+    let terminal = book.status(id).unwrap();
+    let phases = fs::read_to_string(tmp.path().join("audit")).unwrap();
+    let phases: Vec<_> = phases.lines().map(str::to_owned).collect();
+    // Reap the remaining successfully serving fixture as the keeper would on shutdown.
+    if let Some(mut p) = slot.take() {
+        p.reap().await.unwrap();
+    }
+    drop(slot);
+    let rows = HostCommand::new(&node).args(["-e", r#"
+const db = new (require('node:sqlite').DatabaseSync)(process.argv[1],{readOnly:true});
+console.log(JSON.stringify(db.prepare('SELECT value FROM proof ORDER BY rowid').all().map(r=>r.value)));db.close();
+"#]).arg(tmp.path().join("proof.sqlite")).output().unwrap();
+    assert!(rows.status.success(), "{:?}", rows.stderr);
+    (
+        terminal,
+        phases,
+        serde_json::from_slice(&rows.stdout).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn hot_managed_pre_go_fault_reaps_candidate_before_old_writer_reattaches_once() {
+    let (status, phases, writes) = exercise("pre_go").await;
+    assert!(
+        matches!(status,DeployStatus::NotSwitched{ref reason} if reason.contains("synthetic attach refusal")),
+        "{status:?}: {phases:?}"
+    );
+    assert_eq!(
+        phases,
+        [
+            "old:boot",
+            "old:arm",
+            "new:prepared",
+            "old:fence",
+            "new:validate",
+            "old:detach",
+            "new:attached",
+            "old:prepared",
+            "old:attached",
+            "old:go"
+        ]
+    );
+    assert_eq!(writes, ["old"]);
+}
+
+#[tokio::test]
+async fn hot_managed_post_go_exit_never_replays_old_manifest() {
+    let (status, phases, writes) = exercise("post_go").await;
+    assert!(
+        matches!(status, DeployStatus::RecoveryFailed { .. }),
+        "{status:?}: {phases:?}"
+    );
+    assert_eq!(
+        phases,
+        [
+            "old:boot",
+            "old:arm",
+            "new:prepared",
+            "old:fence",
+            "new:validate",
+            "old:detach",
+            "new:attached",
+            "new:go"
+        ]
+    );
+    assert_eq!(writes, ["new"]);
+}
+
+#[tokio::test]
+async fn hot_managed_fence_refusal_unparks_armed_original_writer_once() {
+    let (status, phases, writes) = exercise("fence_refused").await;
+    assert!(
+        matches!(status,DeployStatus::NotSwitched{ref reason} if reason.contains("native turn")),
+        "{status:?}: {phases:?}"
+    );
+    assert_eq!(
+        phases,
+        [
+            "old:boot",
+            "old:arm",
+            "new:prepared",
+            "old:fence",
+            "old:abort"
+        ]
+    );
+    assert!(writes.is_empty());
+}

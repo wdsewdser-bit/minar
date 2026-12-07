@@ -152,9 +152,13 @@ pub(crate) fn append_internal_event(
 pub(super) fn append_stream_event(
     dispatcher: &Dispatcher, sid: &str, kind: &str, run: &str, payload: Value, at_ms: i64,
     stream_open: &Arc<AtomicBool>,
-) {
-    if let Err(error) = append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, false, Some(stream_open)) {
-        record_runtime_error(dispatcher, sid, Some(run), kind, &error.to_string());
+) -> bool {
+    match append_event(dispatcher, sid, kind, Some(run), payload, None, at_ms, false, Some(stream_open)) {
+        Ok(seq) => seq != 0,
+        Err(error) => {
+            record_runtime_error(dispatcher, sid, Some(run), kind, &error.to_string());
+            false
+        }
     }
 }
 

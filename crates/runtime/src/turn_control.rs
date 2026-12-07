@@ -2,7 +2,7 @@
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct TurnInputState { pub waiting: bool, pub steer: bool, pub hard_stopped: bool }
 
 #[derive(Debug)]
@@ -35,6 +35,13 @@ impl TurnInputControl {
     }
     pub(crate) fn take_sent_team_note(&self) -> Option<harness_types::Message> {
         self.sent_team_note.lock().expect("sent team note").take()
+    }
+    pub(crate) fn fenced_state(&self) -> Option<TurnInputState> {
+        let open = self.fence.lock().expect("run admission fence");
+        (*open == 0 && self.sent_team_note.lock().expect("sent team note").is_none()).then(|| self.state())
+    }
+    pub(crate) fn from_fence(state: TurnInputState) -> Self {
+        Self { state: watch::channel(state).0, ..Self::default() }
     }
     pub fn state(&self) -> TurnInputState { *self.state.borrow() }
     pub fn subscribe(&self) -> watch::Receiver<TurnInputState> { self.state.subscribe() }

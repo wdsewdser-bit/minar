@@ -3958,3 +3958,6 @@ async fn auto_relative_effort_is_blocked_for_three_turns_after_slump() {
  actor.shutdown().await.unwrap();
  let requests=backend.recorded_requests();assert_eq!(requests[3].tier,Tier::Med);assert_eq!(requests[3].thinking,ThinkingLevel::Medium);
 }
+
+#[path = "cases/actor_hot.rs"]
+mod actor_hot;

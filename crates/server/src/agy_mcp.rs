@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 pub(crate) mod jobs;
+mod hot;
+pub(crate) use hot::HotMcpSession;
 pub(crate) mod team;
 use harness_providers::tool_activity::ToolActivity;
 
@@ -101,7 +103,9 @@ struct AgyMcpInner {
     sessions: Mutex<HashMap<String, SessionMcpRegistration>>,
     token_index: Mutex<HashMap<String, String>>,
     endpoint: Mutex<Option<String>>,
-    server_task: Mutex<Option<tokio::task::AbortHandle>>,
+    server_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    hot_admission: Mutex<hot::Admission>,
+    hot_deployer: Mutex<Option<hot::Deployer>>,
     start_lock: Mutex<()>,
     call_seq: AtomicU64,
     auto_after: std::time::Duration,
@@ -156,6 +160,8 @@ impl AgyMcpServer {
                 token_index: Mutex::new(HashMap::new()),
                 endpoint: Mutex::new(None),
                 server_task: Mutex::new(None),
+                hot_admission: Mutex::new(hot::Admission::default()),
+                hot_deployer: Mutex::new(None),
                 start_lock: Mutex::new(()),
                 call_seq: AtomicU64::new(1),
                 auto_after,
@@ -165,6 +171,10 @@ impl AgyMcpServer {
 
     /// 确保回环服务器在 `127.0.0.1:0` 上已启动并返回完整 URL（如 `http://127.0.0.1:54321/mcp/tool`）。
     pub fn ensure_started(&self) -> Result<String, String> {
+        self.start_at(None)
+    }
+
+    fn start_at(&self, pinned_port: Option<u16>) -> Result<String, String> {
         if let Some(ep) = self.inner.endpoint.lock().expect("endpoint").clone() {
             return Ok(ep);
         }
@@ -173,10 +183,13 @@ impl AgyMcpServer {
             return Ok(ep);
         }
 
+        if pinned_port.is_some_and(|port| FETCH_BAD_PORTS.binary_search(&port).is_ok()) {
+            return Err("invalid fixed MCP port".into());
+        }
         let rt = tokio::runtime::Handle::try_current()
             .map_err(|_| "tokio runtime not active for AgyMcpServer".to_owned())?;
         let (std_listener, addr) = bind_fetch_listener(|| {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let listener = std::net::TcpListener::bind(("127.0.0.1", pinned_port.unwrap_or(0)))?;
             let addr = listener.local_addr()?;
             Ok((listener, addr))
         }).map_err(|e| format!("bind agy mcp loopback failed: {e}"))?;
@@ -194,11 +207,12 @@ impl AgyMcpServer {
             .route("/mcp/window", axum::routing::post(window::handle))
             .route("/mcp/input-boundary", get(handle_input_boundary))
             .route("/mcp/team-updates", axum::routing::post(team::delivery))
+            .layer(axum::middleware::from_fn_with_state(Arc::clone(&inner), hot::admit_request))
             .with_state(inner);
         let handle = rt.spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        *self.inner.server_task.lock().expect("server_task") = Some(handle.abort_handle());
+        *self.inner.server_task.lock().expect("server_task") = Some(handle);
         *self.inner.endpoint.lock().expect("endpoint") = Some(ep.clone());
         Ok(ep)
     }
@@ -423,6 +437,11 @@ impl AgyMcpServer {
         }
         if rollover_budget {
             advertise_subagent_rollover_budget(&mut tools, "inputSchema");
+            if !reg.is_subagent && !reg.disable_subagent && reg.tool_runner.readonly_tool_access().is_none()
+                && self.inner.hot_deployer.lock().expect("hot deployer").is_some()
+            {
+                tools.push(hot::deploy_tool_definition());
+            }
         }
         if reg.team_root || reg.team_lead { team::extend_catalog(&mut tools, reg.team_lead, reg.team_child); }
         if reg.team_root || reg.team_child { tools.push(team::tool_definition(reg.team_child, reg.team_child && reg.team_lead)); }
@@ -629,7 +648,8 @@ async fn handle_mcp_tool(
     let window = reg.window.as_ref().filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v|v.to_str().ok()) == Some(w.catalog.as_str()));
     let window_tool = window.filter(|_| window::tool(&req.tool));
     let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
-    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool)
+    let deploy = hot::deployer_for(&inner, &reg, &req.tool, &headers);
+    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
         || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs)))
@@ -664,7 +684,9 @@ async fn handle_mcp_tool(
         return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"Subagent cancelled"})));
     }
     let history_input = window.map(|_| args.clone());
-    let special = if team_tool {
+    let special = if let Some(deploy) = deploy {
+        Some((hot::enqueue_deploy(deploy, &reg.session_id, &args).await, true))
+    } else if team_tool {
         Some((team::execute(&reg, args.clone()), true))
     } else if let Some(window) = window_tool {
         Some((window.execute(&reg, &req.tool, args.clone()).await, true))
@@ -787,6 +809,91 @@ mod tests {
                 }
             })
         }
+    }
+
+    #[tokio::test]
+    async fn hot_mcp_rebind_preserves_original_token_and_completed_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let dispatcher = crate::Dispatcher::new(store.clone()).unwrap();
+        let first = AgyMcpServer::new();
+        first.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        let scope = "fixture-hot-token";
+        let cancel = CancellationToken::new();
+        first.bind_bridge_turn(
+            "fixture", "run".into(), &cancel, cancel.clone(),
+            Some((scope.into(), Arc::new(harness_runtime::TurnInputControl::default()))),
+        );
+        // Preserved even if the native batch already got its reply, since the host
+        // still aggregates this result to close the same step.
+        first.record_completed_for_test("fixture", CallId::new("once"), "read".into(),
+            ToolExecResult::ok_readonly("one result"));
+        let base = first.inner.sessions.lock().unwrap().get("fixture").unwrap().token.clone();
+        let address = first.ensure_started().unwrap();
+        let port = first.hot_port().unwrap();
+        first.hot_set_admission(false);
+        let saved = first.snapshot_hot_session("fixture").await.unwrap();
+        let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        first.release_hot_listener().await.unwrap();
+
+        let next = AgyMcpServer::new();
+        let throwaway = next.register_session("fixture", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        assert_ne!(base, throwaway);
+        next.bind_bridge_turn("fixture", "run".into(), &cancel, cancel.clone(),
+            Some(("temporary-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))));
+        next.bind_hot_listener(port).unwrap();
+        assert_eq!(next.ensure_started().unwrap(), address);
+        next.restore_hot_session("fixture", saved, store, dispatcher).unwrap();
+        let target = format!("127.0.0.1:{port}");
+        let request = r#"{"tool":"read","arguments":{}}"#;
+        assert_eq!(raw_post(&target, scope, request).await.0, 503);
+        next.hot_set_admission(true);
+        assert_eq!(raw_post(&target, "temporary-scope", request).await.0, 401);
+        assert_eq!(raw_post(&target, &throwaway, request).await.0, 401);
+        assert_eq!(raw_post(&target, &base, request).await.0, 401);
+        assert_eq!(raw_post(&target, scope, request).await.0, 200);
+        let results = next.take_completed("fixture");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0.as_str(), "once");
+        assert_eq!(results[0].2.output, "one result");
+        next.shutdown();
+    }
+
+    #[tokio::test]
+    async fn hot_mcp_deploy_uses_authenticated_claude_scope_even_with_fork_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = AgyMcpServer::new();
+        let enqueues = Arc::new(Mutex::new(Vec::new()));
+        let observed = enqueues.clone();
+        server.set_hot_deployer(move |sid, path| {
+            observed.lock().unwrap().push((sid, path));
+            Box::pin(async { Ok(json!({"deploy_id":42,"status":"queued"})) })
+        });
+        let cancel = CancellationToken::new();
+        server.register_session("owner", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        server.bind_bridge_turn("owner", "run".into(), &cancel, cancel.clone(),
+            Some(("owner-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))));
+        let catalog = server.pin_claude_turn_tools("owner", &json!({}), false).unwrap();
+        assert!(catalog.tools.iter().any(|t| t["name"] == "deploy_hot"));
+        let request = || Json(McpToolRequest {
+            tool: "deploy_hot".into(),
+            arguments: json!({"release_dir":dir.path(),"session":"not-the-owner"}),
+            call_id: None,
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-catalog", catalog.id.parse().unwrap());
+        headers.insert("x-harness-mcp-token", "owner-scope".parse().unwrap());
+        let (code, response) = handle_mcp_tool(State(server.inner.clone()), headers.clone(), request()).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(response["output"].as_str().unwrap().contains("queued"));
+        server.register_session("fork", dir.path().into(), Arc::new(EchoToolRunner::default()));
+        server.set_is_subagent("fork", true);
+        server.bind_bridge_turn("fork", "child-run".into(), &cancel, cancel.clone(),
+            Some(("fork-scope".into(), Arc::new(harness_runtime::TurnInputControl::default()))));
+        server.adopt_catalog("fork", &catalog).unwrap();
+        headers.insert("x-harness-mcp-token", "fork-scope".parse().unwrap());
+        assert_eq!(handle_mcp_tool(State(server.inner.clone()), headers, request()).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(*enqueues.lock().unwrap(), [("owner".to_owned(), dir.path().to_owned())]);
     }
 
     async fn raw_post(addr: &str, token: &str, body_json: &str) -> (u16, String) {

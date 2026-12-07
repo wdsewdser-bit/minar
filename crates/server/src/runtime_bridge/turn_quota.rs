@@ -208,7 +208,7 @@ fn end_snapshot(raw: &Value, run: &str, started_at: Option<i64>, requested_at: i
 }
 
 impl EndSample {
-    pub(super) fn persist(self, store: Store, sid: String, run: String) {
+    pub(super) fn persist(self, store: Store, sid: String, run: String) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let end = self
                 .sampled
@@ -226,7 +226,7 @@ impl EndSample {
             }) {
                 eprintln!("turn quota persistence failed: {error}");
             }
-        });
+        })
     }
 }
 

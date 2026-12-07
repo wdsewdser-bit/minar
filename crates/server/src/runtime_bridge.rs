@@ -146,6 +146,7 @@ pub struct ProviderEntry {
     pub provider: Option<Arc<dyn RequestProvider>>,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct TurnLiveState {
     session_id: String,
     agy_gateway_route: Option<bool>,
@@ -174,7 +175,8 @@ struct LiveBridgeStream {
     clamped: bool,
     run_id: String,
     has_context_snapshot: bool,
-    pending_event: Option<tokio::task::JoinHandle<ModelEvent>>,
+    hot_durable: bool,
+    pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
     stream_open: Arc<AtomicBool>,
 }
 
@@ -201,6 +203,7 @@ struct AgyModelStreamAdapter {
     checkpoint_sink: Option<BackendCheckpointSink>,
     persisted_ref: Option<String>,
     warned_divergence: bool,
+    checkpoints_committed: bool,
     pending_context_ack: Option<u64>,
 }
 
@@ -425,9 +428,16 @@ pub struct RuntimeService {
     pending_submissions: Arc<Mutex<HashMap<String, usize>>>,
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     startup_warnings: Vec<String>,
+    hot_drain: Arc<AtomicBool>,
+    hot_user_turns: Arc<Mutex<HashMap<(String,String), Arc<turns::UserEpilogue>>>>,
+    hot_prepared: Arc<Mutex<Option<(u64, Vec<hot::Prepared>)>>>,
+    hot_detached_tools: Arc<Mutex<Option<KeeperToolHandoff>>>,
+    hot_deployer: Arc<Mutex<Option<(u64, String)>>>,
     usage_projections: Arc<Mutex<HashMap<String, metering::UsageProjection>>>,
 }
 
+mod hot;
+pub use hot::HOT_HANDOFF_VERSION;
 mod config_tiers;
 mod context_usage;
 mod data_controls;
@@ -511,6 +521,11 @@ impl RuntimeService {
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
             rewinding: Default::default(),
             startup_warnings,
+            hot_drain: Arc::new(AtomicBool::new(false)),
+            hot_deployer: Default::default(),
+            hot_detached_tools: Default::default(),
+            hot_user_turns: Default::default(),
+            hot_prepared: Default::default(),
             usage_projections: Default::default(),
         };
         *svc.registry.pending_submissions.lock().expect("pending submissions host") =

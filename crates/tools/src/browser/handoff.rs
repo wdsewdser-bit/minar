@@ -69,6 +69,14 @@ pub(super) fn snapshot(
 }
 
 impl BrowserHandoff {
+    /// Read the keeper's process identity without connecting to CDP or changing ownership.
+    pub fn prepare(&self, keeper: Arc<dyn KeeperProcesses>) -> Result<()> {
+        if let Some(tabs) = &self.browser {
+            process::Process::reconnect(keeper, tabs.pid)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn restore_owners(&self, named: &Mutex<HashMap<String, NamedOwner>>) -> Result<()> {
         let mut registry = named.lock().unwrap();
         for (name, o) in &self.owners {
@@ -201,6 +209,22 @@ mod tests {
         fn read(&self, _: &str, _: OutputStream, _: u64) -> io::Result<OutputChunk> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn keeper_browser_old_brain_can_restore_after_pre_go_refusal() {
+        let browser = BrowserService::new_with_keeper(
+            PathBuf::from("unused-test-profile"),
+            Duration::from_secs(60),
+            Arc::new(Existing),
+        );
+        let session = browser.session_for("kept", true);
+        session.approve(&["fixture.test".into()]);
+        let snapshot = browser.detach_for_hot().unwrap();
+        browser.restore_hot(snapshot).unwrap();
+        let request = json!({"steps":[{"action":"open","url":"https://fixture.test/"}]});
+        assert!(browser.session_for("kept", true).unapproved(&request).unwrap().is_empty());
+        assert_eq!(browser.shutdown()["cleanup_complete"], true);
     }
 
     #[tokio::test]
