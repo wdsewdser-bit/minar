@@ -6,6 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { PassThrough } from 'node:stream';
+import { createInterface } from 'node:readline';
+import { createBridgeServer } from './main.mjs';
 import { ClaudeBridgeSession } from './session.mjs';
 
 const marker = 'MINAR-ULTRA-WIRE-只给下一请求';
@@ -32,11 +35,14 @@ function modelReply(res, model, turn) {
   res.end();
 }
 
-for (const rollover of [false, true]) test(rollover
-  ? 'locked SDK sends a pending team offer once in the first request of the next window'
-  : 'locked SDK sends the Ultra fact in the next request body', {
-  skip: process.env.MINAR_ULTRA_WIRE_TEST !== '1', timeout: 45_000,
+for (const mode of ['ordinary', 'rollover', 'hot']) test({
+  ordinary: 'locked SDK sends the Ultra fact in the next request body',
+  rollover: 'locked SDK sends a pending team offer once in the first request of the next window',
+  hot: 'locked SDK holds the same query at the deployer batch fence before sending another request',
+}[mode], {
+  skip: (mode === 'hot' ? process.env.MINAR_HOT_WIRE_TEST : process.env.MINAR_ULTRA_WIRE_TEST) !== '1', timeout: 45_000,
 }, async () => {
+  const rollover = mode === 'rollover', hot = mode === 'hot';
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const packages = fileURLToPath(new URL('./node_modules/@anthropic-ai/', import.meta.url));
   const manifest = dir => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
@@ -48,7 +54,32 @@ for (const rollover of [false, true]) test(rollover
   const binary = join(platformPackage, process.platform === 'win32' ? 'claude.exe' : 'claude');
   const cwd = mkdtempSync(join(tmpdir(), 'minar-ultra-wire-'));
   const requests = [], operations = [], frames = [], failures = [];
-  let calls = 0, queries = 0, session, oldNative, switched = false;
+  let calls = 0, queries = 0, session, oldNative, switched = false, serverIO;
+  const control = new PassThrough();
+  const stdout = new PassThrough();
+  const events = [];
+  const waiters = new Map();
+  const deployLine = '[deploy 7] switched to synthetic-next; verify.';
+  const controlFrame = (op, params = {}) => {
+    const id = 'keeper-' + op;
+    const response = new Promise(resolve => waiters.set(id, resolve));
+    control.write(JSON.stringify({ id, op, params: { deploy_id: 7, ...params } }) + '\n');
+    return response;
+  };
+  const onPark = Promise.withResolvers();
+  const lines = createInterface({ input: stdout });
+  lines.on('line', text => {
+    const frame = JSON.parse(text);
+    // The keeper passes this entire control line through, then withholds the
+    // raw suffix. The canonical BOL prefix is the transport delimiter.
+    if (frame.event === 'hot_fence') assert.ok(text.startsWith('{"type":"event","event":"hot_fence",'));
+    events.push(frame);
+    if (frame.type === 'response') waiters.get(frame.id)?.(frame);
+    else {
+      frames.push(frame);
+      if (frame.event === 'hot_parked') onPark.resolve(frame);
+    }
+  });
   const handoff = 'Continue the synthetic work in a new window.';
   // Nine pending facts exercise the ordinary eight-item page boundary.
   const facts = Array.from({ length: 9 }, (_, i) => `synthetic-directed-fact-${i + 1}:`);
@@ -94,6 +125,10 @@ for (const rollover of [false, true]) test(rollover
           assert.equal(body.name, 'read');
           assert.deepEqual(body.arguments, { path: 'fixture.txt' });
           calls++;
+          if (hot) {
+            const arm = await controlFrame('hot_arm', { turn_id: 'synthetic-hot-turn' });
+            assert.deepEqual(arm.result, { armed: true, turn_id: 'synthetic-hot-turn' });
+          }
         } else assert.equal(req.method, 'GET');
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply));
       } else if (req.method === 'POST' && route === '/v1/messages') {
@@ -122,13 +157,33 @@ for (const rollover of [false, true]) test(rollover
       args: [fileURLToPath(new URL('../mcp/harness-tools.mjs', import.meta.url))],
       env: { HARNESS_MCP_TOKEN: token, HARNESS_MCP_ENDPOINT: `${origin}/mcp/tool`,
         HARNESS_MCP_CATALOG: 'fixture-catalog', HARNESS_MCP_BUILTINS_ONLY: 'true', HARNESS_READONLY: 'true' } };
-    session = new ClaudeBridgeSession({ cwd, env, channel: 'sdk', cliExecutable: binary,
+    const options = { cwd, env, channel: 'sdk', cliExecutable: binary,
       sdkQuery: options => { queries++; return query(options); },
-      selfCheckFn: async () => ({ preferred_transport: 'sdk' }), emitEvent: event => frames.push(event) });
+      selfCheckFn: async () => ({ preferred_transport: 'sdk' }), emitEvent: event => frames.push(event) };
+    if (hot) {
+      serverIO = createBridgeServer({ stdin: control, stdout, sessionOptions: options });
+      session = serverIO.session;
+    } else session = new ClaudeBridgeSession(options);
     await session.initialize();
     const turn = await session.sendTurn({ prompt: 'Use the supplied probe then finish.', model: 'claude-haiku-5-5',
-      poll_quota: false, mcp_servers: { harness: mcp }, team_updates_endpoint: `${origin}/team`,
+      poll_quota: false, ...(hot ? { turn_id: 'synthetic-hot-turn' } : {}), mcp_servers: { harness: mcp }, team_updates_endpoint: `${origin}/team`,
       ...(rollover ? { context_handoff: { endpoint: `${origin}/window`, nonce: 'fixture', catalog_id: 'fixture-catalog' } } : {}) });
+    if (hot) {
+      const parked = await Promise.race([onPark.promise, turn.completion.then(() => {
+        throw Error('turn ended without reaching the requested batch hold');
+      })]);
+      assert.equal(parked.turn_id, turn.turn_id);
+      assert.equal(parked.data.deploy_id, 7);
+      const reply = await controlFrame('hot_fence');
+      assert.equal(reply.result.fenced, true);
+      const fenceIndex = events.findIndex(e => e.event === 'hot_fence');
+      assert.ok(fenceIndex > events.indexOf(reply), 'RPC reply precedes its fence in real stdout order');
+      assert.equal(events[fenceIndex].session_id, parked.session_id);
+      assert.equal(events[fenceIndex].turn_id, parked.turn_id);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.equal(requests.length, 1, 'no model request while parked');
+      assert.equal((await controlFrame('hot_release', { line: deployLine })).result.released, true);
+    }
     const summary = await turn.completion;
     assert.deepEqual(failures, []);
     assert.equal(summary.is_error, false);
@@ -138,6 +193,10 @@ for (const rollover of [false, true]) test(rollover
     assert.ok(requests[0].tools.some(t => t.name === toolName));
     assert.equal(JSON.stringify(requests[0]).includes(marker), false);
     const messages = requests[1].messages;
+    if (hot) {
+      assert.equal(JSON.stringify(requests[0]).includes(deployLine), false);
+      assert.equal(JSON.stringify(messages).split(deployLine).length - 1, 1);
+    }
     if (rollover) {
       assert.equal(switched, true);
       assert.ok(JSON.stringify(messages).includes(handoff));
@@ -165,6 +224,7 @@ for (const rollover of [false, true]) test(rollover
       { op: 'sent', through: rollover ? 9 : 1, requests: 2 }]);
   } finally {
     await session?.stop();
+    serverIO?.cleanup(); lines.close();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
     rmSync(cwd, { recursive: true, force: true });

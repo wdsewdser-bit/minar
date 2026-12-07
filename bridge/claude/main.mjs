@@ -149,6 +149,23 @@ export function createBridgeServer({
           break;
         }
 
+        case 'hot_arm':
+          await sendResponse(id, session.hotArm(params));
+          break;
+        case 'hot_fence': {
+          await session.hotFreeze(params);
+          // Enqueue the final control response *before* the ordered marker.
+          // This is only a stream fence; persistence is acknowledged by the brain.
+          const response = sendResponse(id, { fenced: true });
+          session.emit('hot_fence', { deploy_id: params.deploy_id });
+          await response;
+          break;
+        }
+        case 'hot_release':
+        case 'hot_terminate':
+          await sendResponse(id, session.hotRelease(params, op === 'hot_terminate'));
+          break;
+
         case 'usage':
           await sendResponse(id, await (params.fresh === true ? session.sampleUsage(params.run_id) : session.queryUsage()));
           break;

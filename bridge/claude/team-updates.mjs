@@ -1,6 +1,6 @@
 // Only constructed for a Minar Ultra recipient. SDK-native nested tool batches
 // have their own request stream and are filtered out by the caller.
-export function teamUpdates(endpoint, token, warn) {
+export function teamUpdates(endpoint, token, warn, hostCall = work => work()) {
   if (!endpoint || !token) return null;
   const call = async body => {
     const res = await fetch(endpoint, {
@@ -16,14 +16,14 @@ export function teamUpdates(endpoint, token, warn) {
   let pending, producer;
   const offer = async (op = 'offer') => {
     try {
-      const update = await (await call({ op })).json();
+      const update = await hostCall(async () => (await call({ op })).json());
       return update.text && Number.isSafeInteger(update.through) && update.through > 0 ? update : null;
     } catch {
       warn('ULTRA_OFFER_FAILED', 'Team updates could not be read; the cursor was not advanced.');
       return null;
     }
   };
-  const sent = through => call({ op: 'sent', through }).catch(() =>
+  const sent = through => hostCall(() => call({ op: 'sent', through })).catch(() =>
     warn('ULTRA_SENT_UNCONFIRMED', 'Team delivery cursor was not confirmed; the batch can be offered again.'));
   return {
     offer, sent,

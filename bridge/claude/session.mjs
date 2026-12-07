@@ -637,6 +637,89 @@ export class ClaudeBridgeSession {
     });
   }
 
+  // A deployment hold belongs to exactly one current Minar turn. The keeper
+  // owns its deadline; an SDK hook timeout is a crash, not a release signal.
+  hotArm({ deploy_id, turn_id }) {
+    const turn = this.activeTurn;
+    if (!Number.isSafeInteger(deploy_id) || deploy_id <= 0) throw new BridgeError('INVALID_ARGUMENT', 'Expected deploy_id');
+    if (!turn || turn.transport !== 'sdk' || this.channel === INTERACTIVE || turn.interrupted ||
+        (turn_id != null && turn.turnId !== turn_id) ||
+        ![SessionState.REQUESTING, SessionState.GATED].includes(this.state)) {
+      return { armed: false };
+    }
+    if (turn.hotGate) throw new BridgeError('HOT_ALREADY_ARMED', 'Turn already has a deployment gate');
+    turn.hotGate = { id: deploy_id };
+    return { armed: true, turn_id: turn.turnId };
+  }
+
+  hotCanFence({ deploy_id }) {
+    const gate = this.activeTurn?.hotGate;
+    if (!gate || gate.id !== deploy_id || !gate.resume) throw new BridgeError('HOT_NOT_PARKED', 'No matching parked batch');
+  }
+
+  async hotFreeze(params) {
+    this.hotCanFence(params);
+    const turn = this.activeTurn;
+    const gate = turn.hotGate;
+    // The SDK iterator and PostToolBatch are concurrent. A late buffered
+    // message_start can issue window.observe or team.sent after the hook parks.
+    // Drain admitted control calls and keep later ones local until GO/rollback.
+    gate.hostRelease = Promise.withResolvers();
+    await Promise.allSettled(turn.hostCalls ?? []);
+    this.hotCanFence(params);
+  }
+
+  async #hostCall(work) {
+    const turn = this.activeTurn;
+    const fence = turn?.hotGate?.hostRelease;
+    if (fence && !await fence.promise) throw new Error('Deployment recovery failed');
+    const pending = work();
+    if (!turn) return pending;
+    (turn.hostCalls ??= new Set()).add(pending);
+    try { return await pending; } finally { turn.hostCalls.delete(pending); }
+  }
+
+  hotRelease({ deploy_id, line }, terminate = false) {
+    const turn = this.activeTurn;
+    const gate = turn?.hotGate;
+    if (!gate || gate.id !== deploy_id) return { released: false };
+    const outcome = { line, terminate };
+    gate.hostRelease?.resolve(!terminate);
+    // Prepare may fail before the deployer's batch returns. Preserve its
+    // result for that boundary, but do not signal that it was ever parked.
+    if (!gate.resume && (line || terminate)) gate.early = outcome;
+    else {
+      delete turn.hotGate;
+      gate.resume?.(outcome);
+    }
+    return { released: true };
+  }
+
+  async #holdHotBatch(turn, decision) {
+    const gate = turn.hotGate;
+    if (!gate) return decision;
+    let outcome = gate.early;
+    if (outcome) delete turn.hotGate;
+    else outcome = await new Promise(resolve => {
+      gate.resume = resolve;
+      this.emit('hot_parked', { deploy_id: gate.id });
+    });
+    if (outcome.terminate) return { continue: false, stopReason: outcome.line || 'Harness deployment recovery failed' };
+    if (!outcome.line) return decision;
+    const prior = decision.hookSpecificOutput;
+    return { ...decision, hookSpecificOutput: { ...prior, hookEventName: 'PostToolBatch',
+      additionalContext: [prior?.additionalContext, outcome.line].filter(Boolean).join('\n\n') } };
+  }
+
+  #endHotGate(reason) {
+    const turn = this.activeTurn;
+    if (turn?.hotGate) {
+      turn.hotGate.hostRelease?.resolve(false);
+      turn.hotGate.resume?.({ terminate: true, line: reason });
+      delete turn.hotGate;
+    }
+  }
+
   emitWarning(code, message, details = {}) {
     this.emit('warning', { code, message, details });
   }
@@ -1207,7 +1290,7 @@ export class ClaudeBridgeSession {
   }
 
   async #executeSdkTurn(p, turnGen) {
-    const window = windowClient(p.contextHandoff, p.mcpServers);
+    const window = windowClient(p.contextHandoff, p.mcpServers, work => this.#hostCall(work));
     if (!window) {
       if (p.contextHandoff?.after_turn) {
         throw new BridgeError('AUTO_HANDOFF_UNAVAILABLE', 'Automatic context handoff requires a Harness window controller.');
@@ -1426,7 +1509,7 @@ export class ClaudeBridgeSession {
 
     const abortController = new AbortController();
     const team = !interactive && teamUpdates(p.teamUpdatesEndpoint, p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN,
-      (code, text) => this.emitWarning(code, text));
+      (code, text) => this.emitWarning(code, text), work => this.#hostCall(work));
     let initialPrompt = p.prompt;
     let teamTail = '', confirmFirstTeamOffer;
     if ((control?.candidate || p.teamResume) && team) {
@@ -1468,15 +1551,22 @@ export class ClaudeBridgeSession {
     const batchHook = async (...args) => {
       // A subagent's completed batch is not the parent SDK turn's boundary.
       if (args[0]?.agent_id) return {};
+      // A double-failed deployment has no brain to answer window/team/input callbacks.
+      if (this.activeTurn?.hotGate?.early?.terminate) return this.#holdHotBatch(this.activeTurn, {});
       if (await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
-      const decision = await windowBatch?.hooks[0](...args) ?? {};
+      let decision = await windowBatch?.hooks[0](...args) ?? {};
       if (decision.continue === false && control?.budgetExhausted?.()) {
         requestedStop = true;
         stoppedBatch = args[0] ?? {};
       }
       if (windowBatch && decision.continue !== false && await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
       if (team && decision.continue !== false && this.#turnGeneration === turnGen && !this.activeTurn?.interrupted) {
-        return team.append(decision, args[0]);
+        decision = await team.append(decision, args[0]);
+      }
+      const turn = this.activeTurn;
+      if (turn?.hotGate && this.#turnGeneration === turnGen && !turn.interrupted &&
+          !turn.windowTransition && decision.continue !== false) {
+        return this.#holdHotBatch(turn, decision);
       }
       return decision;
     };
@@ -1987,6 +2077,7 @@ export class ClaudeBridgeSession {
       });
     }
     if (this.activeTurn) {
+      this.#endHotGate(reason);
       this.activeTurn.interrupted = true;
     }
     this.emit('interrupt_requested', { reason, turn_id: this.activeTurn?.turnId || null });
@@ -2120,6 +2211,7 @@ export class ClaudeBridgeSession {
   }
 
   stop(reason = 'shutdown') {
+    this.#endHotGate(reason);
     if (this.#stopPromise) return this.#stopPromise;
     if (this.state === SessionState.CLOSED) return Promise.resolve({ state: this.state });
     const promise = Promise.resolve().then(() => this.#stopOwned(reason, promise));
