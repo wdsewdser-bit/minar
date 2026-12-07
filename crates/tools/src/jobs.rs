@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::files::compute_blake3;
 
 mod keeper_bash;
-pub use keeper_bash::{AdoptedBash, KeeperBashHandoff};
+pub use keeper_bash::{AdoptedBash, KeeperBashHandoff, KeeperRunCodeJob};
 
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 

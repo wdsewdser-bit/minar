@@ -469,6 +469,22 @@ impl ToolGateway {
         Ok(self.prepare_bash(a.cmd, BashOptions { cwd:a.cwd,timeout_ms:a.timeout_ms,shell:a.shell,cancel,cleanup_timeout:Some(Duration::from_secs(2)),..Default::default() }))
     }
 
+    /// An empty batch can be reconstructed under the same identity after GO.
+    pub fn hot_empty_batch(&self) -> Option<u64> {
+        self.active_batch.as_ref().filter(|b| {
+            !b.options.squash_transaction && b.entry_indices.is_empty()
+                && b.touched_files.is_empty() && b.changes.is_empty()
+        }).map(|b| b.batch_id)
+    }
+
+    pub fn restore_hot_empty_batch(&mut self, id: u64, origin: (JobId, RunId)) -> Result<(), ToolsError> {
+        let opts = BatchOptions { squash_transaction: false, ..BatchOptions::with_two_tier() };
+        self.begin_batch_with_origin(opts, Some(origin))?;
+        self.active_batch.as_mut().unwrap().batch_id = id;
+        BATCH_SEQ.fetch_max(id + 1, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// h.daemon_start：启动长驻后台开发服务 / h.daemon_start: start a long-lived background daemon.
     pub fn daemon_start(
         &mut self,

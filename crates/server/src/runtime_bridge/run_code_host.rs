@@ -104,15 +104,29 @@ pub(super) fn extract_read_hot_file(val: &Value) -> Option<(&str, &str)> {
     Some((path, rev_short))
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct HSummaryTracker {
     // This host-only observer is scoped to the same run_code batch as the summary.
+    #[serde(skip)]
     receipt_job: Option<team_receipts::ReceiptJob>,
     summary: HSummary,
-    /// In-memory only (not serialized): (normalized_path, rev) -> [(start_line, end_line)].
+    /// (normalized_path, rev) -> [(start_line, end_line)].
+    #[serde(with = "ranges")]
     seen_reads: HashMap<(String, String), Vec<(usize, usize)>>,
     /// Successful file reads in this run_code batch, merged by normalized path.
     hot_files: Vec<harness_context::HotFileEntry>,
+}
+
+mod ranges {
+    use serde::{Serialize, Deserialize, Serializer, Deserializer};
+    use std::collections::HashMap;
+    type Reads = HashMap<(String, String), Vec<(usize, usize)>>;
+    pub(super) fn serialize<S: Serializer>(m: &Reads, s: S) -> Result<S::Ok, S::Error> {
+        m.iter().collect::<Vec<_>>().serialize(s)
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Reads, D::Error> {
+        Ok(Vec::<((String, String), Vec<(usize, usize)>)>::deserialize(d)?.into_iter().collect())
+    }
 }
 
 struct CallMeta {
@@ -318,15 +332,24 @@ impl RunCodeHost for SessionRunCodeHost {
     fn call_tool(
         &mut self,
         tool: &str,
-        mut args: Value,
+        args: Value,
         cancel: Option<CancelToken>,
+    ) -> std::result::Result<Value, ToolsError> {
+        self.call_tool_with_keeper(tool, args, cancel, None)
+    }
+}
+
+impl SessionRunCodeHost {
+    pub(super) fn call_tool_with_keeper(
+        &mut self, tool: &str, mut args: Value, cancel: Option<CancelToken>,
+        bash: Option<super::keeper_run_code::BashCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
         let canonical = tool.strip_prefix("h.").unwrap_or(tool);
         let meta = HSummaryTracker::extract_meta(canonical, &args);
         if let Some(obj) = args.as_object_mut() {
             obj.remove("_object_overload");
         }
-        let res = self.call_tool_inner(tool, args, cancel);
+        let res = self.call_tool_inner(tool, args, cancel, bash);
         self.h_summary.record_call(canonical, &meta, res.as_ref());
         res
     }
@@ -338,6 +361,7 @@ impl SessionRunCodeHost {
         tool: &str,
         args: Value,
         cancel: Option<CancelToken>,
+        bash: Option<super::keeper_run_code::BashCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
         if self.async_cancel.is_cancelled()
             || cancel.as_ref().is_some_and(CancelToken::is_cancelled)
@@ -517,6 +541,10 @@ impl SessionRunCodeHost {
                         args["timeout_ms"] = json!(timeout_ms);
                     }
                 }
+                if let Some(bash) = bash {
+                    let result = bash.run(self, args, cancel.as_ref().unwrap());
+                    return self.observe_callback(tool, &recorded_args, result);
+                }
                 let (feat, root, execute) = {
                     let gw = self.gateway.lock().expect("gateway");
                     (gw.features().clone(), gw.workspace_root().to_owned(), gw.prepare_bash_call(args, cancel)?)
@@ -559,6 +587,12 @@ impl SessionRunCodeHost {
                 })
         };
         drop(steer_fence);
+        self.observe_callback(tool, &recorded_args, result)
+    }
+
+    fn observe_callback(
+        &mut self, tool: &str, recorded_args: &Value, result: std::result::Result<Value, ToolsError>,
+    ) -> std::result::Result<Value, ToolsError> {
         let signal = gateway_slump_signal(tool, result.as_ref());
         if let Some(signal) = signal {
             self.slump_outcomes.push(Some(signal));
@@ -579,6 +613,24 @@ impl SessionRunCodeHost {
         }
         Ok(val)
     }
+    pub(super) fn finish_keeper_bash(&self, mut output: harness_tools::BashResult, tool: &str) -> std::result::Result<Value, ToolsError> {
+        let gateway = self.gateway.lock().unwrap();
+        gateway.finish_bash(&mut output);
+        let value = serde_json::to_value(output)?;
+        let features = gateway.features();
+        Ok(if features.trace_bundling || features.receipt_facts {
+            harness_tools::project_tool_result_js_additive(tool, &value, features, Some(gateway.workspace_root())).into_owned()
+        } else { value })
+    }
+
+    pub(super) fn observe_resumed_bash(
+        &mut self, tool: &str, args: &Value, result: std::result::Result<Value, ToolsError>,
+    ) -> std::result::Result<Value, ToolsError> {
+        let result = self.observe_callback(tool, args, result);
+        self.h_summary.record_call("bash", &HSummaryTracker::extract_meta("bash", args), result.as_ref());
+        result
+    }
+
 }
 
 /// applied_changes 的模型视图：去掉 unified_diff 全文和 blake3（模型刚写过这些改动，回显全文是重复上下文），

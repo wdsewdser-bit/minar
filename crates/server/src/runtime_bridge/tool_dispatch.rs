@@ -39,6 +39,7 @@ impl SessionToolRunner {
             browser: gateway.browser(),
             jobs: gateway.jobs().clone(),
             execution_slot: Arc::new(tokio::sync::Mutex::new(())),
+            keeper_run_code: Default::default(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             readonly_tool_access: None,
@@ -761,6 +762,14 @@ impl SessionToolRunner {
                 let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
                 let output_cap = super::run_code_host::output_cap(&input);
 
+                if let Some(job) = running_job.as_ref() {
+                    if let Some(keeper) = self_subagent.jobs.keeper_for_run_code(&job.id) {
+                        return self_subagent.start_keeper_run_code(
+                            keeper, job, call_id, code, timeout_ms, cancel,
+                            features, policy, output_cap, squash_transaction, run_code_macro_hint,
+                        ).await;
+                    }
+                }
                 let tool_cancel = match &running_job {
                     Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None).with_job_execution(job.execution.clone()),
                     None => CancelToken::new(),
@@ -875,329 +884,9 @@ impl SessionToolRunner {
                 let joined_res = joined
                     .unwrap_or_else(|e| Err(ToolsError::Io(std::io::Error::other(e.to_string()))));
 
-                return match joined_res {
-                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, h_summary, batch_hot_files)) => {
-                        let hot_files = if self_subagent.is_subagent {
-                            Vec::new()
-                        } else {
-                            batch_hot_files
-                        };
-                        let pf_status = report
-                            .preflight
-                            .as_ref()
-                            .map(|pf| map_preflight_status(pf.status));
-                        if let Some(pf) = &report.preflight {
-                            let t2 = match pf.tier2_status {
-                                PreflightStatus::Passed => "passed",
-                                PreflightStatus::Failed => "failed",
-                                PreflightStatus::Skipped | PreflightStatus::NotRun => "skipped",
-                            };
-                            append_observed_event(
-                                &dispatcher,
-                                &session_id,
-                                "preflight.checked",
-                                None,
-                                json!({
-                                    "call_id": call_id.as_str(),
-                                    "workspace_id": workspace_id,
-                                    "tier1_syntax_passed": pf.tier1_status == PreflightStatus::Passed,
-                                    "tier2_compile_status": t2,
-                                    "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
-                                    "duration_ms": pf.elapsed_ms,
-                                }),
-                                None,
-                                auth::now_ms(),
-                            );
-                        }
-                        match exec_res {
-                            Ok(outcome) if outcome.ok => {
-                                let summary = h_summary.finish(&outcome.logs, Some(&outcome.value));
-                                let mut out_obj = serde_json::Map::new();
-                                out_obj.insert("ok".to_owned(), Value::Bool(true));
-                                out_obj.insert("value".to_owned(), outcome.value);
-                                if !outcome.logs.is_empty() {
-                                    out_obj.insert("logs".to_owned(), json!(outcome.logs));
-                                }
-                                if !report.changes.is_empty() {
-                                    out_obj.insert(
-                                        "applied_changes".to_owned(),
-                                        json!(report.changes),
-                                    );
-                                }
-                                if let Some(pf) = &report.preflight {
-                                    out_obj.insert("preflight".to_owned(), json!(pf));
-                                }
-                                if !report.diagnostics.is_empty() {
-                                    out_obj.insert(
-                                        "diagnostics".to_owned(),
-                                        json!(report.diagnostics),
-                                    );
-                                }
-                                if let Some(rej) = report.rejection_code {
-                                    if rej == harness_types::RejectionCode::PreflightFailedNoSquash
-                                    {
-                                        out_obj.insert(
-                                            "rejection_code".to_owned(),
-                                            json!(rej.code_name()),
-                                        );
-                                    }
-                                }
-                                let out_val = Value::Object(out_obj);
-                                let out_str = serde_json::to_string(&out_val)
-                                    .unwrap_or_else(|_| "{}".to_owned());
-                                let display = super::tool_display::build_tool_display(&name, &out_val);
-                                let mut state_payload = json!({
-                                    "call_id": call_id.as_str(),
-                                    "state": "completed",
-                                    "name": name,
-                                    "effect_class": effect_class,
-                                    "output": out_str.chars().take(16000).collect::<String>(),
-                                    "output_truncated": out_str.chars().count() > 16000,
-                                    "display": display,
-                                    "h_summary": summary,
-                                });
-                                super::run_code_host::annotate_log_truncation(
-                                    &mut state_payload,
-                                    outcome.logs_truncated,
-                                    outcome.dropped_log_calls,
-                                    outcome.dropped_error_calls,
-                                );
-                                append_observed_event(
-                                    &dispatcher,
-                                    &tool_event_session,
-                                    "tool.state",
-                                    None,
-                                    state_payload,
-                                    None,
-                                    auth::now_ms(),
-                                );
-                                // The model sees compact applied_changes; events and UI keep full data.
-                                let model_logs = super::run_code_host::model_view_run_code_logs(
-                                    &outcome.logs,
-                                    &features,
-                                    outcome.logs_truncated,
-                                    outcome.dropped_log_calls,
-                                    outcome.dropped_error_calls,
-                                );
-                                let need_model_view = !report.changes.is_empty()
-                                    || matches!(model_logs, std::borrow::Cow::Owned(_));
-                                let out_str = if !need_model_view {
-                                    out_str
-                                } else {
-                                    let mut model_val = out_val.clone();
-                                    if !report.changes.is_empty() {
-                                        model_val["applied_changes"] =
-                                            super::run_code_host::model_view_applied_changes(&report.changes, features.compact_edit_ack);
-                                    }
-                                    if let std::borrow::Cow::Owned(logs) = model_logs {
-                                        model_val["logs"] = json!(logs);
-                                    }
-                                    serde_json::to_string(&model_val).unwrap_or(out_str)
-                                };
-                                let out_str = super::run_code_host::cap_model_output(
-                                    &self_subagent.store,
-                                    &session_id,
-                                    out_str,
-                                    output_cap,
-                                );
-                                let model_output = if features.soft_gate {
-                                    self_subagent.behavior_gate_postprocess_run_code(
-                                        &features,
-                                        report.changes.iter().filter(|c| !c.is_unchanged()).count(),
-                                        Some(&summary),
-                                        run_code_macro_hint,
-                                        out_str,
-                                    )
-                                } else {
-                                    out_str
-                                };
-                                ToolExecResult {
-                                    images: images.clone(),
-                                    output: model_output,
-                                    is_error: false,
-                                    applied_file_changes: report.changes.len(),
-                                    squash_requested: squash_transaction && report.squash_allowed,
-                                    tracked_op_succeeded,
-                                    preflight_status: pf_status,
-                                    slump_signal: None,
-                                    slump_outcomes: slump_outcomes.clone(),
-                                    harness_notes: Vec::new(),
-                                    hot_files,
-                                }
-                            }
-                            Ok(outcome) => {
-                                let summary = h_summary.finish(&outcome.logs, Some(&outcome.value));
-                                let err = outcome.error.unwrap_or(RunCodeErrorInfo {
-                                    code: "EXEC_ERROR".to_owned(),
-                                    message: "run_code execution failed".to_owned(),
-                                    stack: None,
-                                    detail: None,
-                                });
-                                let err_summary = format!("{}: {}", err.code, err.message);
-                                let model_logs = super::run_code_host::model_view_run_code_logs(
-                                    &outcome.logs,
-                                    &features,
-                                    outcome.logs_truncated,
-                                    outcome.dropped_log_calls,
-                                    outcome.dropped_error_calls,
-                                );
-                                let out_str = format_run_code_failure_json(
-                                    &err,
-                                    &model_logs,
-                                    Some(&report),
-                                    features.compact_edit_ack,
-                                );
-                                append_observed_event(
-                                    &dispatcher,
-                                    &tool_event_session,
-                                    "tool.state",
-                                    None,
-                                    {
-                                        let mut v = json!({
-                                            "call_id": call_id.as_str(),
-                                            "state": "failed",
-                                            "name": name,
-                                            "error": err_summary,
-                                            "effect_class": effect_class,
-                                            "h_summary": summary,
-                                        });
-                                        super::run_code_host::annotate_log_truncation(
-                                            &mut v,
-                                            outcome.logs_truncated,
-                                            outcome.dropped_log_calls,
-                                            outcome.dropped_error_calls,
-                                        );
-                                        v
-                                    },
-                                    None,
-                                    auth::now_ms(),
-                                );
-                                let out_str = super::run_code_host::cap_model_output(
-                                    &self_subagent.store,
-                                    &session_id,
-                                    out_str,
-                                    output_cap,
-                                );
-                                let model_output = if features.soft_gate {
-                                    self_subagent.behavior_gate_postprocess_run_code(
-                                        &features,
-                                        report.changes.iter().filter(|c| !c.is_unchanged()).count(),
-                                        Some(&summary),
-                                        run_code_macro_hint,
-                                        out_str,
-                                    )
-                                } else {
-                                    out_str
-                                };
-                                ToolExecResult {
-                                    images: images.clone(),
-                                    output: model_output,
-                                    is_error: true,
-                                    applied_file_changes: report.changes.len(),
-                                    squash_requested: false,
-                                    tracked_op_succeeded: false,
-                                    preflight_status: pf_status,
-                                    slump_signal: None,
-                                    slump_outcomes: slump_outcomes.clone(),
-                                    harness_notes: Vec::new(),
-                                    hot_files,
-                                }
-                            }
-                            Err(err) => {
-                                let summary = h_summary.finish(&[], None);
-                                let err_info = encode_tools_error_info(&err);
-                                let err_summary =
-                                    format!("{}: {}", err_info.code, err_info.message);
-                                let out_str =
-                                    format_run_code_failure_json(&err_info, &[], Some(&report), features.compact_edit_ack);
-                                append_observed_event(
-                                    &dispatcher,
-                                    &tool_event_session,
-                                    "tool.state",
-                                    None,
-                                    json!({
-                                        "call_id": call_id.as_str(),
-                                        "state": "failed",
-                                        "name": name,
-                                        "error": err_summary,
-                                        "effect_class": effect_class,
-                                        "h_summary": summary,
-                                    }),
-                                    None,
-                                    auth::now_ms(),
-                                );
-                                let model_output = if features.soft_gate {
-                                    self_subagent.behavior_gate_postprocess_run_code(
-                                        &features,
-                                        report.changes.iter().filter(|c| !c.is_unchanged()).count(),
-                                        Some(&summary),
-                                        run_code_macro_hint,
-                                        out_str,
-                                    )
-                                } else {
-                                    out_str
-                                };
-                                ToolExecResult {
-                                    images: images.clone(),
-                                    output: model_output,
-                                    is_error: true,
-                                    applied_file_changes: report.changes.len(),
-                                    squash_requested: false,
-                                    tracked_op_succeeded: false,
-                                    preflight_status: pf_status,
-                                    slump_signal: None,
-                                    slump_outcomes: slump_outcomes.clone(),
-                                    harness_notes: Vec::new(),
-                                    hot_files,
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        let err_info = encode_tools_error_info(&err);
-                        let err_summary = format!("{}: {}", err_info.code, err_info.message);
-                        let out_str = format_run_code_failure_json(&err_info, &[], None, features.compact_edit_ack);
-                        append_observed_event(
-                            &dispatcher,
-                            &tool_event_session,
-                            "tool.state",
-                            None,
-                            json!({
-                                "call_id": call_id.as_str(),
-                                "state": "failed",
-                                "name": name,
-                                "error": err_summary,
-                                "effect_class": effect_class,
-                            }),
-                            None,
-                            auth::now_ms(),
-                        );
-                        let model_output = if features.soft_gate {
-                            self_subagent.behavior_gate_postprocess_run_code(
-                                &features,
-                                0,
-                                None,
-                                run_code_macro_hint,
-                                out_str,
-                            )
-                        } else {
-                            out_str
-                        };
-                        ToolExecResult {
-                            images: Vec::new(),
-                            output: model_output,
-                            is_error: true,
-                            applied_file_changes: 0,
-                            squash_requested: false,
-                            tracked_op_succeeded: false,
-                            preflight_status: None,
-                            slump_signal: None,
-                            slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(),
-                        hot_files: Vec::new(),
-                        }
-                    }
-                };
+                return self_subagent.finish_run_code_tool(
+                    call_id, output_cap, squash_transaction, features, run_code_macro_hint, joined_res,
+                );
             }
 
             if is_mcp {
@@ -1966,6 +1655,351 @@ fn edit_new_text_chars(input: &Value) -> usize {
                 .sum()
         })
         .unwrap_or(0)
+}
+
+pub(super) type RunCodeWorkerResult = std::result::Result<(
+    std::result::Result<harness_tools::run_code::RunCodeExecOutcome, ToolsError>,
+    harness_tools::BatchReport, bool, Vec<Option<harness_runtime::SlumpSignal>>,
+    Vec<harness_types::ToolImage>, super::run_code_host::HSummaryTracker,
+    Vec<harness_context::HotFileEntry>,
+), ToolsError>;
+
+impl SessionToolRunner {
+    pub(super) fn finish_run_code_tool(
+        &self, call_id: CallId, output_cap: usize, squash_transaction: bool,
+        features: HarnessFeatures, run_code_macro_hint: Option<harness_runtime::SoftGateHint>,
+        joined_res: RunCodeWorkerResult,
+    ) -> ToolExecResult {
+        let self_subagent = self;
+        let session_id = self.session_id.clone();
+        let tool_event_session = self.tool_event_session_id();
+        let dispatcher = &self.dispatcher;
+        let name = "run_code";
+        let effect_class = "exec";
+        match joined_res {
+            Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, h_summary, batch_hot_files)) => {
+                let hot_files = if self_subagent.is_subagent {
+                    Vec::new()
+                } else {
+                    batch_hot_files
+                };
+                let pf_status = report
+                    .preflight
+                    .as_ref()
+                    .map(|pf| map_preflight_status(pf.status));
+                if let Some(pf) = &report.preflight {
+                    let t2 = match pf.tier2_status {
+                        PreflightStatus::Passed => "passed",
+                        PreflightStatus::Failed => "failed",
+                        PreflightStatus::Skipped | PreflightStatus::NotRun => "skipped",
+                    };
+                    append_observed_event(
+                        &dispatcher,
+                        &session_id,
+                        "preflight.checked",
+                        None,
+                        json!({
+                            "call_id": call_id.as_str(),
+                            "workspace_id": self.workspace_id,
+                            "tier1_syntax_passed": pf.tier1_status == PreflightStatus::Passed,
+                            "tier2_compile_status": t2,
+                            "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
+                            "duration_ms": pf.elapsed_ms,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                }
+                match exec_res {
+                    Ok(outcome) if outcome.ok => {
+                        let summary = h_summary.finish(&outcome.logs, Some(&outcome.value));
+                        let mut out_obj = serde_json::Map::new();
+                        out_obj.insert("ok".to_owned(), Value::Bool(true));
+                        out_obj.insert("value".to_owned(), outcome.value);
+                        if !outcome.logs.is_empty() {
+                            out_obj.insert("logs".to_owned(), json!(outcome.logs));
+                        }
+                        if !report.changes.is_empty() {
+                            out_obj.insert(
+                                "applied_changes".to_owned(),
+                                json!(report.changes),
+                            );
+                        }
+                        if let Some(pf) = &report.preflight {
+                            out_obj.insert("preflight".to_owned(), json!(pf));
+                        }
+                        if !report.diagnostics.is_empty() {
+                            out_obj.insert(
+                                "diagnostics".to_owned(),
+                                json!(report.diagnostics),
+                            );
+                        }
+                        if let Some(rej) = report.rejection_code {
+                            if rej == harness_types::RejectionCode::PreflightFailedNoSquash
+                            {
+                                out_obj.insert(
+                                    "rejection_code".to_owned(),
+                                    json!(rej.code_name()),
+                                );
+                            }
+                        }
+                        let out_val = Value::Object(out_obj);
+                        let out_str = serde_json::to_string(&out_val)
+                            .unwrap_or_else(|_| "{}".to_owned());
+                        let display = super::tool_display::build_tool_display(&name, &out_val);
+                        let mut state_payload = json!({
+                            "call_id": call_id.as_str(),
+                            "state": "completed",
+                            "name": name,
+                            "effect_class": effect_class,
+                            "output": out_str.chars().take(16000).collect::<String>(),
+                            "output_truncated": out_str.chars().count() > 16000,
+                            "display": display,
+                            "h_summary": summary,
+                        });
+                        super::run_code_host::annotate_log_truncation(
+                            &mut state_payload,
+                            outcome.logs_truncated,
+                            outcome.dropped_log_calls,
+                            outcome.dropped_error_calls,
+                        );
+                        append_observed_event(
+                            &dispatcher,
+                            &tool_event_session,
+                            "tool.state",
+                            None,
+                            state_payload,
+                            None,
+                            auth::now_ms(),
+                        );
+                        // The model sees compact applied_changes; events and UI keep full data.
+                        let model_logs = super::run_code_host::model_view_run_code_logs(
+                            &outcome.logs,
+                            &features,
+                            outcome.logs_truncated,
+                            outcome.dropped_log_calls,
+                            outcome.dropped_error_calls,
+                        );
+                        let need_model_view = !report.changes.is_empty()
+                            || matches!(model_logs, std::borrow::Cow::Owned(_));
+                        let out_str = if !need_model_view {
+                            out_str
+                        } else {
+                            let mut model_val = out_val.clone();
+                            if !report.changes.is_empty() {
+                                model_val["applied_changes"] =
+                                    super::run_code_host::model_view_applied_changes(&report.changes, features.compact_edit_ack);
+                            }
+                            if let std::borrow::Cow::Owned(logs) = model_logs {
+                                model_val["logs"] = json!(logs);
+                            }
+                            serde_json::to_string(&model_val).unwrap_or(out_str)
+                        };
+                        let out_str = super::run_code_host::cap_model_output(
+                            &self_subagent.store,
+                            &session_id,
+                            out_str,
+                            output_cap,
+                        );
+                        let model_output = if features.soft_gate {
+                            self_subagent.behavior_gate_postprocess_run_code(
+                                &features,
+                                report.changes.iter().filter(|c| !c.is_unchanged()).count(),
+                                Some(&summary),
+                                run_code_macro_hint,
+                                out_str,
+                            )
+                        } else {
+                            out_str
+                        };
+                        ToolExecResult {
+                            images: images.clone(),
+                            output: model_output,
+                            is_error: false,
+                            applied_file_changes: report.changes.len(),
+                            squash_requested: squash_transaction && report.squash_allowed,
+                            tracked_op_succeeded,
+                            preflight_status: pf_status,
+                            slump_signal: None,
+                            slump_outcomes: slump_outcomes.clone(),
+                            harness_notes: Vec::new(),
+                            hot_files,
+                        }
+                    }
+                    Ok(outcome) => {
+                        let summary = h_summary.finish(&outcome.logs, Some(&outcome.value));
+                        let err = outcome.error.unwrap_or(RunCodeErrorInfo {
+                            code: "EXEC_ERROR".to_owned(),
+                            message: "run_code execution failed".to_owned(),
+                            stack: None,
+                            detail: None,
+                        });
+                        let err_summary = format!("{}: {}", err.code, err.message);
+                        let model_logs = super::run_code_host::model_view_run_code_logs(
+                            &outcome.logs,
+                            &features,
+                            outcome.logs_truncated,
+                            outcome.dropped_log_calls,
+                            outcome.dropped_error_calls,
+                        );
+                        let out_str = format_run_code_failure_json(
+                            &err,
+                            &model_logs,
+                            Some(&report),
+                            features.compact_edit_ack,
+                        );
+                        append_observed_event(
+                            &dispatcher,
+                            &tool_event_session,
+                            "tool.state",
+                            None,
+                            {
+                                let mut v = json!({
+                                    "call_id": call_id.as_str(),
+                                    "state": "failed",
+                                    "name": name,
+                                    "error": err_summary,
+                                    "effect_class": effect_class,
+                                    "h_summary": summary,
+                                });
+                                super::run_code_host::annotate_log_truncation(
+                                    &mut v,
+                                    outcome.logs_truncated,
+                                    outcome.dropped_log_calls,
+                                    outcome.dropped_error_calls,
+                                );
+                                v
+                            },
+                            None,
+                            auth::now_ms(),
+                        );
+                        let out_str = super::run_code_host::cap_model_output(
+                            &self_subagent.store,
+                            &session_id,
+                            out_str,
+                            output_cap,
+                        );
+                        let model_output = if features.soft_gate {
+                            self_subagent.behavior_gate_postprocess_run_code(
+                                &features,
+                                report.changes.iter().filter(|c| !c.is_unchanged()).count(),
+                                Some(&summary),
+                                run_code_macro_hint,
+                                out_str,
+                            )
+                        } else {
+                            out_str
+                        };
+                        ToolExecResult {
+                            images: images.clone(),
+                            output: model_output,
+                            is_error: true,
+                            applied_file_changes: report.changes.len(),
+                            squash_requested: false,
+                            tracked_op_succeeded: false,
+                            preflight_status: pf_status,
+                            slump_signal: None,
+                            slump_outcomes: slump_outcomes.clone(),
+                            harness_notes: Vec::new(),
+                            hot_files,
+                        }
+                    }
+                    Err(err) => {
+                        let summary = h_summary.finish(&[], None);
+                        let err_info = encode_tools_error_info(&err);
+                        let err_summary =
+                            format!("{}: {}", err_info.code, err_info.message);
+                        let out_str =
+                            format_run_code_failure_json(&err_info, &[], Some(&report), features.compact_edit_ack);
+                        append_observed_event(
+                            &dispatcher,
+                            &tool_event_session,
+                            "tool.state",
+                            None,
+                            json!({
+                                "call_id": call_id.as_str(),
+                                "state": "failed",
+                                "name": name,
+                                "error": err_summary,
+                                "effect_class": effect_class,
+                                "h_summary": summary,
+                            }),
+                            None,
+                            auth::now_ms(),
+                        );
+                        let model_output = if features.soft_gate {
+                            self_subagent.behavior_gate_postprocess_run_code(
+                                &features,
+                                report.changes.iter().filter(|c| !c.is_unchanged()).count(),
+                                Some(&summary),
+                                run_code_macro_hint,
+                                out_str,
+                            )
+                        } else {
+                            out_str
+                        };
+                        ToolExecResult {
+                            images: images.clone(),
+                            output: model_output,
+                            is_error: true,
+                            applied_file_changes: report.changes.len(),
+                            squash_requested: false,
+                            tracked_op_succeeded: false,
+                            preflight_status: pf_status,
+                            slump_signal: None,
+                            slump_outcomes: slump_outcomes.clone(),
+                            harness_notes: Vec::new(),
+                            hot_files,
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let err_info = encode_tools_error_info(&err);
+                let err_summary = format!("{}: {}", err_info.code, err_info.message);
+                let out_str = format_run_code_failure_json(&err_info, &[], None, features.compact_edit_ack);
+                append_observed_event(
+                    &dispatcher,
+                    &tool_event_session,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id.as_str(),
+                        "state": "failed",
+                        "name": name,
+                        "error": err_summary,
+                        "effect_class": effect_class,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
+                let model_output = if features.soft_gate {
+                    self_subagent.behavior_gate_postprocess_run_code(
+                        &features,
+                        0,
+                        None,
+                        run_code_macro_hint,
+                        out_str,
+                    )
+                } else {
+                    out_str
+                };
+                ToolExecResult {
+                    images: Vec::new(),
+                    output: model_output,
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                    slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
+                hot_files: Vec::new(),
+                }
+            }
+        }
+    }
 }
 
 fn build_tool_state_meta(

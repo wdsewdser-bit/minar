@@ -4,7 +4,7 @@ use harness_providers::claude_bridge::{ClaudeRunningBatch, PreparedClaudeBatch};
 use harness_runtime::actor::ActorHandoff;
 use serde::{Deserialize, Serialize};
 
-pub const HOT_HANDOFF_VERSION: u32 = 5;
+pub const HOT_HANDOFF_VERSION: u32 = 6;
 type Hot<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -200,7 +200,7 @@ impl RuntimeService {
             return Ok(Some("prefetch has not settled"));
         }
         for (sid, actor, runner) in self.hot_sessions() {
-            if runner.jobs.has_hot_job_blocker()
+            if runner.jobs.has_hot_job_blocker_except(runner.keeper_run_code_at_bash().as_ref())
                 || runner.gateway.try_lock().is_err()
             {
                 return Ok(Some("brain-owned job has not settled"));
@@ -364,7 +364,7 @@ impl RuntimeService {
             *self.hot_detached_tools.lock().unwrap() = keeper_tools.clone();
             // If a collector reached EOF just before the pause, its old brain still
             // owns the final receipt. Let it publish before flushing the store.
-            while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker()) {
+            while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker_except(runner.keeper_run_code_paused().as_ref())) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             self.store.flush().map_err(serr)?;
@@ -387,6 +387,7 @@ impl RuntimeService {
     pub async fn hot_abort(&self, id: u64, deployer: Option<&str>, line: &str) -> Hot<()> {
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.resume_keeper_bash();
+            runner.resume_keeper_run_code();
         }
         let keeper_tools = self.hot_detached_tools.lock().unwrap().take();
         if let Some(tools) = keeper_tools {

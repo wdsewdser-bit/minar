@@ -18,6 +18,7 @@ pub struct SpawnProcess {
 pub enum ProcessOutput {
     Capture,
     Job { timeout_ms: u64 },
+    DuplexJob { timeout_ms: u64 },
     Browser { profile: PathBuf },
 }
 
@@ -52,6 +53,9 @@ pub trait KeeperProcesses: Send + Sync + 'static {
     fn spawn(&self, spec: SpawnProcess) -> io::Result<ProcessStatus>;
     fn status(&self, id: &str) -> io::Result<ProcessStatus>;
     fn read(&self, id: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk>;
+    fn write(&self, _id: &str, _bytes: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "keeper process has no stdin"))
+    }
     fn stop(&self, id: &str) -> io::Result<ProcessStatus>;
     fn forget(&self, id: &str) -> io::Result<()>;
 }

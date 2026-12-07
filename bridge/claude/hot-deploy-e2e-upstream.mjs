@@ -7,7 +7,9 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 const [reportPath, releaseDir, beforeGate, afterGate] = process.argv.slice(2);
 const withApproval = beforeGate === '--approval';
 const withKeeperWait = beforeGate === '--keeper-wait';
-const withKeeperBash = beforeGate === '--keeper-bash';
+const withKeeperRunCode = beforeGate === '--keeper-runcode' || beforeGate === '--cancel-keeper-runcode';
+const cancelRunCode = beforeGate === '--cancel-keeper-runcode';
+const withKeeperBash = beforeGate === '--keeper-bash' || withKeeperRunCode;
 const backgroundChild = beforeGate === '--background-child';
 const withChild = beforeGate === '--child' || backgroundChild;
 const withProcesses = Boolean(beforeGate && afterGate && !withChild && !withKeeperBash);
@@ -59,7 +61,12 @@ const mutate = tool(5, 'browser', { steps: [
   { action: 'eval', js: 'window.__hotMarker += 5' },
 ] });
 const bash = tool(10, 'bash', { cmd: 'node synthetic-hot-bash.cjs', background: true, timeout_ms: 180000 });
-const steps = withKeeperBash ? [bash, null, null] : withApproval ? [write, null] : withKeeperWait ? [startWaitDaemon, null, null] : withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null];
+const runCodeBash = tool(11, 'run_code', {
+  code: "const b = await h.bash('node synthetic-hot-bash.cjs'); const read = await h.read('fixture.txt'); return {stdout:b.stdout,stderr:b.stderr,code:b.exit_code,witness:read.numbered_content};",
+  background: true, timeout_ms: 180000,
+});
+const launch = withKeeperRunCode ? runCodeBash : bash;
+const steps = withKeeperBash ? [launch, null, null, ...(cancelRunCode ? [null, null] : [])] : withApproval ? [write, null] : withKeeperWait ? [startWaitDaemon, null, null] : withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null];
 const deployRequest = withProcesses ? 3 : 1;
 const report = {
   requests: 0, models: [], tools: [], same_prefix: true,
@@ -281,11 +288,16 @@ async function request(req, res) {
     }
     if (withKeeperBash) {
       if (index === 2) {
-        const result = jsonResult(body.messages, bash);
+        const result = jsonResult(body.messages, launch);
         if (!result.background || !result.job_id) throw Error('bash did not start as a background job');
         report.bash_job_id = result.job_id;
         report.gate = 'bash_started';
-      } else if (index === 3) {
+      } else if (cancelRunCode && index === 3) {
+        nextTool = tool(12, 'job', {action:'cancel', job_id:report.bash_job_id});
+      } else if (cancelRunCode && index === 4) {
+        const cancel = tool(12,'job',{});
+        if (!jsonResult(body.messages, cancel).cancellation_requested) throw Error('adopted job was not cancelled');
+      } else if (index === 3 || (cancelRunCode && index === 5)) {
         const latest = textOf(body.messages.at(-1)?.content);
         if (!latest.includes(report.bash_job_id) || !latest.includes('job(action: wait')) {
           throw Error('missing original bash job in completion input');
@@ -293,7 +305,7 @@ async function request(req, res) {
       }
       report.tools.push(nextTool?.name ?? null);
       save();
-      return reply(res, body.model, index, nextTool, index === 2 ? 'original bash turn done' : 'hot deploy verified');
+      return reply(res, body.model, index, nextTool, index === 2 ? 'original bash turn done' : (cancelRunCode && index === 4 ? 'cancel requested' : 'hot deploy verified'));
     }
     if (withApproval && index === 2) {
       const results = body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
