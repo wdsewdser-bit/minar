@@ -86,7 +86,7 @@ impl Default for ClaudeBridgeConfig {
             bridge_script: default_claude_bridge_script(),
             cli_executable: None,
             mcp_server_script: crate::agy_bridge::default_mcp_server_script()
-                .map(|p| PathBuf::from(strip_windows_verbatim_prefix(&p.to_string_lossy()))),
+                .map(|p| harness_process::path_for_node(&p).into_owned()),
             claude_config_dir: None,
             enable_thinking_tail_strip: true,
             auto_strip_tail_on_idle: true,
@@ -290,9 +290,7 @@ pub fn default_claude_bridge_script() -> Option<PathBuf> {
     for c in candidates {
         if c.is_file() {
             let resolved = std::fs::canonicalize(&c).unwrap_or(c);
-            return Some(PathBuf::from(strip_windows_verbatim_prefix(
-                &resolved.to_string_lossy(),
-            )));
+            return Some(harness_process::path_for_node(&resolved).into_owned());
         }
     }
     None
@@ -318,21 +316,12 @@ pub fn resolve_claude_config_dir(configured: Option<&Path>) -> Option<PathBuf> {
     user_home_dir().map(|h| h.join(".claude"))
 }
 
-fn strip_windows_verbatim_prefix(path_str: &str) -> String {
-    if let Some(rest) = path_str.strip_prefix("\\\\?\\UNC\\") {
-        format!("\\\\{rest}")
-    } else if let Some(rest) = path_str.strip_prefix("\\\\?\\") {
-        rest.to_owned()
-    } else {
-        path_str.to_owned()
-    }
-}
-
 /// 计算与 Node `path.resolve(cwd).replace(/[^a-zA-Z0-9]/g, '-')` 一致的项目目录 slug。
 pub fn compute_claude_project_slug(cwd: &Path) -> String {
     let resolved = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let cleaned = strip_windows_verbatim_prefix(&resolved.to_string_lossy());
+    let cleaned = harness_process::path_for_node(&resolved);
     cleaned
+        .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
@@ -1559,19 +1548,22 @@ impl SystemClaudeBridgeRunner {
                 ),
             });
         }
-        let cleaned_script = PathBuf::from(strip_windows_verbatim_prefix(
-            &script_path.to_string_lossy(),
-        ));
+        let cleaned_script = harness_process::path_for_node(script_path);
+        let node_bin = harness_process::path_for_node(node_bin);
         // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
         let build_cmd = || {
-            let mut cmd = harness_process::command(node_bin);
-            cmd.arg(&cleaned_script);
+            let mut cmd = harness_process::command(node_bin.as_os_str());
+            cmd.arg(cleaned_script.as_os_str());
             for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {cmd.env_remove(key);}
             if cwd.is_dir() {
-                cmd.current_dir(cwd);
+                cmd.current_dir(harness_process::path_for_node(cwd).as_ref());
             }
             for (k, v) in env_vars {
-                cmd.env(k, v);
+                if k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") {
+                    cmd.env(k, harness_process::path_for_node(Path::new(v)).as_os_str());
+                } else {
+                    cmd.env(k, v);
+                }
             }
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1607,17 +1599,11 @@ impl SystemClaudeBridgeRunner {
         let child_arc = Arc::new(Mutex::new(Some(child)));
         let child_reap = Arc::clone(&child_arc);
         std::thread::spawn(move || {
-            if let Some(err_stream) = stderr {
-                let mut reader = BufReader::new(err_stream);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
-                        // 落进服务日志，否则进程自行退出时查不到原因 / Keep the reason when the bridge dies on its own.
-                        Ok(_) => eprintln!("[claude-bridge {pid}] {}", line.trim_end().chars().take(2000).collect::<String>()),
-                    }
-                }
+            if let Some(stderr) = stderr {
+                drain_claude_stderr(BufReader::new(stderr), |line, truncated| {
+                    let suffix = if truncated { " [truncated]" } else { "" };
+                    eprintln!("[claude-bridge {pid}] {line}{suffix}");
+                });
             }
             if let Some(mut c) = child_reap.lock().expect("child").take() {
                 if let Ok(status) = c.wait() {
@@ -1643,6 +1629,53 @@ impl SystemClaudeBridgeRunner {
             kill: kill_fn,
         })
     }
+}
+
+/// Preserve local stderr diagnostics, including arbitrary Node loader errors.
+/// Windows output need not be UTF-8. Drain every byte without constructing an
+/// unbounded line or copying it into session events.
+fn drain_claude_stderr(
+    mut stderr: impl BufRead,
+    mut emit: impl FnMut(&str, bool),
+) {
+    const LINE_BYTES: usize = 2000;
+    let mut line = Vec::with_capacity(LINE_BYTES);
+    let mut truncated = false;
+    loop {
+        let buf = match stderr.fill_buf() {
+            Ok(buf) if !buf.is_empty() => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            _ => break,
+        };
+        let newline = buf.iter().position(|byte| *byte == b'\n');
+        let end = newline.unwrap_or(buf.len());
+        let keep = end.min(LINE_BYTES - line.len());
+        line.extend_from_slice(&buf[..keep]);
+        truncated |= keep < end;
+        stderr.consume(end + usize::from(newline.is_some()));
+        if newline.is_some() {
+            emit(String::from_utf8_lossy(&line).trim_end(), truncated);
+            line.clear();
+            truncated = false;
+        }
+    }
+    if !line.is_empty() || truncated {
+        emit(String::from_utf8_lossy(&line).trim_end(), truncated);
+    }
+}
+
+#[test]
+fn claude_stderr_preserves_loader_errors_after_invalid_utf8_and_large_lines() {
+    let mut stderr = vec![0xff; 200_000];
+    stderr.extend_from_slice(b"\nUnexpected loader failure: synthetic fixture\r\nlast diagnostic");
+    let mut captured = Vec::new();
+    drain_claude_stderr(BufReader::with_capacity(257, &stderr[..]), |line, truncated| {
+        captured.push((line.to_owned(), truncated));
+    });
+    assert_eq!(captured.len(), 3);
+    assert_eq!(captured[0], ("�".repeat(2000), true));
+    assert_eq!(captured[1], ("Unexpected loader failure: synthetic fixture".into(), false));
+    assert_eq!(captured[2], ("last diagnostic".into(), false));
 }
 
 #[cfg(test)]
@@ -2029,11 +2062,12 @@ fn build_mcp_bundle(
         return Ok(None);
     };
     let node_bin = resolve_node_bin(config.node_bin.as_deref());
-    let cleaned_script = strip_windows_verbatim_prefix(&script.to_string_lossy());
+    let cleaned_script = harness_process::path_for_node(script);
+    let node_bin = harness_process::path_for_node(&node_bin);
     let mut mcp_servers = json!({
         "harness": {
             "command": node_bin.to_string_lossy(),
-            "args": [cleaned_script],
+            "args": [cleaned_script.to_string_lossy()],
             "alwaysLoad": true,
             "env": {
                 "HARNESS_MCP_ENDPOINT": mcp.endpoint,
@@ -2428,11 +2462,11 @@ impl ClaudeBridge {
                 Ok(sp) => {
                     let client = BridgeProcessClient::start(sp,quota.clone());
                     let mut init_params = json!({
-                        "cwd": cwd.to_string_lossy(),
+                        "cwd": harness_process::path_for_node(&cwd).to_string_lossy(),
                         "enable_thinking_tail_strip": config.enable_thinking_tail_strip,
                     });
                     if let Some(ref exe) = config.cli_executable {
-                        init_params["cli_executable"] = json!(exe.to_string_lossy());
+                        init_params["cli_executable"] = json!(harness_process::path_for_node(exe).to_string_lossy());
                     }
                     let rep = match client.call_rpc("initialize", init_params, config.init_timeout).await {
                         Ok(res) => parse_selfcheck_from_init_result(&res, config.enable_thinking_tail_strip),
@@ -2937,11 +2971,11 @@ impl ClaudeBridge {
             let script = cfg.bridge_script.as_deref().ok_or_else(mismatch)?;
             let client = BridgeProcessClient::start(runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?, Arc::default());
             let work = async {
-                let mut init = json!({"cwd":cwd,"model":baseline.recipe.model,"session_id":baseline.native_id});
-                if let Some(exe) = &cfg.cli_executable { init["cli_executable"] = json!(exe); }
+                let mut init = json!({"cwd":harness_process::path_for_node(&cwd),"model":baseline.recipe.model,"session_id":baseline.native_id});
+                if let Some(exe) = &cfg.cli_executable { init["cli_executable"] = json!(harness_process::path_for_node(exe)); }
                 client.call_rpc("initialize", init, cfg.init_timeout).await?;
-                let mcp_script = cfg.mcp_server_script.as_deref().map(|p| strip_windows_verbatim_prefix(&p.to_string_lossy()));
-                client.call_rpc("restore_cache_baseline", json!({"recipe":baseline.recipe,"transcript_path":transcript,"mcp_script":mcp_script}), cfg.rpc_timeout).await?;
+                let mcp_script = cfg.mcp_server_script.as_deref().map(harness_process::path_for_node);
+                client.call_rpc("restore_cache_baseline", json!({"recipe":baseline.recipe,"transcript_path":harness_process::path_for_node(&transcript),"mcp_script":mcp_script}), cfg.rpc_timeout).await?;
                 if tokio::time::Instant::now() >= expiry {
                     return Err(ProviderError::CapabilityUnsupported { capability: "cache_ttl_expired".into() });
                 }
@@ -3212,7 +3246,7 @@ impl ClaudeBridge {
                 let sys_prompt = guard.system_layers.join("\n\n");
                 let norm_model = normalize_claude_model(&guard.model_id);
                 let mut init_params = json!({
-                    "cwd": guard.workspace_root,
+                    "cwd": harness_process::path_for_node(&cwd_path).to_string_lossy(),
                     "model": norm_model,
                     "enable_thinking_tail_strip": config.enable_thinking_tail_strip,
                 });
@@ -3220,7 +3254,7 @@ impl ClaudeBridge {
                     init_params["system_prompt"] = json!(sys_prompt);
                 }
                 if let Some(ref cli_exe) = config.cli_executable {
-                    init_params["cli_executable"] = json!(cli_exe.to_string_lossy());
+                    init_params["cli_executable"] = json!(harness_process::path_for_node(cli_exe).to_string_lossy());
                 }
                 if let Some(ref csid) = guard.claude_session_id {
                     init_params["session_id"] = json!(csid);

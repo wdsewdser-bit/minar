@@ -258,11 +258,15 @@ async fn run_hot_deploy(with_processes: bool) {
     }
     let mut upstream_cmd = Command::new("node");
     upstream_cmd
-        .arg(bridge.join("hot-deploy-e2e-upstream.mjs"))
-        .arg(&report)
-        .arg(&new);
+        .arg(
+            harness_process::path_for_node(&bridge.join("hot-deploy-e2e-upstream.mjs")).as_os_str(),
+        )
+        .arg(harness_process::path_for_node(&report).as_os_str())
+        .arg(harness_process::path_for_node(&new).as_os_str());
     if with_processes {
-        upstream_cmd.args([&before_gate, &after_gate]);
+        for gate in [&before_gate, &after_gate] {
+            upstream_cmd.arg(harness_process::path_for_node(gate).as_os_str());
+        }
     }
     let mut upstream = ChildGuard(upstream_cmd.stdout(Stdio::piped()).spawn().unwrap());
     let mut origin = String::new();
@@ -332,9 +336,15 @@ async fn run_hot_deploy(with_processes: bool) {
             .args(["--port", &port.to_string(), "--no-open"])
             .env_remove("HARNESS_RUN_CODE_RUNNER")
             .env("HARNESS_BROWSER_PROFILE", &profile)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+            .env("HOME", harness_process::path_for_node(&home).as_os_str())
+            .env(
+                "USERPROFILE",
+                harness_process::path_for_node(&home).as_os_str(),
+            )
+            .env(
+                "CLAUDE_CONFIG_DIR",
+                harness_process::path_for_node(&home.join("claude")).as_os_str(),
+            )
             .env("ANTHROPIC_BASE_URL", origin)
             .env("ANTHROPIC_API_KEY", KEY)
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")

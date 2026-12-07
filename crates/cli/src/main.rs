@@ -7,7 +7,7 @@ mod hot_managed;
 mod hot_process;
 mod hot_switch;
 
-use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{error::Error, future::Future, net::SocketAddr, path::PathBuf, pin::Pin, sync::Arc};
 
 use harness_cli::config::{resolve_lan_addresses, AppConfig};
 use harness_server::{
@@ -18,35 +18,59 @@ use harness_server::{
 };
 use harness_store::{Store, StoreConfig};
 
+type CliResult = Result<(), Box<dyn Error>>;
+type BrainStart = (String, String, PathBuf, hot_managed::Commands);
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> CliResult {
     let mut args = std::env::args().skip(1);
     let command = args.next();
-    if command.as_deref() == Some("keeper") {
-        return hot::entry(args.collect()).await;
-    }
-    if command.as_deref()==Some("deploy") {
-        let v:Vec<_>=args.collect();
-        if v.len()==4 && v[0]=="--hot" && v[2]=="--keeper-ipc" {
-            println!("{}",hot::queue_deploy(&v[3],std::path::Path::new(&v[1]),None).await?);
-            return Ok(());
+    match command.as_deref() {
+        Some("keeper") => keeper_entry(args.collect()).await,
+        Some("deploy") => {
+            let args: Vec<_> = args.collect();
+            match args.as_slice() {
+                [hot, release, flag, endpoint] if hot == "--hot" && flag == "--keeper-ipc" => {
+                    println!("{}", hot::queue_deploy(endpoint, std::path::Path::new(release), None).await?);
+                    Ok(())
+                }
+                _ => Err("Usage: harness deploy --hot <staged-release> --keeper-ipc <local-endpoint>".into()),
+            }
         }
-        return Err("Usage: harness deploy --hot <staged-release> --keeper-ipc <local-endpoint>".into())
-    }
-    let mut managed=None;
-    if command.as_deref()==Some("__keeper_brain") {
-        let mode=args.next().ok_or("missing brain mode")?;
-        let endpoint=args.next().ok_or("missing keeper endpoint")?;
-        let release=PathBuf::from(args.next().ok_or("missing staged release")?);
-        let mut commands=hot_managed::read_commands();
-        if commands.recv().await.as_ref().and_then(|x|x["op"].as_str())!=Some("start") {
-            return Err("managed brain not started by supervisor".into())
+        Some("serve") => server_entry(args, None).await,
+        Some("__keeper_brain") => {
+            let mode = args.next().ok_or("missing brain mode")?;
+            let endpoint = args.next().ok_or("missing keeper endpoint")?;
+            let release = PathBuf::from(args.next().ok_or("missing staged release")?);
+            let mut commands = hot_managed::read_commands();
+            if commands.recv().await.as_ref().and_then(|x| x["op"].as_str()) != Some("start") {
+                return Err("managed brain not started by supervisor".into());
+            }
+            server_entry(args, Some((mode, endpoint, release, commands))).await
         }
-        managed=Some((mode,endpoint,release,commands));
-    } else if command.as_deref() != Some("serve") {
-        let code = harness_cli::client::entry(command, args.collect()).await;
-        std::process::exit(code);
+        _ => {
+            let code = harness_cli::client::entry(command, args.collect()).await;
+            std::process::exit(code);
+        }
     }
+}
+
+// Construct and box host futures outside the dispatcher's stack frame. In a debug build
+// that frame is already active when the CLI client's reconnect path needs the Windows stack.
+#[inline(never)]
+fn keeper_entry(args: Vec<String>) -> Pin<Box<impl Future<Output = CliResult>>> {
+    Box::pin(hot::entry(args))
+}
+
+#[inline(never)]
+fn server_entry(
+    args: std::iter::Skip<std::env::Args>,
+    managed: Option<BrainStart>,
+) -> Pin<Box<impl Future<Output = CliResult>>> {
+    Box::pin(serve(args, managed))
+}
+
+async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<BrainStart>) -> CliResult {
     let home = harness_cli::paths::harness_home()?;
     let mut port = harness_cli::paths::default_port()?;
     let mut data = home.join("data");
@@ -229,7 +253,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let sockets: Vec<SocketAddr> = lan_ips.iter().map(|ip| lan::socket_for(*ip, port)).collect();
     if let Some((_,_,_,commands))=managed {
-        return hot_managed::serve_brain(server,runtime_for_shutdown,store,port,sockets,hot_manifest,commands).await
+        return Box::pin(hot_managed::serve_brain(server,runtime_for_shutdown,store,port,sockets,hot_manifest,commands)).await
     }
     let serve_result = server
         .serve_lan_ready(

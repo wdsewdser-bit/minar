@@ -140,9 +140,18 @@ async fn hot_keeper_cold_brain_loss_reaps_node_before_replacement() {
         assert_eq!(refused["ok"], false);
         assert_eq!(unsafe { WaitForSingleObject(node, 0) }, WAIT_TIMEOUT);
         drop(old); // Simulate a cold brain disappearing while its bridge is still live.
-        let ended = unsafe { WaitForSingleObject(node, 5000) };
-        unsafe { CloseHandle(node) };
-        assert_eq!(ended, WAIT_OBJECT_0);
+        // Mio cancels the named-pipe client's pending overlapped read on drop.
+        // Let Tokio service that IOCP completion, which relinquishes the last
+        // pipe handle, while we wait for the keeper to observe EOF and stop Node.
+        let node = node as usize;
+        let ended = tokio::task::spawn_blocking(move || {
+            let ended = unsafe { WaitForSingleObject(node as _, 5_000) };
+            unsafe { CloseHandle(node as _) };
+            ended
+        })
+        .await
+        .unwrap();
+        assert_eq!(ended, WAIT_OBJECT_0, "cold owner disconnect should terminate Node");
         drop(pipe);
         let _replacement = loop {
             if let Ok((owner, result)) = open(&endpoint, json!({"op":"brain_register_cold"})).await
