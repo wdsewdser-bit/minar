@@ -48,12 +48,9 @@ impl ProviderRegistry {
             .browser
             .session_for(&runner.session_id, runner.browser.enabled())
             .with_root(Some(runner.workspace_root.clone()));
-        runner
-            .gateway
-            .lock()
-            .expect("gateway")
-            .daemons()
-            .set_keeper(keeper.process);
+        let gateway = runner.gateway.lock().expect("gateway");
+        let daemon_jobs = gateway.daemons().set_keeper(keeper.process);
+        gateway.jobs().set_keeper_daemons(daemon_jobs);
     }
 
     pub(super) fn browser_tool_session(
@@ -83,17 +80,11 @@ impl RuntimeService {
         else {
             return Ok(None);
         };
-        let runners: Vec<_> = self
-            .sessions
-            .lock()
-            .expect("sessions")
-            .iter()
-            .map(|(sid, active)| (sid.clone(), active.session_tool_runner.clone()))
-            .collect();
+        let runners = self.hot_sessions();
         let mut daemons = Vec::new();
         // Finish the CDP queue and disconnect the old brain before taking its daemon offsets.
         let browser = keeper.browser.detach_for_hot()?;
-        for (sid, runner) in runners {
+        for (sid, _, runner) in runners {
             let gateway = runner.gateway.lock().expect("gateway");
             if !gateway.daemons().list().is_empty() {
                 let state = gateway
@@ -140,11 +131,16 @@ impl RuntimeService {
             .clone()
             .ok_or_else(|| "keeper tools were not configured".to_owned())?;
         keeper.browser.restore_hot(handoff.browser)?;
+        let runners: HashMap<_, _> = self.hot_sessions().into_iter()
+            .map(|(sid, _, runner)| (sid, runner)).collect();
         for (sid, state) in handoff.daemons {
-            self.ensure_session(&sid).map_err(|e| e.to_string())?;
-            let runner = self.sessions.lock().expect("sessions")[&sid]
-                .session_tool_runner
-                .clone();
+            let runner = match runners.get(&sid) {
+                Some(runner) => runner.clone(), // includes the original child dispatch actor
+                None => {
+                    self.ensure_session(&sid).map_err(|e| e.to_string())?;
+                    self.sessions.lock().expect("sessions")[&sid].session_tool_runner.clone()
+                }
+            };
             runner
                 .gateway
                 .lock()

@@ -312,6 +312,7 @@ pub enum PermissionDecisionKind {
 }
 
 struct PendingPermission {
+    call_id: String,
     session_id: String,
     background_child: Option<String>,
     action: String,
@@ -325,6 +326,8 @@ struct PendingPermission {
 pub struct PermissionManager {
     dispatcher: Dispatcher,
     entries: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    // Populated only for detached executions. Regular tools must not scan historical approvals.
+    hot_resends: Arc<Mutex<HashMap<String, String>>>,
     always_rules: Arc<Mutex<BTreeSet<(String, String)>>>,
     background_child: Option<(String, String)>,
     clock: Arc<dyn harness_types::Clock>,
@@ -354,6 +357,7 @@ pub struct SessionToolRunner {
     /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
     quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
+    hot_child_replies: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<Option<ToolExecResult>>>>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
     workspace_root: PathBuf,
     store: Store,

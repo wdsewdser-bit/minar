@@ -35,14 +35,15 @@ function modelReply(res, model, turn) {
   res.end();
 }
 
-for (const mode of ['ordinary', 'rollover', 'hot']) test({
+for (const mode of ['ordinary', 'rollover', 'hot', 'hot_wait']) test({
   ordinary: 'locked SDK sends the Ultra fact in the next request body',
   rollover: 'locked SDK sends a pending team offer once in the first request of the next window',
   hot: 'locked SDK holds the same query at the deployer batch fence before sending another request',
+  hot_wait: 'locked SDK can fence an open MCP wait after the upstream message ends',
 }[mode], {
-  skip: (mode === 'hot' ? process.env.MINAR_HOT_WIRE_TEST : process.env.MINAR_ULTRA_WIRE_TEST) !== '1', timeout: 45_000,
+  skip: (mode.startsWith('hot') ? process.env.MINAR_HOT_WIRE_TEST : process.env.MINAR_ULTRA_WIRE_TEST) !== '1', timeout: 45_000,
 }, async () => {
-  const rollover = mode === 'rollover', hot = mode === 'hot';
+  const rollover = mode === 'rollover', hot = mode.startsWith('hot'), wait = mode === 'hot_wait';
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const packages = fileURLToPath(new URL('./node_modules/@anthropic-ai/', import.meta.url));
   const manifest = dir => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
@@ -67,12 +68,15 @@ for (const mode of ['ordinary', 'rollover', 'hot']) test({
     return response;
   };
   const onPark = Promise.withResolvers();
+  const modelStopped = Promise.withResolvers(), finishTool = Promise.withResolvers();
   const lines = createInterface({ input: stdout });
   lines.on('line', text => {
     const frame = JSON.parse(text);
     // The keeper passes this entire control line through, then withholds the
     // raw suffix. The canonical BOL prefix is the transport delimiter.
     if (frame.event === 'hot_fence') assert.ok(text.startsWith('{"type":"event","event":"hot_fence",'));
+    if (frame.event === 'stream_message' && !frame.data?.parent_tool_use_id &&
+        frame.data?.event?.type === 'message_stop') modelStopped.resolve();
     events.push(frame);
     if (frame.type === 'response') waiters.get(frame.id)?.(frame);
     else {
@@ -128,6 +132,14 @@ for (const mode of ['ordinary', 'rollover', 'hot']) test({
           if (hot) {
             const arm = await controlFrame('hot_arm', { turn_id: 'synthetic-hot-turn' });
             assert.deepEqual(arm.result, { armed: true, turn_id: 'synthetic-hot-turn' });
+            if (wait) {
+              const sdkId = req.headers['x-harness-sdk-tool-use-id'];
+              assert.equal(sdkId, toolId);
+              // The real CLI must deliver message_stop without waiting for this tool's HTTP result.
+              await modelStopped.promise;
+              assert.equal((await controlFrame('hot_park_wait', { tool_use_ids: [sdkId] })).result.parked, true);
+              await finishTool.promise;
+            }
           }
         } else assert.equal(req.method, 'GET');
         res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(reply));
@@ -183,6 +195,7 @@ for (const mode of ['ordinary', 'rollover', 'hot']) test({
       await new Promise(resolve => setTimeout(resolve, 100));
       assert.equal(requests.length, 1, 'no model request while parked');
       assert.equal((await controlFrame('hot_release', { line: deployLine })).result.released, true);
+      if (wait) finishTool.resolve();
     }
     const summary = await turn.completion;
     assert.deepEqual(failures, []);
@@ -223,6 +236,7 @@ for (const mode of ['ordinary', 'rollover', 'hot']) test({
     assert.deepEqual(operations, [{ op: rollover ? 'offer_window' : 'offer', requests: 1 },
       { op: 'sent', through: rollover ? 9 : 1, requests: 2 }]);
   } finally {
+    finishTool.resolve();
     await session?.stop();
     serverIO?.cleanup(); lines.close();
     server.closeAllConnections();

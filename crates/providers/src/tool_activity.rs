@@ -41,7 +41,18 @@ impl ToolActivity {
         let _ = rx.wait_for(|state| state.active == 0).await;
     }
 
+    /// Active host work pauses the idle clock. A fresh bridge attachment must not grant
+    /// an idle child a second full timeout; subsequent genuine progress resets it normally.
+    pub fn idle_elapsed(&self) -> Option<Duration> {
+        let state=*self.0.borrow();
+        if state.active!=0 {Some(Duration::ZERO)} else {state.last_finished.map(|t|t.elapsed())}
+    }
+
     pub async fn wait_idle_timeout(&self, timeout: Duration) {
+        self.wait_idle_timeout_initial(timeout,timeout).await
+    }
+
+    pub async fn wait_idle_timeout_initial(&self, timeout: Duration, first:Duration) {
         let mut rx = self.0.subscribe();
         let start = Instant::now();
         loop {
@@ -52,7 +63,7 @@ impl ToolActivity {
             }
             // 跟踪器按会话复用，上一轮留下的结束时间不能算进本次空闲 / The tracker outlives a run; earlier activity must not count as idle time.
             let base = state.last_finished.map_or(start, |end| end.max(start));
-            let deadline = base + timeout;
+            let deadline = if base>start {base+timeout} else {start+first};
             tokio::select! {
                 biased;
                 _ = rx.changed() => {},

@@ -259,6 +259,11 @@ impl ToolExecResult {
 pub trait ToolRunner: Send + Sync + 'static {
     /// Reset per-logical-call parameter repair budgets at a complete turn boundary.
     fn on_turn_start(&self) {}
+    /// Called by the owner of a paused MCP execution future, while permission replies are fenced.
+    fn hot_wait_ref(&self, _call: &CallId) -> Option<Value> { None }
+    fn restore_hot_wait(&self, _call: &CallId, _wait: &Value) -> Result<(), String> {
+        Err("runner cannot restore this wait".into())
+    }
     fn has_background_work(&self)->bool {false}
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。

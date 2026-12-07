@@ -2,6 +2,9 @@
 // The Rust loopback provides the complete per-session catalog.
 // Both catalog reads and tool calls use the same authenticated Harness loopback endpoint.
 import http from 'node:http';
+import net from 'node:net';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +16,7 @@ export function hasHarnessEnv(env = process.env) {
   return endpoint.length > 0 && token.length > 0;
 }
 
-function requestHarness(endpoint, token, { payload, list = false, catalog }) {
+function requestHarness(endpoint, token, { payload, list = false, catalog, key, reattach, sdkId }) {
   return new Promise((resolve, reject) => {
     let parsedUrl;
     try {
@@ -31,6 +34,9 @@ function requestHarness(endpoint, token, { payload, list = false, catalog }) {
         method: list ? 'GET' : 'POST',
         headers: {
           'X-Harness-Mcp-Token': token,
+          ...(key ? { 'X-Harness-Mcp-Call-Key': key } : {}),
+          ...(sdkId ? { 'X-Harness-Sdk-Tool-Use-Id': sdkId } : {}),
+          ...(reattach ? { 'X-Harness-Mcp-Reattach': '1' } : {}),
           ...(catalog ? { 'X-Harness-Mcp-Catalog': catalog } : {}),
           ...(!list ? {
             'Content-Type': 'application/json',
@@ -67,9 +73,61 @@ function requestHarness(endpoint, token, { payload, list = false, catalog }) {
   });
 }
 
-export async function forwardToolCall(endpoint, token, payload, catalog) {
+// The per-deploy status book belongs to the keeper, even when neither brain is alive.
+// Only an explicit, authenticated handoff response takes this path. An arbitrary broken
+// HTTP connection is not evidence that a call was never started.
+function keeperStatus(endpoint, id) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(endpoint);
+    socket.setEncoding('utf8');
+    socket.setTimeout(2_000, () => socket.destroy(new Error('keeper status timed out')));
+    let text = '';
+    socket.on('connect', () => socket.write(JSON.stringify({ op: 'keeper_status', deploy_id: id }) + '\n'));
+    socket.on('data', (part) => {
+      text += part;
+      if (!text.includes('\n')) return;
+      try { resolve(JSON.parse(text.slice(0, text.indexOf('\n')))); } catch (e) { reject(e); }
+      socket.destroy();
+    });
+    socket.on('error', reject);
+    socket.on('close', () => reject(new Error('keeper closed before returning hot deploy status')));
+  });
+}
+
+async function waitForHandoff(handoff) {
+  // Queued includes old brain rendezvous and the bounded single rollback attempt.
+  let busySince;
+  for (;;) {
+    let reply;
+    try { reply = await keeperStatus(handoff.keeper, handoff.deploy_id); }
+    catch (error) {
+      busySince ??= Date.now();
+      if (error.code !== 'EBUSY' || Date.now() - busySince >= 2_000) throw error; // Windows pipe instance is between accepts.
+      await delay(100); continue;
+    }
+    busySince = undefined;
+    switch (reply.status?.status) {
+      case 'queued': await delay(200); break;
+      case 'switched':
+      case 'not_switched': return;
+      case 'recovery_failed': throw new Error('HOT_RECOVERY_FAILED: ' + reply.status.reason);
+      default: throw new Error('keeper returned no verdict for this hot deploy');
+    }
+  }
+}
+
+export async function forwardToolCall(endpoint, token, payload, catalog, sdkId) {
   try {
-    const data = await requestHarness(endpoint, token, { payload, catalog });
+    const key = randomUUID(); // JSON-RPC ids can start again at 1 in every adapter.
+    let reattach = false;
+    let data;
+    for (;;) {
+      data = await requestHarness(endpoint, token, { payload, catalog, key, reattach, sdkId });
+      const h = data.handoff;
+      if (!h || !['not_started', 'reattach'].includes(h.resend)) break;
+      reattach ||= h.resend === 'reattach';
+      await waitForHandoff(h);
+    }
     const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
     return {
       content: Array.isArray(data.content) ? data.content : [{ type: 'text', text }],
@@ -148,7 +206,7 @@ export function createMcpHandler(env = process.env) {
         name: prefix + name,
         arguments: args,
         call_id: String(id),
-      }, env.HARNESS_MCP_CATALOG);
+      }, env.HARNESS_MCP_CATALOG, params?._meta?.['claudecode/toolUseId']);
       return { jsonrpc: '2.0', id, result };
     }
 

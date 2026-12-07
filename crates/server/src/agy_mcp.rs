@@ -73,6 +73,7 @@ struct SessionMcpRegistration {
     activity: ToolActivity,
     turn_jobs: Option<Arc<jobs::TurnJobs>>,
     completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
+    hot_calls: Arc<Mutex<hot::Calls>>,
 }
 
 impl SessionMcpRegistration {
@@ -263,6 +264,7 @@ impl AgyMcpServer {
                 activity: ToolActivity::default(),
                 turn_jobs: None,
                 completed: Default::default(),
+                hot_calls: Default::default(),
             },
         );
         token
@@ -485,7 +487,11 @@ impl AgyMcpServer {
 
     pub fn take_completed(&self, session_id: &str) -> Vec<(CallId, String, ToolExecResult)> {
         self.inner.sessions.lock().expect("mcp_sessions").get(session_id)
-            .map(|r| std::mem::take(&mut *r.completed.lock().expect("completed tools")))
+            .map(|r| {
+                // The SDK step has retired: its adapter can no longer need a finished wire reply.
+                hot::retire_finished(&r.hot_calls);
+                std::mem::take(&mut *r.completed.lock().expect("completed tools"))
+            })
             .unwrap_or_default()
     }
 
@@ -515,6 +521,7 @@ impl AgyMcpServer {
                 reg.scoped_token = Some(token.clone());
             }
             reg.completed = Default::default();
+            reg.hot_calls = Default::default();
             reg.turn_cancel = Arc::new(Mutex::new(native));
             reg.turn_jobs = Some(Arc::new(jobs::TurnJobs::new(run, parent).with_input_control(scope.map(|(_, control)| control))));
             reg.window = None;
@@ -550,6 +557,7 @@ impl AgyMcpServer {
     pub(crate) fn retire_subagent_turn(&self, session: &str) {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
         if let Some(reg) = sessions.get_mut(session).filter(|reg| reg.is_subagent) {
+            hot::retire_finished(&reg.hot_calls);
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
             reg.window = None;
             reg.turn_jobs = None;
@@ -561,6 +569,7 @@ impl AgyMcpServer {
         let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
         if let Some(reg) = sessions.get_mut(session_id) {
             reg.completed = Default::default();
+            reg.hot_calls = Default::default();
             reg.turn_jobs = None;
             if let Some(token) = reg.scoped_token.take() { self.inner.token_index.lock().expect("token_index").remove(&token); }
             reg.window = None;
@@ -569,7 +578,7 @@ impl AgyMcpServer {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, serde::Serialize, Deserialize)]
 struct McpToolRequest {
     #[serde(alias = "name")]
     tool: String,
@@ -628,6 +637,21 @@ async fn handle_mcp_tool(
         Err(reply) => return reply,
     };
 
+    let key = headers.get("x-harness-mcp-call-key").and_then(|v| v.to_str().ok());
+    if let Some(key) = key.filter(|_| reg.scoped_token.is_some() && hot::managed(&inner)) {
+        let call_id = CallId::new(format!("mcp_{key}"));
+        return hot::run_keyed_call(&inner, &reg, &headers, call_id, req).await;
+    }
+    execute_mcp_tool(&inner, &reg, &headers, req, None).await
+}
+
+async fn execute_mcp_tool(
+    inner: &AgyMcpInner,
+    reg: &SessionMcpRegistration,
+    headers: &HeaderMap,
+    req: McpToolRequest,
+    stable_id: Option<CallId>,
+) -> McpHttpReply {
     // Counted while open, so a steer can tell a run that is only generating from one that is running tools.
     let _open_call = match reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()) {
         Some(control) => match control.open_tool_call() {
@@ -666,13 +690,15 @@ async fn handle_mcp_tool(
         );
     }
 
-    let seq = inner.call_seq.fetch_add(1, Ordering::Relaxed);
-    // JSON-RPC ids (often "2") are local to each short-lived MCP process, not persistent call identities.
-    let nonce = match auth::random_secret() {
-        Ok(nonce) => nonce,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"is_error":true,"output":"Could not allocate unique tool call identity"}))),
+    let call_id = if let Some(id) = stable_id { id } else {
+        // Legacy/ordinary adapters use short-lived JSON-RPC ids, which are not call identities.
+        let seq = inner.call_seq.fetch_add(1, Ordering::Relaxed);
+        let nonce = match auth::random_secret() {
+            Ok(nonce) => nonce,
+            Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"is_error":true,"output":"Could not allocate unique tool call identity"}))),
+        };
+        CallId::new(format!("mcp_{nonce}_{}", req.call_id.unwrap_or_else(|| seq.to_string())))
     };
-    let call_id = CallId::new(format!("mcp_{nonce}_{}", req.call_id.unwrap_or_else(|| seq.to_string())));
     let mut args = if req.arguments.is_null() {
         json!({})
     } else {
@@ -692,8 +718,8 @@ async fn handle_mcp_tool(
         Some((window.execute(&reg, &req.tool, args.clone()).await, true))
     } else if req.tool == "job" {
         let result = match reg.tool_runner.bridge_job_registry() {
-            Some(registry) => jobs::control_in_turn(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone(),
-                reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_deref())).await,
+            Some(registry) => jobs::control_keyed_in_turn(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone(),
+                reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_deref()), Some(&call_id)).await,
             None => jobs::failure("Background jobs are unavailable"),
         };
         Some((result, true))
@@ -845,7 +871,15 @@ mod tests {
         );
         let (status, before) = raw_http(&target, &list_request).await;
         assert_eq!(status, 200);
+        first.set_hot_keeper_endpoint("fixture-keeper".into());
+        first.hot_begin_handoff(42);
         first.hot_set_admission(false);
+        let request = format!("POST /mcp/tool HTTP/1.1\r\nHost: {target}\r\nX-Harness-Mcp-Token: {scope}\r\nX-Harness-Mcp-Call-Key: never-admitted\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{{}}");
+        let (status, body) = raw_http(&target, &request).await;
+        assert_eq!(status,200);
+        assert_eq!(serde_json::from_str::<Value>(body.trim()).unwrap(),json!({
+            "handoff":{"resend":"not_started","keeper":"fixture-keeper","deploy_id":42}
+        }));
         let saved = first.snapshot_hot_session("fixture").await.unwrap();
         let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         first.release_hot_listener().await.unwrap();

@@ -1,4 +1,5 @@
 //! Native MCP background jobs share the session's existing JobRegistry and completion queue.
+mod keeper_wait;
 use super::*;
 use harness_tools::{CancelToken, JobKind, JobRegistry, JobState};
 use harness_types::JobId;
@@ -74,7 +75,7 @@ pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
 }
 
 pub(crate) fn job_schema() -> Value {
-    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait. Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
+    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait. Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
 }
 
 pub(crate) fn failure(msg: &str) -> ToolExecResult {
@@ -120,6 +121,11 @@ pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, job
 /// `input` is the running turn's input control: a wait ends early on a steer, the job keeps running.
 pub(crate) async fn control_in_turn(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value,
     cancel: CancellationToken, input: Option<&harness_runtime::TurnInputControl>) -> ToolExecResult {
+    control_keyed_in_turn(store, sid, jobs, args, cancel, input, None).await
+}
+
+pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, sid: &str, jobs: &JobRegistry, args: &Value,
+    cancel: CancellationToken, input: Option<&harness_runtime::TurnInputControl>, call: Option<&CallId>) -> ToolExecResult {
     let Some(id) = args["job_id"].as_str().map(JobId::new) else { return failure("job_id is required"); };
     let action = args["action"].as_str().unwrap_or("");
     if !matches!(action, "status" | "wait" | "cancel") { return failure("Use action status, wait, or cancel"); }
@@ -129,6 +135,9 @@ pub(crate) async fn control_in_turn(store: Option<&harness_store::Store>, sid: &
         };
         Some(Instant::now() + Duration::from_millis(ms))
     } else { None };
+    if id.as_str().starts_with("notif-daemon-") && jobs.supports_keeper_jobs() {
+        return keeper_wait::control(store, sid, jobs, args, cancel, input, call).await;
+    }
     if !jobs.owns_session(sid) || !jobs.is_bridge_background(&id) {
         return durable_control(store, sid, &id, action);
     }

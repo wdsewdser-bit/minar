@@ -652,9 +652,26 @@ export class ClaudeBridgeSession {
     return { armed: true, turn_id: turn.turnId };
   }
 
+  hotParkWait({ deploy_id, tool_use_ids }) {
+    const turn = this.activeTurn;
+    const gate = turn?.hotGate;
+    if (!gate || gate.id !== deploy_id || gate.resume || gate.waitBlocked) return { parked: false };
+    // A completed top-level model stream, not merely an early tool_use block.
+    // A mixed batch or an in-SDK child still has work outside these host waits.
+    const open = this.pendingTools.listOpen().map(t => t.id);
+    const saved = new Set(tool_use_ids);
+    if (this.state !== SessionState.GATED || !turn.hotMessageEnded || turn.hotNested ||
+        !open.length || open.length !== saved.size || !open.every(id => saved.has(id))) {
+      return { parked: false };
+    }
+    gate.waitBlocked = true;
+    this.emit('hot_parked', { deploy_id });
+    return { parked: true };
+  }
+
   hotCanFence({ deploy_id }) {
     const gate = this.activeTurn?.hotGate;
-    if (!gate || gate.id !== deploy_id || !gate.resume) throw new BridgeError('HOT_NOT_PARKED', 'No matching parked batch');
+    if (!gate || gate.id !== deploy_id || !(gate.resume || gate.waitBlocked)) throw new BridgeError('HOT_NOT_PARKED', 'No matching parked batch');
   }
 
   async hotFreeze(params) {
@@ -1895,6 +1912,16 @@ export class ClaudeBridgeSession {
       this.sessionId = msg.session_id;
     }
 
+    if (this.activeTurn) {
+      if (msg.parent_tool_use_id || (msg.type === 'assistant' &&
+          msg.message?.content?.some?.(b => b?.type === 'tool_use' && ['Agent','Task'].includes(b.name)))) {
+        this.activeTurn.hotNested = true;
+      }
+      if (!msg.parent_tool_use_id && msg.type === 'stream_event') {
+        if (msg.event?.type === 'message_start') this.activeTurn.hotMessageEnded = false;
+        if (msg.event?.type === 'message_stop') this.activeTurn.hotMessageEnded = true;
+      }
+    }
     if (!msg.parent_tool_use_id) {
       if (msg.type === 'stream_event' && msg.event?.type === 'message_start') {
         this.activeTurn?.recordCacheRequest(msg.event.message);

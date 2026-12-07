@@ -4,14 +4,26 @@ use harness_providers::claude_bridge::{ClaudeRunningBatch, PreparedClaudeBatch};
 use harness_runtime::actor::ActorHandoff;
 use serde::{Deserialize, Serialize};
 
-pub const HOT_HANDOFF_VERSION: u32 = 3;
+pub const HOT_HANDOFF_VERSION: u32 = 4;
 type Hot<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
 struct Parked {
     actor: ActorHandoff,
     mcp: crate::agy_mcp::HotMcpSession,
-    user: turns::HotUserEpilogue,
+    supervisor: Supervisor,
+}
+
+// A private dispatch actor must finish the original child job/callback, not a user input.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Supervisor {
+    User { user: turns::HotUserEpilogue },
+    Child { child: subagent::api::HotChild },
+}
+enum PreparedSupervisor {
+    User(Arc<turns::UserEpilogue>),
+    Child(subagent::api::PreparedChild),
 }
 #[derive(Serialize, Deserialize)]
 struct NativeParked {
@@ -27,7 +39,7 @@ pub(super) struct NativePrepared {
 }
 pub(super) struct Prepared {
     actor: ActorHandoff,
-    user: Arc<turns::UserEpilogue>,
+    supervisor: PreparedSupervisor,
     handle: SessionActorHandle,
     input: Arc<harness_runtime::TurnInputControl>,
     cancel: CancellationToken,
@@ -61,6 +73,7 @@ fn decode(bytes: &[u8]) -> Hot<Manifest> {
             || live["run"] != batch.run_id
             || live["session"] != batch.session_id
             || actor.backend["deploy_id"] != m.deploy
+            || matches!(&turn.supervisor, Supervisor::Child { child } if child.child_id != batch.session_id)
             || m.mcp_port.is_none()
         {
             return Err("inconsistent Claude run/step manifest".into());
@@ -70,8 +83,26 @@ fn decode(bytes: &[u8]) -> Hot<Manifest> {
         || t.live.session_id != t.actor.session_id.as_str() || t.live.hot_persist_failed) {
         return Err("invalid native turn continuation".into());
     }
+    validate_child_waits(&m.turns)?;
     Ok(m)
 }
+
+// A child may finish just after its foreground callback froze. Without the original
+// supervisor the saved wait cannot be reattached on either release: refuse while the
+// old owner still has its completed response, never strand the parent after detach.
+fn validate_child_waits(turns: &[Parked]) -> Hot<()> {
+    for turn in turns {
+        for id in turn.mcp.hot_child_wait_ids()? {
+            if !turns.iter().any(|other| matches!(&other.supervisor,
+                Supervisor::Child { child } if child.child_id == id
+                    && child.parent_id == turn.actor.session_id.as_str())) {
+                return Err("foreground dispatch no longer has its transferable child; old brain is still serving".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn serr(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -117,8 +148,8 @@ impl RuntimeService {
         }
         Ok(ready)
     }
-    fn hot_sessions(&self) -> Vec<(String, SessionActorHandle, Arc<SessionToolRunner>)> {
-        self.sessions
+    pub(super) fn hot_sessions(&self) -> Vec<(String, SessionActorHandle, Arc<SessionToolRunner>)> {
+        let mut actors: Vec<_> = self.sessions
             .lock()
             .unwrap()
             .iter()
@@ -129,7 +160,9 @@ impl RuntimeService {
                     st.session_tool_runner.clone(),
                 )
             })
-            .collect()
+            .collect();
+        actors.extend(self.registry.hot_child_actors());
+        actors
     }
     // A real browser process / running daemon cannot settle just because its owner is idle.
     fn persistent_hot_blocker(&self) -> Option<&'static str> {
@@ -147,11 +180,18 @@ impl RuntimeService {
         }
         None
     }
-    async fn transient_hot_blocker(&self, live: &[(String, String)]) -> Hot<Option<&'static str>> {
+    pub(super) async fn transient_hot_blocker(&self, live: &[(String, String)]) -> Hot<Option<&'static str>> {
         if self.hot_user_epilogue_unsettled(live) {
             return Ok(Some("user turn finalization still settling"));
         }
-        if !self.registry.subagent_runs.lock().unwrap().is_empty() {
+        // A private actor and its owning dispatch supervisor must BOTH exist. In particular
+        // an AGY child, a preparatory step or an idle lead finalizing member results stays
+        // a blocker even if some other Claude session is already parked.
+        let children = self.registry.hot_child_actors();
+        if self.registry.subagent_runs.lock().unwrap().keys().any(|sid| {
+            !children.iter().any(|(child, _, _)| child == sid)
+                || !live.iter().any(|(active, _)| active == sid)
+        }) {
             return Ok(Some("subagent job has not settled"));
         }
         if !self.registry.prefetch_controls.lock().unwrap().is_empty() {
@@ -171,12 +211,21 @@ impl RuntimeService {
             }
         }
         // Includes accepted inputs still preparing and completed turns still finalizing.
+        // A synchronous dispatch also holds one PendingSubmission on its parent. Count
+        // only supervisors that can be transferred; never mistake a queued input for one.
+        let mut expected = HashMap::new();
+        for (child, _, _) in children {
+            if let Some(parent) = self.registry.hot_foreground_parent(&child) {
+                *expected.entry(parent).or_insert(0usize) += 1;
+            }
+        }
         if self
             .pending_submissions
             .lock()
             .unwrap()
             .iter()
-            .any(|(s, count)| *count != 1 || !live.iter().any(|(sid, _)| sid == s))
+            .any(|(s, count)| *count != 1 + expected.get(s).copied().unwrap_or(0)
+                || !live.iter().any(|(sid, _)| sid == s))
         {
             return Ok(Some("accepted input or finalization still in progress"));
         }
@@ -193,6 +242,7 @@ impl RuntimeService {
             self.hot_drain.store(true, Ordering::Release);
         }
         let native = self.hot_native_armed(id).await?;
+        let mut last_blocker = "work is still running";
         let pre = async {
             self.registry.cache_keepalive.hot_probes.close().await;
             loop {
@@ -201,16 +251,16 @@ impl RuntimeService {
                 }
                 let mut live = bridge.hot_active_turns();
                 live.extend(self.hot_native_ready(id, &native).await?);
-                if self.transient_hot_blocker(&live).await?.is_none()
-                {
-                    return Ok::<(), String>(());
+                match self.transient_hot_blocker(&live).await? {
+                    Some(reason) => last_blocker = reason,
+                    None => return Ok::<(), String>(()),
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
         tokio::time::timeout(Duration::from_secs(120), pre)
             .await
-            .map_err(|_| "pre-drain deadline; old brain is still serving")??;
+            .map_err(|_| format!("pre-drain deadline: {last_blocker}; old brain is still serving"))??;
         let rendezvous = async {
             ingress.close().await;
             let mut kept = Vec::new();
@@ -229,8 +279,24 @@ impl RuntimeService {
                 }
                 kept.push((sid, run));
             }
+            let mcp = self.registry.agy_mcp();
+            mcp.hot_begin_handoff(id);
             for (sid, run) in &kept {
-                bridge.hot_wait_parked(sid, run, id).await.map_err(serr)?;
+                let parked = bridge.hot_wait_parked(sid, run, id);
+                tokio::pin!(parked);
+                loop {
+                    tokio::select! {
+                        biased;
+                        p = &mut parked => { p.map_err(serr)?; break; }
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            // The hook was armed above. The SDK confirms every still-open tool
+                            // is one of these *same* durable waits after the model stream ended.
+                            if mcp.freeze_hot_waits(sid).await > 0 {
+                                bridge.hot_park_wait(sid, run, id, mcp.hot_wait_ids(sid)).await.map_err(serr)?;
+                            }
+                        }
+                    }
+                }
             }
             for (sid, run) in &kept {
                 bridge
@@ -238,7 +304,6 @@ impl RuntimeService {
                     .await
                     .map_err(serr)?;
             }
-            let mcp = self.registry.agy_mcp();
             mcp.hot_set_admission(false);
             if mcp.hot_requests_pending() != 0 {
                 return Err("MCP callbacks have not settled".into());
@@ -267,12 +332,11 @@ impl RuntimeService {
                         }
                     };
                     let saved = mcp.snapshot_hot_session(&sid).await?;
-                    let user = self.hot_user_epilogue(&sid, actor.input_id())?;
-                    turns.push(Parked {
-                        actor,
-                        mcp: saved,
-                        user,
-                    });
+                    let supervisor = match self.registry.hot_child_snapshot(&sid) {
+                        Some(child) => Supervisor::Child { child },
+                        None => Supervisor::User { user: self.hot_user_epilogue(&sid, actor.input_id())? },
+                    };
+                    turns.push(Parked { actor, mcp: saved, supervisor });
                 } else if native.iter().any(|(s, _)| s == &sid) {
                     let actor = handle.hot_snapshot(id).await.map_err(serr)?
                         .filter(ActorHandoff::is_native_boundary)
@@ -289,8 +353,9 @@ impl RuntimeService {
                 }
             }
             if turns.len() != kept.len() {
-                return Err("child supervisor cannot be transferred in this release".into());
+                return Err("retained Claude run has no transferable actor and completion supervisor".into());
             }
+            validate_child_waits(&turns)?;
             // Close CDP and join the daemon watchers before recording their last cursors.
             // Keep a local copy until old exit, for a standby refusal before detach.
             let keeper_tools = self.detach_keeper_tools()?;
@@ -318,6 +383,7 @@ impl RuntimeService {
         }
         self.registry.agy_mcp().hot_set_admission(true);
         self.hot_resume_native(id, deployer, Some(line)).await?;
+        self.registry.hot_release_children();
         for (_, handle, _) in self.hot_sessions() {
             let _ = handle.hot_release(id).await;
         }
@@ -367,7 +433,17 @@ impl RuntimeService {
             .claude_bridge()
             .ok_or("Claude SDK unavailable")?;
         let mut prepared = Vec::with_capacity(manifest.turns.len());
-        for turn in manifest.turns {
+        let mut pending_mcp = Vec::with_capacity(manifest.turns.len());
+        // A lead owns its members' permission/dispatch context. Install a live parent
+        // first (an idle root can be reconstructed from its persisted session); only then
+        // construct its child. Do not create a regular user actor for a private session.
+        let mut turns = manifest.turns;
+        while !turns.is_empty() {
+            let idx = turns.iter().position(|turn| match &turn.supervisor {
+                Supervisor::User { .. } => true,
+                Supervisor::Child { child } => !turns.iter().any(|other| other.actor.session_id.as_str() == child.parent_id),
+            }).ok_or("cannot prepare child before its owning supervisor")?;
+            let turn = turns.swap_remove(idx);
             let actor = turn.actor;
             let sid = actor.session_id.as_str();
             let batch: ClaudeRunningBatch =
@@ -383,7 +459,17 @@ impl RuntimeService {
                     return Err("incomplete live Claude step manifest".into());
                 }
             }
-            let handle = self.ensure_session(sid).map_err(serr)?;
+            let (handle, cancel, supervisor) = match turn.supervisor {
+                Supervisor::User { user } => {
+                    let handle = self.ensure_session(sid).map_err(serr)?;
+                    let owner = self.restore_user_epilogue(sid, user)?;
+                    (handle, CancellationToken::new(), PreparedSupervisor::User(owner))
+                }
+                Supervisor::Child { child } => {
+                    let owner = self.hot_prepare_child(child)?;
+                    (owner.handle.clone(), owner.cancel.clone(), PreparedSupervisor::Child(owner))
+                }
+            };
             if handle.snapshot().await.map_err(serr)?.state
                 != harness_runtime::actor::SessionActorState::Idle
             {
@@ -391,7 +477,6 @@ impl RuntimeService {
             }
             let transport = bridge.prepare_running_batch(sid).map_err(serr)?;
             let input = actor.new_input_control();
-            let cancel = CancellationToken::new();
             let scope = turn
                 .mcp
                 .scoped_token()
@@ -403,8 +488,9 @@ impl RuntimeService {
                 transport.tool_cancel.clone(),
                 scope,
             );
-            mcp.restore_hot_session(sid, turn.mcp, self.store.clone(), self.dispatcher.clone())?;
-            let user = self.restore_user_epilogue(sid, turn.user)?;
+            // A parent's re-attachable foreground dispatch names the live child. Wait
+            // until that child's owner is registered before validating any saved receipt.
+            pending_mcp.push((sid.to_owned(), turn.mcp));
             prepared.push(Prepared {
                 actor,
                 handle,
@@ -412,8 +498,11 @@ impl RuntimeService {
                 transport,
                 input,
                 cancel,
-                user,
+                supervisor,
             });
+        }
+        for (sid, saved) in pending_mcp {
+            mcp.restore_hot_session(&sid, saved, self.store.clone(), self.dispatcher.clone())?;
         }
         let mut native = Vec::with_capacity(manifest.native_turns.len());
         for turn in manifest.native_turns {
@@ -440,22 +529,30 @@ impl RuntimeService {
             .claude_bridge()
             .ok_or("Claude SDK unavailable")?;
         for turn in &m.turns {
+            if matches!(turn.supervisor, Supervisor::Child { .. })
+                && self.registry.hot_child_snapshot(turn.actor.session_id.as_str()).is_none() {
+                return Err("child supervisor stopped before commit".into());
+            }
+        }
+        for turn in &m.turns {
             bridge
                 .hot_preserve(turn.actor.session_id.as_str(), turn.actor.run_id().as_str())
                 .map_err(serr)?;
         }
+        let handles: HashMap<_, _> = self.hot_sessions().into_iter()
+            .map(|(sid, handle, _)| (sid, handle)).collect();
+        for turn in &m.turns {
+            if matches!(turn.supervisor, Supervisor::Child { .. }) {
+                // Detaching drops the old TurnReply; it is not a failed child or a reason
+                // to close the keeper-owned process. Mark this before detaching any actor.
+                self.registry.hot_detach_child(turn.actor.session_id.as_str())?;
+            }
+        }
         let actors = m.turns.into_iter().map(|t| t.actor)
             .chain(m.native_turns.into_iter().map(|t| t.actor));
         for actor in actors {
-            let handle = self
-                .sessions
-                .lock()
-                .unwrap()
-                .get(actor.session_id.as_str())
-                .ok_or("actor disappeared")?
-                .handle
-                .clone();
-            handle.hot_detach(id).await.map_err(serr)?;
+            handles.get(actor.session_id.as_str()).ok_or("actor disappeared")?
+                .hot_detach(id).await.map_err(serr)?;
         }
         self.registry.agy_mcp().release_hot_listener().await?;
         self.store.flush().map_err(serr)
@@ -525,7 +622,7 @@ impl RuntimeService {
             cancel,
             batch,
             transport,
-            user,
+            supervisor,
         } = turn;
         let sid = actor.session_id.0.clone();
         let run = actor.run_id().0.clone();
@@ -593,16 +690,33 @@ impl RuntimeService {
             pending_event: None,
             stream_open: Arc::new(AtomicBool::new(true)),
         });
+        // Same terminal budget check as the ordinary Claude provider stream. In
+        // particular a child crossing its switch cap must remain paused, not succeeded.
+        let owner = sid.clone();
+        let stream: ModelStream = Box::pin(stream.map(move |event| {
+            if matches!(event, Ok(ModelEvent::Finished { .. })) {
+                if let Some(message) = mcp.hot_window_budget_error(&owner) {
+                    return Err(ProviderError::Protocol { message });
+                }
+            }
+            event
+        }));
+        let stream = match &supervisor {
+            PreparedSupervisor::User(_) => stream,
+            PreparedSupervisor::Child(child) => child.wrap_stream(stream, self.registry.clone()),
+        };
         let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
         let reply = handle
             .hot_attach(actor, stream, cancel, input)
             .await
             .map_err(serr)?;
         let svc = self.clone();
-        tokio::spawn(async move {
-            svc.finish_user_reply(sid, handle, user, pending, reply)
-                .await;
-        });
+        match supervisor {
+            PreparedSupervisor::User(user) => {
+                tokio::spawn(async move { svc.finish_user_reply(sid, handle, user, pending, reply).await; });
+            }
+            PreparedSupervisor::Child(child) => self.hot_finish_child(child, pending, reply),
+        }
         Ok(())
     }
 }

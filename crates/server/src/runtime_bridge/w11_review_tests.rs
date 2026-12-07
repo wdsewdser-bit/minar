@@ -2271,7 +2271,7 @@ async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
     // A live registry entry after the squash cutoff. Mark its wait handle ready so a
     // regression is reported by the cancellation assertion rather than a hanging test.
     child_done.cancel();
-    f.service.registry.subagent_runs.lock().unwrap().insert("w17-live-child".into(), super::subagent_background::LiveRun {
+    f.service.registry.subagent_runs.lock().unwrap().insert("w17-live-child".into(), super::subagent_background::LiveRun { hot:None,
         parent: sid.clone(), cancel: child_cancel.clone(), done: child_done,
         dispatch_seq: Some(f.seq(&sid).parse::<u64>().unwrap() + 1), readonly: false,
     });

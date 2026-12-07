@@ -31,7 +31,7 @@ use crate::windows_process::{
 use crate::ToolsError;
 
 mod keeper;
-pub use keeper::DaemonHandoff;
+pub use keeper::{DaemonHandoff, KeeperDaemonJobs};
 use keeper::KeeperDaemons;
 use harness_process::keeper::KeeperProcesses;
 
@@ -301,6 +301,9 @@ pub struct DaemonLogsOptions {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     pub daemon_id: DaemonId,
+    /// Only keeper-backed launches expose a top-level job(wait) handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     pub cmd: String,
     pub state: DaemonState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -729,9 +732,10 @@ impl DaemonManager {
     }
 
     /// Set before this gateway is used. The default path keeps its existing local manager.
-    pub fn set_keeper(&self, processes: Arc<dyn KeeperProcesses>) {
+    pub fn set_keeper(&self, processes: Arc<dyn KeeperProcesses>) -> KeeperDaemonJobs {
         assert!(self.keeper.set(KeeperDaemons::new(processes, Arc::clone(&self.shared))).is_ok(),
                 "daemon keeper must be set only once");
+        self.keeper.get().unwrap().job_source()
     }
 
     pub fn keeper_owned(&self) -> bool {
@@ -1024,6 +1028,7 @@ impl DaemonManager {
             (None, None);
 
         let status = DaemonStatus {
+            job_id: None,
             daemon_id: DaemonId::new(id),
             cmd: cmd_str.to_owned(),
             state: DaemonState::Running,

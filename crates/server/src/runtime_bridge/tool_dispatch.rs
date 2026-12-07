@@ -49,6 +49,7 @@ impl SessionToolRunner {
             child_event_session_id: None,
             quota_notes: None,
             subagent_registry: None,
+            hot_child_replies: Default::default(),
             mcp_host: None,
             workspace_root,
             store,
@@ -222,6 +223,23 @@ fn map_preflight_status(status: PreflightStatus) -> PreflightCompileStatus {
 }
 
 impl ToolRunner for SessionToolRunner {
+    fn hot_wait_ref(&self, call: &CallId) -> Option<Value> {
+        self.hot_child_wait_ref(call)
+            .or_else(|| self.jobs.hot_keeper_wait(call).map(|wait| json!({"kind":"keeper_job","wait":wait})))
+            .or_else(|| (!self.is_subagent).then(|| self.permissions.hot_wait_ref(&self.session_id, call)).flatten())
+    }
+    fn restore_hot_wait(&self, call: &CallId, wait: &Value) -> std::result::Result<(), String> {
+        match wait["kind"].as_str() {
+            Some("child") => self.restore_hot_child_wait(call, wait),
+            Some("keeper_job") => {
+                let saved = serde_json::from_value(wait["wait"].clone())
+                    .map_err(|e| format!("invalid keeper job wait: {e}"))?;
+                self.jobs.restore_keeper_wait(call, saved);
+                Ok(())
+            }
+            _ => self.permissions.restore_hot_wait(&self.session_id, call, wait),
+        }
+    }
     fn has_background_work(&self) -> bool {
         if self.jobs.list().iter().any(|j| !j.state.is_terminal()) { return true; }
         let Ok(gateway) = self.gateway.try_lock() else { return true; };
@@ -511,7 +529,8 @@ impl SessionToolRunner {
             };
             // 工具入参在本回合留档，供“预取已够用”的标识符命中判定。
             // Keep this turn's tool arguments for the coverage identifier check.
-            observations.record_tool_input(&input);
+            let old_approval = permissions.take_hot_wait(&permission_session, &call_id, &name);
+            if old_approval.is_none() { observations.record_tool_input(&input); }
             let rationale_opt = input
                 .get("rationale")
                 .and_then(Value::as_str)
@@ -548,7 +567,7 @@ impl SessionToolRunner {
             } else {
                 Vec::new()
             };
-            if name != "subagent" {
+            if name != "subagent" && old_approval.is_none() {
                 let mut running_payload = json!({
                     "call_id": call_id.as_str(),
                     "state": "running",
@@ -1310,12 +1329,12 @@ impl SessionToolRunner {
 
             // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
             // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
-            if is_mutating_tool(&name)
+            if old_approval.is_some() || (is_mutating_tool(&name)
                 && policy != "auto_approve"
                 && !(policy == "auto_edits" && is_file_write_tool(&name))
-                && !permissions.has_always_rule(&permission_session, &name)
+                && !permissions.has_always_rule(&permission_session, &name))
             {
-                if policy == "deny_unapproved" {
+                if old_approval.is_none() && policy == "deny_unapproved" {
                     let msg =
                         format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
                     let display = super::tool_display::build_tool_error_display(&name, &msg);
@@ -1357,13 +1376,13 @@ impl SessionToolRunner {
                     .cloned()
                     .map(|v| if v.is_array() { v } else { json!([v]) })
                     .unwrap_or_else(|| json!([]));
-                let Ok((perm_id, rx, deadline)) = permissions.request_permission_details(
+                let Ok((perm_id, rx, deadline)) = old_approval.map(Ok).unwrap_or_else(|| permissions.request_permission_details(
                     &permission_session,
                     call_id.as_str(),
                     &name,
                     resources,
                     tool_permission_preview(&input),
-                ) else {
+                )) else {
                     return ToolExecResult {
                         images: Vec::new(),
                         output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
@@ -1380,6 +1399,7 @@ impl SessionToolRunner {
                 };
 
                 let decision = tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => {
                         permissions.resolve_cancelled(&perm_id);
                         return ToolExecResult {
@@ -1396,11 +1416,11 @@ impl SessionToolRunner {
                         hot_files: Vec::new(),
                         };
                     }
+                    res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
                     _ = permissions.wait_until_deadline(deadline) => {
                         permissions.resolve_timeout(&perm_id);
                         PermissionDecisionKind::Reject
                     }
-                    res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
                 };
 
                 if decision == PermissionDecisionKind::Reject {

@@ -199,7 +199,7 @@ async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
             Ok(())
         })
         .unwrap();
-    rt.registry.subagent_runs.lock().unwrap().insert(child.clone(), subagent_background::LiveRun {
+    rt.registry.subagent_runs.lock().unwrap().insert(child.clone(), subagent_background::LiveRun { hot:None,
         parent: sid.clone(), cancel: Default::default(), done: Default::default(), dispatch_seq: None, readonly: true,
     });
     rt.registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), sid.clone());

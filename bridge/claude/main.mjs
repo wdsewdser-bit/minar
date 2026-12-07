@@ -152,6 +152,9 @@ export function createBridgeServer({
         case 'hot_arm':
           await sendResponse(id, session.hotArm(params));
           break;
+        case 'hot_park_wait':
+          await sendResponse(id, session.hotParkWait(params));
+          break;
         case 'hot_fence': {
           await session.hotFreeze(params);
           // Enqueue the final control response *before* the ordered marker.

@@ -53,11 +53,13 @@ const timer=setInterval(()=>{
     let broker = Arc::new(ProcessBroker::default());
     let new_manager = || {
         let mut m = DaemonManager::new(&ws, Some(store.clone()));
-        m.set_keeper(broker.clone());
+        let jobs = harness_tools::JobRegistry::new(Some(store.clone()));
+        jobs.attach_session(sid.clone(), None);
+        jobs.set_keeper_daemons(m.set_keeper(broker.clone()));
         m.attach_session(wid.clone(), sid.clone(), None);
-        m
+        (m, jobs)
     };
-    let old = new_manager();
+    let (old, old_jobs) = new_manager();
     let started = old
         .start(
             "dev",
@@ -65,6 +67,10 @@ const timer=setInterval(()=>{
             DaemonStartOptions::default(),
         )
         .unwrap();
+    let job = started.job_id.as_deref().expect("keeper launch handle");
+    assert_ne!(job, started.daemon_id.as_str());
+    let old_changes = old_jobs.keeper_daemon(job).expect("original launch");
+    assert_eq!(old_changes.borrow().pid, started.pid);
     until(|| old.logs("dev", Default::default()).unwrap().total_lines == 2);
     let manifest = serde_json::to_vec(&old.detach_for_handoff().unwrap()).unwrap();
     drop(old); // no child termination or completion notification during planned detach
@@ -72,8 +78,10 @@ const timer=setInterval(()=>{
     until(|| ws.join("advanced").exists());
     let state: harness_tools::daemon::DaemonHandoff = serde_json::from_slice(&manifest).unwrap();
     state.prepare(broker.as_ref()).unwrap();
-    let mut new = new_manager();
+    let (mut new, new_jobs) = new_manager();
+    assert!(new_jobs.keeper_daemon(job).is_none(), "no launch before GO");
     new.attach_after_go(state).unwrap();
+    assert_eq!(new_jobs.keeper_daemon(job).unwrap().borrow().pid, started.pid);
     assert_eq!(new.status("dev").unwrap().pid, started.pid);
     until(|| new.logs("dev", Default::default()).unwrap().total_lines == 5);
     let out = new.logs("dev", DaemonLogsOptions { lines: None }).unwrap();
@@ -118,23 +126,29 @@ const timer=setInterval(()=>{
             .unwrap()
     };
     assert_eq!(notification_count(), 0);
-    let mut last = new_manager();
+    let (mut last, last_jobs) = new_manager();
     last.attach_after_go(second).unwrap();
     until(|| notification_count() == 1);
     let status = last.status("dev").unwrap();
+    assert_eq!(*last_jobs.keeper_daemon(job).unwrap().borrow(), status);
     assert_eq!(
         (status.state, status.exit_code),
         (DaemonState::Failed, Some(3))
     );
     let complete = last.detach_for_handoff().unwrap();
     drop(last);
-    let mut final_manager = new_manager();
+    let (mut final_manager, final_jobs) = new_manager();
     final_manager.attach_after_go(complete).unwrap();
     assert_eq!(
         final_manager.logs("dev", Default::default()).unwrap().lines,
         out.lines
     );
     assert_eq!(notification_count(), 1);
+    let replacement = final_manager.start("dev", "echo new", DaemonStartOptions::default()).unwrap();
+    let replacement_job = replacement.job_id.unwrap();
+    assert_ne!(replacement_job, job);
+    assert!(final_jobs.keeper_daemon(job).is_none(), "never follow a reused daemon name");
+    assert!(final_jobs.keeper_daemon(&replacement_job).is_some());
     drop(final_manager);
     store.shutdown().unwrap();
 }
