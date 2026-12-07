@@ -98,7 +98,7 @@ function slice(begin, end) {
 const read = slice('function Read-DeployBusy(', 'function Wait-DeployIdle(');
 const wait = slice('function Wait-DeployIdle(', 'function StopOwned(');
 const preBackup = slice('    if ($owner -and $Force)', '    AssertBackupDiskSpace');
-const stop = slice('    Wait-DeployIdle $owner 0', '    $NewProcess = StartRelease');
+const stop = slice('    Wait-DeployIdle $owner 0', '    $Started = StartRelease');
 const ownerCheck = slice('function InspectCurrent(', 'function FormatByteSize(');
 function powershell(body) {
   const p = spawnSync(sh, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
@@ -108,7 +108,7 @@ function powershell(body) {
   assert.equal(p.status, 0, p.stdout + p.stderr);
 }
 const setup = `
-  $owner=$true; $Force=$false; $Stopped=$false; $IdleWaitSeconds=2; $script:reads=0; $script:kills=0
+  $owner=$true; $managedOwner=$null; $Force=$false; $Stopped=$false; $IdleWaitSeconds=2; $script:reads=0; $script:kills=0
   function Log($Message) {}
   function StopOwned($Owner) { $script:kills++ }
   function Counts($n) { [pscustomobject]@{ parent_runs=0; child_runs=0; background_jobs=$n; pending_inputs=0 } }
