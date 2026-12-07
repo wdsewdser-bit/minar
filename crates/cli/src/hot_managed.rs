@@ -428,6 +428,17 @@ impl Participants for Deployment {
         serving.pid = Some(pid);
         Ok(())
     }
+    async fn release_native_after_go(&mut self, reason: Option<&str>) -> Phase {
+        let peer = self.active.as_mut().ok_or("missing serving brain")?;
+        let id = self.id;
+        let line = match reason {
+            Some(reason) => format!("[部署 {id}] 未切换：{reason}；当前仍为 {}。", self.old_commit),
+            None => format!("[部署 {id}] 已切换到 {}。可验证当前服务版本。", peer.commit),
+        };
+        peer.request(json!({"op":"resume_native","deploy_id":id,
+            "deployer":self.deployer,"line":line})).await?;
+        Ok(())
+    }
     async fn reap(&mut self, target: Brain) -> Phase {
         if let Some(mut peer) = self.peer(target).take() {
             peer.reap().await?
@@ -567,6 +578,8 @@ pub(crate) async fn serve_brain(
                 if result.is_ok() { ingress.reopen(); }
                 reply(result)
             }
+            Some("resume_native") => reply(runtime.hot_resume_native(
+                id, cmd["deployer"].as_str(), cmd["line"].as_str()).await),
             Some("detach") => {
                 let bytes = cmd["manifest"]
                     .as_str()

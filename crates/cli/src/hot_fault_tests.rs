@@ -72,6 +72,7 @@ const activeWriter = () => {
         db.exec('COMMIT'); log('go');
         if (scenario === 'post_go' && label === 'new') process.exit(23);
         await yes('serving'); break;
+      case 'resume_native': send({ok:true}); break;
       default: throw Error('unexpected keeper phase '+m.op);
     }
   }

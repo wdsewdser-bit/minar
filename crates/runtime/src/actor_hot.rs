@@ -1,6 +1,51 @@
-//! Continuation of a *running* Claude step, not a new turn or a replay of provider input.
+//! Attach a fenced Claude stream or a ChatGPT turn between steps; never replay a request.
 use super::*;
 use std::sync::{atomic::Ordering, Mutex};
+
+/// Return true only if the canonical schema needs re-hashing. deploy_hot is a
+/// host capability; a retained epoch cannot grant it to an unmanaged brain.
+pub(super) fn apply_deploy_catalog(schema: &mut Value, target: Option<&Value>) -> bool {
+    let Some(tools) = schema["tools"].as_array_mut() else {
+        return false;
+    };
+    let at = tools.iter().position(|v| v["name"] == "deploy_hot");
+    match (at, target) {
+        (Some(at), Some(tool)) if &tools[at] != tool => tools[at] = tool.clone(),
+        (None, Some(tool)) => tools.push(tool.clone()),
+        (Some(at), None) => {
+            tools.remove(at);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Surface the outcome of the native meter's ordinary final WAL write to the
+/// handoff fence. A failed write disallows a switch, not the user's turn.
+pub(super) struct StepMeter {
+    pub meter: harness_store::metering::RequestMeter,
+    pub native_fence: Option<FenceSlot>,
+}
+impl std::ops::Deref for StepMeter {
+    type Target = harness_store::metering::RequestMeter;
+    fn deref(&self) -> &Self::Target {
+        &self.meter
+    }
+}
+impl std::ops::DerefMut for StepMeter {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.meter
+    }
+}
+impl Drop for StepMeter {
+    fn drop(&mut self) {
+        if let Some(fence) = &self.native_fence {
+            if self.meter.pause_at_fence().is_err() {
+                fence.0.lock().expect("step fence").native_meter_failed = true;
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct FencedStep {
@@ -20,6 +65,7 @@ pub(super) enum Disposition {
 
 #[derive(Default)]
 struct FenceState {
+    native_meter_failed: bool,
     parked: Option<(u64, FencedStep, oneshot::Sender<Disposition>)>,
     released_through: Option<u64>,
 }
@@ -60,12 +106,21 @@ impl FenceSlot {
     }
 }
 
+// Keep the existing Claude manifest wire shape. The native variant has no
+// stream, request meter, request payload, or parser suffix.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum HandoffStep {
+    Claude(FencedStep),
+    BeforeNextStep { previous_step: StepId },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ActorHandoff {
     pub session_id: SessionId,
     pub backend: Value,
     progress: ActiveProgress,
-    step: FencedStep,
+    step: HandoffStep,
     // TurnRequest intentionally omits trusted notification fields in its wire form.
     notification_ids: Vec<String>,
     notification_route: Option<(String, String, String)>,
@@ -98,7 +153,13 @@ impl ActorHandoff {
         self.progress.request.input_id.as_deref()
     }
     pub fn step_id(&self) -> &StepId {
-        &self.step.identity.step_id
+        match &self.step {
+            HandoffStep::Claude(step) => &step.identity.step_id,
+            HandoffStep::BeforeNextStep { previous_step } => previous_step,
+        }
+    }
+    pub fn is_native_boundary(&self) -> bool {
+        matches!(self.step, HandoffStep::BeforeNextStep { .. })
     }
     pub fn new_input_control(&self) -> Arc<crate::TurnInputControl> {
         Arc::new(crate::TurnInputControl::from_fence(self.input_state))
@@ -110,15 +171,26 @@ pub(super) enum HotCommand {
         u64,
         oneshot::Sender<Result<Option<ActorHandoff>, RuntimeError>>,
     ),
-    Release(u64, oneshot::Sender<Result<(), RuntimeError>>),
+    ArmNative(u64, oneshot::Sender<Result<Option<RunId>, RuntimeError>>),
+    NativeParked(u64, oneshot::Sender<Result<bool, RuntimeError>>),
+    Release(
+        u64,
+        Option<String>,
+        oneshot::Sender<Result<(), RuntimeError>>,
+    ),
     Detach(u64, oneshot::Sender<Result<(), RuntimeError>>),
     Attach(
         ActorHandoff,
-        ModelStream,
+        AttachPoint,
         CancellationToken,
         Arc<crate::TurnInputControl>,
         oneshot::Sender<Result<TurnReply, RuntimeError>>,
     ),
+}
+
+pub(super) enum AttachPoint {
+    Claude(ModelStream),
+    Native(u64),
 }
 
 impl HotCommand {
@@ -127,7 +199,13 @@ impl HotCommand {
             Self::Snapshot(_, tx) => {
                 let _ = tx.send(Err(RuntimeError::ActorClosed));
             }
-            Self::Release(_, tx) | Self::Detach(_, tx) => {
+            Self::ArmNative(_, tx) => {
+                let _ = tx.send(Err(RuntimeError::ActorClosed));
+            }
+            Self::NativeParked(_, tx) => {
+                let _ = tx.send(Err(RuntimeError::ActorClosed));
+            }
+            Self::Release(_, _, tx) | Self::Detach(_, tx) => {
                 let _ = tx.send(Err(RuntimeError::ActorClosed));
             }
             Self::Attach(_, _, _, _, tx) => {
@@ -154,8 +232,27 @@ impl SessionActorHandle {
         self.hot_cmd(|tx| HotCommand::Snapshot(deploy_id, tx)).await
     }
 
+    pub async fn hot_arm_native(&self, deploy_id: u64) -> Result<Option<RunId>, RuntimeError> {
+        self.hot_cmd(|tx| HotCommand::ArmNative(deploy_id, tx))
+            .await
+    }
+
+    pub async fn hot_native_parked(&self, deploy_id: u64) -> Result<bool, RuntimeError> {
+        self.hot_cmd(|tx| HotCommand::NativeParked(deploy_id, tx))
+            .await
+    }
+
+    pub async fn hot_release_with_verdict(
+        &self,
+        deploy_id: u64,
+        verdict: Option<String>,
+    ) -> Result<(), RuntimeError> {
+        self.hot_cmd(|tx| HotCommand::Release(deploy_id, verdict, tx))
+            .await
+    }
+
     pub async fn hot_release(&self, deploy_id: u64) -> Result<(), RuntimeError> {
-        self.hot_cmd(|tx| HotCommand::Release(deploy_id, tx)).await
+        self.hot_release_with_verdict(deploy_id, None).await
     }
 
     pub async fn hot_detach(&self, deploy_id: u64) -> Result<(), RuntimeError> {
@@ -169,8 +266,27 @@ impl SessionActorHandle {
         cancel: CancellationToken,
         control: Arc<crate::TurnInputControl>,
     ) -> Result<TurnReply, RuntimeError> {
-        self.hot_cmd(|tx| HotCommand::Attach(state, stream, cancel, control, tx))
-            .await
+        self.hot_cmd(|tx| {
+            HotCommand::Attach(state, AttachPoint::Claude(stream), cancel, control, tx)
+        })
+        .await
+    }
+}
+
+impl SessionActorHandle {
+    /// Installs but does not launch the next step. GO/readiness, not the
+    /// construction of a replacement actor, releases the first SSE request.
+    pub async fn hot_attach_native(
+        &self,
+        deploy_id: u64,
+        state: ActorHandoff,
+        cancel: CancellationToken,
+        control: Arc<crate::TurnInputControl>,
+    ) -> Result<TurnReply, RuntimeError> {
+        self.hot_cmd(|tx| {
+            HotCommand::Attach(state, AttachPoint::Native(deploy_id), cancel, control, tx)
+        })
+        .await
     }
 }
 
@@ -183,7 +299,27 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         let Some(turn) = self.active_turn.as_mut() else {
             return Ok(None);
         };
-        let Some(mut step) = turn.fence.snapshot(id) else {
+        let (step, backend) = if turn.native_arm == Some(id)
+            && matches!(turn.phase, InFlightPhase::BeforeNextStep(_))
+        {
+            if turn.fence.0.lock().expect("step fence").native_meter_failed {
+                return Err(RuntimeError::InvalidArgument(
+                    "native usage was not persisted".into(),
+                ));
+            }
+            (
+                HandoffStep::BeforeNextStep {
+                    previous_step: StepId(format!(
+                        "{}-step-{}",
+                        turn.run_id.0, turn.steps_executed
+                    )),
+                },
+                Value::Null,
+            )
+        } else if let Some(mut step) = turn.fence.snapshot(id) {
+            let backend = std::mem::take(&mut step.backend);
+            (HandoffStep::Claude(step), backend)
+        } else {
             return Err(RuntimeError::SessionBusy);
         };
         if turn.cancel.is_cancelled() || turn.end_reason.is_some() || turn.dispatching.is_some() {
@@ -198,7 +334,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         }
         Ok(Some(ActorHandoff {
             session_id: self.session_id.clone(),
-            backend: std::mem::take(&mut step.backend),
+            backend,
             notification_ids: turn.request.job_notification_ids.clone(),
             notification_route: turn.request.job_notification_route.clone(),
             progress: turn.progress(),
@@ -231,7 +367,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
     fn attach_running(
         &mut self,
         mut state: ActorHandoff,
-        stream: ModelStream,
+        point: AttachPoint,
         cancel: CancellationToken,
         input: Arc<crate::TurnInputControl>,
     ) -> Result<TurnReply, RuntimeError> {
@@ -243,8 +379,20 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
             return Err(RuntimeError::SessionBusy);
         }
         if state.session_id != self.session_id
-            || state.step.identity.session_id != self.session_id
-            || state.step.identity.run_id != state.progress.run_id
+            || !match (&state.step, &point) {
+                (HandoffStep::Claude(s), AttachPoint::Claude(_)) => {
+                    s.identity.session_id == self.session_id
+                        && s.identity.run_id == state.progress.run_id
+                }
+                (HandoffStep::BeforeNextStep { previous_step }, AttachPoint::Native(_)) => {
+                    previous_step.0
+                        == format!(
+                            "{}-step-{}",
+                            state.progress.run_id.0, state.progress.steps_executed
+                        )
+                }
+                _ => false,
+            }
         {
             return Err(RuntimeError::InvalidArgument(
                 "actor handoff identifiers disagree".into(),
@@ -271,40 +419,51 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         state.progress.request.job_notification_ids = state.notification_ids;
         state.progress.request.job_notification_route = state.notification_route;
         let sample = Arc::new(std::sync::atomic::AtomicU64::new(state.sample));
-        let store = self
-            .store
-            .clone()
-            .filter(|_| self.in_turn_rollover_limit.is_none());
-        let step = state.step;
-        let meter = harness_store::metering::RequestMeter::attach_existing(
-            store.clone(),
-            step.identity.clone(),
-            step.meter_usage,
-            step.partial,
-            step.actual_model,
-        );
-        let sink = self
-            .features
-            .soft_gate
-            .then(|| self.tools.behavior_gate_context_sink())
-            .flatten();
         let (observations, receiver) = mpsc::channel(8);
         let fence = FenceSlot::default();
-        // Intentionally no on_turn_start, dispatch.begin, cache probe, or backend.run_step.
-        let phase = InFlightPhase::RunningStep(tokio::spawn(collect_step(
-            stream,
-            cancel.child_token(),
-            step.identity.provider_id.as_str().to_owned(),
-            meter,
-            store,
-            sink,
-            sample.clone(),
-            self.clock.clone(),
-            observations,
-            fence.clone(),
-            step.output,
-            step.has_usage_checkpoints,
-        )));
+        let (phase, native_arm) = match (state.step, point) {
+            (HandoffStep::BeforeNextStep { .. }, AttachPoint::Native(id)) => {
+                (InFlightPhase::BeforeNextStep(cancel.clone()), Some(id))
+            }
+            (HandoffStep::Claude(step), AttachPoint::Claude(stream)) => {
+                let store = self
+                    .store
+                    .clone()
+                    .filter(|_| self.in_turn_rollover_limit.is_none());
+                let meter = harness_store::metering::RequestMeter::attach_existing(
+                    store.clone(),
+                    step.identity.clone(),
+                    step.meter_usage,
+                    step.partial,
+                    step.actual_model,
+                );
+                let sink = self
+                    .features
+                    .soft_gate
+                    .then(|| self.tools.behavior_gate_context_sink())
+                    .flatten();
+                // Intentionally no on_turn_start, dispatch.begin, cache probe, or backend.run_step.
+                let phase = InFlightPhase::RunningStep(tokio::spawn(collect_step(
+                    stream,
+                    cancel.child_token(),
+                    step.identity.provider_id.as_str().to_owned(),
+                    StepMeter {
+                        meter,
+                        native_fence: None,
+                    },
+                    store,
+                    sink,
+                    sample.clone(),
+                    self.clock.clone(),
+                    observations,
+                    fence.clone(),
+                    step.output,
+                    step.has_usage_checkpoints,
+                )));
+                (phase, None)
+            }
+            _ => unreachable!("validated above"),
+        };
         let (tx, rx) = oneshot::channel();
         self.last_assembled = state.progress.last_assembled.clone();
         self.active_turn = Some(
@@ -312,6 +471,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 .progress
                 .attach(phase, fence, input, cancel, sample, receiver, tx),
         );
+        self.active_turn.as_mut().expect("just attached").native_arm = native_arm;
         self.state = SessionActorState::Running;
         Ok(rx)
     }
@@ -324,18 +484,55 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
             HotCommand::Snapshot(id, reply) => {
                 let _ = reply.send(self.fenced_snapshot(id));
             }
-            HotCommand::Release(id, reply) => {
-                if let Some(turn) = &self.active_turn {
-                    turn.fence.finish(id, Disposition::Resume);
+            HotCommand::ArmNative(id, reply) => {
+                let run = self
+                    .active_turn
+                    .as_mut()
+                    .filter(|turn| {
+                        self.backend
+                            .tier_cache_provider_kind(&turn.step_provider_id)
+                            == "chatgpt"
+                            && self.backend.input_boundary(
+                                &self.session_id,
+                                &turn.step_provider_id,
+                                &turn.run_id,
+                            ) == InputBoundary::Api
+                    })
+                    .map(|turn| {
+                        turn.native_arm = Some(id);
+                        turn.run_id.clone()
+                    });
+                let _ = reply.send(Ok(run));
+            }
+            HotCommand::NativeParked(id, reply) => {
+                let parked = self.active_turn.as_ref().is_some_and(|t| {
+                    t.native_arm == Some(id) && matches!(t.phase, InFlightPhase::BeforeNextStep(_))
+                });
+                let _ = reply.send(Ok(parked));
+            }
+            HotCommand::Release(id, verdict, reply) => {
+                if let Some(mut turn) = self.active_turn.take() {
+                    if turn.native_arm == Some(id) {
+                        turn.native_arm = None;
+                        turn.pending_verdict = verdict;
+                        if matches!(turn.phase, InFlightPhase::BeforeNextStep(_))
+                            && !turn.cancel.is_cancelled()
+                        {
+                            self.before_next_step(&mut turn);
+                        }
+                    } else {
+                        turn.fence.finish(id, Disposition::Resume);
+                    }
+                    self.active_turn = Some(turn);
                 }
                 let _ = reply.send(Ok(()));
             }
             HotCommand::Detach(id, reply) => {
-                if self
-                    .active_turn
-                    .as_ref()
-                    .is_some_and(|t| t.fence.finish(id, Disposition::Detach))
-                {
+                if self.active_turn.as_ref().is_some_and(|t| {
+                    (t.native_arm == Some(id)
+                        && matches!(t.phase, InFlightPhase::BeforeNextStep(_)))
+                        || t.fence.finish(id, Disposition::Detach)
+                }) {
                     let turn = self.active_turn.take().expect("checked active turn");
                     if let InFlightPhase::RunningStep(h) = turn.phase {
                         let _ = h.await;

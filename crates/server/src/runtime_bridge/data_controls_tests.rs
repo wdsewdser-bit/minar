@@ -25,7 +25,7 @@ async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion(
 }
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
-    let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{session_id:sid.clone(),agy_gateway_route:None,message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,rev:0,text:String::new(),reasoning:String::new()}));
+    let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{session_id:sid.clone(),agy_gateway_route:None,message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,hot_persist_failed:false,rev:0,text:String::new(),reasoning:String::new()}));
     let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into(),has_context_snapshot:false,hot_durable:true,pending_event:None,stream_open:Arc::new(AtomicBool::new(true))};
     use futures_util::StreamExt;
     stream.next().await;stream.next().await;

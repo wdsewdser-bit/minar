@@ -1,10 +1,10 @@
-//! Single-writer Claude batch handoff. Only keeper-mode CLI entry points call these methods.
+//! Single-writer Claude and native batch handoff. Only keeper-mode CLI entry points call these methods.
 use super::*;
 use harness_providers::claude_bridge::{ClaudeRunningBatch, PreparedClaudeBatch};
 use harness_runtime::actor::ActorHandoff;
 use serde::{Deserialize, Serialize};
 
-pub const HOT_HANDOFF_VERSION: u32 = 2;
+pub const HOT_HANDOFF_VERSION: u32 = 3;
 type Hot<T> = std::result::Result<T, String>;
 
 #[derive(Serialize, Deserialize)]
@@ -12,6 +12,18 @@ struct Parked {
     actor: ActorHandoff,
     mcp: crate::agy_mcp::HotMcpSession,
     user: turns::HotUserEpilogue,
+}
+#[derive(Serialize, Deserialize)]
+struct NativeParked {
+    actor: ActorHandoff,
+    live: TurnLiveState,
+    user: turns::HotUserEpilogue,
+}
+pub(super) struct NativePrepared {
+    actor: ActorHandoff,
+    live: TurnLiveState,
+    handle: SessionActorHandle,
+    user: Arc<turns::UserEpilogue>,
 }
 pub(super) struct Prepared {
     actor: ActorHandoff,
@@ -29,6 +41,7 @@ struct Manifest {
     deploy: u64,
     mcp_port: Option<u16>,
     turns: Vec<Parked>,
+    native_turns: Vec<NativeParked>,
     keeper_tools: Option<KeeperToolHandoff>,
 }
 fn decode(bytes: &[u8]) -> Hot<Manifest> {
@@ -53,6 +66,10 @@ fn decode(bytes: &[u8]) -> Hot<Manifest> {
             return Err("inconsistent Claude run/step manifest".into());
         }
     }
+    if m.native_turns.iter().any(|t| !t.actor.is_native_boundary()
+        || t.live.session_id != t.actor.session_id.as_str() || t.live.hot_persist_failed) {
+        return Err("invalid native turn continuation".into());
+    }
     Ok(m)
 }
 fn serr(e: impl std::fmt::Display) -> String {
@@ -65,22 +82,40 @@ impl RuntimeService {
             .registry
             .claude_bridge()
             .ok_or("Claude SDK unavailable")?;
-        let (_, run) = bridge
-            .hot_active_turns()
-            .into_iter()
-            .find(|(s, _)| s == sid)
-            .ok_or("deploying Claude turn has ended")?;
-        // Remember this before arm, so even a late ACK is followed by an explicit release.
-        *self.hot_deployer.lock().unwrap() = Some((id, sid.into()));
-        if bridge
-            .hot_control(sid, &run, "hot_arm", id, None)
-            .await
-            .map_err(serr)?["armed"]
-            != true
-        {
-            return Err("deploying turn cannot park at a top-level SDK hook".into());
+        if let Some((_, run)) = bridge.hot_active_turns().into_iter().find(|(s, _)| s == sid) {
+            *self.hot_deployer.lock().unwrap() = Some((id, sid.into()));
+            if bridge.hot_control(sid, &run, "hot_arm", id, None).await.map_err(serr)?["armed"] != true {
+                return Err("deploying turn cannot park at a top-level SDK hook".into());
+            }
+            return Ok(());
         }
+        let handle = self.sessions.lock().unwrap().get(sid).map(|s| s.handle.clone())
+            .ok_or("deploying turn has ended")?;
+        if handle.hot_arm_native(id).await.map_err(serr)?.is_none() {
+            return Err("deploying turn is not a supported native or Claude turn".into());
+        }
+        *self.hot_deployer.lock().unwrap() = Some((id, sid.into()));
         Ok(())
+    }
+    async fn hot_native_armed(&self, id: u64) -> Hot<Vec<(String, String)>> {
+        let mut armed = Vec::new();
+        for (sid, actor, _) in self.hot_sessions() {
+            if let Some(run) = actor.hot_arm_native(id).await.map_err(serr)? {
+                armed.push((sid, run.0));
+            }
+        }
+        Ok(armed)
+    }
+    async fn hot_native_ready(&self, id: u64, armed: &[(String, String)]) -> Hot<Vec<(String, String)>> {
+        let mut ready = Vec::new();
+        for (sid, actor, _) in self.hot_sessions() {
+            if let Some(pair) = armed.iter().find(|(s, _)| *s == sid) {
+                if actor.hot_native_parked(id).await.map_err(serr)? {
+                    ready.push(pair.clone());
+                }
+            }
+        }
+        Ok(ready)
     }
     fn hot_sessions(&self) -> Vec<(String, SessionActorHandle, Arc<SessionToolRunner>)> {
         self.sessions
@@ -157,16 +192,16 @@ impl RuntimeService {
             let _gate = self.update_gate.lock().await;
             self.hot_drain.store(true, Ordering::Release);
         }
+        let native = self.hot_native_armed(id).await?;
         let pre = async {
             self.registry.cache_keepalive.hot_probes.close().await;
             loop {
                 if let Some(b) = self.persistent_hot_blocker() {
                     return Err(b.into());
                 }
-                if self
-                    .transient_hot_blocker(&bridge.hot_active_turns())
-                    .await?
-                    .is_none()
+                let mut live = bridge.hot_active_turns();
+                live.extend(self.hot_native_ready(id, &native).await?);
+                if self.transient_hot_blocker(&live).await?.is_none()
                 {
                     return Ok::<(), String>(());
                 }
@@ -211,9 +246,13 @@ impl RuntimeService {
             if let Some(b) = self.persistent_hot_blocker() {
                 return Err(b.into());
             }
-            if let Some(b) = self.transient_hot_blocker(&kept).await? {
+            let native = self.hot_native_ready(id, &native).await?;
+            let mut all = kept.clone();
+            all.extend(native.iter().cloned());
+            if let Some(b) = self.transient_hot_blocker(&all).await? {
                 return Err(b.into());
             }
+            let mut native_turns = Vec::new();
             let mut turns = Vec::new();
             for (sid, handle, _) in self.hot_sessions() {
                 if kept.iter().any(|(s, _)| s == &sid) {
@@ -234,6 +273,17 @@ impl RuntimeService {
                         mcp: saved,
                         user,
                     });
+                } else if native.iter().any(|(s, _)| s == &sid) {
+                    let actor = handle.hot_snapshot(id).await.map_err(serr)?
+                        .filter(ActorHandoff::is_native_boundary)
+                        .ok_or("native actor left its registered boundary")?;
+                    let user = self.hot_user_epilogue(&sid, actor.input_id())?;
+                    let live = self.registry.run_live_states.lock().unwrap()
+                        .get(actor.run_id().as_str())
+                        .map(|state| state.lock().unwrap().clone())
+                        .filter(|state| !state.hot_persist_failed)
+                        .ok_or("native run persistence did not settle")?;
+                    native_turns.push(NativeParked { actor, live, user });
                 } else if handle.hot_snapshot(id).await.map_err(serr)?.is_some() {
                     return Err("unregistered running actor".into());
                 }
@@ -251,6 +301,7 @@ impl RuntimeService {
                 deploy: id,
                 mcp_port: mcp.hot_port(),
                 turns,
+                native_turns,
                 keeper_tools,
             })
             .map_err(serr)
@@ -266,6 +317,7 @@ impl RuntimeService {
             self.restore_keeper_tools_after_go(tools)?;
         }
         self.registry.agy_mcp().hot_set_admission(true);
+        self.hot_resume_native(id, deployer, Some(line)).await?;
         for (_, handle, _) in self.hot_sessions() {
             let _ = handle.hot_release(id).await;
         }
@@ -282,6 +334,14 @@ impl RuntimeService {
         self.hot_deployer.lock().unwrap().take();
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.wake_notifications();
+        }
+        Ok(())
+    }
+
+    pub async fn hot_resume_native(&self, id: u64, deployer: Option<&str>, line: Option<&str>) -> Hot<()> {
+        for (sid, handle, _) in self.hot_sessions() {
+            let verdict = line.filter(|_| deployer == Some(sid.as_str())).map(str::to_owned);
+            handle.hot_release_with_verdict(id, verdict).await.map_err(serr)?;
         }
         Ok(())
     }
@@ -355,6 +415,18 @@ impl RuntimeService {
                 user,
             });
         }
+        let mut native = Vec::with_capacity(manifest.native_turns.len());
+        for turn in manifest.native_turns {
+            let actor = turn.actor;
+            let sid = actor.session_id.as_str();
+            let handle = self.ensure_session(sid).map_err(serr)?;
+            if handle.snapshot().await.map_err(serr)?.state != harness_runtime::actor::SessionActorState::Idle {
+                return Err("candidate native session was not idle".into());
+            }
+            let user = self.restore_user_epilogue(sid, turn.user)?;
+            native.push(NativePrepared { actor, live: turn.live, handle, user });
+        }
+        *self.hot_native_prepared.lock().unwrap() = Some((manifest.deploy, native));
         *self.hot_prepared.lock().unwrap() = Some((manifest.deploy, prepared));
         Ok(())
     }
@@ -372,12 +444,14 @@ impl RuntimeService {
                 .hot_preserve(turn.actor.session_id.as_str(), turn.actor.run_id().as_str())
                 .map_err(serr)?;
         }
-        for turn in m.turns {
+        let actors = m.turns.into_iter().map(|t| t.actor)
+            .chain(m.native_turns.into_iter().map(|t| t.actor));
+        for actor in actors {
             let handle = self
                 .sessions
                 .lock()
                 .unwrap()
-                .get(turn.actor.session_id.as_str())
+                .get(actor.session_id.as_str())
                 .ok_or("actor disappeared")?
                 .handle
                 .clone();
@@ -403,6 +477,14 @@ impl RuntimeService {
         for turn in turns {
             self.attach_parked(turn).await?;
         }
+        let (native_deploy, native) = self.hot_native_prepared.lock().unwrap().take()
+            .ok_or("candidate native state was not prepared")?;
+        if native_deploy != deploy {
+            return Err("wrong prepared native release".into());
+        }
+        for turn in native {
+            self.attach_native(deploy, turn).await?;
+        }
         self.registry.agy_mcp().hot_set_admission(true);
         self.registry.cache_keepalive.hot_probes.reopen();
         self.hot_drain.store(false, Ordering::Release);
@@ -411,6 +493,27 @@ impl RuntimeService {
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.wake_notifications();
         }
+        Ok(())
+    }
+
+    async fn attach_native(&self, deploy: u64, turn: NativePrepared) -> Hot<()> {
+        let NativePrepared { actor, live, handle, user } = turn;
+        let sid = actor.session_id.0.clone();
+        let input = actor.new_input_control();
+        let cancel = CancellationToken::new();
+        if live.rev != 0 {
+            self.dispatcher.set_live(LiveBlock {
+                session_id: sid.clone(), message_id: live.message_id.clone(),
+                rev: live.rev.to_string(), text: live.text.clone(), reasoning: live.reasoning.clone(),
+            }).map_err(serr)?;
+        }
+        self.registry.run_live_states.lock().unwrap().insert(
+            actor.run_id().0.clone(), Arc::new(Mutex::new(live)),
+        );
+        let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
+        let reply = handle.hot_attach_native(deploy, actor, cancel, input).await.map_err(serr)?;
+        let svc = self.clone();
+        tokio::spawn(async move { svc.finish_user_reply(sid, handle, user, pending, reply).await; });
         Ok(())
     }
 

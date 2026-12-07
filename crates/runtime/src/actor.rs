@@ -263,6 +263,8 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
     fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
+    /// Available only for a managed native deployment. Absent on the cold path.
+    fn hot_deploy_tool_schema(&self) -> Option<Value> { None }
     /// Some(allow_session_logs) denotes a readonly tool runner; None permits normal policy checks.
     fn readonly_tool_access(&self) -> Option<bool> { None }
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { None }
@@ -1578,6 +1580,7 @@ struct CacheRequestObservation {
 }
 
 enum InFlightPhase {
+    BeforeNextStep(CancellationToken),
     DecidingEarlyStop(JoinHandle<(EarlyStopContext, EarlyStopDecision)>),
     RunningStep(JoinHandle<Result<StepModelOutput, ProviderError>>),
     RunningTools(JoinHandle<Vec<(CollectedToolCall, ToolExecResult)>>),
@@ -1627,6 +1630,8 @@ macro_rules! active_turn {
         struct ActiveTurn {
             $( $field: $ty, )*
             fence: FenceSlot,
+            native_arm: Option<u64>,
+            pending_verdict: Option<String>,
             input_control: Arc<crate::TurnInputControl>,
             end_reason: Option<&'static str>,
             dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
@@ -1646,7 +1651,7 @@ macro_rules! active_turn {
                 cancel: CancellationToken, context_sample: Arc<std::sync::atomic::AtomicU64>,
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
-                ActiveTurn { $( $field: self.$field, )* phase, fence, input_control, cancel, context_sample,
+                ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample,
                     cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None }
             }
         }
@@ -1985,6 +1990,7 @@ where
         let converge = async {
             if let Some(phase) = phase.as_mut() {
                 match phase {
+                    InFlightPhase::BeforeNextStep(_) => {},
                     InFlightPhase::DecidingEarlyStop(h) => {
                         h.abort();
                         let _ = h.await;
@@ -2692,6 +2698,8 @@ where
         let explicit_squash = queued.request.explicit_squash_requested;
         let mut turn = ActiveTurn {
             fence: FenceSlot::default(),
+            native_arm: None,
+            pending_verdict: None,
             run_id,
             request: queued.request,
             deferred_job_receipts,
@@ -2787,6 +2795,21 @@ where
                 break;
             }
         }
+    }
+
+    // All continuations (including early-stop rescue, error fallback and rollover) join
+    // here, after the previous step has settled and before taking Once or numbering a request.
+    fn before_next_step(&mut self, turn: &mut ActiveTurn) {
+        if turn.native_arm.is_some() {
+            turn.phase = InFlightPhase::BeforeNextStep(turn.cancel.clone());
+            return;
+        }
+        if let Some(text) = turn.pending_verdict.take() {
+            turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                source: "hot_deploy".into(), text,
+            }], Provenance::CoreSynthetic));
+        }
+        self.launch_next_step(turn);
     }
 
     fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
@@ -2922,6 +2945,11 @@ where
             }
         }
 
+        let mcp_tools = self.tools.mcp_tools_schema();
+        let native_chatgpt = self.backend.tier_cache_provider_kind(&active.provider_id) == "chatgpt"
+            && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api;
+        let deploy_schema = native_chatgpt.then(|| self.tools.hot_deploy_tool_schema()).flatten();
+        let measure_native_finalization = deploy_schema.is_some();
         let (system_layers, mut req_messages, tools_schema) =
             if let Some(engine) = self.tower_engine.as_mut() {
                 if engine.state().legacy_prompt_prefix.is_none() {
@@ -2931,9 +2959,8 @@ where
                 }
                 let mut combined_window = self.window_messages.clone();
                 combined_window.extend(turn.messages.clone());
-                let mcp_tools = self.tools.mcp_tools_schema();
                 let mcp_skills = self.tools.mcp_skills_entries();
-                let assembled = engine.assemble_request_with_mcp(
+                let mut assembled = engine.assemble_request_with_mcp(
                     &self.features,
                     &caps,
                     &combined_window,
@@ -2943,6 +2970,15 @@ where
                     &mcp_tools,
                     &mcp_skills,
                 );
+                // An epoch retained from an unmanaged (or managed) restart has the old
+                // catalog. Adjust this one host tool *after* retaining the epoch prefix.
+                if native_chatgpt && hot::apply_deploy_catalog(&mut assembled.tools_schema, deploy_schema.as_ref()) {
+                    let schema = assembled.tools_schema.clone();
+                    let layers = assembled.system_layers.clone();
+                    harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers, schema);
+                    engine.state_mut().last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
+                    engine.state_mut().last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
+                }
                 let mut layers = assembled.system_layers.clone();
                 if !turn.request.system_layers.is_empty() {
                     layers.extend(turn.request.system_layers.clone());
@@ -2956,8 +2992,9 @@ where
                 let mut schema = tool_surface_for_features(&self.features);
                 harness_context::sandwich::append_sorted_extra_tools(
                     &mut schema,
-                    &self.tools.mcp_tools_schema(),
+                    &mcp_tools,
                 );
+                if native_chatgpt { hot::apply_deploy_catalog(&mut schema, deploy_schema.as_ref()); }
                 (
                     turn.request.system_layers.clone(),
                     turn.messages.clone(),
@@ -3020,7 +3057,7 @@ where
         turn.cache_observations = Some(receiver);
         let handle = tokio::spawn(execute_backend_step(
             backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink,
-            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(),
+            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(), measure_native_finalization,
         ));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
@@ -3131,6 +3168,7 @@ where
             turn.messages.push(note);
         }
         match res {
+            InFlightDone::ParkedCancelled => self.finish_turn(turn, RunStatus::Cancelled, None),
             InFlightDone::EarlyStop(context, decision) => {
                 let reason = if turn.cancel.is_cancelled() { "cancelled" }
                     else if !self.pending_turns.is_empty() { "user_interrupted" }
@@ -3147,7 +3185,7 @@ where
                         source: "early_stop".into(), text: CONTINUE_NOTE.into(),
                     }], Provenance::CoreSynthetic));
                     self.state = SessionActorState::Running;
-                    self.launch_next_step(&mut turn);
+                    self.before_next_step(&mut turn);
                     self.active_turn = Some(turn);
                 } else {
                     let status = if turn.cancel.is_cancelled() { RunStatus::Cancelled } else { RunStatus::Succeeded };
@@ -3186,7 +3224,7 @@ where
                                 turn.reverted_in_turn = true;
                                 turn.reverted_tier_name = Some(format!("{:?}",revert.to.tier).to_lowercase());
                                 self.next_step_routing_mode = RoutingMode::InPlace;
-                                self.launch_next_step(&mut turn);
+                                self.before_next_step(&mut turn);
                                 self.active_turn = Some(turn);
                                 return;
                             }
@@ -3361,7 +3399,7 @@ where
                 }
                 self.state = SessionActorState::Running;
                 turn.tool_boundary = true;
-                self.launch_next_step(&mut turn);
+                self.before_next_step(&mut turn);
                 self.active_turn = Some(turn);
             }
         }
@@ -3737,7 +3775,7 @@ where
                     turn.messages.push(self.make_message(Role::User, vec![Block::Text {
                         text: "请继续原任务；任务未完成时继续用工具执行，不要写交接稿。完成后给出不含笔记的公开报告。".into(),
                     }], Provenance::CoreSynthetic));
-                    self.launch_next_step(&mut turn);
+                    self.before_next_step(&mut turn);
                     self.active_turn = Some(turn);
                     return;
                 }
@@ -5239,6 +5277,7 @@ where
 }
 
 enum InFlightDone {
+    ParkedCancelled,
     EarlyStop(EarlyStopContext, EarlyStopDecision),
     EarlyStopPanicked,
     Step(Result<StepModelOutput, ProviderError>),
@@ -5257,6 +5296,7 @@ async fn recv_cache_observation(
 
 async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
     match phase {
+        InFlightPhase::BeforeNextStep(cancel) => { cancel.cancelled().await; InFlightDone::ParkedCancelled }
         InFlightPhase::DecidingEarlyStop(handle) => match handle.await {
             Ok((context, decision)) => InFlightDone::EarlyStop(context, decision),
             Err(_) => InFlightDone::EarlyStopPanicked,
@@ -5349,8 +5389,12 @@ async fn execute_backend_step<B: RuntimeBackend>(
     clock: Arc<dyn Clock>,
     cache_observations: mpsc::Sender<CacheRequestObservation>,
     fence: FenceSlot,
+    measure_native_finalization: bool,
 ) -> Result<StepModelOutput, ProviderError> {
-    let meter = harness_store::metering::RequestMeter::new(store.clone(), &req, epoch);
+    let meter = hot::StepMeter {
+        meter: harness_store::metering::RequestMeter::new(store.clone(), &req, epoch),
+        native_fence: measure_native_finalization.then(|| fence.clone()),
+    };
     if cancel.is_cancelled() {
         return Err(ProviderError::Cancelled);
     }
@@ -5369,7 +5413,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
 async fn collect_step(
     mut stream: ModelStream, cancel: CancellationToken, usage_backend: String,
-    mut meter: harness_store::metering::RequestMeter, store: Option<Arc<Store>>,
+    mut meter: hot::StepMeter, store: Option<Arc<Store>>,
     bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>, context_sample: Arc<std::sync::atomic::AtomicU64>,
     clock: Arc<dyn Clock>, cache_observations: mpsc::Sender<CacheRequestObservation>, fence: FenceSlot,
     initial: StepModelOutput, mut has_usage_checkpoints: bool,

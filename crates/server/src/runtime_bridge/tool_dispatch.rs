@@ -288,6 +288,15 @@ impl ToolRunner for SessionToolRunner {
         (self.readonly_tool_access.is_none() && !self.is_subagent && self.api_child.is_none()).then(|| self.jobs.clone())
     }
 
+    fn hot_deploy_tool_schema(&self) -> Option<Value> {
+        self.hot_native_deployer()?;
+        Some(json!({
+            "name": "deploy_hot",
+            "description": "Queue an already staged Minar release. Queued is not switched; this turn receives the verdict before its next request.",
+            "parameters": {"type":"object","properties":{"release_dir":{"type":"string"}},
+                "required":["release_dir"],"additionalProperties":false}
+        }))
+    }
     fn mcp_tools_schema(&self) -> Vec<Value> {
         self.mcp_host
             .as_ref()
@@ -343,9 +352,26 @@ impl ToolRunner for SessionToolRunner {
 }
 
 impl SessionToolRunner {
+    fn hot_native_deployer(&self) -> Option<crate::agy_mcp::hot::Deployer> {
+        if self.is_subagent || self.api_child.is_some() || self.readonly_tool_access.is_some() {
+            return None;
+        }
+        self.subagent_registry.as_ref()?.upgrade()?.agy_mcp().hot_native_deployer()
+    }
+
     fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
         cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
+        if name == "deploy_hot" {
+            let deploy = self.hot_native_deployer();
+            let sid = self.session_id.clone();
+            return Box::pin(async move {
+                match deploy {
+                    Some(deploy) => crate::agy_mcp::hot::enqueue_deploy(deploy, &sid, &input).await,
+                    None => jobs::failure("deploy_hot is only available in a managed root session"),
+                }
+            });
+        }
         if name == "team" {
             let allowed = if self.is_subagent {
                 self.team_job.is_some()

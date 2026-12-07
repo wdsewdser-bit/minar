@@ -3947,3 +3947,85 @@ async fn run_code_output_over_cap_is_clipped_and_pageable_without_read_quota() {
     assert!(res.is_error && res.output.contains("output_truncated") && res.output.contains("boom"));
     assert!(res.output.len() < 10_000, "{}", res.output.len());
 }
+
+/// Synthetic ChatGPT provider; no network, subscription SDK or keeper socket.
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
+    let f = Fixture::new();
+    let test_provider = || ProviderEntry {
+        id: "test".into(), kind: "chatgpt".into(), base_url: String::new(),
+        models: vec!["one".into()], has_key: true, provider: Some(f.model.clone()),
+    };
+    let old = &f.service;
+    old.registry.register(test_provider());
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let releases = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let queued = releases.clone();
+    let weak = Arc::downgrade(old);
+    old.registry.agy_mcp().set_hot_deployer(move |sid, _| {
+        let weak = weak.clone();
+        let queued = queued.clone();
+        Box::pin(async move {
+            weak.upgrade().unwrap().hot_arm_session(&sid, 43).await?;
+            queued.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"ok":true,"status":"queued","deploy_id":43}))
+        })
+    });
+    let workspace = f._dir.path().join("native-hot-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let sid = old.session_create(&f.admin, command("native-create", json!({
+        "workspace_path":workspace, "policy_id":"auto_approve", "baseline_tier":"low",
+        "features_override":{"tool_surface_mode":"classic_tools","enable_rationale":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.model.scripts.lock().unwrap().extend([
+        vec![
+            ModelEvent::ToolCall { call_id: CallId::new("write-once"), name: "write".into(),
+                input: json!({"path":"written.txt", "content":"synthetic once"}) },
+            ModelEvent::ToolCall { call_id: CallId::new("deploy-once"), name: "deploy_hot".into(),
+                input: json!({"release_dir": f._dir.path()}) }
+        ],
+        vec![ModelEvent::TextDelta { text: "continued after cutover".into() }],
+    ]);
+    old.turn_send(&f.admin, command("native-send", json!({
+        "session_id":sid, "content":[{"type":"text","text":"write and deploy"}], "skip_prefetch":true
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while releases.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("native deploy tool did not arm its own run");
+    let gate = crate::HotWriteGate::default();
+    let manifest = old.hot_fence_manifest(43, &gate).await.unwrap();
+    let packed: Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(packed["native_turns"].as_array().unwrap().len(), 1);
+    assert_eq!(f.model.requests.lock().unwrap().len(), 1, "old brain sent a follow-up after arming");
+    old.hot_commit_detach(43, &manifest).await.unwrap();
+
+    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+    registry.register(test_provider());
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    registry.agy_mcp().set_hot_deployer(|_,_| Box::pin(async { Err("must not replay deploy".into()) }));
+    let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher,
+        registry, old.default_bindings.lock().unwrap().clone()));
+    f.restarts.lock().unwrap().push(new.clone());
+    new.hot_bind_manifest(&manifest).await.unwrap();
+    new.hot_attach_after_go(&manifest).await.unwrap();
+    assert_eq!(f.model.requests.lock().unwrap().len(), 1, "request before serving acknowledgment");
+    let verdict = "synthetic switched to new brain";
+    new.hot_resume_native(43, Some(&sid), Some(verdict)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "run.finished").is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("adopted native turn did not finish");
+    let reqs = f.model.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].run_id, reqs[0].run_id);
+    assert_ne!(reqs[1].step_id, reqs[0].step_id);
+    let input = serde_json::to_string(&reqs[1].messages).unwrap();
+    assert!(input.contains("deploy-once") && input.contains("queued") && input.contains(verdict), "{input}");
+    assert_eq!(releases.load(Ordering::SeqCst), 1);
+    assert_eq!(f.events(&sid, "run.started").len(), 1);
+    assert_eq!(f.events(&sid, "run.finished").len(), 1);
+    assert_eq!(std::fs::read_to_string(workspace.join("written.txt")).unwrap(), "synthetic once");
+    assert_eq!(f.events(&sid, "tool.state").iter()
+        .filter(|event| event["call_id"] == "write-once" && event["state"] == "completed").count(), 1);
+
+}
