@@ -45,3 +45,17 @@ pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child>
         build().spawn()
     }
 }
+
+/// Keeper-owned trees must not escape the keeper's Windows Job.
+pub(crate) fn spawn_child_required(build: impl Fn() -> Command) -> std::io::Result<Child> {
+    #[cfg(windows)]
+    {
+        let job =
+            shared_job().ok_or_else(|| std::io::Error::other("keeper Job Object unavailable"))?;
+        harness_tools::spawn_in_job(&mut build(), &job)
+    }
+    #[cfg(not(windows))]
+    {
+        build().spawn()
+    }
+}

@@ -102,6 +102,38 @@ pub fn sql_checksum(sql: &str) -> String {
     blake3::hash(normalized.as_bytes()).to_hex().to_string()
 }
 
+/// Validate a running database without opening a writer or applying migrations.
+pub fn check_hot_schema(db_path: &std::path::Path) -> Result<(), StoreError> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=1000;")?;
+    let mut stmt =
+        conn.prepare("SELECT version, checksum FROM schema_migration ORDER BY version")?;
+    let records = stmt.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut applied: std::collections::BTreeMap<_, _> = records.collect::<Result<_, _>>()?;
+    for migration in MIGRATIONS {
+        let expected = sql_checksum(migration.sql);
+        let Some(actual) = applied.remove(&migration.version) else {
+            return Err(StoreError::InvalidArgument(format!(
+                "hot deploy requires migration {} to be already applied",
+                migration.version
+            )));
+        };
+        if actual != expected {
+            return Err(StoreError::MigrationChecksumMismatch {
+                version: migration.version,
+                expected,
+                actual,
+            });
+        }
+    }
+    if let Some((&version, _)) = applied.first_key_value() {
+        return Err(StoreError::UnsupportedMigrationVersion { version });
+    }
+    Ok(())
+}
+
 pub fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
     apply_migrations_with(conn, MIGRATIONS)
 }
@@ -203,4 +235,49 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod hot_schema_tests {
+    use super::*;
+
+    #[test]
+    fn hot_schema_reads_current_wal_without_migrating_either_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("database.sqlite");
+        let mut writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        apply_migrations(&mut writer).unwrap();
+        // Keep a writer open while a separate read-only connection checks schema.
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        check_hot_schema(&path).unwrap();
+        writer.execute_batch("ROLLBACK;").unwrap();
+
+        let last = MIGRATIONS.last().unwrap().version;
+        writer
+            .execute("DELETE FROM schema_migration WHERE version=?1", [last])
+            .unwrap();
+        assert!(matches!(
+            check_hot_schema(&path),
+            Err(StoreError::InvalidArgument(_))
+        ));
+        assert_eq!(
+            writer
+                .query_row(
+                    "SELECT count(*) FROM schema_migration WHERE version=?1",
+                    [last],
+                    |row| row.get::<_, u64>(0)
+                )
+                .unwrap(),
+            0
+        );
+
+        writer.execute("INSERT INTO schema_migration(version, checksum, applied_at_ms) VALUES (?1, 'changed', 0)", [last]).unwrap();
+        assert!(matches!(
+            check_hot_schema(&path),
+            Err(StoreError::MigrationChecksumMismatch { .. })
+        ));
+    }
 }

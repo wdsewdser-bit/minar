@@ -214,7 +214,7 @@ impl Server {
         port: u16,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        self.serve_on(port, Vec::new(), || {}, shutdown).await
+        self.serve_on(port, Vec::new(), |_| {}, std::future::ready(Ok(())), || {}, shutdown).await
     }
     /// 在回环之外额外监听局域网地址；局域网地址必须是私网 IPv4 / Additionally listen on explicit private LAN addresses.
     pub async fn serve_lan(
@@ -223,19 +223,35 @@ impl Server {
         lan: Vec<std::net::SocketAddr>,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        self.serve_on(port, lan, || {}, shutdown).await
+        self.serve_on(port, lan, |_| {}, std::future::ready(Ok(())), || {}, shutdown).await
     }
     /// 回环绑定成功后才启动浏览器 / Open the browser only after loopback has bound.
     pub async fn serve_lan_ready(
         self, port: u16, lan: Vec<std::net::SocketAddr>, ready: impl FnOnce() + Send + 'static,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        self.serve_on(port, lan, ready, shutdown).await
+        self.serve_on(port, lan, |_| {}, std::future::ready(Ok(())), ready, shutdown).await
     }
+    /// Reserve loopback, then wait for the keeper's GO before serving HTTP or
+    /// starting automation. The caller owns pre-GO runtime hydration and MCP.
+    pub async fn serve_lan_after_go(
+        self,
+        port: u16,
+        lan: Vec<std::net::SocketAddr>,
+        bound: impl FnOnce(std::net::SocketAddr) + Send + 'static,
+        go: impl std::future::Future<Output = std::io::Result<()>> + Send + 'static,
+        ready: impl FnOnce() + Send + 'static,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.serve_on(port, lan, bound, go, ready, shutdown).await
+    }
+
     async fn serve_on(
         self,
         port: u16,
         lan: Vec<std::net::SocketAddr>,
+        bound: impl FnOnce(std::net::SocketAddr) + Send + 'static,
+        go: impl std::future::Future<Output = std::io::Result<()>> + Send + 'static,
         ready: impl FnOnce() + Send + 'static,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
@@ -248,6 +264,13 @@ impl Server {
             }
         }
         let loopback = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        bound(loopback.local_addr()?);
+        tokio::pin!(shutdown);
+        tokio::select! {
+            biased;
+            result = go => result?,
+            _ = &mut shutdown => return Ok(()),
+        }
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mut tasks = Vec::new();
         if let Some(runtime) = self.runtime.clone() {
@@ -308,6 +331,8 @@ impl Server {
 }
 #[cfg(test)]
 mod pairing_entry_tests;
+#[cfg(test)]
+mod hot_go_tests;
 
 async fn boundary(State(server): State<Server>, mut request: Request, next: Next) -> Response {
     if let Err(e) = server.allowlist.check(request.headers()) {

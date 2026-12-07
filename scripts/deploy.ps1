@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory=$true, Position=0)][ValidatePattern('^[0-9a-fA-F]{7,40}$')][string]$Commit,
     [ValidateRange(1,65535)][int]$Port = 8787,
     [switch]$DryRun,
+    [switch]$StageOnly,
     [switch]$Rollback,
     [switch]$Force,
     [ValidateRange(0,3600)][int]$IdleWaitSeconds = 60,
@@ -493,6 +494,7 @@ function Retention {
 }
 
 try {
+    if ($StageOnly -and ($Force -or $Rollback)) { throw '-StageOnly cannot be combined with -Force or -Rollback' }
     $Hash = GitValue @('rev-parse','--verify',"$Commit^{commit}")
     $Commit = $Hash
     $state = $null
@@ -504,6 +506,10 @@ try {
         $Target = $state.previous
     }
     if ($DryRun) {
+        if ($StageOnly) {
+            Log "DRY RUN STAGE: build/reuse ${Hash} in $ReleaseRoot only; no deploy or process action"
+            exit 0
+        }
         $plannedBackupRoot = ResolveBackupRoot $HarnessHome
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; backup root=$plannedBackupRoot; release root=$ReleaseRoot"
@@ -515,7 +521,7 @@ try {
         exit 0
     }
     New-Item -ItemType Directory -Path $HarnessHome,$ReleaseRoot,(Join-Path $HarnessHome 'logs') -Force | Out-Null
-    $BackupRoot = ResolveBackupRoot $HarnessHome -CreateIfMissing
+    if (!$StageOnly) { $BackupRoot = ResolveBackupRoot $HarnessHome -CreateIfMissing }
     # Serialize across ports in the same home and across homes sharing build/release storage.
     $Locks += LockFile (Join-Path $HarnessHome 'deploy.lock')
     $Locks += LockFile (Join-Path $ReleaseRoot '.deploy.lock')
@@ -530,6 +536,7 @@ try {
         $Target = [pscustomobject]@{release=(Join-Path $ReleaseRoot $Hash.Substring(0,12))}
         $Target = BuildRelease $Hash
     }
+    if ($StageOnly) { Log "Staged $($Target.commit) at $($Target.release); listener unchanged"; exit 0 }
     $CliStartLease = AcquireCliStartLease (Join-Path $HarnessHome "cli-start-$Port.lock")
     $owner = InspectCurrent $state
     if ($owner) { $Previous = $owner.descriptor }
