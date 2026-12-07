@@ -533,6 +533,15 @@ async fn run_hot_deploy(with_processes: bool) {
     assert!(serving["brain_pid"]
         .as_u64()
         .is_some_and(|pid| pid != old_pid));
+    assert_eq!(serving["last_brain_commit"], NEW);
+    assert_eq!(serving["previous_brain_commit"], OLD);
+    for (reported, expected) in [(serving["brain_release"].as_str(), &new),
+                                 (serving["previous_brain_release"].as_str(), &old)] {
+        assert_eq!(
+            fs::canonicalize(reported.expect("status must publish staged release paths")).unwrap(),
+            fs::canonicalize(expected).unwrap()
+        );
+    }
     let expected_tools = if with_processes {
         for flag in [
             "same_tab",
