@@ -1522,8 +1522,8 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
 }
 
 impl SystemClaudeBridgeRunner {
-    /// The keeper must own the whole Windows tree. Do not fall back to an
-    /// unmanaged spawn when the Job Object cannot be acquired or assigned.
+    /// The keeper must own the whole Windows tree through the bridge's own Job.
+    /// Do not fall back to an unmanaged spawn when it cannot be created or assigned.
     pub fn spawn_keeper_owned(
         node_bin: &Path,
         script_path: &Path,
@@ -1538,7 +1538,7 @@ impl SystemClaudeBridgeRunner {
         script_path: &Path,
         cwd: &Path,
         env_vars: &[(String, String)],
-        require_job: bool,
+        #[cfg_attr(not(windows), allow(unused_variables))] require_job: bool,
     ) -> Result<SpawnedClaudeBridge, ProviderError> {
         if !script_path.is_file() {
             return Err(ProviderError::Protocol {
@@ -1571,11 +1571,19 @@ impl SystemClaudeBridgeRunner {
             cmd
         };
 
+        #[cfg(windows)]
+        let mut job = None;
+        #[cfg(windows)]
         let spawn = if require_job {
-            crate::process_job::spawn_child_required(build_cmd)
+            crate::process_job::spawn_child_own_job(build_cmd).map(|(child, own)| {
+                job = Some(own);
+                child
+            })
         } else {
             crate::process_job::spawn_child(build_cmd)
         };
+        #[cfg(not(windows))]
+        let spawn = crate::process_job::spawn_child(build_cmd);
         let mut child: Child = spawn.map_err(|e| ProviderError::Transport {
                 message: format!(
                     "failed to spawn claude-bridge ({} {}): {e}",
@@ -1616,6 +1624,17 @@ impl SystemClaudeBridgeRunner {
         let kill_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             // 区分服务端主动结束与进程自行退出 / Tell a requested kill apart from a crash.
             eprintln!("[claude-bridge {pid}] kill requested");
+            #[cfg(windows)]
+            if let Some(job) = &job {
+                // The reaper thread usually owns `Child`; confirm exit through the job.
+                let _ = job.terminate(1);
+                if !job.wait_until_empty(Duration::from_secs(2)) {
+                    eprintln!("[claude-bridge {pid}] job still has processes after terminate");
+                }
+            } else {
+                kill_process_tree(pid);
+            }
+            #[cfg(not(windows))]
             kill_process_tree(pid);
             if let Some(mut c) = child_kill.lock().expect("child").take() {
                 let _ = c.kill();
