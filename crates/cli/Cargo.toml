@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 harness-process = { path = "../process" }
+harness-tools = { path = "../tools" }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 futures-util = { version = "0.3", features = ["sink"] }
@@ -23,6 +24,9 @@ harness-types = { path = "../types" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "time", "process", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_FileSystem"] }

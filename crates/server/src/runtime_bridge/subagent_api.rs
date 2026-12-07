@@ -485,6 +485,7 @@ impl SessionToolRunner {
             self.dispatcher.clone(),
             dispatch.approvals.take().unwrap_or_else(|| Arc::clone(&self.permissions)),
         );
+        registry.configure_keeper_tool_runner(&mut runner);
         settings.apply_runner(&mut runner, self.session_id.clone());
         if team_lead { runner.subagent_registry = Some(Arc::downgrade(registry)); }
         if !settings.readonly {

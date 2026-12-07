@@ -3,6 +3,7 @@
 mod hot;
 mod hot_bridge;
 mod hot_ipc;
+mod hot_process;
 mod hot_switch;
 
 use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
@@ -100,6 +101,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut server = Server::new(store.clone(), Allowlist::new(hosts, origins)?)?;
     let registry = cfg.build_registry_for_data(server.dispatcher.clone(), Some(data));
     if let Some(endpoint) = keeper_ipc {
+        registry.set_keeper_processes(Arc::new(hot_process::ProcessClient(endpoint.clone())))?;
         registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::with_runner(
             Default::default(), Arc::new(hot::KeeperClaudeRunner::new(endpoint)),
         )));

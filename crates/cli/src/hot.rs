@@ -1,6 +1,6 @@
 //! Opt-in keeper entry points. P1a exposes transport and preflight, not live deploy.
 
-use crate::{hot_bridge::BridgeBroker, hot_ipc, hot_switch::StatusBook};
+use crate::{hot_bridge::BridgeBroker, hot_ipc, hot_process::ProcessBroker, hot_switch::StatusBook};
 use harness_cli::config::AppConfig;
 use harness_providers::{ClaudeBridgeRunner, SpawnedClaudeBridge};
 use harness_types::ProviderError;
@@ -100,6 +100,7 @@ pub(crate) async fn serve(
 ) -> io::Result<()> {
     tokio::pin!(shutdown);
     let mut links = tokio::task::JoinSet::new();
+    let processes = ProcessBroker::default();
     let result = loop {
         let link = tokio::select! {
             _ = &mut shutdown => break Ok(()),
@@ -111,9 +112,10 @@ pub(crate) async fn serve(
         };
         let broker = broker.clone();
         let statuses = Arc::clone(&statuses);
+        let processes = processes.clone();
         links.spawn(async move {
             // Never print untrusted commands: the spawn request includes bridge env.
-            let _ = dispatch(link, broker, statuses).await;
+            let _ = dispatch(link, broker, statuses, processes).await;
         });
     };
     links.shutdown().await;
@@ -125,6 +127,7 @@ async fn dispatch(
     link: hot_ipc::Stream,
     broker: BridgeBroker,
     statuses: Arc<StatusBook>,
+    processes: ProcessBroker,
 ) -> io::Result<()> {
     let mut link = tokio::io::BufReader::new(link);
     let mut line = String::new();
@@ -145,10 +148,16 @@ async fn dispatch(
             .write_all(format!("{status}\n").as_bytes())
             .await;
     }
+    if msg["op"].as_str().is_some_and(|op| op.starts_with("process_")) {
+        let command = serde_json::from_value(msg)?;
+        let result = tokio::task::spawn_blocking(move || processes.run(command)).await.map_err(io::Error::other)?;
+        let response = result.unwrap_or_else(|error| json!({"ok":false,"error":error.to_string()}));
+        return link.get_mut().write_all(format!("{response}\n").as_bytes()).await;
+    }
     broker.serve(serde_json::from_value(msg)?, link).await
 }
 
-async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
+pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
     let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
     link.get_mut()
         .write_all(format!("{msg}\n").as_bytes())

@@ -1,5 +1,6 @@
 //! Shared constructor for child processes, including those started by a windowless parent.
 
+pub mod keeper;
 use std::{ffi::OsStr, process::Command};
 
 #[cfg(windows)]
