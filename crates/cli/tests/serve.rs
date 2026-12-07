@@ -5,6 +5,7 @@ use std::{
     process::{Child, Stdio},
     time::{Duration, Instant},
 };
+const SERVE_START_DEADLINE: Duration = Duration::from_secs(30);
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
     fn drop(&mut self) {
@@ -33,7 +34,9 @@ fn serve_binds_loopback_and_uses_supplied_directories() {
             .spawn()
             .unwrap(),
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // 冷启动在监听前串行做 provider 探测（claude auth status、SDK 模型发现）和 claude-bridge 自检，空闲时约 5 秒，并行跑全量测试时会翻倍。
+    // Cold start runs provider probes and the claude-bridge self-check before binding: ~5s idle, roughly double under a parallel full test run.
+    let deadline = Instant::now() + SERVE_START_DEADLINE;
     let mut stream = loop {
         if let Ok(s) = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)) {
             break s;
@@ -73,7 +76,7 @@ fn saved_lan_without_cli_override_and_no_open_survives_missing_interface() {
         .args(["serve", "--no-open", "--port", &port.to_string(), "--auth-dir"])
         .arg(&auth).arg("--data-dir").arg(dir.path().join("data"))
         .stdout(Stdio::null()).stderr(Stdio::from(log)).spawn().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + SERVE_START_DEADLINE;
     loop {
         if TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() { break; }
         assert!(Instant::now() < deadline);
