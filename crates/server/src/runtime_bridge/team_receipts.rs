@@ -5,6 +5,7 @@ use harness_tools::{BashResult, ExecStatus, ToolsError};
 use serde_json::Value;
 use std::path::Path;
 
+#[derive(Clone)]
 pub(super) struct ReceiptJob {
     pub store: Store,
     pub child: String,

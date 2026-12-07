@@ -89,7 +89,7 @@ impl KeeperBash {
         }))
     }
 
-    fn poll(
+    pub fn poll(
         &mut self,
         host: &dyn KeeperProcesses,
         cancel: &crate::CancelToken,
@@ -188,10 +188,36 @@ pub(super) fn capture(
     cancel: &crate::CancelToken,
     timeout: Duration,
 ) -> Result<ProcessTreeOutcome, ToolsError> {
+    let _execution = cancel.start_job_execution(std::time::Instant::now() + timeout);
+    let bash = start(
+        command,
+        cmd,
+        id.clone(),
+        opts,
+        features,
+        host,
+        cancel,
+        timeout,
+    )?;
+    let pid = bash.pid;
+    let slot = bash.slot();
+    jobs.track_keeper_bash(id, pid, slot.clone());
+    collect(host, &slot, cancel).map(|(outcome, _)| outcome)
+}
+
+fn start(
+    command: Command,
+    cmd: &str,
+    id: JobId,
+    opts: &BashOptions,
+    features: &HarnessFeatures,
+    host: &dyn KeeperProcesses,
+    cancel: &crate::CancelToken,
+    timeout: Duration,
+) -> Result<KeeperBash, ToolsError> {
     if cancel.is_cancelled() {
         return Err(ToolsError::Cancelled("bash cancelled before spawn".into()));
     }
-    let _execution = cancel.start_job_execution(std::time::Instant::now() + timeout);
     let spec = shell_process_spec(
         command,
         cmd,
@@ -203,8 +229,8 @@ pub(super) fn capture(
     );
     let started_ms = crate::jobs::now_unix_ms();
     let process = host.spawn(spec)?;
-    let bash = KeeperBash {
-        id: id.clone(),
+    Ok(KeeperBash {
+        id,
         pid: process.pid,
         started_ms,
         max_capture_bytes: opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES),
@@ -219,10 +245,61 @@ pub(super) fn capture(
         stdout: Capture::default(),
         stderr: Capture::default(),
         exit: None,
-    };
-    let slot = bash.slot();
-    jobs.track_keeper_bash(id, process.pid, slot.clone());
-    collect(host, &slot, cancel).map(|(outcome, _)| outcome)
+    })
+}
+
+impl KeeperBash {
+    pub fn start_nested(
+        root: &Path,
+        cmd: &str,
+        id: JobId,
+        opts: &BashOptions,
+        features: &HarnessFeatures,
+        host: &dyn KeeperProcesses,
+        cancel: &crate::CancelToken,
+    ) -> Result<Self, ToolsError> {
+        if opts.timeout_ms == Some(0) {
+            return Err(ToolsError::InvalidArgument(
+                "timeout_ms must be >= 1".into(),
+            ));
+        }
+        let cwd = resolve_workspace_cwd(root, opts.cwd.as_deref())?;
+        let command = build_shell_command(cmd, &cwd, opts.shell)?;
+        let timeout = opts
+            .timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_BASH_TIMEOUT);
+        start(command, cmd, id, opts, features, host, cancel, timeout)
+    }
+
+    pub fn stop(&self, host: &dyn KeeperProcesses) {
+        if host.stop(self.id.as_str()).is_ok() {
+            let _ = host.forget(self.id.as_str());
+        }
+    }
+
+    pub fn render(
+        self,
+        outcome: ProcessTreeOutcome,
+        jobs: &JobRegistry,
+        store: &Store,
+    ) -> BashResult {
+        let opts = BashOptions {
+            max_capture_bytes: Some(self.max_capture_bytes),
+            compress_override: Some(self.compress),
+            compress_config: Some(self.compress_config),
+            ..Default::default()
+        };
+        super::render_bash(
+            outcome,
+            opts,
+            &HarnessFeatures::default(),
+            jobs,
+            Some(store),
+            self.id,
+            false,
+        )
+    }
 }
 
 fn collect(
@@ -264,21 +341,7 @@ pub(crate) fn collect_adopted(
     store: &Store,
 ) -> Result<BashResult, ToolsError> {
     let (outcome, bash) = collect(host, slot, cancel)?;
-    let opts = BashOptions {
-        max_capture_bytes: Some(bash.max_capture_bytes),
-        compress_override: Some(bash.compress),
-        compress_config: Some(bash.compress_config),
-        ..Default::default()
-    };
-    Ok(super::render_bash(
-        outcome,
-        opts,
-        &HarnessFeatures::default(),
-        jobs,
-        Some(store),
-        bash.id,
-        false,
-    ))
+    Ok(bash.render(outcome, jobs, store))
 }
 
 /// Preserve Windows raw quoting; Command::get_args includes but does not identify raw arguments.

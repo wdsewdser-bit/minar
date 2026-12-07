@@ -2642,3 +2642,25 @@ fn backslash_path_cjk_crlf_and_bom_round_trip() {
         .expect("write via backslash path");
     assert_eq!(fx.read_disk("src/nested/新建.txt"), "第一行\r\n第二行\r\n".as_bytes());
 }
+
+#[test]
+fn hot_run_code_handoff_requires_an_empty_non_squash_batch() {
+    let fx = TestFixture::new();
+    let store = fx.open_store();
+    let mut old = ToolGateway::new(&fx.workspace_root, store.clone(), HarnessFeatures::default());
+    let empty = old.begin_batch(BatchOptions { squash_transaction: false, ..BatchOptions::with_two_tier() }).unwrap();
+    assert_eq!(old.hot_empty_batch(), Some(empty));
+    old.write("src/new.rs", "fn example() {}\n", WriteOptions::default()).unwrap();
+    assert_eq!(old.hot_empty_batch(), None, "even a completed write is pending batch settlement");
+    old.rollback_batch().unwrap();
+    old.begin_batch(BatchOptions { squash_transaction: true, ..BatchOptions::default() }).unwrap();
+    assert_eq!(old.hot_empty_batch(), None, "explicit squash is never reattached");
+    old.rollback_batch().unwrap();
+
+    let mut next = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
+    next.restore_hot_empty_batch(empty, (harness_types::JobId::new("original-job"), harness_types::RunId::new("original-run"))).unwrap();
+    assert_eq!(next.hot_empty_batch(), Some(empty));
+    let report = next.commit_batch().unwrap();
+    assert_eq!(report.batch_id, empty);
+    assert!(!report.squash_allowed);
+}

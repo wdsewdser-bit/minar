@@ -659,54 +659,8 @@ impl RunCodeRunner {
                         if msg["call_id"].as_str() != Some(call_id) {
                             continue;
                         }
-                        let wall_ms = call_start.elapsed().as_millis() as u64;
-                        let ok = msg["ok"].as_bool().unwrap_or(false);
-                        let value = msg.get("value").cloned().unwrap_or(Value::Null);
-                        let error = if ok {
-                            None
-                        } else {
-                            let err_obj = &msg["error"];
-                            Some(RunCodeErrorInfo {
-                                code: err_obj["code"]
-                                    .as_str()
-                                    .unwrap_or("EXEC_ERROR")
-                                    .to_owned(),
-                                message: err_obj["message"]
-                                    .as_str()
-                                    .unwrap_or("run_code failed")
-                                    .to_owned(),
-                                stack: err_obj["stack"].as_str().map(str::to_owned),
-                                detail: err_obj.get("detail").cloned().filter(|v| !v.is_null()),
-                            })
-                        };
-                        let logs = msg["logs"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_owned))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let logs_truncated = msg.get("logs_truncated").and_then(Value::as_bool);
-                        let dropped_log_calls = msg.get("dropped_log_calls").and_then(Value::as_u64);
-                        let dropped_error_calls = msg.get("dropped_error_calls").and_then(Value::as_u64);
-                        let duration_ms = msg["duration_ms"].as_u64().unwrap_or(wall_ms);
-                        let revoked_late_timers = msg["revoked_late_timers"].as_u64().unwrap_or(0);
-
-                        return Ok(RunCodeExecOutcome {
-                            ok,
-                            value,
-                            error,
-                            logs,
-                            logs_truncated,
-                            dropped_log_calls,
-                            dropped_error_calls,
-                            duration_ms,
-                            wall_ms,
-                            revoked_late_timers,
-                            reused_warm_process,
-                            runner_pid,
-                        });
+                        return Ok(decode_exec_result(&msg, call_start.elapsed().as_millis() as u64,
+                            reused_warm_process, runner_pid));
                     }
                     _ => {}
                 },
@@ -953,6 +907,56 @@ fn drain_stderr_lines<R: Read>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) {
             guard.pop_front();
         }
         guard.push_back(line);
+    }
+}
+
+pub fn decode_exec_result(msg: &Value, wall_ms: u64, reused_warm_process: bool, runner_pid: u32) -> RunCodeExecOutcome {
+    let ok = msg["ok"].as_bool().unwrap_or(false);
+    let value = msg.get("value").cloned().unwrap_or(Value::Null);
+    let error = if ok {
+        None
+    } else {
+        let err_obj = &msg["error"];
+        Some(RunCodeErrorInfo {
+            code: err_obj["code"]
+                .as_str()
+                .unwrap_or("EXEC_ERROR")
+                .to_owned(),
+            message: err_obj["message"]
+                .as_str()
+                .unwrap_or("run_code failed")
+                .to_owned(),
+            stack: err_obj["stack"].as_str().map(str::to_owned),
+            detail: err_obj.get("detail").cloned().filter(|v| !v.is_null()),
+        })
+    };
+    let logs = msg["logs"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let logs_truncated = msg.get("logs_truncated").and_then(Value::as_bool);
+    let dropped_log_calls = msg.get("dropped_log_calls").and_then(Value::as_u64);
+    let dropped_error_calls = msg.get("dropped_error_calls").and_then(Value::as_u64);
+    let duration_ms = msg["duration_ms"].as_u64().unwrap_or(wall_ms);
+    let revoked_late_timers = msg["revoked_late_timers"].as_u64().unwrap_or(0);
+
+    RunCodeExecOutcome {
+        ok,
+        value,
+        error,
+        logs,
+        logs_truncated,
+        dropped_log_calls,
+        dropped_error_calls,
+        duration_ms,
+        wall_ms,
+        revoked_late_timers,
+        reused_warm_process,
+        runner_pid,
     }
 }
 

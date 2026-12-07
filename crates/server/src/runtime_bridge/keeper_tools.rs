@@ -19,6 +19,7 @@ pub struct KeeperToolHandoff {
     browser: BrowserHandoff,
     daemons: Vec<(String, DaemonHandoff)>,
     bash: Vec<(String, Vec<KeeperBashHandoff>)>,
+    run_code: Vec<(String, super::keeper_run_code::RunCodeHandoff)>,
 }
 
 impl ProviderRegistry {
@@ -91,6 +92,7 @@ impl RuntimeService {
         let runners = self.hot_sessions();
         let mut daemons = Vec::new();
         let mut bash = Vec::new();
+        let mut run_code = Vec::new();
         // Finish the CDP queue and disconnect the old brain before taking its daemon offsets.
         let browser = keeper.browser.detach_for_hot()?;
         for (sid, _, runner) in runners {
@@ -104,13 +106,15 @@ impl RuntimeService {
             }
             let jobs = runner.jobs.pause_keeper_bash();
             if !jobs.is_empty() {
-                bash.push((sid, jobs));
+                bash.push((sid.clone(), jobs));
             }
+            if let Some(saved) = runner.pause_keeper_run_code() { run_code.push((sid, saved)); }
         }
         Ok(Some(KeeperToolHandoff {
             browser,
             daemons,
             bash,
+            run_code,
         }))
     }
 
@@ -136,6 +140,9 @@ impl RuntimeService {
                 job.prepare(keeper.process.as_ref())
                     .map_err(|e| e.to_string())?;
             }
+        }
+        for (_, program) in &handoff.run_code {
+            program.prepare(keeper.process.as_ref()).map_err(|e| e.to_string())?;
         }
         handoff.browser.prepare(keeper.process.clone())?;
         keeper.browser.prepare_hot(&handoff.browser)
@@ -171,6 +178,9 @@ impl RuntimeService {
                 .map_err(|e| e.to_string())?;
         }
         if adopt_bash {
+            for (sid, program) in handoff.run_code {
+                self.keeper_handoff_runner(&runners, &sid)?.adopt_keeper_run_code(keeper.process.clone(), program)?;
+            }
             for (sid, jobs) in handoff.bash {
                 let runner = self.keeper_handoff_runner(&runners, &sid)?;
                 for job in jobs {

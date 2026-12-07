@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, OnceLock},
+    process::{Child, ChildStdin, Command, Stdio},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -21,6 +21,7 @@ struct ByteTail {
     bytes: VecDeque<u8>,
     start: u64,
     eof: bool,
+    abandoned: bool,
 }
 
 impl ByteTail {
@@ -57,9 +58,9 @@ impl ByteTail {
     }
 }
 
-type Tail = Arc<Mutex<ByteTail>>;
+type Tail = Arc<(Mutex<ByteTail>, Condvar)>;
 
-fn drain(mut pipe: impl Read + Send + 'static) -> Tail {
+fn drain(mut pipe: impl Read + Send + 'static, reliable: bool) -> Tail {
     let tail: Tail = Default::default();
     let writer = tail.clone();
     std::thread::spawn(move || {
@@ -67,12 +68,26 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Tail {
         loop {
             match pipe.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => writer.lock().unwrap().append(&buf[..n]),
+                Ok(n) => {
+                    let mut tail = writer.0.lock().unwrap();
+                    if reliable {
+                        tail = writer
+                            .1
+                            .wait_while(tail, |tail| {
+                                !tail.abandoned && tail.bytes.len() + n > LOG_LIMIT
+                            })
+                            .unwrap();
+                        if tail.abandoned {
+                            return;
+                        }
+                    }
+                    tail.append(&buf[..n]);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => break,
             }
         }
-        writer.lock().unwrap().eof = true;
+        writer.0.lock().unwrap().eof = true;
     });
     tail
 }
@@ -81,6 +96,8 @@ struct Tree {
     child: Child,
     #[cfg(windows)]
     job: harness_tools::JobObject,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    reliable_stdout: bool,
     stdout: Option<Tail>,
     stderr: Option<Tail>,
     endpoint: Option<String>,
@@ -94,6 +111,7 @@ impl Tree {
     fn spawn(
         cmd: &mut Command,
         #[cfg_attr(not(windows), allow(unused_variables))] browser: bool,
+        reliable_stdout: bool,
     ) -> io::Result<Self> {
         #[cfg(windows)]
         let job = harness_tools::JobObject::new()?;
@@ -108,12 +126,15 @@ impl Tree {
             }
             cmd.spawn()?
         };
-        let stdout = child.stdout.take().map(drain);
-        let stderr = child.stderr.take().map(drain);
+        let stdin = child.stdin.take().map(|pipe| Arc::new(Mutex::new(pipe)));
+        let stdout = child.stdout.take().map(|p| drain(p, reliable_stdout));
+        let stderr = child.stderr.take().map(|p| drain(p, false));
         Ok(Self {
             child,
             #[cfg(windows)]
             job,
+            stdin,
+            reliable_stdout,
             stdout,
             stderr,
             endpoint: None,
@@ -178,6 +199,10 @@ impl Tree {
 
 impl Drop for Tree {
     fn drop(&mut self) {
+        if let Some(tail) = self.stdout.as_ref().filter(|_| self.reliable_stdout) {
+            tail.0.lock().unwrap().abandoned = true;
+            tail.1.notify_all();
+        }
         if self.status().is_ok_and(|s| s.running) {
             let _ = self.terminate();
         }
@@ -200,6 +225,10 @@ pub(crate) enum CommandMessage {
         id: String,
         stream: OutputStream,
         offset: u64,
+    },
+    ProcessWrite {
+        id: String,
+        bytes: Vec<u8>,
     },
     ProcessStop {
         id: String,
@@ -227,6 +256,7 @@ impl ProcessBroker {
             ProcessRead { id, stream, offset } => {
                 serde_json::to_value(self.read(&id, stream, offset)?)
             }
+            ProcessWrite { id, bytes } => serde_json::to_value(self.write(&id, &bytes)?),
             ProcessStop { id } => serde_json::to_value(self.stop(&id)?),
             ProcessForget { id } => serde_json::to_value(self.forget(&id)?),
         }?;
@@ -276,12 +306,21 @@ impl KeeperProcesses for ProcessBroker {
         if let Some(cwd) = spec.cwd {
             cmd.current_dir(cwd);
         }
+        let mut duplex = false;
         let (browser_profile, deadline) = match spec.output {
             ProcessOutput::Capture => (None, None),
             ProcessOutput::Job { timeout_ms } => (
                 None,
                 Some(Instant::now() + Duration::from_millis(timeout_ms)),
             ),
+            ProcessOutput::DuplexJob { timeout_ms } => {
+                duplex = true;
+                cmd.stdin(Stdio::piped());
+                (
+                    None,
+                    Some(Instant::now() + Duration::from_millis(timeout_ms)),
+                )
+            }
             ProcessOutput::Browser { profile } => (Some(profile), None),
         };
         let handle = {
@@ -312,6 +351,7 @@ impl KeeperProcesses for ProcessBroker {
             let handle = Arc::new(Mutex::new(Tree::spawn(
                 &mut cmd,
                 browser_profile.is_some(),
+                duplex,
             )?));
             processes.insert(spec.id.clone(), handle.clone());
             handle
@@ -370,11 +410,31 @@ impl KeeperProcesses for ProcessBroker {
         let tail = tail
             .clone()
             .ok_or_else(|| io::Error::other("process has no captured output"))?;
+        let reliable = matches!(stream, OutputStream::Stdout) && tree.reliable_stdout;
         drop(tree);
-        let chunk = tail.lock().unwrap().read(offset);
-        chunk
+        let mut bytes = tail.0.lock().unwrap();
+        let chunk = bytes.read(offset)?;
+        if reliable {
+            // A later request acknowledges only bytes the reader consumed or included in its handoff.
+            let acknowledged = (chunk.start - bytes.start) as usize;
+            bytes.bytes.drain(..acknowledged);
+            bytes.start = chunk.start;
+            tail.1.notify_all();
+        }
+        Ok(chunk)
     }
 
+    fn write(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
+        let tree = self.get(id)?;
+        let stdin = tree
+            .lock()
+            .unwrap()
+            .stdin
+            .clone()
+            .ok_or_else(|| io::Error::other("process has no stdin"))?;
+        let out = stdin.lock().unwrap().write_all(bytes);
+        out
+    }
     fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
         let process = self.get(id)?;
         let mut process = process.lock().unwrap();
@@ -434,6 +494,12 @@ impl KeeperProcesses for ProcessClient {
             id: id.into(),
             stream,
             offset,
+        })
+    }
+    fn write(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
+        self.call(CommandMessage::ProcessWrite {
+            id: id.into(),
+            bytes: bytes.into(),
         })
     }
     fn stop(&self, id: &str) -> io::Result<ProcessStatus> {

@@ -75,6 +75,7 @@ use provider_backend::message_text;
 mod prefetch_model;
 mod provider_registry;
 mod keeper_tools;
+mod keeper_run_code;
 pub use keeper_tools::KeeperToolHandoff;
 #[cfg(test)]
 use prefetch_model::build_prefetch_agent_brief;
@@ -347,6 +348,7 @@ pub struct SessionToolRunner {
     browser: harness_tools::browser::BrowserSession,
     jobs: harness_tools::JobRegistry,
     execution_slot: Arc<tokio::sync::Mutex<()>>,
+    keeper_run_code: keeper_run_code::RunCodeSlot,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,
     is_subagent: bool,

@@ -150,6 +150,16 @@ fn turn_records(store: &Store, sid: &str) -> Vec<(String, Option<String>, String
         .unwrap()
 }
 
+fn process_running(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if stat.rsplit_once(") ").is_some_and(|(_, tail)| tail.starts_with("Z ")) {
+            return false; // orphan has exited; container PID 1 has not reaped it yet
+        }
+    }
+    harness_tools::is_process_alive(pid)
+}
+
 async fn fixture_report(report: &Path, expected_requests: u64, gate: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(50), async {
         loop {
@@ -242,6 +252,18 @@ async fn hot_deploy_keeper_bash_keeps_process_and_notifies_owner_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_keeper_run_code_reattaches_an_active_inner_bash() {
+    run_hot_deploy(FixtureMode::KeeperRunCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_keeper_run_code_cancels_original_inner_bash_tree() {
+    run_hot_deploy(FixtureMode::CancelKeeperRunCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
 async fn hot_deploy_foreground_dispatch_preserves_private_child_and_parent_reply() {
     run_hot_deploy(FixtureMode::Child).await;
 }
@@ -280,6 +302,8 @@ enum FixtureMode {
     Approval,
     KeeperWait,
     KeeperBash,
+    KeeperRunCode,
+    CancelKeeperRunCode,
     Child,
     BackgroundChild,
 }
@@ -290,7 +314,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let with_child = matches!(mode, FixtureMode::Child | FixtureMode::BackgroundChild);
     let background = mode == FixtureMode::BackgroundChild;
     let with_keeper_wait = mode == FixtureMode::KeeperWait;
-    let with_keeper_bash = mode == FixtureMode::KeeperBash;
+    let cancel_run_code = mode == FixtureMode::CancelKeeperRunCode;
+    let with_keeper_run_code = mode == FixtureMode::KeeperRunCode || cancel_run_code;
+    let with_keeper_bash = mode == FixtureMode::KeeperBash || with_keeper_run_code;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -334,6 +360,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     if with_keeper_bash {
         fs::write(work.join("synthetic-hot-bash.cjs"), include_str!("fixtures/hot-bash.cjs")).unwrap();
+        if cancel_run_code { fs::write(work.join("track-hot-child"), "").unwrap(); }
     }
     let mut upstream_cmd = Command::new("node");
     upstream_cmd
@@ -357,7 +384,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
         upstream_cmd.arg("--keeper-wait");
     }
     if with_keeper_bash {
-        upstream_cmd.arg("--keeper-bash");
+        upstream_cmd.arg(if cancel_run_code { "--cancel-keeper-runcode" }
+            else if with_keeper_run_code { "--keeper-runcode" } else { "--keeper-bash" });
     }
     let mut upstream = ChildGuard(upstream_cmd.stdout(Stdio::piped()).spawn().unwrap());
     let mut origin = String::new();
@@ -668,6 +696,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
 
     let mut bash_pid = None;
+    let mut shell_child = None;
     if with_keeper_bash {
         let started = fixture_report(&report, 2, "bash_started").await;
         assert!(started["bash_job_id"].is_string());
@@ -684,9 +713,28 @@ async fn run_hot_deploy(mode: FixtureMode) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }).await.expect("bash did not start before the original turn ended"));
+        if cancel_run_code {
+            shell_child = Some(tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(pid) = fs::read_to_string(work.join("hot-bash-child-pid.txt")) {
+                        if let Ok(pid) = pid.parse::<u32>() { break pid; }
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("shell descendant did not start"));
+        }
         external_hot(&new, &endpoint).await;
         assert_eq!(keeper_status(&endpoint)["brain_commit"], NEW);
-        fs::write(work.join("finish-hot-bash"), "").unwrap();
+        if cancel_run_code {
+            assert!(process_running(bash_pid.unwrap()));
+            assert!(process_running(shell_child.unwrap()));
+            ws = connect(port, &http, cookie, "hot-deploy-cancel-new").await;
+            rpc(&mut ws, "cancel-turn", "turn.send", json!({"session_id":sid,
+                "content":[{"type":"text","text":"Cancel the detached run_code job."}],"delivery":"queue",
+                "skip_prefetch":true,"command":cmd("cancel-run-code")})).await;
+        } else {
+            fs::write(work.join("finish-hot-bash"), "").unwrap();
+        }
     }
 
     if with_child {
@@ -707,6 +755,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
 
     let request_count = if with_approval {
         2
+    } else if cancel_run_code {
+        5
     } else if with_processes {
         7
     } else {
@@ -763,6 +813,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
             "approved after GO"
         );
         Some(json!(["mcp__harness__write", null]))
+    } else if cancel_run_code {
+        Some(json!(["mcp__harness__run_code", null, "mcp__harness__job", null, null]))
+    } else if with_keeper_run_code {
+        Some(json!(["mcp__harness__run_code", null, null]))
     } else if with_keeper_bash {
         Some(json!(["mcp__harness__bash", null, null]))
     } else if with_keeper_wait {
@@ -832,6 +886,11 @@ async fn run_hot_deploy(mode: FixtureMode) {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    if let Some(child) = shell_child {
+        // Check before killing the keeper, so its own teardown cannot mask a leaked tree.
+        assert!(!process_running(bash_pid.unwrap()), "original shell process survived job(cancel)");
+        assert!(!process_running(child), "shell descendant survived job(cancel)");
+    }
     drop(ws);
     drop(keeper);
     let store = Store::open(StoreConfig::new(data)).unwrap();
@@ -896,12 +955,23 @@ async fn run_hot_deploy(mode: FixtureMode) {
                 (format!("notif-job-{id}"), sid), |r| r.get(0))?;
             assert_eq!(receipt_count, 1);
             Ok(db.query_row("SELECT json_extract(result_json,'$.output_refs[0].blake3')
-                FROM job WHERE id=?1 AND session_id=?2 AND state='succeeded'", (id, sid), |r| r.get(0))?)
+                FROM job WHERE id=?1 AND session_id=?2 AND state=?3",
+                (id, sid, if cancel_run_code {"cancelled"} else {"succeeded"}), |r| r.get(0))?)
         }).unwrap();
         let result: Value = serde_json::from_slice(&store.get_blob(&result_ref).unwrap().unwrap()).unwrap();
-        assert_eq!(result["job_id"], id);
-        assert_eq!(result["stdout"], format!("before:{pid}\nafter:{pid}\n"));
-        assert_eq!(result["stderr"], "before-err\nafter-err\n");
+        if !cancel_run_code {
+            let output = if with_keeper_run_code {
+                assert_eq!(result["ok"], true);
+                assert_eq!(result["value"]["code"], 0);
+                assert!(result["value"]["witness"].as_str().unwrap().contains("after-go fixture"));
+                &result["value"]
+            } else {
+                assert_eq!(result["job_id"], id);
+                &result
+            };
+            assert_eq!(output["stdout"], format!("before:{pid}\nafter:{pid}\n"));
+            assert_eq!(output["stderr"], "before-err\nafter-err\n");
+        }
         assert_eq!(fs::read_to_string(work.join("hot-bash-pid.txt")).unwrap(), format!("{pid}\n"));
     }
     let started: Vec<_> = events
@@ -912,7 +982,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         .iter()
         .filter(|(kind, _, _)| kind == "run.finished")
         .collect();
-    let expected_runs = if background || with_keeper_bash { 2 } else { 1 }; // dispatch turn + exactly one owner notification
+    let expected_runs = if cancel_run_code { 3 } else if background || with_keeper_bash { 2 } else { 1 }; // dispatch turn + exactly one owner notification
     assert_eq!(started.len(), expected_runs, "{events:?}");
     assert_eq!(finished.len(), expected_runs, "{events:?}");
     for (begin, end) in started.iter().zip(&finished) { assert_eq!(begin.1, end.1); }

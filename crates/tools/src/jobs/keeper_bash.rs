@@ -17,6 +17,60 @@ impl KeeperBashHandoff {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeeperRunCodeJob {
+    pub record: JobRecord,
+    pub origin_run: String,
+    pub call_id: CallId,
+    pub cancelled: bool,
+}
+
+impl JobRegistry {
+    pub fn keeper_for_run_code(&self, id: &JobId) -> Option<Arc<dyn KeeperProcesses>> {
+        let host = self.keeper_processes.get()?;
+        self.jobs
+            .lock()
+            .unwrap()
+            .get(id.as_str())
+            .filter(|e| e.record.kind == JobKind::RunCode && e.explicit_background)?;
+        Some(host.clone())
+    }
+
+    pub fn keeper_run_code_identity(&self, id: &JobId) -> Option<KeeperRunCodeJob> {
+        let jobs = self.jobs.lock().unwrap();
+        let e = jobs.get(id.as_str())?;
+        Some(KeeperRunCodeJob {
+            record: e.record.clone(),
+            origin_run: e.origin_run.clone()?,
+            call_id: e.call_id.clone()?,
+            cancelled: e.cancel.is_cancelled(),
+        })
+    }
+
+    pub fn restore_keeper_run_code(&self, saved: &KeeperRunCodeJob) -> CancelToken {
+        let cancel = CancelToken::new();
+        if saved.cancelled {
+            cancel.cancel();
+        }
+        self.jobs.lock().unwrap().insert(
+            saved.record.job_id.to_string(),
+            JobEntry {
+                record: saved.record.clone(),
+                cancel: cancel.clone(),
+                background: true,
+                explicit_background: true,
+                result: None,
+                result_ref: None,
+                origin_run: Some(saved.origin_run.clone()),
+                call_id: Some(saved.call_id.clone()),
+                settled: false,
+                keeper_bash: None,
+            },
+        );
+        cancel
+    }
+}
+
 pub struct AdoptedBash {
     pub id: JobId,
     pub call_id: Option<CallId>,
@@ -69,8 +123,11 @@ impl JobRegistry {
         entry.keeper_bash = Some(slot);
     }
 
-    pub fn has_hot_job_blocker(&self) -> bool {
+    pub fn has_hot_job_blocker_except(&self, handoff: Option<&JobId>) -> bool {
         self.jobs.lock().unwrap().values().any(|e| {
+            if handoff == Some(&e.record.job_id) {
+                return false;
+            }
             // Keep the old gate for brain-owned kinds. A keeper Bash that
             // just reached EOF still owns its final durable write until settled.
             match &e.keeper_bash {
