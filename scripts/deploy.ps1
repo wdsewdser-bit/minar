@@ -536,7 +536,8 @@ function InspectManaged($State, $KeeperProcess) {
     # An older keeper may verify the listener without reporting hot history.
     # If it disagrees with state and supplies no predecessor, don't guess rollback.
     return [pscustomobject]@{id=$keeper.id; ticks=$keeper.ticks; descriptor=$current; previous=$previous;
-        keeper=$keeper; brain_id=$status.brain_pid; brain_ticks=$brainTicks}
+        keeper=$keeper; brain_id=$status.brain_pid; brain_ticks=$brainTicks;
+        keeper_writes_deploy_state=($status.PSObject.Properties['keeper_writes_deploy_state'] -and $status.keeper_writes_deploy_state)}
 }
 function HasKeeperProtocol($Desc) {
     $manifest = Join-Path $Desc.release 'deploy-release.json'
@@ -544,8 +545,9 @@ function HasKeeperProtocol($Desc) {
     $meta = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
     return ($meta.commit -eq $Desc.commit -and $meta.PSObject.Properties['hot_protocol'] -and $meta.hot_protocol -gt 0)
 }
-function KeeperLaunchDescriptor($Desc, [string]$Endpoint) {
+function KeeperLaunchDescriptor($Desc, [string]$Endpoint, [string]$DeployStatePath = '') {
     $args = $Desc.arguments -replace '^serve\s+', '' -replace '(?:^|\s)--web-dist\s+(?:"[^"]*"|\S+)', ''
+    if ($DeployStatePath) { $args += " --deploy-state $(QuoteArg $DeployStatePath)" }
     return [pscustomobject]@{exe=$Desc.exe; working_dir=$Desc.working_dir;
         arguments="keeper run $(QuoteArg $Endpoint) --brain $(QuoteArg $Desc.release) -- $args"}
 }
@@ -557,7 +559,13 @@ function StartRelease($Desc, [switch]$AsManaged) {
     if (Test-HarnessPortInUse $Port) { throw "Port $Port became occupied; refusing to start" }
     if (!$DryRun) { Wait-HarnessPortBindable $Port }
     $logBase = Join-Path $HarnessHome "logs/$Port-$($Desc.commit.Substring(0,[Math]::Min(12,$Desc.commit.Length)))-$RunId-$([Guid]::NewGuid().ToString('N').Substring(0,6))"
-    $launch = if ($AsManaged) { KeeperLaunchDescriptor $Desc (KeeperEndpoint) } else { $Desc }
+    $launch = if ($AsManaged) {
+        # Older rollback releases can still start managed without the new flag.
+        $helpText = & $Desc.exe keeper --help
+        if ($LASTEXITCODE -ne 0) { throw 'Could not read keeper launch options' }
+        $deployStatePath = if (($helpText -join "`n") -match '--deploy-state <file>') { $StatePath } else { '' }
+        KeeperLaunchDescriptor $Desc (KeeperEndpoint) $deployStatePath
+    } else { $Desc }
     $running = Start-HarnessInstance $launch $logBase
     if ($AsManaged) {
         $keeper = [pscustomobject]@{id=$running.id; ticks=$running.ticks; exe=$launch.exe; endpoint=(KeeperEndpoint)}
@@ -601,6 +609,14 @@ function PlanColdSlots($Owner, $State, $Target, [bool]$WasManaged, [bool]$AsMana
 function SaveDeployment($Current, $Previous, $Running) {
     JsonWrite $StatePath ([ordered]@{current=$Current; previous=$Previous; process_id=$Running.id;
         keeper=(RunningKeeper $Running); changed_at=[DateTime]::UtcNow.ToString('o')})
+}
+function AssertHotDeploymentState($Current, $Previous, $Running) {
+    $recorded = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+    if ($recorded.current.commit -ne $Current.commit -or $recorded.current.release -ine $Current.release -or
+        $recorded.previous.commit -ne $Previous.commit -or $recorded.previous.release -ine $Previous.release -or
+        $recorded.process_id -ne $Running.id -or $recorded.keeper.id -ne $Running.keeper.id) {
+        throw 'Hot deploy switched but keeper deploy state does not match the serving release; no cold fallback'
+    }
 }
 function WaitHotResult($Keeper, $Id) {
     # Keeper's prepare/drain/ready/refusal budgets run independently of this command.
@@ -730,6 +746,9 @@ try {
     $managedOwner = RunningKeeper $owner
     if ($Hot) {
         if (!$managedOwner -or !$owner.brain_id) { throw '-Hot requires a running keeper created by deploy.ps1 -Managed; no cold fallback' }
+        if (!$owner.keeper_writes_deploy_state) {
+            throw '-Hot requires a keeper that writes deploy state; cold-start this release once with -Managed. No cold fallback.'
+        }
         if (!(HasKeeperProtocol $Target)) { throw 'Staged release is not hot-capable; no cold fallback' }
         if ($owner.descriptor.commit -eq $Hash -and $owner.descriptor.exe -ieq $Target.exe) { throw 'Already current; refusing a redundant hot deploy' }
         $queued = InvokeKeeper $managedOwner.exe @('deploy','--hot',$Target.release,'--keeper-ipc',$managedOwner.endpoint)
@@ -750,9 +769,9 @@ try {
             throw 'Hot verdict was switched, but the requested release is no longer serving; no cold fallback'
         }
         $running = [pscustomobject]@{id=$verified.brain_id; ticks=$verified.brain_ticks; keeper=$managedOwner; stdout=$null; stderr=$null}
+        AssertHotDeploymentState $verified.descriptor $owner.descriptor $running
         Smoke $running
         InstallCli $verified.descriptor
-        SaveDeployment $verified.descriptor $owner.descriptor $running
         WriteHistory 'hot-switched'
         exit 0
     }

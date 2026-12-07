@@ -1,5 +1,7 @@
 //! Only the explicit managed keeper launcher may replace a serving brain.
 //! The keeper supervises OS processes; it never opens SQLite or decodes an actor manifest.
+mod deploy_state;
+
 use crate::{
     hot_bridge::{BridgeBroker, GateDecision},
     hot_switch::{self, Brain, DeployStatus, Participants, StatusBook},
@@ -24,6 +26,7 @@ type Phase<T = ()> = Result<T, String>;
 pub(crate) struct Launch {
     endpoint: String,
     args: Vec<String>,
+    deploy_state: Option<PathBuf>,
 }
 
 impl Launch {
@@ -31,12 +34,17 @@ impl Launch {
         // Relative data/config paths must not suddenly resolve inside the new release.
         let mut iter = args.iter();
         let mut out = Vec::new();
+        let mut deploy_state = None;
         while let Some(flag) = iter.next() {
             match flag.as_str() {
                 "--save-lan" | "--web-dist" | "--keeper-ipc" => {
                     return Err(format!("{flag} is not a managed-serve option"))
                 }
                 "--no-open" => (),
+                "--deploy-state" => {
+                    let v = iter.next().ok_or("missing value for --deploy-state")?;
+                    deploy_state = Some(std::path::absolute(v).map_err(|e| e.to_string())?);
+                }
                 "--lan" => out.push(flag.clone()),
                 "--port" | "--config" | "--data-dir" | "--auth-dir" | "--host" | "--origin"
                 | "--lan-address" => {
@@ -68,6 +76,7 @@ impl Launch {
         Ok(Self {
             endpoint,
             args: out,
+            deploy_state,
         })
     }
 }
@@ -224,6 +233,7 @@ impl Manager {
             "keeper_pid":std::process::id(),
             "live_deploy_enabled":true,
             "deployment_in_progress":switching,
+            "keeper_writes_deploy_state":self.launch.deploy_state.is_some(),
             "brain_pid":serving.pid,
             "brain_commit":serving.pid.map(|_| &serving.current.commit),
             "brain_release":serving.pid.map(|_| &serving.current.release),
@@ -242,6 +252,12 @@ impl Manager {
             .map_err(|_| "another hot deploy is in progress".to_string())?;
         let old = slot.as_mut().ok_or("no serving brain")?;
         let destination = std::fs::canonicalize(release).map_err(|e| e.to_string())?;
+        // The cold launcher owns the first state write. Do not race it before
+        // it has published this keeper's identity.
+        let deploy_state = self.launch.deploy_state.as_deref()
+            .map(|path| deploy_state::DeployState::load(path, &self.launch.endpoint))
+            .transpose()
+            .map_err(|e| format!("cannot read managed deploy state: {e}"))?;
         let id = self.book.queue();
         if let Some(session) = &deployer {
             if let Err(reason) = old
@@ -266,6 +282,7 @@ impl Manager {
                 deployer,
                 previous_release: old.release.clone(),
                 old_commit: old.commit.clone(),
+                deploy_state,
                 active: Some(old),
                 candidate: None,
                 replacement: None,
@@ -305,6 +322,7 @@ struct Deployment {
     deployer: Option<String>,
     previous_release: PathBuf,
     old_commit: String,
+    deploy_state: Option<deploy_state::DeployState>,
     destination: PathBuf,
     active: Option<Peer>,
     candidate: Option<Peer>,
@@ -437,6 +455,21 @@ impl Participants for Deployment {
         };
         peer.request(json!({"op":"resume_native","deploy_id":id,
             "deployer":self.deployer,"line":line})).await?;
+        if reason.is_none() {
+            if let Some(state) = self.deploy_state.take() {
+                let current = ReleaseIdentity::from(&*peer);
+                let previous = ReleaseIdentity {
+                    commit: self.old_commit.clone(),
+                    release: harness_process::path_for_node(&self.previous_release).into_owned(),
+                };
+                let pid = peer.process.id().ok_or("serving brain exited")?;
+                if let Err(error) = state.save(&current, &previous, pid) {
+                    // GO is irreversible. Keep the serving brain; the external
+                    // command verifies the state separately and will report this.
+                    eprintln!("Hot deployment {id} switched but deploy state could not be saved: {error}");
+                }
+            }
+        }
         Ok(())
     }
     async fn reap(&mut self, target: Brain) -> Phase {

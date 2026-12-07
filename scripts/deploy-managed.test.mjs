@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -36,7 +36,9 @@ test('managed launch passes flags rather than a nested serve command, with stabl
   const result = shell(`
     $a=NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'release one')
     $endpoint=KeeperEndpoint
-    $launch=KeeperLaunchDescriptor $a $endpoint
+    $launch=KeeperLaunchDescriptor $a $endpoint (Join-Path $HarnessHome 'deploy-state-18899.json')
+    if (!$launch.arguments.Contains("--deploy-state " + (QuoteArg (Join-Path $HarnessHome 'deploy-state-18899.json')))) {throw $launch.arguments}
+    if ((KeeperLaunchDescriptor $a $endpoint).arguments -match '--deploy-state') {throw 'legacy keeper received new flag'}
     if ($launch.arguments -notmatch ' -- --port 18899 --data-dir ' -or
         $launch.arguments -match '--web-dist| -- serve' -or
         $launch.arguments -notmatch '--auth-dir "[^"]+profile with spaces"') {throw $launch.arguments}
@@ -146,6 +148,30 @@ test('exact external-hot verdict follows the queued id; no fallback on refusal o
     Write-Output 'VERDICT_OK'
   `, ['WaitHotResult']);
   assert.match(result,/VERDICT_OK/);
+});
+
+test('hot verification reads the keeper state and rejects a stale PID without rewriting it', () => {
+  const file = path.join(root,'state-verification.json');
+  const make = pid => JSON.stringify({
+    current:{commit:'new',release:'release-new'},previous:{commit:'old',release:'release-old'},
+    process_id:pid,keeper:{id:1}
+  });
+  writeFileSync(file, make(2));
+  const result = shell(`
+    $StatePath=${q(file)}
+    $current=@{commit='new';release='release-new'}; $previous=@{commit='old';release='release-old'}
+    $brain=@{id=2;keeper=@{id=1}}
+    AssertHotDeploymentState $current $previous $brain
+    $brain.id=3
+    try { AssertHotDeploymentState $current $previous $brain; throw 'accepted stale state' }
+    catch { if ($_.Exception.Message -notlike '*keeper deploy state does not match*') {throw} }
+    Write-Output 'STATE_OK'
+  `, ['AssertHotDeploymentState']);
+  assert.match(result,/STATE_OK/);
+  const hot = readFileSync(deploy,'utf8').split('    $owner = InspectCurrent $state')[1].split('    $CliStartLease =')[0];
+  assert.match(hot,/AssertHotDeploymentState/);
+  assert.doesNotMatch(hot,/SaveDeployment/);
+  assert.equal(readFileSync(file,'utf8'),make(2));
 });
 
 test('SkipCliInstall leaves a spare rehearsal without CLI files or user PATH writes', () => {

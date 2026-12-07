@@ -19,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-const HELP: &str = "harness keeper run <local-ipc> [--brain <staged-release> -- <serve flags>]\nharness keeper status <local-ipc> [deploy-id]\nharness keeper preflight <release-dir> <data-dir> <config-file>";
+const HELP: &str = "harness keeper run <local-ipc> [--brain <staged-release> -- <serve flags>]\nharness keeper status <local-ipc> [deploy-id]\nharness keeper preflight <release-dir> <data-dir> <config-file>\nManaged keeper-only serve flag: --deploy-state <file>";
 
 pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     if args.len() >= 5 && args[0] == "run" && args[2] == "--brain" && args[4] == "--" {

@@ -99,7 +99,7 @@ fn stage(root: &Path, label: &str, commit: &str, node: &Path) -> PathBuf {
     dir
 }
 
-async fn exercise(scenario: &str) -> (DeployStatus, Vec<String>, Vec<String>) {
+async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<String>, Vec<String>) {
     let tmp = tempfile::tempdir().unwrap();
     let result = HostCommand::new("node")
         .args(["-p", "process.execPath"])
@@ -111,12 +111,26 @@ async fn exercise(scenario: &str) -> (DeployStatus, Vec<String>, Vec<String>) {
     let new = stage(tmp.path(), "new", &"b".repeat(40), &node);
     fs::write(tmp.path().join("scenario"), scenario).unwrap();
     let book = Arc::new(StatusBook::default());
-    let launch = Launch::new("unused-fixture-ipc", &[]).unwrap();
+    let endpoint = "/unused-fixture-ipc";
+    let state_path = tmp.path().join("deploy-state-18899.json");
+    let cold = json!({
+        "current": {
+            "commit": "a".repeat(40), "release": old,
+            "arguments": format!(r#"serve --port 18899 --data-dir "data with space" --web-dist "{}" --no-open --lan-address "none""#, old.join("web/dist").display())
+        },
+        "previous": null, "changed_at":"fixture", "process_id": 42,
+        "keeper": {"id":std::process::id(), "endpoint":endpoint, "ticks":1}
+    });
+    let read_state = || serde_json::from_slice::<serde_json::Value>(&fs::read(&state_path).unwrap()).unwrap();
+    fs::write(&state_path, cold.to_string()).unwrap();
+    let launch = Launch::new(endpoint, &["--deploy-state".into(), state_path.display().to_string()]).unwrap();
     let manager = Manager::start(launch, &old, book.clone(), BridgeBroker::default())
         .await
         .unwrap();
+    assert_eq!(read_state(), cold, "cold boot is not a keeper state write");
+    assert_eq!(manager.status()["keeper_writes_deploy_state"], true);
     let queued = manager
-        .queue(&new, Some("synthetic-deployer".into()))
+        .queue(&new, deployer.map(str::to_owned))
         .await
         .unwrap();
     assert_eq!(queued["status"], "queued");
@@ -125,6 +139,24 @@ async fn exercise(scenario: &str) -> (DeployStatus, Vec<String>, Vec<String>) {
         .await
         .expect("managed deployment did not settle");
     let terminal = book.status(id).unwrap();
+    let saved = read_state();
+    if terminal == DeployStatus::Switched {
+        let status = manager.status();
+        assert_eq!(saved["current"]["commit"], status["brain_commit"]);
+        assert_eq!(saved["current"]["release"], status["brain_release"]);
+        assert_eq!(saved["current"]["working_dir"], status["brain_release"]);
+        let release = Path::new(saved["current"]["release"].as_str().unwrap());
+        assert_eq!(Path::new(saved["current"]["exe"].as_str().unwrap()),
+            release.join(if cfg!(windows) { "harness.exe" } else { "harness" }));
+        assert_eq!(saved["current"]["arguments"], format!(r#"serve --port 18899 --data-dir "data with space" --web-dist "{}" --no-open --lan-address "none""#, release.join("web").join("dist").display()));
+        assert_eq!(saved["previous"]["commit"], status["previous_brain_commit"]);
+        assert_eq!(saved["previous"]["release"], status["previous_brain_release"]);
+        assert_eq!(saved["process_id"], status["brain_pid"]);
+        assert_eq!(saved["keeper"], cold["keeper"]);
+        assert_ne!(saved["changed_at"], cold["changed_at"]);
+    } else {
+        assert_eq!(saved, cold, "an unsuccessful switch must not replace the recorded release");
+    }
     let phases = fs::read_to_string(tmp.path().join("audit")).unwrap();
     let phases: Vec<_> = phases.lines().map(str::to_owned).collect();
     // Reap the remaining successfully serving fixture as the keeper would on shutdown.
@@ -146,7 +178,7 @@ console.log(JSON.stringify(db.prepare('SELECT value FROM proof ORDER BY rowid').
 
 #[tokio::test]
 async fn hot_managed_pre_go_fault_reaps_candidate_before_old_writer_reattaches_once() {
-    let (status, phases, writes) = exercise("pre_go").await;
+    let (status, phases, writes) = exercise("pre_go", Some("synthetic-deployer")).await;
     assert!(
         matches!(status,DeployStatus::NotSwitched{ref reason} if reason.contains("synthetic attach refusal")),
         "{status:?}: {phases:?}"
@@ -171,7 +203,7 @@ async fn hot_managed_pre_go_fault_reaps_candidate_before_old_writer_reattaches_o
 
 #[tokio::test]
 async fn hot_managed_post_go_exit_never_replays_old_manifest() {
-    let (status, phases, writes) = exercise("post_go").await;
+    let (status, phases, writes) = exercise("post_go", Some("synthetic-deployer")).await;
     assert!(
         matches!(status, DeployStatus::RecoveryFailed { .. }),
         "{status:?}: {phases:?}"
@@ -194,7 +226,7 @@ async fn hot_managed_post_go_exit_never_replays_old_manifest() {
 
 #[tokio::test]
 async fn hot_managed_fence_refusal_unparks_armed_original_writer_once() {
-    let (status, phases, writes) = exercise("fence_refused").await;
+    let (status, phases, writes) = exercise("fence_refused", Some("synthetic-deployer")).await;
     assert!(
         matches!(status,DeployStatus::NotSwitched{ref reason} if reason.contains("native turn")),
         "{status:?}: {phases:?}"
@@ -210,4 +242,13 @@ async fn hot_managed_fence_refusal_unparks_armed_original_writer_once() {
         ]
     );
     assert!(writes.is_empty());
+}
+
+#[tokio::test]
+async fn hot_managed_keeper_records_both_model_and_external_switches() {
+    for deployer in [None, Some("synthetic-deployer")] {
+        let (status, _, writes) = exercise("success", deployer).await;
+        assert_eq!(status, DeployStatus::Switched);
+        assert_eq!(writes, ["new"]);
+    }
 }
