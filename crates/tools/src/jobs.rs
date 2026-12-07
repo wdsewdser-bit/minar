@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 
 use crate::files::compute_blake3;
 
+mod keeper_bash;
+pub use keeper_bash::{AdoptedBash, KeeperBashHandoff};
+
 static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Bounded recent output shared by a running command and its promotion response.
@@ -309,6 +312,7 @@ struct JobEntry {
     origin_run: Option<String>,
     call_id: Option<CallId>,
     settled: bool,
+    keeper_bash: Option<crate::exec::keeper::BashSlot>,
 }
 
 /// In the hot manifest only: the launch is immutable (the user-facing daemon name is not).
@@ -346,6 +350,7 @@ pub struct JobRegistry {
     updates: tokio::sync::watch::Sender<()>,
     keeper_daemons: Arc<std::sync::OnceLock<crate::daemon::KeeperDaemonJobs>>,
     keeper_waits: JobWaits,
+    keeper_processes: Arc<std::sync::OnceLock<Arc<dyn harness_process::keeper::KeeperProcesses>>>,
 }
 
 impl Default for JobRegistry {
@@ -366,6 +371,7 @@ impl JobRegistry {
             updates: tokio::sync::watch::channel(()).0,
             keeper_daemons: Default::default(),
             keeper_waits: Default::default(),
+            keeper_processes: Default::default(),
         }
     }
 
@@ -481,6 +487,7 @@ impl JobRegistry {
                     origin_run: origin_run.map(str::to_owned),
                     call_id: call_id.cloned(),
                     settled: false,
+                    keeper_bash: None,
                 },
             );
         }

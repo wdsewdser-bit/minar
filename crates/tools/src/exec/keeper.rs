@@ -1,0 +1,415 @@
+//! Bash state stays with the brain; the keeper owns the process tree and byte tails.
+use super::*;
+use crate::windows_process::{decode_raw_output, ProcessTreeOutcome};
+use harness_process::keeper::{KeeperProcesses, OutputStream, ProcessOutput, SpawnProcess};
+use std::io;
+use std::sync::{Arc, Mutex};
+
+pub(crate) type BashSlot = Arc<Mutex<Slot>>;
+
+pub(crate) struct Slot {
+    bash: Option<KeeperBash>,
+    paused: bool,
+}
+
+impl Slot {
+    pub(crate) fn active(&self) -> bool {
+        self.bash.is_some()
+    }
+
+    pub(crate) fn pause(&mut self) -> Option<KeeperBash> {
+        let bash = self.bash.as_ref()?.clone();
+        self.paused = true;
+        Some(bash)
+    }
+
+    pub(crate) fn resume(&mut self) {
+        self.paused = false;
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeeperBash {
+    id: JobId,
+    pid: u32,
+    started_ms: i64,
+    max_capture_bytes: usize,
+    cleanup_ms: u64,
+    compress: bool,
+    compress_config: BashCompressConfig,
+    stdout: Capture,
+    stderr: Capture,
+    // Once the root exits, stop descendants and drain both pipes before publishing completion.
+    exit: Option<Exit>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Exit {
+    code: Option<i32>,
+    status: ExecStatus,
+    at_ms: i64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Capture {
+    offset: u64,
+    #[serde(with = "bytes")]
+    data: Vec<u8>,
+    eof: bool,
+    truncated: bool,
+}
+
+mod bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(data))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        STANDARD
+            .decode(String::deserialize(d)?)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl KeeperBash {
+    pub fn prepare(&self, host: &dyn KeeperProcesses) -> io::Result<()> {
+        if host.status(self.id.as_str())?.pid != self.pid {
+            return Err(io::Error::other("keeper bash PID differs from handoff"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn slot(self) -> BashSlot {
+        Arc::new(Mutex::new(Slot {
+            bash: Some(self),
+            paused: false,
+        }))
+    }
+
+    fn poll(
+        &mut self,
+        host: &dyn KeeperProcesses,
+        cancel: &crate::CancelToken,
+    ) -> io::Result<(bool, Option<ProcessTreeOutcome>)> {
+        let id = self.id.as_str();
+        if self.exit.is_none() {
+            let process = host.status(id)?;
+            if !process.running || cancel.is_cancelled() {
+                let stopped = host.stop(id)?;
+                self.exit = Some(Exit {
+                    code: stopped.exit_code,
+                    status: if stopped.timed_out {
+                        ExecStatus::TimedOut
+                    } else if process.running {
+                        ExecStatus::Cancelled
+                    } else if stopped.exit_code == Some(0) {
+                        ExecStatus::Succeeded
+                    } else {
+                        ExecStatus::Failed
+                    },
+                    at_ms: crate::jobs::now_unix_ms(),
+                });
+            }
+        }
+
+        let mut progress = false;
+        for (stream, capture) in [
+            (OutputStream::Stdout, &mut self.stdout),
+            (OutputStream::Stderr, &mut self.stderr),
+        ] {
+            if capture.eof {
+                continue;
+            }
+            let chunk = host.read(id, stream, capture.offset)?;
+            let len = chunk
+                .data
+                .len()
+                .min(self.max_capture_bytes.saturating_sub(capture.data.len()));
+            capture.truncated |= chunk.start > capture.offset || len < chunk.data.len();
+            capture.data.extend_from_slice(&chunk.data[..len]);
+            if let Some(tail) = &cancel.job_output {
+                tail.push(&chunk.data);
+            }
+            capture.offset = chunk.end;
+            capture.eof = chunk.eof;
+            progress |= !chunk.data.is_empty();
+        }
+
+        let Some(exit) = self.exit else {
+            return Ok((progress, None));
+        };
+        let drained = self.stdout.eof && self.stderr.eof;
+        let now = crate::jobs::now_unix_ms();
+        if !drained && (progress || now.saturating_sub(exit.at_ms) < self.cleanup_ms as i64) {
+            return Ok((progress, None));
+        }
+        host.forget(id)?;
+        Ok((
+            false,
+            Some(ProcessTreeOutcome {
+                status: match exit.status {
+                    ExecStatus::Succeeded | ExecStatus::Failed => ProcessTreeStatus::Completed,
+                    ExecStatus::Cancelled => ProcessTreeStatus::Cancelled,
+                    ExecStatus::TimedOut => ProcessTreeStatus::TimedOut,
+                },
+                exit_code: match exit.status {
+                    ExecStatus::Succeeded | ExecStatus::Failed => exit.code,
+                    ExecStatus::Cancelled | ExecStatus::TimedOut => None,
+                },
+                exit_status: None,
+                stdout: decode_raw_output(&self.stdout.data),
+                stderr: decode_raw_output(&self.stderr.data),
+                stdout_truncated: self.stdout.truncated,
+                stderr_truncated: self.stderr.truncated,
+                cleanup_incomplete: !drained,
+                warnings: if drained {
+                    vec![]
+                } else {
+                    vec!["keeper output drain did not finish before cleanup deadline".into()]
+                },
+                duration_ms: now.saturating_sub(self.started_ms).max(0) as u64,
+                root_pid: self.pid,
+            }),
+        ))
+    }
+}
+
+pub(super) fn capture(
+    command: Command,
+    cmd: &str,
+    id: &JobId,
+    opts: &BashOptions,
+    features: &HarnessFeatures,
+    jobs: &JobRegistry,
+    host: &dyn KeeperProcesses,
+    cancel: &crate::CancelToken,
+    timeout: Duration,
+) -> Result<ProcessTreeOutcome, ToolsError> {
+    if cancel.is_cancelled() {
+        return Err(ToolsError::Cancelled("bash cancelled before spawn".into()));
+    }
+    let _execution = cancel.start_job_execution(std::time::Instant::now() + timeout);
+    let spec = shell_process_spec(
+        command,
+        cmd,
+        opts.shell,
+        id.to_string(),
+        ProcessOutput::Job {
+            timeout_ms: timeout.as_millis() as u64,
+        },
+    );
+    let started_ms = crate::jobs::now_unix_ms();
+    let process = host.spawn(spec)?;
+    let bash = KeeperBash {
+        id: id.clone(),
+        pid: process.pid,
+        started_ms,
+        max_capture_bytes: opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES),
+        cleanup_ms: opts
+            .cleanup_timeout
+            .unwrap_or(DEFAULT_CLEANUP_TIMEOUT)
+            .as_millis() as u64,
+        compress: opts
+            .compress_override
+            .unwrap_or(features.enable_bash_compress),
+        compress_config: opts.compress_config.clone().unwrap_or_default(),
+        stdout: Capture::default(),
+        stderr: Capture::default(),
+        exit: None,
+    };
+    let slot = bash.slot();
+    jobs.track_keeper_bash(id, process.pid, slot.clone());
+    collect(host, &slot, cancel).map(|(outcome, _)| outcome)
+}
+
+fn collect(
+    host: &dyn KeeperProcesses,
+    slot: &BashSlot,
+    cancel: &crate::CancelToken,
+) -> Result<(ProcessTreeOutcome, KeeperBash), ToolsError> {
+    loop {
+        let progress = {
+            let mut slot = slot.lock().unwrap();
+            if slot.paused {
+                false
+            } else {
+                let bash = slot.bash.as_mut().expect("one reader for keeper bash");
+                match bash.poll(host, cancel) {
+                    Ok((_, Some(outcome))) => return Ok((outcome, slot.bash.take().unwrap())),
+                    Ok((progress, None)) => progress,
+                    Err(err) => {
+                        if host.stop(bash.id.as_str()).is_ok() {
+                            let _ = host.forget(bash.id.as_str());
+                        }
+                        slot.bash.take();
+                        return Err(err.into());
+                    }
+                }
+            }
+        };
+        if !progress {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+pub(crate) fn collect_adopted(
+    host: &dyn KeeperProcesses,
+    slot: &BashSlot,
+    cancel: &crate::CancelToken,
+    jobs: &JobRegistry,
+    store: &Store,
+) -> Result<BashResult, ToolsError> {
+    let (outcome, bash) = collect(host, slot, cancel)?;
+    let opts = BashOptions {
+        max_capture_bytes: Some(bash.max_capture_bytes),
+        compress_override: Some(bash.compress),
+        compress_config: Some(bash.compress_config),
+        ..Default::default()
+    };
+    Ok(super::render_bash(
+        outcome,
+        opts,
+        &HarnessFeatures::default(),
+        jobs,
+        Some(store),
+        bash.id,
+        false,
+    ))
+}
+
+/// Preserve Windows raw quoting; Command::get_args includes but does not identify raw arguments.
+pub(crate) fn shell_process_spec(
+    command: Command,
+    cmd: &str,
+    shell: BashShell,
+    id: String,
+    output: ProcessOutput,
+) -> SpawnProcess {
+    #[cfg(windows)]
+    let raw = matches!(shell, BashShell::Auto | BashShell::Cmd).then(|| super::cmd_raw_arg(cmd));
+    #[cfg(not(windows))]
+    let raw = {
+        let _ = (cmd, shell);
+        None
+    };
+    SpawnProcess {
+        id,
+        program: PathBuf::from(command.get_program()),
+        args: if raw.is_some() {
+            vec![]
+        } else {
+            command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        },
+        windows_raw_arg: raw,
+        cwd: command.get_current_dir().map(Path::to_owned),
+        env: command
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect(),
+        output,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_process::keeper::{OutputChunk, ProcessStatus};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Keeper {
+        turn: AtomicUsize,
+        forgotten: AtomicUsize,
+    }
+
+    impl KeeperProcesses for Keeper {
+        fn spawn(&self, _: SpawnProcess) -> io::Result<ProcessStatus> {
+            panic!("reattachment must not spawn")
+        }
+        fn status(&self, id: &str) -> io::Result<ProcessStatus> {
+            assert_eq!(id, "job-exec-original");
+            let exited = self.turn.load(Ordering::Acquire) != 0;
+            Ok(ProcessStatus {
+                pid: 42,
+                running: !exited,
+                exit_code: exited.then_some(0),
+                timed_out: false,
+                endpoint: None,
+            })
+        }
+        fn read(&self, _: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+            let eof = self.turn.load(Ordering::Acquire) != 0;
+            let data = match (eof, stream) {
+                // Split UTF-8 across brains as well as across chunks.
+                (false, OutputStream::Stdout) => &b"before \xe6"[..],
+                (true, OutputStream::Stdout) => &b"\xb1\x89 after\n"[..],
+                (false, OutputStream::Stderr) => &b"old err\n"[..],
+                (true, OutputStream::Stderr) => &b"new err\n"[..],
+            };
+            assert_eq!(offset, if eof { 8 } else { 0 });
+            Ok(OutputChunk {
+                start: offset,
+                end: offset + data.len() as u64,
+                data: data.into(),
+                eof,
+            })
+        }
+        fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
+            let status = self.status(id)?;
+            assert!(!status.running);
+            Ok(status)
+        }
+        fn forget(&self, _: &str) -> io::Result<()> {
+            self.forgotten.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn keeper_bash_exit_in_gap_resumes_both_byte_cursors() {
+        let host = Keeper {
+            turn: 0.into(),
+            forgotten: 0.into(),
+        };
+        let cancel = crate::CancelToken::new();
+        let mut old = KeeperBash {
+            id: JobId::new("job-exec-original"),
+            pid: 42,
+            started_ms: crate::jobs::now_unix_ms(),
+            max_capture_bytes: 1024,
+            cleanup_ms: 2000,
+            compress: false,
+            compress_config: Default::default(),
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+            exit: None,
+        };
+        assert!(old.poll(&host, &cancel).unwrap().1.is_none());
+        let slot = old.slot();
+        let handoff = slot.lock().unwrap().pause().unwrap();
+        let wire = serde_json::to_vec(&handoff).unwrap();
+        host.turn.store(1, Ordering::Release); // Exits before the next reader has attached.
+        let new: KeeperBash = serde_json::from_slice(&wire).unwrap();
+        new.prepare(&host).unwrap();
+        assert_eq!(host.forgotten.load(Ordering::Acquire), 0);
+        let (outcome, _) = collect(&host, &new.slot(), &cancel).unwrap();
+        assert_eq!(outcome.root_pid, 42);
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.stdout.text, "before 汉 after\n");
+        assert_eq!(outcome.stderr.text, "old err\nnew err\n");
+        assert_eq!(host.forgotten.load(Ordering::Acquire), 1);
+    }
+}

@@ -197,6 +197,7 @@ mod tests {
                 pid: 111,
                 running: true,
                 exit_code: None,
+                timed_out: false,
                 endpoint: Some("synthetic".into()),
             })
         }

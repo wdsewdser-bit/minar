@@ -85,6 +85,7 @@ struct Tree {
     stderr: Option<Tail>,
     endpoint: Option<String>,
     stopped: bool,
+    timed_out: bool,
     #[cfg(windows)]
     browser: bool,
 }
@@ -117,6 +118,7 @@ impl Tree {
             stderr,
             endpoint: None,
             stopped: false,
+            timed_out: false,
             #[cfg(windows)]
             browser,
         })
@@ -142,6 +144,7 @@ impl Tree {
                 exit.and_then(|s| s.code())
             },
             endpoint: self.endpoint.clone(),
+            timed_out: self.timed_out,
         })
     }
 
@@ -273,9 +276,13 @@ impl KeeperProcesses for ProcessBroker {
         if let Some(cwd) = spec.cwd {
             cmd.current_dir(cwd);
         }
-        let browser_profile = match spec.output {
-            ProcessOutput::Capture => None,
-            ProcessOutput::Browser { profile } => Some(profile),
+        let (browser_profile, deadline) = match spec.output {
+            ProcessOutput::Capture => (None, None),
+            ProcessOutput::Job { timeout_ms } => (
+                None,
+                Some(Instant::now() + Duration::from_millis(timeout_ms)),
+            ),
+            ProcessOutput::Browser { profile } => (Some(profile), None),
         };
         let handle = {
             let mut processes = self.0.lock().unwrap();
@@ -309,6 +316,30 @@ impl KeeperProcesses for ProcessBroker {
             processes.insert(spec.id.clone(), handle.clone());
             handle
         };
+        if let Some(deadline) = deadline {
+            // The hard timeout is independent of the brain, including while no brain is attached.
+            let watched = Arc::downgrade(&handle);
+            std::thread::spawn(move || loop {
+                let Some(handle) = watched.upgrade() else {
+                    break;
+                };
+                {
+                    let mut tree = handle.lock().unwrap();
+                    let Ok(status) = tree.status() else { break };
+                    if !status.running {
+                        let _ = tree.terminate(); // Reap descendants that still hold output pipes.
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        tree.timed_out = true;
+                        if tree.terminate().is_ok() {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            });
+        }
         let mut tree = handle.lock().unwrap();
         if let Some(profile) = browser_profile {
             match Self::endpoint(&mut tree, &profile) {
@@ -416,6 +447,64 @@ impl KeeperProcesses for ProcessClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hot_process_bash_deadline_and_reattached_cancel_stop_descendants() {
+        let broker = ProcessBroker::default();
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("tree.cjs");
+        std::fs::write(
+            &script,
+            r#"
+const { spawn } = require('node:child_process');
+spawn(process.execPath, ['-e', "console.log('descendant-ready');setInterval(() => {}, 500)"],
+    { stdio: ['ignore', 'inherit', 'inherit'] });
+setInterval(() => {}, 500);
+"#,
+        )
+        .unwrap();
+        for (id, timeout_ms) in [("cancel", 20_000), ("deadline", 6_000)] {
+            let original = broker
+                .spawn(SpawnProcess {
+                    id: id.into(),
+                    program: "node".into(),
+                    args: vec![script.display().to_string()],
+                    windows_raw_arg: None,
+                    cwd: Some(dir.path().into()),
+                    env: vec![],
+                    output: ProcessOutput::Job { timeout_ms },
+                })
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(18);
+            let successor = broker.clone();
+            let mut offset = 0;
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"descendant-ready\n") {
+                assert!(Instant::now() < until, "descendant failed to start");
+                let chunk = successor.read(id, OutputStream::Stdout, offset).unwrap();
+                assert_eq!(chunk.start, offset);
+                offset = chunk.end;
+                bytes.extend(chunk.data);
+                assert!(!chunk.eof);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(successor.status(id).unwrap().pid, original.pid);
+            if id == "cancel" {
+                assert!(!successor.stop(id).unwrap().running);
+            }
+            loop {
+                let status = successor.status(id).unwrap();
+                let tail = successor.read(id, OutputStream::Stdout, offset).unwrap();
+                if !status.running && tail.eof {
+                    assert_eq!(status.timed_out, id == "deadline");
+                    break;
+                }
+                assert!(Instant::now() < until, "a descendant still holds the pipe");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            successor.forget(id).unwrap();
+        }
+    }
 
     #[test]
     fn hot_process_log_tail_reports_expiry_and_resumes_by_byte() {

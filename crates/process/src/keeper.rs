@@ -17,6 +17,7 @@ pub struct SpawnProcess {
 #[serde(rename_all = "snake_case")]
 pub enum ProcessOutput {
     Capture,
+    Job { timeout_ms: u64 },
     Browser { profile: PathBuf },
 }
 
@@ -25,6 +26,8 @@ pub struct ProcessStatus {
     pub pid: u32,
     pub running: bool,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub timed_out: bool,
     pub endpoint: Option<String>,
 }
 
