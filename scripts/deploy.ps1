@@ -177,9 +177,14 @@ function BuildRelease([string]$Hash) {
             $releaseMeta = [ordered]@{commit=$Hash; built_at=[DateTime]::UtcNow.ToString('o'); release=$dir}
             # Stage older cold-only commits without falsely advertising the invoking script's protocol.
             if (Test-Path -LiteralPath (Join-Path $dir 'crates/cli/src/hot_managed.rs')) {
-                $protocol = & (Join-Path $dir 'harness.exe') keeper protocol
-                if ($LASTEXITCODE -ne 0 -or $protocol -ne '1') { throw "Staged executable did not report the expected hot protocol" }
-                $releaseMeta['hot_protocol'] = [int]$protocol
+                $reported = @(& (Join-Path $dir 'harness.exe') keeper protocol)
+                [uint32]$protocol = 0
+                if ($LASTEXITCODE -ne 0 -or $reported.Count -ne 1 -or
+                    ![uint32]::TryParse(([string]$reported[0]).Trim(), [Globalization.NumberStyles]::None,
+                        [Globalization.CultureInfo]::InvariantCulture, [ref]$protocol) -or $protocol -eq 0) {
+                    throw 'Staged executable did not report a positive hot protocol'
+                }
+                $releaseMeta['hot_protocol'] = $protocol
             }
             JsonWrite $manifest $releaseMeta
         } finally { Pop-Location }

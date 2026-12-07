@@ -93,8 +93,9 @@ impl Peer {
             .filter(|s| s.len() == 40 && s.bytes().all(|x| x.is_ascii_hexdigit()))
             .ok_or("invalid staged release commit")?
             .to_owned();
-        if meta["hot_protocol"] != harness_server::runtime_bridge::HOT_HANDOFF_VERSION {
-            return Err("release does not declare hot protocol 1; cold deployment required".into());
+        let protocol = harness_server::runtime_bridge::HOT_HANDOFF_VERSION;
+        if meta["hot_protocol"] != protocol {
+            return Err(format!("release does not declare hot protocol {protocol}; cold deployment required"));
         }
         let mut cmd = Command::new(release.join(if cfg!(windows) {
             "harness.exe"
