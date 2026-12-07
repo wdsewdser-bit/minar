@@ -168,12 +168,30 @@ impl Peer {
     }
 }
 
+#[derive(Clone)]
+struct ReleaseIdentity {
+    commit: String,
+    release: PathBuf,
+}
+impl From<&Peer> for ReleaseIdentity {
+    fn from(peer: &Peer) -> Self {
+        Self { commit: peer.commit.clone(), release: harness_process::path_for_node(&peer.release).into_owned() }
+    }
+}
+
+struct Serving {
+    pid: Option<u32>,
+    // Retain successful release identities while the listener is between brains.
+    current: ReleaseIdentity,
+    previous: Option<ReleaseIdentity>,
+}
+
 pub(crate) struct Manager {
     launch: Launch,
     active: Arc<Mutex<Option<Peer>>>,
     book: Arc<StatusBook>,
     broker: BridgeBroker,
-    serving: std::sync::RwLock<Option<(u32, String)>>,
+    serving: std::sync::RwLock<Serving>,
 }
 impl Manager {
     pub async fn start(
@@ -189,17 +207,31 @@ impl Manager {
             return Err("initial brain did not open admission".into());
         }
         let pid = peer.process.id().ok_or("initial brain exited")?;
-        let commit = peer.commit.clone();
+        let identity = ReleaseIdentity::from(&peer);
         Ok(Arc::new(Self {
             launch,
             active: Arc::new(Mutex::new(Some(peer))),
             book,
             broker,
-            serving: std::sync::RwLock::new(Some((pid, commit))),
+            serving: std::sync::RwLock::new(Serving { pid: Some(pid), current: identity, previous: None }),
         }))
     }
-    pub(crate) fn serving(&self) -> Option<(u32, String)> {
-        self.serving.read().unwrap().clone()
+    pub(crate) fn status(&self) -> Value {
+        let switching = self.active.try_lock().is_err();
+        let serving = self.serving.read().unwrap();
+        json!({
+            "ok":true,
+            "keeper_pid":std::process::id(),
+            "live_deploy_enabled":true,
+            "deployment_in_progress":switching,
+            "brain_pid":serving.pid,
+            "brain_commit":serving.pid.map(|_| &serving.current.commit),
+            "brain_release":serving.pid.map(|_| &serving.current.release),
+            "last_brain_commit":serving.current.commit,
+            "last_brain_release":serving.current.release,
+            "previous_brain_commit":serving.previous.as_ref().map(|r|&r.commit),
+            "previous_brain_release":serving.previous.as_ref().map(|r|&r.release),
+        })
     }
 
     pub async fn queue(self: &Arc<Self>, release: &Path, deployer: Option<String>) -> Phase<Value> {
@@ -324,7 +356,7 @@ impl Participants for Deployment {
             .unwrap()
             .request(json!({"op":"validate","manifest":m}))
             .await?;
-        *self.manager.serving.write().unwrap() = None;
+        self.manager.serving.write().unwrap().pid = None;
         self.old_known_serving = false; // Lost reply after COMMIT is not evidence of an old serving brain.
         old.request(json!({"op":"detach","deploy_id":self.id,"manifest":m}))
             .await?;
@@ -387,10 +419,13 @@ impl Participants for Deployment {
             return Err("adopter did not start serving after GO".into());
         }
         let peer = self.active.as_ref().unwrap();
-        *self.manager.serving.write().unwrap() = Some((
-            peer.process.id().ok_or("adopter exited")?,
-            peer.commit.clone(),
-        ));
+        let pid = peer.process.id().ok_or("adopter exited")?;
+        let mut serving = self.manager.serving.write().unwrap();
+        let identity = ReleaseIdentity::from(peer);
+        if identity.release != serving.current.release {
+            serving.previous = Some(std::mem::replace(&mut serving.current, identity));
+        }
+        serving.pid = Some(pid);
         Ok(())
     }
     async fn reap(&mut self, target: Brain) -> Phase {
@@ -400,7 +435,7 @@ impl Participants for Deployment {
         Ok(())
     }
     async fn terminate_bridges(&mut self) {
-        *self.manager.serving.write().unwrap() = None;
+        self.manager.serving.write().unwrap().pid = None;
         let _ = tokio::time::timeout(
             Duration::from_secs(1),
             self.manager.broker.release_all(

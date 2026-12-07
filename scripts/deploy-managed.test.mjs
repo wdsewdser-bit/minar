@@ -1,0 +1,180 @@
+// Synthetic PowerShell tests; no real deployment, CIM calls, or installed CLI.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {spawnSync} from 'node:child_process';
+import {mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+
+const repo = fileURLToPath(new URL('../', import.meta.url));
+const deploy = path.join(repo, 'scripts', 'deploy.ps1');
+const pwsh = process.env.PWSH || (process.platform === 'win32' ? 'powershell.exe' : 'pwsh');
+const root = mkdtempSync(path.join(tmpdir(), 'minar-managed-test-'));
+const q = s => "'" + s.replaceAll("'", "''") + "'";
+test.after(() => rmSync(root, {recursive:true, force:true}));
+
+function shell(commands, fns = []) {
+  const code = `$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+    . ${q(path.join(repo, 'scripts', 'instance-tools.ps1'))}
+    $Port=18899; $HarnessHome=${q(path.join(root,'profile with spaces'))}; $LanAddress=@('none')
+    $Utf8=[Text.UTF8Encoding]::new($false)
+    $ast=[Management.Automation.Language.Parser]::ParseFile(${q(deploy)},[ref]$null,[ref]$null)
+    foreach ($name in @(${fns.map(q).join(',')})) {
+      $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+      Invoke-Expression $fn.Extent.Text
+    }
+    ${commands}`;
+  const run = spawnSync(pwsh,['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(code,'utf16le').toString('base64')],
+    {cwd:repo, encoding:'utf8',windowsHide:true,timeout:30000});
+  assert.ifError(run.error);
+  assert.equal(run.status,0,run.stdout+run.stderr);
+  return run.stdout;
+}
+
+test('managed launch passes flags rather than a nested serve command, with stable per-home pipe', () => {
+  const result = shell(`
+    $a=NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'release one')
+    $endpoint=KeeperEndpoint
+    $launch=KeeperLaunchDescriptor $a $endpoint
+    if ($launch.arguments -notmatch ' -- --port 18899 --data-dir ' -or
+        $launch.arguments -match '--web-dist| -- serve' -or
+        $launch.arguments -notmatch '--auth-dir "[^"]+profile with spaces"') {throw $launch.arguments}
+    if ($endpoint -ne (KeeperEndpoint)) {throw 'endpoint drift'}
+    $Port++
+    if ($endpoint -eq (KeeperEndpoint)) {throw 'endpoint collision'}
+    Write-Output 'LAUNCH_OK'
+  `, ['NewReleaseDescriptor','KeeperEndpoint','KeeperLaunchDescriptor']);
+  assert.match(result,/LAUNCH_OK/);
+});
+
+test('managed inspection reconciles stale disk state, then stops the keeper rather than the brain', () => {
+  const brainDir = path.join(root,'release-b'), priorDir = path.join(root,'release-c');
+  for (const [dir, char] of [[brainDir,'b'],[priorDir,'c']]) {
+    mkdirSync(dir, {recursive:true});
+    writeFileSync(path.join(dir,'deploy-release.json'), JSON.stringify({commit:char.repeat(40),hot_protocol:1}));
+  }
+  const result = shell(`
+    $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
+    $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
+    $state=[pscustomobject]@{current=(NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a'));previous=$null;keeper=$keeper}
+    $script:active=$true
+    $script:listener=202
+    $script:busy=$false
+    function InvokeKeeper($exe,$argv) {
+      [pscustomobject]@{keeper_pid=101;live_deploy_enabled=$true;deployment_in_progress=$script:busy;
+        brain_pid=202;brain_commit=('b'*40);brain_release=${q(brainDir)};
+        previous_brain_commit=('c'*40);previous_brain_release=${q(priorDir)}}
+    }
+    function Get-Process([int]$Id,$ErrorAction) {
+      if ($script:active) {[pscustomobject]@{StartTime=$epoch}}
+    }
+    function Get-HarnessListenerIds($Port) {$script:listener}
+    function Get-CimInstance($Class,$Filter) {
+      if ($Filter -eq 'ProcessId=101') {[pscustomobject]@{ExecutablePath=$keeper.exe}}
+      else {
+        [pscustomobject]@{Name='harness.exe';ParentProcessId=101;ExecutablePath=(Join-Path ${q(brainDir)} 'harness.exe');
+          CommandLine=('--data-dir '+(QuoteArg (Join-Path $HarnessHome 'data'))+' --auth-dir '+(QuoteArg $HarnessHome))}
+      }
+    }
+    function Log($text){}
+    function Test-HarnessPortInUse($Port) {$script:active}
+    function taskkill.exe {
+      if (($args -join ' ') -ne '/PID 101 /T /F') {throw "wrong stop: $args"}
+      $script:active=$false
+      $global:LASTEXITCODE=0
+    }
+    $owner=InspectCurrent $state
+    if ($owner.brain_id -ne 202 -or $owner.descriptor.commit -ne ('b'*40) -or
+        $owner.previous.commit -ne ('c'*40)) {throw 'stale state was trusted'}
+    $script:listener=204
+    try { InspectCurrent $state; throw 'expected rejection' }
+    catch { if ($_.Exception.Message -ne 'Keeper brain does not own the listener') {throw} }
+    $script:listener=202
+    $script:busy=$true
+    try { InspectCurrent $state; throw 'expected rejection' }
+    catch { if ($_.Exception.Message -notlike '*deployment in progress*') {throw} }
+    $script:busy=$false
+    StopOwned $owner
+    if ($script:active) {throw 'failed to stop'}
+    Write-Output 'OWNERSHIP_OK'
+  `,
+  ['NewReleaseDescriptor','OptionValue','ResolveKeeperRelease','InspectManaged','InspectCurrent','RunningKeeper','StopOwned']);
+  assert.match(result,/OWNERSHIP_OK/);
+});
+
+test('explicit same-release managed cold restart keeps the real prior release available for rollback', () => {
+  const result = shell(`
+    $b=NewReleaseDescriptor ('b'*40) (Join-Path $HarnessHome 'b')
+    $a=NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a')
+    $state=[pscustomobject]@{current=$a;previous=$null}
+    $owner=[pscustomobject]@{descriptor=$b;previous=$a;keeper=@{id=101};brain_id=202}
+    try { PlanColdSlots $owner $state $b $true $true; throw 'expected rejection' }
+    catch { if ($_.Exception.Message -notlike '*Already current*') {throw} }
+    $same=PlanColdSlots $owner $state $b $true $true -ExplicitManaged
+    if ($same.restart.commit -ne $b.commit -or $same.previous.commit -ne $a.commit -or
+        $same.recoveryPrevious.commit -ne $a.commit) {throw 'same-release restart rewrote rollback history'}
+    $older=PlanColdSlots $owner $state $a $true $false
+    if ($older.previous.commit -ne $b.commit) {throw 'older target erased the running release'}
+    Write-Output 'RESTART_OK'
+  `, ['NewReleaseDescriptor','RunningKeeper','PlanColdSlots']);
+  assert.match(result,/RESTART_OK/);
+});
+
+test('exact external-hot verdict follows the queued id; no fallback on refusal or a mismatched keeper', () => {
+  const result = shell(`
+    $keeper=[pscustomobject]@{id=101;exe='keeper.exe';endpoint='test-endpoint'}
+    function Start-Sleep([int]$Milliseconds){}
+    function InvokeKeeper($exe,$argv){
+      if (($argv -join ' ') -ne 'keeper status test-endpoint 17') {throw "wrong status argument: $argv"}
+      $script:calls++
+      $v=if($script:calls -eq 1){'queued'}else{$script:terminal}
+      [pscustomobject]@{deploy_id=17;keeper_pid=$script:replyPid;status=[pscustomobject]@{status=$v;reason='fixture reason'}}
+    }
+    $script:replyPid=101
+    foreach ($terminal in @('not_switched','recovery_failed','switched')) {
+      $script:calls=0; $script:terminal=$terminal
+      $result=WaitHotResult $keeper 17
+      if ($result.deploy_id -ne 17 -or $result.keeper_pid -ne 101 -or
+          $result.status.status -ne $terminal -or $result.status.reason -ne 'fixture reason' -or $script:calls -ne 2) {
+        throw 'terminal verdict changed'
+      }
+    }
+    $script:replyPid=102
+    try { WaitHotResult $keeper 17; throw 'expected rejection' }
+    catch { if ($_.Exception.Message -notlike '*lost its keeper identity*no cold fallback*') {throw} }
+    Write-Output 'VERDICT_OK'
+  `, ['WaitHotResult']);
+  assert.match(result,/VERDICT_OK/);
+});
+
+test('SkipCliInstall leaves a spare rehearsal without CLI files or user PATH writes', () => {
+  const bin = path.join(root,'must-not-install');
+  const result = shell(`
+    $SkipCliInstall=$true
+    $DryRun=$false
+    function Log($text){Write-Host $text}
+    function GetUserPath {throw 'should not read user PATH'}
+    function SetUserPath($value){throw 'should not change user PATH'}
+    $StatePath=Join-Path $HarnessHome 'fixture-state.json'
+    function PrunePreviousCopies($file) { if ($file -ne $StatePath) {throw 'should not prune installed CLI copies'} }
+    InstallCli ([pscustomobject]@{exe='file-must-not-be-opened.exe'}) ${q(bin)}
+    PruneDeploymentCopies
+  `, ['InstallCli','PruneDeploymentCopies']);
+  assert.match(result,/Skipped CLI install and User PATH update/);
+  assert.equal(existsSync(bin),false);
+});
+
+test('hot DryRun does not create home or release directories and has no cold fallback', () => {
+  const home = path.join(root,'dry-home'), releases = path.join(root,'dry-releases');
+  const commit = spawnSync('git',['rev-parse','HEAD'],{cwd:repo,encoding:'utf8'}).stdout.trim();
+  assert.match(commit,/^[a-f\d]{40}$/);
+  const result = spawnSync(pwsh,['-NoProfile','-NonInteractive','-File',deploy,commit,'-Port','18899',
+    '-HarnessHome',home,'-ReleaseRoot',releases,'-LanAddress','none','-Hot','-DryRun'],
+    {cwd:repo,encoding:'utf8',windowsHide:true,timeout:30000,env:{...process.env,USERPROFILE:root}});
+  assert.ifError(result.error);
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/DRY RUN HOT:.*never cold-stop or fall back/);
+  assert.equal(existsSync(home),false);
+  assert.equal(existsSync(releases),false);
+});

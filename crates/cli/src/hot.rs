@@ -19,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-const HELP: &str = "harness keeper run <local-ipc>\nharness keeper status <local-ipc> [deploy-id]\nharness keeper preflight <release-dir> <data-dir> <config-file>";
+const HELP: &str = "harness keeper run <local-ipc> [--brain <staged-release> -- <serve flags>]\nharness keeper status <local-ipc> [deploy-id]\nharness keeper preflight <release-dir> <data-dir> <config-file>";
 
 pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     if args.len() >= 5 && args[0] == "run" && args[2] == "--brain" && args[4] == "--" {
@@ -206,13 +206,12 @@ async fn dispatch(
     if msg["op"] == "keeper_status" {
         let status = match msg["deploy_id"].as_u64() {
             Some(id) => match statuses.status(id) {
-                Some(status) => json!({"ok":true,"deploy_id":id,"status":status}),
+                Some(status) => json!({"ok":true,"keeper_pid":std::process::id(),"deploy_id":id,"status":status}),
                 None => json!({"ok":false,"error":"unknown deploy id"}),
             },
-            None => {
-                let current = managed.get().and_then(|m| m.serving());
-                json!({"ok":true,"keeper_pid":std::process::id(),"live_deploy_enabled":managed.get().is_some(),"brain_pid":current.as_ref().map(|x|x.0),"brain_commit":current.as_ref().map(|x|&x.1)})
-            }
+            None => managed.get().map(|m| m.status()).unwrap_or_else(||
+                json!({"ok":true,"keeper_pid":std::process::id(),"live_deploy_enabled":false,
+                    "deployment_in_progress":false,"brain_pid":null,"brain_commit":null,"brain_release":null})),
         };
         return link
             .get_mut()

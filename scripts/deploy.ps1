@@ -7,6 +7,9 @@ param(
     [switch]$DryRun,
     [switch]$StageOnly,
     [switch]$Rollback,
+    [switch]$Managed,
+    [switch]$Hot,
+    [switch]$SkipCliInstall,
     [switch]$Force,
     [ValidateRange(0,3600)][int]$IdleWaitSeconds = 60,
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
@@ -193,6 +196,9 @@ function BuildRelease([string]$Hash) {
         if (!(Test-Path -LiteralPath (Join-Path $dir $required))) { throw "Release artifact missing: $dir/$required" }
     }
     CheckBridge $dir
+    return NewReleaseDescriptor $Hash $dir
+}
+function NewReleaseDescriptor([string]$Hash, [string]$dir) {
     $args = @('serve','--port',"$Port",'--data-dir',(QuoteArg (Join-Path $HarnessHome 'data')),
         # CLI loads/creates config.json under --auth-dir; explicit --config requires an existing file.
         '--auth-dir',(QuoteArg $HarnessHome),
@@ -206,6 +212,12 @@ function OptionValue([string]$Command, [string]$Name) {
     if ($m.Groups[1].Success) { return $m.Groups[1].Value }; return $m.Groups[2].Value
 }
 function InspectCurrent($State) {
+    if ($State -and $State.PSObject.Properties['keeper'] -and $State.keeper) {
+        $keeperProcess = Get-Process -Id $State.keeper.id -ErrorAction SilentlyContinue
+        if ($keeperProcess) { return InspectManaged $State $keeperProcess }
+        if (@(Get-HarnessListenerIds $Port).Count) { throw 'Recorded keeper is gone but the listener is occupied' }
+        return $null
+    }
     $ids = @(Get-HarnessListenerIds $Port)
     if ($ids.Count -eq 0) { return $null }
     if ($ids.Count -ne 1) { throw "Port $Port has multiple owners; refusing to stop anything" }
@@ -381,23 +393,24 @@ function Wait-DeployIdle($Owner, [int]$Seconds) {
 }
 function StopOwned($Owner) {
     if (!$Owner) { return }
+    $keeper = RunningKeeper $Owner
+    if ($keeper) { $Owner = $keeper }
     $p = Get-Process -Id $Owner.id -ErrorAction SilentlyContinue
     if (!$p) { return }
     if ($p.StartTime.ToUniversalTime().Ticks -ne $Owner.ticks) { throw 'PID reused; refusing to terminate it' }
-    Log "Stop verified harness PID $($Owner.id), port $Port (including its child processes)"
+    $kind = if ($keeper) {'keeper'} else {'harness'}
+    Log "Stop verified $kind PID $($Owner.id), port $Port (including its child processes)"
     & taskkill.exe /PID "$($Owner.id)" /T /F | Out-Host
     $killExit = $LASTEXITCODE
     $until = [DateTime]::UtcNow.AddSeconds(15)
     # 进程树里个别子进程可能报 "operation not supported"（正在退出的进程等），taskkill 返回 255；
     # 只要主进程已退出、端口已释放就算停止成功，否则才判失败。
     # A child that cannot be terminated makes taskkill exit 255; succeed if the owner is gone and the port frees.
-    if ($killExit -ne 0) {
-        while (Get-Process -Id $Owner.id -ErrorAction SilentlyContinue) {
-            if ([DateTime]::UtcNow -gt $until) { throw "taskkill.exe failed (exit $killExit) and PID $($Owner.id) is still running" }
-            Start-Sleep -Milliseconds 100
-        }
-        Log "taskkill exit $killExit, but PID $($Owner.id) has exited; continuing"
+    while (Get-Process -Id $Owner.id -ErrorAction SilentlyContinue) {
+        if ([DateTime]::UtcNow -gt $until) { throw "taskkill.exe returned $killExit but PID $($Owner.id) is still running" }
+        Start-Sleep -Milliseconds 100
     }
+    if ($killExit -ne 0) { Log "taskkill exit $killExit, but PID $($Owner.id) has exited; continuing" }
     while (Test-HarnessPortInUse $Port) {
         if ([DateTime]::UtcNow -gt $until) { throw "Port $Port did not become free" }
         Start-Sleep -Milliseconds 100
@@ -414,6 +427,7 @@ function SetUserPath([string]$Value) {
     [void][HarnessEnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xffff,0x1a,[UIntPtr]::Zero,'Environment',2,1000,[ref]$result)
 }
 function InstallCli($Desc, [string]$Bin = (Join-Path $env:USERPROFILE '.harness/bin')) {
+    if ($SkipCliInstall) { Log 'Skipped CLI install and User PATH update'; return }
     $destination=Join-Path $Bin 'harness.exe'
     if ($DryRun) { Log "DRY RUN CLI: copy $($Desc.exe) -> $destination; rename occupied executable first; append bin to USER Path only if absent (deploy and rollback)"; return }
     New-Item -ItemType Directory -Path $Bin -Force | Out-Null
@@ -444,18 +458,174 @@ function InstallCli($Desc, [string]$Bin = (Join-Path $env:USERPROFILE '.harness/
     }
     Log "CLI installed: $destination (User PATH; open a new terminal to use harness)"
 }
-function StartRelease($Desc) {
+function KeeperEndpoint {
+    # Same home and port always use the same local keeper endpoint.
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $id = [BitConverter]::ToString($sha.ComputeHash($Utf8.GetBytes($HarnessHome.ToUpperInvariant()))).Replace('-','').Substring(0,20) }
+    finally { $sha.Dispose() }
+    return "\\.\pipe\minar-deploy-$Port-$id"
+}
+function InvokeKeeper([string]$Exe, [string[]]$Arguments) {
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = $Exe
+    $info.Arguments = ($Arguments | ForEach-Object { QuoteArg $_ }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = $Utf8
+    $info.StandardErrorEncoding = $Utf8
+    $p = [Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $p.StandardOutput.ReadToEndAsync()
+        $stderr = $p.StandardError.ReadToEndAsync()
+        if (!$p.WaitForExit(5000)) { $p.Kill(); throw 'Keeper request timed out' }
+        if ($p.ExitCode -ne 0) { throw "Keeper request failed: $($stderr.GetAwaiter().GetResult().Trim())" }
+        $result = $stdout.GetAwaiter().GetResult() | ConvertFrom-Json
+        if (!$result -or $result.ok -ne $true) { throw 'Invalid keeper response' }
+        return $result
+    } finally { $p.Dispose() }
+}
+function ResolveKeeperRelease([string]$CommitHash, [string]$Directory, $Remembered) {
+    if ($CommitHash -notmatch '^[a-f0-9]{40}$' -or ![IO.Path]::IsPathRooted($Directory)) {
+        throw 'Keeper returned an invalid brain release identity'
+    }
+    $meta = Get-Content -LiteralPath (Join-Path $Directory 'deploy-release.json') -Raw | ConvertFrom-Json
+    if ($meta.commit -ne $CommitHash) { throw 'Keeper release identity disagrees with staged manifest' }
+    if ($Remembered -and $Remembered.commit -eq $CommitHash -and $Remembered.release -ieq $Directory) { return $Remembered }
+    return NewReleaseDescriptor $CommitHash $Directory
+}
+function InspectManaged($State, $KeeperProcess) {
+    $keeper = $State.keeper
+    $keeperCim = Get-CimInstance Win32_Process -Filter "ProcessId=$($keeper.id)"
+    if (!$keeperCim -or $keeperCim.ExecutablePath -ine $keeper.exe -or
+        $KeeperProcess.StartTime.ToUniversalTime().Ticks -ne $keeper.ticks) {
+        throw 'Managed keeper identity does not match deploy state; refusing to stop it'
+    }
+    $status = InvokeKeeper $keeper.exe @('keeper','status',$keeper.endpoint)
+    if ($status.keeper_pid -ne $keeper.id -or !$status.live_deploy_enabled) { throw 'Managed keeper status does not match deploy state' }
+    if ($status.PSObject.Properties['deployment_in_progress'] -and $status.deployment_in_progress) {
+        throw 'Keeper has a hot deployment in progress; cold deployment postponed'
+    }
+    $ids = @(Get-HarnessListenerIds $Port)
+    if ($status.brain_pid) {
+        if ($ids.Count -ne 1 -or $ids[0] -ne $status.brain_pid) { throw 'Keeper brain does not own the listener' }
+        $brain = Get-CimInstance Win32_Process -Filter "ProcessId=$($status.brain_pid)"
+        if (!$brain -or !$brain.ExecutablePath -or !$brain.CommandLine -or
+            $brain.Name -ine 'harness.exe' -or $brain.ParentProcessId -ne $keeper.id -or
+            (OptionValue $brain.CommandLine '--data-dir') -ine (Join-Path $HarnessHome 'data') -or
+            (OptionValue $brain.CommandLine '--auth-dir') -ine $HarnessHome) {
+            throw 'Keeper brain process identity does not match this deployment'
+        }
+        $directory = if ($status.PSObject.Properties['brain_release']) {$status.brain_release} else {Split-Path -Parent $brain.ExecutablePath}
+        $current = ResolveKeeperRelease $status.brain_commit $directory $State.current
+        if ($brain.ExecutablePath -ine $current.exe) { throw 'Keeper brain executable does not match its reported release' }
+        $brainTicks = (Get-Process -Id $status.brain_pid).StartTime.ToUniversalTime().Ticks
+    } else {
+        if ($ids.Count -ne 0) { throw 'An unexpected process owns the listener' }
+        if (!$status.PSObject.Properties['last_brain_commit']) { throw 'Managed keeper has no serving brain or recoverable release identity' }
+        $current = ResolveKeeperRelease $status.last_brain_commit $status.last_brain_release $State.current
+        $brainTicks = $null
+    }
+    $previous = $null
+    if ($status.PSObject.Properties['previous_brain_commit'] -and $status.previous_brain_commit) {
+        $previous = ResolveKeeperRelease $status.previous_brain_commit $status.previous_brain_release $State.previous
+    } elseif ($State.current.commit -eq $current.commit) {
+        $previous = $State.previous
+    }
+    # An older keeper may verify the listener without reporting hot history.
+    # If it disagrees with state and supplies no predecessor, don't guess rollback.
+    return [pscustomobject]@{id=$keeper.id; ticks=$keeper.ticks; descriptor=$current; previous=$previous;
+        keeper=$keeper; brain_id=$status.brain_pid; brain_ticks=$brainTicks}
+}
+function HasKeeperProtocol($Desc) {
+    $manifest = Join-Path $Desc.release 'deploy-release.json'
+    if (!(Test-Path -LiteralPath $manifest)) { return $false }
+    $meta = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    return ($meta.commit -eq $Desc.commit -and $meta.PSObject.Properties['hot_protocol'] -and $meta.hot_protocol -gt 0)
+}
+function KeeperLaunchDescriptor($Desc, [string]$Endpoint) {
+    $args = $Desc.arguments -replace '^serve\s+', '' -replace '(?:^|\s)--web-dist\s+(?:"[^"]*"|\S+)', ''
+    return [pscustomobject]@{exe=$Desc.exe; working_dir=$Desc.working_dir;
+        arguments="keeper run $(QuoteArg $Endpoint) --brain $(QuoteArg $Desc.release) -- $args"}
+}
+function RunningKeeper($Running) {
+    if ($Running -and $Running.PSObject.Properties['keeper']) { return $Running.keeper }
+    return $null
+}
+function StartRelease($Desc, [switch]$AsManaged) {
     if (Test-HarnessPortInUse $Port) { throw "Port $Port became occupied; refusing to start" }
     if (!$DryRun) { Wait-HarnessPortBindable $Port }
     $logBase = Join-Path $HarnessHome "logs/$Port-$($Desc.commit.Substring(0,[Math]::Min(12,$Desc.commit.Length)))-$RunId-$([Guid]::NewGuid().ToString('N').Substring(0,6))"
-    $running = Start-HarnessInstance $Desc $logBase
+    $launch = if ($AsManaged) { KeeperLaunchDescriptor $Desc (KeeperEndpoint) } else { $Desc }
+    $running = Start-HarnessInstance $launch $logBase
+    if ($AsManaged) {
+        $keeper = [pscustomobject]@{id=$running.id; ticks=$running.ticks; exe=$launch.exe; endpoint=(KeeperEndpoint)}
+        $running | Add-Member -NotePropertyName keeper -NotePropertyValue $keeper
+    }
     Log "Started PID $($running.id); logs: $logBase.out / .err"
     return $running
+}
+function WaitReleaseHealth($Started, $Desc) {
+    $null = Wait-HarnessHealth $Started $Port $SmokeTimeoutSeconds $Desc.commit
+    $keeper = RunningKeeper $Started
+    if (!$keeper) { return $Started }
+    $owner = WaitManagedOwner ([pscustomobject]@{keeper=$keeper;current=$Desc;previous=$null}) $keeper $Started.process
+    if ($owner.descriptor.commit -ne $Desc.commit) { throw 'Unexpected managed brain release after start' }
+    return [pscustomobject]@{id=$owner.brain_id; ticks=$owner.brain_ticks; stdout=$Started.stdout; stderr=$Started.stderr; keeper=$keeper}
+}
+function WaitManagedOwner($Recorded, $Keeper, $KeeperProcess) {
+    # The listener can answer /healthz just before the keeper receives 'serving'.
+    $until = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $status = InvokeKeeper $keeper.exe @('keeper','status',$keeper.endpoint)
+        $busy = $status.PSObject.Properties['deployment_in_progress'] -and $status.deployment_in_progress
+        if ($status.live_deploy_enabled -and $status.brain_pid -and !$busy) { break }
+        if ([DateTime]::UtcNow -ge $until) { throw 'Keeper did not publish its initial serving brain' }
+        Start-Sleep -Milliseconds 100
+    } while ($true)
+    return InspectManaged $Recorded $KeeperProcess
+}
+function PlanColdSlots($Owner, $State, $Target, [bool]$WasManaged, [bool]$AsManaged, [switch]$ExplicitManaged) {
+    $keeper = RunningKeeper $Owner
+    $prior = if ($keeper) {$Owner.previous} elseif ($State) {$State.previous} else {$null}
+    $restart = if ($Owner) {$Owner.descriptor} elseif ($State) {$State.current} else {$null}
+    $sameRelease = $restart -and $restart.commit -eq $Target.commit -and $restart.exe -ieq $Target.exe
+    if ($sameRelease -and $Owner -and (!$keeper -or $Owner.brain_id) -and
+        $WasManaged -eq $AsManaged -and !$ExplicitManaged) {
+        throw 'Already current; use -Managed for an explicit managed cold restart'
+    }
+    if ($sameRelease -and !$Owner) { $restart = $prior }
+    return @{restart=$restart; previous=$(if ($sameRelease) {$prior} else {$restart}); recoveryPrevious=$prior}
+}
+function SaveDeployment($Current, $Previous, $Running) {
+    JsonWrite $StatePath ([ordered]@{current=$Current; previous=$Previous; process_id=$Running.id;
+        keeper=(RunningKeeper $Running); changed_at=[DateTime]::UtcNow.ToString('o')})
+}
+function WaitHotResult($Keeper, $Id) {
+    # Keeper's prepare/drain/ready/refusal budgets run independently of this command.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        try { $status = InvokeKeeper $Keeper.exe @('keeper','status',$Keeper.endpoint,[string]$Id) }
+        catch { throw "Hot deploy $Id verdict unavailable: $_; no cold fallback" }
+        if ($status.deploy_id -ne $Id -or
+            ($status.PSObject.Properties['keeper_pid'] -and $status.keeper_pid -ne $Keeper.id)) {
+            throw "Hot deploy $Id lost its keeper identity; no cold fallback"
+        }
+        switch ($status.status.status) {
+            'queued' { Start-Sleep -Milliseconds 250 }
+            'switched' { return $status }
+            'not_switched' { return $status }
+            'recovery_failed' { return $status }
+            default { throw "Hot deploy $Id returned an unexpected status; no cold fallback" }
+        }
+    } while ($clock.Elapsed.TotalSeconds -lt 360)
+    throw "Hot deploy $Id verdict still unavailable after polling; query keeper status with that ID; no cold fallback"
 }
 function Smoke($Running) {
     Assert-HarnessListener $Running $Port
     foreach ($file in @($Running.stdout,$Running.stderr)) {
-        if (Test-Path -LiteralPath $file) {
+        if ($file -and (Test-Path -LiteralPath $file)) {
             $bad = Select-String -LiteralPath $file -Pattern '(?i)\bpanic(?:ked)?\b|\bERROR\b|SDK_UNAVAILABLE_OR_NO_REWIND|claude-bridge unavailable/degraded' | Select-Object -First 1
             if ($bad) { throw "Smoke log failure: $($bad.Line) [$file]" }
         }
@@ -478,7 +648,7 @@ function PrunePreviousCopies([string]$Path) {
 }
 function PruneDeploymentCopies {
     PrunePreviousCopies $StatePath
-    PrunePreviousCopies (Join-Path $env:USERPROFILE '.harness/bin/harness.exe')
+    if (!$SkipCliInstall) { PrunePreviousCopies (Join-Path $env:USERPROFILE '.harness/bin/harness.exe') }
 }
 function Retention {
     # Only this port's script-generated backups are pruned; other names (manual, other ports) stay.
@@ -506,12 +676,13 @@ function Retention {
 }
 
 try {
-    if ($StageOnly -and ($Force -or $Rollback)) { throw '-StageOnly cannot be combined with -Force or -Rollback' }
+    if ($StageOnly -and ($Force -or $Rollback -or $Managed -or $Hot)) { throw '-StageOnly cannot be combined with -Force or -Rollback, -Managed or -Hot' }
+    if ($Hot -and ($Force -or $Rollback -or $Managed)) { throw '-Hot cannot be combined with -Force, -Rollback or -Managed' }
     $Hash = GitValue @('rev-parse','--verify',"$Commit^{commit}")
     $Commit = $Hash
     $state = $null
     if (Test-Path -LiteralPath $StatePath) { $state = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json }
-    if ($Rollback) {
+    if ($Rollback -and $DryRun -and (!$state -or !$state.PSObject.Properties['keeper'] -or !$state.keeper)) {
         if (!$state -or !$state.previous) { throw "No previous release recorded for $HarnessHome port $Port" }
         # Mandatory commit is a safety guard: rollback must name the expected previous commit.
         if ($state.previous.commit -ne $Hash) { throw "Rollback target mismatch: previous commit is $($state.previous.commit)" }
@@ -522,42 +693,91 @@ try {
             Log "DRY RUN STAGE: build/reuse ${Hash} in $ReleaseRoot only; no deploy or process action"
             exit 0
         }
+        if ($Hot) {
+            Log "DRY RUN HOT: stage $Hash; require a running managed keeper; poll its exact verdict; never cold-stop or fall back"
+            exit 0
+        }
         $plannedBackupRoot = ResolveBackupRoot $HarnessHome
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; backup root=$plannedBackupRoot; release root=$ReleaseRoot"
         Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> wait for idle -> online SQLite and file backup -> recheck idle -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
         Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
-        if ($Rollback) { Log "Rollback target=$($Target.release)" }
-        $plannedExe=if ($Rollback) {$Target.exe} else {Join-Path (Join-Path $ReleaseRoot $Hash.Substring(0,12)) "harness.exe"}
+        if ($Managed -or ($state -and $state.PSObject.Properties['keeper'] -and $state.keeper)) {
+            Log 'Managed cold plan: verify current brain and keeper; stop the keeper tree; start managed unless rollback release is cold-only'
+        }
+        if ($Rollback) {
+            if ($Target) { Log "Rollback target=$($Target.release)" }
+            else { Log 'Rollback target and mandatory commit guard will use the running keeper status' }
+        }
+        $plannedExe=if ($Target) {$Target.exe} else {Join-Path (Join-Path $ReleaseRoot $Hash.Substring(0,12)) "harness.exe"}
         InstallCli ([pscustomobject]@{exe=$plannedExe})
         exit 0
     }
     New-Item -ItemType Directory -Path $HarnessHome,$ReleaseRoot,(Join-Path $HarnessHome 'logs') -Force | Out-Null
-    if (!$StageOnly) { $BackupRoot = ResolveBackupRoot $HarnessHome -CreateIfMissing }
+    if (!$StageOnly -and !$Hot) { $BackupRoot = ResolveBackupRoot $HarnessHome -CreateIfMissing }
     # Serialize across ports in the same home and across homes sharing build/release storage.
     $Locks += LockFile (Join-Path $HarnessHome 'deploy.lock')
     $Locks += LockFile (Join-Path $ReleaseRoot '.deploy.lock')
     # Re-read state only after locking (the pre-lock value is for dry-run planning only).
     $state = $null
     if (Test-Path -LiteralPath $StatePath) { $state = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json }
-    if ($Rollback) {
-        if (!$state -or !$state.previous -or $state.previous.commit -ne $Hash) { throw 'Rollback state changed while waiting for lock' }
-        $Target = $state.previous
-        CheckBridge $Target.working_dir
-    } else {
+    if (!$Rollback) {
         $Target = [pscustomobject]@{release=(Join-Path $ReleaseRoot $Hash.Substring(0,12))}
         $Target = BuildRelease $Hash
     }
     if ($StageOnly) { Log "Staged $($Target.commit) at $($Target.release); listener unchanged"; exit 0 }
-    $CliStartLease = AcquireCliStartLease (Join-Path $HarnessHome "cli-start-$Port.lock")
     $owner = InspectCurrent $state
-    if ($owner) { $Previous = $owner.descriptor }
-    elseif ($state) {
-        $Previous = $state.current
-        # Restarting a stopped current release must preserve the real previous slot.
-        if ($state.current.commit -eq $Target.commit -and $state.current.exe -ieq $Target.exe) { $Previous = $state.previous }
+    $managedOwner = RunningKeeper $owner
+    if ($Hot) {
+        if (!$managedOwner -or !$owner.brain_id) { throw '-Hot requires a running keeper created by deploy.ps1 -Managed; no cold fallback' }
+        if (!(HasKeeperProtocol $Target)) { throw 'Staged release is not hot-capable; no cold fallback' }
+        if ($owner.descriptor.commit -eq $Hash -and $owner.descriptor.exe -ieq $Target.exe) { throw 'Already current; refusing a redundant hot deploy' }
+        $queued = InvokeKeeper $managedOwner.exe @('deploy','--hot',$Target.release,'--keeper-ipc',$managedOwner.endpoint)
+        if ($queued.status -ne 'queued' -or !$queued.deploy_id) { throw 'Invalid hot queue acknowledgement; no cold fallback' }
+        Log "Hot deploy $($queued.deploy_id) queued"
+        $terminal = WaitHotResult $managedOwner $queued.deploy_id
+        ConvertTo-Json -InputObject $terminal -Compress -Depth 8 | Write-Output
+        $verdict = $terminal.status
+        if ($verdict.status -ne 'switched') {
+            $message = "Hot deploy $($queued.deploy_id) $($verdict.status): $($verdict.reason); no cold fallback"
+            WriteHistory "hot-$($verdict.status)" $message
+            Log $message
+            exit 1
+        }
+        Log "Hot deploy $($queued.deploy_id) switched"
+        $verified = WaitManagedOwner $state $managedOwner (Get-Process -Id $managedOwner.id)
+        if ($verified.descriptor.commit -ne $Hash -or $verified.descriptor.exe -ine $Target.exe) {
+            throw 'Hot verdict was switched, but the requested release is no longer serving; no cold fallback'
+        }
+        $running = [pscustomobject]@{id=$verified.brain_id; ticks=$verified.brain_ticks; keeper=$managedOwner; stdout=$null; stderr=$null}
+        Smoke $running
+        InstallCli $verified.descriptor
+        SaveDeployment $verified.descriptor $owner.descriptor $running
+        WriteHistory 'hot-switched'
+        exit 0
     }
-    if ($Previous -and $Previous.commit -eq $Target.commit -and $Previous.exe -ieq $Target.exe) { throw 'Already current; refusing a redundant restart' }
+    $CliStartLease = AcquireCliStartLease (Join-Path $HarnessHome "cli-start-$Port.lock")
+    if ($Rollback) {
+        if (!$managedOwner -and $state -and $state.PSObject.Properties['keeper'] -and $state.keeper) {
+            throw 'Managed keeper is unavailable; cannot verify its previous release. Use an explicit cold target.'
+        }
+        $rollbackTarget = if ($managedOwner) {$owner.previous} elseif ($state) {$state.previous} else {$null}
+        if (!$rollbackTarget) { throw "No previous release recorded for $HarnessHome port $Port" }
+        if ($rollbackTarget.commit -ne $Hash) { throw "Rollback target mismatch: previous commit is $($rollbackTarget.commit)" }
+        $Target = $rollbackTarget
+        CheckBridge $Target.working_dir
+    }
+    $wasManaged = [bool]($managedOwner -or (!$owner -and $state -and $state.PSObject.Properties['keeper'] -and $state.keeper))
+    $asManaged = [bool]($Managed -or $wasManaged)
+    if ($asManaged -and !(HasKeeperProtocol $Target)) {
+        if (!$Rollback -and ($managedOwner -or $Managed)) { throw 'Managed deployment requires a staged release with a keeper protocol' }
+        Log 'Recovery target is cold-only; starting ordinary serve'
+        $asManaged = $false
+    }
+    $slots = PlanColdSlots $owner $state $Target $wasManaged $asManaged -ExplicitManaged:$Managed
+    $Previous = $slots.restart
+    $NextPrevious = $slots.previous
+    $RecoveryPrevious = $slots.recoveryPrevious
     if ($Previous) {
         if (!(Test-Path -LiteralPath $Previous.exe)) { throw 'Previous executable missing: cannot guarantee rollback' }
         CheckBridge $Previous.working_dir
@@ -584,12 +804,20 @@ try {
     }
     # A new run may have started during the backup; do not enter rollback on refusal.
     Wait-DeployIdle $owner 0
+    if ($managedOwner) {
+        $currentOwner = InspectCurrent $state
+        if (!$currentOwner -or $currentOwner.id -ne $owner.id -or $currentOwner.brain_id -ne $owner.brain_id -or
+            $currentOwner.brain_ticks -ne $owner.brain_ticks -or $currentOwner.descriptor.commit -ne $owner.descriptor.commit) {
+            throw 'Keeper ownership or serving release changed during backup; deployment postponed'
+        }
+    }
     # Set before stopping: even a stop timeout/failure attempts recovery, but never kills an unknown owner.
     $Stopped = $true
     $switchTimer = [Diagnostics.Stopwatch]::StartNew()
     StopOwned $owner
-    $NewProcess = StartRelease $Target
-    $null = Wait-HarnessHealth $NewProcess $Port $SmokeTimeoutSeconds $Target.commit
+    $Started = StartRelease $Target -AsManaged:$asManaged
+    $NewProcess = $Started   # On failed readiness clean up this launcher's tree.
+    $NewProcess = WaitReleaseHealth $Started $Target
     $switchTimer.Stop()
     if ($owner) {
         $StopToHealthMs = $switchTimer.ElapsedMilliseconds
@@ -597,7 +825,7 @@ try {
     } else { Log "Start-to-health (no previous listener): $($switchTimer.ElapsedMilliseconds) ms" }
     Smoke $NewProcess
     InstallCli $Target
-    JsonWrite $StatePath ([ordered]@{current=$Target; previous=$Previous; process_id=$NewProcess.id; changed_at=[DateTime]::UtcNow.ToString('o')})
+    SaveDeployment $Target $NextPrevious $NewProcess
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
     try { PruneDeploymentCopies; Retention } catch { Log "Retention failed (service is healthy): $_" }
 } catch {
@@ -611,14 +839,18 @@ try {
             if ($NewProcess) { StopOwned $NewProcess }
             if ($Previous) {
                 Log "Automatic rollback: $($Previous.release); reason: $reason"
-                $restored = StartRelease $Previous
-                $null = Wait-HarnessHealth $restored $Port $SmokeTimeoutSeconds
-                Smoke $restored
+                $restoreManaged = [bool]($wasManaged -and (HasKeeperProtocol $Previous))
+                $restored = StartRelease $Previous -AsManaged:$restoreManaged
+                try {
+                    $restored = WaitReleaseHealth $restored $Previous
+                    Smoke $restored
+                } catch {
+                    StopOwned $restored
+                    throw
+                }
                 InstallCli $Previous
                 # Preserve the old previous slot; failed target never becomes a valid rollback target.
-                $oldPrevious = $null
-                if ($state) { $oldPrevious = $state.previous }
-                JsonWrite $StatePath ([ordered]@{current=$Previous; previous=$oldPrevious; process_id=$restored.id; changed_at=[DateTime]::UtcNow.ToString('o')})
+                SaveDeployment $Previous $RecoveryPrevious $restored
                 WriteHistory 'auto-rollback-ok' $reason
                 try { PruneDeploymentCopies } catch { Log "Retention failed (rollback is healthy): $_" }
             } else { WriteHistory 'no-previous-release' 'First deployment failed; no prior executable to restart' }
