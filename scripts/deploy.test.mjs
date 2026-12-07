@@ -321,3 +321,31 @@ test('retention prunes both BackupRoot and legacy HarnessHome without moving old
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// node puts its children in a job object, so on Windows these take the rerun-outside-the-job path.
+const spaced = name => path.join(root, name + ' with space', 'home');
+const detachedLogs = (home, ext) => readdirSync(path.join(home,'logs')).filter(n => n.startsWith('detached-') && n.endsWith(ext));
+
+test('A cold deploy leaves the caller job and keeps env, output and exit code', { skip: process.platform !== 'win32' }, () => {
+  const home = spaced('detached-deploy');
+  const p = spawnSync('powershell.exe', ['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,
+    '0000000','-Port','18899','-HarnessHome',home,'-ReleaseRoot',path.join(root,'detached-releases'),'-LanAddress','none'],
+    {cwd:repo, encoding:'utf8', timeout:60000, windowsHide:true, env:{...process.env, HARNESS_DEPLOY_KEEP_BACKUPS:'0'}});
+  assert.ifError(p.error);
+  assert.equal(p.status, 1, p.stdout+p.stderr);
+  assert.match(p.stdout, /Running outside the caller's job object/);
+  assert.match(p.stderr, /Invalid HARNESS_DEPLOY_KEEP_BACKUPS/);
+  assert.equal(detachedLogs(home,'.out').length, 1);
+});
+
+test('harness-service start leaves the caller job and reports the rerun failure', { skip: process.platform !== 'win32' }, () => {
+  const home = spaced('detached-service');
+  const p = spawnSync('powershell.exe', ['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+    path.join(repo,'scripts/harness-service.ps1'),'start','-Port','18899','-HarnessHome',home],
+    {cwd:repo, encoding:'utf8', timeout:60000, windowsHide:true});
+  assert.ifError(p.error);
+  assert.equal(p.status, 1, p.stdout+p.stderr);
+  assert.match(p.stdout, /Running outside the caller's job object/);
+  assert.match(p.stderr, /deploy-state-18899\.json/);
+  assert.equal(detachedLogs(home,'.err').length, 1);
+});

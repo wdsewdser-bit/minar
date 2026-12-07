@@ -11,6 +11,7 @@ param(
     [switch]$Hot,
     [switch]$SkipCliInstall,
     [switch]$Force,
+    [switch]$Detached,   # internal: set on the rerun outside the caller's job object
     [ValidateRange(0,3600)][int]$IdleWaitSeconds = 60,
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
     [string]$ReleaseRoot = 'D:\harness-releases',
@@ -22,6 +23,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'instance-tools.ps1')
+# 会冷启动服务的路径要脱离调用者的作业对象 / Cold starts must not stay in the caller's job object.
+if (!$DryRun -and !$StageOnly -and !$Hot) {
+    $detachedExit = Invoke-HarnessOutsideJob $PSCommandPath $PSBoundParameters (Join-Path $HarnessHome 'logs')
+    if ($null -ne $detachedExit) { exit $detachedExit }
+}
 try {
     & (Join-Path $PSScriptRoot 'disk-check.ps1') -WarnThresholdGB 15 -Port $Port
 } catch {
@@ -57,6 +63,8 @@ if (!$PSBoundParameters.ContainsKey('LanAddress')) {
         $LanAddress = @([regex]::Matches($last, '--lan-address\s+"?([0-9.]+)') | ForEach-Object { $_.Groups[1].Value })
     }
 }
+# -File 传不了数组，多个地址按逗号分隔传入 / -File cannot pass arrays; accept comma-separated addresses.
+$LanAddress = @($LanAddress -split ',' | Where-Object { $_ })
 if (!$PSBoundParameters.ContainsKey('Keep') -and $env:HARNESS_DEPLOY_KEEP_BACKUPS) {
     $parsedKeep = 0
     if (![int]::TryParse($env:HARNESS_DEPLOY_KEEP_BACKUPS, [ref]$parsedKeep) -or $parsedKeep -lt 1 -or $parsedKeep -gt 10000) {
