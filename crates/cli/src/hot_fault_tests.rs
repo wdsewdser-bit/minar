@@ -1,7 +1,7 @@
 //! The real keeper drives OS peers over their normal stdio. A staged Node executable
 //! interprets its first argument ("__keeper_brain") as the synthetic release's script.
 use super::*;
-use std::{fs, process::Command as HostCommand, time::Duration};
+use std::{fs, process::Command as HostCommand, sync::OnceLock, time::Duration};
 
 const PEER: &str = r#"
 const fs = require('node:fs');
@@ -99,14 +99,39 @@ fn stage(root: &Path, label: &str, commit: &str, node: &Path) -> PathBuf {
     dir
 }
 
+/// Windows scans a new executable on its first launch (up to tens of seconds when
+/// several arrive at once), and a standard user cannot hard-link node.exe out of
+/// Program Files, so copying it into every release missed the 12 s settle. Keep one
+/// user-owned copy, launch it once, and let `stage` hard-link from that.
+fn fixture_node() -> PathBuf {
+    static NODE: OnceLock<PathBuf> = OnceLock::new();
+    NODE.get_or_init(|| {
+        let result = HostCommand::new("node")
+            .args(["-p", "process.execPath"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let installed = PathBuf::from(std::str::from_utf8(&result.stdout).unwrap().trim());
+        let size = fs::metadata(&installed).unwrap().len();
+        let copy = std::env::temp_dir().join(format!("harness-fixture-node-{size}.exe"));
+        if !copy.exists() {
+            // Publish only a finished copy. A hard link, unlike a rename, also works while
+            // the scanner still has the new file open; the warm launch below checks it.
+            let partial = copy.with_extension(std::process::id().to_string());
+            fs::copy(&installed, &partial).unwrap();
+            let _ = fs::hard_link(&partial, &copy);
+            let _ = fs::remove_file(&partial);
+        }
+        let warm = HostCommand::new(&copy).args(["-e", "0"]).status().unwrap();
+        assert!(warm.success());
+        copy
+    })
+    .clone()
+}
+
 async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<String>, Vec<String>) {
     let tmp = tempfile::tempdir().unwrap();
-    let result = HostCommand::new("node")
-        .args(["-p", "process.execPath"])
-        .output()
-        .unwrap();
-    assert!(result.status.success());
-    let node = PathBuf::from(std::str::from_utf8(&result.stdout).unwrap().trim());
+    let node = fixture_node();
     let old = stage(tmp.path(), "old", &"a".repeat(40), &node);
     let new = stage(tmp.path(), "new", &"b".repeat(40), &node);
     fs::write(tmp.path().join("scenario"), scenario).unwrap();
