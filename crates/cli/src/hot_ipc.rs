@@ -46,6 +46,7 @@ mod windows {
     use std::{
         pin::Pin,
         task::{Context, Poll},
+        time::Duration,
     };
     use tokio::{
         io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -53,6 +54,8 @@ mod windows {
             ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
         },
     };
+
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     pub(crate) enum Stream {
         Client(NamedPipeClient),
@@ -136,7 +139,45 @@ mod windows {
                 "expected a local named pipe",
             ));
         }
-        Ok(Stream::Client(ClientOptions::new().open(endpoint)?))
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match ClientOptions::new().open(endpoint) {
+                Ok(client) => return Ok(Stream::Client(client)),
+                // The listener creates the next instance when it accepts.
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(err);
+                    }
+                    tokio::time::sleep_until((now + Duration::from_millis(10)).min(deadline)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    async fn hot_ipc_connect_retries_busy_pipe_until_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = format!(
+            r"\\.\pipe\minar-hot-busy-{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        let mut listener = bind(&endpoint).unwrap();
+        let _first = connect(&endpoint).await.unwrap();
+        let busy = ClientOptions::new().open(&endpoint).unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(ERROR_PIPE_BUSY as i32));
+        let expired = tokio::time::timeout(Duration::from_secs(5), connect(&endpoint))
+            .await
+            .expect("busy retries must stop at the connection deadline");
+        assert!(matches!(expired, Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)));
+
+        // join! polls the retry first, before accept can create a spare instance.
+        let (second, accepted) = tokio::join!(biased; connect(&endpoint), listener.accept());
+        assert!(second.is_ok());
+        assert!(accepted.is_ok());
+        assert!(listener.accept().await.is_ok());
     }
 }
 

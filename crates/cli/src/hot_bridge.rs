@@ -32,6 +32,7 @@ pub(crate) enum BridgeCommand {
 }
 
 const CHUNK: usize = 8192;
+const GAP_OUTPUT_CHUNKS: usize = (16 * 1024 * 1024) / CHUNK;
 
 struct ChildIo {
     stdin: mpsc::Sender<Vec<u8>>,
@@ -65,7 +66,7 @@ impl OwnedChild {
         } = child;
         // Bounded in bytes even with no brain attached. Once full, the child's
         // OS stdout pipe supplies backpressure; no line parsing or spill log.
-        let (out_tx, out_rx) = mpsc::channel(8);
+        let (out_tx, out_rx) = mpsc::channel(GAP_OUTPUT_CHUNKS);
         std::thread::spawn(move || {
             let mut buf = [0; CHUNK];
             while let Ok(n) = stdout.read(&mut buf) {
@@ -254,8 +255,9 @@ rl.on('line',s=>console.log('echo:'+s+':'+process.pid));
 const t = setInterval(()=>{
   if (!fs.existsSync('make-output')) return;
   clearInterval(t);
-  for(let i=0;i<48;i++) process.stdout.write(i+':'+('x'.repeat(8192))+'\n');
   fs.writeFileSync('issued','yes');
+  for(let i=0;i<128;i++) process.stdout.write(i+':'+('x'.repeat(8192))+'\n');
+  process.stdout.write('gap-end\n', () => fs.writeFileSync('flushed','yes'));
 },5);
 "#,
             )
@@ -293,11 +295,17 @@ const t = setInterval(()=>{
             while !dir.path().join("issued").exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
+            // Verify the whole MiB was flushed to the keeper *without* a
+            // brain attached, including on Windows where Node writes block.
+            while !dir.path().join("flushed").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             let (mut new, ended) = open(&broker, attach()).await;
             assert_eq!(line(&mut new).await, "{\"ok\":true}\n");
-            for i in 0..48 {
+            for i in 0..128 {
                 assert_eq!(line(&mut new).await, format!("{i}:{}\n", "x".repeat(8192)));
             }
+            assert_eq!(line(&mut new).await, "gap-end\n");
             new.get_mut().write_all(b"new\n").await.unwrap();
             assert_eq!(line(&mut new).await, format!("echo:new:{pid}\n"));
             broker.stop_all().await;
