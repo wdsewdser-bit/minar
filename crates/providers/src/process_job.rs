@@ -4,7 +4,8 @@
 //! Windows 上所有桥接子进程（agy / node MCP 及其全部子孙）都被放进同一个
 //! `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object：即使服务被强杀、Tokio runtime
 //! 直接被丢弃（不会执行 `taskkill`），操作系统在进程终止时关闭 Job 句柄，
-//! 仍会连带终止整棵进程树，杜绝残留进程。
+//! 仍会连带终止整棵进程树，杜绝残留进程。keeper 持有的 Claude 桥接各用独立 Job，
+//! 停止时直接终止该 Job，不再启动 `taskkill`。
 
 use std::process::{Child, Command};
 
@@ -46,16 +47,14 @@ pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child>
     }
 }
 
-/// Keeper-owned trees must not escape the keeper's Windows Job.
-pub(crate) fn spawn_child_required(build: impl Fn() -> Command) -> std::io::Result<Child> {
-    #[cfg(windows)]
-    {
-        let job =
-            shared_job().ok_or_else(|| std::io::Error::other("keeper Job Object unavailable"))?;
-        harness_tools::spawn_in_job(&mut build(), &job)
-    }
-    #[cfg(not(windows))]
-    {
-        build().spawn()
-    }
+/// Each keeper-owned tree gets a kill-on-close Job of its own, so stopping one
+/// bridge terminates exactly its tree in-process. `taskkill.exe` stalled for
+/// 7–32 s under concurrent process load, holding up bridge_stop and hot switches.
+#[cfg(windows)]
+pub(crate) fn spawn_child_own_job(
+    build: impl Fn() -> Command,
+) -> std::io::Result<(Child, harness_tools::JobObject)> {
+    let job = harness_tools::JobObject::new()?;
+    let child = harness_tools::spawn_in_job(&mut build(), &job)?;
+    Ok((child, job))
 }
