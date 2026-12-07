@@ -1,7 +1,59 @@
-# Shared Windows instance helpers. Dot-source from deploy.ps1 or acceptance.ps1.
+# Shared Windows instance helpers. Dot-source from deploy.ps1, harness-service.ps1 or acceptance.ps1.
 function QuoteArg([string]$Value) {
     if ($Value.Contains('"') -or $Value.Contains([char]10) -or $Value.Contains([char]13)) { throw 'Quotes/newlines are not supported in paths/arguments' }
     return '"' + $Value.TrimEnd('\') + '"'
+}
+# Claude 桌面版自动更新会结束它自己作业对象里的进程，从会话里冷启动的服务因此一起停掉；
+# 该作业不允许子进程脱离，只能经 WMI 在作业外重跑整个脚本。
+# A desktop app update takes down everything in its job object, which forbids breakaway.
+function Test-HarnessInJob {
+    if ($env:OS -ne 'Windows_NT') { return $false }
+    if (!('Harness.Native.Job' -as [type])) {
+        Add-Type -Namespace Harness.Native -Name Job -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);'
+    }
+    $inJob = $false
+    if (![Harness.Native.Job]::IsProcessInJob([Diagnostics.Process]::GetCurrentProcess().Handle, [IntPtr]::Zero, [ref]$inJob)) { throw 'IsProcessInJob failed' }
+    return $inJob
+}
+function Open-HarnessLog([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path)) { return $null }
+    # The started service inherits the write handle and keeps it, so share both ways.
+    return New-Object IO.StreamReader([IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite'), [Text.Encoding]::UTF8)
+}
+# Returns $null when the caller should carry on in this process, otherwise the exit code of the rerun.
+# The calling script must declare a [switch]$Detached parameter.
+function Invoke-HarnessOutsideJob([string]$Script, $Bound, [string]$LogDir) {
+    if ($Bound.ContainsKey('Detached') -or !(Test-HarnessInJob)) { return $null }
+    $arguments = foreach ($name in $Bound.Keys) {
+        $value = $Bound[$name]
+        if ($value -is [Management.Automation.SwitchParameter]) { if ($value) { "-$name" } }
+        else { "-$name $(QuoteArg (@($value) -join ','))" }
+    }
+    $LogDir = [IO.Path]::GetFullPath($LogDir)
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    $base = Join-Path $LogDir "detached-$(Get-Date -Format 'yyyyMMddTHHmmssfff')-$PID"
+    $inner = "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $(QuoteArg $Script) $($arguments -join ' ') -Detached"
+    # Redirect to files, never a pipe back to the caller: the service would hold the pipe open forever.
+    $command = 'cmd.exe /d /s /c "chcp 65001 >nul & ' + "$inner >$(QuoteArg "$base.out") 2>$(QuoteArg "$base.err")" + '"'
+    # This block replaces WMI's default environment, so the rerun sees the caller's variables
+    # without secrets touching a file or a command line.
+    $environment = [string[]]@([Environment]::GetEnvironmentVariables().GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" })
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0; EnvironmentVariables=$environment}
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$command; CurrentDirectory=[Environment]::CurrentDirectory; ProcessStartupInformation=$startup}
+    if ($created.ReturnValue -ne 0) { throw "Cannot leave the caller's job object: WMI process create returned $($created.ReturnValue)" }
+    $process = [Diagnostics.Process]::GetProcessById([int]$created.ProcessId)
+    $null = $process.Handle   # keeps ExitCode readable after exit
+    Write-Host "Running outside the caller's job object (PID $($process.Id); continues if this command is interrupted). Output: $base.out / .err"
+    $reader = $null
+    do {
+        $done = $process.WaitForExit(500)
+        if (!$reader) { $reader = Open-HarnessLog "$base.out" }
+        if ($reader) { $text = $reader.ReadToEnd(); if ($text) { Write-Host -NoNewline $text } }
+    } until ($done)
+    if ($reader) { $reader.Dispose() }
+    $reader = Open-HarnessLog "$base.err"
+    if ($reader) { $text = $reader.ReadToEnd(); $reader.Dispose(); if ($text) { [Console]::Error.Write($text) } }
+    return $process.ExitCode
 }
 function Test-HarnessPortInUse([int]$InstancePort) {
     foreach ($endpoint in [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()) {
