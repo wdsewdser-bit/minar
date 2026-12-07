@@ -19,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-const HELP: &str = "harness keeper run <local-ipc> [--brain <staged-release> -- <serve flags>]\nharness keeper status <local-ipc> [deploy-id]\nharness keeper preflight <release-dir> <data-dir> <config-file>";
+const HELP: &str = "harness keeper run <local-ipc> [--brain <staged-release> -- <serve flags>]\nharness keeper status <local-ipc> [deploy-id]\nharness keeper preflight <release-dir> <data-dir> <config-file>\nManaged keeper-only serve flag: --deploy-state <file>";
 
 pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     if args.len() >= 5 && args[0] == "run" && args[2] == "--brain" && args[4] == "--" {
@@ -484,7 +484,24 @@ impl KeeperClaudeRunner {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::{io::BufRead, time::Duration};
+    use std::{future::Future, io::BufRead, time::Duration};
+    use tokio::time::Instant;
+
+    async fn duplex_phase<T, E: std::fmt::Debug>(
+        deadline: Instant,
+        name: &str,
+        operation: impl Future<Output = Result<T, E>>,
+    ) -> T {
+        let started = Instant::now();
+        let result = tokio::time::timeout_at(deadline, operation).await;
+        let elapsed = started.elapsed();
+        eprintln!("keeper duplex {name}: {elapsed:?}");
+        match result {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => panic!("keeper duplex {name} failed after {elapsed:?}: {error:?}"),
+            Err(_) => panic!("keeper duplex {name} timed out after {elapsed:?} (10s total budget)"),
+        }
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hot_keeper_runner_duplex_and_status_without_brain() {
@@ -514,32 +531,51 @@ mod tests {
         let path = dir.path().join("fixture.cjs");
         std::fs::write(&path, b"require('node:readline').createInterface({input:process.stdin}).on('line',s=>console.log(s));").unwrap();
         let checkout = dir.path().to_owned();
-        let reader = tokio::task::spawn_blocking(move || {
-            let runner = KeeperClaudeRunner::new(endpoint);
-            let SpawnedClaudeBridge {
-                mut stdin,
-                stdout,
-                kill,
-            } = runner
-                .spawn(Path::new("node"), &path, &checkout, &[])
-                .expect("spawn fixture");
-            let read = std::thread::spawn(move || {
-                let mut stdout = std::io::BufReader::new(stdout);
-                let mut line = String::new();
-                stdout.read_line(&mut line).unwrap();
-                line
-            });
-            // Provider stdout is already waiting when stdin writes the first RPC.
-            std::thread::sleep(Duration::from_millis(100));
-            writeln!(stdin, "duplex").unwrap();
-            let line = read.join().unwrap();
-            kill();
-            assert_eq!(line, "duplex\n");
-        });
-        tokio::time::timeout(Duration::from_secs(10), reader)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let bridge_id = "duplex-fixture";
+        let runner = KeeperClaudeRunner::new(endpoint.clone());
+        let SpawnedClaudeBridge {
+            mut stdin, stdout, ..
+        } = duplex_phase(deadline, "spawn/attach", async move {
+            tokio::task::spawn_blocking(move || {
+                runner.spawn_with_id(bridge_id.into(), Path::new("node"), &path, &checkout, &[])
+            })
             .await
-            .unwrap()
-            .unwrap();
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())
+        })
+        .await;
+        let (line, _stdin) = duplex_phase(deadline, "echo", async move {
+            tokio::task::spawn_blocking(move || -> io::Result<_> {
+                let (reading, ready) = std::sync::mpsc::sync_channel(0);
+                let read = std::thread::spawn(move || -> io::Result<String> {
+                    let mut stdout = std::io::BufReader::new(stdout);
+                    let mut line = String::new();
+                    let _ = reading.send(());
+                    stdout.read_line(&mut line)?;
+                    Ok(line)
+                });
+                ready
+                    .recv()
+                    .map_err(|_| io::Error::other("echo reader exited before starting"))?;
+                writeln!(stdin, "duplex")?;
+                let line = read.join().expect("echo reader panicked")?;
+                Ok((line, stdin))
+            })
+            .await
+            .map_err(io::Error::other)?
+        })
+        .await;
+        assert_eq!(line, "duplex\n", "keeper duplex echo mismatch");
+
+        // The production kill closure sends this same IPC request but discards the
+        // reply; check the actual keeper acknowledgement to isolate cleanup failures.
+        duplex_phase(
+            deadline,
+            "stop ACK",
+            request(&endpoint, &json!({"op":"bridge_stop","bridge_id":bridge_id})),
+        )
+        .await;
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
     }

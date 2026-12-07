@@ -55,6 +55,14 @@ impl PermissionManager {
             .contains(&(self.approval_session(session_id).to_owned(), action.to_owned()))
     }
 
+    pub(super) fn hot_always_rules(&self) -> BTreeSet<(String, String)> {
+        self.always_rules.lock().expect("always_rules").clone()
+    }
+
+    pub(super) fn restore_hot_always_rules(&self, rules: BTreeSet<(String, String)>) {
+        *self.always_rules.lock().expect("always_rules") = rules;
+    }
+
     pub fn request_permission(
         &self,
         session_id: &str,

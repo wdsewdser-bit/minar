@@ -9,6 +9,8 @@ name = "harness"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+tempfile = "3"
 harness-process = { path = "../process" }
 harness-tools = { path = "../tools" }
 ratatui = { workspace = true }
@@ -34,6 +36,5 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 futures-core = "0.3"
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tokio-util = { version = "0.7", default-features = false }
