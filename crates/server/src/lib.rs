@@ -132,6 +132,8 @@ impl HotWriteGate {
     }
 }
 
+mod web_release;
+
 #[derive(Clone)]
 pub struct Server {
     hot_ingress: Option<HotWriteGate>,
@@ -143,6 +145,7 @@ pub struct Server {
     rpc_read_slots: Arc<tokio::sync::Semaphore>,
     pub runtime: Option<Arc<runtime_bridge::RuntimeService>>,
     pub web_dist: Option<PathBuf>,
+    web_overlay: Option<web_release::WebOverlay>,
     lan_entries: Arc<std::sync::RwLock<Vec<Option<String>>>>,
 }
 pub(crate) async fn blocking<T: Send + 'static>(
@@ -177,6 +180,7 @@ impl Server {
             allowlist,
             runtime: None,
             web_dist: None,
+            web_overlay: None,
             lan_entries: Arc::new(std::sync::RwLock::new(Vec::new())),
         })
     }
@@ -210,6 +214,22 @@ impl Server {
         self.web_dist = Some(web_dist);
         self
     }
+    /// WebOnly is enabled only by the managed launch path. The instance id is
+    /// deliberately not persisted or transferred during a full hot deployment.
+    pub fn with_web_overlay(mut self, home: &Path, port: u16) -> Result<Self> {
+        self.web_overlay = Some(web_release::WebOverlay::new(home, port)?);
+        Ok(self)
+    }
+
+    async fn serving_web_dist(&self) -> Option<PathBuf> {
+        if let Some(overlay) = &self.web_overlay {
+            if let Some(dist) = overlay.current_dist().await {
+                return Some(dist);
+            }
+        }
+        self.web_dist.clone()
+    }
+
     /// 回环入口路由 / Loopback ingress router.
     pub fn router(self) -> Router {
         self.router_with(false)
@@ -419,6 +439,14 @@ async fn healthz(State(server): State<Server>) -> Json<Value> {
         "protocol_major": 1,
         "backend_commit": env!("HARNESS_BUILD_COMMIT"),
     });
+    if let Some(dist) = server.serving_web_dist().await {
+        if let Some(commit) = web_release::build_commit(&dist).await {
+            body["frontend_commit"] = json!(commit);
+        }
+    }
+    if let Some(overlay) = &server.web_overlay {
+        body["frontend_overlay_id"] = json!(overlay.id);
+    }
     if let Some(warnings) = server
         .runtime
         .as_ref()
@@ -431,7 +459,7 @@ async fn healthz(State(server): State<Server>) -> Json<Value> {
 }
 
 async fn index(State(server): State<Server>) -> Response {
-    if let Some(dist) = &server.web_dist {
+    if let Some(dist) = server.serving_web_dist().await {
         let index_path = dist.join("index.html");
         if let Ok(bytes) = tokio::fs::read(&index_path).await {
             return (
@@ -452,29 +480,42 @@ async fn static_asset(
     axum::extract::Path(path): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(dist) = &server.web_dist else {
+    // Nothing to serve: stay a plain 404, whatever the path looks like.
+    if server.web_dist.is_none() && server.web_overlay.is_none() {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    let Ok(base) = std::fs::canonicalize(dist) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    }
     let rel = Path::new(&path);
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let candidate = base.join(rel);
-    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+    let selected = if rel.starts_with("assets") {
+        // A page fetched just before a WebOnly switch may still request a
+        // hashed chunk afterwards. Keep hashed chunks from this brain's
+        // overlays available, alongside the release's original assets.
+        let mut selected = None;
+        if let Some(overlay) = &server.web_overlay {
+            selected = web_release::asset_in(&overlay.root.join("assets"), rel.strip_prefix("assets").unwrap()).await;
+        }
+        if selected.is_none() {
+            if let Some(dist) = &server.web_dist {
+                selected = web_release::asset_in(dist, rel).await;
+            }
+        }
+        selected
+    } else if let Some(dist) = server.serving_web_dist().await {
+        web_release::asset_in(&dist, rel).await
+    } else {
+        None
+    };
+    let Some((base, canonical)) = selected else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    if !canonical.starts_with(&base) || !canonical.is_file() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
     // 构建时预压缩的同名 .gz 优先 / Prefer the .gz sibling produced at build time.
     let gzip = accepts_gzip(&headers);
     let packed = if gzip {
         let mut name = canonical.clone().into_os_string();
         name.push(".gz");
-        match std::fs::canonicalize(name) {
+        match tokio::fs::canonicalize(name).await {
             Ok(p) if p.starts_with(&base) => tokio::fs::read(p).await.ok(),
             _ => None,
         }

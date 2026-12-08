@@ -9,6 +9,7 @@ param(
     [switch]$Rollback,
     [switch]$Managed,
     [switch]$Hot,
+    [switch]$WebOnly,
     [switch]$SkipCliInstall,
     [switch]$Force,
     [switch]$Detached,   # internal: set on the rerun outside the caller's job object
@@ -24,14 +25,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'instance-tools.ps1')
 # 会冷启动服务的路径要脱离调用者的作业对象 / Cold starts must not stay in the caller's job object.
-if (!$DryRun -and !$StageOnly -and !$Hot) {
+if (!$DryRun -and !$StageOnly -and !$Hot -and !$WebOnly) {
     $detachedExit = Invoke-HarnessOutsideJob $PSCommandPath $PSBoundParameters (Join-Path $HarnessHome 'logs')
     if ($null -ne $detachedExit) { exit $detachedExit }
 }
-try {
-    & (Join-Path $PSScriptRoot 'disk-check.ps1') -WarnThresholdGB 15 -Port $Port
-} catch {
-    Write-Host "[$([DateTime]::UtcNow.ToString('o'))] WARNING: Disk check failed: $_" -ForegroundColor Yellow
+if (!$WebOnly) {
+    try {
+        & (Join-Path $PSScriptRoot 'disk-check.ps1') -WarnThresholdGB 15 -Port $Port
+    } catch {
+        Write-Host "[$([DateTime]::UtcNow.ToString('o'))] WARNING: Disk check failed: $_" -ForegroundColor Yellow
+    }
+} else {
+    . (Join-Path $PSScriptRoot 'deploy-web-only.ps1')
 }
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:npm_config_yes = 'true'
@@ -700,6 +705,9 @@ function Retention {
 }
 
 try {
+    if ($WebOnly -and ($StageOnly -or $Hot -or $Rollback -or $Managed -or $Force)) {
+        throw '-WebOnly cannot be combined with -StageOnly, -Hot, -Rollback, -Managed or -Force'
+    }
     if ($StageOnly -and ($Force -or $Rollback -or $Managed -or $Hot)) { throw '-StageOnly cannot be combined with -Force or -Rollback, -Managed or -Hot' }
     if ($Hot -and ($Force -or $Rollback -or $Managed)) { throw '-Hot cannot be combined with -Force, -Rollback or -Managed' }
     $Hash = GitValue @('rev-parse','--verify',"$Commit^{commit}")
@@ -713,6 +721,10 @@ try {
         $Target = $state.previous
     }
     if ($DryRun) {
+        if ($WebOnly) {
+            Log "DRY RUN WEB ONLY: build committed frontend $Hash; require a serving managed brain on port $Port; no Rust build, restart, history or deploy-state write"
+            exit 0
+        }
         if ($StageOnly) {
             Log "DRY RUN STAGE: build/reuse ${Hash} in $ReleaseRoot only; no deploy or process action"
             exit 0
@@ -738,13 +750,17 @@ try {
         exit 0
     }
     New-Item -ItemType Directory -Path $HarnessHome,$ReleaseRoot,(Join-Path $HarnessHome 'logs') -Force | Out-Null
-    if (!$StageOnly -and !$Hot) { $BackupRoot = ResolveBackupRoot $HarnessHome -CreateIfMissing }
+    if (!$StageOnly -and !$Hot -and !$WebOnly) { $BackupRoot = ResolveBackupRoot $HarnessHome -CreateIfMissing }
     # Serialize across ports in the same home and across homes sharing build/release storage.
     $Locks += LockFile (Join-Path $HarnessHome 'deploy.lock')
     $Locks += LockFile (Join-Path $ReleaseRoot '.deploy.lock')
     # Re-read state only after locking (the pre-lock value is for dry-run planning only).
     $state = $null
     if (Test-Path -LiteralPath $StatePath) { $state = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json }
+    if ($WebOnly) {
+        Publish-WebOnly $Hash (InspectCurrent $state)
+        exit 0
+    }
     if (!$Rollback) {
         $Target = [pscustomobject]@{release=(Join-Path $ReleaseRoot $Hash.Substring(0,12))}
         $Target = BuildRelease $Hash
@@ -858,7 +874,7 @@ try {
 } catch {
     $reason = $_.Exception.Message
     Log "FAILED: $reason"
-    if (!$DryRun -and (Test-Path -LiteralPath $HarnessHome)) {
+    if (!$DryRun -and !$WebOnly -and (Test-Path -LiteralPath $HarnessHome)) {
         try { WriteHistory 'failed' $reason } catch { Log "WriteHistory write failed: $_" }
     }
     if ($Stopped) {

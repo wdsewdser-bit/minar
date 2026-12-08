@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildWarning, claimBuildReload, confirmBuildLoaded, createBuildVersionCheck, reloadTarget } from "../src/buildVersion.ts";
+import { buildWarning, claimBuildReload, confirmBuildLoaded, createBuildVersionCheck, reloadTarget, watchBuildVisibility } from "../src/buildVersion.ts";
 import { ComposerDrafts } from "../src/composerDraftCore.ts";
 
 test("matching builds are silent; mismatched and unmarked builds warn clearly", () => {
@@ -79,4 +79,46 @@ test("drafts in the home composer and inactive sessions prevent data loss on rel
   assert.equal(drafts.hasDraft(), true);
   drafts.set("session-1", "");
   assert.equal(drafts.hasDraft(), false);
+});
+
+test("the served frontend, not the brain build, controls the banner and reload guard", async () => {
+  const third = "c".repeat(40);
+  let info: object = { backend_commit: oldCommit, frontend_commit: newCommit };
+  const results: [string, string | undefined][] = [];
+  const seen: [string, string | undefined][] = [];
+  const old = createBuildVersionCheck(oldCommit, (warning, target) => results.push([warning, target]),
+    async () => Response.json(info));
+  const current = createBuildVersionCheck(newCommit, (warning, target) => seen.push([warning, target]),
+    async () => Response.json(info));
+  await old.check();
+  assert.equal(results.at(-1)?.[1], newCommit);
+  await current.check();
+  assert.deepEqual(seen.at(-1), ["", undefined], "different backend must not cause a reload");
+  info = { backend_commit: oldCommit, frontend_commit: third };
+  await current.check();
+  assert.equal(seen.at(-1)?.[1], third);
+  info = { backend_commit: oldCommit }; // old server fallback
+  await current.check();
+  assert.equal(seen.at(-1)?.[1], oldCommit);
+});
+
+test("dev preview makes no version check request", async () => {
+  const check = createBuildVersionCheck("dev", () => assert.fail("unexpected version warning"),
+    async () => assert.fail("unexpected fetch"));
+  await check.check();
+});
+
+
+test("returning to the foreground checks once and cleanup stops checks", () => {
+  const page = Object.assign(new EventTarget(), { visibilityState: "hidden" as DocumentVisibilityState });
+  let checks = 0;
+  const stop = watchBuildVisibility(page, () => { checks++; });
+  page.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(checks, 0);
+  page.visibilityState = "visible";
+  page.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(checks, 1);
+  stop();
+  page.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(checks, 1);
 });

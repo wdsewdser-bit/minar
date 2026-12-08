@@ -238,6 +238,9 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     server = server
         .with_runtime(runtime)
         .with_web_dist(web_dist);
+    if managed.is_some() {
+        server = server.with_web_overlay(&auth_dir, port)?;
+    }
     if hot_manifest.is_none(){
         server.auth.bootstrap(&load_or_create_key(&auth_dir)?,now_ms())?;
     }

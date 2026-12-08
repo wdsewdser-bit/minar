@@ -7,7 +7,7 @@ import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
-import { claimBuildReload, createBuildVersionCheck, webCommit } from "./buildVersion.ts";
+import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
 import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
 import { hasActiveModal } from "./modalStack.ts";
@@ -144,7 +144,10 @@ export function App() {
     setBuildMismatch(warning);
     setBuildReloadTarget(target);
   });
-  onMount(() => { void buildVersion.check(); });
+  onMount(() => {
+    onCleanup(watchBuildVisibility(document, () => { void buildVersion.check(); }));
+    void buildVersion.check();
+  });
   onCleanup(buildVersion.cancel);
   const [actionFeedback,setActionFeedback]=createSignal("");
   const [timelineContainer, setTimelineContainer] = createSignal<HTMLDivElement>();
