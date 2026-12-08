@@ -229,7 +229,7 @@ async fn hot_deploy_transfers_claude_daemon_and_chromium_together() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, bridge npm ci, and a local IPC endpoint; no real upstream calls"]
 async fn hot_deploy_retains_a_busy_claude_run_across_two_brain_processes() {
-    run_hot_deploy(FixtureMode::Batch).await;
+    run_hot_deploy(FixtureMode::BridgeRefresh).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -297,7 +297,7 @@ async fn external_hot(new: &Path, endpoint: &str) {
 
 #[derive(Clone, Copy, PartialEq)]
 enum FixtureMode {
-    Batch,
+    BridgeRefresh,
     KeeperProcesses,
     Approval,
     KeeperWait,
@@ -311,6 +311,7 @@ enum FixtureMode {
 async fn run_hot_deploy(mode: FixtureMode) {
     let with_processes = mode == FixtureMode::KeeperProcesses;
     let with_approval = mode == FixtureMode::Approval;
+    let with_refresh = mode == FixtureMode::BridgeRefresh;
     let with_child = matches!(mode, FixtureMode::Child | FixtureMode::BackgroundChild);
     let background = mode == FixtureMode::BackgroundChild;
     let with_keeper_wait = mode == FixtureMode::KeeperWait;
@@ -330,14 +331,35 @@ async fn run_hot_deploy(mode: FixtureMode) {
     );
     // Stage beside the built binary for this test so release executables can
     // always be hard links. The fixture uses the installed node in place.
-    let tmp = if with_keeper_bash {
+    let tmp = if with_keeper_bash || with_refresh {
         tempfile::tempdir_in(Path::new(HARNESS).parent().unwrap()).unwrap()
     } else {
         tempfile::tempdir().unwrap()
     };
     let root = tmp.path();
-    let old = stage(root, &repo, OLD, with_keeper_bash);
-    let new = stage(root, &repo, NEW, with_keeper_bash);
+    let old = stage(root, &repo, OLD, with_keeper_bash || with_refresh);
+    let new = stage(root, &repo, NEW, with_keeper_bash || with_refresh);
+    let bridge_turns = root.join("bridge-turns.jsonl");
+    if with_refresh {
+        for (release, version) in [(&old, OLD), (&new, NEW)] {
+            let path = release.join("bridge/claude/main.mjs");
+            let body = fs::read_to_string(&path).unwrap().replace(
+                "emitEvent: (ev) => {",
+                &format!(
+                    "emitEvent: (ev) => {{\n          if (ev.event === 'turn_completed') appendFileSync({}, JSON.stringify({{version:{}, pid:process.pid, native:ev.data.session_id, cacheRead:ev.data.usage.perRequest[0]?.cache_read}}) + '\\n');",
+                    json!(harness_process::path_for_node(&bridge_turns)), json!(version),
+                )
+            );
+            let body = if version == OLD {
+                // The protocol-6 bridge currently deployed has no readiness bit.
+                body.replace("await sendResponse(id, session.getStatus());",
+                    "const status = session.getStatus(); delete status.hot_replace_ready; await sendResponse(id, status);")
+            } else { body };
+            // The staged JS was hard-linked; only the local fixture copy is patched.
+            fs::remove_file(&path).unwrap();
+            fs::write(path, "import { appendFileSync } from 'node:fs';\n".to_owned() + &body).unwrap();
+        }
+    }
     let auth = root.join("auth");
     let data = root.join("data");
     let home = root.join("home");
@@ -376,6 +398,9 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     if with_child {
         upstream_cmd.arg(if background { "--background-child" } else { "--child" }).arg(harness_process::path_for_node(&after_gate).as_os_str());
+    }
+    if with_refresh {
+        upstream_cmd.arg("--bridge-refresh");
     }
     if with_approval {
         upstream_cmd.arg("--approval");
@@ -886,6 +911,39 @@ async fn run_hot_deploy(mode: FixtureMode) {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    if with_refresh {
+        let turns = || fs::read_to_string(&bridge_turns).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()).collect::<Vec<_>>();
+        let before = turns();
+        assert_eq!(before.len(), 1, "adoption must not send a second turn: {before:?}");
+        assert_eq!(before[0]["version"], OLD);
+        let old_bridge_pid = before[0]["pid"].as_u64().unwrap() as u32;
+        assert!(process_running(old_bridge_pid), "the adopted bridge must still be alive");
+        // Give the adopted query's bounded quota tail time to drain before sending a new turn.
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        rpc(&mut ws, "after-go", "turn.send", json!({"session_id":sid,
+            "content":[{"type":"text","text":"Ask for the synthetic codeword again"}],
+            "delivery":"queue","skip_prefetch":true,"command":cmd("hot-after-go")})).await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let session = rpc(&mut ws, "refreshed", "session.get",
+                json!({"session_id":sid,"include":"timeline"})).await;
+            if session["summary"]["state"] == "idle" && session["messages"].to_string().contains("resumed codeword: SAPPHIRE") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "fresh bridge did not resume: {session}; report={:?}", fs::read_to_string(&report));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let after = turns();
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert_eq!(after[1]["version"], NEW);
+        assert_ne!(after[1]["pid"], before[0]["pid"]);
+        assert!(!before[0]["native"].as_str().unwrap().is_empty());
+        assert_eq!(after[1]["native"], before[0]["native"], "{after:?}");
+        assert_eq!(after[1]["cacheRead"], 64, "{after:?}");
+        let wire: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+        assert_eq!(wire["resumed_history"], true, "{wire}");
+    }
     if let Some(child) = shell_child {
         // Check before killing the keeper, so its own teardown cannot mask a leaked tree.
         assert!(!process_running(bash_pid.unwrap()), "original shell process survived job(cancel)");
@@ -982,7 +1040,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         .iter()
         .filter(|(kind, _, _)| kind == "run.finished")
         .collect();
-    let expected_runs = if cancel_run_code { 3 } else if background || with_keeper_bash { 2 } else { 1 }; // dispatch turn + exactly one owner notification
+    let expected_runs = if cancel_run_code { 3 } else if background || with_keeper_bash || with_refresh { 2 } else { 1 }; // dispatch turn + exactly one owner notification
     assert_eq!(started.len(), expected_runs, "{events:?}");
     assert_eq!(finished.len(), expected_runs, "{events:?}");
     for (begin, end) in started.iter().zip(&finished) { assert_eq!(begin.1, end.1); }

@@ -6,6 +6,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 const [reportPath, releaseDir, beforeGate, afterGate] = process.argv.slice(2);
 const withApproval = beforeGate === '--approval';
+const withRefresh = beforeGate === '--bridge-refresh';
 const withKeeperWait = beforeGate === '--keeper-wait';
 const withKeeperRunCode = beforeGate === '--keeper-runcode' || beforeGate === '--cancel-keeper-runcode';
 const cancelRunCode = beforeGate === '--cancel-keeper-runcode';
@@ -66,7 +67,7 @@ const runCodeBash = tool(11, 'run_code', {
   background: true, timeout_ms: 180000,
 });
 const launch = withKeeperRunCode ? runCodeBash : bash;
-const steps = withKeeperBash ? [launch, null, null, ...(cancelRunCode ? [null, null] : [])] : withApproval ? [write, null] : withKeeperWait ? [startWaitDaemon, null, null] : withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null];
+const steps = withKeeperBash ? [launch, null, null, ...(cancelRunCode ? [null, null] : [])] : withApproval ? [write, null] : withKeeperWait ? [startWaitDaemon, null, null] : withProcesses ? [start, open, deploy, read, mutate, null, null] : [deploy, read, null, ...(withRefresh ? [null] : [])];
 const deployRequest = withProcesses ? 3 : 1;
 const report = {
   requests: 0, models: [], tools: [], same_prefix: true,
@@ -87,7 +88,7 @@ function reply(res, model, index, tool, answer = 'hot deploy verified') {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': `req_minar_hot_${index}` });
   emit(res, { type: 'message_start', message: {
     id: `msg_minar_hot_${index}`, model, type: 'message', role: 'assistant',
-    content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 80, output_tokens: 1 },
+    content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 80, output_tokens: 1, ...(withRefresh && index === 4 && { cache_read_input_tokens: 64 }) },
   } });
   emit(res, { type: 'content_block_start', index: 0, content_block: tool
     ? { type: 'tool_use', id: tool.id, name: tool.name, input: {} } : { type: 'text', text: '' } });
@@ -242,6 +243,14 @@ async function request(req, res) {
     }
     report.models.push(body.model);
     if (withChild) return childPair(body, res, index);
+    if (withRefresh && index === 4) {
+      const history = body.messages.map(m => textOf(m.content)).join('\n');
+      report.resumed_history = history.includes('hot deploy verified') && history.includes('Ask for the synthetic codeword again');
+      if (!report.resumed_history) throw Error('the new bridge did not resume the native conversation');
+      report.tools.push(null);
+      save();
+      return reply(res, body.model, index, null, 'resumed codeword: SAPPHIRE');
+    }
     const prefix = JSON.stringify([body.system, body.tools]);
     firstPrefix ??= prefix;
     report.same_prefix &&= prefix === firstPrefix;

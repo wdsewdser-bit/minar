@@ -2205,12 +2205,104 @@ struct ClaudeSessionState {
     emitted_startup_warnings: bool,
     process: Option<Arc<BridgeProcessClient>>,
     process_channel: ClaudeChannel,
+    // Set only on adoption; never pushed into a hot handoff manifest.
+    adopted_bridge: Option<AdoptedBridge>,
     process_selfcheck: Option<ClaudeSelfCheckReport>,
     mcp_config_file: Option<PathBuf>,
 }
 
+#[derive(Default)]
+struct AdoptedBridge {
+    // Compatibility with the protocol-6 bridge already deployed: status has no
+    // readiness field. Observe SDK task evidence on the remaining stream.
+    sdk_work: HashMap<String, LegacySdkWork>,
+}
+
+#[derive(Default)]
+struct LegacySdkWork {
+    tasks: HashSet<String>,
+    untracked_agents: bool,
+    observed_snapshot: bool,
+}
+
+impl AdoptedBridge {
+    fn observe(&mut self, frame: &Value) {
+        if frame["event"] != "stream_message" {
+            return;
+        }
+        let msg = &frame["data"];
+        let Some(native) = msg["session_id"].as_str() else { return };
+        let work = self.sdk_work.entry(native.to_owned()).or_default();
+        match (msg["type"].as_str(), msg["subtype"].as_str()) {
+            (Some("system"), Some("background_tasks_changed")) => {
+                if let Some(tasks) = msg["tasks"].as_array() {
+                    work.tasks = tasks.iter().filter_map(|task| task["task_id"].as_str().map(str::to_owned)).collect();
+                    work.observed_snapshot = true;
+                    work.untracked_agents = false;
+                }
+            }
+            (Some("system"), Some("task_started" | "task_updated")) => {
+                if let Some(id) = msg["task_id"].as_str().filter(|_| {
+                    (msg["subtype"] == "task_started" && msg["is_backgrounded"].as_bool() != Some(false)) ||
+                    msg["patch"]["is_backgrounded"] == true
+                }) {
+                    work.tasks.insert(id.to_owned());
+                }
+            }
+            (Some("system"), Some("task_notification")) => {
+                if let Some(id) = msg["task_id"].as_str() {
+                    work.tasks.remove(id);
+                }
+            }
+            (Some("result"), _) if !work.observed_snapshot => {
+                let stats = &msg["subagent_stats"];
+                let background = stats["started_in_background"].as_u64().unwrap_or(0);
+                // Aggregate completion counts mix foreground and background agents,
+                // so only the whole population being settled proves this is clear.
+                let settled = ["completed", "failed"].into_iter()
+                    .filter_map(|key| stats[key].as_u64()).sum::<u64>() +
+                    ["parent", "user", "system"].into_iter()
+                    .filter_map(|key| stats["killed"][key].as_u64()).sum::<u64>();
+                if background > 0 && settled < stats["spawned"].as_u64().unwrap_or(background) {
+                    work.untracked_agents = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn legacy_ready(&self, status: &Value) -> bool {
+        status["state"] == "Idle" &&
+            self.sdk_work.values().all(|work| work.tasks.is_empty() && !work.untracked_agents) &&
+            ["requests", "open_tools"].into_iter()
+                .all(|key| status["pending"][key].as_array().is_some_and(Vec::is_empty))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn adopted_legacy_bridge_requires_terminal_sdk_work() {
+    let mut bridge = AdoptedBridge::default();
+    let status = json!({"state":"Idle", "pending":{"requests":[], "open_tools":[]}});
+    let frame = |sid:&str, mut data:Value| {
+        data["session_id"] = json!(sid);
+        json!({"event":"stream_message", "data":data})
+    };
+    assert!(bridge.legacy_ready(&status));
+    assert!(!bridge.legacy_ready(&json!({"state":"Idle", "pending":{"requests":["ongoing"],"open_tools":[]}})));
+    bridge.observe(&frame("old-window", json!({"type":"result","subagent_stats":{
+        "started_in_background":1,"spawned":2,"completed":1}})));
+    bridge.observe(&frame("new-window", json!({"type":"system","subtype":"background_tasks_changed","tasks":[]})));
+    assert!(!bridge.legacy_ready(&status), "another window cannot clear unfinished old tasks");
+    bridge.observe(&frame("old-window", json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"one"}]})));
+    assert!(!bridge.legacy_ready(&status));
+    bridge.observe(&frame("old-window", json!({"type":"system","subtype":"task_notification","task_id":"one"})));
+    assert!(bridge.legacy_ready(&status));
+}
+
 impl ClaudeSessionState {
     fn cleanup_process_and_files(&mut self) {
+        self.adopted_bridge = None;
         // Only the live observation cache is reset; a reserved transcript anchor survives.
         self.safe_rewind_anchors.clear();
         self.last_safe_rewind_anchor = None;
@@ -2728,6 +2820,7 @@ impl ClaudeBridge {
                         emitted_startup_warnings: false,
                         process: None,
                         process_channel: ClaudeChannel::default(),
+                        adopted_bridge: None,
                         process_selfcheck: None,
                         mcp_config_file: None,
                     }),
@@ -3154,6 +3247,7 @@ impl ClaudeBridge {
                 guard.last_safe_rewind_anchor = batch.last_safe_rewind_anchor;
                 guard.claude_session_id = batch.parser.claude_session_id.clone();
                 guard.process = Some(client.clone());
+                guard.adopted_bridge = Some(AdoptedBridge::default());
                 guard.mcp_config_file = batch.mcp_file;
                 guard.emitted_startup_warnings = true;
                 *session_entry.tail_strip_guard.lock().unwrap() = batch.tail_guard;
@@ -3238,8 +3332,47 @@ impl ClaudeBridge {
                 }
             }
             let needs_spawn = guard.process_channel != channel || guard.process.as_ref().is_none_or(|p| p.is_closed());
+            // The start gate serializes real turns and keepalive. Rewind still
+            // needs the adopted bridge's anchor/diagnostic state for this turn.
+            let mut refresh_adopted = false;
+            if !needs_spawn && guard.pending_rewind.is_none() && options.resume_session_at.is_none() && !options.use_safe_anchor {
+                if let (Some(adopted), Some(client), Some(native_id)) =
+                    (&guard.adopted_bridge, &guard.process, &guard.claude_session_id)
+                {
+                    if client.pending_rpcs.lock().expect("pending RPCs").is_empty() {
+                        if let Ok(status) = client.call_rpc("status", json!({}), config.rpc_timeout).await {
+                            if status["session_id"].as_str() == Some(native_id) {
+                                refresh_adopted = match status["hot_replace_ready"].as_bool() {
+                                    Some(ready) => ready,
+                                    None if adopted.legacy_ready(&status) => {
+                                        // The deployed bridge closes its detached SDK/quota
+                                        // drain within 1.5s of the result. The summary is
+                                        // published after the drain was started.
+                                        if let Some(at) = status["last_turn_summary"]["at_ms"].as_u64() {
+                                            let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default().as_millis().saturating_sub(u128::from(at));
+                                            if elapsed < 1500 {
+                                                tokio::time::sleep(Duration::from_millis((1500 - elapsed) as u64)).await;
+                                            }
+                                            true
+                                        } else { false }
+                                    }
+                                    None => false,
+                                };
+                            }
+                        }
+                        refresh_adopted &= client.pending_rpcs.lock().expect("pending RPCs").is_empty();
+                    }
+                }
+            }
+            let needs_spawn = needs_spawn || refresh_adopted || guard.process.as_ref().is_some_and(|client| client.is_closed());
             if needs_spawn {
+                let anchors = refresh_adopted.then(|| (std::mem::take(&mut guard.safe_rewind_anchors), guard.last_safe_rewind_anchor.take()));
                 guard.cleanup_process_and_files();
+                if let Some((observed, last)) = anchors {
+                    guard.safe_rewind_anchors = observed;
+                    guard.last_safe_rewind_anchor = last;
+                }
             }
 
             let mcp_bundle = build_mcp_bundle(
@@ -3644,6 +3777,9 @@ impl ClaudeBridge {
                             }
                             {
                                 let mut g = session_entry_bg.state.lock().await;
+                                if let Some(adopted) = g.adopted_bridge.as_mut() {
+                                    adopted.observe(&val);
+                                }
                                 if ev_name == "window_handoff" {
                                     g.last_assistant_uuid = None;
                                     g.last_safe_rewind_anchor = None;
@@ -3683,7 +3819,14 @@ impl ClaudeBridge {
                             if is_idle_transition && !terminal_fault {
                                 reached_idle = true;
                                 let live_caps = capabilities_bg.lock().expect("capabilities").clone();
-                                let can_strip = channel != ClaudeChannel::InteractiveCli && config.enable_thinking_tail_strip
+                                // Do not create another process-local strip/cache
+                                // comparison on a bridge waiting to be retired.
+                                let (adopted, anchors) = {
+                                    let state = session_entry_bg.state.lock().await;
+                                    (state.adopted_bridge.is_some(),
+                                        runner.supports_hot_attach().then(|| state.safe_rewind_anchors.clone()))
+                                };
+                                let can_strip = !adopted && channel != ClaudeChannel::InteractiveCli && config.enable_thinking_tail_strip
                                     && strip_for_turn
                                     && config.auto_strip_tail_on_idle
                                     && !matches!(&parser.pending_finished, Some(ModelEvent::Finished { native_finish_reason: Some(reason), .. }) if reason == "harness_batch_boundary_end")
@@ -3696,15 +3839,15 @@ impl ClaudeBridge {
                                             config.claude_config_dir.as_deref(),
                                         ) {
                                             if tpath.is_file() {
+                                                let mut strip_params = json!({
+                                                    "transcript_path": tpath.to_string_lossy(),
+                                                    "dry_run": false,
+                                                });
+                                                if let Some(anchors) = &anchors {
+                                                    strip_params["protected_uuids"] = json!(anchors);
+                                                }
                                                 if let Err(err) = client
-                                                    .call_rpc(
-                                                        "strip_tail",
-                                                        json!({
-                                                            "transcript_path": tpath.to_string_lossy(),
-                                                            "dry_run": false,
-                                                        }),
-                                                        config.rpc_timeout,
-                                                    )
+                                                    .call_rpc("strip_tail", strip_params, config.rpc_timeout)
                                                     .await
                                                 {
                                                     let _ = ev_tx.send(Ok(BackendEvent::Warning {
