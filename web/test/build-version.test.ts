@@ -5,6 +5,7 @@ import { ComposerDrafts } from "../src/composerDraftCore.ts";
 
 test("matching builds are silent; mismatched and unmarked builds warn clearly", () => {
   assert.equal(buildWarning("abc", "abc"), "");
+  assert.equal(buildWarning("dev", "abc"), "", "dev server page is never the backend build");
   assert.match(buildWarning("abc", "def"), /版本不一致/);
   assert.match(buildWarning("abc", undefined), /无法核对/);
   assert.match(buildWarning("abc-dirty", "abc-dirty"), /未提交/);
