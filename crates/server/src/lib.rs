@@ -480,6 +480,10 @@ async fn static_asset(
     axum::extract::Path(path): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
+    // Nothing to serve: stay a plain 404, whatever the path looks like.
+    if server.web_dist.is_none() && server.web_overlay.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let rel = Path::new(&path);
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return StatusCode::FORBIDDEN.into_response();
