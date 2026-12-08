@@ -331,7 +331,28 @@ export interface SubagentItem {
   latest_report?: LatestReport | null;
 }
 
+export interface TeamUsageTokens {
+  input: number | null;
+  cache_read: number | null;
+  cache_write: number | null;
+  output: number | null;
+  cost_usd: number | null;
+}
+
+export interface TeamUsageBucket extends TeamUsageTokens {
+  attempts: (TeamUsageTokens & {
+    id: string;
+    request_key: string;
+    child: string;
+    label: string | null;
+    provider: string | null;
+    model: string | null;
+    partial: boolean;
+  })[];
+}
+
 export interface TeamBoard {
+  usage?: { tiers: Record<string, TeamUsageBucket>; keeper: TeamUsageBucket };
   cards: {
     child: string;
     owner: string;

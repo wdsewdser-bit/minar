@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+mod usage;
+pub use usage::usage_by_tier;
 mod verification;
 pub use verification::*;
 

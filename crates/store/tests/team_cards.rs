@@ -630,3 +630,53 @@ fn resident_queues_standby_contract_updates_and_releases_per_lead_attempt() {
     assert!(store.read_with(|db| team::offer(db,"once")).unwrap().is_none(),"one-shot does not inherit standby deltas");
     store.shutdown().unwrap();
 }
+
+#[test]
+fn team_panel_usage_counts_each_attempt_once_and_separates_keeper() {
+    let mut db = db();
+    let tx = db.transaction().unwrap();
+    let test = |tx: &rusqlite::Transaction<'_>| -> Result<(), harness_store::StoreError> {
+        use harness_store::metering::{project_event_in_tx, project_subagent_usage_in_tx};
+        let meter = |owner: &str, key: &str, tier: &str, output, terminal| {
+            project_subagent_usage_in_tx(tx,owner,&json!({
+                "call_id":"provider-can-repeat-this", "usage_request_key":key,
+                "tier":tier,"provider":"fake","model":"fake-model",
+                "usage":harness_types::TokenUsage { output_tokens:output, ..Default::default() }
+            }),1,terminal)
+        };
+        for (id,owner) in [("lead","owner"),("member","lead"),("other","owner")] {
+            session(tx,id,Some(owner));
+        }
+        spec("board","lead",None).insert_with_kind(tx,1,TeamKind::Lead)?;
+        let mut member = spec("lead-turn","member",None);
+        member.parent="lead".into();
+        member.insert_with_kind(tx,2,TeamKind::Resident)?;
+        spec("another-board","other",None).insert_with_kind(tx,3,TeamKind::OneShot)?;
+        meter("owner","lead","xhigh",30,Some("succeeded"))?;
+        for (key,out) in [("member",7),("member-run-2",11),("member-run-3",13)] {
+            meter("lead",key,"high",1,None)?;
+            meter("lead",key,"high",out,Some("succeeded"))?;
+            meter("lead",key,"high",1000,None)?; // a late checkpoint must not replace final
+        }
+        meter("owner","other","high",2000,Some("succeeded"))?;
+        meter("lead","ordinary-non-team","high",4000,Some("succeeded"))?;
+        project_event_in_tx(tx,"lead","cache.keepalive",None,&json!({
+            "request_key":"probe-1","child_session_id":"member","provider":"fake","model":"fake-model",
+            "status":"succeeded","cost_usd":0.001,
+            "usage":harness_types::TokenUsage { output_tokens:1,cache_read_tokens:1200,..Default::default() }
+        }),7)?;
+        let board = team::usage_by_tier(tx,"board")?;
+        assert_eq!(board["tiers"]["xhigh"]["output"],30);
+        assert_eq!(board["tiers"]["xhigh"]["attempts"].as_array().unwrap().len(),1);
+        assert_eq!(board["tiers"]["high"]["output"],31);
+        let attempts = board["tiers"]["high"]["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(),3);
+        assert!(attempts.iter().all(|attempt| attempt["partial"]==false));
+        assert_eq!(board["keeper"]["cache_read"],1200);
+        assert_eq!(board["keeper"]["output"],1);
+        assert_eq!(board["keeper"]["cost_usd"],0.001);
+        assert_eq!(board["keeper"]["attempts"].as_array().unwrap().len(),1);
+        Ok(())
+    };
+    test(&tx).unwrap();
+}
