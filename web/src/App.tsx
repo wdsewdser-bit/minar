@@ -298,6 +298,15 @@ export function App() {
     onTiers: (tiers, availableModels) => dispatch({ type: "tiers.updated", tiers, availableModels }),
   };
   const refreshProviders = () => refreshProviderCatalog(client, catalogTargets);
+  // A hot-switched server answers before its provider check finishes; reload until every entry is checked.
+  // Bounded, so a server that never checks (an older backend under a newer page) is not polled forever.
+  let providerRechecks = 0;
+  createEffect(() => {
+    if (!ready() || !providers().some((p) => p.checked_at_ms === null)) { providerRechecks = 0; return; }
+    if (providerRechecks++ >= 20) return;
+    const timer = setTimeout(() => void safeRpc(refreshProviders), 1500);
+    onCleanup(() => clearTimeout(timer));
+  });
 
   const wsUrl = () => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";

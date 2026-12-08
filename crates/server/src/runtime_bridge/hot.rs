@@ -603,6 +603,9 @@ impl RuntimeService {
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.wake_notifications();
         }
+        // A hot start skips the boot-time provider check so the switch is not held up; run it now.
+        let registry = Arc::clone(&self.registry);
+        tokio::spawn(async move { registry.check_all().await });
         Ok(())
     }
 
