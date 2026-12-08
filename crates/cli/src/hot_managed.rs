@@ -4,6 +4,7 @@ mod deploy_state;
 
 use crate::{
     hot_bridge::{BridgeBroker, GateDecision},
+    hot_process::ProcessBroker,
     hot_switch::{self, Brain, DeployStatus, Participants, StatusBook},
 };
 use serde_json::{json, Value};
@@ -21,6 +22,10 @@ use tokio::{
 };
 
 type Phase<T = ()> = Result<T, String>;
+
+/// Cold startup after a failed switch. Far above the 30 s hot admission limit,
+/// but bounded: cold deployment stays refused while this holds the slot.
+const RECOVERY_START: Duration = Duration::from_secs(180);
 
 #[derive(Clone)]
 pub(crate) struct Launch {
@@ -177,6 +182,17 @@ impl Peer {
     }
 }
 
+/// Cold-start `release`: no manifest and no hot admission deadline.
+async fn boot(release: &Path, launch: &Launch) -> Phase<(Peer, u32)> {
+    let mut peer = Peer::spawn(release, launch, "initial")?;
+    peer.send(json!({"op":"start"})).await?;
+    if peer.ack().await?["phase"] != "serving" {
+        return Err("initial brain did not open admission".into());
+    }
+    let pid = peer.process.id().ok_or("initial brain exited")?;
+    Ok((peer, pid))
+}
+
 #[derive(Clone)]
 struct ReleaseIdentity {
     commit: String,
@@ -200,6 +216,7 @@ pub(crate) struct Manager {
     active: Arc<Mutex<Option<Peer>>>,
     book: Arc<StatusBook>,
     broker: BridgeBroker,
+    processes: ProcessBroker,
     serving: std::sync::RwLock<Serving>,
 }
 impl Manager {
@@ -208,20 +225,16 @@ impl Manager {
         release: &Path,
         book: Arc<StatusBook>,
         broker: BridgeBroker,
+        processes: ProcessBroker,
     ) -> Phase<Arc<Self>> {
-        let mut peer = Peer::spawn(release, &launch, "initial")?;
-        peer.send(json!({"op":"start"})).await?;
-        let ready = peer.ack().await?;
-        if ready["phase"] != "serving" {
-            return Err("initial brain did not open admission".into());
-        }
-        let pid = peer.process.id().ok_or("initial brain exited")?;
+        let (peer, pid) = boot(release, &launch).await?;
         let identity = ReleaseIdentity::from(&peer);
         Ok(Arc::new(Self {
             launch,
             active: Arc::new(Mutex::new(Some(peer))),
             book,
             broker,
+            processes,
             serving: std::sync::RwLock::new(Serving { pid: Some(pid), current: identity, previous: None }),
         }))
     }
@@ -273,6 +286,11 @@ impl Manager {
                 return Err(reason);
             }
         }
+        // What was serving before this switch, in case it has to be started again.
+        let (current, previous) = {
+            let serving = self.serving.read().unwrap();
+            (serving.current.clone(), serving.previous.clone())
+        };
         let manager = self.clone();
         tokio::spawn(async move {
             let old = slot.take().unwrap();
@@ -291,7 +309,13 @@ impl Manager {
                 old_known_serving: true,
             };
             let result = hot_switch::switch(&manager.book, id, &mut p).await;
-            if !matches!(result, DeployStatus::RecoveryFailed { .. }) {
+            if matches!(result, DeployStatus::RecoveryFailed { .. }) {
+                // Nothing left of the failed switch may keep the writer or the port.
+                for target in [Brain::Candidate, Brain::Previous] {
+                    let _ = p.reap(target).await;
+                }
+                *slot = manager.recover(id, &p.previous_release, current, previous).await;
+            } else {
                 let line = match &result {
                     DeployStatus::Switched => format!(
                         "[部署 {id}] 已切换到 {}。可验证当前服务版本。",
@@ -313,6 +337,35 @@ impl Manager {
             }
         });
         Ok(json!({"ok":true,"status":"queued","deploy_id":id}))
+    }
+
+    /// A failed switch leaves no brain. Cold-start the release that was serving:
+    /// the manifest is spent once GO is sent, and hot preflight only admits a
+    /// release with the same schema, so this one can still open the database.
+    async fn recover(
+        &self,
+        id: u64,
+        release: &Path,
+        current: ReleaseIdentity,
+        previous: Option<ReleaseIdentity>,
+    ) -> Option<Peer> {
+        // Treat this like a keeper restart; a leftover `browser` would also block the new brain's own.
+        self.processes.stop_all().await;
+        let started = tokio::time::timeout(RECOVERY_START, boot(release, &self.launch))
+            .await
+            .unwrap_or_else(|_| Err("startup deadline".into()));
+        let (peer, pid) = match started {
+            Ok((peer, pid)) => {
+                eprintln!("Hot deployment {id} failed; restarted {}", peer.commit);
+                (Some(peer), Some(pid))
+            }
+            Err(reason) => {
+                eprintln!("Hot deployment {id} failed and {} did not restart: {reason}; cold deployment required", current.commit);
+                (None, None)
+            }
+        };
+        *self.serving.write().unwrap() = Serving { pid, current, previous };
+        peer
     }
 }
 
