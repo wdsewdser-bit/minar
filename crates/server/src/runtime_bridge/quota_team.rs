@@ -55,15 +55,18 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
     let ancestors: Vec<_> = ancestors.iter().flatten().map(|s| s.to_string()).collect();
     let Window { period, used, reset } = window;
     let reset_at = crate::runtime_bridge::turns::format_utc_iso_ms(reset);
-    let own_text = format!("{}已用 {used:.1}%（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。{}", period.label(), match period {
+    let own_reading = format!("{}已用 {used:.1}%", period.label());
+    let branch_reading = format!("一个直属分支的{own_reading}");
+    let own_text = format!("{own_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。{}", match period {
         Period::Week => "请更新台账后继续；不安排暂停或保活。",
         Period::FiveHour if running => CHILD_WRAP,
         Period::FiveHour => "当前没有运行中的回合；不会为了此提醒新开一轮。",
     });
-    let branch_text = format!("一个直属分支的{}已用 {used:.1}%（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。只有受影响的路由需要收尾。", period.label());
+    let branch_text = format!("{branch_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。只有受影响的路由需要收尾。");
     dispatcher.commit(|store| Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(()); }
-        for (sid, message) in std::iter::once((&target.sid, &own_text)).chain(ancestors.iter().map(|s|(s,&branch_text))) {
+        for (sid, message, reading) in std::iter::once((&target.sid, &own_text, &own_reading))
+            .chain(ancestors.iter().map(|s| (s, &branch_text, &branch_reading))) {
             let fresh = tx.execute("INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
                 SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
                 ON CONFLICT(session_id,account,window) DO UPDATE SET reset_at_ms=excluded.reset_at_ms
@@ -85,7 +88,7 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
             let seq: i64 = tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [sid], |r| r.get(0))?;
             tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
                 VALUES (?1,?2,?3,'provider.warning',1,?4,?5)", (format!("evt_{id}"),sid,seq,now,
-                json!({"code":"QUOTA_HIGH","provider_id":target.provider,"message":message,"window":period.id(),
+                json!({"code":"QUOTA_HIGH","provider_id":target.provider,"message":format!("订阅额度提醒：{reading}。"),"window":period.id(),
                     "used_percent":used,"reset_at_ms":reset}).to_string()))?;
         }
         Ok(())
@@ -118,6 +121,7 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
                 || harness_store::job_notifications::job_wakes_paused(tx, &root)? { return Ok(()); }
             let own = waits.iter().any(|(target, _)| target.sid == root);
             let mut branches = std::collections::BTreeMap::<String, String>::new();
+            let mut paused = Vec::new();
             let mut trigger = None;
             for (target, reset) in &waits {
                 let taken = tx.execute("DELETE FROM quota_wait WHERE session_id=?1 AND account=?2 AND reset_at_ms=?3",
@@ -125,6 +129,10 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
                 if taken == 0 { continue; }
                 if target.sid == root {
                     trigger = Some((target, *reset));
+                    // Ordinary children have a wrap-up notice but no individual wait.
+                    let mut q = tx.prepare(PAUSED_SUBAGENTS)?;
+                    paused = q.query_map(paused_subagent_params(target, *reset, true), |r| r.get(0))?
+                        .collect::<std::result::Result<Vec<String>, _>>()?;
                     let mut retry = tx.prepare("SELECT DISTINCT c.child,COALESCE(c.label,c.child)
                         FROM job_notification n JOIN json_each(n.payload,'$.team_branches') b
                         JOIN team_cards c ON c.child=b.key AND c.owner=?1
@@ -176,6 +184,7 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
                 let labels = branches.iter().map(|(id,label)|format!("{label} ({id})")).collect::<Vec<_>>().join("、");
                 summary.push_str(&format!("\n受影响的直属分支：{labels}。只用 subagent resume 恢复仍有工作的直属卡，组长再处理它的成员；不要换路由。"));
             }
+            append_paused_subagents(&mut summary, &paused);
             let (id,payload) = notification(&target,"quota.resume",reset,&summary);
             let mut payload: Value = serde_json::from_str(&payload)?;
             if !branches.is_empty() { payload["team_branches"] = json!(branches); }

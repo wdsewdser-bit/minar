@@ -188,6 +188,15 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
+    check_running_child_quota_wake(false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_team_recovery_includes_paused_ordinary_child_after_ultra_is_off() {
+    check_running_child_quota_wake(true).await;
+}
+
+async fn check_running_child_quota_wake(with_team_history: bool) {
     let (f, sid, _, reset, _) = fixture().await;
     let rt = &f.service;
     let child = format!("{sid}-subagent-quota");
@@ -202,6 +211,19 @@ async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
             Ok(())
         })
         .unwrap();
+    if with_team_history {
+        assert!(!team::root_is_ultra(&rt.store, &sid).unwrap());
+        fixture_lead(&f, &sid, "old-lead", false);
+        fixture_lead(&f, &sid, "completed-team-once", false);
+        let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+        rt.store.write_with(move |tx, _| {
+            tx.execute("UPDATE job SET state='succeeded' WHERE id IN ('job-old-lead','job-completed-team-once')", [])?;
+            tx.execute("UPDATE team_card SET kind='one_shot' WHERE child='completed-team-once'", [])?;
+            tx.execute("INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
+                VALUES ('completed-team-once',?1,'five_hour',?2)", (&account, reset))?;
+            Ok(())
+        }).unwrap();
+    }
     rt.registry.subagent_runs.lock().unwrap().insert(child.clone(), subagent_background::LiveRun { hot:None,
         parent: sid.clone(), cancel: Default::default(), done: Default::default(), dispatch_seq: None, readonly: true,
     });
@@ -230,8 +252,11 @@ async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
     assert!(rt.registry.keeper_quota_wake(&request).is_some());
     finished(&f, &sid, 4).await;
     let wake = notices(&f, &sid, "quota.resume");
+    assert_eq!(wake.len(), 1);
     let summary = wake[0]["notification"]["summary"].as_str().unwrap();
-    assert!(summary.contains("scan") && summary.contains("resume"), "{summary}");
+    assert!(summary.contains("以下子代理因额度收尾暂停：scan") && summary.contains("resume"), "{summary}");
+    assert!(!summary.contains("old-lead") && !summary.contains("completed-team-once"), "{summary}");
+    assert!(f.events(&child, "run.started").is_empty());
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -671,4 +696,34 @@ async fn ultra_expiry_at_shared_reset_releases_one_complete_team_summary() {
     assert!(wait_reset(&rt.store, &root).is_none());
     assert!(wait_reset(&rt.store, "shared-reset-lead").is_none());
     assert!(f.events("shared-reset-lead", "run.started").is_empty());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
+    let (f, root, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    let lead = "banner-lead";
+    fixture_lead(&f, &root, lead, false);
+    rt.store.write_with(move |tx, _| {
+        tx.execute("UPDATE job SET state='running' WHERE id='job-banner-lead'", [])?;
+        Ok(())
+    }).unwrap();
+    team::tick(rt, &HashMap::from([(account, vec![Window {
+        period: Period::Week, used: 90.0, reset,
+    }])]), auth::now_ms()).unwrap();
+    for (sid, banner) in [
+        (lead, "订阅额度提醒：周额度已用 90.0%。"),
+        (root.as_str(), "订阅额度提醒：一个直属分支的周额度已用 90.0%。"),
+    ] {
+        let warnings = f.events(sid, "provider.warning");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["code"], "QUOTA_HIGH");
+        assert_eq!(warnings[0]["message"], banner);
+        assert_eq!(warnings[0]["reset_at_ms"], reset);
+        let inbox = rt.store.read_with(|db| harness_store::team::offer_window(db, sid))
+            .unwrap().unwrap().text;
+        assert!(inbox.contains("提醒生成时的读数"), "{inbox}");
+        assert!(inbox.contains(&crate::runtime_bridge::turns::format_utc_iso_ms(reset)), "{inbox}");
+    }
 }
