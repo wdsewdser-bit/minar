@@ -20,6 +20,7 @@ enum ScriptAction {
 #[derive(Default)]
 struct RecordingSubagentProvider {
     requests: Mutex<Vec<PreparedRequest>>,
+    probe_starts: Mutex<Vec<String>>,
     low_scripts: Mutex<VecDeque<ScriptAction>>,
     med_scripts: Mutex<VecDeque<ScriptAction>>,
     high_scripts: Mutex<VecDeque<ScriptAction>>,
@@ -82,7 +83,7 @@ impl RequestProvider for RecordingSubagentProvider {
             provider_id: request.provider_id,
             model_id: request.model_id,
             wire_hash: cache_read.to_string(),
-            payload: json!({"tier": request.tier, "cache_read": cache_read}),
+            payload: json!({"tier": request.tier, "cache_read": cache_read, "fixture_sid":request.session_id}),
         })
     }
 
@@ -91,6 +92,9 @@ impl RequestProvider for RecordingSubagentProvider {
         wire: WireRequest,
         cancel: CancellationToken,
     ) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>> {
+        if let (Some(_), Some(sid)) = (wire.payload.get("max_tokens"), wire.payload["fixture_sid"].as_str()) {
+            self.probe_starts.lock().unwrap().push(sid.to_owned());
+        }
         let tier = wire.request_key.split(':').next().unwrap_or("low");
         let cache_read: u64 = wire.wire_hash.parse().unwrap_or(0);
         let action = match tier {
@@ -158,7 +162,10 @@ impl RequestProvider for RecordingSubagentProvider {
 }
 
 async fn setup_tiered_fixture(policy_id: &str) -> (Fixture, Arc<RecordingSubagentProvider>, String) {
-    let f = Fixture::new();
+    setup_tiered_fixture_on(Fixture::new(), policy_id).await
+}
+
+async fn setup_tiered_fixture_on(f: Fixture, policy_id: &str) -> (Fixture, Arc<RecordingSubagentProvider>, String) {
     let provider = Arc::new(RecordingSubagentProvider::default());
     f.service.registry.register(ProviderEntry {
         id: "tiered".into(),

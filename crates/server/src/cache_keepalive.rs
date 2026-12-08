@@ -295,13 +295,22 @@ impl ProviderRegistry {
         state.status.lock().expect("cache status").remove(id);
     }
 
-    pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
-        self.invalidate_keeper(request.session_id.as_str());
+    pub(crate) fn stop_child_keeper_for_request(&self, id: &str) {
+        self.invalidate_keeper(id);
         // 续用的子代理由新的真实请求接管，上一轮的保活任务不能再关掉它的会话。
         // A resumed child takes over; the previous keeper must not close its session later.
-        if let Some(task) = self.cache_keepalive.child_tasks.lock().expect("child tasks").remove(request.session_id.as_str()) {
+        if let Some(task) = self.cache_keepalive.child_tasks.lock().expect("child tasks").remove(id) {
             task.abort();
         }
+    }
+
+    pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
+        let started = harness_runtime::clock_util::now(self.clock.as_ref());
+        self.stop_child_keeper_for_request(request.session_id.as_str());
+        self.child_cache_baseline(request, started);
+    }
+
+    pub(crate) fn child_cache_baseline(&self, request: PreparedRequest, started: tokio::time::Instant) {
         self.cache_keepalive
             .children
             .lock()
@@ -310,7 +319,7 @@ impl ProviderRegistry {
                 request.session_id.as_str().into(),
                 ChildBaseline {
                     request,
-                    started: harness_runtime::clock_util::now(self.clock.as_ref()),
+                    started,
                     usage: None,
                     request_usage: false,
                 },
@@ -344,6 +353,12 @@ impl ProviderRegistry {
             b.usage = Some(TokenUsage { cache_read_tokens: read, cache_write_tokens: write, ..Default::default() });
         }
     }
+    pub(crate) fn child_has_reusable_cache(&self, id: &str) -> bool {
+        self.cache_keepalive.children.lock().expect("child baselines").get(id)
+            .and_then(|baseline| baseline.usage.as_ref()).is_some_and(|usage|
+                usage.cache_read_tokens > 0 || usage.cache_write_tokens > 0)
+    }
+
     pub(crate) fn finish_child_cache(self: &Arc<Self>, id: &str) -> bool {
         let baseline = self
             .cache_keepalive
@@ -376,6 +391,14 @@ impl ProviderRegistry {
         let p = self.keeper_policy(&request);
         let keeper = Keeper::restore(saved, self.clock.as_ref(), p.ttl_secs);
         self.cache_keepalive.child_parents.lock().expect("child parents").insert(id.into(), parent);
+        let kind = self.store().and_then(|store| store.read_with(|db|
+            harness_store::team::kind_for_card(db, id)).ok().flatten());
+        let not_eligible = match kind {
+            Some(harness_store::team::TeamKind::OneShot | harness_store::team::TeamKind::Review) => true,
+            Some(harness_store::team::TeamKind::Resident) => self.keeper_quota_wake(&request).is_none(),
+            _ => false,
+        };
+        if not_eligible { self.clear_child_cache(id); return; }
         self.spawn_child_keeper(request, keeper);
     }
 
@@ -408,6 +431,9 @@ impl ProviderRegistry {
     }
 
     fn spawn_child_keeper(self: &Arc<Self>, request: PreparedRequest, mut keeper: Keeper) {
+        let quota_only = self.store().is_some_and(|store| store.read_with(|db|
+            harness_store::team::kind_for_card(db, request.session_id.as_str()))
+            .ok().flatten() == Some(harness_store::team::TeamKind::Resident));
         let baseline_policy = self.child_keeper_policy(&request);
         self.publish_child_keeper(&request, &mut keeper, &baseline_policy);
         let weak = Arc::downgrade(self);
@@ -427,6 +453,9 @@ impl ProviderRegistry {
                 if p.ttl_secs != baseline_policy.ttl_secs || p.enabled != baseline_policy.enabled {
                     keeper.stop("ttl_configuration_changed");
                     if let Some(saved) = keeper.snapshot(registry.clock.as_ref()) { registry.save_keeper(&request, saved, false); }
+                }
+                if quota_only && registry.keeper_quota_wake(&request).is_none() {
+                    keeper.stop("quota_pause_ended");
                 }
                 if !registry.publish_child_keeper(&request, &mut keeper, &p) { break; }
                 let clock = Arc::clone(&registry.clock);

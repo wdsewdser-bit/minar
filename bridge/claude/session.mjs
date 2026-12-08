@@ -1211,6 +1211,7 @@ export class ClaudeBridgeSession {
       inputBoundaryEndpoint: params.input_boundary_endpoint,
       teamUpdatesEndpoint: params.team_updates_endpoint,
       teamResume: params.team_resume === true,
+      teamRoot: params.team_root === true,
       pollQuota: params.poll_quota !== false,
       legacyQuotaResultPoll: params.poll_quota === undefined,
       quotaRunId,
@@ -1555,7 +1556,7 @@ export class ClaudeBridgeSession {
       (code, text) => this.emitWarning(code, text), work => this.#hostCall(work));
     let initialPrompt = p.prompt;
     let teamTail = '', confirmFirstTeamOffer;
-    if ((control?.candidate || p.teamResume) && team) {
+    if ((control?.candidate || p.teamResume || p.teamRoot) && team) {
       const update = await team.offer('offer_window');
       if (this.#turnGeneration !== turnGen || this.activeTurn?.interrupted) return;
       if (update) {

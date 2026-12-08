@@ -5,6 +5,9 @@ use super::*;
 #[path = "quota_automation_tests.rs"]
 mod tests;
 
+#[path = "quota_team.rs"]
+pub(super) mod team;
+
 const ACTIVE_MS: i64 = 600_000;
 const POLL: Duration = Duration::from_secs(5);
 const RESUME_SAFETY_MS: i64 = 90_000;
@@ -213,6 +216,16 @@ impl ProviderRegistry {
     pub(crate) fn child_quota_wake_at_ms(&self, child: &str, parent: &str, provider: &str, model: &str) -> Option<i64> {
         let account = current_account(self, provider, model)?;
         let store = self.store()?;
+        if team::is_member(&store, child).ok()? {
+            let now = self.clock.now_ms();
+            let reset = team::wait_at(&store, child, &account).ok().flatten()?;
+            if cached_windows(self, &account, now).iter()
+                .any(|window| window.period == Period::Week && window.reset == reset)
+            {
+                return None;
+            }
+            return Some(reset.saturating_add(RESUME_SAFETY_MS)).filter(|wake| *wake >= now);
+        }
         let floor = self.clock.now_ms().saturating_sub(RESUME_SAFETY_MS + CHILD_HOLD_GRACE_MS);
         store.read_with(|c| Ok(c.query_row("SELECT MAX(reset_at_ms) FROM (
                 SELECT reset_at_ms FROM quota_wait WHERE session_id=?1 AND account=?3
@@ -417,6 +430,13 @@ pub(super) fn schedule_rejection(
         tx.execute(WAIT, (&sid,&account,&provider,&model,reset,true))?;
         tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
             (rejected_at_key(&account, &provider, &model), now.to_string()))?;
+        // Team recovery already consumed the members' waits. Keep their
+        // branch IDs with the superseded receipt; the receiving route's new
+        // wait will carry them forward even when the trigger account differed.
+        tx.execute("UPDATE job_notification
+            SET delivered_at=?3,payload=json_set(payload,'$.team_retry_account',?2)
+            WHERE session_id=?1 AND kind='quota.resume' AND delivered_at IS NULL
+            AND json_type(payload,'$.team_branches')='object'", (&sid,&account,now))?;
         // If an earlier wake was already queued, the new provider reset supersedes it.
         tx.execute("UPDATE job_notification SET delivered_at=?3 WHERE session_id=?1 AND delivered_at IS NULL
             AND kind='quota.resume' AND json_extract(payload,'$.quota_account')=?2", (sid,account,now))?;
@@ -424,19 +444,33 @@ pub(super) fn schedule_rejection(
     })?)
 }
 
+// The legacy path keeps its original lookup. On the team path, cards
+// already follow their own wait and completion rules, so omit them here.
+const PAUSED_SUBAGENTS: &str =
+    "SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
+     JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2 AND n.window='five_hour'
+     AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted'
+     AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM team_card WHERE child=s.id))
+     ORDER BY s.created_at_ms";
+
+fn paused_subagent_params(target: &Target, reset: i64, ordinary_only: bool) -> (&str, &str, i64, i64, bool) {
+    (&target.sid, &target.account, reset.saturating_sub(3_600_000), reset.saturating_add(600_000), ordinary_only)
+}
+
+fn append_paused_subagents(summary: &mut String, paused: &[String]) {
+    if !paused.is_empty() {
+        summary.push_str(&format!("\n以下子代理因额度收尾暂停：{}。核对它们的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、")));
+    }
+}
+
 fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<()> {
     let paused: Vec<String> = store.read_with(|c| {
-        let mut q = c.prepare("SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
-            JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2 AND n.window='five_hour'
-            AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted' ORDER BY s.created_at_ms")?;
-        let rows = q.query_map((&target.sid, &target.account, reset.saturating_sub(3_600_000), reset.saturating_add(600_000)), |r| r.get(0))?;
+        let mut q = c.prepare(PAUSED_SUBAGENTS)?;
+        let rows = q.query_map(paused_subagent_params(target, reset, false), |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })?;
-    let summary = if paused.is_empty() {
-        RESUME.to_owned()
-    } else {
-        format!("{RESUME}\n以下子代理因额度收尾暂停：{}。核对它们的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、"))
-    };
+    let mut summary = RESUME.to_owned();
+    append_paused_subagents(&mut summary, &paused);
     let (id, payload) = notification(target, "quota.resume", reset, &summary);
     let target = target.clone();
     store.write_with(move |tx, _| {
@@ -510,7 +544,7 @@ impl RuntimeService {
         self.quota_automation_get()
     }
 
-    fn quota_tick(&self, now: i64) -> Result<()> {
+    pub(super) fn quota_tick(&self, now: i64) -> Result<()> {
         self.expire_due_ultra(now)?;
         let raw: String = self
             .store
@@ -572,10 +606,15 @@ impl RuntimeService {
                 model,
             };
             for window in windows {
-                record_notice(&self.dispatcher, &target, *window, now)?;
+                if team::root_is_ultra(&self.store, &target.sid)? {
+                    team::root_notice(self, &target, *window, now)?;
+                } else {
+                    record_notice(&self.dispatcher, &target, *window, now)?;
+                }
             }
         }
         for (child, parent, provider, model) in children {
+            if team::is_member(&self.store, &child)? { continue; }
             let Some(account) = current_account(&self.registry, &provider, &model) else {
                 continue;
             };
@@ -596,6 +635,7 @@ impl RuntimeService {
             }
             record_child_notice(&self.registry, &self.store, &child, &account, *window, now)?;
         }
+        team::tick(self, &cache, now)?;
         self.quota_deliver_due(now)
     }
 
@@ -610,7 +650,8 @@ impl RuntimeService {
                 "SELECT w.session_id,w.account,w.provider_id,w.model_id,w.reset_at_ms
                 FROM quota_wait w JOIN session s ON s.id=w.session_id WHERE w.reset_at_ms<=?1
                 AND s.state IN ('idle','running')
-                AND NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id)",
+                AND (EXISTS(SELECT 1 FROM team_card WHERE child=w.session_id)
+                    OR NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id))",
             )?;
             let rows = q.query_map([now.saturating_sub(RESUME_SAFETY_MS)], |r| {
                 Ok((
@@ -625,14 +666,13 @@ impl RuntimeService {
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
-        for (target, reset) in due {
-            if current_account(&self.registry, &target.provider, &target.model).as_deref()
+        // A stale high meter is not a veto after the safety period. A signed-out
+        // or changed account is still not allowed to consume its old wait.
+        let due = due.into_iter().filter(|(target, _)| {
+            current_account(&self.registry, &target.provider, &target.model).as_deref()
                 == Some(target.account.as_str())
-            {
-                // A stale high meter is not a veto once the reset grace period expires.
-                release_due(&self.store, &target, reset, now)?;
-            }
-        }
+        }).collect();
+        team::release(&self.store, due, now)?;
         let pending = self.store.read_with(|c| {
             let mut q = c.prepare("SELECT n.session_id,n.payload FROM job_notification n JOIN session s ON s.id=n.session_id
                WHERE n.delivered_at IS NULL AND n.kind IN ('quota.wrap','quota.handoff','quota.resume') AND s.state IN ('idle','running')

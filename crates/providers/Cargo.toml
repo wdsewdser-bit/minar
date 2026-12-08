@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+test-support = []
 chatgpt-experimental = ["dep:keyring"]
 
 [dependencies]

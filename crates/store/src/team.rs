@@ -250,7 +250,7 @@ fn offer_page(conn: &Connection, child: &str, limit:i64) -> Result<Option<TeamOf
     // a burst of discussion cannot delay the notice or be skipped by its receipt.
     let mut stmt = conn.prepare("WITH pending AS (
         SELECT f.seq,p.label,f.contract_key,f.body,f.evidence_seq,f.producer,f.kind,f.actor,f.question
-        FROM team_inbox i JOIN team_fact f ON f.seq=i.seq JOIN team_cards p ON p.child=f.producer
+        FROM team_inbox i JOIN team_fact f ON f.seq=i.seq LEFT JOIN team_cards p ON p.child=f.producer
         WHERE i.recipient=?1 AND (NOT EXISTS (SELECT 1 FROM team_card WHERE child=?1) OR
           EXISTS (SELECT 1 FROM team_cards WHERE child=?1 AND state='running'
             AND (kind<>'resident' OR EXISTS(SELECT 1 FROM team_residents r WHERE r.child=?1 AND r.phase<>'released'))))
@@ -259,7 +259,7 @@ fn offer_page(conn: &Connection, child: &str, limit:i64) -> Result<Option<TeamOf
     ), page AS (SELECT seq FROM pending ORDER BY seq LIMIT ?2)
     SELECT * FROM pending WHERE seq <= max(
         COALESCE((SELECT max(seq) FROM page),0),
-        COALESCE((SELECT max(seq) FROM pending WHERE kind='contract_changed'),0)
+        COALESCE((SELECT max(seq) FROM pending WHERE kind IN ('contract_changed','quota_notice')),0)
     ) ORDER BY seq")?;
     let mut rows = stmt.query((child,limit))?;
     let mut through = 0;
@@ -280,7 +280,7 @@ fn offer_page(conn: &Connection, child: &str, limit:i64) -> Result<Option<TeamOf
                 "text":row.get::<_,String>(3)?, "evidence":evidence(&row.get::<_,String>(5)?,row.get(4)?)})
         } else {
             json!({"kind":kind,"question":row.get::<_,Option<i64>>(8)?.unwrap_or(through),
-                "from":row.get::<_,String>(7)?,"card":row.get::<_,String>(5)?,"text":row.get::<_,String>(3)?})
+                "from":row.get::<_,String>(7)?,"card":row.get::<_,Option<String>>(5)?,"text":row.get::<_,String>(3)?})
         };
         items.push((through,item));
     }

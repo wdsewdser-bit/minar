@@ -142,3 +142,55 @@ test('a resident stays idle; the first explicit resume request carries accumulat
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('an idle SDK root gets its quota notice on the next first prompt and acknowledges it once', async () => {
+  const calls = [], prompts = [];
+  const notice = '[Team updates]\nQUOTA_NOTICE_FROM_IDLE';
+  let pending = false;
+  const server = http.createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const arg = JSON.parse(raw);
+    calls.push(arg);
+    let reply = {};
+    if (arg.op === 'offer_window' && pending) reply = { through: 19, text: notice };
+    if (arg.op === 'sent' && arg.through === 19) pending = false;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(reply));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const bridge = new ClaudeBridgeSession({ selfCheckFn, channel: 'sdk_harness',
+    sdkQuery: ({ prompt }) => (async function* () {
+      prompts.push((await prompt[Symbol.asyncIterator]().next()).value.message.content);
+      yield { type: 'system', subtype: 'init', session_id: native };
+      if (prompts.length === 2) {
+        yield start('nested-root', native, 'child-tool');
+        assert.equal(pending, true, 'a child request is not the root delivery witness');
+      }
+      yield start('root-' + prompts.length);
+      yield { type: 'result', subtype: 'success', session_id: native,
+        stop_reason: 'end_turn', is_error: false, usage };
+    })() });
+  try {
+    await bridge.initialize({ model: 'synthetic-test-model' });
+    const params = { poll_quota: false, team_root: true,
+      team_updates_endpoint: 'http://127.0.0.1:' + server.address().port,
+      mcp_servers: { harness: { env: { HARNESS_MCP_TOKEN: 'test-only' } } } };
+    await (await bridge.sendTurn({ ...params, prompt: 'Before the warning' })).completion;
+    const idleCalls = calls.length;
+    pending = true;
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(calls, [{ op: 'offer_window' }]);
+    await (await bridge.sendTurn({ ...params, prompt: 'No tools needed' })).completion;
+    assert.equal(JSON.stringify(prompts[1]).split('QUOTA_NOTICE_FROM_IDLE').length - 1, 1);
+    assert.deepEqual(calls.slice(idleCalls), [{ op: 'offer_window' }, { op: 'sent', through: 19 }]);
+    await (await bridge.sendTurn({ ...params, prompt: 'Another ordinary turn' })).completion;
+    assert.equal(prompts.length, 3);
+    assert.doesNotMatch(JSON.stringify(prompts[2]), /QUOTA_NOTICE_FROM_IDLE/);
+    assert.deepEqual(calls.slice(idleCalls + 2), [{ op: 'offer_window' }]);
+  } finally {
+    await bridge.stop();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

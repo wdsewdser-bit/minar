@@ -46,7 +46,7 @@ async fn fixture() -> (Fixture, String, String, i64, i64) {
 const MOCK: &str = r#"
 import readline from 'node:readline';
 const emit = value => console.log(JSON.stringify(value));
-let n = 0;
+let n = 0, rejectResume = false;
 const observed = (id, used, reset) => ({ id, used_percent:used, reset_at_ms:reset, observed_at_ms:Date.now(), source:'claude:usage' });
 const meter = (used, reset) => emit({type:'event',event:'quota',data:{stale:false,observed_at_ms:Date.now(),windows:[
   observed('five_hour',used,reset), observed('seven_day',used, NEXT_RESET + 604800000),
@@ -61,9 +61,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   if (prompt === 'below') meter(89.9, FIRST_RESET);
   if (prompt === 'cross') meter(90, FIRST_RESET);
   if (prompt === 'next-high') meter(97, NEXT_RESET);
-  const rejected = prompt === 'reject';
+  if (prompt === 'arm-resume-rejection') rejectResume = true;
+  const retry = rejectResume && prompt.includes('额度已恢复，请读账本继续');
+  if (retry) rejectResume = false;
+  const rejected = prompt === 'reject' || retry;
   if (!rejected) emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'quota-fixture',uuid:'reply-'+(++n),message:{content:[{type:'text',text:prompt.includes('额度已恢复，请读账本继续')?'mock-resumed':'ok'}]}}});
-  emit({type:'event',event:'turn_completed',data:{session_id:'quota-fixture',is_error:rejected,result_text:rejected?'HTTP 429 '+ JSON.stringify({error:{reset_at_ms:FIRST_RESET}}):undefined}});
+  emit({type:'event',event:'turn_completed',data:{session_id:'quota-fixture',is_error:rejected,result_text:rejected?'HTTP 429 '+ JSON.stringify({error:{reset_at_ms:retry ? NEXT_RESET : FIRST_RESET}}):undefined}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
 "#;
@@ -185,6 +188,15 @@ async fn crosses_once_per_period_and_ignores_inactive_sessions() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
+    check_running_child_quota_wake(false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_team_recovery_includes_paused_ordinary_child_after_ultra_is_off() {
+    check_running_child_quota_wake(true).await;
+}
+
+async fn check_running_child_quota_wake(with_team_history: bool) {
     let (f, sid, _, reset, _) = fixture().await;
     let rt = &f.service;
     let child = format!("{sid}-subagent-quota");
@@ -199,6 +211,19 @@ async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
             Ok(())
         })
         .unwrap();
+    if with_team_history {
+        assert!(!team::root_is_ultra(&rt.store, &sid).unwrap());
+        fixture_lead(&f, &sid, "old-lead", false);
+        fixture_lead(&f, &sid, "completed-team-once", false);
+        let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+        rt.store.write_with(move |tx, _| {
+            tx.execute("UPDATE job SET state='succeeded' WHERE id IN ('job-old-lead','job-completed-team-once')", [])?;
+            tx.execute("UPDATE team_card SET kind='one_shot' WHERE child='completed-team-once'", [])?;
+            tx.execute("INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
+                VALUES ('completed-team-once',?1,'five_hour',?2)", (&account, reset))?;
+            Ok(())
+        }).unwrap();
+    }
     rt.registry.subagent_runs.lock().unwrap().insert(child.clone(), subagent_background::LiveRun { hot:None,
         parent: sid.clone(), cancel: Default::default(), done: Default::default(), dispatch_seq: None, readonly: true,
     });
@@ -227,8 +252,11 @@ async fn running_child_is_wrapped_held_warm_and_named_in_the_parent_wake() {
     assert!(rt.registry.keeper_quota_wake(&request).is_some());
     finished(&f, &sid, 4).await;
     let wake = notices(&f, &sid, "quota.resume");
+    assert_eq!(wake.len(), 1);
     let summary = wake[0]["notification"]["summary"].as_str().unwrap();
-    assert!(summary.contains("scan") && summary.contains("resume"), "{summary}");
+    assert!(summary.contains("以下子代理因额度收尾暂停：scan") && summary.contains("resume"), "{summary}");
+    assert!(!summary.contains("old-lead") && !summary.contains("completed-team-once"), "{summary}");
+    assert!(f.events(&child, "run.started").is_empty());
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -515,4 +543,187 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
     assert_eq!(notification_policy("quota.wrap"), Some(harness_runtime::InputPolicy::Steer));
     assert_eq!(notification_policy("job.bridge"), None);
     assert_eq!(notification_policy("quota.resume"), None);
+}
+
+fn fixture_lead(f: &Fixture, root: &str, id: &str, native_claude: bool) {
+    use harness_store::{job_notifications::BackgroundSubagentJob, team::{TeamCardSpec, TeamKind}};
+    let (root,id) = (root.to_owned(),id.to_owned());
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES (?1,'session',0)", [&id])?;
+        tx.execute("INSERT INTO session(id,workspace_id,parent_session_id,title,backend_id,model_id,features_json,
+            policy_json,settings_json,state,created_at_ms,updated_at_ms,active_tier,baseline_tier)
+            SELECT ?1,workspace_id,id,?1,backend_id,model_id,features_json,policy_json,
+            json_set(settings_json,'$.api_child',json_object('readonly',json('true'),'native_claude',json(?3),'max_rollovers',0)),
+            'idle',0,0,active_tier,baseline_tier FROM session WHERE id=?2",
+            (&id,&root,if native_claude { "true" } else { "false" }))?;
+        BackgroundSubagentJob {id:format!("job-{id}"),parent:root,child:id,origin_run:"fixture-board".into(),
+            call:"fixture-lead".into(),team:Some(TeamCardSpec {task:"Read offline fixture".into(),needs:None,acceptance:None})}
+            .insert_with_kind(tx, 1, TeamKind::Lead)?;
+        Ok(())
+    }).unwrap();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_due_card_can_start_an_idle_api_lead_but_not_a_private_native_lead() {
+    let (f, root, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    for (sid, native) in [("api-lead",false),("native-lead",true)] {
+        fixture_lead(&f, &root, sid, native);
+        let a = account.clone();
+        rt.store.write_with(move |tx,_| {
+            tx.execute(WAIT,(sid,a,PROVIDER,MODEL,reset,false))?;
+            Ok(())
+        }).unwrap();
+        // Force the legacy enqueue implementation; the current team path
+        // deliberately never issues these child-directed notifications.
+        release_due(&rt.store, &Target {sid:sid.into(),account:account.clone(),provider:PROVIDER.into(),model:MODEL.into()}, reset, reset).unwrap();
+    }
+    rt.quota_deliver_due(reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(finished(&f, "api-lead", 1).await[0]["status"], "succeeded");
+    assert_eq!(notices(&f,"api-lead","quota.resume").len(),1);
+    assert!(f.events("native-lead","run.started").is_empty());
+    assert!(rt.ensure_session("native-lead").is_err());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_subscription_recovery_runs_on_receivers_route() {
+    let (f, root, other, reset, next_reset) = fixture().await;
+    let rt = &f.service;
+    rt.registry.chatgpt.set_test_account("ultra-gpt-fixture-identity");
+    rt.registry.register(ProviderEntry { id:"fixture-gpt".into(),kind:"gpt".into(),
+        base_url:"".into(),models:vec!["member".into()],has_key:true,provider:Some(f.model.clone()) });
+    let gpt = current_account(&rt.registry, "fixture-gpt", "member").unwrap();
+    let claude = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    assert!(gpt.starts_with("gpt:") && claude.starts_with("claude:"));
+    assert_ne!(gpt,claude);
+    send(&f, rt, &root, "below").await;
+    assert_eq!(finished(&f, &root, 1).await[0]["status"], "succeeded");
+    let (main, peer) = (root.clone(),other.clone());
+    rt.store.write_with(move |tx,_| {
+        tx.execute(WAIT,(&main,&gpt,"fixture-gpt","member",reset,false))?;
+        tx.execute(WAIT,(&peer,&claude,PROVIDER,MODEL,next_reset,false))?;
+        Ok(())
+    }).unwrap();
+    rt.quota_deliver_due(reset+RESUME_SAFETY_MS).unwrap();
+    let resumed = finished(&f,&root,2).await;
+    let started = f.events(&root,"run.started");
+    assert_eq!(started[1]["backend"],PROVIDER,"{started:?}");
+    assert_eq!(resumed[1]["status"],"succeeded","{resumed:?}; errors={:?}",f.events(&root,"error.recorded"));
+    assert_eq!(notices(&f,&root,"quota.resume")[0]["notification"]["provider_id"],"fixture-gpt");
+    assert!(f.events(&other,"run.started").is_empty());
+    assert_eq!(wait_reset(&rt.store,&other),Some(next_reset));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_quota_retry_after_root_429_retains_cross_account_branch() {
+    check_quota_retry_after_root_429(false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_expiry_while_root_retries_429_retains_cross_account_branch() {
+    check_quota_retry_after_root_429(true).await;
+}
+
+async fn check_quota_retry_after_root_429(expire_at_reset: bool) {
+    let (f, root, _, reset, next_reset) = fixture().await;
+    let rt = &f.service;
+    rt.registry.chatgpt.set_test_account("retry-member-account");
+    rt.registry.register(ProviderEntry {id:"fixture-retry-gpt".into(),kind:"gpt".into(),
+        base_url:"".into(),models:vec!["member".into()],has_key:true,provider:Some(f.model.clone())});
+    let account = current_account(&rt.registry, "fixture-retry-gpt", "member").unwrap();
+    fixture_lead(&f, &root, "retry-lead", false);
+    fixture_lead(&f, &root, "completed-once", false);
+    let sid = root.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[&sid])?;
+        tx.execute("UPDATE team_card SET kind='one_shot' WHERE child='completed-once'",[])?;
+        tx.execute("UPDATE job SET state='succeeded' WHERE id='job-completed-once'",[])?;
+        for child in ["retry-lead","completed-once"] {
+            tx.execute(WAIT,(child,&account,"fixture-retry-gpt","member",reset,true))?;
+        }
+        Ok(())
+    }).unwrap();
+    send(&f, rt, &root, "arm-resume-rejection").await;
+    assert_eq!(finished(&f,&root,1).await[0]["status"],"succeeded");
+    if expire_at_reset {
+        // Arm the mock before adding the budget deadline note to native prompts.
+        let sid = root.clone();
+        rt.store.write_with(move |tx, _| {
+            tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra_until_ms',?2)
+                WHERE id=?1", (&sid, next_reset))?;
+            Ok(())
+        }).unwrap();
+    }
+    rt.quota_deliver_due(reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(finished(&f,&root,2).await[1]["status"],"failed");
+    assert_eq!(wait_reset(&rt.store,&root),Some(next_reset));
+    rt.quota_tick(next_reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(team::root_is_ultra(&rt.store, &root).unwrap(), !expire_at_reset);
+    assert_eq!(finished(&f,&root,3).await[2]["status"],"succeeded");
+    let wakes=notices(&f,&root,"quota.resume");
+    assert_eq!(wakes.len(),2);
+    assert!(wakes.iter().all(|e| e["notification"]["summary"].as_str().unwrap().contains("retry-lead")),"{wakes:?}");
+    assert!(wakes.iter().all(|e| !e["notification"]["summary"].as_str().unwrap().contains("completed-once")));
+    assert!(wait_reset(&rt.store,"completed-once").is_none());
+    assert!(f.events("completed-once","run.started").is_empty());
+    assert!(!rt.sessions.lock().unwrap().contains_key("completed-once"));
+    assert!(rt.store.list_undelivered_job_notifications(Some("completed-once")).unwrap().is_empty());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_expiry_at_shared_reset_releases_one_complete_team_summary() {
+    let (f, root, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    fixture_lead(&f, &root, "shared-reset-lead", false);
+    let sid = root.clone();
+    rt.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,
+            '$.ultra',json('true'),'$.ultra_until_ms',?2) WHERE id=?1", (&sid, reset))?;
+        // A hard 429 wait need not have an earlier five-hour threshold notice.
+        for waiting in [sid.as_str(), "shared-reset-lead"] {
+            tx.execute(WAIT, (waiting, &account, PROVIDER, MODEL, reset, true))?;
+        }
+        Ok(())
+    }).unwrap();
+    rt.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    assert!(!team::root_is_ultra(&rt.store, &root).unwrap());
+    assert_eq!(finished(&f, &root, 1).await[0]["status"], "succeeded");
+    let wakes = notices(&f, &root, "quota.resume");
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(wakes[0]["notification"]["summary"].as_str().unwrap().contains("shared-reset-lead"), "{wakes:?}");
+    assert!(wait_reset(&rt.store, &root).is_none());
+    assert!(wait_reset(&rt.store, "shared-reset-lead").is_none());
+    assert!(f.events("shared-reset-lead", "run.started").is_empty());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
+    let (f, root, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    let lead = "banner-lead";
+    fixture_lead(&f, &root, lead, false);
+    rt.store.write_with(move |tx, _| {
+        tx.execute("UPDATE job SET state='running' WHERE id='job-banner-lead'", [])?;
+        Ok(())
+    }).unwrap();
+    team::tick(rt, &HashMap::from([(account, vec![Window {
+        period: Period::Week, used: 90.0, reset,
+    }])]), auth::now_ms()).unwrap();
+    for (sid, banner) in [
+        (lead, "订阅额度提醒：周额度已用 90.0%。"),
+        (root.as_str(), "订阅额度提醒：一个直属分支的周额度已用 90.0%。"),
+    ] {
+        let warnings = f.events(sid, "provider.warning");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0]["code"], "QUOTA_HIGH");
+        assert_eq!(warnings[0]["message"], banner);
+        assert_eq!(warnings[0]["reset_at_ms"], reset);
+        let inbox = rt.store.read_with(|db| harness_store::team::offer_window(db, sid))
+            .unwrap().unwrap().text;
+        assert!(inbox.contains("提醒生成时的读数"), "{inbox}");
+        assert!(inbox.contains(&crate::runtime_bridge::turns::format_utc_iso_ms(reset)), "{inbox}");
+    }
 }
