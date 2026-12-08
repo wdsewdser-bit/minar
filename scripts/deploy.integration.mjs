@@ -24,9 +24,12 @@ function production() {return ps("@(Get-NetTCPConnection -State Listen | Where-O
 const productionBefore = production();
 summary.productionBefore=JSON.parse(productionBefore);
 async function deploy(commit, extras=[], expected=0, selectedHome=home) {
-  const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,commit,'-Port','18899','-HarnessHome',selectedHome,'-ReleaseRoot',releases,'-LanAddress','none',...extras];
+  // -SkipCliInstall: the CLI install target is always the user's ~/.harness/bin, not -HarnessHome.
+  // -Keep: every successful switch below must still have its backup at the final check.
+  const args=['-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script,commit,'-Port','18899','-HarnessHome',selectedHome,'-ReleaseRoot',releases,'-LanAddress','none','-SkipCliInstall','-Keep','10',...extras];
   const output=[];
-  const child = spawn('powershell.exe',args,{windowsHide:true});
+  // Backups default to a shared root outside the test home; keep them inside it.
+  const child = spawn('powershell.exe',args,{windowsHide:true,env:{...process.env,HARNESS_DEPLOY_BACKUP_ROOT:path.join(root,'backups')}});
   child.stdout.on('data',data=>{output.push(data); process.stdout.write(data);});
   child.stderr.on('data',data=>{output.push(data); process.stderr.write(data);});
   // Windows Start-Process descendants can inherit pipe handles after PowerShell exits.
