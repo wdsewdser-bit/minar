@@ -533,6 +533,12 @@ pre.fold-body { margin-left: calc(2em + 10px); }
 .team-board { overflow-wrap: anywhere; }
 .team-board small { font-size: inherit; font-weight: normal; }
 .team-board ul { list-style: none; margin: 0; padding: 0; }
+.team-usage { margin-top: var(--s3); padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--r2); font-size: var(--fs-sm); }
+.team-usage h4, .team-usage p { margin: 0 0 var(--s2); }
+.team-usage-bucket { margin-top: var(--s2); }
+.team-usage-bucket summary { cursor: pointer; }
+.team-usage-bucket span { display: block; color: var(--sub); }
+.team-usage-bucket li { padding: var(--s2) 0 0 var(--s3); }
 .team-card { padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--r2); background: var(--surface); font-size: var(--fs-sm); }
 .team-card + .team-card { margin-top: var(--s3); }
 .team-card h4 { margin: 0; font-size: var(--fs-ui); }

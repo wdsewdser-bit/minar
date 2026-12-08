@@ -43,6 +43,7 @@ import {
   hasRunningSubagent,
   SubagentRefreshGate,
   boardChanged,
+  subagentPanelPoll,
   childViewOpening,
   childViewLoadFailed,
   type ChildViewState,
@@ -217,6 +218,8 @@ export function App() {
   const panelView = createMemo(() => panelTop(panelStack()));
   const ledgerOpen = () => panelView()?.kind === "ledger";
   const subagentListOpen = () => panelView()?.kind === "agents";
+  const teamBoardOpen = () => view() === "chat" && panelTab(panelView()) === "team";
+  const boardPanelOpen = () => subagentListOpen() || teamBoardOpen();
   const docked = createDocked();
   const listMemory: ListMemory = { sessionId: "", scrollTop: 0 };
   let panelOpener: HTMLElement | null = null;
@@ -402,7 +405,7 @@ export function App() {
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
           dispatch({ type: "event.received", event: note.event });
-          if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && subagentListOpen()) {
+          if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && boardPanelOpen()) {
             void refreshSubagents(note.event.stream_id, true);
           }
           if (note.event.type === "subagent.started" || note.event.type === "subagent.completed" || note.event.type === "subagent.failed") {
@@ -1012,7 +1015,7 @@ export function App() {
       // 以前静默吞掉：列表退回到已加载事件拼出的部分卡片，徽标却是服务端总数 / No longer silent.
       setSubagentListErrors(prev => ({ ...prev, [sessionId]: error instanceof Error ? error.message : String(error) }));
     } finally {
-      if (subagentRefreshGate.leave(sessionId) && subagentListOpen() && state().activeSessionId === sessionId) {
+      if (subagentRefreshGate.leave(sessionId) && boardPanelOpen() && state().activeSessionId === sessionId) {
         void refreshSubagents(sessionId, true);
       }
     }
@@ -1063,12 +1066,14 @@ export function App() {
     onCleanup(() => clearInterval(id));
   });
 
-  // 列表没开时，时间线行和汇总条同样要最新汇报 / With the list closed, timeline rows and the running bar still need fresh reports.
-  const pollBehindTimeline = createMemo(() => !subagentListOpen() && hasRunningSubagent(activeSubagents()));
+  // Keep the existing timeline poll; when the team view is visible, it also
+  // refreshes billing during quota standby, even without a running child.
+  const pollBehindTimeline = createMemo(() => subagentPanelPoll(!subagentListOpen(), teamBoardOpen(), runningSubagents() > 0));
   createEffect(() => {
     const sid = state().activeSessionId;
-    if (!ready() || !sid || !pollBehindTimeline()) return;
-    const id = setInterval(() => void refreshSubagents(sid), 5000);
+    const mode = pollBehindTimeline();
+    if (!ready() || !sid || !mode) return;
+    const id = setInterval(() => void refreshSubagents(sid, mode === "board"), 5000);
     onCleanup(() => clearInterval(id));
   });
 
@@ -1106,7 +1111,7 @@ export function App() {
     }
   }
 
-  createEffect(on(() => subagentListOpen() && ready() && state().activeSessionId, (sid) => { if (sid) void loadSubagentList(); }));
+  createEffect(on(() => boardPanelOpen() && ready() && state().activeSessionId, (sid) => { if (sid) void loadSubagentList(); }));
   const openSubagentList = () => panelNav.open({ kind: "agents" });
   const toggleSubagentList = () => (subagentListOpen() ? panelNav.close() : openSubagentList());
   const toggleLedger = () => (ledgerOpen() ? panelNav.close() : panelNav.open({ kind: "ledger" }));

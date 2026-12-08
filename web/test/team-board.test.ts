@@ -3,7 +3,7 @@ import test, { after } from "node:test";
 import { renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
-import { boardChanged, SubagentRefreshGate } from "../src/subagentCore.ts";
+import { boardChanged, subagentPanelPoll, SubagentRefreshGate } from "../src/subagentCore.ts";
 import type { TeamBoard } from "../src/types.ts";
 
 const vite = await createServer({
@@ -69,4 +69,12 @@ test("the last board change during a fetch causes one trailing read, even when p
   assert.equal(gate.leave("root"), true);
   assert.equal(gate.tryEnter("root", true), true);
   assert.equal(gate.leave("root"), false);
+});
+
+test("visible team usage polls the board, even when quota-paused residents have no running jobs", () => {
+  assert.equal(subagentPanelPoll(false, true, false), "board");
+  assert.equal(subagentPanelPoll(false, true, true), "board");
+  assert.equal(subagentPanelPoll(true, false, true), "items");
+  assert.equal(subagentPanelPoll(true, false, false), undefined);
+  assert.equal(subagentPanelPoll(false, false, true), undefined);
 });

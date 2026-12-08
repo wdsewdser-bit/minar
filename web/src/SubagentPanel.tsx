@@ -11,7 +11,7 @@ import {
   type ChildSessionViewData,
   type ChildViewState,
 } from "./subagentCore.ts";
-import type { DurableEvent, SubagentItem, TeamBoard } from "./types.ts";
+import type { DurableEvent, SubagentItem, TeamBoard, TeamUsageBucket, TeamUsageTokens } from "./types.ts";
 import { AgentAvatar } from "./AgentAvatar.tsx";
 import { buildLedgerModel } from "./ledgerView.ts";
 import { LedgerTasks } from "./Ledger.tsx";
@@ -112,6 +112,37 @@ const residentPhaseLabel = {
   running: "运行中", standby: "待命", quota_paused: "额度暂停", released: "已释放",
 } as const;
 
+
+const tierLabels: Record<string, string> = { low: "低档", med: "中档", high: "高档", xhigh: "超高档" };
+const tokenNumber = new Intl.NumberFormat("zh-CN");
+const countTokens = (value: number | null) => value === null ? "未报告" : tokenNumber.format(value);
+const usageTokens = (row: TeamUsageTokens) =>
+  `未缓存输入 ${countTokens(row.input)} · 缓存读 ${countTokens(row.cache_read)} · 缓存写 ${countTokens(row.cache_write)} · 输出 ${countTokens(row.output)}`;
+const costText = (usd: number | null) => usd === null ? "" : ` · 已报告费用 $${usd.toLocaleString("en-US", { maximumFractionDigits: 6 })}`;
+
+function TeamUsage(props: { usage: NonNullable<TeamBoard["usage"]> }) {
+  const buckets = () => Object.keys(props.usage.tiers)
+    .sort((a, b) => Object.keys(tierLabels).indexOf(a) - Object.keys(tierLabels).indexOf(b));
+  const Bucket = (p: { title: string; bucket: TeamUsageBucket }) => <details class="team-usage-bucket">
+    <summary><b>{p.title}</b> · {p.bucket.attempts.length} 次<span>{usageTokens(p.bucket)}{costText(p.bucket.cost_usd)}</span></summary>
+    <ul><For each={p.bucket.attempts}>{row => <li>
+      <b>{row.label || row.child}</b> · {[row.provider, row.model].filter(Boolean).join("/") || "路由未报告"}
+      <Show when={row.partial}> · 计费未结清</Show>
+      <span>{usageTokens(row)}{costText(row.cost_usd)}</span>
+    </li>}</For></ul>
+  </details>;
+  return <div class="team-usage" aria-label="团队用量">
+    <h4>团队用量</h4>
+    <p class="muted">小计只加已报告的数据，进行中的尝试按当前用量计。</p>
+    <For each={buckets()} fallback={<p class="muted">暂无成员计费记录。</p>}>{tier =>
+      <Bucket title={tierLabels[tier] ?? tier} bucket={props.usage.tiers[tier]} />
+    }</For>
+    <Show when={props.usage.keeper.attempts.length} fallback={<p class="muted">缓存保活 keeper：0 次</p>}>
+      <Bucket title="缓存保活 keeper" bucket={props.usage.keeper} />
+    </Show>
+  </div>;
+}
+
 export function TeamCards(props: { board?: TeamBoard; sessionId: string }) {
   const cards = createMemo(() => props.board?.cards ?? []);
   const names = createMemo(() => new Map(cards().map(card => [card.child, card.label])));
@@ -139,6 +170,7 @@ export function TeamCards(props: { board?: TeamBoard; sessionId: string }) {
         </Show></dd>
       </dl>
     </li>}</For></ul>
+    <Show when={props.board?.usage}>{usage => <TeamUsage usage={usage()} />}</Show>
   </section></Show>;
 }
 

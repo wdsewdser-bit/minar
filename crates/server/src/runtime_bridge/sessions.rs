@@ -825,7 +825,11 @@ impl RuntimeService {
         let mut result = json!({ "items": items });
         if params["include_team_board"] == true {
             result["team_board"] = self.store.read_with(|db| {
-                harness_store::team::read_root(db, &session_id, "")
+                let mut board = harness_store::team::read_root(db, &session_id, "")?;
+                if let Some(team) = board["team"].as_str() {
+                    board["usage"] = harness_store::team::usage_by_tier(db, team)?;
+                }
+                Ok(board)
             })?;
         }
         Ok(result)
