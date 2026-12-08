@@ -45,6 +45,23 @@ pub(super) const SESSION_OPEN_INPUTS_SQL: &str = "WITH terminal AS MATERIALIZED 
     WHERE e.stream_id=?1 AND e.type='input.dispatching'
       AND (json_extract(e.payload_json,'$.input_id') IS NULL OR json_extract(e.payload_json,'$.input_id') NOT IN (SELECT id FROM terminal WHERE id IS NOT NULL))";
 
+// 热切接管时在 keeper 的 30 秒时限内跑，必须按会话走索引。原写法扫整张事件表，线上库冷缓存实测 28 秒，
+// 超时后两个版本都没人接管。计划由 recovery_tests::pending_input_restore_seeks_the_stream_index 守住。
+// Runs inside the keeper's 30 s serving deadline during a hot switch, so it must seek by session.
+// The previous form scanned the whole event table (28 s with a cold cache on the live database) and
+// the switch ended with no serving brain.
+pub(super) const PENDING_INPUTS_SQL: &str = "SELECT e.stream_id,e.payload_json
+    FROM session s CROSS JOIN event e INDEXED BY event_stream_type_seq
+    WHERE e.stream_id=s.id AND s.state<>'deleted' AND e.type='input.enqueued'
+      AND json_extract(e.payload_json,'$.admission_version')=1
+      AND NOT EXISTS (SELECT 1 FROM event d INDEXED BY event_stream_type_seq
+        WHERE d.stream_id=e.stream_id AND d.seq>e.seq
+          AND d.type IN ('input.dispatching','input.delivered','input.uncertain','input.cancelled','run.started')
+          AND ((d.type<>'run.started' AND json_extract(d.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))
+            OR (d.type='run.started' AND EXISTS (SELECT 1 FROM json_each(d.payload_json,'$.input_ids') j
+              WHERE j.value=json_extract(e.payload_json,'$.input_id')))))
+    ORDER BY e.stream_id,e.seq";
+
 impl RuntimeService {
     pub(super) fn resume_cache_keepers(&self) -> Result<()> {
         for (sid, parent) in self.registry.durable_keeper_ids()? {
@@ -60,14 +77,7 @@ impl RuntimeService {
     /// Restore only previously accepted inputs for which no run or dispatch was started.
     pub(super) fn resume_pending_inputs(&self) -> Result<()> {
         let pending = self.store.read_with(|db| {
-            let mut q = db.prepare("SELECT e.stream_id,e.payload_json FROM event e JOIN session s ON s.id=e.stream_id
-                WHERE e.type='input.enqueued' AND s.state<>'deleted' AND json_extract(e.payload_json,'$.admission_version')=1
-                AND NOT EXISTS (SELECT 1 FROM event d WHERE d.stream_id=e.stream_id AND d.seq>e.seq AND (
-                    (d.type IN ('input.dispatching','input.delivered','input.uncertain','input.cancelled')
-                    AND json_extract(d.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))
-                    OR (d.type='run.started' AND EXISTS (SELECT 1 FROM json_each(d.payload_json,'$.input_ids') j
-                        WHERE j.value=json_extract(e.payload_json,'$.input_id')))))
-                ORDER BY e.stream_id,e.seq")?;
+            let mut q = db.prepare(PENDING_INPUTS_SQL)?;
             let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
         })?;
