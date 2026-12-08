@@ -98,6 +98,13 @@ harness serve --lan-address 192.0.2.10 --save-lan
 
 > 请将示例中的 `192.0.2.10` 替换为你本机实际的 RFC1918 私网 IPv4 地址（如 `192.168.x.x` / `10.x.x.x`）。公网 IP 会被服务端直接拒绝。
 
+改前端时实时看效果：服务运行着的情况下起开发服务器，用本机浏览器打开 `http://localhost:5173`，保存即生效，不需要构建或部署。它连的是正在运行的服务和真实会话；要连别的实例，设环境变量 `HARNESS_DEV_TARGET`。只供本机访问。
+
+```bash
+cd web
+npm run dev
+```
+
 ### 2. CLI 与 TUI 客户端
 
 客户端默认连接 `--url` > `HARNESS_URL` > `http://127.0.0.1:8787`。若本机服务未启动且目标为本机地址，客户端默认会自动拉起 `harness serve`（可通过 `--no-autostart` 关闭）。
