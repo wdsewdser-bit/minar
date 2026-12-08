@@ -300,9 +300,10 @@ export function App() {
   const refreshProviders = () => refreshProviderCatalog(client, catalogTargets);
   // A hot-switched server answers before its provider check finishes; reload until every entry is checked.
   // Bounded, so a server that never checks (an older backend under a newer page) is not polled forever.
+  const providersUnchecked = () => providers().some((p) => p.checked_at_ms === null);
   let providerRechecks = 0;
   createEffect(() => {
-    if (!ready() || !providers().some((p) => p.checked_at_ms === null)) { providerRechecks = 0; return; }
+    if (!ready() || !providersUnchecked()) { providerRechecks = 0; return; }
     if (providerRechecks++ >= 20) return;
     const timer = setTimeout(() => void safeRpc(refreshProviders), 1500);
     onCleanup(() => clearTimeout(timer));
@@ -2124,7 +2125,7 @@ export function App() {
                       showTurnQuota={state().features.enable_turn_quota !== false && activeSession()?.turnQuotaEnabled !== false}
                       live={liveBlockList()}
                       loading={historyLoading()}
-                      noProvider={ready() && !state().tiers.some((t) => tierReady(t.tier))}
+                      noProvider={ready() && !providersUnchecked() && !state().tiers.some((t) => tierReady(t.tier))}
                       waiting={waiting()}
                       idleNote={idleBackgroundNote(running(), runningSubagents())}
                       unsupported={isUnsupported}
