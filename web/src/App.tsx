@@ -7,7 +7,7 @@ import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
-import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
+import { claimBuildReload, createBuildVersionCheck, webCommit } from "./buildVersion.ts";
 import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
 import { hasActiveModal } from "./modalStack.ts";
@@ -139,7 +139,11 @@ export function App() {
   const [pairBusy, setPairBusy] = createSignal(false);
   const authGeneration=new AuthGeneration();
   const [buildMismatch,setBuildMismatch]=createSignal("");
-  const buildVersion = createBuildVersionCheck(webCommit, setBuildMismatch);
+  const [buildReloadTarget, setBuildReloadTarget] = createSignal<string>();
+  const buildVersion = createBuildVersionCheck(webCommit, (warning, target) => {
+    setBuildMismatch(warning);
+    setBuildReloadTarget(target);
+  });
   onMount(() => { void buildVersion.check(); });
   onCleanup(buildVersion.cancel);
   const [actionFeedback,setActionFeedback]=createSignal("");
@@ -191,6 +195,7 @@ export function App() {
   // React to the connection transition, not every durable part or live delta.
   const ready = createMemo(() => !!authSession() && state().connection.status === "connected");
   const composerDrafts = new ComposerDrafts();
+  const [composerComposing, setComposerComposing] = createSignal(false);
   const draftSession = createMemo(() => state().activeSessionId ?? undefined);
   const composerText = () => composerDrafts.get(draftSession());
   const setComposerText = (text: string) => composerDrafts.set(draftSession(), text);
@@ -328,6 +333,8 @@ export function App() {
       dispatch({ type: "connection.status", status, error: detail ?? null });
       if (status === "connected") void buildVersion.check();
       else {
+        buildVersion.cancel();
+        setBuildReloadTarget(undefined);
         setTimelineEnabled(false);
         clearTimeout(directoryTimer);
         directoryTimer = undefined;
@@ -1566,6 +1573,17 @@ export function App() {
   const running = () => !!activeSession()?.activeRunId;
   const showLogin = () => isLanEntry(window.location.hostname) && !authSession() && state().connection.status !== "connected";
   const pinUnsupported = () => isUnsupported("pin.toggle");
+  createEffect(() => {
+    const target = buildReloadTarget();
+    // Wait for the reconnected timeline first: replay may reveal an approval or an active turn.
+    // Settings stays manual, including inline editors that don't use the global dirty flag.
+    if (!target || !ready() || !timelineEnabled() || view() === "settings" || hasActiveModal()
+      || composerComposing() || composerDrafts.hasDraft() || attachmentDrafts.hasDraft()
+      || Object.keys(sendingSessions()).length || unconfirmedSends().size || creating()
+      || running() || pendingPermissions().length || Object.values(submittingPermissions()).some(Boolean)
+      || updatingSession() || stopInFlight()) return;
+    if (claimBuildReload(target)) window.location.reload();
+  });
   const shortModel = (id: string) => modelLabel(id, state().availableModels, currentTarget().provider_id).replace(/\s\(.*\)$/, "");
 
   onMount(() => {
@@ -2148,6 +2166,7 @@ export function App() {
                     onFiles={attachmentDrafts.add}
                     text={composerText()}
                     onText={setComposerText}
+                    onCompositionChange={setComposerComposing}
                     onSubmit={handleSendTurn}
                     onFocus={() => warmDecision()}
                     sending={sending()}

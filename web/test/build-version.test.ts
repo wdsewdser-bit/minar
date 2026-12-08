@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildWarning, createBuildVersionCheck } from "../src/buildVersion.ts";
+import { buildWarning, claimBuildReload, confirmBuildLoaded, createBuildVersionCheck, reloadTarget } from "../src/buildVersion.ts";
+import { ComposerDrafts } from "../src/composerDraftCore.ts";
 
 test("matching builds are silent; mismatched and unmarked builds warn clearly", () => {
   assert.equal(buildWarning("abc", "abc"), "");
@@ -31,4 +32,51 @@ test("reconnect discovers the deployed build, even if the initial check responds
   requests[2].resolve(Response.json({ backend_commit: "abc" }));
   await rolledBack;
   assert.equal(warnings.at(-1), "");
+});
+
+const oldCommit = "a".repeat(40);
+const newCommit = "b".repeat(40);
+
+test("auto reload requires a verified clean mismatch, not just a warning", async () => {
+  let backend: unknown = newCommit;
+  const results: [string, string | undefined][] = [];
+  const check = createBuildVersionCheck(oldCommit, (warning, target) => results.push([warning, target]),
+    async () => Response.json({ backend_commit: backend }));
+  await check.check();
+  assert.match(results.at(-1)?.[0] ?? "", /版本不一致/);
+  assert.equal(results.at(-1)?.[1], newCommit);
+  for (const value of [oldCommit, undefined, "unknown", newCommit + "-dirty", "not-a-commit"]) {
+    backend = value;
+    await check.check();
+    assert.equal(results.at(-1)?.[1], undefined, String(value));
+  }
+  assert.equal(reloadTarget(oldCommit + "-dirty", newCommit), undefined);
+});
+
+test("stale HTML gets one automatic attempt until the target build actually loads", () => {
+  const data = new Map<string, string>();
+  const tab = () => ({
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => { data.set(key, value); },
+    removeItem: (key: string) => { data.delete(key); },
+  });
+  assert.equal(claimBuildReload(newCommit, tab), true);
+  assert.equal(claimBuildReload(newCommit, tab), false);
+  confirmBuildLoaded(oldCommit, tab);
+  assert.equal(claimBuildReload(newCommit, tab), false);
+  confirmBuildLoaded(newCommit, tab);
+  assert.equal(claimBuildReload(newCommit, tab), true);
+  assert.equal(claimBuildReload(newCommit, () => { throw new Error("storage unavailable"); }), false);
+});
+
+test("drafts in the home composer and inactive sessions prevent data loss on reload", () => {
+  const drafts = new ComposerDrafts();
+  assert.equal(drafts.hasDraft(), false);
+  drafts.set(undefined, " ");
+  assert.equal(drafts.hasDraft(), true);
+  drafts.moveUnassigned("session-1");
+  assert.equal(drafts.get("session-2"), "");
+  assert.equal(drafts.hasDraft(), true);
+  drafts.set("session-1", "");
+  assert.equal(drafts.hasDraft(), false);
 });

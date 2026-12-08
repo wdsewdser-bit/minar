@@ -23,7 +23,7 @@ export function createAttachmentDrafts(session:()=>string|undefined,csrf:()=>str
  const remove=(key:string)=>{const a=all().find(a=>a.key===key);aborters.get(key)?.();aborters.delete(key);if(a?.preview)URL.revokeObjectURL(a.preview);setAll(v=>v.filter(a=>a.key!==key));};
  const clear=()=>{for(const a of items())remove(a.key);};
  onCleanup(()=>{for(const f of aborters.values())f();for(const a of all())if(a.preview)URL.revokeObjectURL(a.preview);});
- return {items,add,remove,retry:upload,clear,ready:()=>items().every(a=>a.status==="ready"),ids:()=>items().flatMap(a=>a.uploaded?[a.uploaded.id]:[])};
+ return {items,hasDraft:()=>all().length>0,add,remove,retry:upload,clear,ready:()=>items().every(a=>a.status==="ready"),ids:()=>items().flatMap(a=>a.uploaded?[a.uploaded.id]:[])};
 }
 const fmtSize=(n:number)=>n>=1048576?`${(n/1048576).toFixed(1)} MB`:n>=1024?`${Math.round(n/1024)} KB`:`${n} B`;
 /** 附件入口：按钮（放在输入栏左下）与草稿卡（放在输入框上方）分开渲染 / Button and draft cards render separately. */

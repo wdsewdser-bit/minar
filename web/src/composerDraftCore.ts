@@ -14,6 +14,11 @@ export class ComposerDrafts {
 
   get(session: string | undefined): string { return this.rows[0]().get(session)?.text ?? ""; }
 
+  hasDraft(): boolean {
+    for (const row of this.rows[0]().values()) if (row.text.length) return true;
+    return false;
+  }
+
   set(session: string | undefined, text: string): void {
     const row = { text, version: ++this.version };
     this.rows[1](old => new Map(old).set(session, row));

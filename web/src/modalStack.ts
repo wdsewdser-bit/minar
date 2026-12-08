@@ -1,3 +1,4 @@
+import { createSignal } from "solid-js";
 import { trapFocusTarget } from "./uiCore.ts";
 
 interface ModalOptions {
@@ -10,7 +11,8 @@ interface Entry extends ModalOptions { previous: HTMLElement | null }
 
 const stack: Entry[] = [];
 const top = () => stack.at(-1);
-export const hasActiveModal = () => !!top();
+const [hasActiveModal, setHasActiveModal] = createSignal(false);
+export { hasActiveModal };
 const focusable = 'a[href],button,input:not([type="hidden"]),select,textarea,details > summary:first-child,[tabindex],[contenteditable="true"]';
 
 function candidates(root: HTMLElement) {
@@ -59,6 +61,7 @@ export function registerModal(options: ModalOptions) {
     document.addEventListener("focusin", onFocus, true);
   }
   stack.push(entry);
+  setHasActiveModal(true);
   const isTop = () => top() === entry;
   queueMicrotask(() => { if (isTop()) focusInitial(entry); });
   return { isTop, dispose() {
@@ -71,6 +74,7 @@ export function registerModal(options: ModalOptions) {
     }
     stack.splice(index, 1);
     if (!stack.length) {
+      setHasActiveModal(false);
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("focusin", onFocus, true);
     }
