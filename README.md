@@ -105,6 +105,17 @@ cd web
 npm run dev
 ```
 
+要在手机或正式页面试用**已提交**的前端改动，先完整部署一次支持 WebOnly 的版本到受管实例。之后在仓库根目录运行：
+
+```powershell
+.\scripts\deploy.ps1 <前端提交> -WebOnly
+Invoke-RestMethod http://127.0.0.1:8787/healthz | Select-Object backend_commit,frontend_commit
+```
+
+自定义实例传入正常部署时用的 `-Port`、`-HarnessHome`、`-ReleaseRoot`。这只构建 Web UI，不编译 Rust，不重启，也不写完整部署的状态或历史。手机和正式页面可以手动刷新；支持 WebOnly 的页面回到前台时也会检查版本，忙碌时仍只显示提示。用于 WebOnly 的前端提交最好包含此版本检查逻辑；更早的前端仍可打开，但它只认识后端提交，可能持续显示不匹配。
+
+网页覆盖只属于当前 brain；下次完整部署或回滚直接用目标 release 自带的网页。旧 brain 在 `<HarnessHome>/web-only/<Port>/` 下的缓存目录不参与回滚，确认该 brain 已退出后可删除。
+
 ### 2. CLI 与 TUI 客户端
 
 客户端默认连接 `--url` > `HARNESS_URL` > `http://127.0.0.1:8787`。若本机服务未启动且目标为本机地址，客户端默认会自动拉起 `harness serve`（可通过 `--no-autostart` 关闭）。
