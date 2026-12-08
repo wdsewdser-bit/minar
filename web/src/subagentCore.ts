@@ -535,6 +535,12 @@ export function shouldPollSubagents(open: boolean, items: readonly SubagentItem[
   return open && hasRunningSubagent(items);
 }
 
+/** A visible team view includes billing that can change even with no live children. */
+export function subagentPanelPoll(allowProgressPoll: boolean, teamOpen: boolean, running: boolean): "board" | "items" | undefined {
+  if (teamOpen) return "board";
+  if (allowProgressPoll && running) return "items";
+}
+
 /** Board reads follow committed parent-stream changes, including when no job is running. */
 export function boardChanged(type: string) {
   return type === "team.changed" || type === "subagent.started" || type === "subagent.completed" || type === "subagent.failed";

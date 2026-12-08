@@ -632,6 +632,35 @@ fn resident_queues_standby_contract_updates_and_releases_per_lead_attempt() {
 }
 
 #[test]
+fn root_quota_inbox_migration_preserves_links_and_acknowledged_sequence() {
+    use harness_store::{apply_migrations_with, MIGRATIONS};
+    let mut c = Connection::open_in_memory().unwrap();
+    let old = MIGRATIONS.iter().position(|m|m.version==30).unwrap();
+    apply_migrations_with(&mut c,&MIGRATIONS[..old]).unwrap();
+    c.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('ws','synthetic','synthetic',0)",[]).unwrap();
+    session(&c,"owner",None);
+    session(&c,"root-without-card",None);
+    job(&mut c,"board","producer",None);
+    c.execute("INSERT INTO team_fact(seq,producer,body,owner_fallback,kind,actor,recipient) VALUES
+        (10,'producer','question',0,'question','producer','owner'),
+        (100,'producer','already removed',0,'quota_notice','harness','root-without-card')",[]).unwrap();
+    c.execute("INSERT INTO team_fact(seq,producer,body,owner_fallback,kind,actor,recipient,question) VALUES
+        (11,'producer','answer',0,'decision','owner','producer',10)",[]).unwrap();
+    c.execute("INSERT INTO team_owner_cursor VALUES ('root-without-card',100)",[]).unwrap();
+    c.execute("DELETE FROM team_fact WHERE seq=100",[]).unwrap();
+    apply_migrations(&mut c).unwrap();
+    assert_eq!(c.query_row("SELECT question FROM team_fact WHERE seq=11",[],|r|r.get::<_,i64>(0)).unwrap(),10);
+    let tx=c.transaction().unwrap();
+    tx.execute("INSERT INTO team_fact(body,owner_fallback,kind,actor,recipient) VALUES
+        ('root warning',0,'quota_notice','harness','root-without-card')",[]).unwrap();
+    let offer=team::offer(&tx,"root-without-card").unwrap().unwrap();
+    assert!(offer.through>100 && offer.text.contains("root warning"));
+    assert!(team::offer(&tx,"owner").unwrap().unwrap().text.contains("question"));
+    team::advance(&tx,"root-without-card",offer.through).unwrap();
+    assert!(team::offer(&tx,"root-without-card").unwrap().is_none());
+}
+
+#[test]
 fn team_panel_usage_counts_each_attempt_once_and_separates_keeper() {
     let mut db = db();
     let tx = db.transaction().unwrap();
