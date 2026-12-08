@@ -154,6 +154,7 @@ pub struct ClaudeTurnOptions {
     pub input_boundary_endpoint: Option<String>,
     pub team_updates_endpoint: Option<String>,
     pub team_resume: bool,
+    pub team_root: bool,
 }
 
 impl Default for ClaudeTurnOptions {
@@ -176,6 +177,7 @@ impl Default for ClaudeTurnOptions {
             input_boundary_endpoint: None,
             team_updates_endpoint: None,
             team_resume: false,
+            team_root: false,
         }
     }
 }
@@ -3533,6 +3535,7 @@ impl ClaudeBridge {
             if let Some(endpoint) = &options.input_boundary_endpoint { turn_params["input_boundary_endpoint"] = json!(endpoint); }
             if let Some(endpoint) = &options.team_updates_endpoint { turn_params["team_updates_endpoint"] = json!(endpoint); }
             if options.team_resume { turn_params["team_resume"] = json!(true); }
+            if options.team_root { turn_params["team_root"] = json!(true); }
             if let Some(eff) = effort_opt {
                 turn_params["effort"] = json!(eff);
             }

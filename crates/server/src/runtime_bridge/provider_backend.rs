@@ -968,6 +968,7 @@ impl ProviderRegistry {
                 opts.input_boundary_endpoint = input_boundary_endpoint;
                 opts.team_updates_endpoint = team_updates_endpoint;
                 opts.team_resume = claude_child.is_some_and(|child| child.team_resume);
+                opts.team_root = team_root;
                 if !reset {
                     if let Some((anchor, delta)) = pending_rewind {
                         opts.resume_session_at = Some(anchor);

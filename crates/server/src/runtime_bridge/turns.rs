@@ -53,7 +53,7 @@ impl PendingSubmission {
     }
 }
 
-fn format_utc_iso_ms(ms: i64) -> String {
+pub(super) fn format_utc_iso_ms(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
