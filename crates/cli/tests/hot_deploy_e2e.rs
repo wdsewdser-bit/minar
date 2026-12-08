@@ -889,6 +889,17 @@ async fn run_hot_deploy(mode: FixtureMode) {
     // output before killing our isolated keeper; no fixed post-GO sleep.
     drop(ws);
     let mut ws = connect(port, &http, cookie, "hot-deploy-synthetic-new").await;
+    // A hot-started brain must publish real provider status, not "checking" forever.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let listed = rpc(&mut ws, "providers", "provider.list", json!({})).await;
+        let items = listed["items"].as_array().unwrap();
+        if !items.is_empty() && items.iter().all(|p| p["checked_at_ms"].is_number()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "hot-started brain never checked providers: {listed}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
         let session = rpc(
