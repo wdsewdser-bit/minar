@@ -309,7 +309,9 @@ impl SessionToolRunner {
         }
         let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
         let admitted_job_id = job.as_ref().map(|job| job.id.clone());
-        let meter = is_claude.then(|| ChildUsageMeter {
+        // Native residents can also span several real requests per resume;
+        // reuse the same live snapshot and final overwrite as the Claude path.
+        let meter = (is_claude || dispatch.team_kind==Some(TeamKind::Resident)).then(|| ChildUsageMeter {
             store: self.store.clone(),
             parent: self.session_id.clone(),
             job: job.as_ref().map(|job| job.id.clone()),

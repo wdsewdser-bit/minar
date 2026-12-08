@@ -35,21 +35,21 @@ pub(super) fn tick(runtime: &RuntimeService, cache: &HashMap<String, Vec<Window>
         for &window in windows {
             let target = Target { sid: sid.clone(), account: account.clone(), provider: provider.clone(), model: model.clone() };
             let recipients = [Some(owner.as_str()), root.as_deref()];
-            notice(&runtime.store, &target, Some(&sid), &recipients, window, now, running)?;
+            notice(&runtime.dispatcher, &target, Some(&sid), &recipients, window, now, running)?;
         }
     }
     Ok(())
 }
 
-pub(super) fn root_notice(store: &Store, target: &Target, window: Window, now: i64) -> Result<()> {
-    let (source, running) = store.read_with(|db| Ok(db.query_row(&format!("SELECT
+pub(super) fn root_notice(runtime: &RuntimeService, target: &Target, window: Window, now: i64) -> Result<()> {
+    let (source, running) = runtime.store.read_with(|db| Ok(db.query_row(&format!("SELECT
         (SELECT child FROM team_cards WHERE owner=?1 ORDER BY admitted DESC LIMIT 1),
         EXISTS(SELECT 1 FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN})"), [&target.sid],
         |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)))?))?;
-    notice(store, target, source.as_deref(), &[], window, now, running)
+    notice(&runtime.dispatcher, target, source.as_deref(), &[], window, now, running)
 }
 
-fn notice(store: &Store, target: &Target, source: Option<&str>, ancestors: &[Option<&str>],
+fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancestors: &[Option<&str>],
     window: Window, now: i64, running: bool) -> Result<()> {
     let target = target.clone();
     let source = source.map(str::to_owned);
@@ -62,7 +62,7 @@ fn notice(store: &Store, target: &Target, source: Option<&str>, ancestors: &[Opt
         Period::FiveHour => "当前没有运行中的回合；不会为了此提醒新开一轮。",
     });
     let branch_text = format!("一个直属分支的{}已用 {used:.1}%；只有受影响的路由需要收尾。", period.label());
-    Ok(store.write_with(move |tx, _| {
+    dispatcher.commit(|store| Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(()); }
         for (sid, message) in std::iter::once((&target.sid, &own_text)).chain(ancestors.iter().map(|s|(s,&branch_text))) {
             let fresh = tx.execute("INSERT INTO quota_notice(session_id,account,window,reset_at_ms)
@@ -90,7 +90,7 @@ fn notice(store: &Store, target: &Target, source: Option<&str>, ancestors: &[Opt
                     "used_percent":used,"reset_at_ms":reset}).to_string()))?;
         }
         Ok(())
-    })?)
+    })?))
 }
 
 pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Result<()> {

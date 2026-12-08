@@ -586,7 +586,7 @@ impl RuntimeService {
             };
             for window in windows {
                 if team::root_is_ultra(&self.store, &target.sid)? {
-                    team::root_notice(&self.store, &target, *window, now)?;
+                    team::root_notice(self, &target, *window, now)?;
                 } else {
                     record_notice(&self.dispatcher, &target, *window, now)?;
                 }
