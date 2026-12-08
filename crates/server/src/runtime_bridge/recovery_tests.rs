@@ -360,6 +360,23 @@ async fn session_recovery_statements_use_the_stream_index() {
     }
 }
 
+/// 热切时限内跑的恢复读取不能扫事件表 / The restore read inside the hot-switch deadline must not scan events.
+#[harness_fixture_test::test]
+async fn pending_input_restore_seeks_the_stream_index() {
+    use super::recovery::PENDING_INPUTS_SQL;
+    let f = Fixture::new();
+    let plan = f.service.store.read_with(|c| {
+        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {PENDING_INPUTS_SQL}"))?;
+        let steps = q.query_map([], |row| row.get::<_, String>(3))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(steps)
+    }).unwrap();
+    let event_steps: Vec<_> = plan.iter()
+        .filter(|s| ["SEARCH e ", "SCAN e", "SEARCH d ", "SCAN d"].iter().any(|p| s.starts_with(p)))
+        .collect();
+    assert_eq!(event_steps.len(), 2, "{plan:#?}");
+    assert!(event_steps.iter().all(|s| s.contains("event_stream_type_seq (stream_id=? AND type=?")), "{plan:#?}");
+}
+
 #[harness_fixture_test::test]
 async fn recovery_matches_terminal_ids_without_a_correlated_event_scan() {
     use super::recovery::{ALL_OPEN_INPUTS_SQL, ALL_OPEN_PERMISSIONS_SQL, SESSION_OPEN_INPUTS_SQL, SESSION_OPEN_PERMISSIONS_SQL};
