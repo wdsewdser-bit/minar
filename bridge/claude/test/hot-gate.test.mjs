@@ -153,3 +153,70 @@ test('waiting batch parks only after message_stop and exact SDK wait ID coverage
     await turn.completion;
   } finally {armed.resolve();stop.resolve();release.resolve();await session.stop();}
 });
+
+test('hot replacement waits for the SDK result tail and background work', { timeout: 3000 }, async () => {
+  const sessionId = 'native-fixture';
+  const finishTurn = Promise.withResolvers();
+  const finishTail = Promise.withResolvers();
+  const readNotification = Promise.withResolvers();
+  let calls = 0;
+  const session = new ClaudeBridgeSession({
+    channel: 'sdk',
+    selfCheckFn: async () => ({ preferred_transport: 'sdk' }),
+    sdkQuery: () => {
+      const call = ++calls;
+      const q = (async function*() {
+        yield { type: 'system', subtype: 'init', session_id: sessionId };
+        if (call === 1) {
+          yield { type: 'system', subtype: 'task_started', task_id: 'bg', is_backgrounded: true, session_id: sessionId };
+          await finishTurn.promise;
+        }
+        yield { type: 'result', subtype: 'success', session_id: sessionId, is_error: false,
+          usage: { input_tokens: 1, output_tokens: 1 } };
+        if (call === 1) {
+          await finishTail.promise;
+          yield { type: 'system', subtype: 'task_notification', status: 'completed', task_id: 'bg', session_id: sessionId };
+          readNotification.resolve();
+        }
+      })();
+      q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () => ({});
+      return q;
+    },
+  });
+  try {
+    await session.initialize({ session_id: sessionId });
+    const turn = await session.sendTurn({ prompt: 'fixture', poll_quota: true, quota_run_id: 'adopted' });
+    assert.equal(session.getStatus().hot_replace_ready, false, 'active turn cannot be replaced');
+    finishTurn.resolve();
+    await turn.completion;
+    assert.equal(session.getStatus().state, 'Idle');
+    assert.equal(session.getStatus().hot_replace_ready, false, 'result does not end background work');
+    finishTail.resolve();
+    await readNotification.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(session.getStatus().hot_replace_ready, true, 'task and result tail have settled');
+
+    // A task can still be outstanding after the SDK result reader itself closed.
+    const taskStatus = async () => {
+      const s = new ClaudeBridgeSession({
+        channel: 'sdk',
+        selfCheckFn: async () => ({ preferred_transport: 'sdk' }),
+        sdkQuery: () => (async function*() {
+          yield { type: 'system', subtype: 'init', session_id: sessionId };
+          yield { type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'live' }], session_id: sessionId };
+          yield { type: 'result', subtype: 'success', session_id: sessionId, is_error: false, usage: { input_tokens: 1 } };
+        })(),
+      });
+      try {
+        await s.initialize({ session_id: sessionId });
+        await (await s.sendTurn({ prompt: 'fixture', poll_quota: false })).completion;
+        return s.getStatus().hot_replace_ready;
+      } finally { await s.stop(); }
+    };
+    assert.equal(await taskStatus(), false, 'no replacement while a background task has no terminal evidence');
+  } finally {
+    finishTurn.resolve();
+    finishTail.resolve();
+    await session.stop();
+  }
+});
