@@ -28,6 +28,8 @@ fn quota_now_ms() -> i64 {
 
 pub struct ChatGptSession {
     current: Mutex<Option<Arc<AuthManager>>>,
+    #[cfg(feature = "test-support")]
+    test_account: Mutex<Option<String>>,
     loaded: AtomicBool,
     usage_refreshing: AtomicBool,
     usage_attempt: AtomicU64,
@@ -46,6 +48,8 @@ impl Default for ChatGptSession {
     fn default() -> Self {
         Self {
             current: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            test_account: Mutex::new(None),
             loaded: AtomicBool::new(false),
             usage_refreshing: AtomicBool::new(false),
             usage_attempt: AtomicU64::new(0),
@@ -155,7 +159,15 @@ impl ChatGptSession {
     }
     /// Local account identity for scoping durable subscription work. Never sent to UI.
     pub fn current_account_id(&self) -> Option<String> {
+        #[cfg(feature = "test-support")]
+        if let Some(id) = self.test_account.lock().unwrap().clone() { return Some(id); }
         self.auth().ok().map(|auth| auth.account_id().to_owned())
+    }
+
+    /// Set an isolated account identity in offline cross-provider tests.
+    #[cfg(feature = "test-support")]
+    pub fn set_test_account(&self, id: &str) {
+        *self.test_account.lock().unwrap() = Some(id.to_owned());
     }
 
     pub async fn status(&self) -> Result<Value, AuthError> {

@@ -172,7 +172,15 @@ impl Drain {
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
                 if !quota_automation::route_matches(&self.registry, &payload) { continue; }
                 let text = |key: &str| payload[key].as_str().map(str::to_owned);
-                text("quota_account").map(|account| (account, text("provider_id").unwrap_or_default(), text("model_id").unwrap_or_default()))
+                if rows[0].kind == "quota.resume" {
+                    // Keep the depleted account for trigger validation, but guard
+                    // admission on the receiving actor's own configured route.
+                    quota_automation::notification_session_route(store, sid)?.and_then(|(provider,model)|
+                        quota_automation::current_account(&self.registry, &provider, &model)
+                            .map(|account| (account,provider,model)))
+                } else {
+                    text("quota_account").map(|account| (account, text("provider_id").unwrap_or_default(), text("model_id").unwrap_or_default()))
+                }
             } else {
                 let route = quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)|
                     quota_automation::current_account(&self.registry, &provider, &model).map(|account| (account, provider, model)));
@@ -489,7 +497,7 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     }).map_err(Error::from))?;
     if !accepted { return Ok(None); }
     let mut request = TurnRequest::new(prompt).with_input_id(input_id).with_content(blocks);
-    if row.kind.starts_with("quota.") {
+    if quota && !is_resume {
         if let (Some(provider),Some(model)) = (notification["provider_id"].as_str(),notification["model_id"].as_str()) {
             request.override_selector = Some(ModelSelector {
                 tier:None, explicit_model:Some(format!("{provider}/{model}")), thinking:None,
@@ -518,6 +526,23 @@ mod tests {
     use harness_tools::{JobKind, JobRegistry, JobState};
     use harness_types::TokenUsage;
     use tokio::sync::watch;
+
+    // A recovery trigger carries the exhausted member's account and route, not
+    // a model override for the actor that consumes the notification.
+    #[harness_fixture_test::test]
+    async fn quota_resume_does_not_override_the_receiving_session() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let payload = json!({"job_id":"foreign-resume","job_kind":"quota.resume","status":"ready",
+            "quota_account":"gpt:member-account","provider_id":"chatgpt","model_id":"member-model"});
+        f.service.store.enqueue_job_notification("foreign-resume", &sid, "quota.resume",
+            &payload.to_string(), auth::now_ms()).unwrap();
+        let pending = f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap();
+        let req = accept_notification(&f.service.store, &f.service.dispatcher, &pending[0])
+            .unwrap().unwrap();
+        assert!(req.override_selector.is_none(), "recovery must let the receiver route its own turn");
+        f.shutdown().await;
+    }
 
     fn worker_state(svc: &RuntimeService, sid: &str) -> (JobRegistry, watch::Receiver<u64>) {
         let sessions = svc.sessions.lock().unwrap();

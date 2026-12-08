@@ -296,7 +296,12 @@ impl RuntimeBackend for SessionBackend {
         Ok(())
     }
     fn schedule_quota_recovery(&self, session: &SessionId, run: &RunId, error: &ProviderError) -> bool {
-        if self.api_child.is_some() { return false; }
+        if self.api_child.is_some()
+            && !self.registry.store().is_some_and(|store|
+                quota_automation::team::is_member(&store, session.as_str()).unwrap_or(false))
+        {
+            return false;
+        }
         match quota_automation::schedule_rejection(&self.registry,session.as_str(),run.as_str(),error) {
             Ok(scheduled) => scheduled,
             Err(error) => { eprintln!("could not schedule quota recovery for {session}: {error}"); false }
@@ -400,10 +405,21 @@ impl RuntimeBackend for SessionBackend {
         let registry = Arc::clone(&self.registry);
         let id = self.session_id.clone();
         child.begin_step();
-        registry.child_cache_start(request.clone());
+        let resident_baseline = if child.resident {
+            // A rejected request did not write a cache prefix. Keep the last
+            // accepted baseline and its original TTL if this start hits 429.
+            registry.stop_child_keeper_for_request(&id);
+            Some((request.clone(), harness_runtime::clock_util::now(registry.clock.as_ref())))
+        } else {
+            registry.child_cache_start(request.clone());
+            None
+        };
         let stream = registry.run_step_with_origin(request, cancel, Some(Arc::clone(&child)), None, input_control);
         Box::pin(async move {
             let stream = stream.await?;
+            if let Some((request, started)) = resident_baseline {
+                registry.child_cache_baseline(request, started);
+            }
             Ok(Box::pin(stream.inspect(move |event| {
                 if let Ok(event) = event { child.observe(&id, &registry, event); }
             })) as ModelStream)
@@ -464,8 +480,8 @@ impl ProviderRegistry {
         let quota_notice = request.messages.iter().rev().find(|message| message.role == Role::User)
             .and_then(|message| message.native_items.iter().find(|item| item.kind == "job_notification"
                 && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota."))));
-        if quota_notice.is_some_and(|item| item.payload["provider_id"] != request.provider_id.as_str()
-            || !quota_automation::route_matches(self, &item.payload)) {
+        if quota_notice.is_some_and(|item| !quota_automation::route_matches(self, &item.payload)
+            || (item.payload["kind"] != "quota.resume" && item.payload["provider_id"] != request.provider_id.as_str())) {
             return Box::pin(async { Err(ProviderError::AuthRequired {
                 message: "未投递额度通知：订阅账号或会话路由已变化".into(),
             }) });
@@ -1401,11 +1417,10 @@ impl ProviderRegistry {
             if wire.payload.get("max_output_tokens").is_some() {
                 wire.payload["store"] = json!(false);
             }
-            keeper
-                .native
-                .lock()
-                .expect("cache native")
-                .insert(session_id.clone(), (provider.clone(), wire.clone()));
+            let mut exact_wire = Some((provider.clone(), wire.clone()));
+            if !child.as_ref().is_some_and(|c| c.resident) {
+                keeper.native.lock().expect("cache native").insert(session_id.clone(),exact_wire.take().unwrap());
+            }
             let fingerprint = catalog.fingerprint(&entry.id);
             if let Some(dispatch) = &dispatch { dispatch.begin()?; }
             let inner = match provider.start(wire, cancel).await {
@@ -1422,6 +1437,9 @@ impl ProviderRegistry {
                     return Err(error);
                 }
             };
+            if let Some(exact_wire) = exact_wire {
+                keeper.native.lock().expect("cache native").insert(session_id.clone(), exact_wire);
+            }
             // start returned the response stream for this exact prepared wire.
             // A prepare failure, rejected send, preview or prefetch never advances the cursor.
             if let Some((through, note)) = pending_team {

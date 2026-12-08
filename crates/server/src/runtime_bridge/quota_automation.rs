@@ -5,6 +5,9 @@ use super::*;
 #[path = "quota_automation_tests.rs"]
 mod tests;
 
+#[path = "quota_team.rs"]
+pub(super) mod team;
+
 const ACTIVE_MS: i64 = 600_000;
 const POLL: Duration = Duration::from_secs(5);
 const RESUME_SAFETY_MS: i64 = 90_000;
@@ -213,6 +216,16 @@ impl ProviderRegistry {
     pub(crate) fn child_quota_wake_at_ms(&self, child: &str, parent: &str, provider: &str, model: &str) -> Option<i64> {
         let account = current_account(self, provider, model)?;
         let store = self.store()?;
+        if team::is_member(&store, child).ok()? {
+            let now = self.clock.now_ms();
+            let reset = team::wait_at(&store, child, &account).ok().flatten()?;
+            if cached_windows(self, &account, now).iter()
+                .any(|window| window.period == Period::Week && window.reset == reset)
+            {
+                return None;
+            }
+            return Some(reset.saturating_add(RESUME_SAFETY_MS)).filter(|wake| *wake >= now);
+        }
         let floor = self.clock.now_ms().saturating_sub(RESUME_SAFETY_MS + CHILD_HOLD_GRACE_MS);
         store.read_with(|c| Ok(c.query_row("SELECT MAX(reset_at_ms) FROM (
                 SELECT reset_at_ms FROM quota_wait WHERE session_id=?1 AND account=?3
@@ -510,7 +523,7 @@ impl RuntimeService {
         self.quota_automation_get()
     }
 
-    fn quota_tick(&self, now: i64) -> Result<()> {
+    pub(super) fn quota_tick(&self, now: i64) -> Result<()> {
         self.expire_due_ultra(now)?;
         let raw: String = self
             .store
@@ -572,10 +585,15 @@ impl RuntimeService {
                 model,
             };
             for window in windows {
-                record_notice(&self.dispatcher, &target, *window, now)?;
+                if team::root_is_ultra(&self.store, &target.sid)? {
+                    team::root_notice(&self.store, &target, *window, now)?;
+                } else {
+                    record_notice(&self.dispatcher, &target, *window, now)?;
+                }
             }
         }
         for (child, parent, provider, model) in children {
+            if team::is_member(&self.store, &child)? { continue; }
             let Some(account) = current_account(&self.registry, &provider, &model) else {
                 continue;
             };
@@ -596,6 +614,7 @@ impl RuntimeService {
             }
             record_child_notice(&self.registry, &self.store, &child, &account, *window, now)?;
         }
+        team::tick(self, &cache, now)?;
         self.quota_deliver_due(now)
     }
 
@@ -610,7 +629,8 @@ impl RuntimeService {
                 "SELECT w.session_id,w.account,w.provider_id,w.model_id,w.reset_at_ms
                 FROM quota_wait w JOIN session s ON s.id=w.session_id WHERE w.reset_at_ms<=?1
                 AND s.state IN ('idle','running')
-                AND NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id)",
+                AND (EXISTS(SELECT 1 FROM team_card WHERE child=w.session_id)
+                    OR NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id))",
             )?;
             let rows = q.query_map([now.saturating_sub(RESUME_SAFETY_MS)], |r| {
                 Ok((
@@ -625,14 +645,13 @@ impl RuntimeService {
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
-        for (target, reset) in due {
-            if current_account(&self.registry, &target.provider, &target.model).as_deref()
+        // A stale high meter is not a veto after the safety period. A signed-out
+        // or changed account is still not allowed to consume its old wait.
+        let due = due.into_iter().filter(|(target, _)| {
+            current_account(&self.registry, &target.provider, &target.model).as_deref()
                 == Some(target.account.as_str())
-            {
-                // A stale high meter is not a veto once the reset grace period expires.
-                release_due(&self.store, &target, reset, now)?;
-            }
-        }
+        }).collect();
+        team::release(&self.store, due, now)?;
         let pending = self.store.read_with(|c| {
             let mut q = c.prepare("SELECT n.session_id,n.payload FROM job_notification n JOIN session s ON s.id=n.session_id
                WHERE n.delivered_at IS NULL AND n.kind IN ('quota.wrap','quota.handoff','quota.resume') AND s.state IN ('idle','running')

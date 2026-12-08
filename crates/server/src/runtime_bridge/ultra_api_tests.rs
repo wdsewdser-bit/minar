@@ -629,3 +629,224 @@ async fn ultra_stopping_failed_lead_releases_standby_resident_without_an_actor()
     assert_eq!(phase().as_deref(),Some("released"));
     assert_eq!(f.events(&sid,"team.changed").len(),1);
 }
+
+#[track_caller]
+fn until(mut ready: impl FnMut() -> bool) -> impl std::future::Future<Output=()> {
+    let location = std::panic::Location::caller();
+    async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ready() { tokio::task::yield_now().await; }
+        }).await.unwrap_or_else(|_| panic!("offline quota fixture did not reach checkpoint {location}"));
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
+    let now = auth::now_ms();
+    let clock = Arc::new(harness_types::ManualClock::new(now));
+    let (f, p, root) = setup_tiered_fixture_on(Fixture::with_clock(clock.clone()), "auto_approve").await;
+    let rt = &f.service;
+    let root_id = root.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[root_id])?;
+        Ok(())
+    }).unwrap();
+    rt.registry.chatgpt.set_test_account("team-offline-account");
+    rt.registry.register(ProviderEntry {id:"quota-member".into(),kind:"codex".into(),base_url:String::new(),
+        models:vec!["member".into()],has_key:true,provider:Some(p.clone())});
+    rt.tier_set(&f.admin, command("member-tier",json!({"scope":"machine","tier":"high","primary":{
+        "provider_id":"quota-member","model_id":"member","default_thinking":"high"
+    }}))).await.unwrap();
+    rt.registry.cache_keepalive_set(&f.admin,json!({"config":{
+        "providers":{"quota-member":300},"provider_keepalive_intervals":{"quota-member":30}
+    }})).unwrap();
+
+    let metered_tool = |call,pattern| {
+        let mut events = tool_call_events(call,"glob",json!({"pattern":pattern}));
+        // The actor stops polling at Finished; report this step's cache/token
+        // usage before the end marker, as the real transport does.
+        events.insert(0,ModelEvent::Usage {usage:TokenUsage {
+            input_tokens:1500,output_tokens:40,cache_write_tokens:1200,cache_write_known:true,
+            ..Default::default()
+        }});
+        events
+    };
+    let start_child = Arc::new(tokio::sync::Notify::new());
+    p.push_low(tool_call_events("quota-lead","subagent",json!({"task":"Lead after reset","kind":"lead","tier":"med"})));
+    p.push_low(vec![ModelEvent::TextDelta{text:"Root waiting".into()}]);
+    p.push_med(tool_call_events("quota-resident","subagent",json!({"task":"Check member","kind":"resident","name":"member","tier":"high"})));
+    p.push_med(vec![ModelEvent::TextDelta{text:"Lead waiting".into()}]);
+    p.push_med(vec![ModelEvent::TextDelta{text:"Member reported its interruption".into()}]);
+    p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(start_child.clone(),
+        metered_tool("quota-check","*.rs")));
+    p.high_scripts.lock().unwrap().push_back(ScriptAction::Error(ProviderError::RateLimited {
+        message:"offline quota rejection".into(), retry_after_ms:Some(600_000),
+    }));
+    send(&f,&root,"quota-chain-start").await;
+    let lead = wait_for_ultra_card(&f,&root,"lead").await;
+    let child = wait_for_ultra_card(&f,&lead,"resident").await;
+    until(|| p.requests.lock().unwrap().iter().any(|r| r.session_id.as_str()==child)).await;
+    until(|| !f.events(&root,"run.finished").is_empty()).await;
+    let initial_root_requests = p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str()==root).count();
+
+    // Weekly-only threshold has a durable recipient but cannot schedule a wait or a probe.
+    rt.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{
+        "secondary_window":{"used_percent":90,"limit_window_seconds":604800,"reset_at":now/1000+36000}
+    }}), now);
+    rt.quota_tick(now).unwrap();
+    assert!(f.events(&root,"provider.warning").iter().any(|e| e["window"]=="seven_day"));
+    assert!(f.events(&lead,"provider.warning").iter().any(|e| e["window"]=="seven_day"));
+    assert!(f.events(&child,"provider.warning").iter().any(|e| e["window"]=="seven_day"));
+    assert_eq!(rt.store.read_with(|db| Ok(db.query_row("SELECT count(*) FROM quota_wait",[],|r|r.get::<_,i64>(0))?)).unwrap(),0);
+    assert_eq!(p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str()==root).count(),initial_root_requests);
+
+    // No threshold pause is needed to register the member's actual 429.
+    start_child.notify_one();
+    until(|| !rt.registry.subagent_runs.lock().unwrap().contains_key(&lead)).await;
+    let (paused_reset, rejected) = rt.store.read_with(|db| Ok(db.query_row(
+        "SELECT reset_at_ms,rejected FROM quota_wait WHERE session_id=?1",
+        [&child], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?)).unwrap();
+    assert!(rejected);
+    assert!(f.events(&child,"run.finished").iter().any(|e| e["status"]=="failed"));
+    assert!(p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str()==child)
+        .skip(1).any(|r| team_note_count(r,"quota_notice")>0), "the next actual tool boundary delivers the weekly note");
+
+    // A paused, unfinished resident with a cache baseline DOES probe within
+    // the existing window. Observe an actual provider start and billing row.
+    let paused_keeper = rt.registry.cache_keepalive.status.lock().unwrap().get(&child).cloned();
+    assert_eq!(paused_keeper.as_ref().and_then(|s|s["state"].as_str()),Some("keeping_alive"),"{paused_keeper:?}");
+    clock.advance_ms(30_000);
+    until(|| p.probe_starts.lock().unwrap().contains(&child)).await;
+    until(|| f.events(&lead,"cache.keepalive").iter().any(|e| e["child_session_id"]==child)).await;
+    p.take_requests();
+    let complete = || vec![ModelEvent::TextDelta{text:"done".into()}];
+    p.push_low(tool_call_events("quota-recover-lead","subagent",json!({"resume":lead,"task":"Recover impacted member, same route"})));
+    p.push_low(complete());
+    p.push_med(tool_call_events("quota-recover-member","subagent",json!({"resume":child,"task":"Finish the pending check"})));
+    p.push_med(complete());
+    p.push_med(tool_call_events("quota-resume-member-again","subagent",json!({"resume":child,"task":"Run the next verification"})));
+    p.push_med(complete());
+    p.push_med(complete());
+    let first_final = Arc::new(tokio::sync::Notify::new());
+    let second_final = Arc::new(tokio::sync::Notify::new());
+    for (call, gate) in [("resume-first-check",first_final.clone()),("resume-second-check",second_final.clone())] {
+        p.push_high(metered_tool(call,"*.toml"));
+        p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(gate,complete()));
+    }
+
+    clock.set_ms(paused_reset + 90_000);
+    rt.quota_tick(paused_reset + 90_000).unwrap();
+    let usage_rows = || rt.store.read_with(|db| {
+        let mut q=db.prepare("SELECT u.request_key,json_extract(u.native_json,'$.partial'),u.output_total
+            FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1 AND u.purpose='subagent'
+              AND u.request_key GLOB ?2 ORDER BY u.finalized_at_ms,u.request_key")?;
+        let rows=q.query_map((&lead,format!("{child}-run-*")),|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<bool>>(1)?,r.get::<_,u64>(2)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+    }).unwrap();
+    until(|| usage_rows().iter().filter(|(_,partial,_)| *partial==Some(true)).count()==1).await;
+    let first_key = usage_rows().into_iter().find(|(_,p,_)| *p==Some(true)).unwrap().0;
+    first_final.notify_one();
+    until(|| usage_rows().iter().any(|(key,partial,_)| key!=&first_key && *partial==Some(true))).await;
+    second_final.notify_one();
+    until(|| !rt.registry.subagent_runs.lock().unwrap().contains_key(&lead)).await;
+    let req = p.take_requests();
+    let at = |sid: &str| req.iter().position(|r| r.session_id.as_str()==sid).unwrap();
+    assert!(at(&root) < at(&lead) && at(&lead) < at(&child), "{:?}", req.iter().map(|r|r.session_id.as_str()).collect::<Vec<_>>());
+    assert_eq!(req[at(&root)].provider_id.as_str(),"tiered");
+    assert_eq!(req[at(&lead)].provider_id.as_str(),"tiered");
+    let member_requests = req.iter().filter(|r| r.session_id.as_str()==child).collect::<Vec<_>>();
+    assert_eq!(member_requests.len(),4);
+    assert_eq!(member_requests[0].run_id,member_requests[1].run_id);
+    assert_eq!(member_requests[2].run_id,member_requests[3].run_id);
+    assert_ne!(member_requests[0].run_id,member_requests[2].run_id);
+    assert!(member_requests.iter().all(|r|r.provider_id.as_str()=="quota-member" && r.model_id=="member"));
+    assert!(team_note_count(&req[at(&lead)],"quota_resume")>0);
+    for sid in [&lead,&child] {
+        assert!(!f.events(sid,"input.enqueued").iter().any(|e| e["notification"]["kind"]=="quota.resume"));
+    }
+
+    // Usage goes through the real dispatch meter. A live sample and final
+    // report must reconcile on each attempt's key, not on child or call ID.
+    let resumed = usage_rows();
+    assert_eq!(resumed.len(),2,"{resumed:?}");
+    assert_ne!(resumed[0].0,resumed[1].0);
+    assert!(resumed.iter().all(|(_,partial,out)| partial.is_none() && *out==80),"{resumed:?}");
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_ttl() {
+    let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
+    let (f, p, root) = setup_tiered_fixture_on(Fixture::with_clock(clock.clone()), "auto_approve").await;
+    let rt = &f.service;
+    let root_id = root.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[root_id])?;
+        Ok(())
+    }).unwrap();
+    rt.registry.chatgpt.set_test_account("standby-fixture-account");
+    rt.registry.register(ProviderEntry {id:"quota-standby".into(),kind:"codex".into(),base_url:String::new(),
+        models:vec!["standby".into()],has_key:true,provider:Some(p.clone())});
+    rt.tier_set(&f.admin,command("standby-tier",json!({"scope":"machine","tier":"high","primary":{
+        "provider_id":"quota-standby","model_id":"standby","default_thinking":"high"
+    }}))).await.unwrap();
+    rt.registry.cache_keepalive_set(&f.admin,json!({"config":{
+        "providers":{"quota-standby":300},"provider_keepalive_intervals":{"quota-standby":30}
+    }})).unwrap();
+    let complete = || vec![ModelEvent::TextDelta{text:"done".into()}];
+    for (id, kind) in [("once","one_shot"),("review","review"),("lead","lead")] {
+        p.push_low(tool_call_events(id,"subagent",json!({"task":id,"kind":kind,"name":id,
+            "tier":if kind=="lead" {"med"} else {"high"}})));
+    }
+    // Deliberately use the legacy foreground path as a positive control.
+    p.push_low(tool_call_events("ordinary","subagent",json!({"task":"legacy","name":"legacy","tier":"high","context":"fresh","background":false})));
+    p.push_low(complete());
+    p.push_med(tool_call_events("standby-resident","subagent",json!({
+        "task":"Resident finished its first task","kind":"resident","name":"resident","tier":"high"
+    })));
+    p.push_med(complete());
+    p.push_med(complete());
+    send(&f,&root,"zero-keeper-fixture").await;
+    let once = wait_for_ultra_card(&f,&root,"one_shot").await;
+    let review = wait_for_ultra_card(&f,&root,"review").await;
+    let lead = wait_for_ultra_card(&f,&root,"lead").await;
+    let resident = wait_for_ultra_card(&f,&lead,"resident").await;
+    let mut ordinary = None;
+    until(|| {
+        ordinary = f.events(&root,"subagent.completed").into_iter()
+            .find(|e| e["subagent_name"]=="legacy")
+            .and_then(|e| e["child_id"].as_str().map(str::to_owned));
+        ordinary.is_some() && rt.registry.subagent_runs.lock().unwrap().is_empty()
+    }).await;
+    let ordinary = ordinary.unwrap();
+    assert_eq!(rt.store.read_with(|db| harness_store::team::resident_phase(db,&resident)).unwrap().as_deref(),Some("standby"));
+
+    // Step to the live probe window before crossing TTL, so a false positive
+    // cannot hide behind an expired baseline. A comparable non-team task fires.
+    clock.advance_ms(30_000);
+    until(|| p.probe_starts.lock().unwrap().contains(&ordinary)).await;
+    clock.advance_ms(271_000);
+    until(|| f.events(&root,"cache.keepalive").iter().any(|e| e["child_session_id"]==ordinary)).await;
+    let protected = [&once,&review,&resident];
+    assert!(!p.probe_starts.lock().unwrap().iter().any(|sid| protected.contains(&sid)));
+    let keeper_rows = rt.store.read_with(|db| {
+        let mut q=db.prepare("SELECT json_extract(native_json,'$.child_session_id') FROM usage WHERE purpose='cache_keepalive'")?;
+        let rows=q.query_map([],|r|r.get::<_,Option<String>>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+    }).unwrap();
+    assert!(keeper_rows.contains(&Some(ordinary)));
+    assert!(!keeper_rows.iter().flatten().any(|sid| protected.contains(&sid)));
+
+    let request_count = p.requests.lock().unwrap().len();
+    let now = rt.registry.clock.now_ms();
+    rt.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{
+        "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":now/1000+600}
+    }}),now);
+    rt.quota_tick(now).unwrap();
+    rt.quota_tick(now).unwrap();
+    assert_eq!(f.events(&resident,"provider.warning").iter().filter(|e|e["window"]=="five_hour").count(),1);
+    let (phase, rows) = rt.store.read_with(|db| Ok((harness_store::team::resident_phase(db,&resident)?,
+        db.query_row("SELECT count(*) FROM quota_wait WHERE session_id=?1",[&resident],|r|r.get::<_,i64>(0))?))).unwrap();
+    assert_eq!(phase.as_deref(),Some("standby"));
+    assert_eq!(rows,0);
+    assert_eq!(p.requests.lock().unwrap().len(),request_count,"an inbox-only notice cannot start a model request");
+}

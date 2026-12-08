@@ -76,6 +76,7 @@ impl ChildSettings {
 #[derive(Default)]
 pub(in crate::runtime_bridge) struct Execution {
     pub native_team: bool,
+    pub resident: bool,
     pub team_lead: bool,
     pub activity: ToolActivity,
     pub claude: Option<ClaudeChild>,
@@ -438,6 +439,7 @@ impl SessionToolRunner {
         };
         let execution = Arc::new(Execution {
             native_team: team && !is_claude,
+            resident: dispatch.team_kind==Some(TeamKind::Resident),
             team_lead,
             claude: is_claude.then(|| ClaudeChild {
                 team,
@@ -976,7 +978,7 @@ impl RuntimeService {
         let id=&saved.child_id;
         let permissions=if saved.job.is_some() {Arc::new(parent.permissions.for_background_child(&saved.parent_id,id))}
             else {parent.permissions.clone()};
-        let execution=Arc::new(Execution {team_lead:r.team_lead,
+        let execution=Arc::new(Execution {team_lead:r.team_lead,resident:saved.resident,
             claude:Some(ClaudeChild {team:r.team_job.is_some(),team_resume:r.team_resume,max_rollovers:r.settings.max_rollovers,
                 fork_catalog:r.fork_catalog.as_ref().map(|(id,tools)|crate::agy_mcp::PinnedBridgeCatalog { id:id.clone(),tools:tools.clone().into()}),
                 readonly:r.settings.readonly,parent_browser_enabled:r.parent_browser_enabled}),

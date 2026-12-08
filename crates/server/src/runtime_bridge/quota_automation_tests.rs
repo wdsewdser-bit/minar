@@ -516,3 +516,73 @@ async fn quota_wrap_notice_steers_into_a_long_turn_and_is_delivered() {
     assert_eq!(notification_policy("job.bridge"), None);
     assert_eq!(notification_policy("quota.resume"), None);
 }
+
+fn fixture_lead(f: &Fixture, root: &str, id: &str, native_claude: bool) {
+    use harness_store::{job_notifications::BackgroundSubagentJob, team::{TeamCardSpec, TeamKind}};
+    let (root,id) = (root.to_owned(),id.to_owned());
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES (?1,'session',0)", [&id])?;
+        tx.execute("INSERT INTO session(id,workspace_id,parent_session_id,title,backend_id,model_id,features_json,
+            policy_json,settings_json,state,created_at_ms,updated_at_ms,active_tier,baseline_tier)
+            SELECT ?1,workspace_id,id,?1,backend_id,model_id,features_json,policy_json,
+            json_set(settings_json,'$.api_child',json_object('readonly',json('true'),'native_claude',json(?3),'max_rollovers',0)),
+            'idle',0,0,active_tier,baseline_tier FROM session WHERE id=?2",
+            (&id,&root,if native_claude { "true" } else { "false" }))?;
+        BackgroundSubagentJob {id:format!("job-{id}"),parent:root,child:id,origin_run:"fixture-board".into(),
+            call:"fixture-lead".into(),team:Some(TeamCardSpec {task:"Read offline fixture".into(),needs:None,acceptance:None})}
+            .insert_with_kind(tx, 1, TeamKind::Lead)?;
+        Ok(())
+    }).unwrap();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_due_card_can_start_an_idle_api_lead_but_not_a_private_native_lead() {
+    let (f, root, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    for (sid, native) in [("api-lead",false),("native-lead",true)] {
+        fixture_lead(&f, &root, sid, native);
+        let a = account.clone();
+        rt.store.write_with(move |tx,_| {
+            tx.execute(WAIT,(sid,a,PROVIDER,MODEL,reset,false))?;
+            Ok(())
+        }).unwrap();
+        // Force the legacy enqueue implementation; the current team path
+        // deliberately never issues these child-directed notifications.
+        release_due(&rt.store, &Target {sid:sid.into(),account:account.clone(),provider:PROVIDER.into(),model:MODEL.into()}, reset, reset).unwrap();
+    }
+    rt.quota_deliver_due(reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(finished(&f, "api-lead", 1).await[0]["status"], "succeeded");
+    assert_eq!(notices(&f,"api-lead","quota.resume").len(),1);
+    assert!(f.events("native-lead","run.started").is_empty());
+    assert!(rt.ensure_session("native-lead").is_err());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreign_subscription_recovery_runs_on_receivers_route() {
+    let (f, root, other, reset, next_reset) = fixture().await;
+    let rt = &f.service;
+    rt.registry.chatgpt.set_test_account("ultra-gpt-fixture-identity");
+    rt.registry.register(ProviderEntry { id:"fixture-gpt".into(),kind:"gpt".into(),
+        base_url:"".into(),models:vec!["member".into()],has_key:true,provider:Some(f.model.clone()) });
+    let gpt = current_account(&rt.registry, "fixture-gpt", "member").unwrap();
+    let claude = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    assert!(gpt.starts_with("gpt:") && claude.starts_with("claude:"));
+    assert_ne!(gpt,claude);
+    send(&f, rt, &root, "below").await;
+    assert_eq!(finished(&f, &root, 1).await[0]["status"], "succeeded");
+    let (main, peer) = (root.clone(),other.clone());
+    rt.store.write_with(move |tx,_| {
+        tx.execute(WAIT,(&main,&gpt,"fixture-gpt","member",reset,false))?;
+        tx.execute(WAIT,(&peer,&claude,PROVIDER,MODEL,next_reset,false))?;
+        Ok(())
+    }).unwrap();
+    rt.quota_deliver_due(reset+RESUME_SAFETY_MS).unwrap();
+    let resumed = finished(&f,&root,2).await;
+    let started = f.events(&root,"run.started");
+    assert_eq!(started[1]["backend"],PROVIDER,"{started:?}");
+    assert_eq!(resumed[1]["status"],"succeeded","{resumed:?}; errors={:?}",f.events(&root,"error.recorded"));
+    assert_eq!(notices(&f,&root,"quota.resume")[0]["notification"]["provider_id"],"fixture-gpt");
+    assert!(f.events(&other,"run.started").is_empty());
+    assert_eq!(wait_reset(&rt.store,&other),Some(next_reset));
+}

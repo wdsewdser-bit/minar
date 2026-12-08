@@ -335,9 +335,16 @@ impl Drop for ChildGuard {
         if let Some(permissions) = &self.approvals { permissions.cancel_background_child(&self.id); }
         if let Some(n)=self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id){*n=n.saturating_sub(1);}
         self.registry.cache_keepalive.child_quota_notes.lock().expect("child quota notes").remove(&self.id);
-        // A standby resident keeps the persisted native ID, not an idle worker
-        // or scheduled cache traffic. The next real job reuses that thread.
-        let keep = !self.resident && (self.keep_cache || self.registry.child_quota_held(&self.id));
+        // Team cards never go back to ordinary idle protection. Only a resident
+        // with an unfinished quota wait can keep its reusable baseline.
+        let team_kind = self.registry.store().and_then(|store| store.read_with(|db|
+            harness_store::team::kind_for_card(db, &self.id)).ok().flatten());
+        let quota_held = self.registry.child_quota_held(&self.id);
+        let keep = match team_kind {
+            Some(TeamKind::Resident) => quota_held && self.registry.child_has_reusable_cache(&self.id),
+            Some(TeamKind::OneShot | TeamKind::Review) => false,
+            Some(TeamKind::Lead) | None => !self.resident && (self.keep_cache || quota_held),
+        };
         if !keep || !self.registry.finish_child_cache(&self.id) {
             self.registry.clear_child_cache(&self.id);
             self.registry.agy_mcp().unregister_session(&self.id);
@@ -1731,11 +1738,15 @@ output,
         if let Some(cid) = dispatched_child.as_ref() {
             self.remember_rollover_context(&cid.to_string(), paused, done_when.as_deref());
         }
+        let quota_checkpoint = !explicitly_cancelled && !timed_out && !is_error && api_error.is_none()
+            && bg_job.is_some_and(|job| quota_automation::team::checkpointed(&self.store, &job.child).unwrap_or(false));
         let status = if explicitly_cancelled { "interrupted" }
-            else if paused { "paused" }
+            else if paused || quota_checkpoint { "paused" }
             else if timed_out || is_error || api_error.is_some() { "failed" }
             else { "succeeded" };
-        let error_reason = error_reason.or(api_error).or_else(|| timed_out.then(|| "未完成：子代理超时 / deadline exceeded".into()));
+        let error_reason = error_reason.or(api_error)
+            .or_else(|| quota_checkpoint.then(|| "额度暂停：已保留未完成事项，重置后由负责人续做。".into()))
+            .or_else(|| timed_out.then(|| "未完成：子代理超时 / deadline exceeded".into()));
         let failure_reason = (status != "succeeded").then(|| subagent_background::failure_reason(
             error_reason.as_deref().unwrap_or("子代理未完成"), actual_model.as_deref().or(resolved_model.as_deref()),
             timed_out, explicitly_cancelled,
@@ -1859,6 +1870,11 @@ output,
         }
         if wake && status == "succeeded" {
             if let Some(guard) = &mut live_guard { guard.keep_cache = true; }
+        }
+        if let Some(guard) = &live_guard {
+            if let Err(error) = quota_automation::team::settle(&self.store, &guard.id, status) {
+                eprintln!("team quota settlement for {}: {error}", guard.id);
+            }
         }
         let registry = live_guard.as_ref().map(|guard| guard.registry.clone());
         drop(live_guard);
