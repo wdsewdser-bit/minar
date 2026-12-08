@@ -1,4 +1,4 @@
-import { For, Show, createEffect, type JSX } from "solid-js";
+import { For, Show, createEffect, onCleanup, type JSX } from "solid-js";
 import { pasteHandling } from "./attachmentsCore.ts";
 import { formatQuotaResetClock, type ExpiringQuotaWindow } from "./usageCore.ts";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
@@ -246,6 +246,7 @@ export function Composer(props: {
   onFiles?: (files: File[]) => void;
   text: string;
   onText: (v: string) => void;
+  onCompositionChange?: (composing: boolean) => void;
   onSubmit: (e: Event) => void;
   onFocus: () => void;
   sending?: boolean;
@@ -271,6 +272,7 @@ export function Composer(props: {
 }) {
   let area: HTMLTextAreaElement | undefined;
   let form: HTMLFormElement | undefined;
+  onCleanup(() => props.onCompositionChange?.(false));
   const grow = () => {
     if (!area) return;
     area.style.height = "auto";
@@ -308,6 +310,8 @@ export function Composer(props: {
         placeholder={props.running ? props.delivery === "steer" ? coarse ? "插话：打断当前输出立即送达" : "回合运行中，发送的消息会打断当前输出并立即送达" : coarse ? "排队：当前工具结束后送达" : "回合运行中，发送的消息会在当前工具结束后送达" : coarse ? "输入消息" : "输入消息，Enter 发送，Shift+Enter 换行"}
         value={props.text}
         onInput={(e) => { props.onText(e.currentTarget.value); grow(); }}
+        onCompositionStart={() => props.onCompositionChange?.(true)}
+        onCompositionEnd={() => props.onCompositionChange?.(false)}
         onFocus={props.onFocus}
         onKeyDown={onKey}
         onPaste={e=>{const files=Array.from(e.clipboardData?.files??[]);const plan=pasteHandling(files.length,e.clipboardData?.getData("text/plain")??"");if(plan.attach){if(!plan.keepDefault)e.preventDefault();props.onFiles?.(files);}}}

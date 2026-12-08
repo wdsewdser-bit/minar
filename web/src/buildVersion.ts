@@ -6,10 +6,41 @@ export function buildWarning(web:string,backend:unknown):string {
  return web===backend?"":"前后端版本不一致：网页 "+web.slice(0,8)+"，服务 "+backend.slice(0,8)+"。请使用同一版本并刷新";
 }
 
+/** Reload only for two identified, clean builds; unknown/dirty warnings stay manual. */
+function knownCommit(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{40}$/i.test(value);
+}
+export function reloadTarget(web: string, backend: unknown): string | undefined {
+  return knownCommit(web) && knownCommit(backend) && web !== backend ? backend : undefined;
+}
+
+const reloadKey = "minar.auto-reload-target";
+type ReloadStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+/** A stale HTML response must not cause a second reload in the same tab. */
+export function claimBuildReload(target: string, storage: () => ReloadStorage = () => sessionStorage): boolean {
+  try {
+    const tab = storage();
+    if (tab.getItem(reloadKey) === target) return false;
+    tab.setItem(reloadKey, target);
+    return true;
+  } catch {
+    // Without a persistent guard, preserve the manual button.
+    return false;
+  }
+}
+
+export function confirmBuildLoaded(commit: string, storage: () => ReloadStorage = () => sessionStorage): void {
+  try {
+    const tab = storage();
+    if (tab.getItem(reloadKey) === commit) tab.removeItem(reloadKey);
+  } catch { /* guard was unavailable */ }
+}
+
 /** Re-check on mount and each successful RPC connection. Ignore superseded HTTP responses. */
 export function createBuildVersionCheck(
   web: string,
-  setWarning: (warning: string) => void,
+  onResult: (warning: string, target?: string) => void,
   request: typeof fetch = fetch,
 ) {
   let pending: AbortController | undefined;
@@ -24,9 +55,13 @@ export function createBuildVersionCheck(
         const response = await request("/healthz", { cache: "no-store", signal: own.signal });
         if (!response.ok) throw new Error("Cannot read build version");
         const info = await response.json();
-        if (pending === own) setWarning(buildWarning(web, info.backend_commit));
+        if (pending === own) {
+          const backend: unknown = info.backend_commit;
+          if (knownCommit(web) && web === backend) confirmBuildLoaded(web);
+          onResult(buildWarning(web, backend), reloadTarget(web, backend));
+        }
       } catch {
-        if (pending === own) setWarning("构建版本检查失败，重连后会重新检查");
+        if (pending === own) onResult("构建版本检查失败，重连后会重新检查");
       } finally {
         if (pending === own) pending = undefined;
       }
