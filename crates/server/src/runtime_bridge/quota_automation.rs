@@ -430,6 +430,13 @@ pub(super) fn schedule_rejection(
         tx.execute(WAIT, (&sid,&account,&provider,&model,reset,true))?;
         tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
             (rejected_at_key(&account, &provider, &model), now.to_string()))?;
+        // Team recovery already consumed the members' waits. Keep their
+        // branch IDs with the superseded receipt; the receiving route's new
+        // wait will carry them forward even when the trigger account differed.
+        tx.execute("UPDATE job_notification
+            SET delivered_at=?3,payload=json_set(payload,'$.team_retry_account',?2)
+            WHERE session_id=?1 AND kind='quota.resume' AND delivered_at IS NULL
+            AND json_type(payload,'$.team_branches')='object'", (&sid,&account,now))?;
         // If an earlier wake was already queued, the new provider reset supersedes it.
         tx.execute("UPDATE job_notification SET delivered_at=?3 WHERE session_id=?1 AND delivered_at IS NULL
             AND kind='quota.resume' AND json_extract(payload,'$.quota_account')=?2", (sid,account,now))?;

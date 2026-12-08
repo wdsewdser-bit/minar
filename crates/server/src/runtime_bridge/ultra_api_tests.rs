@@ -640,6 +640,21 @@ fn until(mut ready: impl FnMut() -> bool) -> impl std::future::Future<Output=()>
     }
 }
 
+// Wait through a real idle drain, not just the synchronous quota tick. An
+// accidentally queued notification can start its model request asynchronously.
+async fn idle_notice_checkpoint(rt: &RuntimeService, sid: &str) {
+    let state = {
+        let sessions = rt.sessions.lock().unwrap();
+        sessions.get(sid).map(|st| (st.session_tool_runner.jobs.clone(),st.handle.clone(),st._job_notifications.rounds.clone()))
+    };
+    let Some((jobs,handle,mut rounds)) = state else { return };
+    let before = *rounds.borrow_and_update();
+    jobs.wake_notifications();
+    tokio::time::timeout(Duration::from_secs(10),rounds.wait_for(|count| *count>before))
+        .await.expect("idle quota test did not drain notifications").unwrap();
+    assert!(handle.ready_for_job_wake().await.unwrap(), "an unexpected turn is still running");
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
     let now = auth::now_ms();
@@ -679,6 +694,7 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
     p.push_med(vec![ModelEvent::TextDelta{text:"Member reported its interruption".into()}]);
     p.high_scripts.lock().unwrap().push_back(ScriptAction::Wait(start_child.clone(),
         metered_tool("quota-check","*.rs")));
+    p.push_high(metered_tool("weekly-note-accepted","*.toml"));
     p.high_scripts.lock().unwrap().push_back(ScriptAction::Error(ProviderError::RateLimited {
         message:"offline quota rejection".into(), retry_after_ms:Some(600_000),
     }));
@@ -708,8 +724,15 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
         [&child], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?)))?)).unwrap();
     assert!(rejected);
     assert!(f.events(&child,"run.finished").iter().any(|e| e["status"]=="failed"));
-    assert!(p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str()==child)
-        .skip(1).any(|r| team_note_count(r,"quota_notice")>0), "the next actual tool boundary delivers the weekly note");
+    {
+        let requests = p.requests.lock().unwrap();
+        let own: Vec<_> = requests.iter().filter(|r| r.session_id.as_str()==child).collect();
+        assert_eq!(own.len(),3); // initial request, accepted request with the note, then the rejection
+        assert_eq!(team_note_count(own[1],"周额度已用 90.0%"),1);
+        assert!(own[2].messages.iter().flat_map(|m| &m.blocks).any(|block|
+            matches!(block,Block::ToolResult{call_id,..} if call_id.as_str()=="weekly-note-accepted")),
+            "the request carrying the weekly note returned a tool call before the later 429");
+    }
 
     // A paused, unfinished resident with a cache baseline DOES probe within
     // the existing window. Observe an actual provider start and billing row.
@@ -836,6 +859,11 @@ async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_tt
     assert!(keeper_rows.contains(&Some(ordinary)));
     assert!(!keeper_rows.iter().flatten().any(|sid| protected.contains(&sid)));
 
+    // Settle the already-completed jobs' legitimate receipts before counting.
+    // Job absence alone does not mean the root has drained those receipts.
+    until(|| rt.store.list_undelivered_job_notifications(Some(&root)).unwrap().is_empty()
+        && !rt.pending_submissions.lock().unwrap().contains_key(&root)).await;
+    idle_notice_checkpoint(rt,&root).await;
     let request_count = p.requests.lock().unwrap().len();
     let now = rt.registry.clock.now_ms();
     rt.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{
@@ -848,5 +876,55 @@ async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_tt
         db.query_row("SELECT count(*) FROM quota_wait WHERE session_id=?1",[&resident],|r|r.get::<_,i64>(0))?))).unwrap();
     assert_eq!(phase.as_deref(),Some("standby"));
     assert_eq!(rows,0);
-    assert_eq!(p.requests.lock().unwrap().len(),request_count,"an inbox-only notice cannot start a model request");
+    for sid in [&root,&lead,&resident] {
+        idle_notice_checkpoint(rt,sid).await;
+    }
+    assert!(rt.registry.subagent_runs.lock().unwrap().is_empty());
+    let requests = p.requests.lock().unwrap();
+    assert_eq!(requests.len(),request_count,"an inbox-only notice cannot start a model request: {:?}",
+        requests[request_count.min(requests.len())..].iter().map(|r|(&r.session_id,&r.run_id)).collect::<Vec<_>>());
 }
+
+async fn check_root_quota_notice_at_next_request(with_card: bool) {
+    let (f,p,sid) = setup_tiered_fixture("auto_approve").await;
+    if with_card { seed_card(&f,&sid); }
+    else {
+        let root=sid.clone();
+        f.service.store.write_with(move |tx,_| {
+            tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[root])?;
+            Ok(())
+        }).unwrap();
+    }
+    let rt=&f.service;
+    rt.registry.chatgpt.set_test_account("root-warning-account");
+    rt.registry.register(ProviderEntry {id:"tiered".into(),kind:"codex".into(),base_url:String::new(),
+        models:vec!["model-low".into(),"model-med".into(),"model-high".into()],has_key:true,provider:Some(p.clone())});
+    let gate=Arc::new(tokio::sync::Notify::new());
+    p.low_scripts.lock().unwrap().push_back(ScriptAction::Wait(gate.clone(),
+        tool_call_events("quota-warning-boundary","glob",json!({"pattern":"*.toml"}))));
+    p.push_low(vec![ModelEvent::TextDelta{text:"successful response after warning boundary".into()}]);
+    send(&f,&sid,"ultra-root-warning").await;
+    until(|| !p.requests.lock().unwrap().is_empty()).await;
+    let now=auth::now_ms();
+    rt.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{
+        "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":now/1000+600}
+    }}),now);
+    rt.quota_tick(now).unwrap();
+    gate.notify_one();
+    f.finalized(&sid).await;
+    let requests=p.take_requests();
+    assert_eq!(requests.len(),2);
+    assert_eq!(requests[0].run_id,requests[1].run_id,"an active warning joins the current run");
+    assert_eq!(team_note_count(&requests[0],"已用 90.0%"),0);
+    assert_eq!(team_note_count(&requests[1],"已用 90.0%"),1,"missing root warning (with_card={with_card})");
+    assert!(f.events(&sid,"run.finished").iter().any(|e|e["status"]=="succeeded"));
+    rt.quota_tick(now).unwrap();
+    idle_notice_checkpoint(rt,&sid).await;
+    assert_eq!(f.events(&sid,"run.started").len(),1);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_root_quota_with_card() { check_root_quota_notice_at_next_request(true).await; }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_root_quota_without_card() { check_root_quota_notice_at_next_request(false).await; }

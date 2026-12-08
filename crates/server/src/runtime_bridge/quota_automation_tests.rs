@@ -46,7 +46,7 @@ async fn fixture() -> (Fixture, String, String, i64, i64) {
 const MOCK: &str = r#"
 import readline from 'node:readline';
 const emit = value => console.log(JSON.stringify(value));
-let n = 0;
+let n = 0, rejectResume = false;
 const observed = (id, used, reset) => ({ id, used_percent:used, reset_at_ms:reset, observed_at_ms:Date.now(), source:'claude:usage' });
 const meter = (used, reset) => emit({type:'event',event:'quota',data:{stale:false,observed_at_ms:Date.now(),windows:[
   observed('five_hour',used,reset), observed('seven_day',used, NEXT_RESET + 604800000),
@@ -61,9 +61,12 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   if (prompt === 'below') meter(89.9, FIRST_RESET);
   if (prompt === 'cross') meter(90, FIRST_RESET);
   if (prompt === 'next-high') meter(97, NEXT_RESET);
-  const rejected = prompt === 'reject';
+  if (prompt === 'arm-resume-rejection') rejectResume = true;
+  const retry = rejectResume && prompt.includes('额度已恢复，请读账本继续');
+  if (retry) rejectResume = false;
+  const rejected = prompt === 'reject' || retry;
   if (!rejected) emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'quota-fixture',uuid:'reply-'+(++n),message:{content:[{type:'text',text:prompt.includes('额度已恢复，请读账本继续')?'mock-resumed':'ok'}]}}});
-  emit({type:'event',event:'turn_completed',data:{session_id:'quota-fixture',is_error:rejected,result_text:rejected?'HTTP 429 '+ JSON.stringify({error:{reset_at_ms:FIRST_RESET}}):undefined}});
+  emit({type:'event',event:'turn_completed',data:{session_id:'quota-fixture',is_error:rejected,result_text:rejected?'HTTP 429 '+ JSON.stringify({error:{reset_at_ms:retry ? NEXT_RESET : FIRST_RESET}}):undefined}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
 "#;
@@ -585,4 +588,41 @@ async fn foreign_subscription_recovery_runs_on_receivers_route() {
     assert_eq!(notices(&f,&root,"quota.resume")[0]["notification"]["provider_id"],"fixture-gpt");
     assert!(f.events(&other,"run.started").is_empty());
     assert_eq!(wait_reset(&rt.store,&other),Some(next_reset));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_quota_retry_after_root_429_retains_cross_account_branch() {
+    let (f, root, _, reset, next_reset) = fixture().await;
+    let rt = &f.service;
+    rt.registry.chatgpt.set_test_account("retry-member-account");
+    rt.registry.register(ProviderEntry {id:"fixture-retry-gpt".into(),kind:"gpt".into(),
+        base_url:"".into(),models:vec!["member".into()],has_key:true,provider:Some(f.model.clone())});
+    let account = current_account(&rt.registry, "fixture-retry-gpt", "member").unwrap();
+    fixture_lead(&f, &root, "retry-lead", false);
+    fixture_lead(&f, &root, "completed-once", false);
+    let sid = root.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1",[&sid])?;
+        tx.execute("UPDATE team_card SET kind='one_shot' WHERE child='completed-once'",[])?;
+        tx.execute("UPDATE job SET state='succeeded' WHERE id='job-completed-once'",[])?;
+        for child in ["retry-lead","completed-once"] {
+            tx.execute(WAIT,(child,&account,"fixture-retry-gpt","member",reset,true))?;
+        }
+        Ok(())
+    }).unwrap();
+    send(&f, rt, &root, "arm-resume-rejection").await;
+    assert_eq!(finished(&f,&root,1).await[0]["status"],"succeeded");
+    rt.quota_deliver_due(reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(finished(&f,&root,2).await[1]["status"],"failed");
+    assert_eq!(wait_reset(&rt.store,&root),Some(next_reset));
+    rt.quota_deliver_due(next_reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(finished(&f,&root,3).await[2]["status"],"succeeded");
+    let wakes=notices(&f,&root,"quota.resume");
+    assert_eq!(wakes.len(),2);
+    assert!(wakes.iter().all(|e| e["notification"]["summary"].as_str().unwrap().contains("retry-lead")),"{wakes:?}");
+    assert!(wakes.iter().all(|e| !e["notification"]["summary"].as_str().unwrap().contains("completed-once")));
+    assert!(wait_reset(&rt.store,"completed-once").is_none());
+    assert!(f.events("completed-once","run.started").is_empty());
+    assert!(!rt.sessions.lock().unwrap().contains_key("completed-once"));
+    assert!(rt.store.list_undelivered_job_notifications(Some("completed-once")).unwrap().is_empty());
 }

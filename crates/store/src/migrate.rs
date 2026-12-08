@@ -96,6 +96,9 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 29,
     sql: include_str!("../migrations/0029_team_resident_quota_wait.sql"),
+}, Migration {
+    version: 30,
+    sql: include_str!("../migrations/0030_team_root_quota_notice.sql"),
 }];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。

@@ -42,11 +42,10 @@ pub(super) fn tick(runtime: &RuntimeService, cache: &HashMap<String, Vec<Window>
 }
 
 pub(super) fn root_notice(runtime: &RuntimeService, target: &Target, window: Window, now: i64) -> Result<()> {
-    let (source, running) = runtime.store.read_with(|db| Ok(db.query_row(&format!("SELECT
-        (SELECT child FROM team_cards WHERE owner=?1 ORDER BY admitted DESC LIMIT 1),
-        EXISTS(SELECT 1 FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN})"), [&target.sid],
-        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)))?))?;
-    notice(&runtime.dispatcher, target, source.as_deref(), &[], window, now, running)
+    let running = runtime.store.read_with(|db| Ok(db.query_row(&format!(
+        "SELECT EXISTS(SELECT 1 FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN})"),
+        [&target.sid], |r| r.get::<_, bool>(0))?))?;
+    notice(&runtime.dispatcher, target, None, &[], window, now, running)
 }
 
 fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancestors: &[Option<&str>],
@@ -76,10 +75,10 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
                     VALUES (?1,?2,?3,?4,?5,0)", (sid, &target.account, &target.provider, &target.model, reset))?;
             }
             if fresh == 0 { continue; }
-            if let Some(source) = &source {
-                tx.execute("INSERT INTO team_fact(producer,body,owner_fallback,kind,actor,recipient)
-                    VALUES (?1,?2,0,'quota_notice','harness',?3)", (source,message,sid))?;
-            }
+            // A root has no producer card. It can still receive this system
+            // fact via the same next-request/SDK tool-batch inbox.
+            tx.execute("INSERT INTO team_fact(producer,body,owner_fallback,kind,actor,recipient)
+                VALUES (?1,?2,0,'quota_notice','harness',?3)", (source.as_deref(),message,sid))?;
             let mut target = target.clone();
             target.sid = sid.clone();
             let (id, _) = notification(&target, period.notice(), reset, message);
@@ -121,6 +120,22 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
                 if taken == 0 { continue; }
                 if target.sid == root {
                     trigger = Some((target, *reset));
+                    let mut retry = tx.prepare("SELECT DISTINCT c.child,COALESCE(c.label,c.child)
+                        FROM job_notification n JOIN json_each(n.payload,'$.team_branches') b
+                        JOIN team_cards c ON c.child=b.key AND c.owner=?1
+                        WHERE n.session_id=?1 AND n.kind='quota.resume'
+                        AND json_extract(n.payload,'$.team_retry_account')=?2
+                        AND c.state<>'cancelled' AND c.card_state<>'accepted'
+                        AND (c.kind NOT IN ('one_shot','review') OR c.state<>'succeeded')")?;
+                    let rows = retry.query_map((&root,&target.account), |r| Ok((r.get(0)?,r.get(1)?)))?;
+                    for row in rows {
+                        let (id,label) = row?;
+                        branches.insert(id,label);
+                    }
+                    // Atomically consume the carried branches with the wait.
+                    tx.execute("UPDATE job_notification SET payload=json_remove(payload,'$.team_retry_account')
+                        WHERE session_id=?1 AND kind='quota.resume' AND json_extract(payload,'$.team_retry_account')=?2",
+                        (&root,&target.account))?;
                     continue;
                 }
                 // A completed one-shot/review has no work to restart. A lead
@@ -157,7 +172,9 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
                 summary.push_str(&format!("\n受影响的直属分支：{labels}。只用 subagent resume 恢复仍有工作的直属卡，组长再处理它的成员；不要换路由。"));
             }
             let (id,payload) = notification(&target,"quota.resume",reset,&summary);
-            harness_store::enqueue_job_notification_in_tx(tx,&id,&root,"quota.resume",&payload,now)?;
+            let mut payload: Value = serde_json::from_str(&payload)?;
+            if !branches.is_empty() { payload["team_branches"] = json!(branches); }
+            harness_store::enqueue_job_notification_in_tx(tx,&id,&root,"quota.resume",&payload.to_string(),now)?;
             Ok(())
         })?;
     }
