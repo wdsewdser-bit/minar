@@ -469,6 +469,26 @@ export class ClaudeBridgeSession {
   #quotaPromise = null;
   #turnQuotaSamples = new Map();
   #quotaDrains = new Set();
+  #liveSdkTasks = new Map();
+
+  #observeSdkTasks(msg) {
+    if (msg?.type !== 'system' || !msg.session_id) return;
+    // Native windows can differ within a Harness run. A snapshot only replaces
+    // the set belonging to the native conversation that emitted it.
+    let tasks = this.#liveSdkTasks.get(msg.session_id) ?? new Set();
+    if (msg.subtype === 'background_tasks_changed') {
+      tasks = new Set(msg.tasks.map(task => task.task_id));
+    } else if ((msg.subtype === 'task_started' && msg.is_backgrounded !== false) ||
+               (msg.subtype === 'task_updated' && msg.patch?.is_backgrounded === true)) {
+      tasks.add(msg.task_id);
+    } else if (msg.subtype === 'task_notification') {
+      tasks.delete(msg.task_id);
+    } else {
+      return;
+    }
+    if (tasks.size) this.#liveSdkTasks.set(msg.session_id, tasks);
+    else this.#liveSdkTasks.delete(msg.session_id);
+  }
   #quotaAttempt = 0;
   #quotaFailures = 0;
   #quotaMinMs = 60_000;
@@ -579,7 +599,13 @@ export class ClaudeBridgeSession {
     if (this.#turnQuotaSamples.size > 32) this.#turnQuotaSamples.delete(this.#turnQuotaSamples.keys().next().value);
     void sample.then(async () => {
       try {
-        const drain = async () => { while (!(await frames.next()).done) { /* discard post-result diagnostics */ } };
+        const drain = async () => {
+          while (this.#quotaDrains.has(close)) {
+            const { value, done } = await frames.next();
+            if (done || !this.#quotaDrains.has(close)) break;
+            this.#observeSdkTasks(value);
+          }
+        };
         if (this.#quotaDrains.has(close)) await Promise.race([drain(), closed]);
       } catch { /* a detached reader cannot fail another turn */ }
       finally { close(); }
@@ -1639,6 +1665,7 @@ export class ClaudeBridgeSession {
       while (true) {
         const { value: msg, done } = await frames.next();
         if (done || this.#turnGeneration !== turnGen) break;
+        if (!interactive) this.#observeSdkTasks(msg);
         const resultAt = msg?.type === 'result' ? Date.now() : null;
         if (interactive && resultAt !== null) {
           const order = quotaSampleOrder();
@@ -2313,6 +2340,13 @@ export class ClaudeBridgeSession {
         open_tools: this.pendingTools.listOpen(),
       },
       last_turn_summary: this.lastTurnSummary,
+      // Idle is published before the iterator's finally and the quota tail may
+      // outlive it. A pending strip check belongs to the next real request.
+      hot_replace_ready: this.state === SessionState.IDLE && !this.#activeReader &&
+        !this.#activeQuery && !this.#activeChild && !this.#stopPromise &&
+        !this.#quotaPromise && !this.#quotaDrains.size && !this.#probePromise &&
+        !this.#pendingStripCacheCheck && !this.#liveSdkTasks.size &&
+        !this.pendingTools.hasOpenTools() && !this.pendingRequests.list().length,
     };
   }
 }
