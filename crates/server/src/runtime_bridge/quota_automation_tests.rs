@@ -592,6 +592,15 @@ async fn foreign_subscription_recovery_runs_on_receivers_route() {
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ultra_quota_retry_after_root_429_retains_cross_account_branch() {
+    check_quota_retry_after_root_429(false).await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_expiry_while_root_retries_429_retains_cross_account_branch() {
+    check_quota_retry_after_root_429(true).await;
+}
+
+async fn check_quota_retry_after_root_429(expire_at_reset: bool) {
     let (f, root, _, reset, next_reset) = fixture().await;
     let rt = &f.service;
     rt.registry.chatgpt.set_test_account("retry-member-account");
@@ -612,10 +621,20 @@ async fn ultra_quota_retry_after_root_429_retains_cross_account_branch() {
     }).unwrap();
     send(&f, rt, &root, "arm-resume-rejection").await;
     assert_eq!(finished(&f,&root,1).await[0]["status"],"succeeded");
+    if expire_at_reset {
+        // Arm the mock before adding the budget deadline note to native prompts.
+        let sid = root.clone();
+        rt.store.write_with(move |tx, _| {
+            tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra_until_ms',?2)
+                WHERE id=?1", (&sid, next_reset))?;
+            Ok(())
+        }).unwrap();
+    }
     rt.quota_deliver_due(reset + RESUME_SAFETY_MS).unwrap();
     assert_eq!(finished(&f,&root,2).await[1]["status"],"failed");
     assert_eq!(wait_reset(&rt.store,&root),Some(next_reset));
-    rt.quota_deliver_due(next_reset + RESUME_SAFETY_MS).unwrap();
+    rt.quota_tick(next_reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(team::root_is_ultra(&rt.store, &root).unwrap(), !expire_at_reset);
     assert_eq!(finished(&f,&root,3).await[2]["status"],"succeeded");
     let wakes=notices(&f,&root,"quota.resume");
     assert_eq!(wakes.len(),2);
@@ -625,4 +644,31 @@ async fn ultra_quota_retry_after_root_429_retains_cross_account_branch() {
     assert!(f.events("completed-once","run.started").is_empty());
     assert!(!rt.sessions.lock().unwrap().contains_key("completed-once"));
     assert!(rt.store.list_undelivered_job_notifications(Some("completed-once")).unwrap().is_empty());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ultra_expiry_at_shared_reset_releases_one_complete_team_summary() {
+    let (f, root, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    fixture_lead(&f, &root, "shared-reset-lead", false);
+    let sid = root.clone();
+    rt.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,
+            '$.ultra',json('true'),'$.ultra_until_ms',?2) WHERE id=?1", (&sid, reset))?;
+        // A hard 429 wait need not have an earlier five-hour threshold notice.
+        for waiting in [sid.as_str(), "shared-reset-lead"] {
+            tx.execute(WAIT, (waiting, &account, PROVIDER, MODEL, reset, true))?;
+        }
+        Ok(())
+    }).unwrap();
+    rt.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    assert!(!team::root_is_ultra(&rt.store, &root).unwrap());
+    assert_eq!(finished(&f, &root, 1).await[0]["status"], "succeeded");
+    let wakes = notices(&f, &root, "quota.resume");
+    assert_eq!(wakes.len(), 1, "{wakes:?}");
+    assert!(wakes[0]["notification"]["summary"].as_str().unwrap().contains("shared-reset-lead"), "{wakes:?}");
+    assert!(wait_reset(&rt.store, &root).is_none());
+    assert!(wait_reset(&rt.store, "shared-reset-lead").is_none());
+    assert!(f.events("shared-reset-lead", "run.started").is_empty());
 }

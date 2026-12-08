@@ -54,13 +54,13 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
     let source = source.map(str::to_owned);
     let ancestors: Vec<_> = ancestors.iter().flatten().map(|s| s.to_string()).collect();
     let Window { period, used, reset } = window;
-    let minutes = reset.saturating_sub(now).saturating_add(59_999) / 60_000;
-    let own_text = format!("{}已用 {used:.1}%，约 {minutes} 分钟后重置。{}", period.label(), match period {
+    let reset_at = crate::runtime_bridge::turns::format_utc_iso_ms(reset);
+    let own_text = format!("{}已用 {used:.1}%（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。{}", period.label(), match period {
         Period::Week => "请更新台账后继续；不安排暂停或保活。",
         Period::FiveHour if running => CHILD_WRAP,
         Period::FiveHour => "当前没有运行中的回合；不会为了此提醒新开一轮。",
     });
-    let branch_text = format!("一个直属分支的{}已用 {used:.1}%；只有受影响的路由需要收尾。", period.label());
+    let branch_text = format!("一个直属分支的{}已用 {used:.1}%（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。只有受影响的路由需要收尾。", period.label());
     dispatcher.commit(|store| Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(()); }
         for (sid, message) in std::iter::once((&target.sid, &own_text)).chain(ancestors.iter().map(|s|(s,&branch_text))) {
@@ -97,11 +97,16 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
     // grandchild's direct rejection even if its lead uses a different account.
     let mut groups = std::collections::BTreeMap::<(String, String), Vec<(Target, i64)>>::new();
     for (target, reset) in due {
-        let root = store.read_with(|db| Ok(db.query_row(
-            "SELECT COALESCE(lead.owner,c.owner,?1) FROM (SELECT ?1 AS sid)
+        let (root, owns_team_recovery) = store.read_with(|db| Ok(db.query_row(
+            "SELECT COALESCE(lead.owner,c.owner,?1),
+                EXISTS(SELECT 1 FROM job j JOIN team_card card ON card.job_id=j.id WHERE j.session_id=?1)
+                OR EXISTS(SELECT 1 FROM job_notification n WHERE n.session_id=?1 AND n.kind='quota.resume'
+                          AND json_extract(n.payload,'$.team_retry_account')=?2)
+             FROM (SELECT ?1 AS sid)
              LEFT JOIN team_cards c ON c.child=sid LEFT JOIN team_cards lead ON lead.child=c.owner",
-            [&target.sid], |r| r.get::<_, String>(0))?))?;
-        if root == target.sid && !root_is_ultra(store, &root)? {
+            (&target.sid, &target.account), |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?))?;
+        // Expiration gates new team work, not recovery of its existing branches.
+        if root == target.sid && !owns_team_recovery {
             release_due(store, &target, reset, now)?;
         } else {
             groups.entry((root, target.account.clone())).or_default().push((target, reset));
