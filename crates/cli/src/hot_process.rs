@@ -248,6 +248,21 @@ impl ProcessBroker {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown keeper process"))
     }
 
+    /// Stop everything, as a keeper exit would. Terminate explicitly: a job's
+    /// deadline watcher holds its own handle, so dropping the map is not enough.
+    pub(crate) async fn stop_all(&self) {
+        let trees = std::mem::take(&mut *self.0.lock().unwrap());
+        let _ = tokio::task::spawn_blocking(move || {
+            for tree in trees.into_values() {
+                let mut tree = tree.lock().unwrap();
+                if tree.status().is_ok_and(|s| s.running) {
+                    let _ = tree.terminate();
+                }
+            }
+        })
+        .await;
+    }
+
     pub(crate) fn run(&self, command: CommandMessage) -> io::Result<Value> {
         use CommandMessage::*;
         let result = match command {

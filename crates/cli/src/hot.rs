@@ -31,13 +31,20 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         let _owner = broker.own_managed()?;
         let book = Arc::new(StatusBook::default());
         let manager = Arc::new(std::sync::OnceLock::new());
-        let startup =
-            crate::hot_managed::Manager::start(launch, &release, book.clone(), broker.clone());
+        let processes = ProcessBroker::default();
+        let startup = crate::hot_managed::Manager::start(
+            launch,
+            &release,
+            book.clone(),
+            broker.clone(),
+            processes.clone(),
+        );
         let (end, ended) = tokio::sync::oneshot::channel::<()>();
         // The initial brain already needs the broker for its Claude startup probe.
         let relay = tokio::spawn(serve_with(
             listener,
             broker.clone(),
+            processes,
             book,
             manager.clone(),
             async {
@@ -132,20 +139,20 @@ pub(crate) async fn serve(
     statuses: Arc<StatusBook>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> io::Result<()> {
-    serve_with(listener, broker, statuses, Arc::default(), shutdown).await
+    serve_with(listener, broker, ProcessBroker::default(), statuses, Arc::default(), shutdown).await
 }
 
 type Managed = Arc<std::sync::OnceLock<Arc<crate::hot_managed::Manager>>>;
 async fn serve_with(
     mut listener: hot_ipc::Listener,
     broker: BridgeBroker,
+    processes: ProcessBroker,
     statuses: Arc<StatusBook>,
     managed: Managed,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> io::Result<()> {
     tokio::pin!(shutdown);
     let mut links = tokio::task::JoinSet::new();
-    let processes = ProcessBroker::default();
     let result = loop {
         let link = tokio::select! {
             _ = &mut shutdown => break Ok(()),

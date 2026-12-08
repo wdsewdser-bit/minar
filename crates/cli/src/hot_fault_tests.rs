@@ -1,6 +1,7 @@
 //! The real keeper drives OS peers over their normal stdio. A staged Node executable
 //! interprets its first argument ("__keeper_brain") as the synthetic release's script.
 use super::*;
+use harness_process::keeper::{KeeperProcesses, ProcessOutput, SpawnProcess};
 use std::{fs, process::Command as HostCommand, sync::OnceLock, time::Duration};
 
 const PEER: &str = r#"
@@ -31,7 +32,7 @@ const activeWriter = () => {
   if (first.op !== 'start') throw Error('missing post-Job start barrier');
   if (initial) {
     db = new DatabaseSync(file);
-    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE proof(value TEXT); BEGIN IMMEDIATE');
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS proof(value TEXT); BEGIN IMMEDIATE');
     log('boot'); await yes('serving');
   } else {
     db = new DatabaseSync(file,{readOnly:true});
@@ -149,7 +150,20 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
     let read_state = || serde_json::from_slice::<serde_json::Value>(&fs::read(&state_path).unwrap()).unwrap();
     fs::write(&state_path, cold.to_string()).unwrap();
     let launch = Launch::new(endpoint, &["--deploy-state".into(), state_path.display().to_string()]).unwrap();
-    let manager = Manager::start(launch, &old, book.clone(), BridgeBroker::default())
+    let processes = ProcessBroker::default();
+    // Stands in for a keeper-owned browser or daemon that outlives its brain.
+    processes
+        .spawn(SpawnProcess {
+            id: "browser".into(),
+            program: node.clone(),
+            args: vec!["-e".into(), "setInterval(()=>{},1000)".into()],
+            windows_raw_arg: None,
+            cwd: None,
+            env: Vec::new(),
+            output: ProcessOutput::Capture,
+        })
+        .unwrap();
+    let manager = Manager::start(launch, &old, book.clone(), BridgeBroker::default(), processes.clone())
         .await
         .unwrap();
     assert_eq!(read_state(), cold, "cold boot is not a keeper state write");
@@ -181,6 +195,16 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         assert_ne!(saved["changed_at"], cold["changed_at"]);
     } else {
         assert_eq!(saved, cold, "an unsuccessful switch must not replace the recorded release");
+    }
+    let kept = processes.status("browser");
+    if matches!(terminal, DeployStatus::RecoveryFailed { .. }) {
+        assert!(kept.is_err(), "a cold-started brain must not inherit keeper processes");
+        let status = manager.status();
+        assert!(slot.is_some() && status["brain_pid"].is_u64(), "{status}");
+        assert_eq!(status["brain_commit"], "a".repeat(40));
+        assert!(status["previous_brain_commit"].is_null(), "{status}");
+    } else {
+        assert!(kept.unwrap().running, "a settled hot switch keeps keeper processes");
     }
     let phases = fs::read_to_string(tmp.path().join("audit")).unwrap();
     let phases: Vec<_> = phases.lines().map(str::to_owned).collect();
@@ -227,7 +251,7 @@ async fn hot_managed_pre_go_fault_reaps_candidate_before_old_writer_reattaches_o
 }
 
 #[tokio::test]
-async fn hot_managed_post_go_exit_never_replays_old_manifest() {
+async fn hot_managed_post_go_exit_restarts_old_cold_without_replaying_the_manifest() {
     let (status, phases, writes) = exercise("post_go", Some("synthetic-deployer")).await;
     assert!(
         matches!(status, DeployStatus::RecoveryFailed { .. }),
@@ -243,7 +267,8 @@ async fn hot_managed_post_go_exit_never_replays_old_manifest() {
             "new:validate",
             "old:detach",
             "new:attached",
-            "new:go"
+            "new:go",
+            "old:boot"
         ]
     );
     assert_eq!(writes, ["new"]);
