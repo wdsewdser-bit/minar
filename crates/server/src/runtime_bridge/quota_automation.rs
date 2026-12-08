@@ -444,19 +444,33 @@ pub(super) fn schedule_rejection(
     })?)
 }
 
+// The legacy path keeps its original lookup. On the team path, cards
+// already follow their own wait and completion rules, so omit them here.
+const PAUSED_SUBAGENTS: &str =
+    "SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
+     JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2 AND n.window='five_hour'
+     AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted'
+     AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM team_card WHERE child=s.id))
+     ORDER BY s.created_at_ms";
+
+fn paused_subagent_params(target: &Target, reset: i64, ordinary_only: bool) -> (&str, &str, i64, i64, bool) {
+    (&target.sid, &target.account, reset.saturating_sub(3_600_000), reset.saturating_add(600_000), ordinary_only)
+}
+
+fn append_paused_subagents(summary: &mut String, paused: &[String]) {
+    if !paused.is_empty() {
+        summary.push_str(&format!("\n以下子代理因额度收尾暂停：{}。核对它们的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、")));
+    }
+}
+
 fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<()> {
     let paused: Vec<String> = store.read_with(|c| {
-        let mut q = c.prepare("SELECT COALESCE(json_extract(s.settings_json,'$.subagent_name'),s.id) FROM session s
-            JOIN quota_notice n ON n.session_id=s.id WHERE s.parent_session_id=?1 AND n.account=?2 AND n.window='five_hour'
-            AND n.reset_at_ms BETWEEN ?3 AND ?4 AND s.state<>'deleted' ORDER BY s.created_at_ms")?;
-        let rows = q.query_map((&target.sid, &target.account, reset.saturating_sub(3_600_000), reset.saturating_add(600_000)), |r| r.get(0))?;
+        let mut q = c.prepare(PAUSED_SUBAGENTS)?;
+        let rows = q.query_map(paused_subagent_params(target, reset, false), |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     })?;
-    let summary = if paused.is_empty() {
-        RESUME.to_owned()
-    } else {
-        format!("{RESUME}\n以下子代理因额度收尾暂停：{}。核对它们的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、"))
-    };
+    let mut summary = RESUME.to_owned();
+    append_paused_subagents(&mut summary, &paused);
     let (id, payload) = notification(target, "quota.resume", reset, &summary);
     let target = target.clone();
     store.write_with(move |tx, _| {
