@@ -105,6 +105,23 @@ async fn finished(f: &Fixture, sid: &str, count: usize) -> Vec<Value> {
     })
 }
 
+async fn turn_ultra_off(f: &Fixture, sid: &str) {
+    // 上一回合的收尾事件可能还在落盘，版本冲突就按最新序号重试。
+    // The previous turn may still be appending events; retry on a revision conflict.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for attempt in 0.. {
+            let params = command(&format!("ultra-off-{attempt}"), json!({"session_id":sid,"expected_seq":f.seq(sid),"patch":{"ultra":false}}));
+            match f.service.session_update(&f.admin, params).await {
+                Ok(_) => break,
+                Err(error) if error.code == -32005 => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("turning Ultra off failed: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("session kept changing while turning Ultra off");
+}
+
 fn wait_reset(store: &Store, sid: &str) -> Option<i64> {
     store
         .read_with(|c| {
@@ -621,11 +638,11 @@ async fn ultra_quota_retry_after_root_429_retains_cross_account_branch() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ultra_expiry_while_root_retries_429_retains_cross_account_branch() {
+async fn ultra_off_while_root_retries_429_retains_cross_account_branch() {
     check_quota_retry_after_root_429(true).await;
 }
 
-async fn check_quota_retry_after_root_429(expire_at_reset: bool) {
+async fn check_quota_retry_after_root_429(turn_off_before_reset: bool) {
     let (f, root, _, reset, next_reset) = fixture().await;
     let rt = &f.service;
     rt.registry.chatgpt.set_test_account("retry-member-account");
@@ -646,20 +663,14 @@ async fn check_quota_retry_after_root_429(expire_at_reset: bool) {
     }).unwrap();
     send(&f, rt, &root, "arm-resume-rejection").await;
     assert_eq!(finished(&f,&root,1).await[0]["status"],"succeeded");
-    if expire_at_reset {
-        // Arm the mock before adding the budget deadline note to native prompts.
-        let sid = root.clone();
-        rt.store.write_with(move |tx, _| {
-            tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra_until_ms',?2)
-                WHERE id=?1", (&sid, next_reset))?;
-            Ok(())
-        }).unwrap();
-    }
     rt.quota_deliver_due(reset + RESUME_SAFETY_MS).unwrap();
     assert_eq!(finished(&f,&root,2).await[1]["status"],"failed");
     assert_eq!(wait_reset(&rt.store,&root),Some(next_reset));
+    if turn_off_before_reset {
+        turn_ultra_off(&f, &root).await;
+    }
     rt.quota_tick(next_reset + RESUME_SAFETY_MS).unwrap();
-    assert_eq!(team::root_is_ultra(&rt.store, &root).unwrap(), !expire_at_reset);
+    assert_eq!(team::root_is_ultra(&rt.store, &root).unwrap(), !turn_off_before_reset);
     assert_eq!(finished(&f,&root,3).await[2]["status"],"succeeded");
     let wakes=notices(&f,&root,"quota.resume");
     assert_eq!(wakes.len(),2);
@@ -672,21 +683,21 @@ async fn check_quota_retry_after_root_429(expire_at_reset: bool) {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ultra_expiry_at_shared_reset_releases_one_complete_team_summary() {
+async fn ultra_off_before_shared_reset_releases_one_complete_team_summary() {
     let (f, root, _, reset, _) = fixture().await;
     let rt = &f.service;
     let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
     fixture_lead(&f, &root, "shared-reset-lead", false);
     let sid = root.clone();
     rt.store.write_with(move |tx, _| {
-        tx.execute("UPDATE session SET settings_json=json_set(settings_json,
-            '$.ultra',json('true'),'$.ultra_until_ms',?2) WHERE id=?1", (&sid, reset))?;
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [&sid])?;
         // A hard 429 wait need not have an earlier five-hour threshold notice.
         for waiting in [sid.as_str(), "shared-reset-lead"] {
             tx.execute(WAIT, (waiting, &account, PROVIDER, MODEL, reset, true))?;
         }
         Ok(())
     }).unwrap();
+    turn_ultra_off(&f, &root).await;
     rt.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
     assert!(!team::root_is_ultra(&rt.store, &root).unwrap());
     assert_eq!(finished(&f, &root, 1).await[0]["status"], "succeeded");
