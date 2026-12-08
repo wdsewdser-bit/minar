@@ -187,24 +187,12 @@ export function DeliveryToggle(props: { value: "queue" | "steer"; onChange: (v: 
   );
 }
 
-/** 额度快到期时状态行里的快捷入口：把 Ultra 预算设到重置前 / Status-line shortcut shown when a quota window is about to reset. */
-export function QuotaShortcut(props: { expiring: ExpiringQuotaWindow; nowMs?: number; ultraOn: boolean; untilMs?: number | null; disabled: boolean; onUse: () => void }) {
+/** 额度快到期时状态行里的提示 / Status-line note shown when a quota window is about to reset. */
+export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: number }) {
   const clock = () => formatQuotaResetClock(props.expiring.resetAtMs, props.nowMs);
   return (
-    <span class="ultra-quota-shortcut">
-      <span class="ultra-quota-info" title={`${props.expiring.bucketLabel} · ${props.expiring.windowLabel} 剩余 ${props.expiring.remainingPercent}%，将于 ${clock()} 重置`}>
-        {props.expiring.bucketLabel} · {props.expiring.windowLabel}余 {props.expiring.remainingPercent}% · {clock()} 重置
-      </span>
-      <button
-        type="button"
-        class="ultra-until-btn"
-        aria-pressed={props.ultraOn && props.untilMs === props.expiring.resetAtMs}
-        disabled={props.disabled}
-        title={`开启 Ultra 并将预算设至 ${props.expiring.bucketLabel}（${props.expiring.windowLabel}）重置前`}
-        onClick={() => props.onUse()}
-      >
-        用到重置前
-      </button>
+    <span class="quota-expiry" title={`${props.expiring.bucketLabel} · ${props.expiring.windowLabel} 剩余 ${props.expiring.remainingPercent}%，将于 ${clock()} 重置`}>
+      {props.expiring.bucketLabel} · {props.expiring.windowLabel}余 {props.expiring.remainingPercent}% · {clock()} 重置
     </span>
   );
 }
@@ -262,8 +250,6 @@ export function Composer(props: {
   onStop: () => void;
   ultra?: {
     enabled: boolean;
-    untilMs?: number | null;
-    nowMs?: number;
     disabled: boolean;
     onToggle: () => void;
   };
@@ -329,9 +315,6 @@ export function Composer(props: {
                 disabled={ultra().disabled} onClick={() => ultra().onToggle()}>
                 <Show when={ultra().enabled}><span class="ultra-mark" aria-hidden="true" /></Show>
                 Ultra
-                <Show when={ultra().enabled && typeof ultra().untilMs === "number"}>
-                  <span class="ultra-until-tag">至 {formatQuotaResetClock(ultra().untilMs!, ultra().nowMs)}</span>
-                </Show>
               </button>
             </div>
           )}</Show>

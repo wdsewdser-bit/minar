@@ -757,13 +757,8 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .ultra-toggle:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .ultra-toggle[aria-pressed="true"] { background: var(--ac-soft); color: var(--ac-text); font-weight: 600; }
 .ultra-mark { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.ultra-until-tag { font-size: 11px; font-weight: 400; opacity: 0.9; }
-.ultra-quota-shortcut { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; min-width: 0; font-size: var(--fs-xs); color: var(--sub); }
-.ultra-quota-info { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quota-expiry { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--sub); }
 .composer-go { display: inline-flex; flex: none; align-items: center; gap: 6px; margin-left: 4px; }
-.ultra-until-btn { flex: none; border: 1px solid var(--line-strong); border-radius: 999px; padding: 1px 8px; font-size: var(--fs-xs); color: var(--sub); white-space: nowrap; }
-.ultra-until-btn:hover:not(:disabled) { border-color: var(--ac); color: var(--ac-text); }
-.ultra-until-btn[aria-pressed="true"] { border-color: var(--ac); color: var(--ac-text); background: var(--ac-soft); }
 .attachment-add { color: var(--sub); border-radius: var(--r1); width: 30px; height: 30px; }
 .send-btn {
   width: 32px; height: 32px; border-radius: 50%; background: var(--text); color: var(--bg); display: grid; place-items: center; flex: none;
@@ -1133,7 +1128,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .bubble { max-width: 92%; }
   .composer-dock { padding-bottom: calc(var(--s2) + env(safe-area-inset-bottom)); }
   .composer-status { gap: 10px; }
-  .ultra-quota-info { display: none; }
+  .quota-expiry { display: none; }
   .composer-bar { align-items: center; }
   .controls { display: none; }
   .mobile-summary { display: inline-flex; flex: 1; min-width: 0; height: 44px; padding: 0 10px; color: var(--sub); }
@@ -1353,7 +1348,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .attachment-add { width: 36px; }
   /* 回合运行时多出排队|插话和停止键：模型只留图标，Ultra 只留字 / While a turn runs the pill drops to its icon and Ultra to its word. */
   .composer-bar:has(.stop-btn) .mt-pill > :not(.icon) { display: none; }
-  .composer-bar:has(.stop-btn) .ultra-until-tag, .composer-bar:has(.stop-btn) .ultra-mark { display: none; }
+  .composer-bar:has(.stop-btn) .ultra-mark { display: none; }
   .composer-bar .segmented.mini button { min-height: 32px; padding: 0 7px; }
   .provider-form { grid-template-columns: minmax(0, 1fr); }
   .settings .pool-row { align-items: center; gap: var(--s3); }

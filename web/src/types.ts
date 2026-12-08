@@ -285,7 +285,6 @@ export interface WorkspaceInfo {
 
 export interface SessionDirectoryItem {
   ultra?: boolean;
-  ultra_until_ms?: number | null;
   session_id: string;
   workspace_id?: string;
   workspace_path?: string;
@@ -375,7 +374,6 @@ export interface LatestReport {
 
 export interface SessionView {
   ultra?: boolean;
-  ultraUntilMs?: number | null;
   ultraSeq?: string;
   subagentCount?: number;
   turnQuotaEnabled?: boolean;

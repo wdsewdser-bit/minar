@@ -22,7 +22,7 @@ import { SidePanel, createDocked } from "./SidePanel.tsx";
 import { backLabel, createPanelNav, panelTab, panelTop, type PanelStack } from "./panelNav.ts";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
-import { ApprovalCards, Composer, ContextRing, PermissionTag, QuotaShortcut, SessionControls, policyLabel } from "./Composer.tsx";
+import { ApprovalCards, Composer, ContextRing, PermissionTag, QuotaExpiry, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
 import { applyTheme, notifyPref, setSidebarCollapsed, sidebarCollapsed, themePref, zhOnly, zhReason } from "./prefs.ts";
@@ -2200,8 +2200,6 @@ export function App() {
                     onStop={() => void handleStopRun()}
                     ultra={activeSession() ? {
                       enabled: activeSession()?.ultra === true,
-                      untilMs: activeSession()?.ultraUntilMs ?? null,
-                      nowMs: nowMs(),
                       disabled: !ready() || updatingSession() || isUnsupported("session.update"),
                       onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
                     } : undefined}
@@ -2221,9 +2219,7 @@ export function App() {
                     </Show>
                     <span class="spacer" />
                     <Show when={expiringQuota()}>{(ex) => (
-                      <QuotaShortcut expiring={ex()} nowMs={nowMs()} ultraOn={activeSession()?.ultra === true} untilMs={activeSession()?.ultraUntilMs ?? null}
-                        disabled={!ready() || updatingSession() || isUnsupported("session.update")}
-                        onUse={() => void changeSession({ ultra: true, ultra_until_ms: ex().resetAtMs })} />
+                      <QuotaExpiry expiring={ex()} nowMs={nowMs()} />
                     )}</Show>
                     <button type="button" class="status-link mobile-only" onClick={() => setSheet("quota")}>额度</button>
                   </div>

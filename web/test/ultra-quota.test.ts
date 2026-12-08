@@ -67,7 +67,7 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
   assert.equal(gpt?.windowLabel, "5 小时");
   assert.equal(gpt?.remainingPercent, 36);
 
-  // Missing reset_at_ms or custom_api returns null (shortcut hidden)
+  // Missing reset_at_ms or custom_api returns null (note hidden)
   assert.equal(selectExpiringQuotaWindow({
     current: { provider_id: "agy", provider_class: "agy", quota_bucket_ids: ["agy:gemini"], cache_only: false },
     buckets,
@@ -80,36 +80,28 @@ test("selectExpiringQuotaWindow picks short-period bucket and hides when data is
   }), null);
 });
 
-test("ultra_until_ms syncs from directory and session.changed including automatic expiry", () => {
-  const deadline = 1_800_000_000_000;
+test("ultra syncs from directory and events, and a stale directory sync cannot turn it back on", () => {
   let state = reduceState(createInitialState(), {
     type: "session.directory_synced",
-    items: [{ session_id: "u1", seq: "2", last_event_gseq: "2", ultra: true, ultra_until_ms: deadline }],
+    items: [{ session_id: "u1", seq: "2", last_event_gseq: "2", ultra: true }],
   });
   assert.equal(state.sessions.u1.ultra, true);
-  assert.equal(state.sessions.u1.ultraUntilMs, deadline);
 
-  // Expiry event turns ultra off and clears ultraUntilMs
   state = reduceState(state, {
     type: "event.received",
-    event: makeEvt(3, "u1", "session.changed", 3000, { patch: { ultra: false, ultra_until_ms: null } }),
+    event: makeEvt(3, "u1", "session.changed", 3000, { patch: { ultra: false } }),
   });
   assert.equal(state.sessions.u1.ultra, false);
-  assert.equal(state.sessions.u1.ultraUntilMs, null);
 
-  // Stale directory sync cannot restore expired deadline
   state = reduceState(state, {
     type: "session.directory_synced",
-    items: [{ session_id: "u1", seq: "2", last_event_gseq: "2", ultra: true, ultra_until_ms: deadline }],
+    items: [{ session_id: "u1", seq: "2", last_event_gseq: "2", ultra: true }],
   });
   assert.equal(state.sessions.u1.ultra, false);
-  assert.equal(state.sessions.u1.ultraUntilMs, null);
 
-  // session.created carries ultra_until_ms
   state = reduceState(state, {
     type: "event.received",
-    event: makeEvt(4, "u2", "session.created", 4000, { ultra: true, ultra_until_ms: deadline }),
+    event: makeEvt(4, "u2", "session.created", 4000, { ultra: true }),
   });
   assert.equal(state.sessions.u2.ultra, true);
-  assert.equal(state.sessions.u2.ultraUntilMs, deadline);
 });

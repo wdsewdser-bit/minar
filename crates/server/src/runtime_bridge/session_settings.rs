@@ -665,26 +665,10 @@ impl RuntimeService {
         self.reject_while_rewinding(&session_id)?;
         let mut patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
-        let mut ultra_upd = patch_obj
+        let ultra_upd = patch_obj
             .get("ultra")
             .map(|v| v.as_bool().ok_or_else(Error::invalid))
             .transpose()?;
-        let mut ultra_until_upd = match patch_obj.get("ultra_until_ms") {
-            None => None,
-            Some(Value::Null) => Some(None),
-            Some(v) => Some(Some(v.as_i64().filter(|&n| n > 0).ok_or_else(Error::invalid)?)),
-        };
-        if ultra_upd == Some(false) && matches!(ultra_until_upd, Some(Some(_))) {
-            return Err(Error::invalid());
-        }
-        if ultra_upd == Some(false) && ultra_until_upd.is_none() {
-            ultra_until_upd = Some(None);
-            patch["ultra_until_ms"] = Value::Null;
-        } else if matches!(ultra_until_upd, Some(Some(_))) && ultra_upd.is_none() {
-            ultra_upd = Some(true);
-            patch["ultra"] = json!(true);
-        }
-        let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
         let selector_patch = ["baseline_tier", "explicit_model", "thinking"]
             .iter().any(|key| patch_obj.contains_key(*key));
         let (selection_json, selection_changed) = if selector_patch || patch_obj.contains_key("auto_tier_selection") {
@@ -731,7 +715,6 @@ impl RuntimeService {
                     | "archived"
                     | "auto_tier_selection"
                     | "ultra"
-                    | "ultra_until_ms"
             ) {
                 return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
             }
@@ -883,7 +866,7 @@ impl RuntimeService {
                         }
                     }
                     if let Some((settings_str, selected)) = model_write {
-                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.ultra_until_ms',json(COALESCE(settings_json -> '$.ultra_until_ms','null'))), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false'))), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
                             (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
                     }
                     if let Some(ultra) = ultra_upd {
@@ -891,23 +874,6 @@ impl RuntimeService {
                             "UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json(?1)), updated_at_ms=?2 WHERE id=?3",
                             (if ultra { "true" } else { "false" }, now, &sid),
                         )?;
-                    }
-                    if let Some(until_opt) = ultra_until_upd {
-                        match until_opt {
-                            Some(ms) => {
-                                tx.execute(
-                                    "UPDATE session SET settings_json=json_set(settings_json,'$.ultra_until_ms',?1), updated_at_ms=?2 WHERE id=?3",
-                                    (ms, now, &sid),
-                                )?;
-                            }
-                            None => {
-                                tx.execute(
-                                    "UPDATE session SET settings_json=json_set(settings_json,'$.ultra_until_ms',json('null')), updated_at_ms=?1 WHERE id=?2",
-                                    (now, &sid),
-                                )?;
-                            }
-                        }
-                        tx.execute("DELETE FROM meta WHERE key=?1", [format!("ultra_budget_notified:{sid}")])?;
                     }
                     if let Some(t) = &title_clone {
                         tx.execute(
@@ -1154,77 +1120,6 @@ pub(super) fn thinking_to_str(t: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::XHigh => "xhigh",
         ThinkingLevel::Max => "max",
-    }
-}
-
-pub(super) fn expire_due_ultra_for_sessions(store: &Store, dispatcher: &Dispatcher, session_id: Option<&str>, now: i64) -> Result<usize> {
-    let has_due: bool = store.read_with(|c| {
-        if let Some(sid) = session_id {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted' AND json_type(settings_json,'$.ultra')='true' AND json_type(settings_json,'$.ultra_until_ms') IN ('integer','real') AND CAST(json_extract(settings_json,'$.ultra_until_ms') AS INTEGER) <= ?2)",
-                (sid, now),
-                |r| r.get(0),
-            )?)
-        } else {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM session WHERE state<>'deleted' AND json_type(settings_json,'$.ultra')='true' AND json_type(settings_json,'$.ultra_until_ms') IN ('integer','real') AND CAST(json_extract(settings_json,'$.ultra_until_ms') AS INTEGER) <= ?1)",
-                [now],
-                |r| r.get(0),
-            )?)
-        }
-    })?;
-    if !has_due {
-        return Ok(0);
-    }
-    let secret = auth::random_secret()?;
-    let target_sid = session_id.map(str::to_owned);
-    dispatcher.commit(move |store| {
-        store
-            .write_with(move |tx, _| {
-                let ids: Vec<String> = if let Some(ref sid) = target_sid {
-                    let mut q = tx.prepare(
-                        "SELECT id FROM session WHERE id=?1 AND state<>'deleted' AND json_type(settings_json,'$.ultra')='true' AND json_type(settings_json,'$.ultra_until_ms') IN ('integer','real') AND CAST(json_extract(settings_json,'$.ultra_until_ms') AS INTEGER) <= ?2",
-                    )?;
-                    let rows = q.query_map((sid, now), |r| r.get(0))?;
-                    rows.collect::<std::result::Result<Vec<_>, _>>()?
-                } else {
-                    let mut q = tx.prepare(
-                        "SELECT id FROM session WHERE state<>'deleted' AND json_type(settings_json,'$.ultra')='true' AND json_type(settings_json,'$.ultra_until_ms') IN ('integer','real') AND CAST(json_extract(settings_json,'$.ultra_until_ms') AS INTEGER) <= ?1",
-                    )?;
-                    let rows = q.query_map([now], |r| r.get(0))?;
-                    rows.collect::<std::result::Result<Vec<_>, _>>()?
-                };
-                let mut count = 0usize;
-                for (idx, sid) in ids.into_iter().enumerate() {
-                    tx.execute(
-                        "UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('false'),'$.ultra_until_ms',json('null')), updated_at_ms=?1 WHERE id=?2",
-                        (now, &sid),
-                    )?;
-                    tx.execute("DELETE FROM meta WHERE key=?1", [format!("ultra_budget_notified:{sid}")])?;
-                    let last_seq: i64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&sid], |r| r.get(0))?;
-                    let next_seq = last_seq + 1;
-                    tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (next_seq, &sid))?;
-                    let evt_id = format!("evt_{secret}_{idx}");
-                    let payload_str = serde_json::to_string(&json!({
-                        "session_id": sid,
-                        "patch": { "ultra": false, "ultra_until_ms": Value::Null },
-                        "revision_reason": "ultra_budget_expired",
-                    }))?;
-                    tx.execute(
-                        "INSERT INTO event (event_id, stream_id, seq, type, event_version, at_ms, payload_json) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
-                        (&evt_id, &sid, next_seq, now, &payload_str),
-                    )?;
-                    count += 1;
-                }
-                Ok(count)
-            })
-            .map_err(Error::from)
-    })
-}
-
-impl RuntimeService {
-    pub(crate) fn expire_due_ultra(&self, now: i64) -> Result<usize> {
-        expire_due_ultra_for_sessions(&self.store, &self.dispatcher, None, now)
     }
 }
 

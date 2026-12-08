@@ -73,15 +73,6 @@ pub(super) fn format_utc_iso_ms(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn format_ultra_budget_note(until_ms: i64, now_ms: i64) -> String {
-    let minutes = until_ms.saturating_sub(now_ms).saturating_add(59_999) / 60_000;
-    format!(
-        "Ultra 模式预算截止时间：{}（约 {} 分钟后，reset_at_ms={}）。请持续打磨到该时间或连续两轮没有新的「已复现」级问题收敛为止；到期后 Ultra 将自动关闭。",
-        format_utc_iso_ms(until_ms),
-        minutes,
-        until_ms,
-    )
-}
 impl Drop for PendingSubmission {
     fn drop(&mut self) {
         let mut counts = self.counts.lock().expect("pending");
@@ -657,43 +648,6 @@ impl RuntimeService {
             // 保留本回合实际注入的切片，回合结束时与读取观察对照。
             // Keep this turn's injected slices for the outcome comparison at turn end.
             req.prefetched_slices = prefetched_slices.clone();
-            let now_ms = auth::now_ms();
-            let _ = super::session_settings::expire_due_ultra_for_sessions(&store, &dispatcher, Some(&sid), now_ms);
-            if let Ok(Some(until_ms)) = store.read_with(|c| {
-                let active: Option<i64> = c
-                    .query_row(
-                        "SELECT CASE WHEN json_type(settings_json,'$.ultra')='true' AND json_type(settings_json,'$.ultra_until_ms') IN ('integer','real') THEN CAST(json_extract(settings_json,'$.ultra_until_ms') AS INTEGER) ELSE NULL END FROM session WHERE id=?1",
-                        [&sid],
-                        |r| r.get(0),
-                    )
-                    .ok()
-                    .flatten();
-                let Some(until_ms) = active.filter(|&ms| ms > now_ms) else {
-                    return Ok(None);
-                };
-                let notified: Option<i64> = c
-                    .query_row(
-                        "SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?1",
-                        [format!("ultra_budget_notified:{sid}")],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                Ok((notified != Some(until_ms)).then_some(until_ms))
-            }) {
-                prefetch_harness_notes.push((
-                    "harness_runtime".to_owned(),
-                    format_ultra_budget_note(until_ms, now_ms),
-                ));
-                let key = format!("ultra_budget_notified:{sid}");
-                let val = json!(until_ms).to_string();
-                let _ = store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        (&key, &val),
-                    )?;
-                    Ok(())
-                });
-            }
             if !prefetch_harness_notes.is_empty() {
                 req = req.with_harness_notes(prefetch_harness_notes);
             }
