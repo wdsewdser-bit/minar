@@ -26,7 +26,7 @@ use harness_providers::tool_activity::ToolActivity;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code", "report",
-    "evidence_slice", "verify_targets", "patch_proof",
+    "evidence_slice", "verify_targets", "patch_proof", "report_blocker",
 ];
 
 pub(crate) mod window;
@@ -394,8 +394,7 @@ impl AgyMcpServer {
             tool["name"].as_str().is_some_and(|name| name != "effort" && !harness_tools::mcp::is_mcp_tool_name(name))
         }).collect();
         let mut tools = reg.builtins();
-        // 按会话工具面过滤内置工具：compact_2 只留 run_code，classic 全留。
-        // Honour the session tool surface: compact_2 exposes run_code only (477111a 起桥固定发传统工具是遗漏)。
+        // Honour the session surface instead of advertising classic workspace tools in compact mode.
         if !builtin_defs.is_empty() {
             let wanted: std::collections::HashSet<&str> = builtin_defs.iter().filter_map(|t| t["name"].as_str()).collect();
             tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "run_code" || wanted.contains(n)));
@@ -676,7 +675,7 @@ async fn execute_mcp_tool(
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
-        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs)))
+        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| !matches!(req.tool.as_str(), "run_code" | "report_blocker") && !readonly_tool_allowed(&req.tool, logs)))
         || (reg.disable_subagent && req.tool == "subagent")
         // 子代理也可调用 report / Subagents may call report as well.
     {
@@ -762,7 +761,22 @@ async fn execute_mcp_tool(
             content.push(json!({"type":"text","text":handle}));
         }
     }
-    if !was_special { reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone())); }
+    if !was_special {
+        reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
+        if exec_res.reported_blocker().is_some() {
+            if let Some(turn) = &reg.turn_jobs {
+                if let Some(control) = turn.input_control.as_ref().filter(|_| !reg.is_subagent) {
+                    // The Claude SDK reads this after receiving the tool results and yields at the batch boundary.
+                    control.enqueue(false);
+                } else {
+                    // Legacy bridges stop the provider step without cancelling the owning actor turn.
+                    turn.stop_provider_step();
+                }
+            } else {
+                reg.turn_cancel.lock().expect("turn_cancel").cancel();
+            }
+        }
+    }
 
     (
         StatusCode::OK,
@@ -821,6 +835,9 @@ mod tests {
             _cancel: CancellationToken,
         ) -> BoxFuture<ToolExecResult> {
             Box::pin(async move {
+                if name == "report_blocker" {
+                    return ToolExecResult::ok_readonly("ok").with_harness_note("report_blocker", input["summary"].as_str().unwrap());
+                }
                 ToolExecResult {
                     images: Vec::new(),
                     output: json!({"call_id": call_id.as_str(), "tool": name, "input": input}).to_string(),
@@ -1172,6 +1189,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn report_blocker_stops_native_step_after_recording_the_ok_result() {
+        let srv = AgyMcpServer::new();
+        let base_token = srv.register_session("blocked", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        for sdk in [false, true] {
+            let actor_cancel = CancellationToken::new();
+            let provider_cancel = actor_cancel.child_token();
+            let control = Arc::new(harness_runtime::TurnInputControl::default());
+            let token = if sdk { "scoped-blocker" } else { &base_token };
+            srv.bind_bridge_turn("blocked", "run".into(), &provider_cancel, CancellationToken::new(),
+                sdk.then(|| (token.to_owned(), control.clone())));
+            let mut headers = HeaderMap::new();
+            headers.insert("x-harness-mcp-token", token.parse().unwrap());
+            let (status, Json(result)) = handle_mcp_tool(State(srv.inner.clone()), headers.clone(), Json(McpToolRequest {
+                tool: "report_blocker".into(), arguments: json!({"summary": "No input"}), call_id: None,
+            })).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["ok"], true);
+            assert_eq!(result["output"], "ok");
+            assert!(!actor_cancel.is_cancelled());
+            assert_eq!(provider_cancel.is_cancelled(), !sdk);
+            if sdk {
+                let Json(boundary) = handle_input_boundary(State(srv.inner.clone()), headers).await.unwrap();
+                assert_eq!(boundary["waiting"], true);
+            }
+            let completed = srv.take_completed("blocked");
+            assert_eq!(completed[0].2.reported_blocker(), Some("No input"));
+        }
+    }
+
+    #[tokio::test]
     async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
         let srv = AgyMcpServer::new();
         let token = srv.register_session("writable", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
@@ -1192,14 +1239,14 @@ mod tests {
         headers.insert("x-harness-mcp-catalog", pinned.id.parse().unwrap());
         let Json(filtered) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
         let tools = filtered["tools"].as_array().unwrap();
-        // ultra_saver 是 compact_2：桥只下发 run_code 和 report（477111a 起固定发传统工具是遗漏）。
-        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["run_code", "report"]);
+        // Compact mode does not expose legacy workspace tools.
+        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["report_blocker", "run_code", "report"]);
         let mut classic_features = harness_types::HarnessFeatures::ultra_saver();
         classic_features.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
         let classic = srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
         assert_eq!(classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "edit", "write", "grep", "bash", "glob", "run_code", "report"]);
-        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| t["name"] != "report") {
+            ["read", "edit", "write", "grep", "bash", "glob", "report_blocker", "run_code", "report"]);
+        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker"))) {
             assert!(tool["inputSchema"]["properties"]["rationale"]["minLength"].is_null());
             assert_eq!(tool["inputSchema"]["properties"]["rationale"]["type"], "string");
             assert!(!tool["inputSchema"]["required"].as_array().is_some_and(|fields| fields.contains(&json!("rationale"))));
@@ -1216,7 +1263,7 @@ mod tests {
         let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), auth(&readonly)).await.unwrap();
         let tools = catalog["tools"].as_array().unwrap();
         assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "grep", "glob", "run_code"]);
+            ["read", "grep", "glob", "report_blocker", "run_code"]);
         assert!(!tools.last().unwrap()["description"].as_str().unwrap().contains("h.session_logs"));
     }
 

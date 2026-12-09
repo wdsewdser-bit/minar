@@ -1,6 +1,48 @@
 use super::*;
 use super::w11_review_tests::{Fixture,command};
 
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_blocker_dispatch_and_gpt_responses_tool_surface() {
+    let f = Fixture::new();
+    let sid = f.service.session_create(&f.admin, command("create-blocker", json!({
+        "workspace_id":"isolated", "policy_id":"auto_approve",
+        "features_override":{"tool_surface_mode":"classic_tools"}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let summary = "The build needs a signing key; the local config has none.";
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall { call_id: CallId::new("no-summary"), name: "report_blocker".into(), input: json!({}) }],
+        vec![ModelEvent::ToolCall { call_id: CallId::new("has-summary"), name: "report_blocker".into(),
+            input: json!({"summary": summary, "kind": "missing_input"}) }],
+        vec![ModelEvent::TextDelta { text: "Resumed".into() }],
+    ]);
+
+    let outcome = handle.submit_turn(TurnRequest::new("Build the project")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert_eq!(outcome.error.as_deref(), Some(format!("needs_human: {summary}").as_str()));
+    assert_eq!(outcome.steps_executed, 2);
+    assert!(outcome.tool_outputs[0].is_error);
+    assert!(outcome.tool_outputs[0].output.contains("requires a non-empty summary"));
+    assert_eq!(outcome.tool_outputs[1].output, "ok");
+    assert!(!outcome.tool_outputs[1].is_error);
+
+    // The server has already applied its native tool filter. GPT uses the Responses codec.
+    let request = f.model.requests.lock().unwrap()[0].clone();
+    let wire = harness_providers::ResponsesProvider::new(Default::default()).build_payload(&request).unwrap();
+    let schema = wire["tools"].as_array().unwrap().iter().find(|t| t["name"] == "report_blocker").unwrap();
+    assert_eq!(schema["type"], "function");
+    assert_eq!(schema["parameters"]["required"], json!(["summary"]));
+    assert_eq!(schema["parameters"]["properties"]["kind"]["enum"], json!(["missing_input", "broken_tool", "environment", "other"]));
+
+    let next = handle.submit_turn(TurnRequest::new("Here is the missing input")).await.unwrap();
+    assert_eq!(next.status, RunStatus::Succeeded);
+    assert_eq!(next.assistant_text, "Resumed");
+    let follow_up = f.model.requests.lock().unwrap().last().unwrap().clone();
+    assert!(follow_up.messages.iter().flat_map(|m| &m.blocks).any(|block|
+        matches!(block, Block::ToolResult { call_id, content, is_error: false, .. }
+            if call_id.as_str() == "has-summary" && content == "ok")));
+}
+
 // Use the real session actor, gateway and native provider boundary. Model records
 // the PreparedRequest; the Anthropic renderer below exposes the actual wire blocks.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

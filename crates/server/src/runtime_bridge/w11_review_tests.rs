@@ -1165,13 +1165,14 @@ async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
     for req in &reqs {
         assert_eq!(req.tools_schema["mode"], "compact_2");
         let tools = req.tools_schema["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 6);
         assert_eq!(tools[0]["name"], "run_code");
         assert_eq!(tools[0]["parameters"]["properties"]["background"]["type"], "boolean");
         assert_eq!(tools[1]["name"], "effort");
         assert_eq!(tools[2]["name"], "subagent");
-        assert_eq!(tools[3]["name"], "report");
-        assert_eq!(tools[4]["name"], "job");
+        assert_eq!(tools[3]["name"], "report_blocker");
+        assert_eq!(tools[4]["name"], "report");
+        assert_eq!(tools[5]["name"], "job");
     }
     let req_str = serde_json::to_string(&reqs).unwrap();
     assert!(!req_str.contains("MISSING_RATIONALE"));
@@ -1235,7 +1236,7 @@ fn rationale_is_optional_in_both_tool_surfaces_regardless_of_thinking_strip() {
             let schema = harness_types::features::tool_surface_for_features(&features);
             for tool in schema["tools"].as_array().unwrap() {
                 let required = tool["parameters"]["required"].as_array().cloned().unwrap_or_default();
-                if matches!(tool["name"].as_str(), Some("effort" | "report")) { assert!(!required.iter().any(|x| x == "rationale")); continue; }
+                if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker")) { assert!(!required.iter().any(|x| x == "rationale")); continue; }
                 assert!(!required.iter().any(|x| x == "rationale"));
                 assert_eq!(tool["parameters"]["properties"]["rationale"]["type"], "string");
                 assert!(tool["parameters"]["properties"]["rationale"]["minLength"].is_null());

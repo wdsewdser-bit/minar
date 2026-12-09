@@ -545,7 +545,7 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
 }
 
 pub fn apply_rationale_schema(tool: &mut Value) {
-    if matches!(tool["name"].as_str(), Some("effort" | "report")) { return; }
+    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker")) { return; }
     let params = &mut tool["parameters"];
     params["properties"]["rationale"] = json!({
         "type": "string",
@@ -576,7 +576,7 @@ pub fn bridge_tool_definitions(
     tools.retain(|tool| {
         let name = tool["name"].as_str().expect("tool name");
         if readonly {
-            readonly_tool_allowed(name, allow_session_logs)
+            name == "report_blocker" || readonly_tool_allowed(name, allow_session_logs)
         } else {
             !matches!(name, "effort" | "history") && !(name == "subagent" && disable_subagent)
         }
@@ -827,6 +827,22 @@ fn session_logs_tool_schema() -> Value {
     })
 }
 
+fn report_blocker_tool_schema() -> Value {
+    json!({
+        "name": "report_blocker",
+        "description": "Report a blocker and end the turn for human help. Try another approach first; use only when repeated errors, missing input, or a broken environment cannot be resolved on your own.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": { "type": "string", "description": "What is blocking you and what you already tried." },
+                "kind": { "type": "string", "enum": ["missing_input", "broken_tool", "environment", "other"] }
+            },
+            "required": ["summary"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// 根据工具面模式生成顶层工具清单 Schema（SPEC 5.1）。
 /// Build the top-level tool surface schema for the selected ToolSurfaceMode (SPEC 5.1).
 pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
@@ -836,7 +852,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
             "tools": [
                 run_code_tool_schema(),
                 effort_tool_schema(),
-                subagent_tool_schema()
+                subagent_tool_schema(),
+                report_blocker_tool_schema()
             ]
         }),
         ToolSurfaceMode::ClassicTools => json!({
@@ -945,7 +962,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                         },
                         "additionalProperties": false
                     }
-                }
+                },
+                report_blocker_tool_schema()
             ]
         }),
     }

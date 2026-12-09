@@ -27,9 +27,17 @@ function jobNotification(data: Record<string, unknown>): JobNotification | undef
     ? data.notification as JobNotification : undefined;
 }
 
+export function blockerSummary(reason: unknown): string | undefined {
+  const prefix = "needs_human: ";
+  return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
+}
+
 function markRunResult(messages: TimelineMessage[], runId: string | undefined, status: string, reason?: string): TimelineMessage[] {
   if (runId === undefined) return messages;
   const hasReply = messages.some(m => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
+  if (status === "failed" && blockerSummary(reason)) {
+    return messages.map(m => m.run_id === runId ? { ...m, status: undefined, failureReason: undefined } : m);
+  }
   const failed = status === "failed" || status === "uncertain";
   let lastMessage: TimelineMessage | undefined;
   let lastUser: TimelineMessage | undefined;
@@ -261,7 +269,7 @@ function eventFixedNotice(event: DurableEvent): string | null {
     return String(data.message ?? data.code ?? "Provider warning");
   }
   if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
-    return String(data.reason ?? "Backend request failed");
+    return data.status === "failed" && blockerSummary(data.reason) ? null : String(data.reason ?? "Backend request failed");
   }
   return null;
 }

@@ -81,6 +81,8 @@ pub const RUN_FINISHED_REASON_EMPTY_RESPONSE: &str = "empty_model_response";
 pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
 /// `run.finished.reason` 常量：回合失败默认原因 / Default `run.finished.reason` for failed turn.
 pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
+/// Prefix for a model-reported blocker in the durable run.finished reason.
+pub const RUN_FINISHED_REASON_BLOCKER_PREFIX: &str = "needs_human: ";
 /// 默认排队回合上限（防止无界队列内存增长）/ Default bounded queue capacity for pending turns.
 pub const DEFAULT_MAX_PENDING_TURNS: usize = 64;
 /// 关闭时等待已 abort 的步骤/工具任务退出的上限 / Bounded wait for aborted step/tool tasks.
@@ -217,6 +219,13 @@ impl ToolExecResult {
     pub fn with_harness_note(mut self, source: impl Into<String>, text: impl Into<String>) -> Self {
         self.harness_notes.push((source.into(), text.into()));
         self
+    }
+
+    /// A successful report_blocker result carries the summary separately from its `ok` output.
+    pub fn reported_blocker(&self) -> Option<&str> {
+        self.harness_notes.iter().find_map(|(source, text)| {
+            (!self.is_error && source == "report_blocker").then_some(text.as_str())
+        })
     }
 
     /// 构造 D4 行为软拒绝结果（独立分类，不计入工具失败或防滑坡升级）。
@@ -1622,7 +1631,7 @@ struct ToolBatch {
     executed: Vec<(CollectedToolCall, ToolExecResult)>,
     skipped: Vec<CallId>,
     streak: Option<ToolFailureStreak>,
-    loop_error: Option<String>,
+    stop_reason: Option<String>,
 }
 
 struct CacheRequestObservation {
@@ -3266,18 +3275,24 @@ where
                 }
 
                 match step_res {
-                    Err(ProviderError::Cancelled) => {
-                        self.finish_turn(turn, RunStatus::Cancelled, None);
-                    }
                     Err(err) => {
                         let msg = err.to_string();
                         let completed = self.backend.take_completed_tools(&self.session_id);
+                        let blocker = completed.iter().find_map(|(_, _, result)| result.reported_blocker().map(str::to_owned));
                         let safe_to_retry = completed.is_empty() && turn.tool_outputs.is_empty() && turn.applied_file_changes == 0 && turn.steps_executed == 1;
                         for (call,name,mut result) in completed {
                             self.archive_tool_images(&mut turn,call,&name,&result);
                             turn.applied_file_changes += result.applied_file_changes;
                             if let Some(status) = result.preflight_status { turn.preflight_status = Some(status); }
                             self.observe_tool_slump(&mut turn,&name,&mut result);
+                        }
+                        if let Some(summary) = blocker {
+                            self.finish_native_blocker(turn, summary);
+                            return;
+                        }
+                        if matches!(err, ProviderError::Cancelled) {
+                            self.finish_turn(turn, RunStatus::Cancelled, None);
+                            return;
                         }
                         if turn.slump_borrowed {
                             turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_FALLBACK".into(), message:format!("中档借调失败，已恢复原档{}；原因：{msg}", if safe_to_retry { "并继续本次请求" } else { "；已有工具执行，不自动重放，请继续对话" }) });
@@ -3339,7 +3354,7 @@ where
             InFlightDone::ToolsPanicked(msg) => {
                 self.finish_turn(turn, RunStatus::Failed, Some(msg));
             }
-            InFlightDone::Tools(ToolBatch { executed, skipped, streak, loop_error }) => {
+            InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason }) => {
                 turn.tool_failure_streak = streak;
                 if turn.cancel.is_cancelled() {
                     self.finish_turn(turn, RunStatus::Cancelled, None);
@@ -3424,7 +3439,7 @@ where
                 // Pair unexecuted calls with results in history, without recording tool executions.
                 tool_result_blocks.extend(skipped.into_iter().map(|call_id| Block::ToolResult {
                     call_id,
-                    content: "NOT_STARTED: tool loop stopped this turn".to_owned(),
+                    content: "NOT_STARTED: tool batch ended before this call".to_owned(),
                     is_error: true,
                     images: Vec::new(),
                     artifact_ref: None,
@@ -3448,7 +3463,7 @@ where
                     self.finish_turn(turn, RunStatus::Cancelled, None);
                     return;
                 }
-                if let Some(reason) = loop_error {
+                if let Some(reason) = stop_reason {
                     self.finish_turn(turn, RunStatus::Failed, Some(reason));
                     return;
                 }
@@ -3763,9 +3778,18 @@ where
         escalation_record
     }
 
+    fn finish_native_blocker(&mut self, mut turn: ActiveTurn, summary: String) {
+        turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+            source: "report_blocker".into(), text: summary.clone(),
+        }], Provenance::CoreSynthetic));
+        self.finish_turn(turn, RunStatus::Failed, Some(format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}")));
+    }
+
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+        let mut blocker = None;
         let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
         for (call, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
+            if blocker.is_none() { blocker = res.reported_blocker().map(str::to_owned); }
             self.archive_tool_images(&mut turn,call,&name,&res);
             turn.applied_file_changes += res.applied_file_changes;
             turn.explicit_squash_requested |= res.squash_requested;
@@ -3787,6 +3811,11 @@ where
                 turn.assistant_text.push('\n');
             }
             turn.assistant_text.push_str(&output.text);
+        }
+
+        if let Some(summary) = blocker {
+            self.finish_native_blocker(turn, summary);
+            return;
         }
 
         if output.tool_calls.is_empty() {
@@ -3970,14 +3999,15 @@ where
                             control.clone(),
                         )
                         .await;
-                    let loop_error = ToolFailureStreak::observe(&mut streak, &tc, &res);
+                    let stop_reason = res.reported_blocker().map(|summary| format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}"))
+                        .or_else(|| ToolFailureStreak::observe(&mut streak, &tc, &res));
                     executed.push((tc, res));
-                    if loop_error.is_some() {
-                        return ToolBatch { executed, skipped: calls.map(|tc| tc.call_id).collect(), streak, loop_error };
+                    if stop_reason.is_some() {
+                        return ToolBatch { executed, skipped: calls.map(|tc| tc.call_id).collect(), streak, stop_reason };
                     }
                 }
             }
-            ToolBatch { executed, skipped: Vec::new(), streak, loop_error: None }
+            ToolBatch { executed, skipped: Vec::new(), streak, stop_reason: None }
         });
         turn.phase = InFlightPhase::RunningTools(handle);
         self.active_turn = Some(turn);
@@ -4125,6 +4155,8 @@ where
             reverted_to_baseline_tier: reverted_tier_name,
             usage: None,
         };
+        let reported_blocker = status == RunStatus::Failed
+            && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX));
         let notification_turn = !turn.request.job_notification_ids.is_empty();
         let lead_member_wake = self.is_lead_member_wake(&turn.request);
         let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
@@ -4146,7 +4178,8 @@ where
             }
             return;
         }
-        if (status == RunStatus::Succeeded || notification_turn || turn.closed_for_steer) && self.tower_engine.is_some() {
+        if (status == RunStatus::Succeeded || notification_turn || turn.closed_for_steer
+            || (reported_blocker && self.in_turn_rollover_limit.is_none())) && self.tower_engine.is_some() {
             let mut turn_messages = std::mem::take(&mut turn.messages);
             if pause_job_wakes || (notification_turn && turn.quota_recovery_scheduled) {
                 // Keep the timeline card, but do not carry its failed prompt in model history.

@@ -185,7 +185,7 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
     if let Some(tools) = schema["tools"].as_array_mut() {
         tools.retain(|t| {
             t["name"].as_str().is_some_and(|n| {
-                (n == "report" || is_supported_gateway_tool(n)) && !matches!(n, "subagent" | "effort")
+                (matches!(n, "report" | "report_blocker") || is_supported_gateway_tool(n)) && !matches!(n, "subagent" | "effort")
             })
         });
         if !tools.iter().any(|t| t["name"] == "run_code") {
@@ -1512,7 +1512,6 @@ output,
                         registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
                         registry.agy_mcp().set_disable_subagent(&child_id, true);
                         registry.agy_mcp().set_is_subagent(&child_id, true);
-                        registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
                         let activity = registry.agy_mcp().tool_activity(&child_id);
 
                         append_observed_event(
@@ -1643,7 +1642,8 @@ output,
                                 child_finished_at,
                             );
                         }
-                        if let Err(ref err_msg) = outcome {
+                        let blocker = outcome.as_ref().err().filter(|reason| reason.starts_with(harness_runtime::RUN_FINISHED_REASON_BLOCKER_PREFIX));
+                        if let Some(err_msg) = outcome.as_ref().err().filter(|_| blocker.is_none()) {
                             let _ = append_internal_event(
                                 &self.dispatcher,
                                 &child_id,
@@ -1687,7 +1687,7 @@ output,
                             json!({
                                 "run_id": child_run_id,
                                 "status": if was_cancelled { "cancelled" } else if !child_complete { "failed" } else { "succeeded" },
-                                "reason": if was_cancelled { "cancelled" } else if timed_out { "timeout" } else if outcome.is_err() { "error" } else { "completed" },
+                                "reason": if let Some(reason) = blocker { reason.as_str() } else if was_cancelled { "cancelled" } else if timed_out { "timeout" } else if outcome.is_err() { "error" } else { "completed" },
                                 "pending_input_ids": [],
                             }),
                             child_finished_at,
@@ -1932,12 +1932,14 @@ output,
             } else {
                 registry.agy_mcp().pin_tools(&child_id, &schema)?
             };
+            let provider_cancel = cancel.child_token();
+            registry.agy_mcp().set_turn_cancel(&child_id, provider_cancel.clone());
             let mcp_env = AgyMcpSessionEnv {
                 catalog_id: Some(catalog.id),
                 tool_definitions: catalog.tools,
                 endpoint,
                 token,
-                tool_cancel: Some(cancel.clone()),
+                tool_cancel: Some(provider_cancel.clone()),
                 on_turn_tool_cancel: None,
                 tool_activity: registry.agy_mcp().tool_activity(&child_id),
             };
@@ -1981,12 +1983,13 @@ output,
                     system,
                     &prompt_to_send,
                     Some(mcp_env),
-                    cancel,
+                    provider_cancel,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
             let mut text = String::new();
             let mut persisted_resume_ref = false;
+            let mut stream_error = None;
             while let Some(event) = stream.next().await {
                 activity.touch();
                 if !persisted_resume_ref {
@@ -2001,7 +2004,11 @@ output,
                         persisted_resume_ref = true;
                     }
                 }
-                match event.map_err(|e| e.to_string())? {
+                let event = match event {
+                    Ok(event) => event,
+                    Err(error) => { stream_error = Some(error); break; }
+                };
+                match event {
                     BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
                         if text.len() + delta.len() > 24000 {
                             return Err("subagent output limit".into());
@@ -2050,9 +2057,15 @@ output,
                     &child_run_id,
                 );
             }
+            let mut blocker = None;
             for (_, _, result) in registry.agy_mcp().take_completed(&child_id) {
                 *total_changes += result.applied_file_changes;
+                if blocker.is_none() { blocker = result.reported_blocker().map(str::to_owned); }
             }
+            if let Some(summary) = blocker {
+                return Err(format!("{}{summary}", harness_runtime::RUN_FINISHED_REASON_BLOCKER_PREFIX));
+            }
+            if let Some(error) = stream_error { return Err(error.to_string()); }
             if text.is_empty() {
                 Err("subagent returned no public answer".into())
             } else {

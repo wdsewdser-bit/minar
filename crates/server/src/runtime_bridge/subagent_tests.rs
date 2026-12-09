@@ -689,7 +689,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     const discovery = spawnSync(server.command, server.args, {env:{...process.env,...env}, input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8'});
     if(discovery.status !== 0) throw Error(discovery.stderr);
     const listed = JSON.parse(discovery.stdout.trim()).result?.tools;
-    const names = ['glob','grep','read','run_code','session_logs', ...(team ? ['team'] : [])];
+    const names = ['glob','grep','read','report_blocker','run_code','session_logs', ...(team ? ['team'] : [])];
     if (team !== !!p.team_updates_endpoint) throw Error('wrong team injection scope');
     if(JSON.stringify(listed?.map(t=>t.name).sort()) !== JSON.stringify(names)) throw Error('child tool table missing: '+discovery.stdout);
     const runTool = listed.find(t => t.name === 'run_code');

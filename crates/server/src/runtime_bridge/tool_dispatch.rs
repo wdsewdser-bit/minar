@@ -351,6 +351,10 @@ impl ToolRunner for SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
+        if name == "report_blocker" {
+            let result = report_blocker(&input);
+            return Box::pin(async move { result });
+        }
         let evidence = self.api_child.as_ref().filter(|child| child.claude.is_some() && name != "report")
             .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
@@ -381,6 +385,9 @@ impl SessionToolRunner {
     fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
         cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
+        if name == "report_blocker" {
+            return self.execute(call_id, name, input, cancel);
+        }
         if name == "deploy_hot" {
             let deploy = self.hot_native_deployer();
             let sid = self.session_id.clone();
@@ -1624,6 +1631,40 @@ async fn execute_mcp_tool(
             }
         }
         Err(err) => fail(err),
+    }
+}
+
+fn report_blocker(input: &Value) -> ToolExecResult {
+    let invalid = |message: &str| ToolExecResult {
+        is_error: true,
+        ..ToolExecResult::ok_readonly(format!("INVALID_ARGUMENT: {message}"))
+    };
+    let Some(summary) = input["summary"].as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+        return invalid("report_blocker requires a non-empty summary");
+    };
+    if input.get("kind").is_some_and(|kind| !matches!(kind.as_str(), Some("missing_input" | "broken_tool" | "environment" | "other"))) {
+        return invalid("kind must be missing_input, broken_tool, environment, or other");
+    }
+    if input.as_object().is_some_and(|fields| fields.keys().any(|key| key != "summary" && key != "kind")) {
+        return invalid("report_blocker accepts only summary and kind");
+    }
+    ToolExecResult::ok_readonly("ok").with_harness_note("report_blocker", summary)
+}
+
+#[cfg(test)]
+#[test]
+fn report_blocker_validates_summary_and_kind() {
+    for input in [json!({}), json!({"summary": 42}), json!({"summary": "  "}),
+        json!({"summary": "Blocked", "kind": "unexpected"})] {
+        let result = report_blocker(&input);
+        assert!(result.is_error && result.output.starts_with("INVALID_ARGUMENT:"));
+        assert!(result.reported_blocker().is_none());
+    }
+    for input in [json!({"summary": "Blocked"}), json!({"summary": " Blocked ", "kind": "missing_input"})] {
+        let result = report_blocker(&input);
+        assert!(!result.is_error);
+        assert_eq!(result.output, "ok");
+        assert_eq!(result.reported_blocker(), Some("Blocked"));
     }
 }
 

@@ -8,7 +8,7 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
         if classic {
             // Filter out unwired classic tools (such as history).
             tools.retain(|tool| tool["name"].as_str().is_some_and(|name| {
-                matches!(name, "effort" | "subagent" | "report") || is_supported_gateway_tool(name)
+                matches!(name, "effort" | "subagent" | "report" | "report_blocker") || is_supported_gateway_tool(name)
                     || harness_tools::mcp::is_mcp_tool_name(name)
             }));
         }
@@ -701,6 +701,8 @@ impl ProviderRegistry {
                 agy_mcp.set_team_access(&session_id, false, false, false);
             }
             if entry.kind == "claude-bridge" || entry.kind == "claude" {
+                // A host tool can stop the native provider without cancelling the actor step that drains it.
+                let cancel = cancel.child_token();
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "claude_bridge".to_owned(),
                 })?;
@@ -1163,6 +1165,7 @@ impl ProviderRegistry {
                 return Ok(with_request_backend(wrapped, gw_identity));
             }
             if entry.kind == "agy" {
+                let cancel = cancel.child_token();
                 request.model_id = expanded_model;
                 if request
                     .messages

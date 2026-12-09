@@ -189,6 +189,36 @@ async fn tool_loop_stops_at_eight_across_steps_and_skips_the_rest_of_the_batch()
 }
 
 #[tokio::test]
+async fn reported_blocker_stops_the_batch_and_allows_a_follow_up() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let summary = "Missing a build credential; checked the environment and local config.";
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![
+            (CallId::new("blocker"), "report_blocker".into(), json!({"summary": summary})),
+            tool_loop_call(1, 0),
+        ]),
+        FakeStepScript::text("continued"),
+    ]);
+    tools.push_results([ToolExecResult::ok_readonly("ok").with_harness_note("report_blocker", summary)]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("build")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    let expected = format!("needs_human: {summary}");
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
+    assert_eq!(outcome.tool_outputs.len(), 1);
+    assert_eq!(outcome.tool_outputs[0].output, "ok");
+    assert!(!outcome.tool_outputs[0].is_error);
+    assert_eq!(tools.executed_calls().len(), 1);
+    assert_eq!(backend.recorded_requests().len(), 1);
+
+    let next = actor.submit_turn(TurnRequest::new("here is the credential")).await.unwrap();
+    assert_eq!(next.status, RunStatus::Succeeded);
+    assert_eq!(next.assistant_text, "continued");
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn tool_loop_success_resets_the_streak() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());

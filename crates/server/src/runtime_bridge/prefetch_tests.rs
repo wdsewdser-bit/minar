@@ -499,7 +499,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tool_names, vec!["read", "grep", "glob", "session_logs", "run_code"]);
+    assert_eq!(tool_names, vec!["read", "grep", "glob", "report_blocker", "session_logs", "run_code"]);
     let results: Vec<_> = sub_reqs[1].messages.iter().flat_map(|m| &m.blocks).filter_map(|block| {
         if let harness_types::Block::ToolResult { call_id, content, is_error, .. } = block {
             Some((call_id.as_str(), content.as_str(), *is_error))
