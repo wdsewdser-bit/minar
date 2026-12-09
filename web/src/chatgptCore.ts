@@ -10,6 +10,8 @@ export interface ChatGptAccount {
   email: string | null;
   display_name: string | null;
   active: boolean;
+  cooldown_until: number | null;
+  cooldown_estimated: boolean;
   quota: { windows: { limit_id: string; window_minutes: number; used_percent: number; reset_at_ms: number | null }[] };
 }
 

@@ -3,7 +3,7 @@
 #[path = "session_tests.rs"]
 mod tests;
 use super::{
-    keyring::{AccountIndex, AccountRecord, AccountVault, OsAccountVault, CURRENT_SLOT},
+    keyring::{AccountIndex, AccountRecord, AccountVault, Cooldown, OsAccountVault, CURRENT_SLOT},
     native::{self, NativeOAuth},
     quota::QuotaSnapshot,
     *,
@@ -37,19 +37,52 @@ struct Account {
     usage_attempt: Arc<AtomicU64>,
 }
 
-#[derive(Default)]
+impl Account {
+    fn cooldown(&self, now: i64) -> Option<Cooldown> {
+        self.record.cooldown.filter(|c| c.until > now)
+    }
+    fn usage_pressure(&self, now: i64) -> Option<f64> {
+        let quota = self.quota.lock().unwrap();
+        quota.windows.iter().filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
+            .map(|w| if w.reset_at_ms.is_some_and(|at| at <= now) { 0.0 } else { w.used_percent })
+            .max_by(f64::total_cmp)
+    }
+    fn quota_reset(&self, now: i64) -> Option<i64> {
+        let quota = self.quota.lock().unwrap();
+        let windows = || quota.windows.iter().filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
+            .filter_map(|w| Some((w.used_percent, w.reset_at_ms.filter(|at| *at > now)?)));
+        windows().filter(|(used, _)| *used >= 100.0).map(|(_, at)| at).max()
+            .or_else(|| windows().max_by(|a,b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
+    }
+}
+
 struct Accounts {
     entries: Vec<Account>,
     active: Option<String>,
+    auto_rotate: bool,
+}
+impl Default for Accounts {
+    fn default() -> Self {
+        Self { entries: vec![], active: None, auto_rotate: true }
+    }
 }
 impl Accounts {
     fn active(&self) -> Option<&Account> {
         self.entries.iter().find(|a| Some(&a.record.key) == self.active.as_ref())
     }
+    fn all_cooling(&self, now: i64) -> ProviderError {
+        let recovery = self.entries.iter().filter_map(|a| a.cooldown(now)).min_by_key(|c| c.until).expect("all accounts cooling");
+        let at = chrono::DateTime::from_timestamp_millis(recovery.until).map(|t| t.to_rfc3339()).unwrap_or_else(|| recovery.until.to_string());
+        ProviderError::RateLimited {
+            message: format!("All ChatGPT accounts are cooling down; earliest recovery {at}{}", if recovery.estimated { " (local estimate)" } else { "" }),
+            retry_after_ms: Some((recovery.until - now) as u64),
+        }
+    }
     fn index(&self) -> AccountIndex {
         AccountIndex {
             accounts: self.entries.iter().map(|a| a.record.clone()).collect(),
             active: self.active.clone(),
+            auto_rotate: self.auto_rotate,
         }
     }
 }
@@ -69,6 +102,8 @@ pub struct ChatGptSession {
     #[cfg(feature = "test-support")]
     test_quota: Arc<Mutex<QuotaSnapshot>>,
     oauth: Arc<NativeOAuth>,
+    #[cfg(test)]
+    transport: Option<Arc<dyn crate::HttpTransport>>,
 }
 impl Default for ChatGptSession {
     fn default() -> Self {
@@ -87,6 +122,8 @@ impl Default for ChatGptSession {
             #[cfg(feature = "test-support")]
             test_quota: Default::default(),
             oauth: Arc::new(NativeOAuth::default()),
+            #[cfg(test)]
+            transport: None,
         }
     }
 }
@@ -119,7 +156,7 @@ impl ChatGptSession {
 
     fn record(t: &TokenSet, slot: String, added_at_ms: Option<i64>) -> AccountRecord {
         AccountRecord {
-            key: Self::key(t), slot, added_at_ms,
+            key: Self::key(t), slot, added_at_ms, cooldown: None,
             email: t.email.clone(), display_name: t.display_name.clone(),
         }
     }
@@ -129,6 +166,7 @@ impl ChatGptSession {
         if self.loaded.load(Ordering::Acquire) { return Ok(()); }
         let mut accounts = Accounts::default();
         if let Some(index) = self.storage.load_index()? {
+            accounts.auto_rotate = index.auto_rotate;
             for record in index.accounts {
                 if let Some(mut tokens) = self.storage.slot(&record.slot)?.load()? {
                     native::recover_identity(&mut tokens);
@@ -250,12 +288,17 @@ impl ChatGptSession {
         self.load()?;
         self.request_usage();
         let accounts = self.accounts.lock().unwrap();
-        let list: Vec<_> = accounts.entries.iter().map(|a| json!({
+        let now = quota_now_ms();
+        let list: Vec<_> = accounts.entries.iter().map(|a| {
+            let cooldown = a.cooldown(now);
+            json!({
             "key": a.record.key, "email": a.record.email, "display_name": a.record.display_name,
             "added_at_ms": a.record.added_at_ms, "active": Some(&a.record.key) == accounts.active.as_ref(),
             "quota": *a.quota.lock().unwrap(),
-        })).collect();
-        Ok(json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list}))
+            "cooldown_until": cooldown.map(|c| c.until),
+            "cooldown_estimated": cooldown.is_some_and(|c| c.estimated),
+        })}).collect();
+        Ok(json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list, "auto_rotate": accounts.auto_rotate}))
     }
     pub async fn discover(&self) -> Result<Vec<String>, AuthError> {
         // Serialize with logout/account switches, but token refresh remains single-flight in AuthManager.
@@ -391,14 +434,89 @@ impl ChatGptSession {
         let _op = self.operation.lock().await;
         self.load()?;
         let mut accounts = self.accounts.lock().unwrap();
-        if !accounts.entries.iter().any(|a| a.record.key == key) { return Err(AuthError::AccountNotFound); }
-        if accounts.active.as_deref() == Some(key) { return Ok(()); }
+        let position = accounts.entries.iter().position(|a| a.record.key == key).ok_or(AuthError::AccountNotFound)?;
+        let changed = accounts.active.as_deref() != Some(key);
+        if !changed && accounts.entries[position].record.cooldown.is_none() { return Ok(()); }
         let mut index = accounts.index();
         index.active = Some(key.to_owned());
+        index.accounts[position].cooldown = None;
         self.storage.store_index(&index)?;
         accounts.active = index.active;
-        self.clear_models();
+        accounts.entries[position].record.cooldown = None;
+        if changed { self.clear_models(); }
         Ok(())
+    }
+
+    pub async fn set_auto_rotate(&self, enabled: bool) -> Result<(), AuthError> {
+        let _op = self.operation.lock().await;
+        self.load()?;
+        let mut accounts = self.accounts.lock().unwrap();
+        let mut index = accounts.index();
+        index.auto_rotate = enabled;
+        self.storage.store_index(&index)?;
+        accounts.auto_rotate = enabled;
+        Ok(())
+    }
+
+    // Called only at the start of a turn that already needs a fresh cache.
+    pub async fn rotate_at_cache_boundary(&self) -> Result<(), AuthError> {
+        let _op = self.operation.lock().await;
+        self.load()?;
+        let mut accounts = self.accounts.lock().unwrap();
+        if !accounts.auto_rotate { return Ok(()); }
+        let now = quota_now_ms();
+        let Some(active) = accounts.active() else { return Ok(()); };
+        let Some(used) = active.usage_pressure(now).filter(|used| *used >= 90.0) else { return Ok(()); };
+        let next = accounts.entries.iter().filter(|a| a.cooldown(now).is_none())
+            .filter_map(|a| Some((a.usage_pressure(now)?, &a.record.key)))
+            .filter(|(candidate, _)| *candidate < used)
+            .min_by(|a,b| a.0.total_cmp(&b.0));
+        if let Some((_, key)) = next {
+            let mut index = accounts.index();
+            index.active = Some(key.clone());
+            self.storage.store_index(&index)?;
+            accounts.active = index.active;
+        }
+        Ok(())
+    }
+
+    async fn select_available(&self, next: &Account) -> Result<(), AuthError> {
+        let _op = self.operation.lock().await;
+        let mut accounts = self.accounts.lock().unwrap();
+        if !accounts.auto_rotate || accounts.active.as_ref() == Some(&next.record.key) { return Ok(()); }
+        if !accounts.entries.iter().any(|a| Arc::ptr_eq(&a.auth, &next.auth) && a.cooldown(quota_now_ms()).is_none()) { return Err(AuthError::AccountNotFound); }
+        let mut index = accounts.index();
+        index.active = Some(next.record.key.clone());
+        self.storage.store_index(&index)?;
+        accounts.active = index.active;
+        Ok(())
+    }
+
+    async fn on_exhausted(&self, failed: &Account, error: &ProviderError, retry: bool) -> Result<Option<Account>, ProviderError> {
+        let ProviderError::RateLimited { message, retry_after_ms } = error else { return Ok(None); };
+        if !message.split_once('{').and_then(|(_, json)| serde_json::from_str::<Value>(&format!("{{{json}")).ok())
+            .is_some_and(|value| value["quota_exhausted"] == true) { return Ok(None); }
+        let _op = self.operation.lock().await;
+        let mut accounts = self.accounts.lock().unwrap();
+        if !accounts.auto_rotate { return Ok(None); }
+        let Some(position) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &failed.auth)) else { return Ok(None); };
+        let now = quota_now_ms();
+        let reset = crate::quota_reset_from_message(message, now)
+            .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
+            .or_else(|| failed.quota_reset(now));
+        let cooldown = Cooldown { until: reset.unwrap_or(now + 300_000), estimated: reset.is_none() };
+        let mut index = accounts.index();
+        index.accounts[position].cooldown = Some(cooldown);
+        let next = (1..accounts.entries.len()).map(|offset| (position + offset) % accounts.entries.len())
+            .map(|i| &accounts.entries[i]).find(|a| a.cooldown(now).is_none()).cloned();
+        if accounts.active.as_deref() == Some(failed.record.key.as_str()) {
+            if let Some(a) = &next { index.active = Some(a.record.key.clone()); }
+        }
+        self.storage.store_index(&index).map_err(provider_error)?;
+        accounts.entries[position].record.cooldown = Some(cooldown);
+        accounts.active = index.active;
+        if next.is_none() { return Err(accounts.all_cooling(now)); }
+        Ok(next.filter(|_| retry))
     }
 
     pub async fn delete_account(&self, key: &str) -> Result<(), AuthError> {
@@ -549,7 +667,10 @@ impl ChatGptSession {
         &self,
         resolver: Option<Arc<dyn ImageResolver>>,
     ) -> Result<ChatGptProvider, AuthError> {
-        let account = self.active()?;
+        self.adapter_for(&self.active()?, resolver)
+    }
+
+    fn adapter_for(&self, account: &Account, resolver: Option<Arc<dyn ImageResolver>>) -> Result<ChatGptProvider, AuthError> {
         let quota = account.quota.clone();
         let transport = crate::ReqwestTransport::with_client(
             reqwest::Client::builder()
@@ -561,13 +682,16 @@ impl ChatGptSession {
         .with_header_observer(Arc::new(move |headers| {
             quota.lock().unwrap().observe(headers, quota_now_ms());
         }));
+        let transport: Arc<dyn crate::HttpTransport> = Arc::new(transport);
+        #[cfg(test)]
+        let transport = self.transport.clone().unwrap_or(transport);
         let mut provider = ChatGptProvider::with_transport(
             ChatGptConfig {
                 enabled: true,
                 responses_url: native::RESPONSES_URL.into(),
             },
-            account.auth,
-            Arc::new(transport),
+            account.auth.clone(),
+            transport,
         )?;
         if let Some(resolver) = resolver {
             provider = provider.with_image_resolver(resolver);
@@ -575,7 +699,7 @@ impl ChatGptSession {
         Ok(provider)
     }
 }
-type PreparedAdapters = std::collections::VecDeque<(String, Arc<ChatGptProvider>)>;
+type PreparedAdapters = std::collections::VecDeque<(String, Account, Arc<ChatGptProvider>)>;
 
 struct SessionProvider {
     session: Arc<ChatGptSession>,
@@ -645,11 +769,8 @@ impl RequestProvider for SessionProvider {
                 });
             }
         }
-        let provider = Arc::new(
-            self.session
-                .adapter(self.resolver.clone())
-                .map_err(provider_error)?,
-        );
+        let account = self.session.active().map_err(provider_error)?;
+        let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone()).map_err(provider_error)?);
         let wire = match table.as_ref() {
             Some(table) => provider.prepare_with_capability_table(r, table)?,
             None => provider.prepare(r)?,
@@ -659,7 +780,7 @@ impl RequestProvider for SessionProvider {
         if prepared.len() >= 128 {
             prepared.pop_front();
         }
-        prepared.push_back((key, provider));
+        prepared.push_back((key, account, provider));
         Ok(wire)
     }
     fn start(
@@ -668,13 +789,42 @@ impl RequestProvider for SessionProvider {
         c: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let key = format!("{}:{}", r.request_key, r.wire_hash);
-        let prepared = self.prepared.lock().unwrap();
-        // A cache keeper replays this exact wire snapshot, using the original account manager.
-        // Keep the bounded entry; logout still revokes that manager, never rebind to a new account.
-        let provider = prepared.iter().find(|(k,_)| k==&key).map(|(_,p)|Arc::clone(p));
+        let prepared = self.prepared.lock().unwrap().iter().rev().find(|(k,_,_)| k==&key).cloned();
+        let session = self.session.clone();
+        let resolver = self.resolver.clone();
+        let bindings = self.prepared.clone();
         Box::pin(async move {
-            let provider = provider.ok_or_else(|| provider_error(AuthError::LoginRequired))?;
-            provider.start(r, c).await
+            let (key, mut account, mut provider) = prepared.ok_or_else(|| provider_error(AuthError::LoginRequired))?;
+            // Keepalive lowers the output cap on the exact wire; never move that probe to another account.
+            if r.payload.get("max_output_tokens").is_some() { return provider.start(r, c).await; }
+            let replacement = {
+                let accounts = session.accounts.lock().unwrap();
+                let now = quota_now_ms();
+                if accounts.auto_rotate && accounts.entries.iter().any(|a| Arc::ptr_eq(&a.auth, &account.auth) && a.cooldown(now).is_some()) {
+                    Some(accounts.entries.iter().find(|a| a.cooldown(now).is_none()).cloned().ok_or_else(|| accounts.all_cooling(now))?)
+                } else { None }
+            };
+            if let Some(next) = replacement {
+                session.select_available(&next).await.map_err(provider_error)?;
+                provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
+                account = next;
+            }
+            let result = match provider.start(r.clone(), c.clone()).await {
+                Err(error) => {
+                    let Some(next) = session.on_exhausted(&account, &error, true).await? else { return Err(error); };
+                    provider = Arc::new(session.adapter_for(&next, resolver).map_err(provider_error)?);
+                    account = next;
+                    match provider.start(r, c).await {
+                        Err(error) => { session.on_exhausted(&account, &error, false).await?; return Err(error); }
+                        ok => ok,
+                    }
+                }
+                ok => ok,
+            };
+            if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_)| k == &key) {
+                *binding = (key, account, provider);
+            }
+            result
         })
     }
 }

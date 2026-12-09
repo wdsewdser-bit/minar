@@ -225,13 +225,15 @@ fn redacted_status_body(status: &crate::HttpStatusFailure) -> String {
         return "overloaded_error".into();
     }
     if err["type"] == "insufficient_quota" || err["code"] == "insufficient_quota" {
-        return "insufficient_quota".into();
+        return serde_json::json!({"type":"subscription_reset", "quota_exhausted":true, "resets_at":err["resets_at"].as_i64(), "resets_in_seconds":err["resets_in_seconds"].as_i64()}).to_string();
     }
-    let resets_at = err["resets_at"].as_i64().filter(|n| *n > 0);
+    let exhausted = ["usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached"]
+        .iter().any(|kind| err["type"] == *kind || err["code"] == *kind || parsed["type"] == *kind || parsed["code"] == *kind);
+    let resets_at = err.get("resets_at").or_else(|| parsed.get("resets_at")).filter(|v| v.is_number() || v.as_str().is_some_and(|s| crate::parse_quota_reset_time(s).is_some()));
     let resets_in = err["resets_in_seconds"].as_i64().filter(|n| *n > 0);
-    if resets_at.is_some() || resets_in.is_some() || status.retry_after_ms.is_some() {
+    if exhausted || resets_at.is_some() || resets_in.is_some() || status.retry_after_ms.is_some() {
         // Only allow-list timing metadata. The durable worker, not HTTP retry, waits out the reset.
-        return serde_json::json!({"type":"subscription_reset", "resets_at":resets_at, "resets_in_seconds":resets_in}).to_string();
+        return serde_json::json!({"type":"subscription_reset", "quota_exhausted":exhausted, "resets_at":resets_at, "resets_in_seconds":resets_in}).to_string();
     }
     REDACTED.into()
 }

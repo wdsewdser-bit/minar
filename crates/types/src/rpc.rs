@@ -214,6 +214,7 @@ rpc_methods! {
     ChatGptLogout => "chatgpt.logout",
     ChatGptAdd => "chatgpt.add",
     ChatGptSwitch => "chatgpt.switch",
+    ChatGptSetAutoRotate => "chatgpt.set_auto_rotate",
     ChatGptDelete => "chatgpt.delete",
     DecisionGet => "decision.get",
     DecisionSet => "decision.set",

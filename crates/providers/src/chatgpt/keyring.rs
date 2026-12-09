@@ -146,12 +146,24 @@ pub(super) struct AccountRecord {
     pub email: Option<String>,
     pub display_name: Option<String>,
     pub added_at_ms: Option<i64>,
+    #[serde(default)]
+    pub cooldown: Option<Cooldown>,
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct Cooldown {
+    pub until: i64,
+    pub estimated: bool,
+}
+
+pub(super) fn rotation_default() -> bool { true }
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct AccountIndex {
     pub accounts: Vec<AccountRecord>,
     pub active: Option<String>,
+    #[serde(default = "rotation_default")]
+    pub auto_rotate: bool,
 }
 
 pub(super) trait AccountVault: Send + Sync {

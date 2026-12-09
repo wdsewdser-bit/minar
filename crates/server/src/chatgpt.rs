@@ -58,6 +58,13 @@ impl RuntimeService {
         let session = &self.registry.chatgpt;
         let result = match method {
             "chatgpt.status" => session.status().await,
+            "chatgpt.set_auto_rotate" => {
+                let enabled = params["enabled"].as_bool().ok_or_else(Error::invalid)?;
+                match session.set_auto_rotate(enabled).await {
+                    Ok(()) => session.status().await,
+                    Err(error) => Err(error),
+                }
+            },
             "chatgpt.login" | "chatgpt.add" => match params["method"].as_str().unwrap_or("browser") {
                 "browser" => session.browser_begin(method == "chatgpt.add").await,
                 "device" => session.device_begin(method == "chatgpt.add").await,

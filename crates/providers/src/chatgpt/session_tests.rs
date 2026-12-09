@@ -1,4 +1,117 @@
 use super::*;
+
+#[cfg(feature = "chatgpt-experimental")]
+mod rotation {
+    use super::*;
+    use crate::{HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTransport, HttpTransportError};
+
+    #[derive(Default)]
+    struct Upstream {
+        sent: Mutex<Vec<String>>,
+        fail: Vec<&'static str>,
+    }
+    struct Empty;
+    impl futures_core::Stream for Empty {
+        type Item = Result<bytes::Bytes, ProviderError>;
+        fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(None)
+        }
+    }
+    impl HttpTransport for Upstream {
+        fn post_sse(&self, req: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+            let id = req.headers.iter().find(|(k,_)| k == "chatgpt-account-id").unwrap().1.clone();
+            self.sent.lock().unwrap().push(id.clone());
+            let exhausted = self.fail.contains(&id.as_str());
+            Box::pin(async move {
+                if exhausted {
+                    Err(HttpTransportError::Status(HttpStatusFailure {
+                        status: 429, retry_after_ms: None,
+                        body: r#"{"error":{"type":"usage_limit_reached"}}"#.into(),
+                    }))
+                } else {
+                    Ok(HttpSseResponse { status: 200, stream: Box::pin(Empty) })
+                }
+            })
+        }
+    }
+
+    async fn fixture(fail: Vec<&'static str>) -> (Arc<ChatGptSession>, Arc<Upstream>) {
+        let http = Arc::new(Upstream { sent: Default::default(), fail });
+        let session = Arc::new(ChatGptSession { storage: Arc::new(MemoryVault::default()), transport: Some(http.clone()), ..Default::default() });
+        session.install(tokens("alice"), true).await.unwrap();
+        session.install(tokens("bob"), true).await.unwrap();
+        (session, http)
+    }
+
+    async fn start(s: &Arc<ChatGptSession>) -> Result<ModelStream, ProviderError> {
+        use harness_types::*;
+        let p = s.provider(None);
+        let wire = p.prepare(PreparedRequest {
+            session_id: "s".into(), run_id: "r".into(), step_id: "p".into(), provider_id: "chatgpt".into(),
+            model_id: "synthetic".into(), tier: Tier::Low, thinking: ThinkingLevel::Low,
+            quota_bucket_id: native::QUOTA_BUCKET.into(), system_layers: vec![], messages: vec![],
+            tools_schema: json!([]), max_output_tokens: 16,
+        })?;
+        p.start(wire, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn rotates_and_retries_once_on_quota_exhaustion() {
+        let (s, http) = fixture(vec!["alice"]).await;
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        let index = s.storage.load_index().unwrap().unwrap();
+        assert_eq!(index.active, Some(ChatGptSession::key(&tokens("bob"))));
+        assert!(index.accounts[0].cooldown.unwrap().estimated);
+    }
+
+    #[tokio::test]
+    async fn all_cooling_reports_earliest_and_does_not_send_again() {
+        let (s, http) = fixture(vec!["alice", "bob"]).await;
+        for _ in 0..2 {
+            let Err(ProviderError::RateLimited { message, retry_after_ms: Some(delay) }) = start(&s).await else { panic!("expected cooldown error"); };
+            assert!(message.contains("earliest recovery") && message.contains("local estimate"));
+            assert!((1..=300_000).contains(&delay));
+        }
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        let bob = ChatGptSession::key(&tokens("bob"));
+        s.switch_account(&bob).await.unwrap();
+        let index = s.storage.load_index().unwrap().unwrap();
+        assert!(index.accounts[0].cooldown.is_some());
+        assert!(index.accounts[1].cooldown.is_none());
+    }
+
+    fn observe(s: &ChatGptSession) {
+        for (account, used) in s.accounts.lock().unwrap().entries.iter().zip([90, 20]) {
+            account.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":used,"limit_window_seconds":18000}}}), quota_now_ms());
+        }
+    }
+
+    #[tokio::test]
+    async fn ninety_percent_switches_only_at_cache_boundary() {
+        let (s, http) = fixture(vec![]).await;
+        observe(&s);
+        assert!(start(&s).await.is_ok());
+        s.rotate_at_cache_boundary().await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+    }
+
+    #[tokio::test]
+    async fn disabled_rotation_leaves_active_and_cooldown_unchanged() {
+        let (s, http) = fixture(vec!["alice"]).await;
+        s.set_auto_rotate(false).await.unwrap();
+        observe(&s);
+        s.rotate_at_cache_boundary().await.unwrap();
+        assert!(matches!(start(&s).await, Err(ProviderError::RateLimited { .. })));
+        assert_eq!(*http.sent.lock().unwrap(), ["alice"]);
+        let index = s.storage.load_index().unwrap().unwrap();
+        assert!(!index.auto_rotate);
+        assert_eq!(index.active, Some(ChatGptSession::key(&tokens("alice"))));
+        assert!(index.accounts.iter().all(|a| a.cooldown.is_none()));
+    }
+}
+
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn keepalive_replays_original_account_wire_after_real_request() {
@@ -66,7 +179,7 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     let p = SessionProvider {
         session: session.clone(),
         resolver: None,
-        prepared: Arc::new(Mutex::new(std::collections::VecDeque::from([(key, adapter)]))),
+        prepared: Arc::new(Mutex::new(std::collections::VecDeque::from([(key, session.active().unwrap(), adapter)]))),
     };
     for n in 0..2 {
         let mut request = wire.clone();
@@ -131,10 +244,10 @@ impl AccountVault for MemoryVault {
         Ok(self.slots.lock().unwrap().entry(name.into()).or_default().clone())
     }
     fn load_index(&self) -> Result<Option<AccountIndex>, AuthError> {
-        Ok(self.index.lock().unwrap().as_ref().map(|i| AccountIndex { accounts: i.accounts.clone(), active: i.active.clone() }))
+        Ok(self.index.lock().unwrap().clone())
     }
     fn store_index(&self, index: &AccountIndex) -> Result<(), AuthError> {
-        *self.index.lock().unwrap() = Some(AccountIndex { accounts: index.accounts.clone(), active: index.active.clone() });
+        *self.index.lock().unwrap() = Some(index.clone());
         Ok(())
     }
 }

@@ -3,6 +3,7 @@ import { chatGptAuthorizationUrl, chatGptWindowLabel, type ChatGptAccount } from
 export type ChatGptAction = (method: string, params?: Record<string, unknown>, refreshOnComplete?: boolean) => Promise<Record<string, unknown>>;
 export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean }) {
   const [busy, setBusy] = createSignal(false);
+  const [autoRotate, setAutoRotate] = createSignal(true);
   const [accounts, setAccounts] = createSignal<ChatGptAccount[]>([]);
   const [message, setMessage] = createSignal("");
   const [url, setUrl] = createSignal("");
@@ -15,6 +16,7 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     const value = await props.action("chatgpt.status", undefined, !!url());
     if (disposed) return;
     setAccounts(Array.isArray(value.accounts) ? value.accounts : []);
+    setAutoRotate(value.auto_rotate !== false);
     const state = String(value.login_state ?? "idle");
     setMessage(state === "complete" ? "ChatGPT 已登录；模型从订阅端点获取。" : state.startsWith("pending_") ? "等待浏览器授权…" : state === "idle" ? (value.logged_in ? "ChatGPT 已登录" : "尚未登录") : state);
     if (state.startsWith("pending_")) timer = setTimeout(() => void status().catch(fail), 2000);
@@ -42,19 +44,29 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     } catch (error) { fail(error); }
     finally { if (!disposed) setBusy(false); }
   };
+  const changeRotation = async (enabled: boolean) => {
+    setBusy(true); stop();
+    try {
+      await props.action("chatgpt.set_auto_rotate", { enabled });
+      await status();
+    } catch (error) { fail(error); }
+    finally { if (!disposed) setBusy(false); }
+  };
   return <section class="settings-group" aria-label="ChatGPT 订阅登录">
     <h3 class="group-h">ChatGPT Plus / Pro</h3>
     <p class="muted">直接使用本人的订阅，不经过 CLI 或 CPA。非公开接口可能失效；届时请手动改用 CPA 或 API key。</p>
     <p role="status">{message()}</p>
     <Show when={props.canManage} fallback={<p>需要 manage 权限才能登录或管理账户。</p>}>
+      <label class="row"><span>自动轮换</span><input type="checkbox" checked={autoRotate()} disabled={busy()} onChange={event => { const enabled = event.currentTarget.checked; event.currentTarget.checked = autoRotate(); void changeRotation(enabled); }} /></label>
       <For each={accounts()}>{(account, i) => <div class="row">
         <div class="row-l">
           <div>{account.display_name || account.email || `账号 ${i() + 1}`}{account.active ? " · 当前账号" : ""}</div>
           <Show when={account.display_name && account.email}><div class="row-d">{account.email}</div></Show>
+          <Show when={account.cooldown_until}>{until => <div class="row-d">冷却至 {new Date(until()).toLocaleString()}{account.cooldown_estimated ? "（本地估计）" : ""}</div>}</Show>
           <div class="row-d">{chatGptWindowLabel(account, 300)} · {chatGptWindowLabel(account, 10080)}</div>
         </div>
         <div class="settings-actions">
-          <button type="button" class="btn-secondary btn-sm" disabled={busy() || account.active} onClick={() => void run("switch", account.key)}>切换</button>
+          <button type="button" class="btn-secondary btn-sm" disabled={busy() || (account.active && !account.cooldown_until)} onClick={() => void run("switch", account.key)}>切换</button>
           <button type="button" class="btn-ghost btn-sm" disabled={busy()} onClick={() => {
             if (window.confirm(`删除 ${account.email || account.display_name || `账号 ${i() + 1}`}？`)) void run("delete", account.key);
           }}>删除</button>
