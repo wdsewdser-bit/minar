@@ -381,6 +381,10 @@ impl SessionToolRunner {
     fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
         cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
+        if matches!(name.as_str(), "subagent" | "team") && !self.features.lock().expect("features").enable_subagents {
+            let message = format!("Tool '{name}' is disabled for this session (enable_subagents=false)");
+            return Box::pin(async move { jobs::failure(&message) });
+        }
         if name == "deploy_hot" {
             let deploy = self.hot_native_deployer();
             let sid = self.session_id.clone();

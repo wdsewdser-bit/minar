@@ -259,6 +259,10 @@ impl RuntimeService {
             session_id,
             features_arc.lock().expect("features").enable_browser,
         );
+        self.registry.agy_mcp().set_subagents_enabled(
+            session_id,
+            features_arc.lock().expect("features").enable_subagents,
+        );
         let selected = TierRouter::new(cfg.router_config.clone())
             .map_err(|_| Error::internal())?
             .baseline()
