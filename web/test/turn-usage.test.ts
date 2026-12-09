@@ -8,12 +8,14 @@ import { createInitialState, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { latestChatGptFast } from "../src/usageCore.ts";
 
-test("Fast reflects the latest observed Codex tier, not the requested tier", () => {
-  const priority = { type: "usage.recorded", data: { provider_id: "chatgpt", service_tier: "priority" } };
-  const defaultTier = { type: "usage.recorded", data: { provider_id: "chatgpt", requested_service_tier: "priority", service_tier: "default" } };
-  assert.equal(latestChatGptFast([priority]), true);
-  assert.equal(latestChatGptFast([priority, defaultTier]), false);
-  assert.equal(latestChatGptFast([{ ...priority, data: { ...priority.data, provider_id: "other" } }]), false);
+test("Fast reflects the latest Codex request tier, regardless of the response tier", () => {
+  const requestedFast = { type: "usage.recorded", data: { provider_id: "chatgpt", requested_service_tier: "priority", service_tier: "default" } };
+  const responseOnly = { type: "usage.recorded", data: { provider_id: "chatgpt", service_tier: "priority" } };
+  const otherProvider = { ...requestedFast, data: { ...requestedFast.data, provider_id: "other" } };
+  assert.equal(latestChatGptFast([requestedFast]), true);
+  assert.equal(latestChatGptFast([requestedFast, responseOnly]), false);
+  assert.equal(latestChatGptFast([otherProvider]), false);
+  assert.equal(latestChatGptFast([requestedFast, otherProvider]), true);
 });
 
 const vite = await createServer({

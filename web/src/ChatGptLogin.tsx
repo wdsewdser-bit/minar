@@ -61,7 +61,7 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     <Show when={props.canManage} fallback={<p>需要 manage 权限才能登录或管理账户。</p>}>
       <label class="row"><span>自动轮换</span><input type="checkbox" checked={autoRotate()} disabled={busy()} onChange={event => { const enabled = event.currentTarget.checked; event.currentTarget.checked = autoRotate(); void changeSetting("chatgpt.set_auto_rotate", { enabled }); }} /></label>
       <label class="row">
-        <div class="row-l"><div>Fast</div><div class="row-d">Team 空间本月使用 Fast 不额外消耗额度；Plus 个人空间会额外消耗。</div></div>
+        <div class="row-l"><div>Fast</div><div class="row-d">Fast 约 1.5 倍速，约 2 倍消耗；Team 空间本月使用 Fast 不额外消耗额度，Plus 个人空间会额外消耗。</div></div>
         <select value={fastMode()} disabled={busy()} onChange={event => { const mode = event.currentTarget.value; event.currentTarget.value = fastMode(); void changeSetting("chatgpt.set_fast_mode", { mode }); }}>
           <option value="off">关</option><option value="team_only">仅 Team 号</option><option value="all">所有号</option>
         </select>

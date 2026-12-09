@@ -3,8 +3,8 @@ export function latestChatGptFast(events: readonly { type: string; data: unknown
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
     if (event.type !== "usage.recorded") continue;
-    const usage = event.data as { provider_id?: unknown; service_tier?: unknown } | null;
-    if (usage?.provider_id === "chatgpt") return usage.service_tier === "priority";
+    const usage = event.data as { provider_id?: unknown; requested_service_tier?: unknown } | null;
+    if (usage?.provider_id === "chatgpt") return usage.requested_service_tier === "priority";
   }
   return false;
 }
