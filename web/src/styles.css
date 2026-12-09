@@ -984,6 +984,8 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .row-l { flex: 1; min-width: 0; }
 .row-l > div:first-child { font-weight: 500; }
 .row-d { display: block; color: var(--sub); font-size: var(--fs-sm); margin-top: 2px; line-height: 1.5; }
+.chatgpt-quota-windows { display: flex; flex-wrap: wrap; column-gap: .75em; }
+.chatgpt-quota-windows > span { white-space: nowrap; }
 .row > select, .row > input { min-width: 0; width: min(41%, 260px); }
 .row > input.num { width: 110px; }
 .settings-window { flex: 0 1 150px; min-width: 0; text-align: right; }
