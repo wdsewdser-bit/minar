@@ -159,6 +159,65 @@ async fn accepted_input_id_is_preserved_and_legacy_requests_still_work() {
     actor.shutdown().await.unwrap();
 }
 
+fn tool_loop_failure(output: &str) -> ToolExecResult {
+    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(output) }
+}
+
+fn tool_loop_call(id: usize, input: usize) -> (CallId, String, serde_json::Value) {
+    (CallId(format!("loop-{id}")), "run_code".to_owned(), json!({"input": input}))
+}
+
+#[tokio::test]
+async fn tool_loop_stops_at_eight_across_steps_and_skips_the_rest_of_the_batch() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts((1..=7).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, 0)])));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![tool_loop_call(8, 0), tool_loop_call(9, 1)]),
+        FakeStepScript::text("model must not be called again"),
+    ]);
+    tools.push_results((1..=8).map(|n| tool_loop_failure(&format!("bad input {n}"))));
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("try the tool")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert!(outcome.events.iter().any(|event| matches!(event, PersistentEvent::RunFinished { reason, .. }
+        if reason == "tool loop: same call failed 8 times: bad input 8")));
+    assert_eq!(backend.recorded_requests().len(), 8);
+    assert_eq!(tools.executed_calls().len(), 8);
+    assert_eq!(outcome.tool_outputs.len(), 8);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_loop_success_resets_the_streak() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts((1..=15).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, 0)])));
+    backend.push_scripts([FakeStepScript::text("done")]);
+    tools.push_results((1..=15).map(|n| if n == 8 { ToolExecResult::ok_readonly("same output text") }
+        else { tool_loop_failure("same output text") }));
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend, tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("try the tool again")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert_eq!(tools.executed_calls().len(), 15);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_loop_repeated_error_stops_even_when_inputs_change() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts((1..=9).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, n)])));
+    tools.push_results((1..=8).map(|_| tool_loop_failure("service unavailable")));
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools);
+    let outcome = actor.submit_turn(TurnRequest::new("vary the input")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert!(outcome.events.iter().any(|event| matches!(event, PersistentEvent::RunFinished { reason, .. }
+        if reason == "tool loop: same error repeated 8 times: service unavailable")));
+    assert_eq!(backend.recorded_requests().len(), 8);
+    actor.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn turn_override_fable_medium_reverts_on_success() {
     let backend = Arc::new(FakeBackend::default());

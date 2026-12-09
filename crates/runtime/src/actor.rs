@@ -1579,6 +1579,52 @@ struct CollectedToolCall {
     input: Value,
 }
 
+const TOOL_LOOP_FAILURE_LIMIT: usize = 8;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ToolFailureStreak {
+    name: String,
+    input: Value,
+    output: String,
+    same_call: usize,
+    same_error: usize,
+}
+
+impl ToolFailureStreak {
+    fn observe(streak: &mut Option<Self>, call: &CollectedToolCall, result: &ToolExecResult) -> Option<String> {
+        if !result.is_error {
+            *streak = None;
+            return None;
+        }
+        let mut same_call = 1;
+        let mut same_error = 1;
+        if let Some(previous) = streak {
+            if previous.name == call.name && previous.input == call.input {
+                same_call += previous.same_call;
+            }
+            if previous.output == result.output && !result.output.trim().is_empty() {
+                same_error += previous.same_error;
+            }
+        }
+        if same_call >= TOOL_LOOP_FAILURE_LIMIT || same_error >= TOOL_LOOP_FAILURE_LIMIT {
+            let cause = if same_call >= TOOL_LOOP_FAILURE_LIMIT { "same call failed" } else { "same error repeated" };
+            let summary: String = result.output.lines().map(str::trim)
+                .find(|line| !line.is_empty()).unwrap_or("(empty tool error)")
+                .chars().take(200).collect();
+            return Some(format!("tool loop: {cause} {TOOL_LOOP_FAILURE_LIMIT} times: {summary}"));
+        }
+        *streak = Some(Self { name: call.name.clone(), input: call.input.clone(), output: result.output.clone(), same_call, same_error });
+        None
+    }
+}
+
+struct ToolBatch {
+    executed: Vec<(CollectedToolCall, ToolExecResult)>,
+    skipped: Vec<CallId>,
+    streak: Option<ToolFailureStreak>,
+    loop_error: Option<String>,
+}
+
 struct CacheRequestObservation {
     at: tokio::time::Instant,
     read: u64,
@@ -1590,7 +1636,7 @@ enum InFlightPhase {
     BeforeNextStep(CancellationToken),
     DecidingEarlyStop(JoinHandle<(EarlyStopContext, EarlyStopDecision)>),
     RunningStep(JoinHandle<Result<StepModelOutput, ProviderError>>),
-    RunningTools(JoinHandle<Vec<(CollectedToolCall, ToolExecResult)>>),
+    RunningTools(JoinHandle<ToolBatch>),
 }
 
 const DEFERRED_JOB_BATCH_BYTES: usize = 8 * 1024;
@@ -1701,6 +1747,7 @@ active_turn! {
     warnings: Vec<EphemeralNotification>,
     rejections: Vec<RejectionError>,
     tool_outputs: Vec<ToolOutputRecord>,
+    tool_failure_streak: Option<ToolFailureStreak>,
     events: Vec<PersistentEvent>,
     slump_borrowed: bool,
     slump_fallback_used: bool,
@@ -2755,6 +2802,7 @@ where
             warnings: initial_warnings,
             rejections: Vec::new(),
             tool_outputs: Vec::new(),
+            tool_failure_streak: None,
             events: initial_events,
             slump_borrowed,
             slump_fallback_used: false,
@@ -3291,7 +3339,8 @@ where
             InFlightDone::ToolsPanicked(msg) => {
                 self.finish_turn(turn, RunStatus::Failed, Some(msg));
             }
-            InFlightDone::Tools(executed) => {
+            InFlightDone::Tools(ToolBatch { executed, skipped, streak, loop_error }) => {
+                turn.tool_failure_streak = streak;
                 if turn.cancel.is_cancelled() {
                     self.finish_turn(turn, RunStatus::Cancelled, None);
                     return;
@@ -3372,6 +3421,14 @@ where
                     });
                 }
 
+                // Pair unexecuted calls with results in history, without recording tool executions.
+                tool_result_blocks.extend(skipped.into_iter().map(|call_id| Block::ToolResult {
+                    call_id,
+                    content: "NOT_STARTED: tool loop stopped this turn".to_owned(),
+                    is_error: true,
+                    images: Vec::new(),
+                    artifact_ref: None,
+                }));
                 self.record_tool_hot_files(step_hot_files);
                 let tool_msg =
                     self.make_message(Role::Tool, tool_result_blocks, Provenance::CoreSynthetic);
@@ -3389,6 +3446,10 @@ where
                     turn.closed_for_steer = true;
                     turn.cancel.cancel();
                     self.finish_turn(turn, RunStatus::Cancelled, None);
+                    return;
+                }
+                if let Some(reason) = loop_error {
+                    self.finish_turn(turn, RunStatus::Failed, Some(reason));
                     return;
                 }
                 if self.queued_input_needs_its_own_run(&turn) {
@@ -3881,9 +3942,11 @@ where
         let is_delegation = self.in_turn_rollover_limit.is_some();
         let run_id = turn.run_id.clone();
         let control = turn.input_control.clone();
+        let mut streak = turn.tool_failure_streak.take();
         let handle = tokio::spawn(async move {
             let mut executed = Vec::with_capacity(calls.len());
-            for tc in calls {
+            let mut calls = calls.into_iter();
+            while let Some(tc) = calls.next() {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -3893,6 +3956,8 @@ where
                     continue;
                 }
                 if tc.name == "effort" && !is_delegation {
+                    // A routing command is applied by the actor, not by this tool loop.
+                    streak = None;
                     executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
                 } else {
                     let res = tools_runner
@@ -3905,10 +3970,14 @@ where
                             control.clone(),
                         )
                         .await;
+                    let loop_error = ToolFailureStreak::observe(&mut streak, &tc, &res);
                     executed.push((tc, res));
+                    if loop_error.is_some() {
+                        return ToolBatch { executed, skipped: calls.map(|tc| tc.call_id).collect(), streak, loop_error };
+                    }
                 }
             }
-            executed
+            ToolBatch { executed, skipped: Vec::new(), streak, loop_error: None }
         });
         turn.phase = InFlightPhase::RunningTools(handle);
         self.active_turn = Some(turn);
@@ -5297,7 +5366,7 @@ enum InFlightDone {
     EarlyStop(EarlyStopContext, EarlyStopDecision),
     EarlyStopPanicked,
     Step(Result<StepModelOutput, ProviderError>),
-    Tools(Vec<(CollectedToolCall, ToolExecResult)>),
+    Tools(ToolBatch),
     ToolsPanicked(String),
 }
 
