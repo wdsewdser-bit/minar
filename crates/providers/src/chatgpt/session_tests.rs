@@ -8,6 +8,7 @@ mod rotation {
     #[derive(Default)]
     struct Upstream {
         sent: Mutex<Vec<String>>,
+        tiers: Mutex<Vec<Option<String>>>,
         fail: Vec<&'static str>,
     }
     struct Empty;
@@ -21,6 +22,7 @@ mod rotation {
         fn post_sse(&self, req: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let id = req.headers.iter().find(|(k,_)| k == "chatgpt-account-id").unwrap().1.clone();
             self.sent.lock().unwrap().push(id.clone());
+            self.tiers.lock().unwrap().push(req.body["service_tier"].as_str().map(str::to_owned));
             let exhausted = self.fail.contains(&id.as_str());
             Box::pin(async move {
                 if exhausted {
@@ -36,7 +38,7 @@ mod rotation {
     }
 
     async fn fixture(fail: Vec<&'static str>) -> (Arc<ChatGptSession>, Arc<Upstream>) {
-        let http = Arc::new(Upstream { sent: Default::default(), fail });
+        let http = Arc::new(Upstream { fail, ..Default::default() });
         let session = Arc::new(ChatGptSession { storage: Arc::new(MemoryVault::default()), transport: Some(http.clone()), ..Default::default() });
         session.install(tokens("alice"), true).await.unwrap();
         session.install(tokens("bob"), true).await.unwrap();
@@ -53,6 +55,37 @@ mod rotation {
             tools_schema: json!([]), max_output_tokens: 16,
         })?;
         p.start(wire, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn same_user_can_add_personal_and_team_and_fast_tracks_rotation() {
+        let http = Arc::new(Upstream { fail: vec!["plus-workspace"], ..Default::default() });
+        let vault = Arc::new(MemoryVault::default());
+        let s = Arc::new(ChatGptSession { storage: vault.clone(), transport: Some(http.clone()), ..Default::default() });
+        let mut plus = tokens("plus-workspace");
+        plus.chatgpt_account_user_id = Some("same-user".into());
+        plus.plan_type = Some("plus".into());
+        let mut team = plus.clone();
+        team.account_id = "team-workspace".into();
+        team.plan_type = Some("team".into());
+        team.workspace_name = Some("Example Team".into());
+        s.install(plus.clone(), true).await.unwrap();
+        s.install(team.clone(), true).await.unwrap();
+        assert_ne!(ChatGptSession::key(&plus), ChatGptSession::key(&team));
+        assert_eq!(s.install(team.clone(), true).await, Err(AuthError::DuplicateAccount));
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["plus-workspace", "team-workspace"]);
+        assert_eq!(*http.tiers.lock().unwrap(), [None, Some("priority".into())]);
+        s.set_fast_mode(FastMode::Off).await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert_eq!(http.tiers.lock().unwrap().last(), Some(&None));
+        s.set_fast_mode(FastMode::All).await.unwrap();
+        let reopened = ChatGptSession { storage: vault, ..Default::default() };
+        reopened.load().unwrap();
+        let mut wire = WireRequest { request_key: "r".into(), provider_id: "chatgpt".into(), model_id: "synthetic".into(), wire_hash: String::new(), payload: json!({}) };
+        let personal = reopened.accounts.lock().unwrap().entries[0].clone();
+        reopened.apply_service_tier(&mut wire, &personal).unwrap();
+        assert_eq!(wire.payload, json!({"service_tier":"priority"}));
     }
 
     #[tokio::test]
@@ -179,7 +212,7 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     let p = SessionProvider {
         session: session.clone(),
         resolver: None,
-        prepared: Arc::new(Mutex::new(std::collections::VecDeque::from([(key, session.active().unwrap(), adapter)]))),
+        prepared: Arc::new(Mutex::new(std::collections::VecDeque::from([(key, session.active().unwrap(), adapter, None)]))),
     };
     for n in 0..2 {
         let mut request = wire.clone();
@@ -258,6 +291,9 @@ fn tokens(account: &str) -> TokenSet {
         chatgpt_account_user_id: None,
         email: None,
         display_name: None,
+        plan_type: None,
+        workspace_id: None,
+        workspace_name: None,
         access_token: "synthetic-access".into(),
         refresh_token: "synthetic-refresh".into(),
         expires_at_secs: auth::unix_now() + 3600,
@@ -315,7 +351,7 @@ async fn multi_account_slots_dedup_switch_and_delete() {
     assert!(vault.load_index().unwrap().is_none());
     let old = s.active().unwrap();
     let mut duplicate = alice.clone();
-    duplicate.account_id = "different-workspace".into();
+    duplicate.email = Some("other-email@example.test".into());
     assert_eq!(s.install(duplicate, true).await, Err(AuthError::DuplicateAccount));
     assert_eq!(s.install(tokens("shared-workspace"), true).await, Err(AuthError::DuplicateAccount));
     let mut bob = alice.clone();

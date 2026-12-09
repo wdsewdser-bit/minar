@@ -215,6 +215,7 @@ rpc_methods! {
     ChatGptAdd => "chatgpt.add",
     ChatGptSwitch => "chatgpt.switch",
     ChatGptSetAutoRotate => "chatgpt.set_auto_rotate",
+    ChatGptSetFastMode => "chatgpt.set_fast_mode",
     ChatGptDelete => "chatgpt.delete",
     DecisionGet => "decision.get",
     DecisionSet => "decision.set",

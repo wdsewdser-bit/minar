@@ -67,6 +67,12 @@ pub struct TokenSet {
     pub email: Option<String>,
     #[serde(default)]
     pub display_name: Option<String>,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at_secs: u64,

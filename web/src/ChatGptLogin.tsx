@@ -4,6 +4,7 @@ export type ChatGptAction = (method: string, params?: Record<string, unknown>, r
 export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean }) {
   const [busy, setBusy] = createSignal(false);
   const [autoRotate, setAutoRotate] = createSignal(true);
+  const [fastMode, setFastMode] = createSignal("team_only");
   const [accounts, setAccounts] = createSignal<ChatGptAccount[]>([]);
   const [message, setMessage] = createSignal("");
   const [url, setUrl] = createSignal("");
@@ -17,6 +18,7 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     if (disposed) return;
     setAccounts(Array.isArray(value.accounts) ? value.accounts : []);
     setAutoRotate(value.auto_rotate !== false);
+    setFastMode(typeof value.fast_mode === "string" ? value.fast_mode : "team_only");
     const state = String(value.login_state ?? "idle");
     setMessage(state === "complete" ? "ChatGPT 已登录；模型从订阅端点获取。" : state.startsWith("pending_") ? "等待浏览器授权…" : state === "idle" ? (value.logged_in ? "ChatGPT 已登录" : "尚未登录") : state);
     if (state.startsWith("pending_")) timer = setTimeout(() => void status().catch(fail), 2000);
@@ -44,10 +46,10 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     } catch (error) { fail(error); }
     finally { if (!disposed) setBusy(false); }
   };
-  const changeRotation = async (enabled: boolean) => {
+  const changeSetting = async (method: string, params: Record<string, unknown>) => {
     setBusy(true); stop();
     try {
-      await props.action("chatgpt.set_auto_rotate", { enabled });
+      await props.action(method, params);
       await status();
     } catch (error) { fail(error); }
     finally { if (!disposed) setBusy(false); }
@@ -57,10 +59,17 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     <p class="muted">直接使用本人的订阅，不经过 CLI 或 CPA。非公开接口可能失效；届时请手动改用 CPA 或 API key。</p>
     <p role="status">{message()}</p>
     <Show when={props.canManage} fallback={<p>需要 manage 权限才能登录或管理账户。</p>}>
-      <label class="row"><span>自动轮换</span><input type="checkbox" checked={autoRotate()} disabled={busy()} onChange={event => { const enabled = event.currentTarget.checked; event.currentTarget.checked = autoRotate(); void changeRotation(enabled); }} /></label>
+      <label class="row"><span>自动轮换</span><input type="checkbox" checked={autoRotate()} disabled={busy()} onChange={event => { const enabled = event.currentTarget.checked; event.currentTarget.checked = autoRotate(); void changeSetting("chatgpt.set_auto_rotate", { enabled }); }} /></label>
+      <label class="row">
+        <div class="row-l"><div>Fast</div><div class="row-d">Team 空间本月使用 Fast 不额外消耗额度；Plus 个人空间会额外消耗。</div></div>
+        <select value={fastMode()} disabled={busy()} onChange={event => { const mode = event.currentTarget.value; event.currentTarget.value = fastMode(); void changeSetting("chatgpt.set_fast_mode", { mode }); }}>
+          <option value="off">关</option><option value="team_only">仅 Team 号</option><option value="all">所有号</option>
+        </select>
+      </label>
       <For each={accounts()}>{(account, i) => <div class="row">
         <div class="row-l">
           <div>{account.display_name || account.email || `账号 ${i() + 1}`}{account.active ? " · 当前账号" : ""}</div>
+          <div class="row-d">{account.space_type === "team" ? "Team" : account.space_type === "personal" ? "个人" : "空间类型未知"}{account.workspace_name ? ` · ${account.workspace_name}` : ""}</div>
           <Show when={account.display_name && account.email}><div class="row-d">{account.email}</div></Show>
           <Show when={account.cooldown_until}>{until => <div class="row-d">冷却至 {new Date(until()).toLocaleString()}{account.cooldown_estimated ? "（本地估计）" : ""}</div>}</Show>
           <div class="row-d">{chatGptWindowLabel(account, 300)} · {chatGptWindowLabel(account, 10080)}</div>

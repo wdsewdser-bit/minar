@@ -148,6 +148,12 @@ pub(super) struct AccountRecord {
     pub added_at_ms: Option<i64>,
     #[serde(default)]
     pub cooldown: Option<Cooldown>,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -158,12 +164,23 @@ pub(super) struct Cooldown {
 
 pub(super) fn rotation_default() -> bool { true }
 
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastMode {
+    Off,
+    #[default]
+    TeamOnly,
+    All,
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct AccountIndex {
     pub accounts: Vec<AccountRecord>,
     pub active: Option<String>,
     #[serde(default = "rotation_default")]
     pub auto_rotate: bool,
+    #[serde(default)]
+    pub fast_mode: FastMode,
 }
 
 pub(super) trait AccountVault: Send + Sync {

@@ -9,6 +9,7 @@ use super::{
     *,
 };
 use crate::{BoxFuture, ImageResolver, ModelStream, RequestProvider};
+pub use super::keyring::FastMode;
 use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
 use serde_json::{json, Value};
 use std::sync::{
@@ -38,6 +39,10 @@ struct Account {
 }
 
 impl Account {
+    fn is_team(&self) -> bool {
+        matches!(self.record.plan_type.as_deref(), Some("team" | "business" | "chatgpt_team" | "chatgpt_business"))
+    }
+
     fn cooldown(&self, now: i64) -> Option<Cooldown> {
         self.record.cooldown.filter(|c| c.until > now)
     }
@@ -60,10 +65,11 @@ struct Accounts {
     entries: Vec<Account>,
     active: Option<String>,
     auto_rotate: bool,
+    fast_mode: FastMode,
 }
 impl Default for Accounts {
     fn default() -> Self {
-        Self { entries: vec![], active: None, auto_rotate: true }
+        Self { entries: vec![], active: None, auto_rotate: true, fast_mode: FastMode::default() }
     }
 }
 impl Accounts {
@@ -83,6 +89,7 @@ impl Accounts {
             accounts: self.entries.iter().map(|a| a.record.clone()).collect(),
             active: self.active.clone(),
             auto_rotate: self.auto_rotate,
+            fast_mode: self.fast_mode,
         }
     }
 }
@@ -128,7 +135,7 @@ impl Default for ChatGptSession {
     }
 }
 impl ChatGptSession {
-    fn account(&self, t: &TokenSet, record: AccountRecord) -> Result<Account, AuthError> {
+    fn account(&self, t: &TokenSet, mut record: AccountRecord) -> Result<Account, AuthError> {
         if t.issuer != native::ISSUER {
             return Err(AuthError::IdentityMismatch);
         }
@@ -139,6 +146,9 @@ impl ChatGptSession {
             self.storage.slot(&record.slot)?,
             self.oauth.clone(),
         )?);
+        record.plan_type = t.plan_type.clone().or(record.plan_type);
+        record.workspace_id = t.workspace_id.clone().or(record.workspace_id).or_else(|| Some(t.account_id.clone()));
+        record.workspace_name = t.workspace_name.clone().or(record.workspace_name);
         Ok(Account {
             record,
             account_id: t.account_id.clone(),
@@ -150,14 +160,18 @@ impl ChatGptSession {
     }
 
     fn key(t: &TokenSet) -> String {
-        blake3::hash(t.chatgpt_account_user_id.as_deref().unwrap_or(&t.account_id).as_bytes())
-            .to_hex().to_string()
+        let mut hash = blake3::Hasher::new();
+        hash.update(t.account_id.as_bytes());
+        hash.update(b"\0");
+        if let Some(user) = &t.chatgpt_account_user_id { hash.update(user.as_bytes()); }
+        hash.finalize().to_hex().to_string()
     }
 
     fn record(t: &TokenSet, slot: String, added_at_ms: Option<i64>) -> AccountRecord {
         AccountRecord {
             key: Self::key(t), slot, added_at_ms, cooldown: None,
             email: t.email.clone(), display_name: t.display_name.clone(),
+            plan_type: t.plan_type.clone(), workspace_id: t.workspace_id.clone().or_else(|| Some(t.account_id.clone())), workspace_name: t.workspace_name.clone(),
         }
     }
 
@@ -167,6 +181,7 @@ impl ChatGptSession {
         let mut accounts = Accounts::default();
         if let Some(index) = self.storage.load_index()? {
             accounts.auto_rotate = index.auto_rotate;
+            accounts.fast_mode = index.fast_mode;
             for record in index.accounts {
                 if let Some(mut tokens) = self.storage.slot(&record.slot)?.load()? {
                     native::recover_identity(&mut tokens);
@@ -277,6 +292,14 @@ impl ChatGptSession {
         self.active().ok().map(|account| account.user_id.unwrap_or(account.account_id))
     }
 
+    pub fn current_account_key(&self) -> Option<String> {
+        #[cfg(feature = "test-support")]
+        if let Some(id) = self.test_account.lock().unwrap().as_deref() {
+            return Some(blake3::hash(id.as_bytes()).to_hex().to_string());
+        }
+        self.active().ok().map(|account| account.record.key)
+    }
+
     /// Set an isolated account identity in offline cross-provider tests.
     #[cfg(feature = "test-support")]
     pub fn set_test_account(&self, id: &str) {
@@ -294,11 +317,13 @@ impl ChatGptSession {
             json!({
             "key": a.record.key, "email": a.record.email, "display_name": a.record.display_name,
             "added_at_ms": a.record.added_at_ms, "active": Some(&a.record.key) == accounts.active.as_ref(),
+            "plan_type": a.record.plan_type, "workspace_id": a.record.workspace_id, "workspace_name": a.record.workspace_name,
+            "space_type": if a.is_team() { "team" } else if a.record.plan_type.is_some() { "personal" } else { "unknown" },
             "quota": *a.quota.lock().unwrap(),
             "cooldown_until": cooldown.map(|c| c.until),
             "cooldown_estimated": cooldown.is_some_and(|c| c.estimated),
         })}).collect();
-        Ok(json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list, "auto_rotate": accounts.auto_rotate}))
+        Ok(json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list, "auto_rotate": accounts.auto_rotate, "fast_mode": accounts.fast_mode}))
     }
     pub async fn discover(&self) -> Result<Vec<String>, AuthError> {
         // Serialize with logout/account switches, but token refresh remains single-flight in AuthManager.
@@ -383,10 +408,10 @@ impl ChatGptSession {
             let old = if add { None } else { accounts.active().cloned() };
             let duplicate = accounts.entries.iter().any(|a| {
                 if old.as_ref().is_some_and(|old| old.record.key == a.record.key) { return false; }
-                (match (&a.user_id, &tokens.chatgpt_account_user_id) {
+                a.account_id == tokens.account_id && match (&a.user_id, &tokens.chatgpt_account_user_id) {
                     (Some(a), Some(b)) => a == b,
-                    _ => a.account_id == tokens.account_id,
-                }) || a.record.key == Self::key(&tokens)
+                    _ => true,
+                }
             });
             if duplicate { return Err(AuthError::DuplicateAccount); }
             (accounts.index(), old)
@@ -455,6 +480,27 @@ impl ChatGptSession {
         index.auto_rotate = enabled;
         self.storage.store_index(&index)?;
         accounts.auto_rotate = enabled;
+        Ok(())
+    }
+
+    pub async fn set_fast_mode(&self, mode: FastMode) -> Result<(), AuthError> {
+        let _op = self.operation.lock().await;
+        self.load()?;
+        let mut accounts = self.accounts.lock().unwrap();
+        let mut index = accounts.index();
+        index.fast_mode = mode;
+        self.storage.store_index(&index)?;
+        accounts.fast_mode = mode;
+        Ok(())
+    }
+
+    fn apply_service_tier(&self, wire: &mut WireRequest, account: &Account) -> Result<(), ProviderError> {
+        let mode = self.accounts.lock().unwrap().fast_mode;
+        let priority = match mode { FastMode::Off => false, FastMode::TeamOnly => account.is_team(), FastMode::All => true };
+        let payload = wire.payload.as_object_mut().expect("Codex request object");
+        if priority { payload.insert("service_tier".into(), json!("priority")); }
+        else { payload.remove("service_tier"); }
+        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
         Ok(())
     }
 
@@ -699,7 +745,7 @@ impl ChatGptSession {
         Ok(provider)
     }
 }
-type PreparedAdapters = std::collections::VecDeque<(String, Account, Arc<ChatGptProvider>)>;
+type PreparedAdapters = std::collections::VecDeque<(String, Account, Arc<ChatGptProvider>, Option<Value>)>;
 
 struct SessionProvider {
     session: Arc<ChatGptSession>,
@@ -771,32 +817,39 @@ impl RequestProvider for SessionProvider {
         }
         let account = self.session.active().map_err(provider_error)?;
         let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone()).map_err(provider_error)?);
-        let wire = match table.as_ref() {
+        let mut wire = match table.as_ref() {
             Some(table) => provider.prepare_with_capability_table(r, table)?,
             None => provider.prepare(r)?,
         };
+        self.session.apply_service_tier(&mut wire, &account)?;
         let key = format!("{}:{}", wire.request_key, wire.wire_hash);
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.len() >= 128 {
             prepared.pop_front();
         }
-        prepared.push_back((key, account, provider));
+        prepared.push_back((key, account, provider, None));
         Ok(wire)
     }
     fn start(
         &self,
-        r: WireRequest,
+        mut r: WireRequest,
         c: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let key = format!("{}:{}", r.request_key, r.wire_hash);
-        let prepared = self.prepared.lock().unwrap().iter().rev().find(|(k,_,_)| k==&key).cloned();
+        let prepared = self.prepared.lock().unwrap().iter().rev().find(|(k,_,_,_)| k==&key).cloned();
         let session = self.session.clone();
         let resolver = self.resolver.clone();
         let bindings = self.prepared.clone();
         Box::pin(async move {
-            let (key, mut account, mut provider) = prepared.ok_or_else(|| provider_error(AuthError::LoginRequired))?;
+            let (key, mut account, mut provider, replay) = prepared.ok_or_else(|| provider_error(AuthError::LoginRequired))?;
             // Keepalive lowers the output cap on the exact wire; never move that probe to another account.
-            if r.payload.get("max_output_tokens").is_some() { return provider.start(r, c).await; }
+            if r.payload.get("max_output_tokens").is_some() {
+                if let Some(mut payload) = replay {
+                    payload["max_output_tokens"] = r.payload["max_output_tokens"].clone();
+                    r.payload = payload;
+                }
+                return provider.start(r, c).await;
+            }
             let replacement = {
                 let accounts = session.accounts.lock().unwrap();
                 let now = quota_now_ms();
@@ -808,12 +861,16 @@ impl RequestProvider for SessionProvider {
                 session.select_available(&next).await.map_err(provider_error)?;
                 provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
                 account = next;
+                session.apply_service_tier(&mut r, &account)?;
             }
+            let mut replay_wire = r.clone();
             let result = match provider.start(r.clone(), c.clone()).await {
                 Err(error) => {
                     let Some(next) = session.on_exhausted(&account, &error, true).await? else { return Err(error); };
                     provider = Arc::new(session.adapter_for(&next, resolver).map_err(provider_error)?);
                     account = next;
+                    session.apply_service_tier(&mut r, &account)?;
+                    replay_wire = r.clone();
                     match provider.start(r, c).await {
                         Err(error) => { session.on_exhausted(&account, &error, false).await?; return Err(error); }
                         ok => ok,
@@ -821,8 +878,8 @@ impl RequestProvider for SessionProvider {
                 }
                 ok => ok,
             };
-            if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_)| k == &key) {
-                *binding = (key, account, provider);
+            if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_,_)| k == &key) {
+                *binding = (key, account, provider, Some(replay_wire.payload));
             }
             result
         })

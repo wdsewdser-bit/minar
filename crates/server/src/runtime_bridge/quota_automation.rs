@@ -104,8 +104,8 @@ fn claude_account(registry: &ProviderRegistry) -> Option<String> {
 fn gpt_account(registry: &ProviderRegistry) -> Option<String> {
     registry
         .chatgpt
-        .current_account_id()
-        .map(|id| format!("gpt:{}", blake3::hash(id.as_bytes()).to_hex()))
+        .current_account_key()
+        .map(|key| format!("gpt:{key}"))
 }
 
 pub(super) fn current_account(registry: &ProviderRegistry, provider: &str, model: &str) -> Option<String> {

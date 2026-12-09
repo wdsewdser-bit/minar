@@ -58,6 +58,13 @@ impl RuntimeService {
         let session = &self.registry.chatgpt;
         let result = match method {
             "chatgpt.status" => session.status().await,
+            "chatgpt.set_fast_mode" => {
+                let mode = serde_json::from_value(params["mode"].clone()).map_err(|_| Error::invalid())?;
+                match session.set_fast_mode(mode).await {
+                    Ok(()) => session.status().await,
+                    Err(error) => Err(error),
+                }
+            },
             "chatgpt.set_auto_rotate" => {
                 let enabled = params["enabled"].as_bool().ok_or_else(Error::invalid)?;
                 match session.set_auto_rotate(enabled).await {

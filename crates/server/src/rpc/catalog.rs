@@ -19,6 +19,7 @@ pub(super) const ROUTES: &[Route] = &[
     Route::runtime(ChatGptAdd, Manage, CHATGPT_STATUS),
     Route::runtime(ChatGptSwitch, Manage, CHATGPT_STATUS),
     Route::runtime(ChatGptSetAutoRotate, Manage, CHATGPT_STATUS),
+    Route::runtime(ChatGptSetFastMode, Manage, CHATGPT_STATUS),
     Route::runtime(ChatGptDelete, Manage, CHATGPT_STATUS),
     Route::runtime(
         ProviderList,

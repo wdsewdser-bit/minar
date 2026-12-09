@@ -194,10 +194,52 @@ fn email(v: &Value) -> Option<&str> {
     v["email"].as_str().or_else(|| v["https://api.openai.com/profile"]["email"].as_str())
 }
 
+#[test]
+fn extracts_workspace_metadata_from_auth_claims() {
+    let claims = serde_json::json!({"https://api.openai.com/auth": {
+        "chatgpt_account_id":"team-account", "chatgpt_account_user_id":"same-user",
+        "chatgpt_plan_type":"team", "workspace_id":"org-team",
+        "organizations":[{"id":"personal", "title":"Wrong"}, {"id":"org-team", "title":"Example Team"}]
+    }});
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+    let tokens = tokens_from_response(&serde_json::json!({
+        "access_token":format!("header.{payload}.signature"), "refresh_token":"synthetic", "expires_in":3600
+    }), None, ISSUER).unwrap();
+    assert_eq!(tokens.plan_type.as_deref(), Some("team"));
+    assert_eq!(tokens.workspace_id.as_deref(), Some("org-team"));
+    assert_eq!(tokens.workspace_name.as_deref(), Some("Example Team"));
+}
+
+fn workspace_metadata(tokens: &mut TokenSet, claims: &Value) {
+    let auth = &claims["https://api.openai.com/auth"];
+    if account(claims).is_some_and(|id| id != tokens.account_id) { return; }
+    let organization = auth["organizations"].as_array().or_else(|| claims["organizations"].as_array())
+        .and_then(|orgs| orgs.iter().find(|org| {
+            org["account_id"] == tokens.account_id || org["id"] == tokens.account_id
+                || auth["workspace_id"].as_str().is_some_and(|id| org["id"] == id)
+        }));
+    if tokens.plan_type.is_none() {
+        tokens.plan_type = auth["chatgpt_plan_type"].as_str().or_else(|| claims["chatgpt_plan_type"].as_str())
+            .or_else(|| organization.and_then(|org| org["plan_type"].as_str()))
+            .or_else(|| (auth["is_team_workspace"] == true || organization.is_some_and(|org| org["is_team_workspace"] == true)).then_some("team"))
+            .map(str::to_ascii_lowercase);
+    }
+    if tokens.workspace_id.is_none() {
+        tokens.workspace_id = auth["chatgpt_workspace_id"].as_str().or_else(|| auth["workspace_id"].as_str())
+            .or_else(|| organization.and_then(|org| org["id"].as_str())).map(str::to_owned);
+    }
+    if tokens.workspace_name.is_none() {
+        tokens.workspace_name = auth["chatgpt_workspace_name"].as_str().or_else(|| auth["workspace_name"].as_str())
+            .or_else(|| organization.and_then(|org| org["name"].as_str().or_else(|| org["title"].as_str())))
+            .map(str::to_owned);
+    }
+}
+
 pub(super) fn recover_identity(tokens: &mut TokenSet) {
     if let Some(v) = claims(&tokens.access_token) {
         tokens.chatgpt_account_user_id = tokens.chatgpt_account_user_id.take().or_else(|| user_id(&v).map(str::to_owned));
         tokens.email = tokens.email.take().or_else(|| email(&v).map(str::to_owned));
+        workspace_metadata(tokens, &v);
     }
 }
 
@@ -237,16 +279,27 @@ fn tokens_from_response(
         .map(|s| unix_now().saturating_add(s))
         .or_else(|| access_claims.as_ref().and_then(|v| v["exp"].as_u64()))
         .ok_or(AuthError::InvalidTokens)?;
-    Ok(TokenSet {
+    let mut tokens = TokenSet {
         issuer: issuer.into(),
         account_id,
         chatgpt_account_user_id: chatgpt_account_user_id.or(previous_id).map(str::to_owned),
         email: id_claims.as_ref().and_then(email).or_else(|| access_claims.as_ref().and_then(email)).map(str::to_owned).or_else(|| previous.and_then(|p| p.email.clone())),
         display_name: id_claims.as_ref().and_then(|v| v["name"].as_str()).map(str::to_owned).or_else(|| previous.and_then(|p| p.display_name.clone())),
+        plan_type: None,
+        workspace_id: None,
+        workspace_name: None,
         access_token,
         refresh_token,
         expires_at_secs,
-    })
+    };
+    for claims in id_claims.iter().chain(access_claims.iter()) { workspace_metadata(&mut tokens, claims); }
+    if let Some(previous) = previous {
+        tokens.plan_type = tokens.plan_type.or_else(|| previous.plan_type.clone());
+        tokens.workspace_id = tokens.workspace_id.or_else(|| previous.workspace_id.clone());
+        tokens.workspace_name = tokens.workspace_name.or_else(|| previous.workspace_name.clone());
+    }
+    tokens.workspace_id.get_or_insert_with(|| tokens.account_id.clone());
+    Ok(tokens)
 }
 /// Read-only import; never print the input or return parse diagnostics containing it.
 pub fn parse_codex_auth(text: &str) -> Result<TokenSet, AuthError> {
@@ -285,14 +338,20 @@ pub fn parse_codex_auth(text: &str) -> Result<TokenSet, AuthError> {
     let expires_at_secs = access_claims["exp"]
         .as_u64()
         .ok_or(AuthError::InvalidTokens)?;
-    Ok(TokenSet {
+    let mut tokens = TokenSet {
         issuer: ISSUER.into(),
         account_id,
         chatgpt_account_user_id: id_claims.as_ref().and_then(user_id).or_else(|| user_id(&access_claims)).map(str::to_owned),
         email: id_claims.as_ref().and_then(email).or_else(|| email(&access_claims)).map(str::to_owned),
         display_name: id_claims.as_ref().and_then(|v| v["name"].as_str()).map(str::to_owned),
+        plan_type: None,
+        workspace_id: None,
+        workspace_name: None,
         access_token,
         refresh_token,
         expires_at_secs,
-    })
+    };
+    for claims in id_claims.iter().chain(std::iter::once(&access_claims)) { workspace_metadata(&mut tokens, claims); }
+    tokens.workspace_id.get_or_insert_with(|| tokens.account_id.clone());
+    Ok(tokens)
 }
