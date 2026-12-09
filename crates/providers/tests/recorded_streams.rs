@@ -802,6 +802,46 @@ fn responses_strips_native_reasoning_from_every_tool_step_by_default() {
 }
 
 #[tokio::test]
+async fn responses_reasoning_summary_parts_are_separated() {
+    let sse = concat!(
+        "event: response.reasoning_summary_part.added
+",
+        "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":0}
+
+",
+        "event: response.reasoning_summary_text.delta
+",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**A**\"}
+
+",
+        "event: response.reasoning_summary_part.added
+",
+        "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":1}
+
+",
+        "event: response.reasoning_summary_text.delta
+",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**B**\"}
+
+",
+        "event: response.completed
+",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_02\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}
+
+"
+    );
+    let transport = MockTransport::single_stream(sse.as_bytes().to_vec(), 7);
+    let provider = ResponsesProvider::with_transport(responses_test_config(), transport);
+    let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).expect("prepare");
+    let events: Vec<ModelEvent> = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap())
+        .await.into_iter().map(Result::unwrap).collect();
+    let text: String = events.iter().filter_map(|e| match e { ModelEvent::ReasoningDelta { text } => Some(text.as_str()), _ => None }).collect();
+    assert_eq!(text, "**A**
+
+**B**");
+}
+
+#[tokio::test]
 async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     // B2: 录制 SSE 含原生 reasoning item（summary + encrypted_content）
     let sse = concat!(

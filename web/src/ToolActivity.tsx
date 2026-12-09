@@ -5,6 +5,7 @@ import {formatElapsed} from "./runStatusCore.ts";
 import {For,Show,createContext,createEffect,createMemo,createSignal,onCleanup,useContext} from "solid-js";
 import {formatToolDisplay,formatToolOutput,toolDisplayName,toolVerb} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
+import {Markdown} from "./Markdown.tsx";
 import {ChatImageThumbs, chatImagePreviewOn} from "./ChatImagePreview.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
 import {Icon} from "./ui.tsx";
@@ -101,6 +102,9 @@ export function firstLine(value:unknown):string {
   const line=String(value??"").split(/\r?\n/).map(l=>l.trim()).find(Boolean)??"";
   return line.length>90?line.slice(0,90)+"…":line;
 }
+
+/** 摘要行里的 **粗体** 只留文字 / Drop bold markers from a one-line preview. */
+const plainLine=(line:string)=>line.replace(/\*\*([^*]+?)\*\*/g,"$1").replace(/\*\*/g,"").trim();
 
 const RATIONALE_PREFIX = /^\s*操作说明\s*[:：]\s*/;
 export const cleanRationale = (value: unknown): string => firstLine(value).replace(RATIONALE_PREFIX, "");
@@ -249,7 +253,8 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const child=()=>isSubagent()?live?.lookup(str(tool().child_id),str(tool().call_id)):undefined;
   const dispatch=()=>{const item=child();return item&&item.call_id===tool().call_id?item:undefined;};
   const agentName=()=>str(tool().subagent_name)??str(child()?.name)??"";
-  const agentLine=()=>{
+  const agentLine=()=>plainLine(agentLineRaw());
+  const agentLineRaw=()=>{
     const task=str(tool().task_summary)??str(child()?.task_summary);
     if(isFailed())return firstLine(str(tool().error)??str(dispatch()?.error)??str(tool().output)??task);
     if(isRunning())return firstLine(str(dispatch()?.latest_report?.text)??task);
@@ -279,9 +284,13 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const showTime=()=>typeof tool().duration_ms==="number" || isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number");
   const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:formatDurationMs(elapsed());
   const pass=()=>isPrefetch()&&final()?.action==="pass";
+  // 进行中且还没有任何结果时，展开体显示骨架占位 / A running tool with no result yet shows a skeleton.
+  const awaiting=()=>isRunning()&&tool().display==null&&tool().output==null&&tool().error==null&&!contentRef();
+  // 行首状态点：进行中 / 待处理 / 失败 / 中止 / 完成 / Leading status dot.
+  const dotState=()=>isRunning()?"running":isFailed()?"failed":isPrefetch()&&final()?"done":isInteractiveTool(tool())?"attn":["interrupted","cancelled","skipped"].includes(String(tool().state))?"stopped":"done";
   return <div class={isSubagent()?"fold-wrap subagent-wrap":"fold-wrap"}>
-    <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
-      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k" title={label()}>{verb()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={agentName()&&isSubagent()}><AgentAvatar name={agentName()} size={16}/><span class="sa-name" title={agentName()}>{agentName()}</span></Show><Show when={isSubagent()&&agentLine()}><span class="sa-latest">{agentLine()}</span></Show><Show when={isSubagent()?agentTime():showTime()}><span class="t">{isSubagent()?agentTime():elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
+    <details class={`fold act tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
+      <summary><span class={"act-dot is-"+dotState()} aria-hidden="true"/><span class="chev" aria-hidden="true"/><span class="k" title={label()}>{verb()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={agentName()&&isSubagent()}><AgentAvatar name={agentName()} size={16}/><span class="sa-name" title={agentName()}>{agentName()}</span></Show><Show when={isSubagent()&&agentLine()}><span class="sa-latest">{agentLine()}</span></Show><Show when={isSubagent()?agentTime():showTime()}><span class="t">{isSubagent()?agentTime():elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
       <Show when={isServer||toggled()||isFoldOpen(foldId())}><Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&fullRationale()&&fullRationale()!==cleanRationale(tool().rationale)}><p>{fullRationale()}</p></Show>
       <Show when={openChild && childId()}>{id => <button type="button" class="btn-secondary" onClick={() => openChild?.(id())}>查看子会话</button>}</Show>
@@ -307,10 +316,13 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
         {contentLoading() === ref().seq ? "正在加载完整工具输出…" : "完整工具输出尚未加载"}
         <Show when={contentError() === ref().seq}><button type="button" class="btn-secondary" onClick={() => void loadContent(ref())}>重试</button></Show>
       </p>}</Show>
-      <Show when={isSubagent()} fallback={<pre data-tool-kind={typeof (tool().display as Rec|undefined)?.kind==="string"?String((tool().display as Rec).kind):undefined}>{formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))}</pre>}>
+      <Show when={awaiting()&&!isSubagent()}><div class="act-skeleton" role="status" aria-label="等待工具结果"><i/><i/><i/></div></Show><Show when={isSubagent()} fallback={<Show when={!awaiting()}><pre data-tool-kind={typeof (tool().display as Rec|undefined)?.kind==="string"?String((tool().display as Rec).kind):undefined}>{formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))}</pre></Show>}>
         <div class="subagent-section subagent-conclusion">
           <strong>{isFailed()?"失败原因":"子代理结论"}</strong>
-          <pre>{String(conclusion()??"等待子代理结论")}</pre>
+          {/* 结论是散文，按 Markdown 渲染；失败原因保留等宽原文 / Conclusions are prose; failure reasons stay verbatim. */}
+          <Show when={!isFailed()&&conclusion()!=null} fallback={<pre>{String(conclusion()??"等待子代理结论")}</pre>}>
+            <div class="subagent-prose"><Markdown text={String(conclusion())}/></div>
+          </Show>
         </div>
       </Show>
       <Show when={!chatImagePreviewOn()}><ToolImages images={tool().images}/></Show>

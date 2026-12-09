@@ -341,9 +341,13 @@ function ChildProcess(props: { round: ChildSessionViewData; running: boolean; fo
   const counts = createMemo(() => childProcessCounts(props.round));
   const [opened, setOpened] = createSignal<boolean>();
   const isOpen = () => opened() ?? (props.running || counts().failed > 0);
-  return <details class="cs-process" open={isOpen()}>
+  return <details class="fold act cs-process" classList={{ "is-running": counts().running > 0, "is-failed": counts().failed > 0 }} open={isOpen()}>
     <summary onClick={(event) => { event.preventDefault(); setOpened(!isOpen()); }}>
-      过程 · {counts().count} 次工具{counts().failed ? " · " + counts().failed + " 失败" : ""}{counts().running ? " · 进行中 " + counts().running : ""}
+      <span class={"act-dot is-" + (counts().running ? "running" : counts().failed ? "failed" : "done")} aria-hidden="true" />
+      <span class="k">过程</span>
+      <span class="s">{counts().count} 次工具{counts().running ? " · 进行中 " + counts().running : ""}</span>
+      <Show when={counts().failed}><span class="t group-fail-badge">{counts().failed} 失败</span></Show>
+      <span class="chev" aria-hidden="true" />
     </summary>
     <ToolActivity events={props.round.toolEvents} />
     <Show when={props.round.reasoningText || props.round.reasoningDeferred}>
@@ -452,8 +456,14 @@ export function SubagentDetail(props: {
               <ToolContentReader.Provider value={props.readTool}>
                 <For each={earlierKeys()}>{(key, index) => {
                   const round = () => earlierRounds().get(key)!;
-                  return <details class="cs-earlier">
-                    <summary>第 {index() + 1} 轮 · {subagentStateLabel(round().terminalStatus === "succeeded" ? "completed" : round().terminalStatus ?? "failed")} · {childProcessCounts(round()).count} 次工具</summary>
+                  const dot = () => { const s = round().terminalStatus; return s === "succeeded" ? "done" : s === undefined || s === "failed" ? "failed" : "stopped"; };
+                  return <details class="fold act cs-earlier">
+                    <summary>
+                      <span class={"act-dot is-" + dot()} aria-hidden="true" />
+                      <span class="k">第 {index() + 1} 轮</span>
+                      <span class="s">{subagentStateLabel(round().terminalStatus === "succeeded" ? "completed" : round().terminalStatus ?? "failed")} · {childProcessCounts(round()).count} 次工具</span>
+                      <span class="chev" aria-hidden="true" />
+                    </summary>
                     <Show when={round().taskText}><ChildTaskText text={round().taskText} earlier /></Show>
                     <Show when={round().toolEvents.length}><ToolActivity events={round().toolEvents} /></Show>
                     <Show when={round().assistantText || round().deferredAssistantId}><div class="cs-result"><Markdown text={round().assistantText} /><Show when={round().deferredAssistantId}>{id => fullTextAction(id())}</Show></div></Show>

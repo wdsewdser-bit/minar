@@ -127,7 +127,7 @@ test("read-rpc: first durable tool occupies its seq slot in the reply", () => {
   assert.equal(flow[1].key, "14");
   const first = render("read-rpc").split('class="msg msg-assistant turn-flow"')[1].split("</article>")[0];
   const tool = first.indexOf('class="flow-tool"');
-  const thinking = first.indexOf('class="fold thinking-fold"');
+  const thinking = first.indexOf('class="fold act thinking-fold"');
   const text = first.indexOf('class="msg-body"');
   assert.ok(tool >= 0 && tool < thinking && thinking < text, "read → thinking → text must appear in seq order in the reply");
   assert.equal(first.match(/class="flow-tool"/g)?.length, 1);

@@ -23,3 +23,9 @@ test("count and backend survive real message-finalized event reduction",()=>{
  const state=reduceState(createInitialState(),{type:"event.received",event});
  assert.equal(state.sessions.s.messages[0].rawThinkingTokens,37);assert.equal(state.sessions.s.messages[0].backend,"claude-bridge");
 });
+test("expanded Thinking renders each glued summary title as its own bold heading",()=>{
+ const html=renderToString(()=>Thinking({reasoning:"**正在检查工作区****我先检查工作区****Removing key**"})).replace(/<!--.*?-->/g,"");
+ assert(!html.includes("**"),"raw bold markers must not reach the page");
+ assert.deepEqual([...html.matchAll(/<strong[^>]*class="thinking-h"[^>]*>([^<]*)<\/strong>/g)].map(m=>m[1]),["正在检查工作区","我先检查工作区","Removing key"]);
+ assert.match(html,/class="s">正在检查工作区</);
+});

@@ -1,16 +1,8 @@
 import { isServer } from "solid-js/web";
-import { Show, createEffect, createMemo, createSignal } from "solid-js";
+import { Index, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
+import { thinkingBlocks, thinkingPreview } from "./thinkingCore.ts";
 import type { ThinkingStatus } from "./types.ts";
-
-/** 首个非空行作为折叠摘要 / First non-empty line as the collapsed preview. */
-function preview(text: string, live?: boolean): string {
-  // 只扫描需要的一端，长思考不整段切分 / Scan only the needed end of long reasoning.
-  const line = live
-    ? text.trimEnd().slice(-4000).split("\n").at(-1)?.trim() ?? ""
-    : /\S[^\r\n]*/.exec(text)?.[0].trim() ?? "";
-  return line.length > 80 ? line.slice(0, 80) + "…" : line;
-}
 
 /**
  * 思考默认折叠成一行；流式时摘要显示最新一行 / Thinking collapses to one line by default;
@@ -24,6 +16,8 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
   const [toggled, setToggled] = createSignal(false);
   // 静态渲染没有展开事件，保留正文 / Static renders get no toggle events, so keep the body.
   const shown = () => isServer || toggled() || open();
+  // 只在展开时切块 / Split into blocks only while the body is shown.
+  const blocks = createMemo(() => (shown() ? thinkingBlocks(props.reasoning ?? "") : []));
   let requestedDeferred = false;
   createEffect(() => {
     if (!props.deferred) {
@@ -77,7 +71,7 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
   return (
     <Show when={props.reasoning || props.deferred} fallback={fallback()}>
       <details
-        class="fold thinking-fold"
+        class={`fold act thinking-fold${props.live ? " is-running" : ""}`}
         open={open()}
         onToggle={(e) => {
           const isOpen = e.currentTarget.open;
@@ -86,15 +80,22 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
         }}
       >
         <summary>
-          <span class="chev" aria-hidden="true" />
+          <span class={`act-dot ${props.live ? "is-running" : "is-done"}`} aria-hidden="true" />
           <span class="k">思考</span>
-          <span class="s">{props.live ? "进行中 · " : ""}{preview(props.reasoning ?? "", props.live)}</span>
-          <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={props.live}><span class="t thinking-len">{(props.reasoning ?? "").length} 字</span></Show>}><span class="t">{props.tokens} tok</span></Show>
+          <span class="s">{props.live ? "进行中 · " : ""}{thinkingPreview(props.reasoning ?? "", props.live)}</span>
+          <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={props.reasoning && !props.deferred}><span class="t thinking-len">{(props.reasoning ?? "").length} 字</span></Show>}><span class="t">{props.tokens} tok</span></Show>
+          <span class="chev" aria-hidden="true" />
         </summary>
-        <pre class="fold-body" ref={restoreScroll} onScroll={(e) => saveScroll(e.currentTarget)}>
-          {shown() ? (props.reasoning ?? "") : ""}
+        {/* 滚动容器仍是 details 的直接子 <pre>，标题按块渲染在里面 / The scroller stays the details' direct <pre>; headings render inside it. */}
+        <pre class="fold-body thinking-body" ref={restoreScroll} onScroll={(e) => saveScroll(e.currentTarget)}>
+          {/* 按位置原地更新，流式时不重建已有节点 / Update in place by index so streaming keeps existing nodes. */}
+          <Index each={blocks()}>{(block) => (
+            <Show when={block().kind === "heading"} fallback={<span class="thinking-p">{block().text}</span>}>
+              <strong class="thinking-h">{block().text}</strong>
+            </Show>
+          )}</Index>
           <Show when={shown() && props.deferred}>
-            {"\n"}{props.onLoadFull ? "（仅显示开头，正在加载完整思考…）" : "（仅显示开头，完整思考过长已截断）"}
+            <span class="thinking-note">{props.onLoadFull ? "（仅显示开头，正在加载完整思考…）" : "（仅显示开头，完整思考过长已截断）"}</span>
           </Show>
         </pre>
       </details>
