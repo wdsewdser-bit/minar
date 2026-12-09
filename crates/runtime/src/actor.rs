@@ -5483,6 +5483,10 @@ async fn collect_step(
                     continue;
                 }
                 if item.kind == "actual_model" { meter.actual_model = item.payload["model"].as_str().map(str::to_owned); }
+                if item.backend == "responses" && item.kind == "service_tier" {
+                    if let Some(tier) = item.payload["service_tier"].as_str() { meter.service_tier = Some(tier.to_owned()); }
+                    meter.requested_service_tier = item.payload["requested_service_tier"].as_str().map(str::to_owned);
+                }
                 if item.backend == "claude-bridge" && item.kind == "window_handoff" {
                     // Keep public history intact, but only the latest native window can give the final report.
                     final_window_text_start = text.len();

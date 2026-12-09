@@ -485,11 +485,22 @@ impl ProviderRegistry {
                 })
             });
         }
-        let quota_notice = request.messages.iter().rev().find(|message| message.role == Role::User)
-            .and_then(|message| message.native_items.iter().find(|item| item.kind == "job_notification"
-                && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota."))));
-        if quota_notice.is_some_and(|item| !quota_automation::route_matches(self, &item.payload)
-            || (item.payload["kind"] != "quota.resume" && item.payload["provider_id"] != request.provider_id.as_str())) {
+        let quota_notice = request.messages.iter().rposition(|message| message.role == Role::User)
+            .and_then(|index| request.messages[index].native_items.iter().find(|item| item.kind == "job_notification"
+                && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota.")))
+                .map(|item| (index, &item.payload)));
+        // A switch can happen after the worker admitted the synthetic wrap, including
+        // at the turn's cache rebuild. Drop its entire prompt, not just its metadata.
+        let quota_notice = match quota_notice {
+            Some((index, payload)) if quota_automation::stale_chatgpt_wrap(self, payload) => {
+                request.messages.remove(index);
+                None
+            }
+            Some((_, payload)) => Some(payload),
+            None => None,
+        };
+        if quota_notice.is_some_and(|payload| !quota_automation::route_matches(self, payload)
+            || (payload["kind"] != "quota.resume" && payload["provider_id"] != request.provider_id.as_str())) {
             return Box::pin(async { Err(ProviderError::AuthRequired {
                 message: "未投递额度通知：订阅账号或会话路由已变化".into(),
             }) });

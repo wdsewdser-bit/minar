@@ -485,6 +485,7 @@ pub struct ResponsesStreamDecoder {
     refusals: BTreeMap<(u64, u64), String>,
     saw_any_event: bool,
     saw_terminal_event: bool,
+    requested_service_tier: Option<String>,
 }
 
 impl ResponsesStreamDecoder {
@@ -495,7 +496,12 @@ impl ResponsesStreamDecoder {
             refusals: BTreeMap::new(),
             saw_any_event: false,
             saw_terminal_event: false,
+            requested_service_tier: None,
         }
+    }
+
+    pub(crate) fn set_requested_service_tier(&mut self, tier: Option<String>) {
+        self.requested_service_tier = tier;
     }
 
     fn finish_refusal(&mut self, key: (u64, u64), full: &str, out: &mut Vec<ModelEvent>) {
@@ -542,6 +548,17 @@ impl ResponsesStreamDecoder {
     }
 }
 
+#[test]
+fn reports_actual_service_tier_without_equating_it_to_requested_tier() {
+    let mut decoder = ResponsesStreamDecoder::new("test".into());
+    decoder.set_requested_service_tier(Some("priority".into()));
+    for (event, tier) in [("response.created", "flex"), ("response.completed", "default")] {
+        let output = decoder.on_sse_event(SseEvent { event: None, data: json!({"type":event,"response":{"service_tier":tier}}).to_string(), id: None, retry_ms: None }).unwrap();
+        assert!(matches!(&output[0], ModelEvent::NativeItemCaptured { item }
+            if item.payload["service_tier"] == tier && item.payload["requested_service_tier"] == "priority"));
+    }
+}
+
 impl SseEventDecoder for ResponsesStreamDecoder {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
         let trimmed = event.data.trim();
@@ -564,6 +581,15 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             .unwrap_or("");
 
         let mut out = Vec::new();
+        if matches!(event_type, "response.created" | "response.completed" | "response.incomplete") {
+            let tier = val.pointer("/response/service_tier").and_then(Value::as_str);
+            if tier.is_some() || (event_type != "response.created" && self.requested_service_tier.is_some()) {
+                out.push(ModelEvent::NativeItemCaptured { item: NativeItem {
+                    backend: "responses".into(), kind: "service_tier".into(),
+                    payload: json!({"service_tier": tier, "event": event_type, "requested_service_tier": self.requested_service_tier}),
+                }});
+            }
+        }
 
         let output_index = val["output_index"].as_u64().unwrap_or(0);
         let part_key = (output_index, val["content_index"].as_u64().unwrap_or(0));

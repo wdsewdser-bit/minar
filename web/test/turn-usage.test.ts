@@ -6,6 +6,15 @@ import { renderToString } from "solid-js/web";
 import { formatTurnUsage, turnUsageByRun } from "../src/turnCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { latestChatGptFast } from "../src/usageCore.ts";
+
+test("Fast reflects the latest observed Codex tier, not the requested tier", () => {
+  const priority = { type: "usage.recorded", data: { provider_id: "chatgpt", service_tier: "priority" } };
+  const defaultTier = { type: "usage.recorded", data: { provider_id: "chatgpt", requested_service_tier: "priority", service_tier: "default" } };
+  assert.equal(latestChatGptFast([priority]), true);
+  assert.equal(latestChatGptFast([priority, defaultTier]), false);
+  assert.equal(latestChatGptFast([{ ...priority, data: { ...priority.data, provider_id: "other" } }]), false);
+});
 
 const vite = await createServer({
   configFile: false,
