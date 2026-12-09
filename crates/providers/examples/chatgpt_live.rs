@@ -56,8 +56,45 @@ fn safe_error(e: ProviderError) -> String {
         .unwrap_or("unknown");
     format!("http_status={status} error_type={kind} (detail redacted; no unchanged retry)")
 }
+async fn team_fast_probe() -> Result<(), String> {
+    use harness_providers::chatgpt::session::{ChatGptSession, FastMode};
+    let session = Arc::new(ChatGptSession::default());
+    let a = session.team_probe_provider(FastMode::Off).await.map_err(|_| "no readable Team credential with at least 3 minutes remaining; no refresh attempted")?;
+    let b = session.team_probe_provider(FastMode::TeamOnly).await.map_err(|_| "Team credential unavailable")?;
+    for n in 1..=3 {
+        for (group, provider) in [("A", &a), ("B", &b)] {
+            let message = Message { id: "probe".into(), seq: 1, role: Role::User,
+                blocks: vec![Block::Text { text: "写 400 字关于海的短文。".into() }], extracted_notes: vec![], skeletal_summary: String::new(),
+                canonical_bytes_ref: None, source: Provenance::User { device_id: "probe".into() }, is_pinned: false, complete: true, native_items: vec![] };
+            let wire = provider.prepare(PreparedRequest { session_id: "probe".into(), run_id: format!("{group}-{n}").into(), step_id: "step".into(),
+                provider_id: "chatgpt".into(), model_id: "gpt-6.2-sol".into(), tier: Tier::Low, thinking: ThinkingLevel::Low,
+                quota_bucket_id: native::QUOTA_BUCKET.into(), system_layers: vec![], messages: vec![message], tools_schema: serde_json::json!([]), max_output_tokens: 512 }).map_err(safe_error)?;
+            println!("{group}{n} payload_keys={:?}", wire.payload.as_object().unwrap().keys().collect::<Vec<_>>());
+            let mut stream = provider.start(wire, CancellationToken::new()).await.map_err(safe_error)?;
+            let (mut first, mut output, mut created, mut completed, mut done) = (None, None, None, None, false);
+            while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+                match event.map_err(safe_error)? {
+                    ModelEvent::TextDelta { .. } | ModelEvent::ReasoningDelta { .. } => { first.get_or_insert_with(std::time::Instant::now); }
+                    ModelEvent::Usage { usage } => output = Some(usage.output_tokens),
+                    ModelEvent::NativeItemCaptured { item } if item.kind == "service_tier" => {
+                        let value = item.payload["service_tier"].as_str().map(str::to_owned);
+                        if item.payload["event"] == "response.created" { created = value; } else { completed = value; }
+                    }
+                    ModelEvent::Finished { .. } => { done = true; break; }
+                    _ => {}
+                }
+            }
+            let seconds = first.ok_or("no first token")?.elapsed().as_secs_f64();
+            let tokens = output.filter(|_| done && seconds > 0.0).ok_or("no completed usage")?;
+            println!("{group}{n} created={created:?} completed={completed:?} output_tokens={tokens} generation_seconds={seconds:.3} tokens_per_second={:.2}", tokens as f64 / seconds);
+        }
+    }
+    Ok(())
+}
+
 async fn run() -> Result<(), String> {
     let args = std::env::args().collect::<Vec<_>>();
+    if args.iter().any(|a| a == "--team-fast-probe") { return team_fast_probe().await; }
     let plus = args.iter().any(|a| a == "--plus-check");
     let path = if plus {
         std::path::PathBuf::from(

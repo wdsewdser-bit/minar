@@ -499,8 +499,21 @@ fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<(
     Ok(())
 }
 
-/// Only matching configured accounts can spend a quota notification. In particular,
-/// switching or signing out of ChatGPT cannot resume an earlier account's work on the new one.
+fn is_chatgpt_route(registry: &ProviderRegistry, provider: &str, account: &str) -> bool {
+    account.starts_with("gpt:") && registry.get_provider(provider)
+        .is_some_and(|entry| crate::usage::provider_class(&entry.kind) == "gpt")
+}
+
+fn notice_kind(payload: &Value) -> Option<&str> {
+    payload["kind"].as_str().or_else(|| payload["job_kind"].as_str())
+}
+
+pub(super) fn stale_chatgpt_wrap(registry: &ProviderRegistry, payload: &Value) -> bool {
+    if notice_kind(payload) != Some("quota.wrap") { return false; }
+    let (Some(provider), Some(account)) = (payload["provider_id"].as_str(), payload["quota_account"].as_str()) else { return false; };
+    is_chatgpt_route(registry, provider, account) && gpt_account(registry).is_some_and(|active| active != account)
+}
+
 pub(super) fn route_matches(registry: &ProviderRegistry, payload: &Value) -> bool {
     match (
         payload["provider_id"].as_str(),
@@ -508,7 +521,11 @@ pub(super) fn route_matches(registry: &ProviderRegistry, payload: &Value) -> boo
         payload["quota_account"].as_str(),
     ) {
         (Some(provider), Some(model), Some(account)) => {
-            current_account(registry, provider, model).as_deref() == Some(account)
+            if notice_kind(payload) == Some("quota.resume") && is_chatgpt_route(registry, provider, account) {
+                registry.chatgpt.has_available_account()
+            } else {
+                current_account(registry, provider, model).as_deref() == Some(account)
+            }
         }
         _ => false,
     }
@@ -665,11 +682,14 @@ impl RuntimeService {
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
-        // A stale high meter is not a veto after the safety period. A signed-out
-        // or changed account is still not allowed to consume its old wait.
+        // Keep the original wait key for receipts, but a due ChatGPT wake can use the pool.
         let due = due.into_iter().filter(|(target, _)| {
-            current_account(&self.registry, &target.provider, &target.model).as_deref()
-                == Some(target.account.as_str())
+            if is_chatgpt_route(&self.registry, &target.provider, &target.account) {
+                self.registry.chatgpt.has_available_account()
+            } else {
+                current_account(&self.registry, &target.provider, &target.model).as_deref()
+                    == Some(target.account.as_str())
+            }
         }).collect();
         team::release(&self.store, due, now)?;
         let pending = self.store.read_with(|c| {
@@ -685,7 +705,7 @@ impl RuntimeService {
             .into_iter()
             .filter_map(|(sid, payload)| {
                 let payload = serde_json::from_str(&payload).ok()?;
-                route_matches(&self.registry, &payload).then_some(sid)
+                (route_matches(&self.registry, &payload) || stale_chatgpt_wrap(&self.registry, &payload)).then_some(sid)
             })
             .collect();
         for sid in sessions {

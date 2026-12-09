@@ -292,6 +292,18 @@ impl ChatGptSession {
         self.active().ok().map(|account| account.user_id.unwrap_or(account.account_id))
     }
 
+    pub fn has_available_account(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.test_account.lock().unwrap().is_some() { return true; }
+        let accounts = self.accounts.lock().unwrap();
+        let now = quota_now_ms();
+        if accounts.auto_rotate {
+            accounts.entries.iter().any(|account| account.cooldown(now).is_none())
+        } else {
+            accounts.active().is_some()
+        }
+    }
+
     pub fn current_account_key(&self) -> Option<String> {
         #[cfg(feature = "test-support")]
         if let Some(id) = self.test_account.lock().unwrap().as_deref() {
@@ -699,6 +711,34 @@ impl ChatGptSession {
             json!({"verification_url":format!("{}/codex/device",native::ISSUER),"user_code":prompt_code,"interval":interval,"expires_in":900,"method":"device"}),
         )
     }
+    /// Read-only live probe: isolate a Team account and never refresh its credential.
+    #[doc(hidden)]
+    pub async fn team_probe_provider(self: &Arc<Self>, mode: FastMode) -> Result<Arc<dyn RequestProvider>, AuthError> {
+        struct ReadOnly(TokenSet);
+        impl TokenKeyring for ReadOnly {
+            fn load(&self) -> Result<Option<TokenSet>, AuthError> { Ok(Some(self.0.clone())) }
+            fn store(&self, _: &TokenSet) -> Result<(), AuthError> { Err(AuthError::KeyringUnavailable) }
+        }
+        struct NoRefresh;
+        impl OAuthTransport for NoRefresh {
+            fn exchange(&self, _: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>> { Box::pin(async { Err(AuthError::LoginRequired) }) }
+            fn refresh(&self, _: TokenSet) -> BoxFuture<Result<TokenSet, AuthError>> { Box::pin(async { Err(AuthError::LoginRequired) }) }
+        }
+        let _op = self.operation.lock().await;
+        self.load()?;
+        let accounts = self.accounts.lock().unwrap();
+        for mut account in accounts.entries.iter().filter(|a| a.is_team()).cloned() {
+            let Some(tokens) = self.storage.slot(&account.record.slot)?.load()? else { continue };
+            if tokens.expires_at_secs <= auth::unix_now() + 180 { continue; }
+            account.auth = Arc::new(AuthManager::new(true, native::ISSUER.into(), tokens.account_id.clone(), Arc::new(ReadOnly(tokens)), Arc::new(NoRefresh))?);
+            let isolated = Arc::new(Self { accounts: Mutex::new(Accounts {
+                active: Some(account.record.key.clone()), entries: vec![account], auto_rotate: false, fast_mode: mode,
+            }), loaded: AtomicBool::new(true), ..Default::default() });
+            return Ok(isolated.provider(None));
+        }
+        Err(AuthError::LoginRequired)
+    }
+
     pub fn provider(
         self: &Arc<Self>,
         resolver: Option<Arc<dyn ImageResolver>>,

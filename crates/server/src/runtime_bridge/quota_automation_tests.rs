@@ -476,6 +476,45 @@ async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
 }
 
 #[harness_fixture_test::test]
+async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
+    use harness_types::{PreparedRequest, Message, NativeItem};
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    registry.register(ProviderEntry { id: "chatgpt".into(), kind: "chatgpt".into(), base_url: "".into(),
+        models: vec!["fixture".into()], has_key: true, provider: Some(f.model.clone()) });
+    registry.chatgpt.set_test_account("old");
+    let account = current_account(registry, "chatgpt", "fixture").unwrap();
+    let payload = json!({"kind":"quota.wrap","provider_id":"chatgpt","model_id":"fixture","quota_account":account});
+    assert!(route_matches(registry, &payload));
+    assert!(!stale_chatgpt_wrap(registry, &payload));
+    registry.chatgpt.set_test_account("new");
+    assert!(stale_chatgpt_wrap(registry, &payload));
+    let mut resume = payload.clone();
+    resume["kind"] = json!("quota.resume");
+    assert!(route_matches(registry, &resume));
+    for (i, notice) in [payload, resume].into_iter().enumerate() {
+        let mut message: Message = serde_json::from_value(json!({
+            "id":"notice", "seq":0, "role":"user", "blocks":[{"type":"text","text":"quota recovery test"}],
+            "source":{"kind":"core_synthetic"}, "extracted_notes":[], "skeletal_summary":"", "is_pinned":false, "complete":true, "native_items":[]
+        })).unwrap();
+        message.native_items.push(NativeItem { backend:"harness".into(),kind:"job_notification".into(),payload:notice });
+        let request = PreparedRequest { session_id:f.create().into(), run_id:format!("quota-{i}").into(), step_id:"step".into(),
+            provider_id:"chatgpt".into(), model_id:"fixture".into(), tier:harness_types::Tier::Low, thinking:harness_types::ThinkingLevel::Low,
+            quota_bucket_id:"chatgpt:default".into(), system_layers:vec![], messages:vec![message], tools_schema:json!({"tools":[]}),max_output_tokens:16 };
+        let run_id = request.run_id.to_string();
+        let result = harness_runtime::RuntimeBackend::run_step(registry.as_ref(), request, tokio_util::sync::CancellationToken::new()).await;
+        assert!(result.is_ok(), "unexpected provider error: {:?}", result.err());
+        f.service.store.write_with(move |tx, _| { tx.execute("UPDATE run SET state=?2 WHERE id=?1", (run_id, "succeeded"))?; Ok(()) }).unwrap();
+    }
+    let started = f.model.requests.lock().unwrap();
+    assert_eq!(started.len(), 2);
+    assert!(started[0].messages.iter().all(|m| m.native_items.iter().all(|i| i.kind != "job_notification")));
+    assert!(started[1].messages.iter().any(|m| m.native_items.iter().any(|i| i.kind == "job_notification")));
+    drop(started);
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
 async fn settings_are_enabled_by_default_and_patch_persisted() {
     let f = Fixture::new();
     let defaults = json!({"config":{"enabled":true,"threshold_percent":90}});

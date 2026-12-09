@@ -24,6 +24,7 @@ export interface QuotaProps {
   deviceId?: string;
   /** 主会话回合进行中 / A main-session turn is running. */
   turnRunning?: boolean;
+  chatGptFast?: boolean;
   /** usage.get 的当前供应商归属；缺省时（旧后端）按全部额度显示 / Current provider attribution from usage.get. */
   current?: CurrentProvider | null;
 }
@@ -119,6 +120,7 @@ export function QuotaIndicator(props: QuotaProps) {
           <span class={`status-dot status-${props.connection}`} aria-label={connectionLabel(props.connection)} />
           <Show when={showQuota()}>
             <span>{label()}</span>
+            <Show when={props.current?.provider_id === "chatgpt" && props.chatGptFast}><small>Fast</small></Show>
             <span class="meter" aria-hidden="true"><i style={{ width: `${worst() ?? 0}%` }} /></span>
             <span class="mono">{worst() === null ? "—" : `${Math.round(worst()!)}%`}</span>
             <span class="sep" aria-hidden="true" />

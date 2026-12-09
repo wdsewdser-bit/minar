@@ -150,6 +150,8 @@ pub struct RequestMeter {
     pub usage: Option<TokenUsage>,
     pub usage_is_partial: bool,
     pub actual_model: Option<String>,
+    pub service_tier: Option<String>,
+    pub requested_service_tier: Option<String>,
 }
 impl RequestMeter {
     pub fn new(
@@ -164,6 +166,8 @@ impl RequestMeter {
             usage: None,
             usage_is_partial: false,
             actual_model: None,
+            service_tier: None,
+            requested_service_tier: None,
         };
         if let Some(store) = &meter.store {
             let req = request.clone();
@@ -200,7 +204,7 @@ impl RequestMeter {
     /// Rebind an existing metered request without recording another request start.
     pub fn attach_existing(store: Option<std::sync::Arc<Store>>, request: PreparedRequest,
         usage: Option<TokenUsage>, usage_is_partial: bool, actual_model: Option<String>) -> Self {
-        Self { write_failed: false.into(), store, request, usage, usage_is_partial, actual_model }
+        Self { write_failed: false.into(), store, request, usage, usage_is_partial, actual_model, service_tier: None, requested_service_tier: None }
     }
 
     /// Fence acknowledgment requires success. While parked, dropping this meter must not write.
@@ -220,6 +224,8 @@ impl RequestMeter {
             let req = self.request.clone();
             let usage = self.usage.clone();
             let partial = self.usage_is_partial;
+            let service_tier = self.service_tier.clone();
+            let requested_service_tier = self.requested_service_tier.clone();
             let model = self
                 .actual_model
                 .clone()
@@ -248,6 +254,7 @@ impl RequestMeter {
                     let quota = usage.quota_bucket_id.as_ref().unwrap_or(&req.quota_bucket_id);
                     let payload = json!({
                         "usage_id": format!("usage:{run}:{key}"), "run_id": run,
+                        "provider_id": req.provider_id, "service_tier": service_tier, "requested_service_tier": requested_service_tier,
                         "request_key": key, "quota_bucket_id": quota, "source": "reported",
                         "normalized": {
                             "quota_bucket_id": quota, "source": "reported",

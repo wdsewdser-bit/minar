@@ -170,6 +170,14 @@ impl Drain {
             if rows.is_empty() { continue; }
             let route = if rows[0].kind.starts_with("quota.") {
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
+                if quota_automation::stale_chatgpt_wrap(&self.registry, &payload) {
+                    let id = rows[0].id.clone();
+                    store.write_with(move |tx, _| {
+                        harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms())?;
+                        Ok(())
+                    })?;
+                    continue;
+                }
                 if !quota_automation::route_matches(&self.registry, &payload) { continue; }
                 let text = |key: &str| payload[key].as_str().map(str::to_owned);
                 if rows[0].kind == "quota.resume" {

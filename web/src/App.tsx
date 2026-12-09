@@ -14,7 +14,7 @@ import { hasActiveModal } from "./modalStack.ts";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { formatElapsed, idleBackgroundNote, runActivity } from "./runStatusCore.ts";
-import { lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
+import { latestChatGptFast, lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
 import { MessageList } from "./Messages.tsx";
 import { ChildSessionOpener, SubagentLive, ToolContentReader, type SubagentLiveInfo } from "./ToolActivity.tsx";
 import { SubagentDetail, SubagentList, SubagentListStatus, TeamCards, childNearBottom, childScroller, followChildSessionEvents, type ChildTab, type ListMemory } from "./SubagentPanel.tsx";
@@ -1826,6 +1826,7 @@ export function App() {
     // provider's last usage sample. During a run show actual attribution.
     current: running() || currentProvider()?.provider_id === currentTarget().provider_id ? currentProvider() : null,
     order: quotaOrder,
+    chatGptFast: latestChatGptFast(activeSession()?.events ?? []),
     buckets: state().quotaBuckets,
     cacheMs: panelCacheMs(),
     cacheKeepalive:cacheKeepalive(),
