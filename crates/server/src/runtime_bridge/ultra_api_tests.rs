@@ -706,7 +706,7 @@ async fn ultra_quota_root_then_lead_then_member_and_bills_each_real_resume() {
     let initial_root_requests = p.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str()==root).count();
 
     // Weekly-only threshold has a durable recipient but cannot schedule a wait or a probe.
-    rt.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{
+    rt.registry.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{
         "secondary_window":{"used_percent":90,"limit_window_seconds":604800,"reset_at":now/1000+36000}
     }}), now);
     rt.quota_tick(now).unwrap();
@@ -866,7 +866,7 @@ async fn ultra_team_standby_and_finished_cards_make_no_keeper_requests_across_tt
     idle_notice_checkpoint(rt,&root).await;
     let request_count = p.requests.lock().unwrap().len();
     let now = rt.registry.clock.now_ms();
-    rt.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{
+    rt.registry.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{
         "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":now/1000+600}
     }}),now);
     rt.quota_tick(now).unwrap();
@@ -906,7 +906,7 @@ async fn check_root_quota_notice_at_next_request(with_card: bool) {
     send(&f,&sid,"ultra-root-warning").await;
     until(|| !p.requests.lock().unwrap().is_empty()).await;
     let now=auth::now_ms();
-    rt.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{
+    rt.registry.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{
         "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":now/1000+600}
     }}),now);
     rt.quota_tick(now).unwrap();

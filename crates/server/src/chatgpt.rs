@@ -58,16 +58,28 @@ impl RuntimeService {
         let session = &self.registry.chatgpt;
         let result = match method {
             "chatgpt.status" => session.status().await,
-            "chatgpt.login" => match params["method"].as_str().unwrap_or("browser") {
-                "browser" => session.browser_begin().await,
-                "device" => session.device_begin().await,
+            "chatgpt.login" | "chatgpt.add" => match params["method"].as_str().unwrap_or("browser") {
+                "browser" => session.browser_begin(method == "chatgpt.add").await,
+                "device" => session.device_begin(method == "chatgpt.add").await,
                 _ => return Err(Error::invalid()),
             },
             "chatgpt.import" => session
                 .import_codex()
                 .await
                 .map(|_| json!({"imported":true})),
-            "chatgpt.logout" => session.logout().await.map(|_| json!({"logged_in":false})),
+            "chatgpt.logout" => match session.logout().await {
+                Ok(()) => session.status().await,
+                Err(error) => Err(error),
+            },
+            "chatgpt.switch" | "chatgpt.delete" => {
+                let key = params["key"].as_str().ok_or_else(Error::invalid)?;
+                let changed = if method == "chatgpt.switch" {
+                    session.switch_account(key).await
+                } else {
+                    session.delete_account(key).await
+                };
+                match changed { Ok(()) => session.status().await, Err(error) => Err(error) }
+            },
             _ => return Err(Error::invalid()),
         }
         .map_err(|e| match e {
@@ -80,10 +92,13 @@ impl RuntimeService {
             harness_providers::chatgpt::AuthError::InvalidTokens => {
                 Error::rpc(-32007, "CHATGPT_INVALID_CREDENTIALS")
             }
+            harness_providers::chatgpt::AuthError::AccountNotFound => Error::rpc(-32602, "CHATGPT_ACCOUNT_NOT_FOUND"),
             _ => Error::rpc(-32007, "CHATGPT_LOGIN_FAILED"),
         })?;
         if method == "chatgpt.import"
             || method == "chatgpt.logout"
+            || method == "chatgpt.switch"
+            || method == "chatgpt.delete"
             || method == "chatgpt.status"
                 && result["logged_in"] == true
                 && self.registry.chatgpt.models().is_empty()

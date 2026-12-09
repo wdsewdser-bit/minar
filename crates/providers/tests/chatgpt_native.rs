@@ -173,6 +173,9 @@ async fn permanent_refresh_errors_are_sanitized_and_not_replayed() {
         .refresh(TokenSet {
             issuer: base.clone(),
             account_id: "alice".into(),
+            chatgpt_account_user_id: None,
+            email: None,
+            display_name: None,
             access_token: "access-a".into(),
             refresh_token: "refresh-secret".into(),
             expires_at_secs: 0,
@@ -223,6 +226,9 @@ async fn http_401_refresh_replay_headers_payload_and_quota_are_end_to_end() {
     let memory = Arc::new(Memory(Mutex::new(Some(TokenSet {
         issuer: base.clone(),
         account_id: "alice".into(),
+        chatgpt_account_user_id: None,
+        email: None,
+        display_name: None,
         access_token: "access-a".into(),
         refresh_token: "refresh-a".into(),
         expires_at_secs: auth::unix_now() + 3600,

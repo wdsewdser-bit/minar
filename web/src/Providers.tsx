@@ -22,7 +22,7 @@ export function providerDeleteError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   const code = (err as { codeName?: string } | null)?.codeName ?? raw;
   if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
-  if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；请用上方“取消登录”退出";
+  if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；可在上方管理订阅账号";
   if (/KEY_DELETE_FAILED/.test(code + raw)) return "本地密钥清理失败，供应商未删除";
   if (/FORBIDDEN/.test(raw)) return "当前设备没有管理权限";
   return "删除失败：" + raw.split(/\r?\n/)[0];

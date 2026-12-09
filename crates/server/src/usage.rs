@@ -19,7 +19,7 @@ pub fn get(registry: &ProviderRegistry) -> Value {
         if let Some(cache)=&claude {bucket["windows"]=cache["windows"].clone();bucket["observed_at_ms"]=cache["observed_at_ms"].clone();bucket["stale"]=cache["stale"].clone();}
     }
     result["unknown_fields"]["claude"]=json!(claude.as_ref().is_none_or(|c|c["windows"].as_array().is_none_or(|a|a.is_empty())));
-    let quota=registry.chatgpt.quota.lock().unwrap().clone();
+    let quota=registry.chatgpt.quota_snapshot();
     let stale=quota.observed_at_ms.is_none_or(|at|crate::auth::now_ms().saturating_sub(at)>300_000);
     result["quota_buckets"].as_array_mut().unwrap().push(json!({"quota_bucket_id":"gpt:subscription","provider_id":"chatgpt","provider_class":"gpt","label":"GPT 订阅","windows":quota.windows,"observed_at_ms":quota.observed_at_ms,"stale":stale,"unavailable_reason":if quota.windows.is_empty(){Some("暂无数据")}else{None}}));
     let reason=unavailable_reason(cache.as_ref().and_then(|c|c.error.as_deref()));

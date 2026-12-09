@@ -148,8 +148,8 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
                     .find(|w| w["id"] == period.id())?;
                 Some((w["used_percent"].as_f64()?, w["reset_at_ms"].as_i64()?))
             })
-        } else if account.starts_with("gpt:") {
-            let quota = registry.chatgpt.quota.lock().unwrap();
+        } else if let Some(key) = account.strip_prefix("gpt:") {
+            let Some(quota) = registry.chatgpt.quota_snapshot_for_key(key) else { continue };
             let length = if period == Period::FiveHour {
                 300
             } else {

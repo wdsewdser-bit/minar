@@ -183,6 +183,24 @@ fn account(v: &Value) -> Option<&str> {
         .as_str()
         .or_else(|| v["chatgpt_account_id"].as_str())
 }
+fn user_id(v: &Value) -> Option<&str> {
+    v["https://api.openai.com/auth"]["chatgpt_account_user_id"]
+        .as_str()
+        .or_else(|| v["chatgpt_account_user_id"].as_str())
+        .filter(|s| !s.is_empty())
+}
+
+fn email(v: &Value) -> Option<&str> {
+    v["email"].as_str().or_else(|| v["https://api.openai.com/profile"]["email"].as_str())
+}
+
+pub(super) fn recover_identity(tokens: &mut TokenSet) {
+    if let Some(v) = claims(&tokens.access_token) {
+        tokens.chatgpt_account_user_id = tokens.chatgpt_account_user_id.take().or_else(|| user_id(&v).map(str::to_owned));
+        tokens.email = tokens.email.take().or_else(|| email(&v).map(str::to_owned));
+    }
+}
+
 fn tokens_from_response(
     v: &Value,
     previous: Option<&TokenSet>,
@@ -201,6 +219,12 @@ fn tokens_from_response(
     if previous.is_some_and(|p| p.account_id != account_id) {
         return Err(AuthError::IdentityMismatch);
     }
+    let chatgpt_account_user_id = id_claims.as_ref().and_then(user_id)
+        .or_else(|| access_claims.as_ref().and_then(user_id));
+    let previous_id = previous.and_then(|p| p.chatgpt_account_user_id.as_deref());
+    if matches!((previous_id, chatgpt_account_user_id), (Some(old), Some(new)) if old != new) {
+        return Err(AuthError::IdentityMismatch);
+    }
     let refresh_token = if v.get("refresh_token").is_some() {
         required(v, "refresh_token")?
     } else {
@@ -216,6 +240,9 @@ fn tokens_from_response(
     Ok(TokenSet {
         issuer: issuer.into(),
         account_id,
+        chatgpt_account_user_id: chatgpt_account_user_id.or(previous_id).map(str::to_owned),
+        email: id_claims.as_ref().and_then(email).or_else(|| access_claims.as_ref().and_then(email)).map(str::to_owned).or_else(|| previous.and_then(|p| p.email.clone())),
+        display_name: id_claims.as_ref().and_then(|v| v["name"].as_str()).map(str::to_owned).or_else(|| previous.and_then(|p| p.display_name.clone())),
         access_token,
         refresh_token,
         expires_at_secs,
@@ -261,6 +288,9 @@ pub fn parse_codex_auth(text: &str) -> Result<TokenSet, AuthError> {
     Ok(TokenSet {
         issuer: ISSUER.into(),
         account_id,
+        chatgpt_account_user_id: id_claims.as_ref().and_then(user_id).or_else(|| user_id(&access_claims)).map(str::to_owned),
+        email: id_claims.as_ref().and_then(email).or_else(|| email(&access_claims)).map(str::to_owned),
+        display_name: id_claims.as_ref().and_then(|v| v["name"].as_str()).map(str::to_owned),
         access_token,
         refresh_token,
         expires_at_secs,
