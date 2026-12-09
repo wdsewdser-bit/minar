@@ -94,7 +94,7 @@ test("renders report outside group as progress text (not tool card), and old ses
     ev(7, "message.part", { message_id: "m1", kind: "text", text: "已修复。" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: makeSession(eventsWithReport) }));
-  assert.match(html, /class="fold flow-group"/);
+  assert.match(html, /class="fold act flow-group"/);
   assert.match(html, /2 步/);
   assert.match(html, /搜索符号 B/);
   assert.match(html, /class="flow-report"[^>]*>[\s\S]*?已找到问题根因，接下来运行测试。/);
@@ -110,7 +110,7 @@ test("renders report outside group as progress text (not tool card), and old ses
     ev(6, "message.part", { message_id: "m1", kind: "text", text: "完成。" }),
   ];
   const legacyHtml = renderToString(() => ReplayTimeline({ session: makeSession(legacyEvents) }));
-  assert.match(legacyHtml, /class="fold flow-group"/);
+  assert.match(legacyHtml, /class="fold act flow-group"/);
   assert.match(legacyHtml, /2 步/);
   assert.match(legacyHtml, /旧会话改代码/);
 });
@@ -124,7 +124,7 @@ test("failed tools mark group header and interactive tools stay visible outside 
     ev(5, "tool.state", { call_id: "c2", name: "edit", state: "pending", rationale: "等待用户确认修改" }),
   ];
   const html = renderToString(() => ReplayTimeline({ session: makeSession(events) }));
-  assert.match(html, /class="fold flow-group is-failed"/);
+  assert.match(html, /class="fold act flow-group is-failed"/);
   assert.match(html, /1 项失败/);
   assert.match(html, /class="flow-group-alerts"[\s\S]*?等待用户确认修改/);
 });

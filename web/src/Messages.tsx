@@ -261,9 +261,10 @@ export function MessageList(props: MessageListProps) {
       <Show when={props.waiting}>
         {(w) => (
           <div class="run-status" role="status">
-            <span class="spinner" aria-hidden="true" />
-            <span class="run-elapsed">回合已运行 {formatElapsed(w().seconds)}</span>
+            {/* 活动在前，计时退后 / Activity leads; timings recede. */}
+            <span class="act-dot is-running" aria-hidden="true" />
             <span class="run-activity">{w().activity ?? "思考中"}{w().phase ? ` · ${zhOnly(w().phase!)}` : ""}</span>
+            <span class="run-elapsed">回合已运行 {formatElapsed(w().seconds)}</span>
             <Show when={typeof w().lastOutputSeconds === "number"}><span class="t run-last">最后输出 {w().lastOutputSeconds} 秒前</span></Show>
           </div>
         )}
@@ -370,7 +371,7 @@ function ToolGroup(props: {
   return (
     <div class="fold-wrap flow-group-wrap">
       <details
-        class={`fold flow-group${isRunning() ? " is-running" : ""}${failedCount() > 0 ? " is-failed" : ""}`}
+        class={`fold act flow-group${isRunning() ? " is-running" : ""}${failedCount() > 0 ? " is-failed" : ""}`}
         open={open()}
         onToggle={(e) => {
           setToggled(e.currentTarget.open);
@@ -378,8 +379,8 @@ function ToolGroup(props: {
         }}
       >
         <summary>
+          <span class={`act-dot is-${isRunning() ? "running" : failedCount() > 0 ? "failed" : "done"}`} aria-hidden="true" />
           <span class="chev" aria-hidden="true" />
-          <Show when={isRunning()}><span class="spinner sm" aria-hidden="true" /></Show>
           <span class="k">{`${stepCount()} 步`}</span>
           <span class="s">{actionSummary()}</span>
           <Show when={runningAgents() > 0}><span class="t group-agents">{`${runningAgents()} 个子代理运行中`}</span></Show>
@@ -611,8 +612,8 @@ function MessageItem(props: {
       <Show when={m().status === "interrupted" || m().status === "cancelled"}><div class="inline-note">已中断</div></Show>
       <Show when={isUser() && props.deliveryLabel}><div class="inline-note" role="status">{props.deliveryLabel}</div></Show>
       <Show when={m().role === "tool"}>
-        <details class="fold tool-result" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
-          <summary><span class="chev" aria-hidden="true" /><span class="k">工具结果</span> <span class="s">{m().text.split(/\r?\n/).find((l) => l.trim()) ?? ""}</span></summary>
+        <details class="fold act tool-result" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
+          <summary><span class="act-dot is-done" aria-hidden="true" /><span class="chev" aria-hidden="true" /><span class="k">工具结果</span> <span class="s">{m().text.split(/\r?\n/).find((l) => l.trim()) ?? ""}</span></summary>
           <pre class="fold-body">{isServer || toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
         </details>
       </Show>
@@ -635,8 +636,8 @@ function MessageItem(props: {
         <Show when={!props.footer}>
           <Show when={squashInfo(m())} fallback={<div class="msg-body"><Markdown text={m().text} /></div>}>
             {(info) => (
-              <details class="fold squash-summary" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
-                <summary><span class="chev" aria-hidden="true" /><span class="k">{squashLabel(info())}</span></summary>
+              <details class="fold act squash-summary" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
+                <summary><span class="act-dot is-done" aria-hidden="true" /><span class="chev" aria-hidden="true" /><span class="k">{squashLabel(info())}</span></summary>
                 <pre class="fold-body">{toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
               </details>
             )}

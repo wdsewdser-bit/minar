@@ -1362,3 +1362,160 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .msg .tool-result { margin: 0 0 var(--s1); }
 
 .revert-undo { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+
+/* =========================================================================
+   回合内的活动块（2026-12 重做）：思考、工具、步骤分组、预取、子代理、工具结果、压缩摘要、子会话过程。
+   折叠时是一行轻量的行：状态点 · 类型 · 摘要 · 耗时/字数 · 箭头；展开后成为带边框的卡片，
+   正文有独立的内边距、等宽输出和最大高度。状态点颜色沿用头部语义：
+   青 进行中 / 红 失败 / 琥珀 待处理 / 空心 中止 / 中性灰 完成。只作用于 .fold.act，账本与设置的折叠不受影响。
+   Turn activity blocks. Collapsed: one light row (dot, kind, summary, meta, chevron). Open: a bordered card
+   whose body has its own padding, monospace output and a max height. Scoped to .fold.act only.
+   ========================================================================= */
+.fold.act {
+  --act-pad-x: 8px;
+  --act-dot-col: 14px;
+  --act-gap: 8px;
+  /* 正文与摘要文字对齐 / Body text lines up with the summary text. */
+  --act-indent: calc(var(--act-pad-x) + var(--act-dot-col) + var(--act-gap));
+  /* 外扩一格，折叠时文字仍与正文列对齐 / Bleed out so collapsed text stays on the prose column. */
+  margin: 1px calc(-1 * var(--act-pad-x) - 1px);
+  border: 1px solid transparent;
+  border-radius: var(--r2);
+  transition: background-color 0.15s, border-color 0.15s;
+}
+.fold.act .fold.act { margin-inline: 0; }
+.fold.act > summary {
+  margin: 0; padding: 5px var(--act-pad-x); gap: var(--act-gap); min-height: 30px;
+  border-radius: calc(var(--r2) - 1px); line-height: 1.45;
+}
+.fold.act > summary:focus-visible { outline: 2px solid var(--ac); outline-offset: -2px; }
+.fold.act[open] { margin-block: 4px; border-color: var(--line); background: var(--surface); }
+.fold.act .fold.act[open] { background: var(--bg); }
+.fold.act[open] > summary { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+.fold.act.is-failed[open] { border-color: color-mix(in srgb, var(--danger) 35%, var(--line)); }
+.fold.act .k { font-weight: 500; }
+.fold.act .chev { opacity: 0.4; }
+.fold.act > summary:hover .chev, .fold.act > summary:focus-visible .chev, .fold.act[open] > summary .chev { opacity: 1; }
+
+/* 状态点 / Status dot */
+.act-dot { order: -1; flex: none; display: inline-grid; place-items: center; width: var(--act-dot-col, 14px); height: 14px; }
+.act-dot::before { content: ""; box-sizing: border-box; width: 7px; height: 7px; border-radius: 50%; background: color-mix(in srgb, var(--mute) 70%, var(--surface)); }
+.act-dot.is-running::before { background: var(--ac); animation: act-breathe 1.8s ease-out infinite; }
+.act-dot.is-failed::before { background: var(--danger); }
+.act-dot.is-attn::before { background: var(--attn); }
+.act-dot.is-stopped::before { background: var(--surface); border: 1.5px solid var(--mute); }
+@keyframes act-breathe {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ac) 55%, transparent); }
+  70%, 100% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--ac) 0%, transparent); }
+}
+
+/* 展开体 / Expanded body */
+.fold.act > .fold-body {
+  margin: 0; padding: 8px 12px 12px var(--act-indent); border-top: 1px solid var(--line);
+  font-size: var(--fs-sm); line-height: 1.6; color: var(--sub); min-width: 0;
+}
+.fold.act > .fold-body > :first-child { margin-top: 0; }
+.fold.act > .fold-body > :last-child { margin-bottom: 0; }
+.fold.act > .fold-body p { margin: 6px 0; }
+.fold.act > .fold-body .btn-secondary { margin: 2px 0 6px; }
+/* 工具输出：等宽、凹陷底、可滚动 / Tool output: monospace, sunken, scrollable. */
+.fold.act > .fold-body pre {
+  margin: 6px 0; padding: 8px 10px; max-height: min(50vh, 360px); overflow: auto;
+  background: var(--sunken); border: 1px solid var(--line); border-radius: var(--r1);
+  font: 12.5px/1.55 var(--mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+/* 整块就是 <pre> 的（工具结果、压缩摘要）：贴满卡片底部 / Whole-body <pre> fills the card bottom. */
+.fold.act > pre.fold-body {
+  padding: 10px 12px 12px var(--act-indent); max-height: min(55vh, 420px); overflow: auto;
+  background: var(--sunken); border: 0; border-top: 1px solid var(--line);
+  border-radius: 0 0 calc(var(--r2) - 1px) calc(var(--r2) - 1px);
+  font: 12.5px/1.6 var(--mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
+}
+/* 思考正文是散文，用界面字体；每段摘要标题单独成行 / Reasoning is prose: UI font, one bold title per part. */
+.fold.act > pre.thinking-body {
+  background: transparent; color: var(--sub);
+  font: var(--fs-sm)/1.7 var(--font); max-height: min(55vh, 440px);
+}
+.thinking-h { display: block; margin: 12px 0 2px; color: var(--text); font-weight: 600; }
+.thinking-h:first-child { margin-top: 0; }
+.thinking-p { display: block; white-space: pre-wrap; }
+.thinking-p + .thinking-p { margin-top: 8px; }
+.thinking-note { display: block; margin-top: 8px; color: var(--mute); font-size: var(--fs-xs); }
+.fold.thinking-fold > summary .s { color: var(--sub); }
+.fold.thinking-fold.is-running > summary .k { color: var(--ac-text); }
+.fold-line { padding-left: calc(var(--s2) + 14px); }
+
+/* 骨架占位：进行中还没有结果 / Skeleton while a running block has nothing to show yet. */
+.act-skeleton { display: flex; flex-direction: column; gap: 7px; padding: 4px 0 2px; }
+.act-skeleton i {
+  display: block; height: 8px; border-radius: 4px;
+  background: linear-gradient(90deg, var(--hover) 0%, var(--line-strong) 50%, var(--hover) 100%);
+  background-size: 200% 100%; animation: act-shimmer 1.5s ease-in-out infinite;
+}
+.act-skeleton i:nth-child(1) { width: 72%; }
+.act-skeleton i:nth-child(2) { width: 90%; }
+.act-skeleton i:nth-child(3) { width: 46%; }
+@keyframes act-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+
+/* 步骤分组：展开后是一条带竖线的时间线 / Step groups open into a timeline with a guide line. */
+.fold.act > .flow-group-body {
+  position: relative; isolation: isolate; margin: 0; padding: 4px 6px 6px; border-left: 0; border-top: 1px solid var(--line);
+}
+.fold.act > .flow-group-body::before {
+  content: ""; position: absolute; z-index: -1; left: calc(6px + 1px + var(--act-pad-x) + var(--act-dot-col) / 2 - 0.5px);
+  top: 16px; bottom: 16px; width: 1px; background: var(--line);
+}
+.fold.act > .flow-group-body .act-dot.is-stopped::before { background: var(--bg); }
+.fold.act .group-fail-badge { padding: 0 7px; border-radius: 999px; background: var(--danger-soft); font-size: var(--fs-xs); }
+.flow-group-alerts { margin-left: 0; padding-left: 0; }
+
+/* 子代理卡展开体：小标题 + 内容；结论按 Markdown 排版并限高滚动 / Subagent body: small labels, prose conclusion with a max height. */
+.fold.act .subagent-section { margin: 10px 0; }
+.fold.act .subagent-section:first-child { margin-top: 0; }
+.fold.act .subagent-section > strong { margin-bottom: 4px; color: var(--mute); font-weight: 600; letter-spacing: 0.02em; }
+.fold.act .subagent-section > p { margin: 0 0 4px; color: var(--text); }
+.fold.act .subagent-meta { margin: 6px 0; font-variant-numeric: tabular-nums; }
+.subagent-prose {
+  max-height: min(50vh, 380px); overflow: auto; padding: 8px 12px;
+  background: var(--bg); border: 1px solid var(--line); border-radius: var(--r1);
+}
+.subagent-prose .markdown-body { font-size: var(--fs-sm); line-height: 1.65; color: var(--text); }
+.subagent-prose .markdown-body > :last-child { margin-bottom: 0; }
+.fold.act details.nested { margin-top: 4px; }
+.fold.act details.nested > summary { width: fit-content; padding: 2px 0; }
+.fold.act details.nested > summary:hover { color: var(--text); }
+
+/* 子代理与预取卡上的绝对定位按钮跟着新行高走 / Absolute buttons follow the new row height. */
+.subagent-wrap > .sa-open { top: 4px; }
+.fold-wrap:has(.fold-action) > .fold-action { top: 3px; }
+
+/* 进度汇报的圆点与状态点同列 / Report dots share the status-dot column. */
+.flow-report { gap: 12px; padding-left: 4px; }
+
+/* 子会话面板里的过程与更早轮次：常驻边框的卡片 / Child-session process and earlier rounds: always-bordered cards. */
+.fold.act.cs-process, .fold.act.cs-earlier { margin: 0; padding: 0; border-color: var(--line); background: var(--bg); color: var(--sub); }
+.fold.act.cs-process[open] > summary, .fold.act.cs-earlier[open] > summary { margin-bottom: 0; border-bottom: 1px solid var(--line); }
+.fold.act.cs-process > :not(summary), .fold.act.cs-earlier > :not(summary) { margin: 8px 10px; }
+.fold.act.cs-process .fold.act[open], .fold.act.cs-earlier .fold.act[open] { background: var(--surface); }
+
+/* 回合状态行：活动在前、计时退后的胶囊 / Run status: a pill with the activity first and timings receding. */
+.run-status {
+  display: flex; width: fit-content; max-width: 100%; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+  margin: 6px 0; padding: 4px 12px 4px 8px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); font-size: var(--fs-sm); color: var(--sub);
+}
+.run-status .run-activity { color: var(--text); font-weight: 500; }
+.run-status .run-elapsed, .run-status .t { margin-left: 0; color: var(--mute); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.run-status .run-elapsed::before, .run-status .t::before { content: "·"; margin-right: 8px; color: var(--line-strong); }
+.run-status.run-idle { padding-left: 12px; }
+
+@media (max-width: 640px) {
+  .fold.act { --act-indent: 14px; }
+  .run-status { border-radius: var(--r2); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .fold.act { transition: none; }
+  /* 静止时用一圈淡色光晕表示进行中 / Without motion, a soft halo still marks a running dot. */
+  .act-dot.is-running::before { animation: none; box-shadow: 0 0 0 3px var(--ac-soft); }
+  .act-skeleton i { animation: none; background: var(--hover); }
+}
