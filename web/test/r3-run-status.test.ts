@@ -1,4 +1,28 @@
 import test from "node:test";import assert from "node:assert/strict";import {createInitialState,reduceState,backendNotices} from "../src/stateCore.ts";import {explainError} from "../src/providerCore.ts";
 const ev=(seq:number,type:string,data:any)=>({event_id:"e"+seq,stream_id:"s",seq:String(seq),gseq:String(seq),event_version:1,at_ms:seq,type,data,run_id:"r"});
-for(const late of [false,true])test("reply plus later failure is not a failed user send; replay order "+late,()=>{let s=createInitialState();const input=ev(1,"message.finalized",{message_id:"u",role:"user",text:"run commands"}),reply=ev(2,"message.finalized",{message_id:"a",role:"assistant",text:"exit code 3",complete:false}),finish=ev(3,"run.finished",{status:"failed",reason:"transport error reasoning_extraction"});for(const event of late?[input,finish,reply]:[input,reply,finish])s=reduceState(s,{type:"event.received",event});assert.equal(s.sessions.s.messages.find(m=>m.role==="user")?.status,undefined);assert.equal(s.sessions.s.messages.find(m=>m.role==="assistant")?.status,"partial");assert.doesNotMatch(explainError("transport error reasoning_extraction"),/连接中断或超时/);});
+for (const late of [false, true]) test("only the last reply shows the run failure; out of order " + late, () => {
+  let s = createInitialState();
+  const input = ev(1, "message.finalized", { message_id: "u", role: "user", text: "run commands" });
+  const earlier = ev(2, "message.finalized", { message_id: "a1", role: "assistant", text: "trying" });
+  const reply = ev(3, "message.finalized", { message_id: "a2", role: "assistant", text: "exit code 3", complete: false });
+  const reason = "transport error reasoning_extraction";
+  const finish = ev(4, "run.finished", { status: "failed", reason });
+  for (const event of late ? [input, finish, reply, earlier] : [input, earlier, reply, finish]) {
+    s = reduceState(s, { type: "event.received", event });
+  }
+  const messages = s.sessions.s.messages;
+  assert.deepEqual(messages.filter(m => m.status === "failed" || m.status === "partial" || m.failureReason).map(m => [m.message_id, m.status, m.failureReason]), [["a2", "partial", reason]]);
+  assert.doesNotMatch(explainError(reason), /连接中断或超时/);
+});
+
+test("only the user's message is marked failed when no reply was delivered", () => {
+  let s = createInitialState();
+  const reason = "tool loop: same call failed 8 times: bad input";
+  for (const event of [
+    ev(1, "message.finalized", { message_id: "u", role: "user", text: "run commands" }),
+    ev(2, "message.finalized", { message_id: "a", role: "assistant", text: "", complete: false }),
+    ev(3, "run.finished", { status: "failed", reason }),
+  ]) s = reduceState(s, { type: "event.received", event });
+  assert.deepEqual(s.sessions.s.messages.filter(m => m.status === "failed" || m.status === "partial" || m.failureReason).map(m => [m.message_id, m.status, m.failureReason]), [["u", "failed", reason]]);
+});
 test("queued and failed borrowed turn reasons remain visible",()=>{const events=[ev(1,"provider.warning",{code:"SLUMP_GUARD_QUEUED",message:"下一完整回合"}),ev(2,"provider.warning",{code:"SLUMP_GUARD_FALLBACK",message:"恢复原档，原因"})];assert.deepEqual(backendNotices(events),["下一完整回合","恢复原档，原因"]);});

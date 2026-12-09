@@ -27,9 +27,31 @@ function jobNotification(data: Record<string, unknown>): JobNotification | undef
     ? data.notification as JobNotification : undefined;
 }
 
-function markRunResult(messages:TimelineMessage[], runId:string|undefined, status:string, reason?:string):TimelineMessage[] {
-  const hasReply=messages.some(m=>m.run_id===runId&&m.role==="assistant"&&m.text.trim().length>0);
-  return messages.map(m=>m.run_id!==runId?m:{...m,status:m.role==="user"&&hasReply?undefined:status==="failed"&&hasReply?"partial":status,failureReason:reason});
+function markRunResult(messages: TimelineMessage[], runId: string | undefined, status: string, reason?: string): TimelineMessage[] {
+  if (runId === undefined) return messages;
+  const hasReply = messages.some(m => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
+  const failed = status === "failed" || status === "uncertain";
+  let lastMessage: TimelineMessage | undefined;
+  let lastUser: TimelineMessage | undefined;
+  if (failed) {
+    for (const m of messages) {
+      // System notifications do not render MessageItem alerts. Use durable order for late finalizations.
+      if (m.run_id !== runId || m.role === "system_notification" || !m.finalized) continue;
+      if (!lastMessage || compareDecimal(m.seq ?? "0", lastMessage.seq ?? "0") >= 0) lastMessage = m;
+      if (m.role === "user" && (!lastUser || compareDecimal(m.seq ?? "0", lastUser.seq ?? "0") >= 0)) lastUser = m;
+    }
+  }
+  const failureMessage = hasReply ? lastMessage : lastUser ?? lastMessage;
+  return messages.map(m => {
+    if (m.run_id !== runId) return m;
+    if (failed && m !== failureMessage) {
+      if (m.status === undefined && m.failureReason === undefined) return m;
+      return { ...m, status: undefined, failureReason: undefined };
+    }
+    const messageStatus = failed ? (status === "failed" && hasReply ? "partial" : status)
+      : m.role === "user" && hasReply ? undefined : status;
+    return { ...m, status: messageStatus, failureReason: reason };
+  });
 }
 
 // Event arrays and their entries are published immutably. Matching endpoints
@@ -824,14 +846,15 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           : live?.text ?? (typeof d.content_ref === "string" ? `[ref:${d.content_ref}]` : "");
       const restLive = { ...next.liveBlocks };
       delete restLive[messageId];
+      const terminal = evt.run_id ? next.events.find(e => e.type === "run.finished" && (e.run_id ?? e.data.run_id) === evt.run_id) : undefined;
       next = {
         ...next,
         liveBlocks: restLive,
         messages: upsertMessage(next.messages, {
           message_id: messageId,
           run_id: evt.run_id ?? undefined,
-          status: String(next.events.find(e=>e.type==="run.finished" && e.run_id===evt.run_id)?.data?.status ?? (d.finish==="cancelled"?"cancelled":"")),
-          failureReason: next.events.find(e=>e.type==="run.finished" && e.run_id===evt.run_id)?.data?.reason as string | undefined,
+          status: d.finish === "cancelled" ? "cancelled" : "",
+          failureReason: undefined,
           session_id: next.session_id,
           role: role === "system_notification" ? role : live?.role ?? role,
           notification: jobNotification(d),
@@ -856,8 +879,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
             : undefined,
         }),
       };
-      const terminal=next.events.find(e=>e.type==="run.finished"&&e.run_id===evt.run_id);
-      if(terminal)next={...next,messages:markRunResult(next.messages,evt.run_id,String(terminal.data.status),terminal.data.reason as string|undefined)};
+      if (terminal) next = { ...next, messages: markRunResult(next.messages, evt.run_id, String(terminal.data.status), typeof terminal.data.reason === "string" ? terminal.data.reason : undefined) };
       break;
     }
     case "permission.requested": {
