@@ -83,7 +83,7 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
           <span class={`act-dot ${props.live ? "is-running" : "is-done"}`} aria-hidden="true" />
           <span class="k">思考</span>
           <span class="s">{props.live ? "进行中 · " : ""}{thinkingPreview(props.reasoning ?? "", props.live)}</span>
-          <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={props.live}><span class="t thinking-len">{(props.reasoning ?? "").length} 字</span></Show>}><span class="t">{props.tokens} tok</span></Show>
+          <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={props.reasoning && !props.deferred}><span class="t thinking-len">{(props.reasoning ?? "").length} 字</span></Show>}><span class="t">{props.tokens} tok</span></Show>
           <span class="chev" aria-hidden="true" />
         </summary>
         {/* 滚动容器仍是 details 的直接子 <pre>，标题按块渲染在里面 / The scroller stays the details' direct <pre>; headings render inside it. */}
@@ -94,7 +94,6 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
               <strong class="thinking-h">{block().text}</strong>
             </Show>
           )}</Index>
-          <Show when={shown() && props.live && !props.reasoning}><span class="act-skeleton" aria-hidden="true"><i /><i /><i /></span></Show>
           <Show when={shown() && props.deferred}>
             <span class="thinking-note">{props.onLoadFull ? "（仅显示开头，正在加载完整思考…）" : "（仅显示开头，完整思考过长已截断）"}</span>
           </Show>

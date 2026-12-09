@@ -1416,10 +1416,11 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 }
 .fold.act > .fold-body > :first-child { margin-top: 0; }
 .fold.act > .fold-body > :last-child { margin-bottom: 0; }
-.fold.act > .fold-body p { margin: 6px 0; }
+.fold.act > .fold-body > p { margin: 6px 0; }
 .fold.act > .fold-body .btn-secondary { margin: 2px 0 6px; }
 /* 工具输出：等宽、凹陷底、可滚动 / Tool output: monospace, sunken, scrollable. */
-.fold.act > .fold-body pre {
+/* 只管工具卡自己的 <pre>，Markdown 里的代码块沿用正文样式 / Only the card's own <pre>; Markdown code blocks keep theirs. */
+.fold.act > .fold-body > pre, .fold.act .subagent-section > pre, .fold.act details.nested > pre {
   margin: 6px 0; padding: 8px 10px; max-height: min(50vh, 360px); overflow: auto;
   background: var(--sunken); border: 1px solid var(--line); border-radius: var(--r1);
   font: 12.5px/1.55 var(--mono); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere;
@@ -1486,7 +1487,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .fold.act details.nested > summary:hover { color: var(--text); }
 
 /* 子代理与预取卡上的绝对定位按钮跟着新行高走 / Absolute buttons follow the new row height. */
-.subagent-wrap > .sa-open { top: 4px; }
+@media not (pointer: coarse) { .subagent-wrap > .sa-open { top: 4px; } }
 .fold-wrap:has(.fold-action) > .fold-action { top: 3px; }
 
 /* 进度汇报的圆点与状态点同列 / Report dots share the status-dot column. */
@@ -1496,6 +1497,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .fold.act.cs-process, .fold.act.cs-earlier { margin: 0; padding: 0; border-color: var(--line); background: var(--bg); color: var(--sub); }
 .fold.act.cs-process[open] > summary, .fold.act.cs-earlier[open] > summary { margin-bottom: 0; border-bottom: 1px solid var(--line); }
 .fold.act.cs-process > :not(summary), .fold.act.cs-earlier > :not(summary) { margin: 8px 10px; }
+.fold.act.cs-process > .fold.act, .fold.act.cs-earlier > .fold.act { margin: 8px 10px; }
 .fold.act.cs-process .fold.act[open], .fold.act.cs-earlier .fold.act[open] { background: var(--surface); }
 
 /* 回合状态行：活动在前、计时退后的胶囊 / Run status: a pill with the activity first and timings receding. */

@@ -247,9 +247,9 @@ test("a tool left running by an interrupted run stops spinning once another run 
   const html = renderSession(events, "r2");
   const next = html.indexOf('data-message-id="u2"');
   assert.ok(next > 0);
-  assert.ok(!html.slice(0, next).includes('act-dot is-running'), "the interrupted run's tool must not show a running dot");
+  assert.ok(!/tool-card[^"]*is-running/.test(html.slice(0, next)), "the interrupted run's tool must not show a running dot");
   assert.match(html.slice(0, next), /已中断/);
-  assert.ok(html.slice(next).includes('act-dot is-running'), "the running run's tool still shows a running dot");
+  assert.ok(/tool-card[^"]*is-running/.test(html.slice(next)), "the running run's tool still shows a running dot");
 });
 
 test("a tool handed to the background by a steer shows as running in the background, not interrupted", () => {
@@ -329,7 +329,7 @@ test("a message arriving mid-run does not mark the run's earlier tool as interru
   const html = renderSession(events, "r1");
   const next = html.indexOf('data-message-id="u2"');
   assert.ok(next > 0);
-  assert.ok(html.slice(0, next).includes('act-dot is-running'), "the first block's tool is still running");
+  assert.ok(/tool-card[^"]*is-running/.test(html.slice(0, next)), "the first block's tool is still running");
 });
 
 // 线上：回合运行中到达的系统通知一直停在时间线末尾，没有任何说明。
