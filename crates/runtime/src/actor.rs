@@ -136,6 +136,8 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Host persists an event with run/step keys matching usage. Never changes routing.
     fn record_early_stop(&self, _context: &EarlyStopContext, _decision: &EarlyStopDecision, _resumed: bool, _reason: &str) {}
 
+    fn at_cache_rebuild(&self, _provider: &ProviderId) -> BoxFuture<()> { Box::pin(async {}) }
+
     fn cache_keepalive_policy(&self, _request:&PreparedRequest)->Option<crate::cache_keepalive::Policy> {None}
     fn cache_keepalive_quota(&self, _request:&PreparedRequest)->Option<f64> {None}
     /// Seconds until a pending subscription quota wake for this session (reset + resume delay).
@@ -3047,6 +3049,15 @@ where
 
         self.backend.cache_keepalive_invalidate(&self.session_id);
         let policy=self.backend.cache_keepalive_policy(&req);
+        let cache_rebuild = native_chatgpt && step_num == 1 && (
+            self.last_cache_activity_ms.is_none()
+            || policy.as_ref().zip(self.last_cache_activity_ms).is_some_and(|(p, last)| {
+                self.clock.now_ms().saturating_sub(last) as u64 >= p.ttl_secs.saturating_mul(1_000)
+            })
+            || self.cache_request.as_ref().is_some_and(|(prior, _)| {
+                prior.provider_id != req.provider_id || prior.model_id != req.model_id || prior.thinking != req.thinking
+            })
+        );
         if self.cache_request.as_ref().is_some_and(|(r,_)|r.provider_id!=req.provider_id || r.model_id!=req.model_id || r.thinking!=req.thinking) { self.cache_keeper.pause("model_or_effort_changed"); }
         self.cache_keeper.started=None;self.cache_keeper.count=0;self.cache_keeper.failures=0;
         self.cache_policy=policy;
@@ -3062,7 +3073,7 @@ where
         turn.cache_observations = Some(receiver);
         let handle = tokio::spawn(execute_backend_step(
             backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink,
-            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(), measure_native_finalization,
+            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(), measure_native_finalization, cache_rebuild,
         ));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
@@ -5395,6 +5406,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     cache_observations: mpsc::Sender<CacheRequestObservation>,
     fence: FenceSlot,
     measure_native_finalization: bool,
+    cache_rebuild: bool,
 ) -> Result<StepModelOutput, ProviderError> {
     let meter = hot::StepMeter {
         meter: harness_store::metering::RequestMeter::new(store.clone(), &req, epoch),
@@ -5404,6 +5416,13 @@ async fn execute_backend_step<B: RuntimeBackend>(
         return Err(ProviderError::Cancelled);
     }
 
+    if cache_rebuild {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            _ = backend.at_cache_rebuild(&req.provider_id) => {},
+        }
+    }
     let usage_backend = req.provider_id.as_str().to_owned();
     let stream = tokio::select! {
         biased;

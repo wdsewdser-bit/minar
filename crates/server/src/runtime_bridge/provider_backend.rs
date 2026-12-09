@@ -216,6 +216,14 @@ impl RuntimeBackend for SessionBackend {
                 .and_then(|s| auto_selection::load(&s, session.as_str()))
                 .is_some_and(|s| s.enabled(mode))
     }
+    fn at_cache_rebuild(&self, provider: &ProviderId) -> BoxFuture<()> {
+        let session = self.registry.chatgpt.clone();
+        let is_chatgpt = self.tier_cache_provider_kind(provider) == "chatgpt";
+        Box::pin(async move {
+            if is_chatgpt { let _ = session.rotate_at_cache_boundary().await; }
+        })
+    }
+
     fn tier_cache_provider_kind(&self, provider: &ProviderId) -> String {
         self.registry
             .get_provider(provider.as_str())

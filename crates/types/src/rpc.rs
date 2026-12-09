@@ -212,6 +212,11 @@ rpc_methods! {
     ChatGptLogin => "chatgpt.login",
     ChatGptImport => "chatgpt.import",
     ChatGptLogout => "chatgpt.logout",
+    ChatGptAdd => "chatgpt.add",
+    ChatGptSwitch => "chatgpt.switch",
+    ChatGptSetAutoRotate => "chatgpt.set_auto_rotate",
+    ChatGptSetFastMode => "chatgpt.set_fast_mode",
+    ChatGptDelete => "chatgpt.delete",
     DecisionGet => "decision.get",
     DecisionSet => "decision.set",
     /// 预热决策 API 连接池，无参数、立即返回 / Warm the decision pool; no params, returns at once.

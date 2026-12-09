@@ -40,6 +40,10 @@ pub enum AuthError {
     LoginRequired,
     #[error("OAuth identity mismatch; refusing account switch")]
     IdentityMismatch,
+    #[error("此 ChatGPT 账号已添加。请使用无痕窗口或设备码登录另一个账号。")]
+    DuplicateAccount,
+    #[error("ChatGPT account not found")]
+    AccountNotFound,
     #[error(
         "OAuth permanently rejected credentials (invalid_grant/revoked); explicit login required"
     )]
@@ -57,6 +61,18 @@ pub enum AuthError {
 pub struct TokenSet {
     pub issuer: String,
     pub account_id: String,
+    #[serde(default)]
+    pub chatgpt_account_user_id: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
     pub access_token: String,
     pub refresh_token: String,
     pub expires_at_secs: u64,

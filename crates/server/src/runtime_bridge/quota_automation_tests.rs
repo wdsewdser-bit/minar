@@ -442,11 +442,13 @@ async fn rejected_turn_persists_across_restart_and_obeys_pause_and_deadline() {
 #[harness_fixture_test::test]
 async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
     let f = Fixture::new();
+    f.service.registry.chatgpt.set_test_account("fixture");
+    let account = format!("gpt:{}", blake3::hash(b"fixture").to_hex());
     let now = 1_000;
     f.service
         .registry
         .chatgpt
-        .quota
+        .test_quota()
         .lock()
         .unwrap()
         .observe_usage(
@@ -458,7 +460,7 @@ async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
             }}]}),
             now,
         );
-    let samples = cached_windows(&f.service.registry, "gpt:fixture", now);
+    let samples = cached_windows(&f.service.registry, &account, now);
     assert_eq!(
         samples
             .iter()
@@ -469,7 +471,7 @@ async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
             (Period::FiveHour, 90.0, 1_900_000)
         ]
     );
-    assert!(cached_windows(&f.service.registry, "gpt:fixture", now + 300_001).is_empty());
+    assert!(cached_windows(&f.service.registry, &account, now + 300_001).is_empty());
     f.shutdown().await;
 }
 

@@ -75,6 +75,12 @@ fn token(expires_at_secs: u64) -> TokenSet {
     TokenSet {
         issuer: "https://issuer.example".into(),
         account_id: "alice".into(),
+        chatgpt_account_user_id: None,
+        email: None,
+        display_name: None,
+        plan_type: None,
+        workspace_id: None,
+        workspace_name: None,
         access_token: "access-old".into(),
         refresh_token: "refresh-old".into(),
         expires_at_secs,

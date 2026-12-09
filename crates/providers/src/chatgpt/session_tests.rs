@@ -1,4 +1,150 @@
 use super::*;
+
+#[cfg(feature = "chatgpt-experimental")]
+mod rotation {
+    use super::*;
+    use crate::{HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTransport, HttpTransportError};
+
+    #[derive(Default)]
+    struct Upstream {
+        sent: Mutex<Vec<String>>,
+        tiers: Mutex<Vec<Option<String>>>,
+        fail: Vec<&'static str>,
+    }
+    struct Empty;
+    impl futures_core::Stream for Empty {
+        type Item = Result<bytes::Bytes, ProviderError>;
+        fn poll_next(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(None)
+        }
+    }
+    impl HttpTransport for Upstream {
+        fn post_sse(&self, req: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+            let id = req.headers.iter().find(|(k,_)| k == "chatgpt-account-id").unwrap().1.clone();
+            self.sent.lock().unwrap().push(id.clone());
+            self.tiers.lock().unwrap().push(req.body["service_tier"].as_str().map(str::to_owned));
+            let exhausted = self.fail.contains(&id.as_str());
+            Box::pin(async move {
+                if exhausted {
+                    Err(HttpTransportError::Status(HttpStatusFailure {
+                        status: 429, retry_after_ms: None,
+                        body: r#"{"error":{"type":"usage_limit_reached"}}"#.into(),
+                    }))
+                } else {
+                    Ok(HttpSseResponse { status: 200, stream: Box::pin(Empty) })
+                }
+            })
+        }
+    }
+
+    async fn fixture(fail: Vec<&'static str>) -> (Arc<ChatGptSession>, Arc<Upstream>) {
+        let http = Arc::new(Upstream { fail, ..Default::default() });
+        let session = Arc::new(ChatGptSession { storage: Arc::new(MemoryVault::default()), transport: Some(http.clone()), ..Default::default() });
+        session.install(tokens("alice"), true).await.unwrap();
+        session.install(tokens("bob"), true).await.unwrap();
+        (session, http)
+    }
+
+    async fn start(s: &Arc<ChatGptSession>) -> Result<ModelStream, ProviderError> {
+        use harness_types::*;
+        let p = s.provider(None);
+        let wire = p.prepare(PreparedRequest {
+            session_id: "s".into(), run_id: "r".into(), step_id: "p".into(), provider_id: "chatgpt".into(),
+            model_id: "synthetic".into(), tier: Tier::Low, thinking: ThinkingLevel::Low,
+            quota_bucket_id: native::QUOTA_BUCKET.into(), system_layers: vec![], messages: vec![],
+            tools_schema: json!([]), max_output_tokens: 16,
+        })?;
+        p.start(wire, CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn same_user_can_add_personal_and_team_and_fast_tracks_rotation() {
+        let http = Arc::new(Upstream { fail: vec!["plus-workspace"], ..Default::default() });
+        let vault = Arc::new(MemoryVault::default());
+        let s = Arc::new(ChatGptSession { storage: vault.clone(), transport: Some(http.clone()), ..Default::default() });
+        let mut plus = tokens("plus-workspace");
+        plus.chatgpt_account_user_id = Some("same-user".into());
+        plus.plan_type = Some("plus".into());
+        let mut team = plus.clone();
+        team.account_id = "team-workspace".into();
+        team.plan_type = Some("team".into());
+        team.workspace_name = Some("Example Team".into());
+        s.install(plus.clone(), true).await.unwrap();
+        s.install(team.clone(), true).await.unwrap();
+        assert_ne!(ChatGptSession::key(&plus), ChatGptSession::key(&team));
+        assert_eq!(s.install(team.clone(), true).await, Err(AuthError::DuplicateAccount));
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["plus-workspace", "team-workspace"]);
+        assert_eq!(*http.tiers.lock().unwrap(), [None, Some("priority".into())]);
+        s.set_fast_mode(FastMode::Off).await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert_eq!(http.tiers.lock().unwrap().last(), Some(&None));
+        s.set_fast_mode(FastMode::All).await.unwrap();
+        let reopened = ChatGptSession { storage: vault, ..Default::default() };
+        reopened.load().unwrap();
+        let mut wire = WireRequest { request_key: "r".into(), provider_id: "chatgpt".into(), model_id: "synthetic".into(), wire_hash: String::new(), payload: json!({}) };
+        let personal = reopened.accounts.lock().unwrap().entries[0].clone();
+        reopened.apply_service_tier(&mut wire, &personal).unwrap();
+        assert_eq!(wire.payload, json!({"service_tier":"priority"}));
+    }
+
+    #[tokio::test]
+    async fn rotates_and_retries_once_on_quota_exhaustion() {
+        let (s, http) = fixture(vec!["alice"]).await;
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        let index = s.storage.load_index().unwrap().unwrap();
+        assert_eq!(index.active, Some(ChatGptSession::key(&tokens("bob"))));
+        assert!(index.accounts[0].cooldown.unwrap().estimated);
+    }
+
+    #[tokio::test]
+    async fn all_cooling_reports_earliest_and_does_not_send_again() {
+        let (s, http) = fixture(vec!["alice", "bob"]).await;
+        for _ in 0..2 {
+            let Err(ProviderError::RateLimited { message, retry_after_ms: Some(delay) }) = start(&s).await else { panic!("expected cooldown error"); };
+            assert!(message.contains("earliest recovery") && message.contains("local estimate"));
+            assert!((1..=300_000).contains(&delay));
+        }
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        let bob = ChatGptSession::key(&tokens("bob"));
+        s.switch_account(&bob).await.unwrap();
+        let index = s.storage.load_index().unwrap().unwrap();
+        assert!(index.accounts[0].cooldown.is_some());
+        assert!(index.accounts[1].cooldown.is_none());
+    }
+
+    fn observe(s: &ChatGptSession) {
+        for (account, used) in s.accounts.lock().unwrap().entries.iter().zip([90, 20]) {
+            account.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":used,"limit_window_seconds":18000}}}), quota_now_ms());
+        }
+    }
+
+    #[tokio::test]
+    async fn ninety_percent_switches_only_at_cache_boundary() {
+        let (s, http) = fixture(vec![]).await;
+        observe(&s);
+        assert!(start(&s).await.is_ok());
+        s.rotate_at_cache_boundary().await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+    }
+
+    #[tokio::test]
+    async fn disabled_rotation_leaves_active_and_cooldown_unchanged() {
+        let (s, http) = fixture(vec!["alice"]).await;
+        s.set_auto_rotate(false).await.unwrap();
+        observe(&s);
+        s.rotate_at_cache_boundary().await.unwrap();
+        assert!(matches!(start(&s).await, Err(ProviderError::RateLimited { .. })));
+        assert_eq!(*http.sent.lock().unwrap(), ["alice"]);
+        let index = s.storage.load_index().unwrap().unwrap();
+        assert!(!index.auto_rotate);
+        assert_eq!(index.active, Some(ChatGptSession::key(&tokens("alice"))));
+        assert!(index.accounts.iter().all(|a| a.cooldown.is_none()));
+    }
+}
+
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn keepalive_replays_original_account_wire_after_real_request() {
@@ -30,7 +176,7 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
         }
     }
     let session = Arc::new(ChatGptSession {
-        storage: Some(Arc::new(Memory::default())),
+        storage: Arc::new(MemoryVault::default()),
         ..Default::default()
     });
     session.install_locked(tokens("alice")).await.unwrap();
@@ -66,11 +212,15 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     let p = SessionProvider {
         session: session.clone(),
         resolver: None,
-        prepared: Mutex::new(std::collections::VecDeque::from([(key, adapter)])),
+        prepared: Arc::new(Mutex::new(std::collections::VecDeque::from([(key, session.active().unwrap(), adapter, None)]))),
     };
     for n in 0..2 {
         let mut request = wire.clone();
         if n == 1 {
+            let bob = tokens("bob");
+            let key = ChatGptSession::key(&bob);
+            session.install(bob, true).await.unwrap();
+            session.switch_account(&key).await.unwrap();
             request.payload["max_output_tokens"] = json!(1);
             request.payload["store"] = json!(false);
         }
@@ -88,7 +238,8 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     assert_eq!(sent[1], expected);
     drop(sent);
     session.logout().await.unwrap();
-    session.install_locked(tokens("bob")).await.unwrap();
+    assert_eq!(session.current_account_id().as_deref(), Some("alice"));
+    session.logout().await.unwrap();
     assert!(matches!(
         p.start(wire, CancellationToken::new()).await,
         Err(ProviderError::AuthRequired { .. })
@@ -109,10 +260,40 @@ impl TokenKeyring for Memory {
         Ok(())
     }
 }
+#[derive(Default)]
+struct MemoryVault {
+    slots: Mutex<std::collections::BTreeMap<String, Arc<Memory>>>,
+    index: Mutex<Option<AccountIndex>>,
+}
+impl MemoryVault {
+    fn current(tokens: TokenSet) -> Arc<Self> {
+        let vault = Arc::new(Self::default());
+        vault.slot(CURRENT_SLOT).unwrap().store(&tokens).unwrap();
+        vault
+    }
+}
+impl AccountVault for MemoryVault {
+    fn slot(&self, name: &str) -> Result<Arc<dyn TokenKeyring>, AuthError> {
+        Ok(self.slots.lock().unwrap().entry(name.into()).or_default().clone())
+    }
+    fn load_index(&self) -> Result<Option<AccountIndex>, AuthError> {
+        Ok(self.index.lock().unwrap().clone())
+    }
+    fn store_index(&self, index: &AccountIndex) -> Result<(), AuthError> {
+        *self.index.lock().unwrap() = Some(index.clone());
+        Ok(())
+    }
+}
 fn tokens(account: &str) -> TokenSet {
     TokenSet {
         issuer: native::ISSUER.into(),
         account_id: account.into(),
+        chatgpt_account_user_id: None,
+        email: None,
+        display_name: None,
+        plan_type: None,
+        workspace_id: None,
+        workspace_name: None,
         access_token: "synthetic-access".into(),
         refresh_token: "synthetic-refresh".into(),
         expires_at_secs: auth::unix_now() + 3600,
@@ -120,9 +301,9 @@ fn tokens(account: &str) -> TokenSet {
 }
 #[tokio::test]
 async fn logout_deletes_vault_cancels_pending_and_never_resurrects_old_account() {
-    let vault = Arc::new(Memory::default());
+    let vault = Arc::new(MemoryVault::default());
     let s = ChatGptSession {
-        storage: Some(vault.clone()),
+        storage: vault.clone(),
         ..Default::default()
     };
     s.install_locked(tokens("alice")).await.unwrap();
@@ -132,21 +313,21 @@ async fn logout_deletes_vault_cancels_pending_and_never_resurrects_old_account()
     s.models.lock().unwrap().push("synthetic-model".into());
     s.logout().await.unwrap();
     assert!(cancel.is_cancelled());
-    assert!(vault.load().unwrap().is_none());
+    assert!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().is_none());
     assert_eq!(s.status().await.unwrap()["logged_in"], false);
     assert!(s.models().is_empty());
     assert_eq!(
         old.access_token(auth::unix_now()).await.unwrap_err(),
         AuthError::LoginRequired
     );
-    s.finish_login(&cancel, Ok(tokens("bob"))).await;
-    assert!(vault.load().unwrap().is_none());
+    s.finish_login(&cancel, Ok(tokens("bob")), false).await;
+    assert!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().is_none());
 }
 #[tokio::test]
 async fn restart_loads_vault_and_explicit_account_change_invalidates_old_manager() {
-    let vault = Arc::new(Memory(Mutex::new(Some(tokens("alice")))));
+    let vault = MemoryVault::current(tokens("alice"));
     let s = ChatGptSession {
-        storage: Some(vault.clone()),
+        storage: vault.clone(),
         ..Default::default()
     };
     assert_eq!(s.status().await.unwrap()["logged_in"], true);
@@ -157,14 +338,59 @@ async fn restart_loads_vault_and_explicit_account_change_invalidates_old_manager
         old.access_token(auth::unix_now()).await.unwrap_err(),
         AuthError::LoginRequired
     );
-    assert_eq!(vault.load().unwrap().unwrap().account_id, "bob");
+    assert_eq!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().unwrap().account_id, "bob");
+}
+#[tokio::test]
+async fn multi_account_slots_dedup_switch_and_delete() {
+    let mut alice = tokens("shared-workspace");
+    alice.chatgpt_account_user_id = Some("alice".into());
+    let vault = MemoryVault::current(alice.clone());
+    let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
+    s.load().unwrap();
+    let alice_key = ChatGptSession::key(&alice);
+    assert!(vault.load_index().unwrap().is_none());
+    let old = s.active().unwrap();
+    let mut duplicate = alice.clone();
+    duplicate.email = Some("other-email@example.test".into());
+    assert_eq!(s.install(duplicate, true).await, Err(AuthError::DuplicateAccount));
+    assert_eq!(s.install(tokens("shared-workspace"), true).await, Err(AuthError::DuplicateAccount));
+    let mut bob = alice.clone();
+    bob.chatgpt_account_user_id = Some("bob".into());
+    let bob_key = ChatGptSession::key(&bob);
+    s.install(bob, true).await.unwrap();
+    let index = vault.load_index().unwrap().unwrap();
+    assert_eq!(index.active.as_deref(), Some(alice_key.as_str()));
+    assert_eq!(index.accounts[0].slot, CURRENT_SLOT);
+    assert_eq!(index.accounts[1].slot, format!("acct-{bob_key}"));
+    old.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":34,"limit_window_seconds":18000}}}), 1);
+    s.switch_account(&bob_key).await.unwrap();
+    assert_eq!(s.current_account_id().as_deref(), Some("bob"));
+    assert!(s.quota_snapshot().windows.is_empty());
+    assert_eq!(s.quota_snapshot_for_key(&alice_key).unwrap().windows[0].used_percent, 34.0);
+    assert_eq!(old.auth.access_token(auth::unix_now()).await.unwrap(), "synthetic-access");
+    let reopened = ChatGptSession { storage: vault.clone(), ..Default::default() };
+    reopened.load().unwrap();
+    assert_eq!(reopened.active().unwrap().record.key, bob_key);
+    for account in &s.accounts.lock().unwrap().entries { account.usage_attempt.store(auth::unix_now(), Ordering::Release); }
+    let status = s.status().await.unwrap();
+    assert_eq!(status["accounts"][0]["quota"]["windows"][0]["used_percent"], 34.0);
+    assert_eq!(status["accounts"][1]["active"], true);
+    let removed = s.auth().unwrap();
+    s.delete_account(&bob_key).await.unwrap();
+    assert!(vault.slot(&format!("acct-{bob_key}")).unwrap().load().unwrap().is_none());
+    assert_eq!(removed.access_token(auth::unix_now()).await, Err(AuthError::LoginRequired));
+    assert!(Arc::ptr_eq(&old.auth, &s.auth().unwrap()));
+    assert_eq!(s.quota_snapshot().windows[0].used_percent, 34.0);
+    s.delete_account(&alice_key).await.unwrap();
+    assert!(s.auth().is_err());
+    assert!(vault.slot(CURRENT_SLOT).unwrap().load().unwrap().is_none());
 }
 #[cfg(feature = "chatgpt-experimental")]
 #[tokio::test]
 async fn prepared_request_cannot_be_sent_as_a_new_account_after_logout() {
     use harness_types::*;
     let s = Arc::new(ChatGptSession {
-        storage: Some(Arc::new(Memory::default())),
+        storage: Arc::new(MemoryVault::default()),
         ..Default::default()
     });
     s.install_locked(tokens("alice")).await.unwrap();
@@ -197,7 +423,7 @@ async fn prepared_request_cannot_be_sent_as_a_new_account_after_logout() {
 async fn model_catalog_rejects_unadvertised_effort_before_network() {
     use harness_types::*;
     let s = Arc::new(ChatGptSession {
-        storage: Some(Arc::new(Memory::default())),
+        storage: Arc::new(MemoryVault::default()),
         ..Default::default()
     });
     s.install_locked(tokens("alice")).await.unwrap();

@@ -77,7 +77,7 @@ mod chunks {
         result
     }
 
-    pub(super) fn load(db: &impl Credentials) -> Result<Option<TokenSet>, AuthError> {
+    pub(super) fn load<T: serde::de::DeserializeOwned>(db: &impl Credentials) -> Result<Option<T>, AuthError> {
         let Some(raw) = db.read("")? else { return Ok(None) };
         let bytes = match head(&raw)? {
             Head::Password => db.read_legacy_password()?.into_bytes(),
@@ -92,9 +92,9 @@ mod chunks {
         serde_json::from_slice(&bytes).map(Some).map_err(|_| AuthError::KeyringUnavailable)
     }
 
-    pub(super) fn store(db: &impl Credentials, tokens: &TokenSet) -> Result<(), AuthError> {
+    pub(super) fn store(db: &impl Credentials, value: &impl serde::Serialize) -> Result<(), AuthError> {
         let old = db.read("")?;
-        let text = serde_json::to_string(tokens).map_err(|_| AuthError::KeyringUnavailable)?;
+        let text = serde_json::to_string(value).map_err(|_| AuthError::KeyringUnavailable)?;
         let parts = split_chunks(&text);
         if parts.len() > MAX_CHUNKS { return Err(AuthError::KeyringUnavailable); }
         let mut random = [0u8; 16];
@@ -133,6 +133,88 @@ mod chunks {
     #[cfg(test)]
     pub(super) fn valid_chunk_header(raw: &[u8]) -> bool {
         matches!(head(raw), Ok(Head::Chunks { .. }))
+    }
+}
+
+pub(super) const CURRENT_SLOT: &str = "current";
+const INDEX_SLOT: &str = "account-index";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct AccountRecord {
+    pub key: String,
+    pub slot: String,
+    pub email: Option<String>,
+    pub display_name: Option<String>,
+    pub added_at_ms: Option<i64>,
+    #[serde(default)]
+    pub cooldown: Option<Cooldown>,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(super) struct Cooldown {
+    pub until: i64,
+    pub estimated: bool,
+}
+
+pub(super) fn rotation_default() -> bool { true }
+
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FastMode {
+    Off,
+    #[default]
+    TeamOnly,
+    All,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct AccountIndex {
+    pub accounts: Vec<AccountRecord>,
+    pub active: Option<String>,
+    #[serde(default = "rotation_default")]
+    pub auto_rotate: bool,
+    #[serde(default)]
+    pub fast_mode: FastMode,
+}
+
+pub(super) trait AccountVault: Send + Sync {
+    fn slot(&self, name: &str) -> Result<std::sync::Arc<dyn TokenKeyring>, AuthError>;
+    fn load_index(&self) -> Result<Option<AccountIndex>, AuthError>;
+    fn store_index(&self, index: &AccountIndex) -> Result<(), AuthError>;
+}
+
+pub(super) struct OsAccountVault;
+impl AccountVault for OsAccountVault {
+    fn slot(&self, name: &str) -> Result<std::sync::Arc<dyn TokenKeyring>, AuthError> {
+        Ok(std::sync::Arc::new(OsTokenKeyring::new(name)?))
+    }
+
+    fn load_index(&self) -> Result<Option<AccountIndex>, AuthError> {
+        let entry = OsTokenKeyring::new(INDEX_SLOT)?;
+        #[cfg(all(windows, feature = "chatgpt-experimental"))]
+        {
+            let _guard = KEYRING_IO.lock().map_err(|_| AuthError::KeyringUnavailable)?;
+            chunks::load(&entry)
+        }
+        #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
+        { let _ = entry; Err(AuthError::Disabled) }
+    }
+
+    fn store_index(&self, index: &AccountIndex) -> Result<(), AuthError> {
+        let entry = OsTokenKeyring::new(INDEX_SLOT)?;
+        #[cfg(all(windows, feature = "chatgpt-experimental"))]
+        {
+            let _guard = KEYRING_IO.lock().map_err(|_| AuthError::KeyringUnavailable)?;
+            chunks::store(&entry, index)
+        }
+        #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
+        { let _ = (entry, index); Err(AuthError::Disabled) }
     }
 }
 
@@ -286,19 +368,19 @@ mod tests {
             db.fail_write.set(Some(failed));
             assert!(chunks::store(&db, &new).is_err());
             assert_eq!(*db.entries.borrow(), before);
-            let loaded = chunks::load(&db).unwrap().unwrap();
+            let loaded = chunks::load::<TokenSet>(&db).unwrap().unwrap();
             assert_eq!(loaded.access_token, old.access_token);
             assert_eq!(loaded.refresh_token, old.refresh_token);
         }
         db.fail_write.set(None);
         chunks::store(&db, &new).unwrap();
-        let loaded = chunks::load(&db).unwrap().unwrap();
+        let loaded = chunks::load::<TokenSet>(&db).unwrap().unwrap();
         assert_eq!(loaded.access_token, new.access_token);
         assert_eq!(loaded.refresh_token, new.refresh_token);
         assert!(before.keys().filter(|k| !k.is_empty()).all(|k| !db.entries.borrow().contains_key(k)));
         chunks::delete(&db).unwrap();
         assert!(db.entries.borrow().is_empty());
-        assert!(chunks::load(&db).unwrap().is_none());
+        assert!(chunks::load::<TokenSet>(&db).unwrap().is_none());
     }
 
     #[test]
@@ -309,15 +391,15 @@ mod tests {
         let text = serde_json::to_string(&old).unwrap();
         let legacy: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         db.write("", &legacy).unwrap();
-        assert_eq!(chunks::load(&db).unwrap().unwrap().refresh_token, old.refresh_token);
+        assert_eq!(chunks::load::<TokenSet>(&db).unwrap().unwrap().refresh_token, old.refresh_token);
         db.write("", b"HCHUNK1:1").unwrap();
         db.write("#0", text.as_bytes()).unwrap();
-        assert_eq!(chunks::load(&db).unwrap().unwrap().refresh_token, old.refresh_token);
+        assert_eq!(chunks::load::<TokenSet>(&db).unwrap().unwrap().refresh_token, old.refresh_token);
         let new = tokens("b", 2500);
         chunks::store(&db, &new).unwrap();
         assert!(db.read("#0").unwrap().is_none());
         assert!(db.read("").unwrap().unwrap().starts_with(b"HCHUNK2:"));
-        assert_eq!(chunks::load(&db).unwrap().unwrap().refresh_token, new.refresh_token);
+        assert_eq!(chunks::load::<TokenSet>(&db).unwrap().unwrap().refresh_token, new.refresh_token);
     }
 
     #[test]

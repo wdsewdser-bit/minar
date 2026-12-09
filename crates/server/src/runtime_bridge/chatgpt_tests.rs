@@ -13,6 +13,9 @@ async fn chatgpt_credential_actions_require_manage_and_never_touch_vault_for_rea
         "chatgpt.login",
         "chatgpt.import",
         "chatgpt.logout",
+        "chatgpt.add",
+        "chatgpt.switch",
+        "chatgpt.delete",
     ] {
         let e = f
             .service
@@ -47,7 +50,7 @@ async fn builtin_chatgpt_cannot_be_replaced_with_custom_endpoint_and_quota_is_dy
     let error=f.service.provider_save(&f.admin,json!({"provider":{"id":"chatgpt","kind":"responses","api_key_env":"KEY","base_url":"https://evil.test","models":[]}})).await.unwrap_err();
     assert_eq!(error.code, -32602);
     assert!(!path.exists());
-    f.service.registry.chatgpt.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":1,"limit_window_seconds":2592000,"reset_at":1900000000}}}),auth::now_ms());
+    f.service.registry.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":1,"limit_window_seconds":2592000,"reset_at":1900000000}}}),auth::now_ms());
     let usage = f.service.usage_get(json!({})).unwrap();
     let bucket = usage["quota_buckets"]
         .as_array()
@@ -77,6 +80,9 @@ async fn chatgpt_rpc_methods_are_registered_dispatched_and_manage_scoped() {
         "chatgpt.login",
         "chatgpt.import",
         "chatgpt.logout",
+        "chatgpt.add",
+        "chatgpt.switch",
+        "chatgpt.delete",
     ] {
         assert_eq!(
             crate::rpc::dispatch(&server, &reader, method, json!({}))
@@ -150,7 +156,7 @@ async fn gpt_compatibility_aliases_derive_from_one_authoritative_dynamic_bucket(
         f.service
             .registry
             .chatgpt
-            .quota
+            .test_quota()
             .lock()
             .unwrap()
             .observe_usage(&json!({"rate_limit":windows}), auth::now_ms())
