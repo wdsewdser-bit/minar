@@ -588,6 +588,14 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     }
                 }
             }
+            "response.reasoning_summary_part.added" => {
+                // 多段摘要之间补段落分隔，否则各段标题首尾相连。
+                if val["summary_index"].as_u64().unwrap_or(0) > 0 {
+                    out.push(ModelEvent::ReasoningDelta { text: "
+
+".to_owned() });
+                }
+            }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
                     if !delta.is_empty() {
