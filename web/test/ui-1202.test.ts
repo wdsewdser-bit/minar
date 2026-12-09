@@ -95,6 +95,25 @@ test("running turn keeps the newest reasoning outside the tool group", () => {
   assert.match(html, /6 字/);
 });
 
+test("a reported blocker is an inline status, not a send error", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "Build it" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("message.finalized", { message_id: "u1", role: "user", text: "Build it" }, "r1"),
+    ev("run.finished", { status: "failed", reason: "needs_human: 缺少签名密钥；已检查环境。" }, "r1"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const session = state.sessions.s;
+  assert.equal(session.activeRunId, null);
+  const html = strip(renderToString(() => MessageList({ session, live: [], noProvider: false, waiting: null,
+    unsupported: () => false, onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
+  assert.match(html, /class="inline-note" role="status">需要人工介入：缺少签名密钥；已检查环境。/);
+  assert.equal(html.match(/需要人工介入/g)?.length, 1);
+  assert.doesNotMatch(html, /发送失败|后续步骤失败|needs_human/);
+});
+
 test("late-finalized message of the previous run stays above the next turn", () => {
   n = 0;
   const events = [

@@ -644,7 +644,7 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
         let allow = settings["permissions"]["allow"].as_array().unwrap();
         assert_eq!(allow.contains(&json!(format!("mcp(harness/{tool})"))), run == "first");
         if run == "readonly" {
-            assert_eq!(allow, &vec!["read", "grep", "glob", "session_logs", "run_code"].iter()
+            assert_eq!(allow, &vec!["read", "grep", "glob", "report_blocker", "session_logs", "run_code"].iter()
                 .map(|name| json!(format!("mcp(harness/{name})"))).collect::<Vec<_>>());
             let md = std::fs::read_to_string(tmp.path.join("agents/harness-ses-catalog/agent.md")).unwrap();
             assert!(md.contains("  - `run_code(") && md.lines().any(|line| line.starts_with("  - `run_code(") && line.contains("code: string") && line.contains("rationale?: string")));

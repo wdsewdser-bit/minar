@@ -702,7 +702,9 @@ impl SessionToolRunner {
                 if outcome.assistant_text.ends_with(raw) { String::new() } else { raw.to_owned() }
             };
             if is_claude {
-                if let Some(error) = stopped.or(outcome.error.as_deref()).filter(|error| !error.contains(ROLLOVER_PAUSE_PREFIX)) {
+                if let Some(error) = stopped.or(outcome.error.as_deref()).filter(|error| {
+                    !error.contains(ROLLOVER_PAUSE_PREFIX) && !error.starts_with(harness_runtime::RUN_FINISHED_REASON_BLOCKER_PREFIX)
+                }) {
                     let _ = append_internal_event(&self.dispatcher, child_id, "error.recorded", Some(run_id.as_str()), json!({
                         "code": if timed_out { "TIMEOUT" } else if cancel.is_cancelled() { "CANCELLED" } else { "SUBAGENT_FAILED" },
                         "scope": "subagent", "session_id": child_id, "run_id": run_id,

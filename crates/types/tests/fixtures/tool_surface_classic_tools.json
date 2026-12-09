@@ -339,6 +339,32 @@
         },
         "type": "object"
       }
+    },
+    {
+      "description": "Report a blocker and end the turn for human help. Try another approach first; use only when repeated errors, missing input, or a broken environment cannot be resolved on your own.",
+      "name": "report_blocker",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "missing_input",
+              "broken_tool",
+              "environment",
+              "other"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "description": "What is blocking you and what you already tried.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "summary"
+        ],
+        "type": "object"
+      }
     }
   ]
 }

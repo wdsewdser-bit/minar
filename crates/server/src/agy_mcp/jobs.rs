@@ -42,6 +42,8 @@ impl TurnJobs {
     }
 
     pub(super) fn run_id(&self) -> RunId { RunId::new(&self.run_id) }
+
+    pub(super) fn stop_provider_step(&self) { self.parent.cancel(); }
 }
 
 pub(crate) fn auto_background_after() -> Duration {

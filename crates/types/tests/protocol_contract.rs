@@ -449,7 +449,7 @@ fn tool_surface_schemas_match_golden_fixtures() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(compact_names, vec!["run_code", "effort", "subagent"]);
+    assert_eq!(compact_names, vec!["run_code", "effort", "subagent", "report_blocker"]);
 
     let classic_names: Vec<&str> = actual_classic["tools"]
         .as_array()
@@ -460,7 +460,7 @@ fn tool_surface_schemas_match_golden_fixtures() {
     assert_eq!(
         classic_names,
         vec![
-            "read", "edit", "write", "grep", "bash", "subagent", "glob", "effort", "history"
+            "read", "edit", "write", "grep", "bash", "subagent", "glob", "effort", "history", "report_blocker"
         ]
     );
 }

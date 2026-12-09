@@ -1,5 +1,5 @@
 import type { ContextUsage, DurableEvent, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
-import { canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
+import { blockerSummary, canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
@@ -243,7 +243,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     }
     if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
   }
-  if (!TURN_TYPES(e.type)) return;
+  if (!TURN_TYPES(e.type) && !(e.type === "run.finished" && d.status === "failed" && blockerSummary(d.reason))) return;
 
   const byInput = typeof d.input_id === "string" ? st.inputs.get(d.input_id) : undefined;
   const callId = typeof d.call_id === "string" ? d.call_id : undefined;

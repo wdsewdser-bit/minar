@@ -11,7 +11,7 @@ import { formatElapsed } from "./runStatusCore.ts";
 import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
-import { createTurnAuxScanner } from "./stateCore.ts";
+import { blockerSummary, createTurnAuxScanner } from "./stateCore.ts";
 import { zhOnly } from "./prefs.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSummary } from "./types.ts";
@@ -499,6 +499,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
     equals: (a, b) => a.length === b.length && a.every((id, i) => id === b[i]),
   });
   const rest = createMemo(() => events().filter((e) => !PRE_TYPES(e.type)));
+  const blocker = createMemo(() => blockerSummary(events().find(e => e.type === "run.finished")?.data.reason));
   return (
     <>
       <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
@@ -557,6 +558,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
           </For>
         </article>
       </Show>
+      <Show when={blocker()}>{(summary) => <div class="inline-note" role="status">需要人工介入：{summary()}</div>}</Show>
       <Show when={props.fallbackUsage || props.fallbackQuota}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} /></Show>
     </>
   );

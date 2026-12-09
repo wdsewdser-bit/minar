@@ -10,9 +10,21 @@ const baseline = JSON.parse(await readFile(new URL('./fixtures/tools-list-no-cat
 
 test('baseline rationale is optional and has no minimum length', () => {
   for (const tool of baseline.result.tools) {
-    assert.ok(!tool.inputSchema.required.includes('rationale'));
+    // JSON Schema permits omitting required (the same as an empty list).
+    const { required = [] } = tool.inputSchema;
+    assert.ok(Array.isArray(required), tool.name);
+    assert.ok(!required.includes('rationale'), tool.name);
     assert.equal(tool.inputSchema.properties.rationale?.minLength, undefined);
   }
+});
+
+test('report_blocker requires summary and has an optional blocker kind', () => {
+  const blocker = baseline.result.tools.find(tool => tool.name === 'report_blocker');
+  assert.ok(blocker);
+  assert.deepEqual(blocker.inputSchema.required, ['summary']);
+  assert.equal(blocker.inputSchema.properties.summary.type, 'string');
+  assert.deepEqual(blocker.inputSchema.properties.kind.enum, ['missing_input', 'broken_tool', 'environment', 'other']);
+  assert.equal(blocker.inputSchema.additionalProperties, false);
 });
 
 async function catalogServer(handler) {
@@ -214,7 +226,7 @@ test('tools/list exposes browser plus classic tools when env vars are set and to
   try {
     const list = await client.call('tools/list');
     const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'browser', 'run_code', 'report']);
+    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'report_blocker', 'browser', 'run_code', 'report']);
 
     const readRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(readRes.result.isError, false);
