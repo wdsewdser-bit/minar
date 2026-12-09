@@ -1,4 +1,14 @@
 import type {CurrentProvider, QuotaBucketStatus, QuotaWindow} from "./types.ts";
+export function latestChatGptFast(events: readonly { type: string; data: unknown }[]): boolean {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.type !== "usage.recorded") continue;
+    const usage = event.data as { provider_id?: unknown; service_tier?: unknown } | null;
+    if (usage?.provider_id === "chatgpt") return usage.service_tier === "priority";
+  }
+  return false;
+}
+
 export function formatCountdown(ms: number | null): string {
   if (ms === null) return "暂不可用：尚无缓存活动";
   if (ms <= 0) return "缓存已过期";

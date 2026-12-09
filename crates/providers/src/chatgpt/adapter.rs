@@ -175,9 +175,12 @@ impl RequestProvider for ChatGptProvider {
                     Err(RequestFailure::Provider(e)) => return Err(e),
                 }
             };
+            let requested = request.payload["service_tier"].as_str().map(str::to_owned);
+            let mut decoder = ResponsesStreamDecoder::new(config.default_quota_bucket_id);
+            decoder.set_requested_service_tier(requested);
             Ok(sse_bytes_to_model_stream_with_idle_timeout(
                 response.stream,
-                ResponsesStreamDecoder::new(config.default_quota_bucket_id),
+                decoder,
                 cancel,
                 config.http_timeouts.stream_idle_timeout,
             ))
