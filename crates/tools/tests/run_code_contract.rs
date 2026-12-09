@@ -13,6 +13,13 @@ use harness_types::HarnessFeatures;
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(unix)]
+fn write_executable_script(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 fn new_gateway_harness() -> (TempDir, std::path::PathBuf, ToolGateway) {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
@@ -340,7 +347,7 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
 
     let pid1 = runner.warm_up().unwrap();
     // Simulate unexpected crash of the runner process
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         let _ = harness_tools::terminate_process_tree_toolhelp(
             pid1,
@@ -373,6 +380,26 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
 }
 
 
+#[cfg(unix)]
+#[test]
+fn unix_bash_auto_captures_output_and_times_out_background_child() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    let code = r#"
+        const ok = await h.bash('test -n "${BASH_VERSION:?}" && printf "stdout\n"; printf "stderr\n" >&2');
+        const slow = await h.bash('(echo child-ready; sleep 2; echo late > escaped.txt) & wait', {timeout_ms: 200});
+        return {ok, slow};
+    "#;
+    let out = runner.exec("unix-bash", code, Some(5000), None, &mut gw).unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(out.value["ok"]["status"], "succeeded");
+    assert_eq!(out.value["ok"]["output"], "stdout\nstderr");
+    assert_eq!(out.value["slow"]["status"], "timed_out");
+    assert_eq!(out.value["slow"]["stdout"], "child-ready\n");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!ws.join("escaped.txt").exists());
+}
+
 #[test]
 fn nested_bash_keeps_its_own_hard_limit_and_returns_a_command_result() {
     let (_dir, ws, mut gw) = new_gateway_harness();
@@ -401,14 +428,16 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
 
     let start = std::time::Instant::now();
+    let (command, shell) = if cfg!(windows) {
+        ("Start-Sleep -Seconds 3; Set-Content -LiteralPath late.txt -Value late", "power_shell")
+    } else {
+        ("(echo ready > started.txt; sleep 3; echo late > late.txt) & wait", "auto")
+    };
+    let script = format!("return await h.bash({}, {{shell:{}, timeout_ms:10000}});",
+        serde_json::json!(command), serde_json::json!(shell));
     let res = runner.exec(
         "to-bash-1",
-        r#"
-            return await h.bash(
-                "Start-Sleep -Seconds 3; Set-Content -LiteralPath late.txt -Value late",
-                { shell: "power_shell", timeout_ms: 10000 }
-            );
-        "#,
+        &script,
         Some(500),
         None,
         &mut gw,
@@ -429,7 +458,10 @@ fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
         Err(other) => panic!("expected TIMEOUT, got {other:?}"),
     }
 
-    // Wait past the original 3s sleep to prove JobObject killed powershell and late.txt is never created
+    // On Unix, prove the background child actually started before cancellation.
+    #[cfg(unix)]
+    assert!(ws.join("started.txt").exists());
+    // Wait past the original 3s sleep to prove the process tree was killed.
     thread::sleep(Duration::from_millis(3200));
     assert!(
         !ws.join("late.txt").exists(),
@@ -461,10 +493,10 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
     let r1 = runner
         .exec(
             "ev-slice-1",
-            r#"
+            &r#"
                 const b = await h.bash(
-                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('alpha-你好世界-omega')",
-                    { shell: "power_shell" }
+                    "__BASH_FIXTURE__",
+                    { shell: "__BASH_SHELL__" }
                 );
                 const fullByObj = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 100 });
                 // "alpha-" is 6 bytes, "你" is 6..9, "好" is 9..12. limit: 8 from offset 0 lands inside "你", so snaps to 6 ("alpha-").
@@ -480,7 +512,9 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
                     oobMsg = e.message;
                 }
                 return { ref: b.output_ref, fullByObj, s1, s2, s3, oobCode, oobMsg };
-            "#,
+            "#
+            .replace("__BASH_FIXTURE__", if cfg!(windows) { "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('alpha-你好世界-omega')" } else { "printf '%s' 'alpha-你好世界-omega'" })
+            .replace("__BASH_SHELL__", if cfg!(windows) { "power_shell" } else { "auto" }),
             Some(15000),
             None,
             &mut gw_a,
@@ -510,7 +544,7 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
         .bash(
             "echo 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
             BashOptions {
-                shell: BashShell::Cmd,
+                shell: BashShell::Auto,
                 max_capture_bytes: Some(24),
                 ..BashOptions::default()
             },
@@ -575,14 +609,16 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
     let r_big = runner
         .exec(
             "ev-slice-big",
-            r#"
+            &r#"
                 const b = await h.bash(
-                    "[Console]::Write('X' * 40000)",
-                    { shell: "power_shell" }
+                    "__BASH_FIXTURE__",
+                    { shell: "__BASH_SHELL__" }
                 );
                 const s = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 16384 });
                 return { ref: b.output_ref, slice: s };
-            "#,
+            "#
+            .replace("__BASH_FIXTURE__", if cfg!(windows) { "[Console]::Write('X' * 40000)" } else { "printf '%040000d' 0 | tr '0' X" })
+            .replace("__BASH_SHELL__", if cfg!(windows) { "power_shell" } else { "auto" }),
             Some(15000),
             None,
             &mut gw_a,
@@ -713,8 +749,8 @@ if (targets.some(t => t.includes("test_sleep"))) {
 node mock_pytest.js %*
 ").unwrap();
     } else {
-        let sh_path = ws.join("pytest");
-        fs::write(&sh_path, "#!/bin/sh\nexec node mock_pytest.js \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        write_executable_script(&ws.join("pytest"), "#!/bin/sh\nexec node mock_pytest.js \"$@\"\n");
     }
 
     // 1. Feature flag off (default): tool not in schema, h.verify_targets rejected, h.bash untouched
@@ -1027,8 +1063,9 @@ process.exit(0);
         fs::write(root.join("pytest_pp.cmd"), "@echo off\r\nnode mock_pytest_pp.js %*\r\n").unwrap();
         ".\\\\pytest_pp.cmd"
     } else {
-        fs::write(root.join("pytest_pp.sh"), "#!/bin/sh\nexec node mock_pytest_pp.js \"$@\"\n").unwrap();
-        "sh ./pytest_pp.sh"
+        #[cfg(unix)]
+        write_executable_script(&root.join("pytest_pp.sh"), "#!/bin/sh\nexec node mock_pytest_pp.js \"$@\"\n");
+        "./pytest_pp.sh"
     };
 
     // 1. Flag off: schema byte-identical and h.patch_proof rejected
@@ -1401,10 +1438,10 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
     let r1 = runner
         .exec(
             "p1a-rc-1",
-            r#"
+            &r#"
                 const b = await h.bash(
-                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('alpha-你好世界-omega')",
-                    { shell: "power_shell" }
+                    "__BASH_FIXTURE__",
+                    { shell: "__BASH_SHELL__" }
                 );
                 const tail = await h.evidence_slice({ handle: b.evidence_handle, anchor: "tail", limit: 6 });
                 const head = await h.evidence_slice({ handle: b.evidence_handle, anchor: "head", offset: 0, limit: 8 });
@@ -1415,7 +1452,9 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
                     bareCode = e.code;
                 }
                 return { ref: b.output_ref, handle: b.evidence_handle, tail, head, bareCode };
-            "#,
+            "#
+            .replace("__BASH_FIXTURE__", if cfg!(windows) { "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('alpha-你好世界-omega')" } else { "printf '%s' 'alpha-你好世界-omega'" })
+            .replace("__BASH_SHELL__", if cfg!(windows) { "power_shell" } else { "auto" }),
             Some(15000),
             None,
             &mut gw,
@@ -1471,10 +1510,12 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
     let r_big = runner
         .exec(
             "p1a-big-missing",
-            r#"
-                const b = await h.bash("[Console]::Write('Z' * 40000)", { shell: "power_shell" });
+            &r#"
+                const b = await h.bash("__BASH_FIXTURE__", { shell: "__BASH_SHELL__" });
                 return { hash: b.output_ref.blake3, handle: b.evidence_handle };
-            "#,
+            "#
+            .replace("__BASH_FIXTURE__", if cfg!(windows) { "[Console]::Write('Z' * 40000)" } else { "printf '%040000d' 0 | tr '0' Z" })
+            .replace("__BASH_SHELL__", if cfg!(windows) { "power_shell" } else { "auto" }),
             Some(15000),
             None,
             &mut gw,

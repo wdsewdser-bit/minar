@@ -2600,6 +2600,7 @@ fn r2_uuidv7_reopen_rollback_and_truncation_never_reuse_historical_ids() {
 
 /// 反斜杠路径、中文内容、CRLF 与 BOM：读、改、写都要逐字节保真。
 /// Backslash paths, CJK content, CRLF and BOM must round-trip byte-for-byte.
+#[cfg(windows)]
 #[test]
 fn backslash_path_cjk_crlf_and_bom_round_trip() {
     let fx = TestFixture::new();

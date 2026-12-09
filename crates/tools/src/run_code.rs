@@ -17,13 +17,13 @@ use serde_json::{json, Value};
 use crate::jobs::CancelToken;
 use crate::windows_process::{
     bounded_wait_child, spawn_reaper_thread, spawn_tree_with_hooks,
-    terminate_process_tree_toolhelp, ProcessControlHooks, SpawnTreeOutcome,
+    terminate_process_tree_toolhelp, JobObject, ProcessControlHooks, SpawnTreeOutcome,
     DEFAULT_CLEANUP_TIMEOUT,
 };
 use crate::{ToolGateway, ToolsError};
 
-#[cfg(windows)]
-use crate::windows_process::JobObject;
+#[cfg(not(windows))]
+use crate::windows_process::join_until;
 
 static PING_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_STDERR_TAIL: usize = 32;
@@ -160,7 +160,6 @@ enum RunnerEvent {
 
 struct KillHandle {
     root_pid: u32,
-    #[cfg(windows)]
     job: Option<Arc<JobObject>>,
     cleanup_timeout: Duration,
     killed: AtomicBool,
@@ -174,17 +173,11 @@ impl KillHandle {
         }
         let _ = self.event_tx.send(RunnerEvent::Cancelled);
         let deadline = Instant::now() + self.cleanup_timeout;
-        #[cfg(windows)]
-        {
-            if let Some(job) = &self.job {
-                let _ = job.terminate(1);
-                let _ = job.wait_until_empty_deadline(deadline);
-            } else {
-                let _ = terminate_process_tree_toolhelp(self.root_pid, 1, deadline);
-            }
-        }
-        #[cfg(not(windows))]
-        {
+        if let Some(job) = &self.job {
+            let _ = job.terminate(1);
+            #[cfg(windows)]
+            let _ = job.wait_until_empty_deadline(deadline);
+        } else {
             let _ = terminate_process_tree_toolhelp(self.root_pid, 1, deadline);
         }
     }
@@ -226,7 +219,6 @@ struct ActiveRunnerProcess {
     child: Option<Child>,
     stdin: Option<BufWriter<ChildStdin>>,
     root_pid: u32,
-    #[cfg(windows)]
     job: Option<Arc<JobObject>>,
     event_rx: mpsc::Receiver<RunnerEvent>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -282,18 +274,18 @@ impl ActiveRunnerProcess {
             }
         }
         if child.is_some() {
-            #[cfg(windows)]
-            let job = self.job.take();
-            #[cfg(not(windows))]
-            let job = None;
-            spawn_reaper_thread(child, job, None, None, self.root_pid);
+            spawn_reaper_thread(child, self.job.take(), None, None, self.root_pid);
         }
 
-        if let Some(t) = self.stdout_thread.take() {
-            let _ = t.join();
-        }
-        if let Some(t) = self.stderr_thread.take() {
-            let _ = t.join();
+        self.join_output(deadline);
+    }
+
+    fn join_output(&mut self, _deadline: Instant) {
+        for thread in [self.stdout_thread.take(), self.stderr_thread.take()].into_iter().flatten() {
+            #[cfg(windows)]
+            let _ = thread.join();
+            #[cfg(not(windows))]
+            let _ = join_until(thread, _deadline);
         }
     }
 
@@ -305,12 +297,11 @@ impl ActiveRunnerProcess {
         if let Some(ref mut c) = self.child {
             if bounded_wait_child(c, deadline).is_some() {
                 self.child = None;
-                if let Some(t) = self.stdout_thread.take() {
-                    let _ = t.join();
+                #[cfg(not(windows))]
+                if let Some(job) = &self.job {
+                    let _ = job.terminate(0);
                 }
-                if let Some(t) = self.stderr_thread.take() {
-                    let _ = t.join();
-                }
+                self.join_output(deadline);
                 return;
             }
         }
@@ -777,7 +768,6 @@ impl RunCodeRunner {
 
         let kill_handle = Arc::new(KillHandle {
             root_pid,
-            #[cfg(windows)]
             job: job_opt.clone(),
             cleanup_timeout: self.config.cleanup_timeout,
             killed: AtomicBool::new(false),
@@ -788,7 +778,6 @@ impl RunCodeRunner {
             child: Some(child),
             stdin: Some(BufWriter::new(stdin)),
             root_pid,
-            #[cfg(windows)]
             job: job_opt,
             event_rx,
             stderr_tail,
@@ -853,17 +842,9 @@ impl Drop for RunCodeRunner {
 fn spawn_runner_process(
     cmd: &mut Command,
 ) -> Result<(Child, Option<Arc<crate::windows_process::JobObject>>), ToolsError> {
-    #[cfg(windows)]
-    {
-        match spawn_tree_with_hooks(cmd, &ProcessControlHooks::default())? {
-            SpawnTreeOutcome::InJob { child, job } => Ok((child, Some(job))),
-            SpawnTreeOutcome::DegradedToolHelp { child, .. } => Ok((child, None)),
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let child = cmd.spawn()?;
-        Ok((child, None))
+    match spawn_tree_with_hooks(cmd, &ProcessControlHooks::default())? {
+        SpawnTreeOutcome::InJob { child, job } => Ok((child, Some(job))),
+        SpawnTreeOutcome::DegradedToolHelp { child, .. } => Ok((child, None)),
     }
 }
 

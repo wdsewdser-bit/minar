@@ -622,11 +622,16 @@ $err = [byte[]](0xC0, 0xAF, 0x65, 0x72, 0x72, 0x0A)
 [Console]::OpenStandardError().Write($err, 0, $err.Length)
 exit 0
 "#;
+    let (raw_cmd, shell) = if cfg!(windows) {
+        (raw_ps, BashShell::PowerShell)
+    } else {
+        (r"printf '\377\376\200\201ok\n'; printf '\300\257err\n' >&2", BashShell::Auto)
+    };
     let non_utf8_res = gw
         .bash(
-            raw_ps,
+            raw_cmd,
             BashOptions {
-                shell: BashShell::PowerShell,
+                shell,
                 ..BashOptions::default()
             },
         )
@@ -648,7 +653,11 @@ exit 0
     assert!(non_utf8_res.stderr.contains("err"));
 
     // 3. exit 0 输出按 enable_bash_compress 特性开关自动折叠/关闭。
-    let noisy_cmd = "for /L %i in (1,1,30) do @echo log-entry-%i";
+    let noisy_cmd = if cfg!(windows) {
+        "for /L %i in (1,1,30) do @echo log-entry-%i"
+    } else {
+        "for i in {1..30}; do echo log-entry-$i; done"
+    };
     let folded = gw
         .bash(noisy_cmd, BashOptions::default())
         .expect("compressed exit 0");
@@ -676,11 +685,17 @@ Write-Output "    at main (app.js:22:3)"
 for ($i = 1; $i -le 30; $i++) { Write-Output "suffix-$i" }
 exit 1
 "#;
+    let err_cmd = if cfg!(windows) { err_ps } else { r#"
+for i in {1..30}; do echo "prefix-$i"; done
+printf '%s\n' 'TypeError: boom at runtime' '    at stepOne (app.js:10:5)' '    at main (app.js:22:3)'
+for i in {1..30}; do echo "suffix-$i"; done
+exit 1
+"# };
     let failed = gw
         .bash(
-            err_ps,
+            err_cmd,
             BashOptions {
-                shell: BashShell::PowerShell,
+                shell,
                 ..BashOptions::default()
             },
         )
