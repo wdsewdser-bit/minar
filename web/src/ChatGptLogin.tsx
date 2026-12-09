@@ -68,11 +68,14 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
       </label>
       <For each={accounts()}>{(account, i) => <div class="row">
         <div class="row-l">
-          <div>{account.display_name || account.email || `账号 ${i() + 1}`}{account.active ? " · 当前账号" : ""}</div>
+          <div>{account.display_name || account.email || `账号 ${i() + 1}`}{account.space_type === "personal" ? "（个人）" : account.space_type === "team" ? "（Team）" : ""}{account.active ? " · 当前账号" : ""}</div>
           <div class="row-d">{account.space_type === "team" ? "Team" : account.space_type === "personal" ? "个人" : "空间类型未知"}{account.workspace_name ? ` · ${account.workspace_name}` : ""}</div>
           <Show when={account.display_name && account.email}><div class="row-d">{account.email}</div></Show>
           <Show when={account.cooldown_until}>{until => <div class="row-d">冷却至 {new Date(until()).toLocaleString()}{account.cooldown_estimated ? "（本地估计）" : ""}</div>}</Show>
-          <div class="row-d">{chatGptWindowLabel(account, 300)} · {chatGptWindowLabel(account, 10080)}</div>
+          <div class="row-d chatgpt-quota-windows">
+            <span>{chatGptWindowLabel(account, 300)}</span>
+            <span>{chatGptWindowLabel(account, 10080)}</span>
+          </div>
         </div>
         <div class="settings-actions">
           <button type="button" class="btn-secondary btn-sm" disabled={busy() || (account.active && !account.cooldown_until)} onClick={() => void run("switch", account.key)}>切换</button>
