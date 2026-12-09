@@ -292,6 +292,18 @@ impl ChatGptSession {
         self.active().ok().map(|account| account.user_id.unwrap_or(account.account_id))
     }
 
+    pub fn has_available_account(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.test_account.lock().unwrap().is_some() { return true; }
+        let accounts = self.accounts.lock().unwrap();
+        let now = quota_now_ms();
+        if accounts.auto_rotate {
+            accounts.entries.iter().any(|account| account.cooldown(now).is_none())
+        } else {
+            accounts.active().is_some()
+        }
+    }
+
     pub fn current_account_key(&self) -> Option<String> {
         #[cfg(feature = "test-support")]
         if let Some(id) = self.test_account.lock().unwrap().as_deref() {
