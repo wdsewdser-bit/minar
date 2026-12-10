@@ -1069,7 +1069,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             enabled
                         );
                     }
-                    "agy_resident" | "enable_turn_quota" | "enable_claude_in_turn_handoff" => {
+                    "agy_resident" | "enable_turn_quota" | "enable_subagents" | "enable_claude_in_turn_handoff" => {
                         // Behavior lives behind a provider backend and is covered by the server's AGY,
                         // turn-quota and in-turn handoff tests. Here, verify that both values survive
                         // the session settings round-trip.

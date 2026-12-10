@@ -3,11 +3,14 @@
 //! Windows process-tree isolation (Job Object + ToolHelp fallback), cancellable pipe I/O,
 //! bounded cleanup with background reaper, lossy raw-byte decoding, and timeout/cancel wait (W10).
 
+#[cfg(windows)]
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+#[cfg(windows)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use harness_types::{Clock, SystemClock};
 use std::time::{Duration, Instant};
@@ -1334,24 +1337,156 @@ mod win_impl {
 mod unix_impl {
     use super::*;
 
-    pub struct JobObject;
+    use std::os::raw::c_int;
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+
+    // POSIX process-group calls; use the existing C runtime rather than a new dependency.
+    #[cfg(unix)]
+    extern "C" {
+        fn setsid() -> c_int;
+        fn killpg(pgrp: c_int, sig: c_int) -> c_int;
+    }
+    // SIGKILL and ESRCH have these values on the supported Unix systems.
+    const SIGKILL: c_int = 9;
+    const ESRCH: c_int = 3;
+    const WAIT_POLL: Duration = Duration::from_millis(5);
+
+    #[derive(Default)]
+    struct GroupState {
+        pgid: Option<c_int>,
+        terminated: bool,
+    }
+
+    pub struct JobObject(Mutex<GroupState>);
 
     impl JobObject {
         pub fn new() -> io::Result<Self> {
-            Ok(Self)
+            Ok(Self(Mutex::new(GroupState::default())))
         }
 
         pub fn terminate(&self, _exit_code: u32) -> io::Result<()> {
+            let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pgid) = group.pgid.filter(|_| !group.terminated) {
+                signal_group(pgid, SIGKILL)?;
+                group.terminated = true;
+            }
             Ok(())
         }
 
-        pub fn wait_until_empty(&self, _timeout: Duration) -> bool {
-            true
+        pub fn wait_until_empty(&self, timeout: Duration) -> bool {
+            self.wait_until_empty_deadline(Instant::now() + timeout)
         }
 
-        pub fn wait_until_empty_deadline(&self, _deadline: Instant) -> bool {
-            true
+        pub fn wait_until_empty_deadline(&self, deadline: Instant) -> bool {
+            let pgid = self.0.lock().unwrap_or_else(|e| e.into_inner()).pgid;
+            pgid.is_none_or(|pgid| wait_group_empty(pgid, deadline))
         }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            let _ = self.terminate(1);
+        }
+    }
+
+    fn signal_group(pgid: c_int, signal: c_int) -> io::Result<()> {
+        debug_assert!(pgid > 0);
+        #[cfg(unix)]
+        {
+            // SAFETY: pgid is positive and identifies the isolated session's process group.
+            if unsafe { killpg(pgid, signal) } == -1 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ESRCH) {
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_stat(path: &std::path::Path) -> Option<(bool, c_int)> {
+        // comm can contain spaces, parentheses and non-UTF-8 bytes. Parse only after its closing ')'.
+        let bytes = std::fs::read(path).ok()?;
+        let tail = std::str::from_utf8(&bytes[bytes.iter().rposition(|&b| b == b')')? + 1..]).ok()?;
+        let mut fields = tail.split_whitespace();
+        let live = !matches!(fields.next()?, "Z" | "X");
+        let pgid = fields.nth(1)?.parse().ok()?;
+        Some((live, pgid))
+    }
+
+    fn wait_group_empty(pgid: c_int, deadline: Instant) -> bool {
+        #[cfg(unix)]
+        loop {
+            // SAFETY: signal zero only queries the group. Zombies on Linux may still retain its ID.
+            if unsafe { killpg(pgid, 0) } == -1 && io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+                return true;
+            }
+            #[cfg(target_os = "linux")]
+            if let Ok(procs) = std::fs::read_dir("/proc") {
+                if !procs.flatten().filter(|p| p.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit))
+                    .any(|p| proc_stat(&p.path().join("stat")) == Some((true, pgid)))
+                {
+                    return true;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            std::thread::sleep(WAIT_POLL.min(remaining));
+        }
+        #[cfg(not(unix))]
+        true
+    }
+
+    pub(crate) fn bounded_wait_child(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+        loop {
+            if let Some(status) = child.try_wait().ok()? {
+                return Some(status);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::sleep(WAIT_POLL.min(remaining));
+        }
+    }
+
+    pub(crate) fn join_until<T>(thread: JoinHandle<T>, deadline: Instant) -> Option<T> {
+        while !thread.is_finished() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            std::thread::sleep(WAIT_POLL.min(remaining));
+        }
+        thread.join().ok()
+    }
+
+    pub(crate) fn spawn_reaper_thread(
+        child: Option<Child>,
+        job: Option<Arc<JobObject>>,
+        _stdout_pipe: Option<JoinHandle<()>>,
+        _stderr_pipe: Option<JoinHandle<()>>,
+        root_pid: u32,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("harness-process-reaper".to_owned())
+            .spawn(move || {
+                if let Some(job) = job {
+                    let _ = job.terminate(1);
+                } else if let Ok(pgid) = c_int::try_from(root_pid) {
+                    if pgid > 0 {
+                        let _ = signal_group(pgid, SIGKILL);
+                    }
+                }
+                if let Some(mut child) = child {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            });
     }
 
     impl JobAssigner for SystemJobAssigner {
@@ -1366,30 +1501,50 @@ mod unix_impl {
         }
     }
 
-    pub fn spawn_in_job(cmd: &mut Command, _job: &JobObject) -> io::Result<Child> {
-        cmd.spawn()
+    pub fn spawn_in_job(cmd: &mut Command, job: &JobObject) -> io::Result<Child> {
+        let mut group = job.0.lock().unwrap_or_else(|e| e.into_inner());
+        if group.pgid.is_some() {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "process group already started"));
+        }
+        #[cfg(unix)]
+        // SAFETY: this child-side hook only invokes the async-signal-safe setsid and checks errno.
+        unsafe {
+            cmd.pre_exec(|| {
+                if setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) }
+            });
+        }
+        let child = cmd.spawn()?;
+        group.pgid = Some(child.id() as c_int);
+        Ok(child)
     }
 
     pub fn spawn_tree_with_hooks(
         cmd: &mut Command,
         _hooks: &ProcessControlHooks,
     ) -> io::Result<SpawnTreeOutcome> {
-        let child = cmd.spawn()?;
-        Ok(SpawnTreeOutcome::InJob {
-            child,
-            job: Arc::new(JobObject),
-        })
+        let job = Arc::new(JobObject::new()?);
+        let child = spawn_in_job(cmd, &job)?;
+        Ok(SpawnTreeOutcome::InJob { child, job })
     }
 
-    pub fn terminate_process_tree_toolhelp(_root_pid: u32, _exit_code: u32, _deadline: Instant) -> bool {
-        true
+    pub fn terminate_process_tree_toolhelp(root_pid: u32, _exit_code: u32, deadline: Instant) -> bool {
+        let Ok(pgid) = c_int::try_from(root_pid) else { return false };
+        pgid > 0 && signal_group(pgid, SIGKILL).is_ok() && wait_group_empty(pgid, deadline)
     }
 
     pub fn is_process_alive(pid: u32) -> bool {
-        if pid == 0 {
-            return false;
+        #[cfg(target_os = "linux")]
+        return proc_stat(&std::path::Path::new("/proc").join(pid.to_string()).join("stat"))
+            .is_some_and(|(live, _)| live);
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            extern "C" { fn kill(pid: c_int, sig: c_int) -> c_int; }
+            let Ok(pid) = c_int::try_from(pid) else { return false };
+            // SAFETY: signal zero only checks existence; never query a group here.
+            pid > 0 && (unsafe { kill(pid, 0) } == 0 || io::Error::last_os_error().raw_os_error() != Some(ESRCH))
         }
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        #[cfg(not(unix))]
+        false
     }
 
     pub fn run_command_in_job(
@@ -1439,7 +1594,8 @@ mod unix_impl {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = cmd.spawn()?;
+        let job = Arc::new(JobObject::new()?);
+        let mut child = spawn_in_job(&mut cmd, &job)?;
         let root_pid = child.id();
         if let Some(cb) = on_pid {
             cb(root_pid);
@@ -1471,35 +1627,40 @@ mod unix_impl {
 
         let (status, exit_status) = loop {
             if cancel.is_cancelled() {
-                let _ = child.kill();
-                let _ = child.wait();
                 break (ProcessTreeStatus::Cancelled, None);
+            }
+            if Instant::now() >= deadline {
+                break (ProcessTreeStatus::TimedOut, None);
             }
             match child.try_wait() {
                 Ok(Some(st)) => break (ProcessTreeStatus::Completed, Some(st)),
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break (ProcessTreeStatus::TimedOut, None);
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break (ProcessTreeStatus::TimedOut, None);
-                }
+                Ok(None) => std::thread::sleep(WAIT_POLL.min(deadline.saturating_duration_since(Instant::now()))),
+                Err(_) => break (ProcessTreeStatus::TimedOut, None),
             }
         };
+        // A successful shell can also leave background descendants holding the output pipes.
+        let cleanup_deadline = Instant::now() + config.cleanup_timeout;
+        let mut cleanup_incomplete = job.terminate(1).is_err();
+        if exit_status.is_none() {
+            let _ = child.kill();
+            if bounded_wait_child(&mut child, cleanup_deadline).is_none() {
+                cleanup_incomplete = true;
+                spawn_reaper_thread(Some(child), Some(job), None, None, root_pid);
+            }
+        }
         let exit_code = exit_status.and_then(|s| s.code());
 
-        let (raw_stdout, stdout_truncated) = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let (raw_stderr, stderr_truncated) = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
+        let mut collect = |reader: Option<JoinHandle<_>>| {
+            reader.map_or_else(Default::default, |reader| {
+                join_until(reader, cleanup_deadline).unwrap_or_else(|| {
+                    cleanup_incomplete = true;
+                    cancelled.store(true, Ordering::Release);
+                    (Vec::new(), false)
+                })
+            })
+        };
+        let (raw_stdout, stdout_truncated) = collect(stdout_handle);
+        let (raw_stderr, stderr_truncated) = collect(stderr_handle);
 
         Ok(ProcessTreeOutcome {
             status,
@@ -1509,8 +1670,8 @@ mod unix_impl {
             stderr: decode_raw_output(&raw_stderr),
             stdout_truncated,
             stderr_truncated,
-            cleanup_incomplete: false,
-            warnings: Vec::new(),
+            cleanup_incomplete,
+            warnings: if cleanup_incomplete { vec!["process-tree cleanup incomplete before deadline".to_owned()] } else { Vec::new() },
             duration_ms: started.elapsed().as_millis() as u64,
             root_pid,
         })
@@ -1532,6 +1693,9 @@ pub(crate) use win_impl::{
     bounded_wait_child, open_process_sync_handle, spawn_reaper_thread,
     wait_process_or_stop_event, WinEvent,
 };
+
+#[cfg(not(windows))]
+pub(crate) use unix_impl::{bounded_wait_child, join_until, spawn_reaper_thread};
 
 #[cfg(not(windows))]
 pub use unix_impl::{

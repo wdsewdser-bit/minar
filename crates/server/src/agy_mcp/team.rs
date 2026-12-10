@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub(crate) fn ultra_enabled(store: &Store, sid: &str) -> bool {
     store.read_with(|db| Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND json_type(settings_json,'$.ultra')='true')",
+        "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND json_type(settings_json,'$.ultra')='true' AND COALESCE(json_extract(features_json,'$.enable_subagents'),1)<>0)",
         [sid], |r| r.get(0),
     )?)).unwrap_or(false)
 }

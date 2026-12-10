@@ -1314,7 +1314,7 @@ fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
     }
 }
 
-
+#[cfg(windows)]
 pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
     use std::os::windows::ffi::OsStrExt;
 

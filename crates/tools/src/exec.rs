@@ -51,7 +51,7 @@ impl Default for BashCompressConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum BashShell {
-    /// 自动按平台选择（Windows 用 cmd.exe，非 Windows 用 sh）/ Platform default (cmd.exe on Windows, sh on Unix).
+    /// 自动按平台选择（Windows 用 cmd.exe，非 Windows 用 bash -lc）/ Platform default (cmd.exe on Windows, bash -lc on Unix).
     #[default]
     Auto,
     /// 显式使用 Windows cmd.exe / Explicit Windows cmd.exe.
@@ -219,13 +219,7 @@ pub(crate) fn build_shell_command(
     }
 
     let resolved = match shell {
-        BashShell::Auto => {
-            if cfg!(windows) {
-                BashShell::Cmd
-            } else {
-                BashShell::Sh
-            }
-        }
+        BashShell::Auto if cfg!(windows) => BashShell::Cmd,
         other => other,
     };
 
@@ -261,7 +255,12 @@ pub(crate) fn build_shell_command(
             c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
             c
         }
-        BashShell::Sh | BashShell::Auto => {
+        BashShell::Auto => {
+            let mut c = harness_process::command("bash");
+            c.args(["-lc", cmd_str]);
+            c
+        }
+        BashShell::Sh => {
             let mut c = harness_process::command("sh");
             c.args(["-c", cmd_str]);
             c
