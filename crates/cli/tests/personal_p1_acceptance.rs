@@ -744,7 +744,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            17,
+            18,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
