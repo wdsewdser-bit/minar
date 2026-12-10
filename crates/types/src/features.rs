@@ -46,6 +46,10 @@ pub struct HarnessFeatures {
     pub enable_turn_quota: bool,
     /// 前置源码切片预取 / Low-tier pre-turn source slice prefetching.
     pub enable_prefetch: bool,
+    /// Session can dispatch subagents/teams. When false the `subagent` and `team` tools are absent
+    /// from the tool surface and MCP catalog and are rejected at execution time.
+    #[serde(default = "crate::browser::default_enabled")]
+    pub enable_subagents: bool,
     /// 剥离已封口的历史思考（后端支持时）/ Strip sealed historical thinking on supported backends.
     pub enable_rationale: bool,
     /// 微事务检查点闪回折叠 / Checkpoint-based Rewind-Squash compaction.
@@ -109,6 +113,7 @@ impl HarnessFeatures {
             enable_chat_image_preview: true,
             enable_turn_quota: true,
             enable_prefetch: false,
+            enable_subagents: true,
             enable_rationale: true,
             enable_rewind_squash: true,
             enable_thinking_tail_strip: true,
@@ -140,6 +145,7 @@ impl HarnessFeatures {
             enable_chat_image_preview: true,
             enable_turn_quota: true,
             enable_prefetch: false,
+            enable_subagents: true,
             enable_rationale: false,
             enable_rewind_squash: true,
             enable_thinking_tail_strip: true,
@@ -171,6 +177,7 @@ impl HarnessFeatures {
             enable_chat_image_preview: true,
             enable_turn_quota: true,
             enable_prefetch: false,
+            enable_subagents: true,
             enable_rationale: false,
             enable_rewind_squash: false,
             enable_thinking_tail_strip: false,
@@ -226,6 +233,9 @@ impl HarnessFeatures {
         }
         if let Some(v) = patch.enable_prefetch {
             self.enable_prefetch = v;
+        }
+        if let Some(v) = patch.enable_subagents {
+            self.enable_subagents = v;
         }
         if let Some(v) = patch.enable_rationale {
             self.enable_rationale = v;
@@ -308,6 +318,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_turn_quota: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_prefetch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_subagents: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_rationale: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,6 +504,9 @@ pub fn effort_tool_schema() -> Value {
 /// Feature-aware schema: validation remains authoritative for non-whitespace length.
 pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     let mut surface = tool_surface(features.tool_surface_mode);
+    if !features.enable_subagents {
+        surface["tools"].as_array_mut().unwrap().retain(|t| t["name"] != "subagent");
+    }
     if features.enable_browser && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(crate::browser::tool_schema());
     }
@@ -1138,5 +1153,36 @@ mod report_surface_tests {
         // 只读桥接面（预取、自动诊断）保持精简，不含 report / Readonly bridge surfaces (prefetch, diagnostics) stay lean.
         assert!(bridge_tool_definitions(false, false, true, true).iter().any(|t| t["name"] == "report"));
         assert!(!bridge_tool_definitions(true, false, true, true).iter().any(|t| t["name"] == "report"));
+    }
+}
+
+#[cfg(test)]
+mod enable_subagents_tests {
+    use super::*;
+
+    fn names(f: &HarnessFeatures) -> Vec<String> {
+        tool_surface_for_features(f)["tools"].as_array().unwrap().iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn disabled_subagents_removes_the_tool_in_every_surface_mode() {
+        assert!(HarnessFeatures::default().enable_subagents);
+        for mode in [ToolSurfaceMode::ClassicTools, ToolSurfaceMode::Compact2] {
+            let mut f = HarnessFeatures::ultra_saver();
+            f.tool_surface_mode = mode;
+            assert!(names(&f).contains(&"subagent".to_owned()), "{mode:?} enabled");
+            f.apply_patch(&serde_json::from_value(json!({"enable_subagents": false})).unwrap());
+            assert!(!f.enable_subagents);
+            assert!(!names(&f).contains(&"subagent".to_owned()), "{mode:?} disabled");
+            assert!(names(&f).contains(&"report".to_owned()));
+        }
+    }
+
+    #[test]
+    fn legacy_json_without_the_field_keeps_subagents_enabled() {
+        let mut v = serde_json::to_value(HarnessFeatures::ultra_saver()).unwrap();
+        v.as_object_mut().unwrap().remove("enable_subagents");
+        assert!(serde_json::from_value::<HarnessFeatures>(v).unwrap().enable_subagents);
     }
 }

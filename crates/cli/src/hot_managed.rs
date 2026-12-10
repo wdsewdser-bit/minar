@@ -127,7 +127,7 @@ impl Peer {
         #[cfg(windows)]
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW, not a second Job owner
         #[cfg(windows)]
-        let job = harness_tools::JobObject::new().map_err(|e| e.to_string())?;
+        let job = harness_tools::JobObject::brain_job().map_err(|e| e.to_string())?;
         let mut process = cmd.spawn().map_err(|e| e.to_string())?;
         #[cfg(windows)]
         job.assign_process(process.raw_handle().ok_or("brain handle missing")?.cast())

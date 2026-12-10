@@ -17,9 +17,19 @@ pub struct SpawnProcess {
 #[serde(rename_all = "snake_case")]
 pub enum ProcessOutput {
     Capture,
-    Job { timeout_ms: u64 },
+    Job {
+        timeout_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<ShellBackground>,
+    },
     DuplexJob { timeout_ms: u64 },
     Browser { profile: PathBuf },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShellBackground {
+    pub root: PathBuf,
+    pub session: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1042,10 +1042,9 @@ impl RuntimeService {
                         tool_runner,
                     );
                     self.registry.agy_mcp().attach_actor(&session_id, &handle);
-                    self.registry.agy_mcp().set_browser_enabled(
-                        &session_id,
-                        self.load_features("session", &session_id)?.enable_browser,
-                    );
+                    let features = self.load_features("session", &session_id)?;
+                    self.registry.agy_mcp().set_browser_enabled(&session_id, features.enable_browser);
+                    self.registry.agy_mcp().set_subagents_enabled(&session_id, features.enable_subagents);
                 }
                 None => {
                     // 运行态已被销毁：走完整初始化（会重新注册 MCP）。

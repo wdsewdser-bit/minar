@@ -344,6 +344,7 @@ impl Drop for KeeperWaitRegistration {
 pub struct JobRegistry {
     store: Option<Store>,
     session_ctx: Arc<Mutex<Option<JobSessionContext>>>,
+    background_policy: Arc<Mutex<(crate::BackgroundOnSessionEnd, bool)>>,
     jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
     // Always lock `jobs` before this queue so lookup, touch and eviction agree.
     terminal_lru: Arc<Mutex<VecDeque<JobId>>>,
@@ -366,6 +367,7 @@ impl JobRegistry {
         Self {
             store,
             session_ctx: Arc::new(Mutex::new(None)),
+            background_policy: Default::default(),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             terminal_lru: Arc::new(Mutex::new(VecDeque::new())),
             wake_notify: Arc::new(Mutex::new(None)),
@@ -374,6 +376,22 @@ impl JobRegistry {
             keeper_waits: Default::default(),
             keeper_processes: Default::default(),
         }
+    }
+
+    pub fn configure_background(&self, policy: crate::BackgroundOnSessionEnd, breakaway: bool) {
+        *self.background_policy.lock().unwrap() = (policy, breakaway);
+    }
+
+    pub fn background_owner(&self) -> Option<crate::BackgroundOwner> {
+        if !cfg!(any(windows, target_os = "linux")) { return None; }
+        let (policy, breakaway) = *self.background_policy.lock().unwrap();
+        Some(crate::BackgroundOwner {
+            // The keeper and brain can have different working directories.
+            root: std::path::absolute(self.store.as_ref()?.root_dir()).ok()?,
+            session: self.session_ctx.lock().unwrap().as_ref().map(|ctx| ctx.session_id.to_string()).unwrap_or_default(),
+            policy,
+            breakaway,
+        })
     }
 
     pub fn set_keeper_daemons(&self, source: crate::daemon::KeeperDaemonJobs) {

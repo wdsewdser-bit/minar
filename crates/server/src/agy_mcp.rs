@@ -67,6 +67,8 @@ struct SessionMcpRegistration {
     tool_runner: Arc<dyn ToolRunner>,
     browser_enabled: bool,
     disable_subagent: bool,
+    /// Session feature `enable_subagents=false`: no subagent/team tools (unlike `disable_subagent`, keeps native jobs).
+    subagents_off: bool,
     is_subagent: bool,
     catalogs: Arc<Mutex<HashMap<String, Arc<[Value]>>>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
@@ -80,7 +82,7 @@ impl SessionMcpRegistration {
     fn builtins(&self) -> Vec<Value> {
         let readonly = self.tool_runner.readonly_tool_access();
         bridge_tool_definitions(
-            readonly.is_some(), self.browser_enabled, self.disable_subagent,
+            readonly.is_some(), self.browser_enabled, self.disable_subagent || self.subagents_off,
             readonly == Some(true),
         ).iter().map(mcp_definition).collect()
     }
@@ -258,6 +260,7 @@ impl AgyMcpServer {
                 tool_runner,
                 browser_enabled: true,
                 disable_subagent: false,
+                subagents_off: false,
                 is_subagent: false,
                 catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
@@ -309,6 +312,12 @@ impl AgyMcpServer {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.effort_handler = Some(Arc::new(actor.bridge_effort_handler()));
             reg.actor = Some(actor.downgrade());
+        }
+    }
+
+    pub fn set_subagents_enabled(&self, session_id: &str, enabled: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.subagents_off = !enabled;
         }
     }
 
@@ -676,7 +685,7 @@ async fn execute_mcp_tool(
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
         || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| !matches!(req.tool.as_str(), "run_code" | "report_blocker") && !readonly_tool_allowed(&req.tool, logs)))
-        || (reg.disable_subagent && req.tool == "subagent")
+        || ((reg.disable_subagent || reg.subagents_off) && req.tool == "subagent")
         // 子代理也可调用 report / Subagents may call report as well.
     {
         return (
@@ -1216,6 +1225,28 @@ mod tests {
             let completed = srv.take_completed("blocked");
             assert_eq!(completed[0].2.reported_blocker(), Some("No input"));
         }
+    }
+
+    #[tokio::test]
+    async fn subagents_feature_off_hides_and_rejects_subagent_tool() {
+        let mut classic = harness_types::HarnessFeatures::ultra_saver();
+        classic.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
+        let srv = AgyMcpServer::new();
+        let token = srv.register_session("s", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let names = |pinned: &PinnedBridgeCatalog| pinned.tools.iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let on = srv.pin_tools("s", &harness_types::features::tool_surface_for_features(&classic)).unwrap();
+        assert!(names(&on).contains(&"subagent".to_owned()));
+        srv.set_subagents_enabled("s", false);
+        classic.enable_subagents = false;
+        let off = srv.pin_tools("s", &harness_types::features::tool_surface_for_features(&classic)).unwrap();
+        assert!(!names(&off).contains(&"subagent".to_owned()));
+        assert!(names(&off).contains(&"run_code".to_owned()));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-token", token.parse().unwrap());
+        let (status, _) = handle_mcp_tool(State(srv.inner.clone()), headers, Json(McpToolRequest {
+            tool: "subagent".into(), arguments: json!({"task":"x","context":"fresh"}), call_id: None,
+        })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

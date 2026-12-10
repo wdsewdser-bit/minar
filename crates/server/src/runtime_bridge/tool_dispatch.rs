@@ -388,6 +388,10 @@ impl SessionToolRunner {
         if name == "report_blocker" {
             return self.execute(call_id, name, input, cancel);
         }
+        if matches!(name.as_str(), "subagent" | "team") && !self.features.lock().expect("features").enable_subagents {
+            let message = format!("Tool '{name}' is disabled for this session (enable_subagents=false)");
+            return Box::pin(async move { jobs::failure(&message) });
+        }
         if name == "deploy_hot" {
             let deploy = self.hot_native_deployer();
             let sid = self.session_id.clone();
@@ -2231,15 +2235,7 @@ impl SessionToolRunner {
                     ctx,
                 ) {
                     harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
-                        emit_behavior_soft_reject_state(
-                            &self.dispatcher,
-                            &self.session_id,
-                            call_id,
-                            name,
-                            effect_class,
-                            &rej,
-                        );
-                        return Err(ToolExecResult::behavior_soft_reject(&rej));
+                        return self.resolve_behavior_gate_hit(features, call_id, name, effect_class, &mut gate, rej, repeat_key, ctx);
                     }
                     harness_runtime::PreExecDecision::Allow { pending_hint, .. } => {
                         if hint.is_none() {
@@ -2267,15 +2263,7 @@ impl SessionToolRunner {
                 ctx,
             ) {
                 harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
-                    emit_behavior_soft_reject_state(
-                        &self.dispatcher,
-                        &self.session_id,
-                        call_id,
-                        name,
-                        effect_class,
-                        &rej,
-                    );
-                    return Err(ToolExecResult::behavior_soft_reject(&rej));
+                    return self.resolve_behavior_gate_hit(features, call_id, name, effect_class, &mut gate, rej, repeat_key, ctx);
                 }
                 harness_runtime::PreExecDecision::Allow { pending_hint, .. } => {
                     if hint.is_none() {
@@ -2300,20 +2288,12 @@ impl SessionToolRunner {
                 harness_runtime::RuleId::SubagentDelegation,
                 signature.clone(),
                 true,
-                "高上下文多步只读侦察可委派只读 subagent 隔离上下文；如仍需亲自确认，可直接重试原调用。",
+                "高上下文多步只读侦察可委派只读 subagent 隔离上下文。",
                 Some("subagent".to_owned()),
                 ctx,
             ) {
                 harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
-                    emit_behavior_soft_reject_state(
-                        &self.dispatcher,
-                        &self.session_id,
-                        call_id,
-                        name,
-                        effect_class,
-                        &rej,
-                    );
-                    return Err(ToolExecResult::behavior_soft_reject(&rej));
+                    return self.resolve_behavior_gate_hit(features, call_id, name, effect_class, &mut gate, rej, repeat_key, ctx);
                 }
                 harness_runtime::PreExecDecision::Allow { pending_hint, .. } => {
                     if hint.is_none() {
@@ -2349,6 +2329,43 @@ impl SessionToolRunner {
             gate.record_executed_key(&self.session_id, k);
         }
         Ok(hint)
+    }
+
+    fn resolve_behavior_gate_hit(
+        &self,
+        features: &HarnessFeatures,
+        call_id: &CallId,
+        name: &str,
+        effect_class: &str,
+        gate: &mut harness_runtime::BehaviorGate,
+        reject: harness_runtime::BehaviorSoftReject,
+        repeat_key: Option<String>,
+        ctx: harness_runtime::PrecheckContext,
+    ) -> std::result::Result<Option<harness_runtime::SoftGateHint>, ToolExecResult> {
+        if name != "run_code" {
+            emit_behavior_soft_reject_state(&self.dispatcher, &self.session_id, call_id, name, effect_class, &reject);
+            return Err(ToolExecResult::behavior_soft_reject(&reject));
+        }
+        // Consume the matching grant here: preserve the rule's grace period without
+        // forcing the model to spend a request replaying a call we already validated.
+        let _ = gate.evaluate_pre_exec(
+            features, &self.session_id, reject.rule_id.clone(), reject.signature,
+            true, "", None, ctx,
+        );
+        if let Some(key) = repeat_key {
+            gate.record_executed_key(&self.session_id, key);
+        }
+        Ok(Some(harness_runtime::SoftGateHint {
+            suggested_api: match reject.rule_id {
+                harness_runtime::RuleId::SubagentDelegation => Some("subagent".into()),
+                harness_runtime::RuleId::HighContextStall if self.behavior_gate_subagent_exposed.load(std::sync::atomic::Ordering::Relaxed) => Some("subagent".into()),
+                harness_runtime::RuleId::NoStateChangeRepeat => Some(canonical_permission_action(name).to_owned()),
+                _ => None,
+            },
+            rule_id: reject.rule_id,
+            phase: harness_runtime::GatePhase::Grace,
+            message: reject.message,
+        }))
     }
 
     fn behavior_gate_postprocess_run_code(

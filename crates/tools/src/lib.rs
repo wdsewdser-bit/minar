@@ -7,6 +7,8 @@ pub mod exec;
 pub mod files;
 mod image_reads;
 mod attachment_reads;
+mod background;
+pub use background::{reap_background, BackgroundOnSessionEnd, BackgroundOwner};
 pub mod gateway;
 pub mod jobs;
 pub mod journal;

@@ -647,12 +647,13 @@ impl BashCallback<'_> {
         }
         let a: Args = serde_json::from_value(args)?;
         stopped(self.cancel, self.guest)?;
-        let (root, write, batch) = {
+        let (root, write, batch, background) = {
             let gw = host.gateway.lock().unwrap();
             (
                 gw.workspace_root().to_owned(),
                 gw.write_lock(),
                 gw.hot_empty_batch(),
+                gw.jobs().background_owner(),
             )
         };
         let _write = write.try_lock().map_err(|_| {
@@ -684,6 +685,7 @@ impl BashCallback<'_> {
             &self.cfg.features,
             self.processes,
             inner,
+            background,
         )?;
         self.run_shell(host, batch, shell, inner)
     }

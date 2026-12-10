@@ -181,6 +181,7 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     if let Some(endpoint) = keeper_ipc {
         registry.set_keeper_processes(Arc::new(hot_process::ProcessClient(endpoint.clone())))?;
         if managed.is_some(){
+            registry.allow_background_breakaway();
             let address=endpoint.clone();
             registry.agy_mcp().set_hot_keeper_endpoint(endpoint.clone());
             registry.agy_mcp().set_hot_deployer(move |sid,release| {

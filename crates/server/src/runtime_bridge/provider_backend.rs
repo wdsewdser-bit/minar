@@ -41,7 +41,7 @@ pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&S
         store
             .read_with(|c| {
                 Ok(c.query_row(
-                    "SELECT COALESCE(json_type(settings_json,'$.ultra')='true',0) FROM session WHERE id=?1",
+                    "SELECT COALESCE(json_type(settings_json,'$.ultra')='true' AND COALESCE(json_extract(features_json,'$.enable_subagents'),1)<>0,0) FROM session WHERE id=?1",
                     [request.session_id.as_str()],
                     |row| row.get::<_, bool>(0),
                 )?)

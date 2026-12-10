@@ -39,7 +39,9 @@ pub struct KeeperBash {
     compress_config: BashCompressConfig,
     stdout: Capture,
     stderr: Capture,
-    // Once the root exits, stop descendants and drain both pipes before publishing completion.
+    // A keeper with a registered group leaves descendants running on normal exit.
+    #[serde(default)]
+    retain_background: bool,
     exit: Option<Exit>,
 }
 
@@ -98,12 +100,12 @@ impl KeeperBash {
         if self.exit.is_none() {
             let process = host.status(id)?;
             if !process.running || cancel.is_cancelled() {
-                let stopped = host.stop(id)?;
+                let stopped = if self.retain_background && !process.running && !process.timed_out && !cancel.is_cancelled() { process.clone() } else { host.stop(id)? };
                 self.exit = Some(Exit {
                     code: stopped.exit_code,
                     status: if stopped.timed_out {
                         ExecStatus::TimedOut
-                    } else if process.running {
+                    } else if cancel.is_cancelled() {
                         ExecStatus::Cancelled
                     } else if stopped.exit_code == Some(0) {
                         ExecStatus::Succeeded
@@ -138,12 +140,19 @@ impl KeeperBash {
             progress |= !chunk.data.is_empty();
         }
 
-        let Some(exit) = self.exit else {
+        let Some(mut exit) = self.exit else {
             return Ok((progress, None));
         };
+        if self.retain_background && cancel.is_cancelled() && matches!(exit.status, ExecStatus::Succeeded | ExecStatus::Failed) {
+            host.stop(id)?;
+            exit.status = ExecStatus::Cancelled;
+            self.exit = Some(exit);
+        }
         let drained = self.stdout.eof && self.stderr.eof;
         let now = crate::jobs::now_unix_ms();
-        if !drained && (progress || now.saturating_sub(exit.at_ms) < self.cleanup_ms as i64) {
+        let keeping = self.retain_background && matches!(exit.status, ExecStatus::Succeeded | ExecStatus::Failed);
+        let wait_ms = if keeping { self.cleanup_ms.min(150) } else { self.cleanup_ms };
+        if !drained && ((!keeping && progress) || now.saturating_sub(exit.at_ms) < wait_ms as i64) {
             return Ok((progress, None));
         }
         host.forget(id)?;
@@ -198,6 +207,7 @@ pub(super) fn capture(
         host,
         cancel,
         timeout,
+        jobs.background_owner(),
     )?;
     let pid = bash.pid;
     let slot = bash.slot();
@@ -214,10 +224,12 @@ fn start(
     host: &dyn KeeperProcesses,
     cancel: &crate::CancelToken,
     timeout: Duration,
+    background: Option<crate::BackgroundOwner>,
 ) -> Result<KeeperBash, ToolsError> {
     if cancel.is_cancelled() {
         return Err(ToolsError::Cancelled("bash cancelled before spawn".into()));
     }
+    let retain_background = background.is_some();
     let spec = shell_process_spec(
         command,
         cmd,
@@ -225,6 +237,7 @@ fn start(
         id.to_string(),
         ProcessOutput::Job {
             timeout_ms: timeout.as_millis() as u64,
+            background: background.map(|owner| harness_process::keeper::ShellBackground { root: owner.root, session: owner.session }),
         },
     );
     let started_ms = crate::jobs::now_unix_ms();
@@ -244,6 +257,7 @@ fn start(
         compress_config: opts.compress_config.clone().unwrap_or_default(),
         stdout: Capture::default(),
         stderr: Capture::default(),
+        retain_background,
         exit: None,
     })
 }
@@ -257,6 +271,7 @@ impl KeeperBash {
         features: &HarnessFeatures,
         host: &dyn KeeperProcesses,
         cancel: &crate::CancelToken,
+        background: Option<crate::BackgroundOwner>,
     ) -> Result<Self, ToolsError> {
         if opts.timeout_ms == Some(0) {
             return Err(ToolsError::InvalidArgument(
@@ -269,7 +284,7 @@ impl KeeperBash {
             .timeout_ms
             .map(Duration::from_millis)
             .unwrap_or(DEFAULT_BASH_TIMEOUT);
-        start(command, cmd, id, opts, features, host, cancel, timeout)
+        start(command, cmd, id, opts, features, host, cancel, timeout, background)
     }
 
     pub fn stop(&self, host: &dyn KeeperProcesses) {
@@ -458,6 +473,7 @@ mod tests {
             compress_config: Default::default(),
             stdout: Capture::default(),
             stderr: Capture::default(),
+            retain_background: false,
             exit: None,
         };
         assert!(old.poll(&host, &cancel).unwrap().1.is_none());

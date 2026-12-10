@@ -5437,6 +5437,12 @@ fn reply_closed_to_command(cmd: ActorCommand) {
     reply_error_to_command(cmd, RuntimeError::ActorClosed);
 }
 
+/// Behavior-gate context for a PartialUsage event: the current per-request context sample,
+/// or None (leave the sink untouched) when no sample exists. Never the cumulative usage sum.
+fn partial_usage_gate_context(sample: u64) -> Option<u64> {
+    (sample > 0).then_some(sample)
+}
+
 fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
     match cmd {
         ActorCommand::SubmitTurn { reply, .. } => {
@@ -5656,11 +5662,14 @@ async fn collect_step(
                 let _ = cache_observations.send(observation).await;
             }
             Some(Ok(ModelEvent::PartialUsage { usage })) => {
-                if let Some(sink) = &bg_context_sink {
-                    sink.store(
-                        compute_handoff_input_usage(&usage).total_input_tokens,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
+                // PartialUsage sums every request in the turn (claude bridge), so it is
+                // cumulative input, not the current context. Only the per-request
+                // ContextSnapshot sample may feed the behavior gate; otherwise leave the sink.
+                if let (Some(sink), Some(tokens)) = (
+                    &bg_context_sink,
+                    partial_usage_gate_context(context_sample.load(std::sync::atomic::Ordering::Relaxed)),
+                ) {
+                    sink.store(tokens, std::sync::atomic::Ordering::Relaxed);
                 }
                 if last_usage.is_none() && meter.usage.as_ref() != Some(&usage) {
                     meter.usage = Some(usage);
@@ -5802,5 +5811,24 @@ fn to_preflight_gate_status(status: Option<PreflightCompileStatus>) -> Preflight
             diagnostics: vec!["preflight compile/typecheck failed".to_string()],
         },
         Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
+    }
+}
+
+#[cfg(test)]
+mod partial_usage_gate_tests {
+    use super::partial_usage_gate_context;
+
+    #[test]
+    fn cumulative_partial_usage_without_sample_does_not_feed_gate() {
+        // No per-request sample yet: cumulative input must not reach the gate sink.
+        assert_eq!(partial_usage_gate_context(0), None);
+    }
+
+    #[test]
+    fn current_context_sample_feeds_gate_even_when_cumulative_is_larger() {
+        // Low current context (20k) stays below the 60k/90k gate thresholds.
+        assert_eq!(partial_usage_gate_context(20_000), Some(20_000));
+        // High current context still crosses them.
+        assert!(partial_usage_gate_context(95_000).is_some_and(|t| t >= 90_000));
     }
 }

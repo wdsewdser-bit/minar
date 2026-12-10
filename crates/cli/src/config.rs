@@ -129,6 +129,9 @@ pub struct AppConfig {
     pub web_dist: Option<PathBuf>,
     #[serde(default)]
     pub lan: LanConfig,
+    /// Policy for shell descendants on session close; independent of run completion.
+    #[serde(default)]
+    pub background_on_session_end: harness_tools::BackgroundOnSessionEnd,
 }
 
 impl Default for AppConfig {
@@ -187,6 +190,7 @@ impl Default for AppConfig {
             tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"claude-sonnet-5-5","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
             web_dist: None,
             lan: LanConfig::default(),
+            background_on_session_end: Default::default(),
         }
     }
 }
@@ -313,6 +317,7 @@ impl AppConfig {
             registry
         });
         registry.configure_decision(self.decision_api.clone());
+        registry.set_background_on_session_end(self.background_on_session_end);
         registry.set_config_model_overrides(self.model_overrides.clone());
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {
             context_windows: self.agy_context_windows.clone(),

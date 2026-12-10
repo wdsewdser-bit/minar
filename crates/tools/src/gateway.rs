@@ -260,6 +260,11 @@ impl ToolGateway {
         Arc::clone(&self.write_lock)
     }
 
+    pub fn configure_background(&self, policy: crate::BackgroundOnSessionEnd, breakaway: bool) {
+        self.jobs.configure_background(policy, breakaway);
+        self.daemons.configure_background_breakaway(breakaway);
+    }
+
     /// 访问后台作业注册表 / Access the managed JobRegistry.
     pub fn jobs(&self) -> &JobRegistry {
         &self.jobs
@@ -1360,6 +1365,8 @@ impl ToolGateway {
                     max_log_lines: Option<usize>,
                     #[serde(default)]
                     port: Option<u16>,
+                    #[serde(default)]
+                    persist: bool,
                 }
                 let a: Args = serde_json::from_value(args)?;
                 let res = self.daemon_start(
@@ -1370,6 +1377,7 @@ impl ToolGateway {
                         shell: a.shell,
                         max_log_lines: a.max_log_lines,
                         port: a.port,
+                        persist: a.persist,
                         ..DaemonStartOptions::default()
                     },
                 )?;

@@ -744,7 +744,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            17,
+            18,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
@@ -824,9 +824,9 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .map(|t| t["name"].as_str().unwrap())
                                 .collect();
                             let expected: BTreeSet<_> = if enabled {
-                                vec!["effort", "job", "report", "run_code", "subagent"]
+                                vec!["effort", "job", "report", "report_blocker", "run_code", "subagent"]
                             } else {
-                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "report", "subagent", "write"]
+                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "report", "report_blocker", "subagent", "write"]
                             }
                             .into_iter()
                             .collect();
@@ -1069,7 +1069,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             enabled
                         );
                     }
-                    "agy_resident" | "enable_turn_quota" | "enable_claude_in_turn_handoff" => {
+                    "agy_resident" | "enable_turn_quota" | "enable_subagents" | "enable_claude_in_turn_handoff" => {
                         // Behavior lives behind a provider backend and is covered by the server's AGY,
                         // turn-quota and in-turn handoff tests. Here, verify that both values survive
                         // the session settings round-trip.
