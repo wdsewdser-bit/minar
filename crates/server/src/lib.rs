@@ -328,6 +328,28 @@ impl Server {
         }
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mut tasks = Vec::new();
+        #[cfg(windows)]
+        {
+            let root = self.store.root_dir().to_owned();
+            // Cleanup is scoped to this data directory and never runs before hot GO.
+            let reap = |root: &std::path::Path| {
+                if let Err(error) = harness_tools::reap_background(root) {
+                    eprintln!("background TTL cleanup failed: {error}");
+                }
+            };
+            reap(&root);
+            let mut reaper_stop = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+                tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = reaper_stop.wait_for(|stop| *stop) => return Ok(()),
+                        _ = tick.tick() => reap(&root),
+                    }
+                }
+            }));
+        }
         if let Some(runtime) = self.runtime.clone() {
             let quota_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
@@ -381,6 +403,7 @@ impl Server {
                 Err(_) => {}
             }
         }
+        if let Some(runtime) = &self.runtime { runtime.close_background_sessions(); }
         result
     }
 }

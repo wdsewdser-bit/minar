@@ -763,6 +763,7 @@ impl RuntimeService {
             st._job_notifications.shutdown().await;
             let _ = st.handle.shutdown().await;
         }
+        self.close_background_session(&session_id);
         self.registry.agy_mcp().unregister_session(&session_id);
         if let Some(agy) = self.registry.agy_bridge() {
             agy.close_session(&session_id);
@@ -778,6 +779,7 @@ impl RuntimeService {
                 st._job_notifications.shutdown().await;
                 let _ = st.handle.shutdown().await;
             }
+            self.close_background_session(&child);
             self.registry.clear_child_cache(&child);
             self.registry.agy_mcp().unregister_session(&child);
             if let Some(agy) = self.registry.agy_bridge() {

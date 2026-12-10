@@ -111,6 +111,8 @@ mod run_code_host;
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
 mod session_actor;
+#[cfg(all(test, windows))]
+mod background_tests;
 mod sessions;
 use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
@@ -227,6 +229,8 @@ pub struct ProviderRegistry {
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
     keeper_tools: Mutex<Option<keeper_tools::KeeperToolServices>>,
+    background_on_session_end: Mutex<harness_tools::BackgroundOnSessionEnd>,
+    background_breakaway: AtomicBool,
     pub(crate) mcp_settings_write: Mutex<()>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
@@ -550,6 +554,23 @@ impl RuntimeService {
         &self.startup_warnings
     }
 
+    fn close_background_session(&self, session: &str) {
+        let owner = harness_tools::BackgroundOwner {
+            root: self.store.root_dir().to_owned(),
+            session: session.to_owned(),
+            policy: *self.registry.background_on_session_end.lock().unwrap(),
+            breakaway: false,
+        };
+        if let Err(error) = owner.close() { eprintln!("background session cleanup failed: {error}"); }
+    }
+
+    pub(crate) fn close_background_sessions(&self) {
+        // A hot handoff replaces the brain, not the session. Policy applies only on real close.
+        if self.hot_drain.load(Ordering::Acquire) { return; }
+        let ids: Vec<_> = self.sessions.lock().expect("sessions").keys().cloned().collect();
+        for id in ids { self.close_background_session(&id); }
+    }
+
     pub async fn shutdown(&self) {
         self.registry.stop_child_keepers();
         let sessions: Vec<_> = {
@@ -559,6 +580,7 @@ impl RuntimeService {
         for st in sessions {
             st._job_notifications.shutdown().await;
             let _ = st.handle.shutdown().await;
+            self.close_background_session(&st.session_tool_runner.session_id);
         }
         if let Err(error) = subagent_background::recover(&self.dispatcher) {
             eprintln!("background subagent shutdown recovery failed: {error}");

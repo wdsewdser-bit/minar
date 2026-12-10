@@ -2,7 +2,7 @@ use super::w11_review_tests::{command, Fixture};
 use super::*;
 use harness_runtime::{
     FakeBackend, FakeStepScript, ManualClock, SessionActorConfig, SessionActorHandle,
-    TurnRequest, BEHAVIOR_SOFT_REJECT_CODE,
+    TurnRequest,
 };
 use harness_types::features::AntiSlumpMode;
 use harness_types::tiers::TierBindingTarget;
@@ -260,13 +260,13 @@ delta
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump() {
+async fn d4_high_context_stall_executes_without_retry_and_isolates_slump() {
     let f = Fixture::new();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("target.txt"), "hello world
 ").unwrap();
 
-    let sid = "d4-stall-session";
+    let sid = create_isolated_session(&f, "d4-stall-session", true, "auto_approve", false, false);
     let mut features = HarnessFeatures::ultra_saver();
     features.soft_gate = true;
     features.enable_rationale = false;
@@ -288,7 +288,7 @@ async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump
 
     let clock = Arc::new(ManualClock::new(1_000_000));
     let router_cfg = TierRouterConfig {
-        session_id: SessionId::new(sid),
+        session_id: SessionId::new(&sid),
         baseline_tier: Tier::Low,
         tier_bindings: [(Tier::Low, "low-model"), (Tier::Med, "med-model")]
             .into_iter()
@@ -304,13 +304,13 @@ async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump
             .collect(),
         enabled_pool: vec![],
     };
-    let cfg = SessionActorConfig::new(SessionId::new(sid), features.clone(), router_cfg)
+    let cfg = SessionActorConfig::new(SessionId::new(&sid), features.clone(), router_cfg)
         .with_clock(clock.clone())
         .with_estimated_window_tokens(95_000);
 
     let backend = Arc::new(FakeBackend::default());
-    // Calls 1..6: build no_write_streak=6; Call 7: Warned; Call 8: BehaviorSoftReject (no side effect);
-    // Call 9: Retry (allowed -> Grace); Call 10: In Grace (allowed with hint, no soft-reject)
+    // First six calls build the streak; the seventh warns, and the eighth is executed
+    // immediately with the advisory that formerly required a retry.
     let mut steps = Vec::new();
     for i in 1..=7 {
         steps.push(FakeStepScript::tool_calls(vec![(
@@ -319,23 +319,11 @@ async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump
             json!({ "code": format!("const r = await h.read('target.txt', {{ start: 1, end: 1 }}); return {{ step: {i}, ok: true }};") }),
         )]));
     }
-    // Call 8: writes marker file if executed (must NOT execute due to BehaviorSoftReject!)
+    // Call 8 performs the write on its first invocation.
     steps.push(FakeStepScript::tool_calls(vec![(
-        CallId::new("s-8-reject"),
+        CallId::new("s-8-execute"),
         "run_code".into(),
-        json!({ "code": "await h.write('should_not_exist.txt', 'bad'); return { ran: true };" }),
-    )]));
-    // Call 9: model retries call 8 (still same run_code category, slightly adjusted script or same) -> allowed!
-    steps.push(FakeStepScript::tool_calls(vec![(
-        CallId::new("s-9-retry"),
-        "run_code".into(),
-        json!({ "code": "const r = await h.read('target.txt', { start: 1, end: 1 }); return { retried: true };" }),
-    )]));
-    // Call 10: still >=90k & no write, within 30min Grace -> allowed (hint only, no soft-reject)
-    steps.push(FakeStepScript::tool_calls(vec![(
-        CallId::new("s-10-grace"),
-        "run_code".into(),
-        json!({ "code": "const r = await h.read('target.txt', { start: 1, end: 1 }); return { in_grace: true };" }),
+        json!({ "code": "await h.write('executed_once.txt', 'ran'); return { ran: true };" }),
     )]));
     steps.push(FakeStepScript::text("stall-flow-complete"));
     backend.push_scripts(steps);
@@ -343,12 +331,11 @@ async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), Arc::clone(&runner)).unwrap();
     let outcome = actor.submit_turn(TurnRequest::new("investigate")).await.unwrap();
     assert_eq!(outcome.assistant_text, "stall-flow-complete");
-    // Soft reject must NEVER trigger anti_slump escalation
-    assert!(outcome.slump_escalations.is_empty(), "soft reject must not escalate slump: {:?}", outcome.slump_escalations);
+    // The advisory itself is not a tool failure.
+    assert!(outcome.slump_escalations.is_empty(), "advisory must not escalate slump: {:?}", outcome.slump_escalations);
     assert_eq!(outcome.effective_target.tier, Tier::Low);
 
-    // Side-effect check: Call 8 was blocked before execution
-    assert!(!root.join("should_not_exist.txt").exists(), "soft-rejected call must have zero side effects");
+    assert_eq!(std::fs::read_to_string(root.join("executed_once.txt")).unwrap(), "ran");
 
     // Verify outputs from recorded requests
     let reqs = backend.recorded_requests();
@@ -359,20 +346,11 @@ async fn d4_high_context_stall_soft_rejects_once_allows_retry_and_isolates_slump
     assert_eq!(out7["_harness_hint"]["rule"], "high_context_stall");
     assert_eq!(out7["_harness_hint"]["phase"], "warned");
 
-    let out8: Value = serde_json::from_str(&find_tool_result_content(last_req, "s-8-reject")).unwrap();
-    assert_eq!(out8["status"], "behavior_soft_reject");
-    assert_eq!(out8["code"], BEHAVIOR_SOFT_REJECT_CODE);
-    assert_eq!(out8["rule_id"], "high_context_stall");
-
-    let out9: Value = serde_json::from_str(&find_tool_result_content(last_req, "s-9-retry")).unwrap();
-    assert_eq!(out9["ok"], true);
-    assert_eq!(out9["value"]["retried"], true);
-
-    let out10: Value = serde_json::from_str(&find_tool_result_content(last_req, "s-10-grace")).unwrap();
-    assert_eq!(out10["ok"], true);
-    assert_eq!(out10["value"]["in_grace"], true);
-    assert_eq!(out10["_harness_hint"]["rule"], "high_context_stall");
-    assert_eq!(out10["_harness_hint"]["phase"], "grace");
+    let out8: Value = serde_json::from_str(&find_tool_result_content(last_req, "s-8-execute")).unwrap();
+    assert_eq!(out8["ok"], true);
+    assert_eq!(out8["value"]["ran"], true);
+    assert_eq!(out8["_harness_hint"]["rule"], "high_context_stall");
+    assert_eq!(out8["_harness_hint"]["phase"], "grace");
 
     actor.shutdown().await.unwrap();
 }
@@ -391,7 +369,7 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
     };
     runner.on_behavior_gate_context(95_000, false);
 
-    // Pre-populate streak=6 and trigger Warned -> PendingRetry on run_code
+    // Pre-populate the stall streak; even the escalating run_code must execute.
     for i in 1..=7 {
         let res = runner
             .execute(
@@ -406,20 +384,23 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
             .await;
         assert!(!res.is_error);
     }
-    let soft_rej = runner
+    let advised = runner
         .execute(
             CallId::new("p-8"),
             "run_code".into(),
             json!({
                 "code": "return 8;",
-                "rationale": "Trigger soft reject before testing permission and rationale precedence."
+                "rationale": "Trigger the advisory before testing permission and argument precedence."
             }),
             CancellationToken::new(),
         )
         .await;
-    assert!(soft_rej.is_behavior_soft_reject());
+    assert!(!advised.is_error && !advised.is_behavior_soft_reject());
+    let out: Value = serde_json::from_str(&advised.output).unwrap();
+    assert_eq!(out["value"], 8);
+    assert_eq!(out["_harness_hint"]["phase"], "grace");
 
-    // 1. Invalid arguments must not consume PendingRetryGrant.
+    // 1. Invalid arguments still fail before execution.
     let invalid_args = runner
         .execute(
             CallId::new("p-invalid-args"),
@@ -465,13 +446,13 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
     assert!(escape.output.contains("path escapes workspace root"), "got: {}", escape.output);
     assert!(!escape.is_behavior_soft_reject());
 
-    // 4. With valid arguments, missing rationale does not prevent use of the preserved grant.
+    // 4. run_code still needs no rationale and the advisory cannot bypass inner permissions.
     let retried_ok = runner
         .execute(
             CallId::new("p-retry-ok"),
             "run_code".into(),
             json!({
-                "code": "return { ok_without_rationale: true };"
+                "code": "try { await h.write('inner_blocked.txt', 'nope'); return 'unexpected write'; } catch (e) { return e.code; }"
             }),
             CancellationToken::new(),
         )
@@ -480,7 +461,8 @@ async fn d4_permission_denied_path_escape_and_invalid_arguments_precede_gate_but
     assert!(!retried_ok.is_behavior_soft_reject());
     let parsed: Value = serde_json::from_str(&retried_ok.output).unwrap();
     assert_eq!(parsed["ok"], true);
-    assert_eq!(parsed["value"]["ok_without_rationale"], true);
+    assert_eq!(parsed["value"], "PERMISSION_DENIED");
+    assert!(!root.join("inner_blocked.txt").exists());
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,33 +545,25 @@ bridge line 2
     let warn_json: Value = serde_json::from_str(warn_body["output"].as_str().unwrap()).unwrap();
     assert_eq!(warn_json["_harness_hint"]["rule"], "high_context_stall");
 
-    // 8: HighContextStall BehaviorSoftReject over MCP bridge
-    let rej_body = call_mcp(
-        "mcp-8-reject",
-        r#"await h.write("mcp_blocked.txt", "nope"); return { step: 8 };"#,
+    // The same write runs on its first call through MCP and returns the advisory.
+    let body = call_mcp(
+        "mcp-8-execute",
+        r#"await h.write("mcp_advised.txt", "ran"); return { step: 8 };"#,
     )
     .await;
-    assert_eq!(rej_body["is_error"], false);
-    let rej_json: Value = serde_json::from_str(rej_body["output"].as_str().unwrap()).unwrap();
-    assert_eq!(rej_json["status"], "behavior_soft_reject");
-    assert_eq!(rej_json["code"], BEHAVIOR_SOFT_REJECT_CODE);
-    assert!(!root.join("mcp_blocked.txt").exists(), "MCP soft-reject must prevent execution");
+    assert_eq!(body["is_error"], false);
+    let out: Value = serde_json::from_str(body["output"].as_str().unwrap()).unwrap();
+    assert_eq!(out["value"]["step"], 8);
+    assert_eq!(out["_harness_hint"]["rule"], "high_context_stall");
+    assert_eq!(out["_harness_hint"]["phase"], "grace");
+    assert_eq!(std::fs::read_to_string(root.join("mcp_advised.txt")).unwrap(), "ran");
 
-    // 9: Retry over MCP bridge is allowed
-    let retry_body = call_mcp(
-        "mcp-9-retry",
-        r#"const r = await h.read("bridge.txt", { start: 1, end: 2 }); return { retried: true };"#,
-    )
-    .await;
-    assert_eq!(retry_body["ok"], true);
-    let retry_json: Value = serde_json::from_str(retry_body["output"].as_str().unwrap()).unwrap();
-    assert_eq!(retry_json["ok"], true);
-    assert_eq!(retry_json["value"]["retried"], true);
-
-    // Completed queue for actor slump observation marks mcp-8-reject as behavior_soft_reject
     let completed = f.service.registry.agy_mcp().take_completed(&sid);
-    let soft_entry = completed.iter().find(|(_, name, res)| name == "run_code" && res.is_behavior_soft_reject());
-    assert!(soft_entry.is_some(), "MCP completed tools must preserve is_behavior_soft_reject() for actor slump isolation");
+    assert!(completed.iter().any(|(_, name, res)| {
+        if name != "run_code" || res.is_error || res.is_behavior_soft_reject() { return false; }
+        let Ok(result) = serde_json::from_str::<Value>(&res.output) else { return false; };
+        result["value"]["step"] == 8 && result["_harness_hint"]["rule"] == "high_context_stall"
+    }));
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
@@ -662,7 +636,7 @@ line3
         }
     }
 
-    // Phase 2: HighContextStall reminder and soft-reject must remain unaffected after MicroHintOnly cap.
+    // Phase 2: The micro-hint cap must not suppress a separate HighContextStall advisory.
     let runner = {
         let sessions = f.service.sessions.lock().unwrap();
         Arc::clone(&sessions.get(&sid).unwrap().session_tool_runner)
@@ -670,7 +644,7 @@ line3
     runner.on_behavior_gate_context(95_000, false);
 
     // no_write_streak is already 10 (>= 6), so next run_code triggers HighContextStall Warned,
-    // and the one after triggers HighContextStall BehaviorSoftReject.
+    // and the one after would historically require a retry.
     let warn_res = runner
         .execute(
             CallId::new("stall-warn"),
@@ -684,19 +658,19 @@ line3
     assert_eq!(warn_out["_harness_hint"]["rule"], "high_context_stall");
     assert_eq!(warn_out["_harness_hint"]["phase"], "warned");
 
-    let rej_res = runner
+    let hint_res = runner
         .execute(
-            CallId::new("stall-reject"),
+            CallId::new("stall-execute"),
             "run_code".into(),
-            json!({ "code": r#"await h.write("blocked_by_stall.txt", "x"); return { ran: true };"# }),
+            json!({ "code": r#"await h.write("executed_with_stall_hint.txt", "x"); return { ran: true };"# }),
             CancellationToken::new(),
         )
         .await;
-    assert!(rej_res.is_behavior_soft_reject());
-    assert!(!root.join("blocked_by_stall.txt").exists(), "HighContextStall soft-reject must block execution");
-    let rej_out: Value = serde_json::from_str(&rej_res.output).unwrap();
-    assert_eq!(rej_out["status"], "behavior_soft_reject");
-    assert_eq!(rej_out["rule_id"], "high_context_stall");
+    assert!(!hint_res.is_error, "{}", hint_res.output);
+    assert_eq!(std::fs::read_to_string(root.join("executed_with_stall_hint.txt")).unwrap(), "x");
+    let hint_out: Value = serde_json::from_str(&hint_res.output).unwrap();
+    assert_eq!(hint_out["_harness_hint"]["rule"], "high_context_stall");
+    assert_eq!(hint_out["_harness_hint"]["phase"], "grace");
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

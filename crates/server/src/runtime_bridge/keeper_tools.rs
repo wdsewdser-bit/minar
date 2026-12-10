@@ -43,7 +43,18 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    pub fn set_background_on_session_end(&self, policy: harness_tools::BackgroundOnSessionEnd) {
+        *self.background_on_session_end.lock().unwrap() = policy;
+    }
+
+    pub fn allow_background_breakaway(&self) {
+        self.background_breakaway.store(true, Ordering::Release);
+    }
+
     pub(super) fn configure_keeper_tool_runner(&self, runner: &mut SessionToolRunner) {
+        runner.gateway.lock().expect("gateway").configure_background(
+            *self.background_on_session_end.lock().unwrap(), self.background_breakaway.load(Ordering::Acquire),
+        );
         let Some(keeper) = self.keeper_tools.lock().expect("keeper tools").clone() else {
             return;
         };

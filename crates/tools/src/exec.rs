@@ -495,6 +495,7 @@ pub fn execute_bash(
                 max_capture_bytes,
                 stdin_bytes: None,
                 hooks: opts.hooks.clone(),
+                background: jobs.background_owner(),
             },
             &cancel,
             Some(&on_pid),
