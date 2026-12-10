@@ -1,13 +1,12 @@
 # Minar 系统架构与功能说明
 
-> **命名约定**：对外项目名为 **Minar**；内部 Rust crate 沿用 `harness-*` 前缀，默认数据与认证目录为 `~/.harness`（或 `HARNESS_HOME`），二进制为 `harness.exe`（非 Windows 为 `harness`）。
-> 本文档所有功能描述均以当前仓库代码为准，并标注对应源码路径；未接线或默认关闭的实验性能力均如实说明。
+> **命名约定**：对外名称为 Minar，Rust crate 沿用 harness 前缀。`HARNESS_HOME` 指定实例主目录；服务默认把数据放在主目录的 data 子目录，认证留在主目录。
 
 ---
 
 ## 1. 进程与组件总览
 
-Minar 采用「单守护进程 + 多前端 + 可插拔执行器/桥接子进程」的本机架构：
+默认是单服务进程、多前端与可插拔执行器；Windows 受管部署可在服务进程（brain）之外运行 keeper。
 
 ```mermaid
 flowchart TB
@@ -55,30 +54,38 @@ flowchart TB
 
 ---
 
+### 1.1 受管部署与热切
+
+`scripts/deploy.ps1` 按提交准备发布。冷部署用 `scripts/deploy-busy.mjs` 读取单一 SQLite 快照的忙碌计数；热切由 keeper 协调，不以空闲探测代替运行时交接检查。
+
+- **进程所有权**：`crates/cli/src/hot_managed.rs` 与 `crates/process/src/keeper.rs` 定义受管布局和跨代进程接口。keeper 可持有符合交接条件的 Claude 桥接、显式后台 Bash、服务进程和 Chromium；并非任意调用都能迁移。
+- **单写者边界**：`crates/cli/src/hot_switch.rs` 中候选服务进程可先绑定和验证，但在收到 GO 前不接纳请求、不迁移数据库、不消费交接后缀。GO 成功发出即移交所有权，之后不能因没有收到确认而自动回切。
+- **只换网页**：`scripts/deploy-web-only.ps1` 发布当前服务进程的资源覆盖，不重启后端，不改完整部署历史；健康接口分别返回 `backend_commit` 与 `frontend_commit`。
+
+---
+
 ## 2. 各 Crate 与外部组件职责
 
 ### 2.1 Rust Workspace（`crates/*`）
 
 | 组件 | 路径 | 核心职责 |
 | :--- | :--- | :--- |
-| `harness-types` | `crates/types/src/` | 零生命周期（no `'a`）核心协议与领域类型：`PersistentEvent`（37 种事件）、`RpcMethod`、`Tier`/`ThinkingLevel`/`ModelSelector`、`HarnessFeatures`、`RequestCapabilities`、`ToolImage` 等。 |
-| `harness-process` | `crates/process/src/lib.rs` | 跨平台无窗口子进程启动封装；在 Windows 下强制附加 `CREATE_NO_WINDOW`（禁止 `CREATE_NEW_CONSOLE` / `DETACHED_PROCESS`），避免后台拉起工具时闪烁控制台窗口。 |
-| `harness-store` | `crates/store/src/` | SQLite（WAL 模式）持久化与单写线程（`writer.rs`）；14 个数据库迁移（`migrations/0001..0014`）；内容寻址 `blob` 存储与证据切片句柄（`blobs.rs`）；附件、计量、会话清理与部分压缩待处理队列。 |
-| `harness-context` | `crates/context/src/` | 纯函数、字节级确定性上下文引擎（归一化 `\r\n -> \n`，禁用 `HashMap` 迭代顺序）：`sandwich.rs`（三明治分层拼装）、`skeletal_tower.rs`（三级章节塔与换窗判定）、`rewind_squash.rs`（闪回折叠）、`note_parser.rs`（正文 `<note>` 抽取与历史 thinking 剥离）、`tool_images.rs`（工具图片折叠）。 |
-| `harness-tools` | `crates/tools/src/` | 宿主机工具网关（`gateway.rs`）、工作区安全文件操作（`files.rs`）、两阶段 BLAKE3 快照日志（`journal.rs`）、双层静默语法预检（`preflight.rs`）、`run_code` 进程宿主（`run_code.rs`）、Chromium CDP 浏览器控制（`browser/`）、后台作业与守护进程（`jobs.rs`, `daemon.rs`）、通用 stdio MCP 客户端宿主（`mcp.rs`）、Windows Job Object 进程树管控（`windows_process.rs`）。 |
-| `harness-providers` | `crates/providers/src/` | 无状态原生 API 适配器（`anthropic.rs`, `responses.rs`, `chat_completions.rs`, `gemini_native.rs`）、ChatGPT OAuth + OS Keyring 直连（`chatgpt/`）、Claude Bridge 驱动（`claude_bridge.rs`）、AGY CLI 与常驻流驱动（`agy_bridge.rs`, `agy_resident.rs`, `agy_gateway_sidecar.rs`）、模型能力表（`capabilities.rs`）、决策 API 客户端（`decision.rs`）与共享 SSE 解析/重试传输（`stream.rs`）。 |
-| `harness-runtime` | `crates/runtime/src/` | 会话 Actor 调度（`actor.rs`）、四档模型路由与越级控制（`tier_router.rs`）、上下文塔引擎（`tower.rs`）、持久化闪回/回退/换窗事务（`rewind.rs`）、防滑坡熔断（`slump_guard.rs`）、D4 动态软闸门（`behavior_gate.rs`）、低档预取（`prefetch.rs`）、早停评估（`early_stop.rs`）、缓存保活配置与降级守卫（`cache_keepalive.rs`, `cache_guard.rs`）。 |
-| `harness-server` | `crates/server/src/` | Axum HTTP/WebSocket 服务（`lib.rs`）、回环/LAN 双监听器隔离与设备配对鉴权（`auth.rs`, `lan.rs`）、JSON-RPC 分发与断线事件重放（`rpc.rs`, `rpc/`, `replay.rs`）、运行时桥接（`runtime_bridge.rs` 及子模块）、向 CLI 桥接暴露的 Loopback MCP 端点（`agy_mcp.rs`）、附件上传下载与计量汇总。 |
-| `harness-cli` | `crates/cli/src/` | 可执行入口 `harness`（`main.rs`）：`serve` 服务启动、配置加载与 schema 迁移（`config.rs`）、路径解析（`paths.rs`）、静态前端资源定位（`web_assets.rs`），以及 `tui` / `chat` / `run` / `sessions` / `chatgpt` / `cache-keepalive` 客户端（`client/`）。 |
+| harness-types | `crates/types/src/` | RPC、持久事件、档位与会话特性契约。 |
+| harness-process | `crates/process/src/` | 子进程启动与 keeper 接口。 |
+| harness-store | `crates/store/src/` | SQLite 单写线程、迁移、内容寻址存储、附件与计量。 |
+| harness-context | `crates/context/src/` | 确定性上下文拼装、章节塔、闪回折叠与工具图片。 |
+| harness-tools | `crates/tools/src/` | 工作区网关、快照、预检、后台进程生命周期、CDP 与出站 MCP。 |
+| harness-providers | `crates/providers/src/` | 原生接口与流解码、ChatGPT 账户、CLI/SDK 桥接、决策 API。 |
+| harness-runtime | `crates/runtime/src/` | 会话 Actor、上下文窗口、档位路由、软闸门与缓存保活。 |
+| harness-server | `crates/server/src/` | HTTP/WebSocket、重放、运行时装配、入站 MCP、权限和计量。 |
+| harness-cli | `crates/cli/src/` | 服务入口、配置、受管部署、前端资源定位和终端客户端。 |
 
 ### 2.2 非 Rust 子系统
 
-- **Web 前端（`web/`）**：基于 SolidJS + TypeScript + Vite 构建（`web/src/`），打包输出至 `web/dist`，由 `harness-server` 挂载提供静态服务（带 `index.html` CSP 与 `.gz` 预压缩优先）。包含聊天消息流、Markdown 渲染、思考过程展示、工具时间线、记忆账本（`Ledger.tsx`）、设置面板（供应商、模型池、MCP、决策 API、Claude 通道、缓存保活、ChatGPT 登录、已配对设备管理）及移动端二维码配对（`qr.ts`, `pairingCore.ts`）。
-- **`run_code` 沙箱执行器（`runners/run-code/`）**：`runner.mjs` 使用 Node.js `node:vm` 为每次工具调用创建隔离沙箱上下文，通过 stdin/stdout JSON-line 与宿主机 `ToolGateway` 通信；内置日志行数（500 行）与字符上限（256 KiB）限制、定时器清理与调用撤销保护（`CALL_REVOKED`）；`model_view.mjs` 负责对返回给模型的工具结果做视图投影。
-- **Claude 桥接（`bridge/claude/`）**：`main.mjs` 实现 stdio JSON-line 协议服务端，优先封装 `@anthropic-ai/claude-agent-sdk`（`query()`），降级支持官方 `claude` CLI；提供启动自检（`selfcheck.mjs`）、会话窗口换窗（`handoff.mjs`）、转写日志思考块尾部剥离（`jsonl_strip.mjs`）、配额解析（`quota.mjs`）及软闸门 MCP 挂钩（`gate-mcp.mjs`）。
-- **AGY 桥接（`bridge/agy/`）**：以探测脚本与 `agy-pty.py`（Windows ConPTY + Job Object 封装，`CREATE_NO_WINDOW` 隐藏窗口）为主，配合 `crates/providers/src/agy_bridge.rs` 驱动官方 `agy` CLI 的单次 `-p` 或常驻交互模式。
-- **Loopback MCP 代理（`bridge/mcp/harness-tools.mjs`）**：轻量 stdio MCP 服务器，供 `claude` / `agy` CLI 子进程拉起，将 `tools/list` 与 `tools/call` 通过带 `X-Harness-Mcp-Token` 校验的本机 HTTP 端点转发回 `crates/server/src/agy_mcp.rs`。
-- **AGY 本地网关 Sidecar（`sidecars/agy-gateway/`）**：可选 Node.js sidecar（默认关闭，需开启 `agy_gateway` 开关或配置 `agy_gateway_url`），默认监听 `127.0.0.1:8790`（另占 `18877`/`18878` 内部代理与转发端口），将请求桥接至本地 `agy` 二进制并以 Gemini Native SSE 格式返回（`crates/providers/src/agy_gateway_sidecar.rs`）。
+- **Web**（`web/src/`）：SolidJS + TypeScript 会话界面，负责事件投影、设置、审批与团队看板。构建产物由服务端提供；开发时可通过 Vite 连接本机服务。
+- **脚本执行器**（`runners/run-code/runner.mjs`）：每次调用建立 Node.js vm 上下文，通过 JSON 行调用宿主。工作区权限和副作用控制仍由宿主负责。
+- **Claude 与 AGY**（`bridge/claude/`、`bridge/agy/`）：桥接的协议和工具能力取决于通道；Claude 详见 [私有 JSON 行协议](./bridge/claude/PROTOCOL.md)。
+- **MCP 代理**（`bridge/mcp/harness-tools.mjs`）：把桥接进程的 stdio MCP 调用转到经令牌鉴权的本机 HTTP 入口。
 
 ---
 
@@ -96,7 +103,7 @@ flowchart TB
    - **原生 API / ChatGPT 轨道**：通过 `RequestProvider` 构造 `WireRequest` 并发起 SSE 流式请求，`harness-runtime` 驱动多步工具循环（`step.started` -> 模型流式输出 -> 工具执行 -> `step.finished`）。
    - **桥接轨道（Claude / AGY）**：由 `ClaudeBridge` 或 `AgyBridge` 管理有状态会话，模型通过 `bridge/mcp/harness-tools.mjs` 回调宿主 `agy_mcp.rs` 执行工具。
 6. **工具执行门禁与副作用审计**：
-   - 每次工具调用依次经过：权限/路径安全校验 -> 参数与 `enable_rationale` 校验 -> D4 软闸门 `BehaviorGate`（`crates/runtime/src/behavior_gate.rs`） -> 实际工具执行。
+   - 权限、参数校验和 D4 行为闸门各司其职。闸门上下文量取自当前请求的 `ContextSnapshot`；回合累计的 `PartialUsage` 不能代替快照，没有样本时不更新闸门读数。
    - 文件写操作通过 `ToolGateway` 与 `journal.rs` 记录两阶段 BLAKE3 快照（`file.change` 事件），批次结束时按需运行 `preflight.rs` 静默语法预检。
 7. **回合收尾与持久化**：
    - 生成 `run.finished`、`usage.recorded`（及可选 `quota.updated`）。
@@ -107,15 +114,11 @@ flowchart TB
 
 ## 4. 持久事件与存储
 
-存储层位于 `crates/store/src/`，默认数据库位于 `~/.harness/data/`：
+`crates/store/src/` 管理持久化。默认数据库位于实例主目录的 data 子目录，可用 `--data-dir` 指定其他位置。生产 data 联接只改变实际落盘位置，不把数据放进发布产物。
 
-- **SQLite WAL + 单写线程**：`Store`（`crates/store/src/writer.rs`）通过专用写线程串行化所有写事务，读连接池并发读取；启动时校验并执行 14 个内置 SQL 迁移（`crates/store/migrations/0001..0014`）。
-- **核心数据表**：
-  - 事件与流：`stream`、`event`（单调 `seq` 乐观并发控制）、`projection_checkpoint`、`command_dedupe`。
-  - 会话与上下文：`workspace`、`session`、`message`、`message_alias`、`checkpoint`、`checkpoint_message`、`checkpoint_blob`、`backend_checkpoint`、`ledger_note`、`chapter_card`、`file_workset`、`part_compaction_pending`。
-  - 执行与审计：`run`、`inbox`、`tool_call`、`job`、`job_notification`、`daemon`（注：作业通知在 `0008`）、`permission`、`file_change`、`artifact`、`evidence_handle`、`evidence_read_log`。
-  - 资源与安全：`blob`、`event_blob`、`attachment`、`device`、`pair_code`、`tier_binding`、`quota_bucket`、`usage`、`usage_cache_keeper`、`config_entry`、`*_thinking_max`、`run_quota_end`。
-- **37 种持久事件（`PERSISTENT_EVENT_TYPES`，`crates/types/src/events.rs`）**：涵盖会话生命周期（`session.created/changed`）、上下文纪元（`context.activated`）、输入与预取（`input.enqueued/delivered/cancelled`, `prefetch.completed`）、运行与步骤（`run.started/finished`, `step.started/finished`）、消息与记忆（`message.started/finalized/checkpoint`, `note.recorded`, `pin.changed`, `chapter.sealed`）、工具与安全（`tool.state`, `preflight.checked`, `daemon.changed`, `job.changed`, `permission.requested/resolved`, `file.change`, `file.change.aborted`, `checkpoint.sealed`, `artifact.updated`）、计量与系统（`request.prepared`, `usage.recorded`, `quota.updated`, `config.changed`, `device.changed`, `catalog.changed`, `server.recovered`, `error.recorded`, `backend.capability_downgraded`）。
+- **SQLite WAL + 单写线程**：`crates/store/src/writer.rs` 串行处理写事务；启动按 `crates/store/migrations/` 中的内置迁移演进 schema。
+- **事件与投影**：流序号供按游标重放使用；会话、消息、检查点、工具副作用、作业和用量存于相应投影。事件契约见 `crates/types/src/events.rs`。
+- **用量档位**：`crates/store/src/metering.rs` 将上游报告的 `service_tier` 和实际请求的 `requested_service_tier` 分开写入 usage 表的 `native_json` 字段（有值时）。不能从请求 Fast 推断响应实际采用 Fast。
 - **内容寻址 Blob（`crates/store/src/blobs.rs`）**：基于 BLAKE3 哈希存储大文本、文件快照、`run_code` 输出与图片；超过 `INLINE_BLOB_THRESHOLD` 的内容落盘存储，并通过 `evidence_handle` 提供有界切片只读访问。
 - **断线重放（`crates/server/src/replay.rs`）**：客户端通过 `event.subscribe` 传入 `cursor`（`baseline` 或 `resume` 模式），服务端从事件日志增量补发并无缝衔接实时订阅流。
 
@@ -129,10 +132,12 @@ flowchart TB
 | **OpenAI Responses** | `crates/providers/src/responses.rs` | HTTP SSE（Responses API），支持 `reasoning.effort` | `NativeArrayRewind` |
 | **Chat Completions** | `crates/providers/src/chat_completions.rs` | HTTP SSE（兼容 OpenAI / DeepSeek / WorkBuddy 等方言） | `NativeArrayRewind` |
 | **Gemini Native** | `crates/providers/src/gemini_native.rs` | HTTP SSE（Gemini `generateContent` / `streamGenerateContent`） | `NativeArrayRewind` |
-| **ChatGPT OAuth 直连** | `crates/providers/src/chatgpt/` | OAuth2 PKCE / 设备码登录，令牌存 OS Keyring（无明文降级），直连后端，支持配额查询（`quota.rs`） | 原生适配，无 CLI 桥接或反代 |
-| **Claude Bridge** | `crates/providers/src/claude_bridge.rs` + `bridge/claude/` | stdio JSON-line 驱动 Node 桥接（主：`@anthropic-ai/claude-agent-sdk`；备：`claude` CLI） | `ResumeSessionAt` 闪回；启动自检降级；支持 Idle 尾部思考剥离（`jsonl_strip.mjs`）与回合内工具边界换窗 |
-| **AGY Bridge** | `crates/providers/src/agy_bridge.rs` + `agy_resident.rs` + `bridge/agy/agy-pty.py` | 驱动官方 `agy` CLI（支持后台常驻交互模式 `agy_resident`，异常自动回退单次 `-p` 模式）；Windows 可用 ConPTY 封装 | `MicroWindowRebuild`（仅换窗重建，不做窗口内 Rewind-Squash）；配额解析（`agy_usage.rs`） |
-| **AGY Gateway Sidecar** | `crates/providers/src/agy_gateway_sidecar.rs` + `sidecars/agy-gateway/` | 可选本地 HTTP SSE 网关（默认关闭，需开启 `agy_gateway`） | 将请求转为 Gemini Native 流式接口 |
+| **ChatGPT/Codex** | `crates/providers/src/chatgpt/` | OAuth 设备码/PKCE 与导入；凭证存系统密钥环，直连 Codex | 多账号、额度冷却与切换 |
+| **Claude Bridge** | `crates/providers/src/claude_bridge.rs`、`bridge/claude/PROTOCOL.md` | stdio JSON 行；默认 SDK，另有 SDK harness 和 Windows 交互 CLI | SDK 可续接、闪回与换窗；交互 CLI 文本通道不具备 SDK 全部能力 |
+| **AGY Bridge** | `crates/providers/src/agy_bridge.rs`、`crates/providers/src/agy_resident.rs`、`bridge/agy/agy-pty.py` | 官方 CLI，常驻交互或单次模式；Windows 有 ConPTY 包装 | 换窗重建，不做窗口内闪回折叠 |
+| **AGY/Gemini Sidecar** | `crates/providers/src/agy_gateway_sidecar.rs`、`sidecars/agy-gateway/` | 可选本机 HTTP SSE 网关，`agy_gateway` 默认关闭 | 连接本机 AGY，使用 Gemini Native 流格式 |
+
+`crates/providers/src/chatgpt/session.rs` 管理账户选择与额度冷却。启用轮换时跳过冷却账户；额度失败按已知重置时间（或估计值）冷却，并在满足重试条件时换号重试。Fast 随新账户重新计算：`off` 不请求优先档，`team_only` 仅 Team 请求，`all` 全部请求。请求将 `service_tier` 设为 priority，响应档位另行记录。
 
 ---
 
@@ -140,25 +145,23 @@ flowchart TB
 
 ### 6.1 双模式工具面（`crates/types/src/features.rs`）
 
-- **`compact_2`（默认）**：顶层仅暴露 `run_code` 与 `effort`（或桥接模式下按配置映射），大幅缩减工具 schema 占用；文件读写、搜索、命令执行、浏览器、作业等均通过 `run_code` 沙箱内的 `tools.*` RPC 调用宿主机。
-- **`classic_tools`**：顶层直接展开 `read`、`write`、`edit`、`glob`、`grep`、`bash`、`subagent`、`session_logs`、`browser`、`report`、`effort` 等传统工具（部分未接线经典工具如 `history` 会在 `provider_backend.rs` 中被过滤）。
+- **`compact_2`**：以 `run_code` 汇集工作区操作，保留调档、阻塞报告等独立工具，不是固定只有两个工具。
+- **`classic_tools`**：顶层直接展开工作区工具。最终工具目录取决于特性、后端及会话角色；`enable_subagents` 为 false 时移除子代理和团队能力。
 
 ### 6.2 `run_code` 沙箱与宿主机网关
 
-- **沙箱隔离（`runners/run-code/runner.mjs`）**：每次调用在独立 `vm` 上下文中执行，异步调用宿主机工具；限制 stdout 日志最多 500 行 / 256 KiB；支持取消令牌与调用结束后撤销拦截（`CALL_REVOKED`）。
-- **宿主机网关（`crates/tools/src/gateway.rs`）**：统一处理工作区路径解析（拒绝越界、符号链接/重解析点逃逸）、二进制/大文件保护、修订哈希（`expected_rev`）并发冲突检测。
+- **执行器**（`runners/run-code/runner.mjs`）按调用创建 Node.js vm 上下文并限制输出；文件和进程操作由宿主执行。
+- **宿主网关**（`crates/tools/src/gateway.rs`）统一处理工作区路径、文件保护及修订冲突。
 - **两阶段 BLAKE3 快照日志（`crates/tools/src/journal.rs`）**：每次写/删操作先记录修改前内容哈希（`before_blob`），完成后记录修改后哈希（`after_blob`）并写入 `file_change` 表，确保可追溯与安全回退。
 - **双层静默预检（`crates/tools/src/preflight.rs`）**：写操作批次结束时按语言运行轻量语法检查（如 `rustfmt`、`node --check`，带 10s 超时）；遵循「拿不准就放行（标记 `skipped`）」原则，仅明确语法错误判 `failed`。
-- **扩展工具**：
-  - **Browser（`crates/tools/src/browser/`）**：通过 CDP 控制本地浏览器；严格校验 URL（仅允许 `http`/`https`/`about:blank` 及工作区内的 `file:` URL，拒绝 UNC 路径与 URL 凭据）。
-  - **Jobs & Daemon（`crates/tools/src/jobs.rs`, `daemon.rs`）**：长时命令后台作业与状态通知（`job_notification`）。
-  - **实验性/默认关闭工具特性（`crates/types/src/features.rs`）**：`targeted_verify`（写后定向验证）、`trace_bundling`（失败堆栈源码抽取）、`proof_carrying_patch`、`receipt_facts`、`compact_edit_ack`、`object_object_hint`、`edit_by_string` 目前默认关闭。
+- **软提示与阻塞报告**：`crates/server/src/runtime_bridge/tool_dispatch.rs` 把针对 `run_code` 宏调用的相关软拒绝降为提示，不豁免权限、参数或宿主工具检查。`report_blocker` 需要非空 `summary`，可附 `kind`，用于结束卡住的回合并说明需要人工处理的阻塞。
+- **后台进程**：`crates/tools/src/background.rs` 与 `crates/tools/src/unix_background.rs` 跟踪 shell 退出后仍存活的后代；Unix 用独立进程组，超时或取消时可清理整组。`background_on_session_end` 决定保留、缩短 TTL 或停止；登记的默认 TTL 为一小时。`crates/tools/src/daemon.rs` 支持 `persist: true`，让服务跨会话或服务端关闭保留，直至被停止或到期。
 
 ---
 
 ## 7. 上下文管理
 
-实现分布在 `crates/context/src/` 与 `crates/runtime/src/{tower,rewind,actor}.rs`：
+实现分布在 `crates/context/src/` 与 `crates/runtime/src/`：
 
 - **上下文三明治（`sandwich.rs`）**：固定分层拼装系统指令、章节塔记忆、账本笔记、热文件摘要、历史对话与当前预取切片。
 - **记忆账本（`ledger_note` + `note_parser.rs`）**：支持从模型输出正文流式提取 `<note>...</note>`（感知代码块围栏，避免误提取代码中的标签），持久化为 `ledger_note`；同时支持在允许的后端剥离历史 `thinking` 块，或要求输出 `rationale`。
@@ -177,27 +180,24 @@ flowchart TB
 - **四档位模型池（`crates/types/src/tiers.rs`, `crates/cli/src/config.rs`）**：定义 `low` / `med` / `high` / `xhigh` 四个抽象档位，每档配置 `primary` 与可选 `fallback`（`provider_id` + `model_id` + `default_thinking`）。
 - **越级与影子会诊（`crates/runtime/src/tier_router.rs`）**：
   - 支持 `Once`（单步）、`Turn`（本回合，Idle 后自动弹回基准档位）与 `Pinned`（持久切换）。
-  - 当上下文窗口大于 `SHADOW_CONSULT_WINDOW_THRESHOLD`（4,000 tokens）且发生跨模型或非无损思考切换时，`Turn`/`Once` 越级自动采用 `ShadowConsultAndInject`（影子会诊注入），避免破坏主线长上下文前缀缓存；窗口大于 `PINNED_HANDOFF_WINDOW_THRESHOLD`（15,000 tokens）的破坏性 `Pinned` 切换会请求先执行 `Skeletal Handoff`。
+  - 当上下文窗口大于 `SHADOW_CONSULT_WINDOW_THRESHOLD`（4,000 tokens）且发生跨模型或非无损思考切换时，`Turn`/`Once` 越级自动采用 `ShadowConsultAndInject`（影子会诊注入），避免破坏主线长上下文前缀缓存。执行层（`actor.rs`、`provider_backend.rs`）：越级 API 模型只收到截短的当前任务和最多六条近期消息的文本摘录，不接收完整历史，也不开放工具；成功时把带模型来源的建议追加到主线尾部，由基线模型完成该步，已有前缀不改写。旁路用量复用 `prefetch` 类别，以 `shadow-consult:` 请求键和 `native_json` 的 `shadow_consult`、`consult_model` 标记区分，不进入主线汇总或缓存守卫。旁路失败、超时或 provider 不支持隔离（目前含原生桥接）时记 warning，按原 `InPlace` 路由继续。窗口大于 `PINNED_HANDOFF_WINDOW_THRESHOLD`（15,000 tokens）的破坏性 `Pinned` 切换会请求先执行 `Skeletal Handoff`。
 - **自动调档与早停（`crates/providers/src/decision.rs`, `crates/runtime/src/early_stop.rs`）**：
-  - 可选接入决策 API（`decision_api` 配置，默认未开启或需配置密钥）对 `auto_tier`（`tier`/`effort` 升降一档）与 `early_stop`（模型疑似中途停步列出待办时是否自动续跑）进行概率评估（fail-closed：仅达到阈值才触发）。
+  - `decision_api` 是可选服务；`auto_tier` 按 `auto_tier_mode` 评估改档位或调思考强度，只在允许自动选择并达到门槛时应用。`auto_tier_shadow` 在不应用自动选择时只记录建议，不覆盖手选；它不是上一节的影子会诊。`early_stop` 单独评估疑似提前停步的回复是否应续跑。
 - **防滑坡熔断（`crates/runtime/src/slump_guard.rs`）**：开启 `enable_anti_slump` 且处于 `low` 档时，若 `h.edit`（`STALE_REVISION` / `ANCHOR_MISMATCH`）或 `h.bash`（非零退出码）连续失败达到阈值（默认 2 次），自动安排下一完整回合提档至 `med`（或按 `anti_slump_mode` 触发 `Subagent`/`Borrow` 会诊）。
 
 ---
 
-## 9. 子代理（Subagent）
+## 9. 子代理与 Ultra 团队
 
-实现位于 `crates/server/src/runtime_bridge/subagent.rs`：
-
-- 可由模型通过 `subagent` 工具（或防滑坡会诊机制）拉起独立子会话执行限定任务（通常禁用嵌套 `subagent`，受控继承工具权限）。
-- 流式收集子代理的文本输出、关键工具发现摘要（最多 16 条截断摘录）与 Token 用量。
-- 支持超时保护与部分结果回收（`timed_out` / `partial`），仅将精简结果回传主会话，不污染主会话上下文。
+- **子代理**：`crates/server/src/runtime_bridge/subagent.rs` 创建受控子会话，收集输出、工具摘要与用量；超时可回收部分结果。`enable_subagents` 默认启用；关闭后不暴露子代理和团队工具，并在宿主限制调用，但不关闭普通后台作业。
+- **Ultra**：主会话、组长、一次性成员、常驻成员与审核角色可各用不同默认档位。团队卡片、定向通知和成员回执把协作状态送到主线与 Web 看板；常驻成员可在原会话继续。见 `crates/server/src/agy_mcp/team.rs`、`crates/server/src/runtime_bridge/team_receipts.rs`、`web/src/SubagentPanel.tsx`。
 
 ---
 
 ## 10. 缓存保活与能力降级守卫
 
 - **空闲前缀缓存保活（`crates/runtime/src/cache_keepalive.rs`, `crates/server/src/cache_keepalive.rs`）**：
-  - 支持按全局、供应商、精确模型 ID 配置 TTL 与保活间隔（`cache.keepalive.get/set`），并限制最大空闲保活次数（`max_idle_keepalives`、`subagent_max_idle_keepalives`）与最小前缀 Token 阈值（`min_prefix_tokens`，默认 1024）。
+  - 支持按全局、供应商、精确模型 ID 配置 TTL 与保活间隔（`cache.keepalive.get` / `cache.keepalive.set`），并限制最大空闲保活次数（`max_idle_keepalives`、`subagent_max_idle_keepalives`）与最小前缀 Token 阈值（`min_prefix_tokens`，默认 1024）。
   - 内置保护熔断：连续失败次数超限（`max_consecutive_failures`，默认 3）或账户限流百分比超限（`max_rate_limit_percent`，默认 90%）时自动停止保活。
 - **缓存失效守卫（`crates/runtime/src/cache_guard.rs`）**：
   - 监测非预期缓存命中率暴跌，若确认某模型通道不支持无损切换（`lossless_thinking_switch`），将能力降级记录持久化并上报告警（`backend.capability_downgraded`）。
@@ -228,10 +228,7 @@ Minar 同时具备**出站 MCP 宿主**与**入站 Loopback MCP 网关**两种�
 
 ---
 
-## 13. 当前限制与未接线/实验性项说明
+## 13. 支持范围
 
-以下内容均核实自仓库源码，如实标注现状：
-
-1. **未接线的协议方法（`crates/server/src/rpc/unwired.rs`）**：`RpcMethod` 枚举中定义了但当前注册为 `Route::unsupported`（不会在 `initialize` 中广告）的 19 个方法包括：`input.cancel`、`pin.toggle`、`daemon.list`、`daemon.control`、`auth.login.start`、`auth.login.submit`、`auth.login.cancel`、`auth.status`、`config.get`、`config.set`、`job.list`、`job.get`、`job.cancel`、`artifact.get`、`history.search`、`ledger.get`、`ledger.update`、`workspace.restore.plan`、`workspace.restore.apply`。
-2. **默认关闭的实验性开关（`crates/types/src/features.rs`）**：`targeted_verify`、`trace_bundling`、`proof_carrying_patch`、`receipt_facts`、`agy_gateway`、`compact_edit_ack`、`object_object_hint`、`edit_by_string` 默认均为 `false`。
-3. **平台支持范围**：进程树清理（Job Object）、无控制台窗口标志、用户级环境变量密钥读取（`catalog.rs`）及 ConPTY 封装（`agy-pty.py`）主要针对 Windows 编写并验证；非 Windows 平台仅保留基础编译分支，未经完整集成验证。
+- 未接线的 RPC 以 `crates/server/src/rpc/unwired.rs` 和路由注册为准；协议枚举中有名字不等于可用。
+- Linux 无头路径包括 Unix 进程组和 shell 后台进程登记、清理。Windows PowerShell 部署、受管命名管道、Job Object 和 ConPTY 是平台相关路径，不代表所有桌面通道也可在 Linux 使用。

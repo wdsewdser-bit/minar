@@ -144,6 +144,7 @@ pub fn project_subagent_usage_in_tx(
 /// Owns the request snapshot even if the stream errors, is cancelled, or its future is dropped.
 /// An unknown row is inserted before launch; Drop finalizes the latest observed counters.
 pub struct RequestMeter {
+    shadow_started_at: Option<i64>,
     write_failed: std::cell::Cell<bool>,
     store: Option<std::sync::Arc<Store>>,
     request: PreparedRequest,
@@ -160,6 +161,7 @@ impl RequestMeter {
         epoch: u64,
     ) -> Self {
         let meter = Self {
+            shadow_started_at: None,
             write_failed: false.into(),
             store,
             request: request.clone(),
@@ -180,6 +182,13 @@ impl RequestMeter {
         }
         meter
     }
+    /// Auxiliary usage uses the existing prefetch bucket without publishing main usage events.
+    pub fn shadow_consult(store: Option<std::sync::Arc<Store>>, request: &PreparedRequest) -> Self {
+        let mut meter = Self::attach_existing(store, request.clone(), None, false, None);
+        meter.shadow_started_at = Some(now_ms());
+        meter
+    }
+
     /// Durably replace the request snapshot and publish the same cumulative counters.
     pub fn checkpoint(&self) {
         if let Err(e) = self.persist(true) {
@@ -204,7 +213,7 @@ impl RequestMeter {
     /// Rebind an existing metered request without recording another request start.
     pub fn attach_existing(store: Option<std::sync::Arc<Store>>, request: PreparedRequest,
         usage: Option<TokenUsage>, usage_is_partial: bool, actual_model: Option<String>) -> Self {
-        Self { write_failed: false.into(), store, request, usage, usage_is_partial, actual_model, service_tier: None, requested_service_tier: None }
+        Self { shadow_started_at: None, write_failed: false.into(), store, request, usage, usage_is_partial, actual_model, service_tier: None, requested_service_tier: None }
     }
 
     /// Fence acknowledgment requires success. While parked, dropping this meter must not write.
@@ -221,6 +230,7 @@ impl RequestMeter {
 
     fn persist(&self, publish: bool) -> Result<(), StoreError> {
         if let Some(store) = &self.store {
+            let shadow_started_at = self.shadow_started_at;
             let req = self.request.clone();
             let usage = self.usage.clone();
             let partial = self.usage_is_partial;
@@ -232,6 +242,19 @@ impl RequestMeter {
                 .unwrap_or_else(|| req.model_id.clone());
             store.write_with(move |tx, _| {
                 let at = now_ms();
+                if let Some(started_at) = shadow_started_at {
+                    let sid = req.session_id.as_str();
+                    let key = req.step_id.as_str();
+                    let private_run = format!("{sid}:{key}");
+                    tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
+                        SELECT ?1,id,epoch_no,?2,?3,?4,?5,'uncertain','{}','{}',?6,?7 FROM session WHERE id=?8 ON CONFLICT(id) DO UPDATE SET ended_at_ms=excluded.ended_at_ms",
+                        params![private_run, json!(req.tier).as_str(), req.provider_id.as_str(), model, json!(req.thinking).as_str(), started_at, at, sid])?;
+                    record_usage_in_tx(tx, &private_run, key, "prefetch", req.provider_id.as_str(), &model,
+                        req.quota_bucket_id.as_str(), usage.as_ref(), at)?;
+                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.shadow_consult',json('true'),'$.consult_model',?3,'$.partial',json(?4)) WHERE run_id=?1 AND request_key=?2",
+                        params![private_run, key, model, if partial { "true" } else { "false" }])?;
+                    return Ok(());
+                }
                 record_usage_in_tx(
                     tx,
                     req.run_id.as_str(),
@@ -246,6 +269,10 @@ impl RequestMeter {
                 if partial {
                     tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2",
                         params![req.run_id.as_str(), req.step_id.as_str()])?;
+                }
+                if service_tier.is_some() || requested_service_tier.is_some() {
+                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.service_tier',?3,'$.requested_service_tier',?4) WHERE run_id=?1 AND request_key=?2",
+                        params![req.run_id.as_str(), req.step_id.as_str(), service_tier, requested_service_tier])?;
                 }
                 if let Some(usage) = usage.as_ref().filter(|_| publish) {
                     let sid = req.session_id.as_str();

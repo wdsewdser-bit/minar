@@ -1,5 +1,5 @@
 //! 精确来源校验、哈希凭据和一次性配对 / Exact origins, hashed credentials and one-shot pairing.
-use crate::{Error, Result};
+use crate::{Error, Ingress, Result};
 use axum::http::{HeaderMap, Uri};
 use harness_store::{Store, StoreError};
 use harness_types::DeviceScope;
@@ -429,9 +429,14 @@ impl Auth {
         Ok((PairGrant { device_id: id, scopes: ALL_SCOPES.to_vec(), expires_at_ms: None, token: None }, token))
     }
     /// 每设备每天至多续期一次，持久化节流跨重启生效 / Persisted per-device daily throttle survives restarts.
-    pub fn renew_cookie(&self, headers: &HeaderMap, at: i64) -> Result<Option<String>> {
+    pub fn renew_cookie(
+        &self,
+        headers: &HeaderMap,
+        ingress: Ingress,
+        at: i64,
+    ) -> Result<Option<String>> {
         let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
-        let device = self.cookie_session(headers, at)?;
+        let device = self.cookie_session(headers, ingress, at)?;
         let changed = self.store.write_with(move |tx, _| Ok(tx.execute(
             "UPDATE device SET last_seen_at_ms=?2 WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2) AND (last_seen_at_ms IS NULL OR last_seen_at_ms<=?3)",
             (&device.id, at, at - COOKIE_RENEW_MS),
@@ -454,6 +459,7 @@ impl Auth {
         &self,
         headers: &HeaderMap,
         origin: Option<&str>,
+        ingress: Ingress,
         at: i64,
     ) -> Result<Device> {
         if single(headers, "origin")? != origin {
@@ -471,15 +477,29 @@ impl Auth {
                 .ok_or_else(Error::unauthenticated)?
                 .to_owned()
         };
-        self.by_token(&token, at)
+        self.by_token_for_ingress(&token, ingress, at)
     }
     /// 仅给经过同源检查的只读 GET 使用，不给无 Origin 的 RPC 使用 / Only for same-origin-validated read-only GET, never Origin-less RPC.
-    pub(crate) fn cookie_session(&self, headers: &HeaderMap, at: i64) -> Result<Device> {
+    pub(crate) fn cookie_session(
+        &self,
+        headers: &HeaderMap,
+        ingress: Ingress,
+        at: i64,
+    ) -> Result<Device> {
         if single(headers, "authorization")?.is_some() {
             return Err(Error::forbidden());
         }
-        self.by_token(&cookie(headers)?.ok_or_else(Error::unauthenticated)?, at)
+        let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
+        self.by_token_for_ingress(&token, ingress, at)
     }
+    fn by_token_for_ingress(&self, token: &str, ingress: Ingress, at: i64) -> Result<Device> {
+        let device = self.by_token(token, at)?;
+        if ingress.lan && device.id == LOCAL_ADMIN_ID {
+            return Err(Error::unauthenticated());
+        }
+        Ok(device)
+    }
+    /// Raw token lookup; request handlers must use ingress-aware authentication.
     pub fn by_token(&self, token: &str, at: i64) -> Result<Device> {
         if !valid_secret(token) {
             return Err(Error::unauthenticated());

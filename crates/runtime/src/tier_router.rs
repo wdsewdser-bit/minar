@@ -289,8 +289,6 @@ impl TierRouter {
             OverrideDuration::Pinned => RoutingMode::InPlace,
             OverrideDuration::Once | OverrideDuration::Turn => {
                 if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
-                    // TODO(W08): W08 执行层接入时在此配合旁路影子会诊与主线注入，真正隔离主线前缀消息。
-                    // TODO(W08): W08 will wire actual sidecar shadow-consult isolation and injection here.
                     RoutingMode::ShadowConsultAndInject
                 } else {
                     RoutingMode::InPlace
@@ -431,8 +429,6 @@ impl TierRouter {
             OverrideDuration::Pinned => RoutingMode::InPlace,
             OverrideDuration::Once | OverrideDuration::Turn => {
                 if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
-                    // TODO(W08): W08 执行层接入时在此配合旁路影子会诊与主线注入，真正隔离主线前缀消息。
-                    // TODO(W08): W08 will wire actual sidecar shadow-consult isolation and injection here.
                     RoutingMode::ShadowConsultAndInject
                 } else {
                     RoutingMode::InPlace

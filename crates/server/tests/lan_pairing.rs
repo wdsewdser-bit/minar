@@ -7,10 +7,10 @@ use futures_util::{SinkExt, StreamExt};
 use harness_server::{
     auth::{self, Allowlist, Device, COOKIE_NAME},
     rpc::CLOSE_UNAUTHENTICATED,
-    Server,
+    Ingress, Server,
 };
 use harness_store::{Store, StoreConfig};
-use harness_types::DeviceScope;
+use harness_types::{DeviceScope, WorkspaceId};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -174,7 +174,10 @@ async fn durable_cookie_renews_daily_and_revocation_is_immediate() {
     let restarted = auth::Auth::new(f.server.auth.store.clone());
     let mut headers = HeaderMap::new();
     headers.insert("cookie", format!("{COOKIE_NAME}={token}").parse().unwrap());
-    assert!(restarted.renew_cookie(&headers, auth::now_ms()).unwrap().is_none());
+    assert!(restarted
+        .renew_cookie(&headers, Ingress { lan: true }, auth::now_ms())
+        .unwrap()
+        .is_none());
     f.server.auth.revoke(&f.admin, &id, auth::now_ms()).unwrap();
     let (status, headers, _) = f.http(true, "GET", "/auth/session", LAN_HOST, None, Some(token), Value::Null).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -224,12 +227,15 @@ struct Running {
 impl Running {
     /// 真实 TCP 监听，但走局域网入口路由 / Real listener driven through the LAN ingress router.
     async fn start(f: &Fixture) -> Self {
+        Self::start_on(f.server.clone().router_lan()).await
+    }
+
+    async fn start_on(router: axum::Router) -> Self {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         let (stop, rx) = tokio::sync::oneshot::channel();
-        let router = f.server.clone().router_lan();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
                 .with_graceful_shutdown(async {
@@ -436,6 +442,95 @@ async fn unpaired_lan_requests_and_master_key_are_rejected() {
         }
     }
     running.stop().await;
+}
+
+#[tokio::test]
+async fn master_key_is_rejected_by_lan_business_endpoints() {
+    let f = Fixture::new();
+    let now = auth::now_ms();
+    let code = f.pair(vec![DeviceScope::Read, DeviceScope::Send], 60, now);
+    let (status, _, grant) = f.http(
+        true, "POST", "/auth/pair/consume", LAN_HOST, None, None,
+        json!({"code_or_token":code,"label":"native","client_kind":"native"}),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    let paired_token = grant["token"].as_str().unwrap();
+    let invalid_token = "00".repeat(32);
+
+    let lan = Running::start(&f).await;
+    let loopback = Running::start_on(f.server.clone().router()).await;
+    for (running, host, token, id) in [
+        (&loopback, LOOPBACK_HOST, f.token.as_str(), auth::LOCAL_ADMIN_ID),
+        (&lan, LAN_HOST, paired_token, grant["device_id"].as_str().unwrap()),
+    ] {
+        let mut ws = running.connect(host, None, None, Some(token)).await.unwrap();
+        assert_eq!(initialize(&mut ws).await["result"]["device"]["id"], id);
+    }
+    let mut rejection_bodies = Vec::new();
+    for token in [&f.token, &invalid_token] {
+        // A loopback Host header does not change the listener classification.
+        match lan.connect(LOOPBACK_HOST, None, None, Some(token)).await {
+            Err(tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+                rejection_bodies.push(resp.into_body());
+            }
+            Err(other) => panic!("unexpected handshake failure: {other:?}"),
+            Ok(_) => panic!("LAN accepted a token that should be rejected"),
+        }
+    }
+    assert_eq!(rejection_bodies[0], rejection_bodies[1]);
+    lan.stop().await;
+    loopback.stop().await;
+
+    f.server.auth.store.create_workspace(WorkspaceId::new("w"), "/tmp/w", "/tmp/w", now).unwrap();
+    f.server.auth.store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES('s','session',0)", [])?;
+        tx.execute("INSERT INTO session(id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES('s','w','test','med','med','test','m','{}','{}','{}','idle',?1,?1)", [now])?;
+        Ok(())
+    }).unwrap();
+    let attachment = |lan: bool, method: &str, path: &str, token: &str| {
+        let router = if lan { f.server.clone().router_lan() } else { f.server.clone().router() };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", if lan { LAN_HOST } else { LOOPBACK_HOST })
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "text/plain")
+            .body(if method == "POST" { Body::from("hello") } else { Body::empty() })
+            .unwrap();
+        async move {
+            let res = router.oneshot(request).await.unwrap();
+            let status = res.status();
+            (status, res.into_body().collect().await.unwrap().to_bytes())
+        }
+    };
+    let upload = "/api/sessions/s/attachments/upload/note.txt";
+    let (status, data) = attachment(false, "POST", upload, &f.token).await;
+    assert_eq!(status, StatusCode::OK);
+    let uploaded: Value = serde_json::from_slice(&data).unwrap();
+    let download = uploaded["url"].as_str().unwrap();
+    assert_eq!(attachment(true, "POST", upload, paired_token).await.0, StatusCode::OK);
+    for (lan, token) in [(false, f.token.as_str()), (true, paired_token)] {
+        let (status, data) = attachment(lan, "GET", download, token).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&data[..], b"hello");
+    }
+    for (method, path) in [("POST", upload), ("GET", download)] {
+        let master = attachment(true, method, path, &f.token).await;
+        assert_eq!(master.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(master, attachment(true, method, path, &invalid_token).await);
+    }
+    for path in [download, "/auth/session"] {
+        let request = Request::builder()
+            .uri(path)
+            .header("host", LAN_HOST)
+            .header("sec-fetch-site", "same-origin")
+            .header("cookie", format!("{COOKIE_NAME}={}", f.token))
+            .body(Body::empty())
+            .unwrap();
+        let res = f.server.clone().router_lan().oneshot(request).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
 }
 
 #[tokio::test]

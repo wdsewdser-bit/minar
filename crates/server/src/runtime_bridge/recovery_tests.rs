@@ -37,6 +37,50 @@ async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() 
 }
 
 
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_start_compensates_an_uncommitted_file_rewind() {
+    use harness_runtime::rewind::{execute_store_revert_with_hook, RestoreApplyHook, RevertRequest};
+    use harness_store::StoreError;
+    use harness_types::rpc::RevertMode;
+
+    struct LostProcess;
+    impl RestoreApplyHook for LostProcess {
+        fn before_apply(&self, _: &std::path::Path) -> std::io::Result<()> { Ok(()) }
+        fn before_store_commit(&self) -> std::result::Result<(), StoreError> { Err(StoreError::ChannelClosed) }
+        fn before_compensate(&self, _: &std::path::Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("process disappeared before compensation"))
+        }
+    }
+
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let mut gateway = ToolGateway::new(&root, f.service.store.clone(), HarnessFeatures::vanilla_classic());
+    gateway.attach_session(WorkspaceId::new("isolated"), SessionId::new(&sid));
+    gateway.write("lost.txt", "after", harness_tools::WriteOptions::default()).unwrap();
+    let seq = f.seq(&sid);
+    let err = execute_store_revert_with_hook(
+        &f.service.store,
+        &RevertRequest { session_id: SessionId::new(&sid), target: RevertTarget::Seq(1),
+            mode: RevertMode::FilesOnly, workspace_root: Some(root.clone()),
+            context_revert_mode: ContextRevertMode::Truncate, expected_seq: Some(seq.parse().unwrap()),
+            operation_id: None },
+        &ContextAssemblyConfig::default(), &HarnessFeatures::default(), Some(Arc::new(LostProcess)),
+    ).unwrap_err();
+    assert!(err.to_string().contains("process disappeared before compensation"));
+    assert!(!root.join("lost.txt").exists());
+    // Scoped in-process recovery must not touch intents belonging to live rewind attempts.
+    f.service.recover_interrupted(Some(&sid)).unwrap();
+    assert!(!root.join("lost.txt").exists());
+    f.service.shutdown().await;
+    for _ in 0..2 {
+        let restarted = f.restart();
+        assert_eq!(std::fs::read(root.join("lost.txt")).unwrap(), b"after");
+        assert_eq!(f.seq(&sid), seq);
+        restarted.shutdown().await;
+    }
+}
+
 fn abandon(f: &Fixture, sid: &str, run: &str) -> String {
     append_internal_event(&f.service.dispatcher,sid,"run.started",Some(run),json!({"run_id":run}),None,auth::now_ms()).unwrap();
     let (permission, _, _) = f.service.permissions.request_permission(sid,"orphan","bash",json!([])).unwrap();

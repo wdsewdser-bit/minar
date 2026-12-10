@@ -1,5 +1,5 @@
 //! Session-owned uploads. No caller-controlled filesystem paths; blob identity is authoritative.
-use crate::{Store, StoreError};
+use crate::{session_cleanup::delete_unreferenced_blob_in_tx, Store, StoreError};
 use harness_types::events::BlobRef;
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -129,21 +129,25 @@ impl Store {
   }).optional().map_err(StoreError::from))
     }
     pub fn expire_attachments(&self, now: i64) -> Result<(), StoreError> {
-        let store = self.clone();
-        let paths=self.write_with(move |tx,_| {
-   let mut q=tx.prepare("SELECT session_id,id,blob_hash FROM attachment WHERE claimed=0 AND created_at_ms<=?1")?;
-   let rows=q.query_map([now-UNCLAIMED_TTL_MS],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
-   drop(q); let mut paths=Vec::new();
-   for (sid,id,hash) in rows {
-    tx.execute("DELETE FROM attachment WHERE id=?1",[&id])?;
-    paths.push(store.root_dir().join("attachments").join(blake3::hash(sid.as_bytes()).to_hex().as_str()).join(id));
-    if !crate::session_cleanup::is_blob_referenced(tx,&hash)? {
-     let rel:Option<String>=tx.query_row("SELECT relpath FROM blob WHERE hash=?1",[&hash],|r|r.get(0))?;
-     tx.execute("DELETE FROM blob WHERE hash=?1",[hash])?;
-     if let Some(rel)=rel.filter(|s|s.starts_with("blobs/")&&!s.contains("..")){paths.push(store.root_dir().join(rel));}
-    }
-   } Ok(paths)
-  })?;
+        let (paths, blobs) = self.write_with(move |tx, root| {
+            let mut stmt = tx.prepare(
+                "SELECT session_id, id, blob_hash FROM attachment WHERE claimed = 0 AND created_at_ms <= ?1",
+            )?;
+            let rows = stmt
+                .query_map([now - UNCLAIMED_TTL_MS], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut paths = Vec::new();
+            let mut blobs = Vec::new();
+            for (sid, id, hash) in rows {
+                tx.execute("DELETE FROM attachment WHERE id = ?1", [&id])?;
+                paths.push(root.join("attachments").join(blake3::hash(sid.as_bytes()).to_hex().as_str()).join(id));
+                delete_unreferenced_blob_in_tx(tx, root, hash, &mut blobs)?;
+            }
+            Ok((paths, blobs))
+        })?;
+        self.remove_unreferenced_blob_files(blobs);
         for path in paths {
             if path.is_dir() {
                 let _ = std::fs::remove_dir_all(path);

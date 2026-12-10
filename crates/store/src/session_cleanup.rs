@@ -7,20 +7,62 @@ use std::path::{Component, Path, PathBuf};
 
 use rusqlite::{OptionalExtension, Transaction};
 
-use crate::StoreError;
+use crate::{Store, StoreError};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeleteSessionResult {
     pub prior_seq: u64,
     pub deleted_blobs: usize,
-    pub blob_files_to_delete: Vec<PathBuf>,
+    pub files_to_delete: DeletedSessionFiles,
     pub deleted_children: Vec<String>,
 }
 
-/// Remove unreferenced external blob files after the delete transaction has committed.
-pub fn remove_blob_files(paths: &[PathBuf]) {
-    for path in paths {
-        if path.is_dir() { let _ = std::fs::remove_dir_all(path); } else { let _ = std::fs::remove_file(path); }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlobFileToDelete {
+    hash: String,
+    path: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeletedSessionFiles {
+    blobs: Vec<BlobFileToDelete>,
+    attachment_dirs: Vec<PathBuf>,
+}
+
+impl Store {
+    /// Clean up files from a committed session deletion. Blob cleanup is best-effort.
+    pub fn cleanup_deleted_session_files(&self, files: DeletedSessionFiles) {
+        self.remove_unreferenced_blob_files(files.blobs);
+        for path in files.attachment_dirs {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+
+    pub(crate) fn remove_unreferenced_blob_files(&self, files: Vec<BlobFileToDelete>) {
+        if files.is_empty() {
+            return;
+        }
+        // write_with holds an IMMEDIATE transaction on the Store writer. Keep the
+        // lock through unlink so an upload can't reuse the file after the recheck.
+        let result = self.write_with(move |tx, _| {
+            let mut exists =
+                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blob WHERE hash = ?1)")?;
+            for BlobFileToDelete { hash, path } in files {
+                let has_metadata: bool = exists.query_row([&hash], |row| row.get(0))?;
+                if has_metadata || is_blob_referenced(tx, &hash)? {
+                    continue;
+                }
+                if let Err(err) = std::fs::remove_file(&path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!("Failed to remove orphan blob {hash} at {}: {err}", path.display());
+                    }
+                }
+            }
+            Ok(())
+        });
+        if let Err(err) = result {
+            eprintln!("Failed to clean up orphan blob files: {err}");
+        }
     }
 }
 
@@ -66,7 +108,7 @@ fn collect_pair_hashes(
 }
 
 pub(crate) fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<bool, StoreError> {
-    let referenced: bool = tx.query_row(
+    let mut stmt = tx.prepare_cached(
         "SELECT EXISTS(
             SELECT 1 FROM attachment WHERE blob_hash = ?1
             UNION ALL
@@ -94,10 +136,8 @@ pub(crate) fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<boo
             UNION ALL
             SELECT 1 FROM file_workset WHERE current_blob_hash = ?1
         )",
-        [hash],
-        |r| r.get(0),
     )?;
-    Ok(referenced)
+    Ok(stmt.query_row([hash], |r| r.get(0))?)
 }
 
 fn is_safe_blob_relpath(relpath: &str) -> bool {
@@ -110,11 +150,38 @@ fn is_safe_blob_relpath(relpath: &str) -> bool {
     )
 }
 
+pub(crate) fn delete_unreferenced_blob_in_tx(
+    tx: &Transaction<'_>,
+    root_dir: &Path,
+    hash: String,
+    files: &mut Vec<BlobFileToDelete>,
+) -> Result<usize, StoreError> {
+    if is_blob_referenced(tx, &hash)? {
+        return Ok(0);
+    }
+    let relpath = tx
+        .query_row(
+            "SELECT relpath FROM blob WHERE hash = ?1 AND storage = 'file'",
+            [&hash],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let deleted = tx.execute("DELETE FROM blob WHERE hash = ?1", [&hash])?;
+    if let Some(relpath) = relpath.filter(|rel| is_safe_blob_relpath(rel)) {
+        files.push(BlobFileToDelete {
+            hash,
+            path: root_dir.join(relpath),
+        });
+    }
+    Ok(deleted)
+}
+
 /// Delete a session and all of its dependent records inside a single SQLite write transaction.
 ///
 /// Rejects active/running sessions with `StoreError::SessionBusy` and enforces optional
 /// `expected_seq` CAS against `stream.last_seq`.
-/// Returns external blob paths to unlink *after* the transaction commits.
+/// Pass the returned files to `Store::cleanup_deleted_session_files` after commit.
 pub fn delete_session_in_tx(
     tx: &Transaction<'_>,
     root_dir: &Path,
@@ -192,13 +259,16 @@ pub fn delete_session_in_tx(
     };
     let mut deleted_children = Vec::new();
     let mut deleted_blobs = 0usize;
-    let mut blob_files_to_delete = Vec::new();
+    let mut files_to_delete = DeletedSessionFiles::default();
     for child in children {
         let deleted = delete_session_in_tx(tx, root_dir, &child, None)?;
         deleted_children.push(child);
         deleted_children.extend(deleted.deleted_children);
         deleted_blobs += deleted.deleted_blobs;
-        blob_files_to_delete.extend(deleted.blob_files_to_delete);
+        files_to_delete.blobs.extend(deleted.files_to_delete.blobs);
+        files_to_delete
+            .attachment_dirs
+            .extend(deleted.files_to_delete.attachment_dirs);
     }
 
     // 1. Collect candidate blob hashes before deleting rows.
@@ -418,34 +488,15 @@ pub fn delete_session_in_tx(
     tx.execute("DELETE FROM stream WHERE id = ?1", [session_id])?;
 
     // 4. Garbage-collect blobs no longer referenced by any remaining record.
-    blob_files_to_delete.push(attachment_dir);
+    files_to_delete.attachment_dirs.push(attachment_dir);
     for hash in candidate_blobs {
-        if is_blob_referenced(tx, &hash)? {
-            continue;
-        }
-        let meta: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT storage, relpath FROM blob WHERE hash = ?1",
-                [&hash],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        if let Some((storage, relpath)) = meta {
-            if storage == "file" {
-                if let Some(rel) = relpath {
-                    if is_safe_blob_relpath(&rel) {
-                        blob_files_to_delete.push(root_dir.join(rel));
-                    }
-                }
-            }
-            deleted_blobs += tx.execute("DELETE FROM blob WHERE hash = ?1", [&hash])?;
-        }
+        deleted_blobs += delete_unreferenced_blob_in_tx(tx, root_dir, hash, &mut files_to_delete.blobs)?;
     }
 
     Ok(DeleteSessionResult {
         prior_seq: actual_seq_u64,
         deleted_blobs,
-        blob_files_to_delete,
+        files_to_delete,
         deleted_children,
     })
 }

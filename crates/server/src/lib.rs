@@ -418,7 +418,8 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     }
     // 入口分类来自监听器层，不来自任何客户端头 / Ingress class comes from the listener layer, never from headers.
     let lan = request.extensions().get::<LanIngress>().is_some();
-    request.extensions_mut().insert(Ingress { lan });
+    let ingress = Ingress { lan };
+    request.extensions_mut().insert(ingress);
     if request.uri().query().is_some() {
         return Error::invalid().into_response();
     }
@@ -435,7 +436,7 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
         if let Some(headers) = renew_headers {
             let auth = server.auth.clone();
             let renewal_headers = headers.clone();
-            if let Ok(Some(token)) = blocking(move || auth.renew_cookie(&renewal_headers, auth::now_ms())).await {
+            if let Ok(Some(token)) = blocking(move || auth.renew_cookie(&renewal_headers, ingress, auth::now_ms())).await {
                 if let Ok(value) = session_cookie(&headers, &token, headers.get("origin").or_else(|| headers.get("referer")).and_then(|o| o.to_str().ok()).is_some_and(|o| o.starts_with("https://"))) {
                     response.headers_mut().insert(header::SET_COOKIE, value);
                 }
@@ -685,15 +686,20 @@ async fn consume(
     }
     Ok(response)
 }
-async fn session(State(server): State<Server>, headers: HeaderMap) -> Result<Json<Value>> {
+async fn session(
+    State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
     server.allowlist.check_session_get(&headers)?;
     blocking(move || {
-        let device = server.auth.cookie_session(&headers, auth::now_ms())?;
+        let device = server.auth.cookie_session(&headers, ingress, auth::now_ms())?;
         Ok(Json(json!({"device_id":device.id,"scopes":device.scopes,"csrf_token":server.auth.csrf(&device)})))
     }).await
 }
 async fn logout(
     State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response> {
@@ -706,7 +712,7 @@ async fn logout(
     }
     let device = server
         .auth
-        .authenticate(&headers, origin.as_deref(), auth::now_ms())?;
+        .authenticate(&headers, origin.as_deref(), ingress, auth::now_ms())?;
     if auth::single(&headers, "x-harness-csrf")? != Some(server.auth.csrf(&device).as_str()) {
         return Err(Error::forbidden());
     }

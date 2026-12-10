@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      # Only include tests that run without a harness binary or browser.
+      - run: >-
+          node --test
+          test/agy-timeout.test.ts
+          test/attachments.test.ts
+          test/auto-capability.test.ts
+          test/away-notify.test.ts
+          test/build-version.test.ts
+          test/cache-keepalive.test.ts
+          test/chatgpt.test.ts
+          test/child-ledger.test.ts
+          test/claude-auto-handoff-notice.test.ts
+          test/coalesced-parts.test.ts
+          test/contract.test.ts
+          test/csp-inline-script.test.ts
+          test/decision-settings.test.ts
+          test/defects-1202.test.ts
+          test/external-review-1203.test.ts
+          test/gzip-frames.test.ts
+          test/highlight.test.ts
+          test/ledger-view.test.ts
+          test/markdown-render.test.ts
+          test/mcp-settings.test.ts
+          test/messageTime.test.ts
+          test/model-caps.test.ts
+          test/model-thinking-popover.test.ts
+          test/pairing.test.ts
+          test/panel-nav.test.ts
+          test/perf-incremental.test.ts
+          test/policy.test.ts
+          test/pty-errors.test.ts
+          test/r3-render.test.ts
+          test/r3-run-status.test.ts
+          test/reconnect-providers.test.ts
+          test/recovery.test.ts
+          test/replay-fixtures.test.ts
+          test/report-images.test.ts
+          test/review-web.test.ts
+          test/send-button.test.ts
+          test/session-create-dialog.test.ts
+          test/session-list.test.ts
+          test/session-status.test.ts
+          test/session-title.test.ts
+          test/squash-summary.test.ts
+          test/subagent-view.test.ts
+          test/team-board.test.ts
+          test/thinking-core.test.ts
+          test/thinking-render.test.ts
+          test/tool-activity.test.ts
+          test/tool-images.test.ts
+          test/tool-output-format.test.ts
+          test/tool-timeline.test.ts
+          test/turn-group-report.test.ts
+          test/turn-usage.test.ts
+          test/ui-1202.test.ts
+          test/ui-polish.test.ts
+          test/ui-revamp-1118.test.ts
+          test/ui-revamp.test.ts
+          test/ui2-backend.test.ts
+          test/ultra-quota.test.ts
+          test/ultra-role-tiers.test.ts
+          test/undo-revert.test.ts
+          test/w16b.test.ts
+          test/w16c.test.ts
+          test/w16d-agy-notices.test.ts
+          test/w16d-e.test.ts
+          test/w16d-r2.test.ts
+          test/w16d.test.ts
+          test/web-fixes-1203.test.ts
+
+  rust:
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: ${{ runner.temp }}/minar-target
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo check --workspace --all-targets
+
+  bridge:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: node --test

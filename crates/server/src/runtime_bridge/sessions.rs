@@ -713,11 +713,11 @@ impl RuntimeService {
         let expected_seq = if (stopped_jobs || stopped_children) && expected_seq.is_some() {
             Some(self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get(0))?))?)
         } else { expected_seq };
-        let (out, blob_files, deleted_children) = self.dispatcher.commit(move |store| {
+        let (out, files_to_delete, deleted_children) = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, root_dir| {
                     if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
-                        return Ok((prev, Vec::new(), Vec::new()));
+                        return Ok((prev, Default::default(), Vec::new()));
                     }
                     let del = harness_store::delete_session_in_tx(
                         tx,
@@ -749,7 +749,7 @@ impl RuntimeService {
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
                     insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
-                    Ok((acceptance, del.blob_files_to_delete, del.deleted_children))
+                    Ok((acceptance, del.files_to_delete, del.deleted_children))
                 })
                 .map_err(Error::from)
         })?;
@@ -790,7 +790,7 @@ impl RuntimeService {
             }
             self.dispatcher.remove_session_live(&child);
         }
-        harness_store::remove_blob_files(&blob_files);
+        self.store.cleanup_deleted_session_files(files_to_delete);
 
         Ok(out)
     }

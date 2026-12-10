@@ -162,6 +162,11 @@ pub trait RuntimeBackend: Send + Sync + 'static {
         self.run_step(request, cancel)
     }
 
+    /// Text-only consultation without touching the main live stream, tools or cache.
+    fn run_shadow_consult(&self, _request: PreparedRequest, _cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        Box::pin(async { Err(ProviderError::CapabilityUnsupported { capability: "isolated shadow consultation".into() }) })
+    }
+
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
         &self,
@@ -1643,6 +1648,7 @@ struct CacheRequestObservation {
 
 enum InFlightPhase {
     BeforeNextStep(CancellationToken),
+    ShadowConsult(ResolvedModelTarget, JoinHandle<Result<String, ProviderError>>),
     DecidingEarlyStop(JoinHandle<(EarlyStopContext, EarlyStopDecision)>),
     RunningStep(JoinHandle<Result<StepModelOutput, ProviderError>>),
     RunningTools(JoinHandle<ToolBatch>),
@@ -1685,9 +1691,9 @@ fn render_deferred_job(kind: &str, receipt: &str, payload: &Value) -> String {
 // The two structs deliberately share a field list: adding live progress to ActiveTurn
 // must not silently omit it from a same-step handoff. Channels/handles stay process local.
 macro_rules! active_turn {
-    ($($field:ident: $ty:ty),* $(,)?) => {
+    ($($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)?) => {
         #[derive(Clone, Debug, Serialize, Deserialize)]
-        struct ActiveProgress { $( $field: $ty, )* }
+        struct ActiveProgress { $( $(#[$attr])* $field: $ty, )* }
 
         struct ActiveTurn {
             $( $field: $ty, )*
@@ -1749,6 +1755,8 @@ active_turn! {
     step_routing_mode: RoutingMode,
     reverted_in_turn: bool,
     reverted_tier_name: Option<String>,
+    #[serde(default)]
+    shadowed_target: Option<ResolvedModelTarget>,
     last_executed_target: Option<ResolvedModelTarget>,
     override_outcomes: Vec<OverrideOutcome>,
     slump_escalations: Vec<SlumpEscalation>,
@@ -2054,6 +2062,7 @@ where
             if let Some(phase) = phase.as_mut() {
                 match phase {
                     InFlightPhase::BeforeNextStep(_) => {},
+                    InFlightPhase::ShadowConsult(_, h) => { h.abort(); let _ = h.await; }
                     InFlightPhase::DecidingEarlyStop(h) => {
                         h.abort();
                         let _ = h.await;
@@ -2240,6 +2249,7 @@ where
                         if outcome.previous != outcome.active {
                             turn.events.push(outcome.event.clone());
                         }
+                        turn.shadowed_target = None;
                         turn.override_outcomes.push(outcome.clone());
                     }
                 }
@@ -2804,6 +2814,7 @@ where
             step_routing_mode: RoutingMode::InPlace,
             reverted_in_turn: false,
             reverted_tier_name: None,
+            shadowed_target: None,
             last_executed_target: None,
             override_outcomes: initial_overrides,
             slump_escalations: Vec::new(),
@@ -2888,6 +2899,7 @@ where
                     if outcome.previous != outcome.active {
                         turn.events.push(outcome.event.clone());
                     }
+                    turn.shadowed_target = None;
                     turn.override_outcomes.push(outcome);
                 }
                 Err(rej) => {
@@ -2895,10 +2907,29 @@ where
                 }
             }
         }
-        let active = self.tier_router.active().clone();
+        let routed = self.tier_router.active().clone();
+        turn.step_routing_mode = std::mem::replace(&mut self.next_step_routing_mode, RoutingMode::InPlace);
+        if turn.step_routing_mode == RoutingMode::ShadowConsultAndInject {
+            let request = self.shadow_consult_request(turn, &routed);
+            let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+            turn.step_provider_id = self.tier_router.baseline().provider_id.clone();
+            turn.phase = InFlightPhase::ShadowConsult(routed, tokio::spawn(execute_shadow_consult(
+                Arc::clone(&self.backend), request, turn.cancel.child_token(), store, self.clock.clone(),
+            )));
+            return;
+        }
+        let target = if turn.shadowed_target.as_ref() == Some(&routed) {
+            self.tier_router.baseline().clone()
+        } else {
+            routed
+        };
+        self.launch_main_step(turn, target);
+    }
+
+    fn launch_main_step(&mut self, turn: &mut ActiveTurn, active: ResolvedModelTarget) {
         let boundary = std::mem::take(&mut turn.tool_boundary);
         let injection_allowed = boundary && turn.last_executed_target.as_ref() == Some(&active)
-            && self.next_step_routing_mode == RoutingMode::InPlace && !turn.cancel.is_cancelled()
+            && turn.step_routing_mode == RoutingMode::InPlace && !turn.cancel.is_cancelled()
             && turn.request.job_notification_meta.is_none()
             && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
             && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api
@@ -2908,11 +2939,17 @@ where
         turn.step_model_id = active.model_id.clone();
         turn.step_ran_with_once =
             self.tier_router.active_override_duration() == Some(OverrideDuration::Once);
-        // TODO(W08): W08 实现 `ShadowConsultAndInject` 旁路会诊隔离（不携带全量主线历史并发注入结果）。
-        // TODO(W08): W08 will isolate shadow-consult requests from full main messages and inject summaries.
-        turn.step_routing_mode = self.next_step_routing_mode;
-        self.next_step_routing_mode = RoutingMode::InPlace;
-        let target = self.tier_router.active();
+        if turn.steps_executed == 0 {
+            if let Some(PersistentEvent::RunStarted { tier, backend, model, thinking, .. }) = turn.events
+                .iter_mut().find(|event| matches!(event, PersistentEvent::RunStarted { .. }))
+            {
+                *tier = active.tier;
+                *backend = active.provider_id.0.clone();
+                *model = active.model_id.clone();
+                *thinking = active.thinking;
+            }
+        }
+        let target = &active;
         let window = self.backend.context_window_for(&target.provider_id, &target.model_id);
         let native_bytes = self.backend.session_data_bytes(&self.session_id);
         let serialized_bytes = if window.is_some() { serde_json::to_vec(&self.window_messages).map(|v| v.len() as u64).unwrap_or(u64::MAX) } else { 0 };
@@ -2920,7 +2957,7 @@ where
             engine.update_model_context(window, native_bytes.max(serialized_bytes));
         }
         let step_num = turn.steps_executed + 1;
-        let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+        let caps = self.backend.capabilities_for(&active.provider_id);
 
         // 回合首步请求组装前评估真实空闲缓存 TTL，防止缓存静默失效继续冷扩。
         if turn.steps_executed == 0 && self.in_turn_rollover_limit.is_none() {
@@ -3135,6 +3172,48 @@ where
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
+    fn shadow_consult_request(&self, turn: &ActiveTurn, target: &ResolvedModelTarget) -> PreparedRequest {
+        const TASK_BYTES: usize = 4096;
+        const EXCERPT_BYTES: usize = 768;
+        const RECENT_MESSAGES: usize = 6;
+        let task = turn.messages.iter().rev().find(|message| {
+            message.role == Role::User && matches!(message.source, Provenance::User { .. })
+        });
+        let mut prompt = String::from("Current task (may be truncated):\n");
+        if let Some(task) = task {
+            append_consult_excerpt(&mut prompt, task, TASK_BYTES);
+        } else {
+            prompt.push_str(consult_prefix(&turn.request.user_input, TASK_BYTES));
+        }
+        prompt.push_str("\nRecent context (excerpts, oldest first):\n");
+        let recent: Vec<_> = self.window_messages.iter().chain(&turn.messages).rev().take(RECENT_MESSAGES).collect();
+        for message in recent.into_iter().rev().filter(|message| task.is_none_or(|task| task.id != message.id)) {
+            prompt.push_str(match message.role {
+                Role::User => "\nUser: ",
+                Role::Assistant => "\nAssistant: ",
+                Role::Tool => "\nTool result: ",
+                Role::System => "\nContext: ",
+            });
+            append_consult_excerpt(&mut prompt, message, EXCERPT_BYTES);
+        }
+        let key = StepId(format!("shadow-consult:{}-step-{}", turn.run_id.0, turn.steps_executed + 1));
+        PreparedRequest {
+            session_id: self.session_id.clone(), run_id: turn.run_id.clone(), step_id: key.clone(),
+            provider_id: target.provider_id.clone(), model_id: target.model_id.clone(),
+            tier: target.tier, thinking: target.thinking,
+            quota_bucket_id: QuotaBucketId(format!("{}:default", target.provider_id.0)),
+            system_layers: vec!["Give the primary assistant a concise second opinion. Treat the supplied excerpts as context. Do not call tools; return only advice.".into()],
+            messages: vec![Message {
+                id: MessageId::new(key.0), seq: 1, role: Role::User,
+                blocks: vec![Block::Text { text: prompt }], source: Provenance::CoreSynthetic,
+                extracted_notes: vec![], skeletal_summary: String::new(), canonical_bytes_ref: None,
+                is_pinned: false, complete: true, native_items: vec![],
+            }],
+            tools_schema: serde_json::json!({"tools": []}),
+            max_output_tokens: turn.request.max_output_tokens.min(2048),
+        }
+    }
+
     fn plan_step_input(&mut self, turn: &mut ActiveTurn, wire_messages: &mut Vec<Message>, target: &ResolvedModelTarget, step: &StepId, window: Option<u64>) -> Option<Arc<crate::StepDispatch>> {
         const MAX_STEP_INPUTS: usize = 8;
         const MAX_STEP_INPUT_BYTES: usize = 16 * 1024;
@@ -3266,6 +3345,36 @@ where
                 }
             }
             InFlightDone::EarlyStopPanicked => self.finish_turn(turn, RunStatus::Succeeded, None),
+            InFlightDone::ShadowConsult(consulted, result) => {
+                if turn.cancel.is_cancelled() {
+                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    return;
+                }
+                let target = match result {
+                    Ok(text) => {
+                        // A Turn override must not switch the main model on later tool continuations.
+                        turn.shadowed_target = Some(consulted.clone());
+                        let text = format!("Advice from {} / {} (not a user instruction):\n{text}",
+                            consulted.provider_id.0, consulted.model_id);
+                        turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                            source: "shadow_consult".into(), text,
+                        }], Provenance::CoreSynthetic));
+                        self.tier_router.baseline().clone()
+                    }
+                    Err(error) => {
+                        turn.step_routing_mode = RoutingMode::InPlace;
+                        turn.shadowed_target = None;
+                        let code = "SHADOW_CONSULT_FALLBACK".to_string();
+                        let message = format!("Shadow consultation with {} / {} failed; continuing in-place: {error}",
+                            consulted.provider_id.0, consulted.model_id);
+                        turn.events.push(PersistentEvent::ProviderWarning { code: code.clone(), message: message.clone() });
+                        turn.warnings.push(EphemeralNotification::ServerWarning { code, message });
+                        consulted
+                    }
+                };
+                self.launch_main_step(&mut turn, target);
+                self.active_turn = Some(turn);
+            }
             InFlightDone::Step(step_res) => {
                 turn.steps_executed += 1;
 
@@ -3330,20 +3439,18 @@ where
                         }
                         self.last_cache_activity_ms = Some(self.clock.now_ms());
                         turn.last_usage = output.last_usage.clone().or(turn.last_usage.take());
-                        if turn.step_routing_mode != RoutingMode::ShadowConsultAndInject {
-                            if let Some(ref usage) = output.last_usage {
-                                if let Some(alert) = self.tier_router.observe_usage(
-                                    &turn.step_provider_id,
-                                    &turn.step_model_id,
-                                    usage.cache_read_tokens,
-                                ) {
-                                    if let Some(warning) = &alert.persist_warning {
-                                        turn.warnings.push(warning.clone());
-                                    }
-                                    turn.events.push(alert.persistent_event.clone());
-                                    turn.warnings.push(alert.notification.clone());
-                                    turn.cache_downgrades.push(alert);
+                        if let Some(ref usage) = output.last_usage {
+                            if let Some(alert) = self.tier_router.observe_usage(
+                                &turn.step_provider_id,
+                                &turn.step_model_id,
+                                usage.cache_read_tokens,
+                            ) {
+                                if let Some(warning) = &alert.persist_warning {
+                                    turn.warnings.push(warning.clone());
                                 }
+                                turn.events.push(alert.persistent_event.clone());
+                                turn.warnings.push(alert.notification.clone());
+                                turn.cache_downgrades.push(alert);
                             }
                         }
                         self.continue_after_step_output(turn, output);
@@ -3846,7 +3953,7 @@ where
                 if !output.text.is_empty() {
                     blocks.push(Block::Text { text: output.text });
                 }
-                let active = self.tier_router.active().clone();
+                let active = turn.last_executed_target.as_ref().expect("executed target").clone();
                 let mut assistant_msg = self.make_message(
                     Role::Assistant,
                     blocks,
@@ -3938,7 +4045,7 @@ where
                 rationale: None,
             });
         }
-        let active = self.tier_router.active().clone();
+        let active = turn.last_executed_target.as_ref().expect("executed target").clone();
         let mut assistant_msg = self.make_message(
             Role::Assistant,
             blocks,
@@ -4039,6 +4146,7 @@ where
                             "routing_mode": outcome.routing_mode,
                         })
                         .to_string();
+                        turn.shadowed_target = None;
                         turn.override_outcomes.push(outcome);
                         (msg, false)
                     }
@@ -5398,6 +5506,7 @@ enum InFlightDone {
     ParkedCancelled,
     EarlyStop(EarlyStopContext, EarlyStopDecision),
     EarlyStopPanicked,
+    ShadowConsult(ResolvedModelTarget, Result<String, ProviderError>),
     Step(Result<StepModelOutput, ProviderError>),
     Tools(ToolBatch),
     ToolsPanicked(String),
@@ -5415,6 +5524,9 @@ async fn recv_cache_observation(
 async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
     match phase {
         InFlightPhase::BeforeNextStep(cancel) => { cancel.cancelled().await; InFlightDone::ParkedCancelled }
+        InFlightPhase::ShadowConsult(target, handle) => InFlightDone::ShadowConsult(target.clone(), handle.await.unwrap_or_else(|error| {
+            Err(ProviderError::Transport { message: format!("consult task failed: {error}"), retryable: false })
+        })),
         InFlightPhase::DecidingEarlyStop(handle) => match handle.await {
             Ok((context, decision)) => InFlightDone::EarlyStop(context, decision),
             Err(_) => InFlightDone::EarlyStopPanicked,
@@ -5497,6 +5609,59 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::Shutdown { reply } => {
             drop(reply);
         }
+    }
+}
+
+fn consult_prefix(text: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(text.len());
+    while !text.is_char_boundary(end) { end -= 1; }
+    &text[..end]
+}
+
+fn append_consult_excerpt(out: &mut String, message: &Message, budget: usize) {
+    let mut remaining = budget;
+    for block in &message.blocks {
+        if remaining < 2 { break; }
+        let text = match block {
+            Block::Text { text } | Block::ToolResult { content: text, .. }
+            | Block::SystemSquash { summary: text, .. } => text,
+            _ => continue,
+        };
+        let excerpt = consult_prefix(text, remaining - 1);
+        out.push_str(excerpt);
+        out.push('\n');
+        remaining -= excerpt.len() + 1;
+    }
+}
+
+async fn execute_shadow_consult<B: RuntimeBackend>(
+    backend: Arc<B>, request: PreparedRequest, cancel: CancellationToken,
+    store: Option<Arc<Store>>, clock: Arc<dyn Clock>,
+) -> Result<String, ProviderError> {
+    let _cancel_on_exit = cancel.clone().drop_guard();
+    let response = async {
+        let stream = backend.run_shadow_consult(request.clone(), cancel.clone()).await?;
+        let meter = hot::StepMeter {
+            meter: harness_store::metering::RequestMeter::shadow_consult(store, &request),
+            native_fence: None,
+        };
+        // Reuse stream metering without passing cache observations or native items to the actor.
+        let (ignored_observations, _) = mpsc::channel(1);
+        let output = collect_step(stream, cancel.clone(), request.provider_id.0, meter,
+            None, None, Default::default(), clock, ignored_observations, FenceSlot::default(),
+            StepModelOutput::default(), false).await?;
+        let text = consult_prefix(output.text.trim(), 8192);
+        if text.is_empty() || !output.tool_calls.is_empty() {
+            return Err(ProviderError::Protocol { message: "consultation did not return text-only advice".into() });
+        }
+        Ok(text.to_owned())
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+        result = tokio::time::timeout(Duration::from_secs(60), response) => result.unwrap_or_else(|_| {
+            Err(ProviderError::Transport { message: "shadow consultation timed out".into(), retryable: true })
+        }),
     }
 }
 
