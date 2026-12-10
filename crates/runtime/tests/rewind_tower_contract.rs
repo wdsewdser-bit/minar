@@ -2901,6 +2901,134 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     );
 }
 
+#[test]
+fn rewind_crash_recovery_respects_the_commit_boundary() {
+    use harness_runtime::rewind::recover_interrupted_reverts;
+
+    struct CrashAtCommit { committed: bool }
+    impl RestoreApplyHook for CrashAtCommit {
+        fn before_apply(&self, _: &Path) -> Result<(), std::io::Error> { Ok(()) }
+        fn before_store_commit(&self) -> Result<(), StoreError> {
+            if self.committed { Ok(()) } else { Err(StoreError::ChannelClosed) }
+        }
+        fn before_compensate(&self, _: &Path) -> Result<(), std::io::Error> {
+            // Simulate losing the process (and its in-memory compensation bytes).
+            Err(std::io::Error::other("process disappeared before compensation"))
+        }
+        fn after_store_commit(&self) {
+            assert!(!self.committed, "process disappeared before intent cleanup");
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    for (committed, external_edit) in [(false, false), (false, true), (true, false)] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir(&root).unwrap();
+        let sid = SessionId::new("crashed-rewind");
+        let wid = WorkspaceId::new("work");
+        let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+        let cfg = test_context_config(200_000, ContextLimits::default());
+        let features = HarnessFeatures::default();
+        runtime.block_on(async {
+            let handle = SessionActorHandle::spawn(
+                SessionActorConfig::new(sid.clone(), features.clone(), test_router_config(&sid))
+                    .with_store(store.clone()).with_workspace(wid.clone(), root.clone())
+                    .with_context_config(cfg.clone()),
+                Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
+                Arc::new(ScriptedToolRunner::new(vec![])),
+            ).unwrap();
+            handle.submit_turn(TurnRequest::new("before")).await.unwrap();
+            let target = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+            // a: restore a changed file; b: delete an agent-created file; c: recreate an agent-deleted file.
+            let large_after = vec![b'z'; 40 * 1024];
+            record_disk_and_store_write(&store, &wid, &sid, &root, "a.txt", "replace", Some(b"old"), Some(&large_after), 1, true);
+            record_disk_and_store_write(&store, &wid, &sid, &root, "b.txt", "create", None, Some(b"new"), 2, true);
+            record_disk_and_store_write(&store, &wid, &sid, &root, "c.txt", "delete", Some(b"deleted"), None, 3, true);
+            handle.submit_turn(TurnRequest::new("after")).await.unwrap();
+            handle.shutdown().await.unwrap();
+            let before = reconstruct_session_context_from_events(&store, &sid).unwrap();
+            // Force recovery to rely on a snapshot saved from the sampled disk bytes, not an existing after_blob_hash.
+            let hash = blake3::hash(&large_after).to_hex().to_string();
+            store.write_with(move |tx, _| {
+                tx.execute("UPDATE blob SET storage='evicted',inline_data=NULL,relpath=NULL WHERE hash=?1", [&hash])?;
+                Ok(())
+            }).unwrap();
+            let req = RevertRequest {
+                session_id: sid.clone(), target: RevertTarget::Checkpoint(target), mode: RevertMode::Both,
+                workspace_root: Some(root.clone()), context_revert_mode: ContextRevertMode::Truncate,
+                expected_seq: Some(before.last_seq), operation_id: None,
+            };
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                execute_store_revert_with_hook(&store, &req, &cfg, &features, Some(Arc::new(CrashAtCommit { committed })))
+            }));
+            if committed {
+                assert!(crash.is_err());
+            } else {
+                assert!(crash.unwrap().unwrap_err().to_string().contains("process disappeared before compensation"));
+            }
+            assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"old");
+            assert!(!root.join("b.txt").exists());
+            assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"deleted");
+            if external_edit { fs::write(root.join("a.txt"), b"user edit").unwrap(); }
+
+            let db_state = |store: &Store| store.read_with(|c| {
+                let phases: String = c.query_row("SELECT group_concat(phase) FROM file_change", [], |r| r.get(0))?;
+                let records: (u64, u64, Option<String>) = c.query_row(
+                    "SELECT sum(type='rewind.intent.pending'), sum(type='rewind.intent.completed'),
+                     max(CASE WHEN type='rewind.intent.conflict' THEN m.value_json END)
+                     FROM event e LEFT JOIN meta m ON m.key='rewind_intent:'||e.event_id", [],
+                    |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+                )?;
+                Ok((phases, records))
+            }).unwrap();
+            let expected_phases = if committed { "restored,restored,restored" } else { "applied,applied,applied" };
+            assert_eq!(db_state(&store), (expected_phases.into(), (u64::from(!committed), u64::from(committed), None)));
+            let root_dir = store.root_dir().to_owned();
+            // Return only plain fixture data so the old Store can close before it is reopened.
+            drop(store);
+            let mut config = StoreConfig::new(root_dir);
+            config.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
+            let restarted = Store::open(config).unwrap();
+            let mut first_state = None;
+            for _ in 0..2 {
+                recover_interrupted_reverts(&restarted).unwrap();
+                let (phases, (pending, completed, conflict)) = db_state(&restarted);
+                assert_eq!(phases, expected_phases);
+                assert_eq!((pending, completed), (0, 0));
+                if external_edit {
+                    let payload: Value = serde_json::from_str(conflict.as_deref().unwrap()).unwrap();
+                    assert_eq!(payload["conflicts"].as_array().unwrap().len(), 1);
+                    assert!(payload["conflicts"][0]["path"].as_str().unwrap().ends_with("a.txt"));
+                    assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"user edit");
+                } else {
+                    assert!(conflict.is_none());
+                    assert_eq!(fs::read(root.join("a.txt")).unwrap(), if committed { b"old".as_slice() } else { &large_after });
+                }
+                if committed {
+                    assert!(!root.join("b.txt").exists());
+                    assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"deleted");
+                } else {
+                    assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"new");
+                    assert!(!root.join("c.txt").exists());
+                }
+                let context = reconstruct_session_context_from_events(&restarted, &sid).unwrap();
+                if committed {
+                    assert!(context.window_messages.len() < before.window_messages.len());
+                    assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no + 1);
+                } else {
+                    assert_eq!(context.last_seq, before.last_seq);
+                    assert_eq!(context.window_messages, before.window_messages);
+                    assert_eq!(context.tower_state.epoch_no, before.tower_state.epoch_no);
+                }
+                let state = (context.last_seq, conflict);
+                if let Some(first) = &first_state { assert_eq!(first, &state); }
+                first_state = Some(state);
+            }
+        });
+    }
+}
+
 #[tokio::test]
 async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handoff_pin() {
     let tmp = TempDir::new().unwrap();

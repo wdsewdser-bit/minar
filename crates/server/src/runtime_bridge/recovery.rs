@@ -107,6 +107,9 @@ impl RuntimeService {
     /// Atomically retire abandoned runs/approvals. Re-running emits no duplicate events.
     /// Only call for the whole store at startup, or a session known to have no live work.
     pub(super) fn recover_interrupted(&self, session: Option<&str>) -> Result<()> {
+        if session.is_none() {
+            harness_runtime::rewind::recover_interrupted_reverts(&self.store)?;
+        }
         let session = session.map(str::to_owned);
         let scoped = session.is_some();
         let memory_session = session.clone();
