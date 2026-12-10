@@ -396,6 +396,10 @@ impl RuntimeBackend for SessionBackend {
         }
     }
 
+    fn run_shadow_consult(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        self.registry.run_isolated_consult(request, cancel)
+    }
+
     fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         self.run_step_with_dispatch(request, cancel, None, Default::default())
     }
@@ -436,6 +440,10 @@ impl RuntimeBackend for SessionBackend {
 }
 
 impl RuntimeBackend for ProviderRegistry {
+    fn run_shadow_consult(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        self.run_isolated_consult(request, cancel)
+    }
+
     fn capabilities(&self) -> RequestCapabilities {
         let map = self.providers.lock().expect("providers");
         if let Some(caps) = map
@@ -468,6 +476,26 @@ impl RuntimeBackend for ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    fn run_isolated_consult(&self, mut request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
+            // These routes can resume a native transcript or execute tools.
+            if matches!(entry.kind.as_str(), "agy" | "claude" | "claude-bridge") { return None; }
+            let table = self.capability_table();
+            request.model_id = table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking);
+            entry.provider.map(|provider| (provider, table))
+        });
+        Box::pin(async move {
+            let (provider, table) = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
+                capability: format!("isolated shadow consultation for {}", request.provider_id.0),
+            })?;
+            let mut wire = provider.prepare_with_capability_table(request, &table)?;
+            if wire.payload.get("max_output_tokens").is_some() {
+                wire.payload["store"] = json!(false);
+            }
+            provider.start(wire, cancel).await
+        })
+    }
+
     fn run_step_with_origin(
         &self,
         mut request: PreparedRequest,
