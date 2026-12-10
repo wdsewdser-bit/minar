@@ -1025,6 +1025,7 @@ mod patch_completeness_tests {
             .find(|t| t["name"] == "run_code").map(|t| t["description"].as_str().unwrap().to_owned());
         let off = desc(&base).expect("run_code present");
         assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
+        assert!(RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/"));
         let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
             (|f| f.edit_by_string = true, "h.edit(path, [{old, new}])"),
             (|f| f.trace_bundling = true, "trace_bundle"),
