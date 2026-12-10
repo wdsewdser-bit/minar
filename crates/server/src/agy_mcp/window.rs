@@ -339,7 +339,6 @@ pub(crate) struct WindowTurn {
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
-    hourly: u64,
     rollover_budget: Option<u64>,
     budget_exhausted: std::sync::atomic::AtomicBool,
     exhausted_rollovers: std::sync::atomic::AtomicU64,
@@ -358,6 +357,8 @@ pub(super) struct HotWindowTurn {
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
+    /// 已废弃，只为热切回滚到旧版时仍能反序列化；写 u64::MAX 让旧版不限次 / Deprecated; kept so an older build can still restore hot state, written as u64::MAX so it imposes no cap.
+    #[serde(default)]
     hourly: u64,
     rollover_budget: Option<u64>,
     budget_exhausted: bool,
@@ -377,7 +378,7 @@ impl WindowTurn {
             session: self.session.clone(), run: self.run.clone(), backend: self.backend.clone(),
             route: self.route.clone(), after_turn: self.after_turn.clone(),
             limit: self.limit, thresholds: self.thresholds.clone(), cooldown: self.cooldown,
-            hourly: self.hourly, rollover_budget: self.rollover_budget,
+            hourly: u64::MAX, rollover_budget: self.rollover_budget,
             budget_exhausted: self.budget_exhausted.load(Relaxed),
             exhausted_rollovers: self.exhausted_rollovers.load(Relaxed),
             state: state.clone(),
@@ -389,7 +390,7 @@ impl WindowTurn {
             catalog: saved.catalog, nonce: saved.nonce, session: saved.session, run: saved.run,
             backend: saved.backend, route: saved.route, after_turn: saved.after_turn,
             store, dispatcher, limit: saved.limit, thresholds: saved.thresholds,
-            cooldown: saved.cooldown, hourly: saved.hourly, rollover_budget: saved.rollover_budget,
+            cooldown: saved.cooldown, rollover_budget: saved.rollover_budget,
             budget_exhausted: saved.budget_exhausted.into(),
             exhausted_rollovers: saved.exhausted_rollovers.into(),
             state: tokio::sync::Mutex::new(saved.state),
@@ -462,7 +463,6 @@ impl WindowTurn {
             limit,
             thresholds: limits.thresholds,
             cooldown: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30),
-            hourly: number("HARNESS_CLAUDE_HANDOFF_MAX_PER_HOUR", 4),
             rollover_budget: None,
             budget_exhausted: false.into(),
             exhausted_rollovers: 0.into(),
@@ -710,10 +710,7 @@ impl WindowTurn {
             ));
         }
         if self.rollover_budget.is_some() { return Ok(None); }
-        let (was_switched, hourly_count) = self.switch_counts(&window.native)?;
-        if hourly_count >= self.hourly {
-            return Ok(Some("Hourly switch limit reached"));
-        }
+        let (was_switched, _) = self.switch_counts(&window.native)?;
         if was_switched && window.requests < self.cooldown {
             return Ok(Some("Request cooldown has not elapsed"));
         }
@@ -842,7 +839,6 @@ impl WindowTurn {
                     } else {
                         status["switches_last_hour"] = json!(self.switch_counts(&state.window.native)?.1);
                         status["cooldown_requests"] = json!(self.cooldown);
-                        status["max_switches_per_hour"] = json!(self.hourly);
                     }
                     Ok(status)
                 } else {
@@ -1087,7 +1083,7 @@ impl WindowTurn {
             }
             true
         } else {
-            self.switch_counts(old)?.1 < self.hourly
+            true
         };
         let decision = force_plan(
             level == 3,

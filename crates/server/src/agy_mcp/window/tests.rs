@@ -30,7 +30,6 @@ fn fixture() -> (tempfile::TempDir, WindowTurn) {
     turn.limit = 100;
     turn.thresholds = ContextThresholds::default();
     turn.cooldown = 30;
-    turn.hourly = 4;
     (dir, turn)
 }
 
@@ -520,4 +519,15 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     assert!(confirm_first_sdk_request(metrics, &json!({"text_utf8_bytes":prompt.chars().count(),"image_count":0})).is_none());
     let (_, ordinary) = prepare_prompt(["", "", "[]", "", "[]"], None, 0);
     assert_eq!(ordinary.unwrap().resume_history_bytes, 0);
+}
+
+#[test]
+fn switches_are_not_capped_per_hour() {
+    let (_dir, turn) = fixture();
+    for i in 0..10 {
+        turn.event(SWITCH, json!({"new_native_session": format!("n{i}")})).unwrap();
+    }
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    let window = Window { native: "old".into(), ..Window::default() };
+    assert_eq!(turn.voluntary(&window).unwrap(), None);
 }
