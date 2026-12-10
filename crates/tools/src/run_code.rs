@@ -970,7 +970,7 @@ fn encode_tools_error(err: &ToolsError) -> (String, String, Value) {
             msg.clone(),
             Value::Null,
         ),
-        ToolsError::PathEscape { path } => (
+        ToolsError::PathEscape { path, .. } => (
             "PATH_ESCAPE".to_owned(),
             err.to_string(),
             json!({ "path": path }),

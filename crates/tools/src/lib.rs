@@ -111,6 +111,16 @@ pub use windows_process::{
     DEFAULT_MAX_CAPTURE_BYTES,
 };
 
+/// PATH_ESCAPE 提示后缀（含工作区根与建议）/ Hint suffix for PATH_ESCAPE messages.
+fn path_escape_hint(root: &Option<String>) -> String {
+    match root {
+        Some(r) => format!(
+            " (workspace root: {r}; use a path inside it, e.g. relative; put temp files inside the workspace such as ./.tmp/, or redirect in the h.bash shell command)"
+        ),
+        None => String::new(),
+    }
+}
+
 /// 工具层统一错误类型 / Unified error type for harness-tools.
 #[derive(Debug, Error)]
 pub enum ToolsError {
@@ -130,8 +140,8 @@ pub enum ToolsError {
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
     /// 路径试图越出工作区根目录 / Path escapes workspace root.
-    #[error("path escapes workspace root: {path}")]
-    PathEscape { path: String },
+    #[error("path escapes workspace root: {path}{}", path_escape_hint(.root))]
+    PathEscape { path: String, root: Option<String> },
     /// 目标文件不存在 / Target file not found.
     #[error("file not found: {path}")]
     NotFound { path: String },

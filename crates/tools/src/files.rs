@@ -142,6 +142,7 @@ fn components_to_steps<'a>(
             Component::RootDir | Component::Prefix(_) => {
                 return Err(ToolsError::PathEscape {
                     path: raw_path.to_owned(),
+                    root: None,
                 });
             }
         }
@@ -187,6 +188,19 @@ pub fn resolve_workspace_path(
     workspace_root: &Path,
     user_path: &str,
 ) -> Result<WorkspacePath, ToolsError> {
+    resolve_workspace_path_impl(workspace_root, user_path).map_err(|e| match e {
+        ToolsError::PathEscape { path, root: None } => ToolsError::PathEscape {
+            path,
+            root: Some(strip_verbatim_prefix(workspace_root).display().to_string()),
+        },
+        other => other,
+    })
+}
+
+fn resolve_workspace_path_impl(
+    workspace_root: &Path,
+    user_path: &str,
+) -> Result<WorkspacePath, ToolsError> {
     const MAX_SYMLINK_HOPS: usize = 40;
 
     if user_path.is_empty() || user_path.contains('\0') {
@@ -211,6 +225,7 @@ pub fn resolve_workspace_path(
                 .or_else(|()| strip_prefix_case_aware(&norm_candidate, &root_lexical))
                 .map_err(|()| ToolsError::PathEscape {
                     path: user_path.to_owned(),
+                    root: None,
                 })?;
             rel.into_iter().map(PathStep::Segment).collect()
         }
@@ -232,6 +247,7 @@ pub fn resolve_workspace_path(
                 if cur_rel.pop().is_none() {
                     return Err(ToolsError::PathEscape {
                         path: user_path.to_owned(),
+                        root: None,
                     });
                 }
                 cur.pop();
@@ -247,6 +263,7 @@ pub fn resolve_workspace_path(
                             if symlink_hops > MAX_SYMLINK_HOPS {
                                 return Err(ToolsError::PathEscape {
                                     path: user_path.to_owned(),
+                                    root: None,
                                 });
                             }
                             let link_target = fs::read_link(&cur)?;
@@ -265,6 +282,7 @@ pub fn resolve_workspace_path(
                                         })
                                         .ok_or_else(|| ToolsError::PathEscape {
                                             path: user_path.to_owned(),
+                                            root: None,
                                         })?;
                                 cur = root_canon.clone();
                                 cur_rel.clear();
@@ -279,6 +297,7 @@ pub fn resolve_workspace_path(
                             let canon_rel = strip_prefix_case_aware(&canon, &root_canon)
                                 .map_err(|()| ToolsError::PathEscape {
                                     path: user_path.to_owned(),
+                                    root: None,
                                 })?;
                             cur = canon;
                             cur_rel = canon_rel;
@@ -298,6 +317,7 @@ pub fn resolve_workspace_path(
     let final_rel = strip_prefix_case_aware(&strip_verbatim_prefix(&cur), &root_canon)
         .map_err(|()| ToolsError::PathEscape {
             path: user_path.to_owned(),
+            root: None,
         })?;
 
     let display = if final_rel.is_empty() {
@@ -349,6 +369,7 @@ fn verify_existing_ancestor(
             Err(_) => {
                 return Err(ToolsError::PathEscape {
                     path: raw_user_path.to_owned(),
+                    root: None,
                 });
             }
         }
@@ -357,12 +378,14 @@ fn verify_existing_ancestor(
         if is_reparse_or_symlink(&m) {
             return Err(ToolsError::PathEscape {
                 path: raw_user_path.to_owned(),
+                root: None,
             });
         }
         let canon = strip_verbatim_prefix(&fs::canonicalize(&probe)?);
         if strip_prefix_case_aware(&canon, root_canon).is_err() {
             return Err(ToolsError::PathEscape {
                 path: raw_user_path.to_owned(),
+                root: None,
             });
         }
     }

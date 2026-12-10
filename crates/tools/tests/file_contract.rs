@@ -2665,3 +2665,23 @@ fn hot_run_code_handoff_requires_an_empty_non_squash_batch() {
     assert_eq!(report.batch_id, empty);
     assert!(!report.squash_allowed);
 }
+
+// PATH_ESCAPE 错误信息带工作区根与建议，错误码类型不变。
+// PATH_ESCAPE message carries workspace root and a hint; variant unchanged.
+#[test]
+fn path_escape_message_has_workspace_root_and_hint() {
+    let fx = TestFixture::new();
+    let store = fx.open_store();
+    let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
+    for bad in ["../outside.txt", "/tmp/claude-0/x/scratchpad/a.txt"] {
+        let err = gw
+            .read(bad, ReadOptions::default())
+            .expect_err("escape must fail");
+        assert!(matches!(err, ToolsError::PathEscape { .. }), "{bad}");
+        let msg = err.to_string();
+        assert!(msg.contains("path escapes workspace root"), "{msg}");
+        assert!(msg.contains("workspace root:"), "{msg}");
+        assert!(msg.contains("./.tmp/"), "{msg}");
+        assert!(msg.contains("h.bash"), "{msg}");
+    }
+}
