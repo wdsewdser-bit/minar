@@ -1,43 +1,27 @@
 # Minar
 
 > **English Summary**
-> Minar is a local, single-user, self-hosted AI coding assistant built with Rust and SolidJS. It provides a unified JSON-RPC/WebSocket daemon, terminal TUI, CLI, and Web UI supporting native LLM APIs, ChatGPT OAuth, Claude Agent SDK/CLI bridge, and AGY CLI bridge—with isolated `run_code` execution, two-phase BLAKE3 file snapshots, context compaction, and strict loopback/LAN security boundaries.
+> Minar is a self-hosted AI coding assistant for one user. A Rust service powers a SolidJS Web UI, a terminal UI and a command-line client, with native model APIs and optional subscription or CLI channels.
 
-Minar 是一个面向本机单用户自用的 AI 编程助手。
+Minar 在本机运行；Web、TUI 和 CLI 共用会话、工作区工具与配置，也可在局域网为手机浏览器配对。
 
-> **命名说明**：项目对外名称为 **Minar**；仓库内部的 Rust crate 仍沿用 `harness-*` 命名，默认数据目录为 `~/.harness`（可通过 `HARNESS_HOME` 覆盖），编译产物二进制文件为 `harness.exe`（非 Windows 平台为 `harness`）。
+> **命名说明**：对外名称为 Minar，内部 Rust crate 沿用 harness 前缀。Windows 二进制为 harness.exe，其他平台为 harness。默认实例主目录是用户主目录下的 .harness，可通过 `HARNESS_HOME` 覆盖。
 
-## 主要功能一览
+## 主要功能
 
-- **多前端交互**：内置 Web UI（SolidJS + Vite，支持桌面与移动端配对访问）、终端全屏 TUI（`ratatui`）、交互式对话（`harness chat`）及单次非交互执行（`harness run`）。
-- **多后端通道与四档位模型池**：
-  - 原生 API 直连：Anthropic Messages、OpenAI Responses、Chat Completions（含 DeepSeek / 兼容接口）、Gemini Native。
-  - ChatGPT 订阅通道：OAuth 授权登录 + 系统密钥环（OS Keyring）存储，支持设备码与本地导入。
-  - Claude 桥接（`bridge/claude`）：基于 `@anthropic-ai/claude-agent-sdk`（主）与官方 `claude` CLI（备），支持会话续接、`resumeSessionAt` 闪回及尾部思考块剥离。
-  - AGY 桥接（`bridge/agy` 与可选 `sidecars/agy-gateway`）：支持官方 `agy` CLI 常驻交互 / 单次模式及本地 Gemini 原生网关 sidecar。
-  - 四档抽象模型池（`low` / `med` / `high` / `xhigh`），支持跨档越级（`once` / `turn` / `pinned`）、影子会诊注入、防滑坡自动提档与可选决策 API 自动调档。
-- **双模式工具面与安全执行**：
-  - 默认 `compact_2` 精简工具面（仅暴露 `run_code` 与 `effort`），也支持切换为 `classic_tools` 传统工具集。
-  - `run_code` 在独立 Node.js `vm` 沙箱中执行脚本，通过宿主 `ToolGateway` 访问工作区文件、命令执行、浏览器（CDP）、后台作业与子代理。
-  - 两阶段 BLAKE3 文件快照日志（`journal`）与三向文件回退（支持检测外部修改冲突）；批次级双层静默语法预检（`preflight`）。
-- **上下文管理与持久事件溯源**：
-  - 基于 SQLite（WAL 模式）的单写线程事件与投影存储，内容寻址 `blob` 存储大文件与工具输出。
-  - 支持工作区记忆账本（`<note>` 顺手记）、三级章节塔（`skeletal_tower`）、热文件工作集、抽骨换窗（`skeletal_handoff` / `claude_in_turn_handoff`）与微事务闪回折叠（`Rewind-Squash`）。
-- **缓存保活与 MCP 集成**：
-  - 按供应商/模型配置的空闲前缀缓存保活（`cache_keepalive`），含限流与连续失败熔断保护。
-  - 支持通用外部 stdio MCP 客户端宿主，以及向外部 CLI 桥接暴露受控工具的本地 Loopback MCP 网关。
+- **模型通道**：原生 API 支持 Anthropic Messages、OpenAI Responses、兼容 Chat Completions 和 Gemini Native。ChatGPT/Codex 订阅走 OAuth 直连，支持设备码登录、本地导入、多账号管理和手动切换；开启自动轮换后，额度耗尽时可换到未冷却的账号。
+- **ChatGPT Fast**：设置页区分个人、Team 和未知空间。Fast 三档为关（`off`）、仅 Team（`team_only`，默认）、所有账号（`all`）。Fast 表示请求优先服务档，不保证上游采用，也不承诺固定加速倍率。
+- **Claude 与 AGY**：Claude 可走默认 Agent SDK，也有功能较少的 Windows 交互 CLI 通道；AGY 支持官方 CLI 单次或常驻交互模式，也可使用本机 Gemini 网关 sidecar。
+- **路由与协作**：模型池有 `low`、`med`、`high`、`xhigh` 四档。可选决策 API 自动调档，或仅记录建议而不改手选。Ultra 提供团队协作与看板；会话可用 `enable_subagents` 关闭子代理与团队能力。
+- **工作区与长会话**：`run_code` 可组合宿主工具，支持后台作业与 MCP 扩展。文件修改留有快照供回退；账本、章节塔和换窗保留关键上下文，断线可重放持久事件。
 
-详见 [系统架构与功能说明（ARCHITECTURE.md）](./ARCHITECTURE.md)。
+详见 [系统架构](./ARCHITECTURE.md) 和 [Claude 桥接协议](./bridge/claude/PROTOCOL.md)。
 
 ## 环境要求
 
-- **操作系统**：主要面向 Windows 桌面环境设计（包含 Windows Job Object 进程树管理、无控制台窗口拉起及 ConPTY 支持）；其他平台在代码层面保留了条件编译分支，但部分功能未在非 Windows 环境验证。
-- **Rust 工具链**：支持 Rust 2021 Edition 的 `rustc` 与 `cargo`。
-- **Node.js**：用于构建 Web UI（`web/`）、运行 `run_code` 沙箱（`runners/run-code/`）、`bridge/claude`、`bridge/mcp` 及 `sidecars/agy-gateway`。
-- **可选外部依赖**：
-  - Python 3（仅当使用 `bridge/agy/agy-pty.py` ConPTY 封装时）。
-  - 官方 `claude` CLI / `agy` CLI（若启用对应桥接通道）。
-  - 本机 Chromium / Edge 等支持 CDP 的浏览器（若启用 `browser` 工具）。
+- Rust（工作区使用 Rust 2021）、Node.js 与 npm。Windows 部署的忙碌探测需要 Node.js 24+ 内置 SQLite。
+- Linux 提供无头运行和 Unix 进程组管理；Windows PowerShell 部署、Job Object 与 ConPTY 不属于通用 Linux 路径。
+- 按所用通道安装官方 Claude 或 AGY CLI；仅在使用 Windows AGY ConPTY 封装时需要 Python 3。浏览器工具另需支持 CDP 的 Chromium 或 Edge。
 
 ## 安装与构建
 
@@ -60,7 +44,7 @@ Minar 是一个面向本机单用户自用的 AI 编程助手。
 
 3. **构建 Rust 二进制（`harness` / `harness.exe`）**
 
-   > **注意**：仓库根目录的 `.cargo/config.toml` 默认设置了 `target-dir = "D:/harness-target"`、`jobs = 6`、`incremental = false` 以控制磁盘占用。若你的环境没有 `D:` 盘或希望使用默认 `target/` 目录，请在构建前修改或移除 `.cargo/config.toml` 中的 `target-dir` 配置，或通过 `CARGO_TARGET_DIR` 环境变量覆盖。
+   > `.cargo/config.toml` 默认将 Rust 产物放在 D 盘。Linux 或没有 D 盘的环境可在构建前设置 `CARGO_TARGET_DIR`，例如 `export CARGO_TARGET_DIR="$PWD/target"`。
 
    ```bash
    cargo build --release -p harness-cli
@@ -105,16 +89,21 @@ cd web
 npm run dev
 ```
 
-要在手机或正式页面试用**已提交**的前端改动，先完整部署一次支持 WebOnly 的版本到受管实例。之后在仓库根目录运行：
+### Windows 部署
+
+`scripts/deploy.ps1` 按提交准备发行版；`-DryRun` 预览计划，`-StageOnly` 只准备发布。普通冷部署会重启服务；`scripts/deploy-busy.mjs` 在同一只读 SQLite 快照里检查父/子回合、运行中的后台作业和待处理的已接纳输入，等待超时则推迟部署。`-Force` 可绕过冷部署的空闲检查。
+
+完整部署带 `-Managed` 可启用 keeper 受管布局。已有受管实例可用 `-Hot` 热切后端，能否切换取决于当下工作能否交接。只换网页时，先完整部署支持该功能的版本，再用 `-WebOnly`；它只构建并替换当前服务提供的网页，不重启后端。下次完整部署或回滚使用目标发行版自带的网页。
 
 ```powershell
+.\scripts\deploy.ps1 <提交> -DryRun
+.\scripts\deploy.ps1 <提交> -Managed
+.\scripts\deploy.ps1 <提交> -Hot
 .\scripts\deploy.ps1 <前端提交> -WebOnly
 Invoke-RestMethod http://127.0.0.1:8787/healthz | Select-Object backend_commit,frontend_commit
 ```
 
-自定义实例传入正常部署时用的 `-Port`、`-HarnessHome`、`-ReleaseRoot`。这只构建 Web UI，不编译 Rust，不重启，也不写完整部署的状态或历史。手机和正式页面可以手动刷新；支持 WebOnly 的页面回到前台时也会检查版本，忙碌时仍只显示提示。用于 WebOnly 的前端提交最好包含此版本检查逻辑；更早的前端仍可打开，但它只认识后端提交，可能持续显示不匹配。
-
-网页覆盖只属于当前 brain；下次完整部署或回滚直接用目标 release 自带的网页。旧 brain 在 `<HarnessHome>/web-only/<Port>/` 下的缓存目录不参与回滚，确认该 brain 已退出后可删除。
+自定义实例应一致传入 `-Port`、`-HarnessHome` 和 `-ReleaseRoot`。数据库与内容默认放在实例主目录的 data 子目录。当前 Windows 生产实例的 data 是目录联接，目标为 `D:/harness-data/data`；这不是新安装的默认路径。
 
 ### 2. CLI 与 TUI 客户端
 
@@ -143,6 +132,17 @@ harness chatgpt login
 harness chatgpt status
 ```
 
+## 仓库目录
+
+| 路径 | 内容 |
+| --- | --- |
+| `crates/` | Rust 服务、终端客户端、运行时、存储、工具和模型适配器 |
+| `web/src/` | SolidJS Web UI |
+| `bridge/claude/`、`bridge/agy/`、`bridge/mcp/` | CLI/SDK 桥接和本机 MCP 代理 |
+| `runners/run-code/` | Node.js 工具脚本执行器 |
+| `sidecars/agy-gateway/` | 可选 AGY/Gemini 本机网关 |
+| `scripts/` | 部署、冒烟与维护脚本 |
+
 ## 测试命令
 
 - **Rust 工作区测试**：
@@ -151,7 +151,7 @@ harness chatgpt status
   cargo test --workspace
   ```
 
-  （注：部分 `*_live` 测试如 `crates/cli/tests/agy_live.rs`、`claude_live.rs` 等依赖本机真实外部 CLI 或凭证。）
+  部分 live 测试需要本机真实 CLI 或凭证，例如 `crates/cli/tests/agy_live.rs`、`crates/cli/tests/claude_live.rs`。
 
 - **Web 前端单元测试**：
 
@@ -162,7 +162,7 @@ harness chatgpt status
 - **Node.js 桥接 / 沙箱 / Sidecar 测试**：
 
   ```bash
-  cd bridge/claude && npm test
+   (cd bridge/claude && npm test)
   node --test runners/run-code/test/*.test.mjs
   node --test bridge/mcp/*.test.mjs bridge/mcp/test/*.test.mjs
   node --test sidecars/agy-gateway/protocol.test.mjs
@@ -182,7 +182,7 @@ Minar 面向单用户本机运行，服务端在网络入口与鉴权层做了�
    - 若通过内网穿透或反向隧道暴露访问，**隧道只能转发到需要配对的 LAN 入口，严禁直接转发到 `127.0.0.1` 回环入口**，否则远端请求将被误判为本机可信流量而绕过配对隔离。
 4. **HTTP 边界防护**：
    - 强制校验精确 `Host` 与 `Origin` 白名单；
-   - 拒绝携带 URL 查询参数（Query String）的请求；
+   - 本机登录和配对由独立路由处理，远端不能通过请求头获得回环权限；
    - 设置严格的 `Content-Security-Policy`、`X-Content-Type-Options: nosniff` 与 `Cache-Control: no-store`（带哈希的静态资源除外）。
 
 ## 许可证
