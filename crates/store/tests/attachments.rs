@@ -1,6 +1,6 @@
 use harness_store::{
     attachments::{claim_in_tx, validate_upload, UNCLAIMED_TTL_MS},
-    delete_session_in_tx, remove_blob_files, Store, StoreConfig,
+    delete_session_in_tx, Store, StoreConfig, INLINE_BLOB_THRESHOLD,
 };
 use harness_types::WorkspaceId;
 fn fixture() -> (tempfile::TempDir, Store) {
@@ -84,18 +84,67 @@ fn expiry_and_session_delete_protect_shared_blob_references() {
     let result = store
         .write_with(move |tx, _| delete_session_in_tx(tx, &root, "b", None))
         .unwrap();
-    remove_blob_files(&result.blob_files_to_delete);
+    store.cleanup_deleted_session_files(result.files_to_delete);
     assert!(store.get_blob(&a.blob.blake3).unwrap().is_none());
     assert!(!b.path(&store).exists());
 }
 #[test]
+fn session_cleanup_keeps_blob_reuploaded_after_delete_commit() {
+    let (dir, store) = fixture();
+    let bytes = vec![b'x'; INLINE_BLOB_THRESHOLD + 1];
+    let original = store
+        .put_attachment("a", "att_a", "x.bin", "application/octet-stream", &bytes, 1000)
+        .unwrap();
+    let hash = original.blob.blake3;
+    let path = dir.path().join("blobs").join(&hash);
+    let result = store
+        .write_with(|tx, root| delete_session_in_tx(tx, root, "a", None))
+        .unwrap();
+    assert_eq!(result.deleted_blobs, 1);
+    assert!(store.get_blob_meta(&hash).unwrap().is_none());
+    assert!(path.is_file());
+
+    // Force the upload to commit between the deletion commit and the cleanup.
+    let uploaded = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                store.put_attachment("b", "att_b", "x.bin", "application/octet-stream", &bytes, 1001)
+                    .unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    assert_eq!(uploaded.blob.blake3, hash);
+
+    store.cleanup_deleted_session_files(result.files_to_delete);
+    assert!(path.is_file());
+    let attachment = store.attachment("b", "att_b").unwrap().unwrap();
+    assert_eq!(attachment.blob.blake3, hash);
+    assert_eq!(store.get_blob(&attachment.blob.blake3).unwrap().unwrap(), bytes);
+}
+
+#[test]
 fn unclaimed_unique_blob_is_collected() {
-    let (_dir, s) = fixture();
-    let a = s
+    let (_dir, store) = fixture();
+    let a = store
         .put_attachment("a", "att_a", "a.txt", "text/plain", b"unique", 0)
         .unwrap();
-    s.expire_attachments(UNCLAIMED_TTL_MS).unwrap();
-    assert!(s.get_blob(&a.blob.blake3).unwrap().is_none());
+    store.expire_attachments(UNCLAIMED_TTL_MS).unwrap();
+    assert!(store.get_blob(&a.blob.blake3).unwrap().is_none());
+}
+
+#[test]
+fn unclaimed_unique_external_blob_is_collected() {
+    let (dir, store) = fixture();
+    let bytes = vec![b'x'; INLINE_BLOB_THRESHOLD + 1];
+    let a = store
+        .put_attachment("a", "att_a", "x.bin", "application/octet-stream", &bytes, 0)
+        .unwrap();
+    let path = dir.path().join("blobs").join(&a.blob.blake3);
+    assert!(path.is_file());
+    store.expire_attachments(UNCLAIMED_TTL_MS).unwrap();
+    assert!(store.get_blob(&a.blob.blake3).unwrap().is_none());
+    assert!(!path.exists());
 }
 #[test]
 fn invalid_mime_sizes_and_paths_fail_closed() {

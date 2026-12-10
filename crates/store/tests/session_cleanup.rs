@@ -1,5 +1,5 @@
 use harness_store::{
-    delete_session_in_tx, remove_blob_files, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD,
+    delete_session_in_tx, Store, StoreConfig, StoreError, INLINE_BLOB_THRESHOLD,
 };
 use harness_types::{DeviceScope, WorkspaceId};
 use tempfile::TempDir;
@@ -241,7 +241,7 @@ fn hard_delete_cleans_all_session_tables_and_unreferenced_blobs_preserving_share
         .unwrap();
     assert_eq!(res.prior_seq, 3);
     assert_eq!(res.deleted_blobs, 3); // exclusive_inline + exclusive_file + evidence_only
-    remove_blob_files(&res.blob_files_to_delete);
+    store.cleanup_deleted_session_files(res.files_to_delete);
     assert!(!evidence_only_path.exists(), "blob referenced only by the deleted session's evidence handle must be deleted");
 
     assert!(!excl_path.exists(), "exclusive external blob file must be deleted");

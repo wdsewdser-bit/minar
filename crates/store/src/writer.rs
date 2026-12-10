@@ -1068,6 +1068,38 @@ impl Store {
         })
     }
 
+    /// Write durable snapshots and the records that reference them in one transaction.
+    pub fn write_with_snapshot_blobs<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>, &mut dyn FnMut(&[u8]) -> Result<BlobRef, StoreError>)
+            -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.write_with_config(move |tx, cfg, created| {
+            let now = now_unix_ms();
+            f(tx, &mut |bytes| {
+                let snapshot = BlobRef::from_bytes(bytes, "application/octet-stream");
+                // Reuse valid snapshots even when the store is below its new-write disk reserve.
+                if let Ok(Some(stored)) = get_blob_with_conn(tx, &cfg.root_dir, &snapshot.blake3) {
+                    if stored == bytes {
+                        return Ok(snapshot);
+                    }
+                    if bytes.len() <= crate::INLINE_BLOB_THRESHOLD {
+                        // The normal writer trusts existing inline blobs; repair a damaged one.
+                        tx.execute(
+                            "UPDATE blob SET storage='inline', inline_data=?1, relpath=NULL
+                             WHERE hash=?2 AND storage='inline'",
+                            (bytes, &snapshot.blake3),
+                        )?;
+                    }
+                }
+                put_blob_in_tx_with_budget(
+                    tx, &cfg.root_dir, bytes, &snapshot.media_type, now, cfg.disk_budget(), created,
+                )
+            })
+        })
+    }
+
     pub fn put_blob(
         &self,
         bytes: &[u8],
