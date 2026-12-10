@@ -1,11 +1,11 @@
 //! HTTP-only attachment transport and session-owned reference validation.
-use crate::{auth, Error, Result, Server};
+use crate::{auth, Error, Ingress, Result, Server};
 use axum::{
     body::Bytes,
     extract::{Path, State},
     http::{header, HeaderMap},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use harness_store::{
     attachments::{Attachment, MAX_FILE_BYTES, UNCLAIMED_TTL_MS},
@@ -14,15 +14,15 @@ use harness_store::{
 use harness_types::{events::Block, DeviceScope};
 use serde_json::{json, Value};
 
-fn authenticate(server: &Server, headers: &HeaderMap, write: bool) -> Result<()> {
+fn authenticate(server: &Server, headers: &HeaderMap, ingress: Ingress, write: bool) -> Result<()> {
     let origin = server.allowlist.check(headers)?;
     let device = if !write && origin.is_none() && headers.get(header::AUTHORIZATION).is_none() {
         server.allowlist.check_session_get(headers)?;
-        server.auth.cookie_session(headers, auth::now_ms())?
+        server.auth.cookie_session(headers, ingress, auth::now_ms())?
     } else {
         server
             .auth
-            .authenticate(headers, origin.as_deref(), auth::now_ms())?
+            .authenticate(headers, origin.as_deref(), ingress, auth::now_ms())?
     };
     device.require(if write {
         DeviceScope::Send
@@ -39,11 +39,12 @@ fn authenticate(server: &Server, headers: &HeaderMap, write: bool) -> Result<()>
 }
 pub async fn upload(
     State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
     Path((session, name)): Path<(String, String)>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>> {
-    authenticate(&server, &headers, true)?;
+    authenticate(&server, &headers, ingress, true)?;
     if body.len() > MAX_FILE_BYTES {
         return Err(Error::invalid());
     }
@@ -63,10 +64,11 @@ pub async fn upload(
 }
 pub async fn download(
     State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
     Path((session, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    authenticate(&server, &headers, false)?;
+    authenticate(&server, &headers, ingress, false)?;
     let a = server
         .store
         .attachment(&session, &id)?

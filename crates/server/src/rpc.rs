@@ -2,7 +2,7 @@
 use crate::{
     auth::{self, Device},
     replay::{Subscribe, Subscription},
-    Error, Result, Server,
+    Error, Ingress, Result, Server,
 };
 use axum::{
     extract::{
@@ -11,7 +11,7 @@ use axum::{
     },
     http::HeaderMap,
     response::Response,
-    Json,
+    Extension, Json,
 };
 use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
 use harness_types::{events::LIVE_BLOCK_DELTA_V1, InitializeParams};
@@ -75,13 +75,17 @@ impl RpcService {
 }
 pub async fn upgrade(
     State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response> {
     let origin = server.allowlist.check(&headers)?;
     let auth = server.auth.clone();
     let auth_headers = headers.clone();
-    let device = crate::blocking(move || auth.authenticate(&auth_headers, origin.as_deref(), auth::now_ms())).await?;
+    let device = crate::blocking(move || {
+        auth.authenticate(&auth_headers, origin.as_deref(), ingress, auth::now_ms())
+    })
+    .await?;
     let protocols = auth::single(&headers, "sec-websocket-protocol")?.ok_or_else(Error::invalid)?;
     if !protocols.split(',').any(|s| s.trim() == RPC_SUBPROTOCOL) {
         return Err(Error::invalid());
@@ -96,6 +100,7 @@ pub async fn upgrade(
 /// Keep this endpoint cookie-only and subject to the same Send scope and dedupe.
 pub(crate) async fn interrupt_http(
     State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
     headers: HeaderMap,
     Json(params): Json<Value>,
 ) -> Result<Json<Value>> {
@@ -105,7 +110,7 @@ pub(crate) async fn interrupt_http(
     }
     let auth = server.auth.clone();
     let device = crate::blocking(move || {
-        let device = auth.cookie_session(&headers, auth::now_ms())?;
+        let device = auth.cookie_session(&headers, ingress, auth::now_ms())?;
         if auth::single(&headers, "x-harness-csrf")? != Some(auth.csrf(&device).as_str()) {
             return Err(Error::forbidden());
         }

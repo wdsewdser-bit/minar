@@ -8,7 +8,7 @@ use harness_server::{
     auth::{self, Allowlist, Device, COOKIE_NAME, TOKEN_DOMAIN},
     replay::{Cursor, LiveBlock, Subscribe},
     rpc::{CLOSE_PROTOCOL, CLOSE_UNAUTHENTICATED},
-    Server,
+    Ingress, Server,
 };
 use harness_store::{Store, StoreConfig};
 use harness_types::DeviceScope;
@@ -231,7 +231,7 @@ fn duplicate_security_headers_fail_closed() {
         let val = h.get(key).unwrap().clone();
         h.append(key, val);
         if key == "authorization" {
-            assert!(f.server.auth.authenticate(&h, None, 1000).is_err());
+            assert!(f.server.auth.authenticate(&h, None, Ingress { lan: false }, 1000).is_err());
         } else {
             assert!(f.server.allowlist.check(&h).is_err());
         }
@@ -246,7 +246,7 @@ fn duplicate_security_headers_fail_closed() {
     assert!(f
         .server
         .auth
-        .authenticate(&h, Some("http://127.0.0.1:8787"), 1000)
+        .authenticate(&h, Some("http://127.0.0.1:8787"), Ingress { lan: false }, 1000)
         .is_err());
 }
 #[test]
@@ -280,17 +280,17 @@ fn loopback_tunnel_and_forwarded_headers_never_replace_credentials() {
         h.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
         h.insert("x-forwarded-proto", "https".parse().unwrap());
         assert!(f.server.allowlist.check(&h).is_ok());
-        assert_eq!(err_code(f.server.auth.authenticate(&h, None, 1000)), -32001);
+        assert_eq!(err_code(f.server.auth.authenticate(&h, None, Ingress { lan: false }, 1000)), -32001);
     }
     assert!(f
         .server
         .auth
-        .authenticate(&f.headers(None, true), None, 1000)
+        .authenticate(&f.headers(None, true), None, Ingress { lan: false }, 1000)
         .is_ok());
     for token in ["", "abc", &"0".repeat(64), &"A".repeat(64)] {
         let mut h = f.headers(None, false);
         h.insert("authorization", format!("Bearer {token}").parse().unwrap());
-        assert_eq!(err_code(f.server.auth.authenticate(&h, None, 1000)), -32001);
+        assert_eq!(err_code(f.server.auth.authenticate(&h, None, Ingress { lan: false }, 1000)), -32001);
     }
 }
 #[test]
@@ -300,20 +300,20 @@ fn browser_never_accepts_bearer_and_native_never_accepts_cookie() {
     assert!(f
         .server
         .auth
-        .authenticate(&f.headers(Some(origin), true), Some(origin), 1000)
+        .authenticate(&f.headers(Some(origin), true), Some(origin), Ingress { lan: false }, 1000)
         .is_err());
     let mut h = f.headers(Some(origin), false);
     h.insert(
         "cookie",
         format!("{COOKIE_NAME}={}", f.token).parse().unwrap(),
     );
-    assert!(f.server.auth.authenticate(&h, Some(origin), 1000).is_ok());
-    assert!(f.server.auth.authenticate(&h, None, 1000).is_err());
+    assert!(f.server.auth.authenticate(&h, Some(origin), Ingress { lan: false }, 1000).is_ok());
+    assert!(f.server.auth.authenticate(&h, None, Ingress { lan: false }, 1000).is_err());
     h.insert(
         "authorization",
         format!("Bearer {}", f.token).parse().unwrap(),
     );
-    assert!(f.server.auth.authenticate(&h, Some(origin), 1000).is_err());
+    assert!(f.server.auth.authenticate(&h, Some(origin), Ingress { lan: false }, 1000).is_err());
 }
 #[test]
 fn pairing_one_shot_and_exact_expiration_boundary() {
@@ -3717,7 +3717,7 @@ async fn originless_session_get_requires_browser_same_origin_evidence_and_cookie
     headers.insert("cookie", cookie.parse().unwrap());
     headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
     assert_eq!(
-        err_code(f.server.auth.authenticate(&headers, None, auth::now_ms())),
+        err_code(f.server.auth.authenticate(&headers, None, Ingress { lan: false }, auth::now_ms())),
         -32001
     );
     let req = Request::builder()
