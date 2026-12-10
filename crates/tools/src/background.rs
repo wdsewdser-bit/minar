@@ -1,4 +1,4 @@
-//! Detached Windows groups are recovered by an opaque kernel Job identity, not by PID.
+//! Persistent ownership of detached shell groups.
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -20,10 +20,25 @@ pub struct BackgroundOwner {
     pub breakaway: bool,
 }
 
-#[cfg(not(windows))]
+#[cfg(any(windows, target_os = "linux"))]
+const MAX_GROUPS: usize = 64;
+#[cfg(any(windows, target_os = "linux"))]
+const TTL_MS: i64 = 60 * 60 * 1000;
+#[cfg(any(windows, target_os = "linux"))]
+const CLOSE_TTL_MS: i64 = 5 * 60 * 1000;
+
+#[cfg(target_os = "linux")]
+#[path = "unix_background.rs"]
+mod unix;
+#[cfg(target_os = "linux")]
+pub use unix::reap_background;
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{group_members, read_stat};
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn reap_background(_root: &std::path::Path) -> std::io::Result<()> { Ok(()) }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl BackgroundOwner {
     pub fn close(&self) -> std::io::Result<()> { Ok(()) }
 }
@@ -35,9 +50,6 @@ mod windows {
     use harness_types::events::DaemonState;
     use std::{fs::{self, File, OpenOptions}, io::{self, Write}, path::Path, time::Duration};
 
-    const MAX_GROUPS: usize = 64;
-    const TTL_MS: i64 = 60 * 60 * 1000;
-    const CLOSE_TTL_MS: i64 = 5 * 60 * 1000;
     const JOB_PREFIX: &str = "Local\\Minar.Background.";
 
     #[derive(Clone, Serialize, Deserialize)]

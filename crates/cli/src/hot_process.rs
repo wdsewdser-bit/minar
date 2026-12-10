@@ -92,15 +92,15 @@ fn drain(mut pipe: impl Read + Send + 'static, reliable: bool) -> Tail {
     tail
 }
 
-#[cfg(windows)]
-fn drain_background(mut pipe: impl Read + std::os::windows::io::AsRawHandle + Send + 'static) -> Tail {
+#[cfg(any(windows, target_os = "linux"))]
+fn drain_background(mut read: impl FnMut(&mut [u8]) -> io::Result<Option<usize>> + Send + 'static) -> Tail {
     let tail: Tail = Default::default();
     let writer = tail.clone();
     std::thread::spawn(move || {
         let mut buf = [0; 8192];
         loop {
             if writer.0.lock().unwrap().abandoned { break; }
-            match harness_tools::windows_process::read_available(&mut pipe, &mut buf) {
+            match read(&mut buf) {
                 Ok(Some(0)) | Err(_) => break,
                 Ok(Some(n)) => writer.0.lock().unwrap().append(&buf[..n]),
                 Ok(None) => std::thread::sleep(Duration::from_millis(5)),
@@ -115,6 +115,8 @@ struct Tree {
     child: Child,
     #[cfg(windows)]
     job: harness_tools::JobObject,
+    #[cfg(target_os = "linux")]
+    background_job: Option<harness_tools::JobObject>,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
     reliable_stdout: bool,
     stdout: Option<Tail>,
@@ -122,7 +124,7 @@ struct Tree {
     endpoint: Option<String>,
     stopped: bool,
     timed_out: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     background: Option<ShellBackground>,
     #[cfg(windows)]
     browser: bool,
@@ -133,36 +135,50 @@ impl Tree {
         cmd: &mut Command,
         #[cfg_attr(not(windows), allow(unused_variables))] browser: bool,
         reliable_stdout: bool,
-        #[cfg_attr(not(windows), allow(unused_variables))] background: Option<ShellBackground>,
+        #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_variables))] background: Option<ShellBackground>,
     ) -> io::Result<Self> {
         #[cfg(windows)]
         let job = if background.is_some() { harness_tools::JobObject::retention_candidate()? } else { harness_tools::JobObject::new()? };
         #[cfg(windows)]
         let mut child = harness_tools::spawn_in_job(cmd, &job)?;
+        #[cfg(target_os = "linux")]
+        let background_job = background.as_ref().map(|_| harness_tools::JobObject::retention_candidate()).transpose()?;
         #[cfg(not(windows))]
-        let mut child = {
+        let mut child = (|| {
+            #[cfg(target_os = "linux")]
+            if let Some(job) = &background_job {
+                return harness_tools::spawn_in_job(cmd, job);
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
                 cmd.process_group(0);
             }
-            cmd.spawn()?
-        };
+            cmd.spawn()
+        })()?;
         let stdin = child.stdin.take().map(|pipe| Arc::new(Mutex::new(pipe)));
-        let stdout = child.stdout.take().map(|p| {
-            #[cfg(windows)]
-            if background.is_some() { return drain_background(p); }
+        #[allow(unused_mut)]
+        let stdout = child.stdout.take().map(|mut p| {
+            #[cfg(any(windows, target_os = "linux"))]
+            if background.is_some() {
+                return drain_background(move |buf| harness_tools::windows_process::read_available(&mut p, buf));
+            }
             drain(p, reliable_stdout)
         });
-        let stderr = child.stderr.take().map(|p| {
-            #[cfg(windows)]
-            if background.is_some() { return drain_background(p); }
+        #[allow(unused_mut)]
+        let stderr = child.stderr.take().map(|mut p| {
+            #[cfg(any(windows, target_os = "linux"))]
+            if background.is_some() {
+                return drain_background(move |buf| harness_tools::windows_process::read_available(&mut p, buf));
+            }
             drain(p, false)
         });
         Ok(Self {
             child,
             #[cfg(windows)]
             job,
+            #[cfg(target_os = "linux")]
+            background_job,
             stdin,
             reliable_stdout,
             stdout,
@@ -170,7 +186,7 @@ impl Tree {
             endpoint: None,
             stopped: false,
             timed_out: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             background,
             #[cfg(windows)]
             browser,
@@ -202,17 +218,22 @@ impl Tree {
     }
 
     fn keeps_background(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         { self.background.is_some() }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         { false }
     }
 
     fn retain_background(&self) -> io::Result<()> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(background) = self.background.as_ref().filter(|_| !self.stopped && !self.timed_out) {
             let owner = harness_tools::BackgroundOwner { root: background.root.clone(), session: background.session.clone(), policy: Default::default(), breakaway: false };
+            #[cfg(windows)]
             owner.retain_child(&self.job, &self.child)?;
+            #[cfg(target_os = "linux")]
+            if let Some(job) = &self.background_job {
+                owner.retain_child(job, &self.child)?;
+            }
         }
         Ok(())
     }
@@ -233,10 +254,16 @@ impl Tree {
                 ));
             }
         }
+        #[cfg(target_os = "linux")]
+        let job = self.background_job.as_ref();
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let job: Option<&harness_tools::JobObject> = None;
         #[cfg(unix)]
-        unsafe {
+        if let Some(job) = job {
+            job.terminate(1)?;
+        } else {
             // Spawned above in its own group; shutdown stops descendants holding the pipes.
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+            unsafe { libc::kill(-(self.child.id() as i32), libc::SIGKILL); }
         }
         let _ = self.child.kill();
         self.child.wait()?;
@@ -585,17 +612,20 @@ impl KeeperProcesses for ProcessClient {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn keeper_releases_completed_shell_but_not_its_registered_group() {
         let broker = ProcessBroker::default();
         let dir = tempfile::tempdir().unwrap();
         let owner = harness_tools::BackgroundOwner { root: dir.path().into(), session: "keeper-shell".into(), policy: harness_tools::BackgroundOnSessionEnd::Stop, breakaway: false };
         let id = "release-shell";
+        #[cfg(windows)]
+        let (program, args, windows_raw_arg) = ("cmd.exe", vec![], Some("/d /c start /b ping.exe -n 60 127.0.0.1".into()));
+        #[cfg(target_os = "linux")]
+        let (program, args, windows_raw_arg) = ("sh", vec!["-c".into(), "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > background.pid".into()], None);
         broker.spawn(SpawnProcess {
-            id: id.into(), program: "cmd.exe".into(), args: vec![],
-            windows_raw_arg: Some("/d /c start /b ping.exe -n 60 127.0.0.1".into()),
-            cwd: None, env: vec![],
+            id: id.into(), program: program.into(), args, windows_raw_arg,
+            cwd: Some(dir.path().into()), env: vec![],
             output: ProcessOutput::Job { timeout_ms: 5000, background: Some(ShellBackground { root: owner.root.clone(), session: owner.session.clone() }) },
         }).unwrap();
         let until = Instant::now() + Duration::from_secs(3);
@@ -607,11 +637,21 @@ mod tests {
         broker.forget(id).unwrap();
         let stopped = {
             let tree = process.lock().unwrap();
-            let running = tree.job.active_process_count().unwrap();
+            #[cfg(windows)]
+            let running = tree.job.active_process_count().unwrap() > 0;
+            #[cfg(target_os = "linux")]
+            let running = {
+                let pid = std::fs::read_to_string(dir.path().join("background.pid")).unwrap().trim().parse().unwrap();
+                harness_tools::is_process_alive(pid)
+            };
             let closed = owner.close();
-            (running, closed, tree.job.wait_until_empty(Duration::from_secs(3)))
+            #[cfg(windows)]
+            let job = &tree.job;
+            #[cfg(target_os = "linux")]
+            let job = tree.background_job.as_ref().unwrap();
+            (running, closed, job.wait_until_empty(Duration::from_secs(3)))
         };
-        assert!(stopped.0 > 0, "normal completion killed the group");
+        assert!(stopped.0, "normal completion killed the group");
         stopped.1.unwrap();
         assert!(stopped.2, "session close did not kill the registered group");
     }

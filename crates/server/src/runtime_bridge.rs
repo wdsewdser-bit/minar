@@ -111,7 +111,7 @@ mod run_code_host;
 mod team_receipts;
 use run_code_host::format_run_code_failure_json;
 mod session_actor;
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod background_tests;
 mod sessions;
 use sessions::derive_session_title;

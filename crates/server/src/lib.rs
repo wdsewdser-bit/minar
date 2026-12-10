@@ -328,7 +328,7 @@ impl Server {
         }
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mut tasks = Vec::new();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let root = self.store.root_dir().to_owned();
             // Cleanup is scoped to this data directory and never runs before hot GO.

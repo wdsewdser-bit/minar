@@ -1356,6 +1356,12 @@ mod unix_impl {
     struct GroupState {
         pgid: Option<c_int>,
         terminated: bool,
+        #[cfg(target_os = "linux")]
+        capture_identity: bool,
+        #[cfg(target_os = "linux")]
+        leader_start: Option<u64>,
+        #[cfg(target_os = "linux")]
+        retained: bool,
     }
 
     pub struct JobObject(Mutex<GroupState>);
@@ -1363,6 +1369,24 @@ mod unix_impl {
     impl JobObject {
         pub fn new() -> io::Result<Self> {
             Ok(Self(Mutex::new(GroupState::default())))
+        }
+
+        #[cfg(target_os = "linux")]
+        pub fn retention_candidate() -> io::Result<Self> {
+            Ok(Self(Mutex::new(GroupState { capture_identity: true, ..GroupState::default() })))
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn retain_background(&self, owner: &crate::BackgroundOwner, pid: u32) -> io::Result<()> {
+            let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if group.terminated || group.retained {
+                return Ok(());
+            }
+            let start = group.leader_start.filter(|_| group.pgid == i32::try_from(pid).ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing background group identity"))?;
+            owner.retain_group(pid, start)?;
+            group.retained = true;
+            Ok(())
         }
 
         pub fn terminate(&self, _exit_code: u32) -> io::Result<()> {
@@ -1386,8 +1410,19 @@ mod unix_impl {
 
     impl Drop for JobObject {
         fn drop(&mut self) {
+            #[cfg(target_os = "linux")]
+            if self.0.get_mut().unwrap_or_else(|e| e.into_inner()).retained {
+                return;
+            }
             let _ = self.terminate(1);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn kill_background_group(pgid: u32) -> io::Result<()> {
+        let pgid = i32::try_from(pgid).ok().filter(|&id| id > 1)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid background group ID"))?;
+        signal_group(pgid, SIGKILL)
     }
 
     fn signal_group(pgid: c_int, signal: c_int) -> io::Result<()> {
@@ -1406,14 +1441,38 @@ mod unix_impl {
     }
 
     #[cfg(target_os = "linux")]
-    fn proc_stat(path: &std::path::Path) -> Option<(bool, c_int)> {
-        // comm can contain spaces, parentheses and non-UTF-8 bytes. Parse only after its closing ')'.
-        let bytes = std::fs::read(path).ok()?;
-        let tail = std::str::from_utf8(&bytes[bytes.iter().rposition(|&b| b == b')')? + 1..]).ok()?;
-        let mut fields = tail.split_whitespace();
-        let live = !matches!(fields.next()?, "Z" | "X");
-        let pgid = fields.nth(1)?.parse().ok()?;
-        Some((live, pgid))
+    pub fn read_available(pipe: &mut (impl Read + std::os::fd::AsRawFd), buf: &mut [u8]) -> io::Result<Option<usize>> {
+        use std::os::raw::{c_short, c_ulong};
+        #[repr(C)]
+        struct PollFd { fd: c_int, events: c_short, revents: c_short }
+        extern "C" { fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int; }
+        let mut fd = PollFd { fd: pipe.as_raw_fd(), events: 1, revents: 0 }; // POLLIN
+        // SAFETY: fd is a valid pollfd for the duration of this call. With a single reader,
+        // readiness (including HUP) cannot be consumed by another read on this pipe.
+        match unsafe { poll(&mut fd, 1, 0) } {
+            0 => Ok(None),
+            -1 => match io::Error::last_os_error() {
+                err if err.kind() == io::ErrorKind::Interrupted => Ok(None),
+                err => Err(err),
+            },
+            _ => pipe.read(buf).map(Some),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    struct CancellablePipe<'a, R>(R, &'a AtomicBool);
+
+    #[cfg(target_os = "linux")]
+    impl<R: Read + std::os::fd::AsRawFd> Read for CancellablePipe<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while !self.1.load(Ordering::Acquire) {
+                if let Some(n) = read_available(&mut self.0, buf)? {
+                    return Ok(n);
+                }
+                std::thread::sleep(WAIT_POLL);
+            }
+            Ok(0)
+        }
     }
 
     fn wait_group_empty(pgid: c_int, deadline: Instant) -> bool {
@@ -1424,12 +1483,8 @@ mod unix_impl {
                 return true;
             }
             #[cfg(target_os = "linux")]
-            if let Ok(procs) = std::fs::read_dir("/proc") {
-                if !procs.flatten().filter(|p| p.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit))
-                    .any(|p| proc_stat(&p.path().join("stat")) == Some((true, pgid)))
-                {
-                    return true;
-                }
+            if crate::background::group_members(pgid as u32, false).is_ok_and(|members| members.is_empty()) {
+                return true;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1515,6 +1570,11 @@ mod unix_impl {
         }
         let child = cmd.spawn()?;
         group.pgid = Some(child.id() as c_int);
+        #[cfg(target_os = "linux")]
+        if group.capture_identity {
+            // Read while Child still owns the unreaped leader PID (even if it has exited).
+            group.leader_start = crate::background::read_stat(child.id()).ok().map(|stat| stat.start);
+        }
         Ok(child)
     }
 
@@ -1534,8 +1594,7 @@ mod unix_impl {
 
     pub fn is_process_alive(pid: u32) -> bool {
         #[cfg(target_os = "linux")]
-        return proc_stat(&std::path::Path::new("/proc").join(pid.to_string()).join("stat"))
-            .is_some_and(|(live, _)| live);
+        return crate::background::read_stat(pid).is_ok_and(|stat| stat.live);
         #[cfg(all(unix, not(target_os = "linux")))]
         {
             extern "C" { fn kill(pid: c_int, sig: c_int) -> c_int; }
@@ -1594,7 +1653,11 @@ mod unix_impl {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let job = Arc::new(JobObject::new()?);
+        #[cfg(target_os = "linux")]
+        let job = if config.background.is_some() { JobObject::retention_candidate()? } else { JobObject::new()? };
+        #[cfg(not(target_os = "linux"))]
+        let job = JobObject::new()?;
+        let job = Arc::new(job);
         let mut child = spawn_in_job(&mut cmd, &job)?;
         let root_pid = child.id();
         if let Some(cb) = on_pid {
@@ -1616,16 +1679,32 @@ mod unix_impl {
             let c = Arc::clone(&cancelled);
             let s = Arc::clone(&slot_out);
             let progress = cancel.job_output.clone();
-            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress))
+            let background = cfg!(target_os = "linux") && config.background.is_some();
+            std::thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                if background {
+                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress);
+                }
+                let _ = background;
+                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress)
+            })
         });
         let stderr_handle = child.stderr.take().map(|pipe| {
             let c = Arc::clone(&cancelled);
             let s = Arc::clone(&slot_err);
             let progress = cancel.job_output.clone();
-            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress))
+            let background = cfg!(target_os = "linux") && config.background.is_some();
+            std::thread::spawn(move || {
+                #[cfg(target_os = "linux")]
+                if background {
+                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress);
+                }
+                let _ = background;
+                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress)
+            })
         });
 
-        let (status, exit_status) = loop {
+        let (mut status, mut exit_status) = loop {
             if cancel.is_cancelled() {
                 break (ProcessTreeStatus::Cancelled, None);
             }
@@ -1638,17 +1717,32 @@ mod unix_impl {
                 Err(_) => break (ProcessTreeStatus::TimedOut, None),
             }
         };
-        // A successful shell can also leave background descendants holding the output pipes.
-        let cleanup_deadline = Instant::now() + config.cleanup_timeout;
-        let mut cleanup_incomplete = job.terminate(1).is_err();
+        let keeping = cfg!(target_os = "linux") && config.background.is_some() && status == ProcessTreeStatus::Completed;
+        let mut cleanup_deadline = Instant::now() + if keeping {
+            config.cleanup_timeout.min(Duration::from_millis(150))
+        } else { config.cleanup_timeout };
+        let mut cleanup_incomplete = !keeping && job.terminate(1).is_err();
         if exit_status.is_none() {
             let _ = child.kill();
             if bounded_wait_child(&mut child, cleanup_deadline).is_none() {
                 cleanup_incomplete = true;
-                spawn_reaper_thread(Some(child), Some(job), None, None, root_pid);
+                spawn_reaper_thread(Some(child), Some(Arc::clone(&job)), None, None, root_pid);
             }
         }
-        let exit_code = exit_status.and_then(|s| s.code());
+
+        if keeping {
+            // Stop reading without killing descendants that still have the write ends open.
+            let pending = || stdout_handle.as_ref().is_some_and(|h| !h.is_finished())
+                || stderr_handle.as_ref().is_some_and(|h| !h.is_finished());
+            while pending() && !cancel.is_cancelled() && Instant::now() < cleanup_deadline {
+                std::thread::sleep(WAIT_POLL.min(cleanup_deadline.saturating_duration_since(Instant::now())));
+            }
+            if pending() {
+                cleanup_incomplete = true;
+                cancelled.store(true, Ordering::Release);
+                cleanup_deadline = Instant::now() + 2 * WAIT_POLL;
+            }
+        }
 
         let mut collect = |reader: Option<JoinHandle<_>>| {
             reader.map_or_else(Default::default, |reader| {
@@ -1661,6 +1755,27 @@ mod unix_impl {
         };
         let (raw_stdout, stdout_truncated) = collect(stdout_handle);
         let (raw_stderr, stderr_truncated) = collect(stderr_handle);
+        let mut warnings = Vec::new();
+        if keeping {
+            #[cfg(target_os = "linux")]
+            if !cancel.is_cancelled() {
+                if let Some(owner) = &config.background {
+                    if let Err(error) = job.retain_background(owner, root_pid) {
+                        let _ = job.terminate(1);
+                        warnings.push(format!("background group could not be retained: {error}"));
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                status = ProcessTreeStatus::Cancelled;
+                exit_status = None;
+                cleanup_incomplete |= job.terminate(1).is_err();
+            }
+        }
+        if cleanup_incomplete {
+            warnings.push("process-tree cleanup incomplete before deadline".to_owned());
+        }
+        let exit_code = exit_status.and_then(|s| s.code());
 
         Ok(ProcessTreeOutcome {
             status,
@@ -1671,7 +1786,7 @@ mod unix_impl {
             stdout_truncated,
             stderr_truncated,
             cleanup_incomplete,
-            warnings: if cleanup_incomplete { vec!["process-tree cleanup incomplete before deadline".to_owned()] } else { Vec::new() },
+            warnings,
             duration_ms: started.elapsed().as_millis() as u64,
             root_pid,
         })
@@ -1696,6 +1811,10 @@ pub(crate) use win_impl::{
 
 #[cfg(not(windows))]
 pub(crate) use unix_impl::{bounded_wait_child, join_until, spawn_reaper_thread};
+#[cfg(target_os = "linux")]
+pub(crate) use unix_impl::kill_background_group;
+#[cfg(target_os = "linux")]
+pub use unix_impl::read_available;
 
 #[cfg(not(windows))]
 pub use unix_impl::{

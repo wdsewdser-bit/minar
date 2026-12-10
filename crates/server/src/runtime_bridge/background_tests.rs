@@ -10,8 +10,13 @@ async fn run_finished_keeps_the_shell_group_until_session_close() {
         "policy_id": "auto_approve",
         "features_override": {"enable_rationale": false, "soft_gate": false}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
-    let shell = "$p = Start-Process ping.exe -ArgumentList '-n 60 127.0.0.1' -NoNewWindow -PassThru; [IO.File]::WriteAllText((Join-Path (Get-Location) 'background.pid'), [string]$p.Id)";
-    let code = format!("return await h.bash({}, {{shell: 'power_shell'}});", json!(shell));
+    #[cfg(windows)]
+    let code = {
+        let shell = "$p = Start-Process ping.exe -ArgumentList '-n 60 127.0.0.1' -NoNewWindow -PassThru; [IO.File]::WriteAllText((Join-Path (Get-Location) 'background.pid'), [string]$p.Id)";
+        format!("return await h.bash({}, {{shell: 'power_shell'}});", json!(shell))
+    };
+    #[cfg(target_os = "linux")]
+    let code = format!("return await h.bash({});", json!("sleep 30 </dev/null >/dev/null 2>&1 & echo $! > background.pid"));
     f.model.scripts.lock().unwrap().extend([
         vec![ModelEvent::ToolCall { call_id: CallId::new("background"), name: "run_code".into(), input: json!({"code": code}) }],
         vec![ModelEvent::TextDelta { text: "background started".into() }],
