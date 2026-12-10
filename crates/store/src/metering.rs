@@ -247,6 +247,10 @@ impl RequestMeter {
                     tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2",
                         params![req.run_id.as_str(), req.step_id.as_str()])?;
                 }
+                if service_tier.is_some() || requested_service_tier.is_some() {
+                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.service_tier',?3,'$.requested_service_tier',?4) WHERE run_id=?1 AND request_key=?2",
+                        params![req.run_id.as_str(), req.step_id.as_str(), service_tier, requested_service_tier])?;
+                }
                 if let Some(usage) = usage.as_ref().filter(|_| publish) {
                     let sid = req.session_id.as_str();
                     let run = req.run_id.as_str();
