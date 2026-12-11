@@ -1462,9 +1462,9 @@ impl ProviderRegistry {
             );
             request.model_id = expanded_model;
             let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
-            if matches!(keeper_policy.ttl_secs, 300 | 3600) {
-                crate::cache_keepalive::set_wire_ttl(&mut wire.payload, keeper_policy.ttl_secs);
-            }
+            crate::cache_keepalive::set_wire_ttl(
+                &entry.kind, &mut wire.payload, keeper_policy.ttl_secs,
+            );
             if wire.payload.get("max_output_tokens").is_some() {
                 wire.payload["store"] = json!(false);
             }

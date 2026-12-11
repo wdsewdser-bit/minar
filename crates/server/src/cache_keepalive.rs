@@ -77,28 +77,36 @@ impl Default for State {
         }
     }
 }
-/// Cache control is applied to REAL and keepalive requests alike. Unsupported custom TTLs
-/// are not silently encoded as 5m: policy blocks those Anthropic requests for protection.
-pub(crate) fn set_wire_ttl(value: &mut Value, ttl: u64) {
-    match value {
-        Value::Object(obj) => {
-            if let Some(cc) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
-                if ttl == 3600 {
-                    cc.insert("ttl".into(), json!("1h"));
-                } else {
-                    cc.remove("ttl");
-                }
-            }
-            for v in obj.values_mut() {
-                set_wire_ttl(v, ttl);
+/// Rewrite only Anthropic wire cache markers, never nested application data.
+pub(crate) fn set_wire_ttl(kind: &str, payload: &mut Value, ttl: u64) {
+    if kind != "anthropic" || !matches!(ttl, 300 | 3600) {
+        return;
+    }
+    let rewrite = |block: &mut Value| {
+        let Some(marker) = block.get_mut("cache_control").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if marker.get("type").and_then(Value::as_str) != Some("ephemeral") {
+            return;
+        }
+        if ttl == 3600 {
+            marker.insert("ttl".into(), json!("1h"));
+        } else {
+            marker.remove("ttl");
+        }
+    };
+    rewrite(payload);
+    for key in ["tools", "system"] {
+        if let Some(blocks) = payload.get_mut(key).and_then(Value::as_array_mut) {
+            blocks.iter_mut().for_each(&rewrite);
+        }
+    }
+    if let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
+                blocks.iter_mut().for_each(&rewrite);
             }
         }
-        Value::Array(a) => {
-            for v in a {
-                set_wire_ttl(v, ttl);
-            }
-        }
-        _ => {}
     }
 }
 pub(crate) fn minimum_output(payload: &Value) -> u64 {
@@ -156,11 +164,54 @@ mod tests {
         }
     }
     #[test]
+    fn ttl_does_not_rewrite_application_data() {
+        let application_data = json!({"cache_control":{"type":"ephemeral","ttl":"user-value"}});
+        let inert_control = json!({"type":"custom","ttl":"custom-value"});
+        let mut wire = json!({
+            "cache_control":{"type":"ephemeral"},
+            "tools":[
+                {"name":"sample","cache_control":{"type":"ephemeral","ttl":"1h"},
+                 "input_schema":{"type":"object","examples":[application_data.clone()]}},
+                {"name":"custom","cache_control":inert_control.clone()}
+            ],
+            "system":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}}],
+            "messages":[{"role":"assistant","content":[
+                {"type":"tool_use","input":application_data.clone(),"cache_control":{"type":"ephemeral"}},
+                {"type":"tool_result","content":[application_data.clone()]}
+            ]}]
+        });
+
+        for ttl in [300, 3600] {
+            set_wire_ttl("anthropic", &mut wire, ttl);
+            let long = json!("1h");
+            let expected = (ttl == 3600).then_some(&long);
+            for marker in ["/cache_control", "/tools/0/cache_control", "/system/0/cache_control",
+                "/messages/0/content/0/cache_control"] {
+                assert_eq!(wire.pointer(marker).unwrap().get("ttl"), expected);
+            }
+            assert_eq!(wire["tools"][0]["input_schema"]["examples"][0], application_data);
+            assert_eq!(wire["tools"][1]["cache_control"], inert_control);
+            assert_eq!(wire["messages"][0]["content"][0]["input"], application_data);
+            assert_eq!(wire["messages"][0]["content"][1]["content"][0], application_data);
+        }
+    }
+
+    #[test]
+    fn ttl_leaves_compatible_wires_and_unsupported_settings_unchanged() {
+        let orig = json!({"tools":[{"cache_control":{"type":"ephemeral","ttl":"1h"}}]});
+        for (kind, ttl) in [("openai", 300), ("chatgpt", 300), ("anthropic", 301)] {
+            let mut copy = orig.clone();
+            set_wire_ttl(kind, &mut copy, ttl);
+            assert_eq!(copy, orig);
+        }
+    }
+
+    #[test]
     fn ttl_applies_identically_without_moving_breakpoints() {
         let mut v = json!({"system":[{"text":"prefix","cache_control":{"type":"ephemeral"}}],"messages":[{"content":[{"text":"stable","cache_control":{"type":"ephemeral"}}]}]});
-        set_wire_ttl(&mut v, 3600);
+        set_wire_ttl("anthropic", &mut v, 3600);
         assert_eq!(v["system"][0]["cache_control"]["ttl"], "1h");
-        set_wire_ttl(&mut v, 300);
+        set_wire_ttl("anthropic", &mut v, 300);
         assert!(v["system"][0]["cache_control"].get("ttl").is_none());
         assert_eq!(v["messages"][0]["content"][0]["text"], "stable");
     }
