@@ -33,6 +33,37 @@ fn fixture() -> (tempfile::TempDir, WindowTurn) {
     (dir, turn)
 }
 
+#[tokio::test]
+async fn dedup_high_context_hint_only_within_the_same_native_response() {
+    let (_dir, turn) = fixture();
+    let raw = json!({"logs":["keep"], "_harness_hint":{"rule":"high_context_stall",
+        "message": crate::runtime_bridge::HIGH_CONTEXT_STALL_MESSAGE, "phase":"grace"}}).to_string();
+    let ok = ToolExecResult::ok_readonly(raw.clone());
+    let block = || vec![json!({"type":"text","text":format!("{raw}\nimage placeholder")})];
+    turn.observe(&json!({"native":"old","request":"m1","tokens":1})).await.unwrap();
+    let first = turn.hint_batch().await.unwrap();
+    let mut error = block();
+    let failed = ToolExecResult { is_error: true, ..ok.clone() };
+    turn.dedup_high_context_hint(&first, &failed, &mut error).await;
+    assert_eq!(error, block());
+    let mut a = block(); let mut b = block();
+    tokio::join!(turn.dedup_high_context_hint(&first, &ok, &mut a),
+                 turn.dedup_high_context_hint(&first, &ok, &mut b));
+    assert!((a == block() && b[0]["text"] == "{\"logs\":[\"keep\"]}\nimage placeholder") ||
+            (b == block() && a[0]["text"] == "{\"logs\":[\"keep\"]}\nimage placeholder"));
+    assert_eq!(ok.output, raw);
+    let other = ToolExecResult::ok_readonly(json!({"_harness_hint":{"rule":"micro_hint_only","message":"keep"}}).to_string());
+    let mut c = vec![json!({"text":other.output})]; let unchanged = c.clone();
+    turn.dedup_high_context_hint(&first, &other, &mut c).await;
+    assert_eq!(c, unchanged);
+    turn.observe(&json!({"native":"old","request":"m2","tokens":2})).await.unwrap();
+    let next = turn.hint_batch().await.unwrap();
+    let mut stale = block(); let mut fresh = block();
+    turn.dedup_high_context_hint(&first, &ok, &mut stale).await;
+    turn.dedup_high_context_hint(&next, &ok, &mut fresh).await;
+    assert_eq!(stale, block()); assert_eq!(fresh, block());
+}
+
 #[test]
 fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
     let schema = definitions().into_iter().find(|tool| tool["name"] == "ledger_append").unwrap();

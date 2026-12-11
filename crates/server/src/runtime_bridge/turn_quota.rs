@@ -19,6 +19,7 @@ const ENABLED_SQL: &str =
 
 /// The machine switch applies to existing sessions too; a session may also opt out.
 pub(crate) fn enabled(store: &Store, sid: Option<&str>) -> bool {
+    if harness_providers::claude_bridge::claude_api_key_mode() { return false; }
     store
         .read_with(|c| Ok(c.query_row(ENABLED_SQL, [sid], |r| r.get(0))?))
         .unwrap_or(false)

@@ -190,6 +190,8 @@ struct State {
     pending: Option<Pending>,
     requested: bool,
     batch_ledger_failed: bool,
+    #[serde(skip)]
+    high_context_hint_sent: bool,
     rollovers: u64,
     model_requested: bool,
     observed: bool,
@@ -675,6 +677,7 @@ impl WindowTurn {
         if state.window.request != request {
             if state.batch_ledger_failed { state.requested = false; }
             state.batch_ledger_failed = false;
+            state.high_context_hint_sent = false;
             state.window.request = request.into();
             state.window.tokens = tokens;
             state.window.requests = state.window.requests.saturating_add(1);
@@ -719,6 +722,45 @@ impl WindowTurn {
             return Ok(Some("Request cooldown has not elapsed"));
         }
         Ok(None)
+    }
+
+    // PreToolUse waits for the SDK to observe the native assistant message before tools run.
+    pub(super) async fn hint_batch(&self) -> Option<(String, String)> {
+        let state = self.state.lock().await;
+        let w = &state.window;
+        (state.observed && !state.degraded && !w.native.is_empty() && !w.request.is_empty())
+            .then(|| (w.native.clone(), w.request.clone()))
+    }
+
+    // Change only the successful model-facing result. Keep gate decisions, history,
+    // first delivery, nonmatching warnings and the existing force reminder intact.
+    pub(super) async fn dedup_high_context_hint(
+        &self, batch: &(String, String), result: &ToolExecResult, content: &mut [Value],
+    ) {
+        if result.is_error { return; }
+        let Some(block) = content.first_mut() else { return };
+        let Some(text) = block["text"].as_str() else { return };
+        let Some(suffix) = text.strip_prefix(&result.output) else { return };
+        let message = crate::runtime_bridge::HIGH_CONTEXT_STALL_MESSAGE;
+        let stripped = if let Ok(mut parsed) = serde_json::from_str::<Value>(&result.output) {
+            let Some(obj) = parsed.as_object_mut() else { return };
+            let Some(hint) = obj.get("_harness_hint") else { return };
+            if hint["rule"] != "high_context_stall" || hint["message"] != message { return; }
+            obj.remove("_harness_hint");
+            parsed.to_string()
+        } else {
+            let marker = format!("[harness_hint: {message}]");
+            if result.output == marker { String::new() }
+            else if let Some(body) = result.output.strip_suffix(&format!("\n{marker}")) { body.to_owned() }
+            else { return }
+        };
+        let mut state = self.state.lock().await;
+        if !state.observed || state.degraded || state.window.native != batch.0 || state.window.request != batch.1 {
+            return;
+        }
+        if std::mem::replace(&mut state.high_context_hint_sent, true) {
+            block["text"] = json!(stripped + suffix);
+        }
     }
 
     pub(super) async fn finish_tool(

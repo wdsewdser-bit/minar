@@ -230,7 +230,21 @@ export function buildSdkOptions(overrides = {}) {
 
   // Harness explicitly pins TTL; a parent Code process may force 5m for its own requests.
   // Keep the real turn and ephemeral fork on the same requested cache tier.
-  if (opts.env.CLAUDE_CODE_PROMPT_CACHE_TTL === '1h') opts.env.FORCE_PROMPT_CACHING_5M = '0';
+  if (process.env.HARNESS_CLAUDE_API_KEY_MODE === '1') {
+    if (!opts.env.ANTHROPIC_API_KEY) throw new Error('Claude API key mode requires a key');
+    for (const name of ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+      'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+      'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+      'ENABLE_PROMPT_CACHING_1H', 'ENABLE_PROMPT_CACHING_1H_BEDROCK', 'DISABLE_PROMPT_CACHING',
+      'DISABLE_PROMPT_CACHING_OPUS', 'DISABLE_PROMPT_CACHING_SONNET', 'DISABLE_PROMPT_CACHING_HAIKU',
+      'DISABLE_PROMPT_CACHING_FABLE', 'CLAUDE_CODE_EXTRA_BODY']) delete opts.env[name];
+    Object.assign(opts.env, { CLAUDE_CODE_PROMPT_CACHE_TTL: '5m', CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: '5m',
+      CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL: '5m', FORCE_PROMPT_CACHING_5M: '1' });
+    // Let the Agent SDK select its supported entrypoint for API billing.
+    delete opts.env.CLAUDE_CODE_ENTRYPOINT;
+    // Do not load project credential helpers in this mode.
+    opts.settingSources = [];
+  } else if (opts.env.CLAUDE_CODE_PROMPT_CACHE_TTL === '1h') opts.env.FORCE_PROMPT_CACHING_5M = '0';
   if (model !== undefined && model !== null) opts.model = model;
   if (systemPrompt !== undefined && systemPrompt !== null) opts.systemPrompt = systemPrompt;
   if (effort !== undefined && effort !== null) opts.effort = effort;
@@ -1137,6 +1151,9 @@ export class ClaudeBridgeSession {
     }
 
     const transport = params.transport || this.preferredTransport;
+    if (process.env.HARNESS_CLAUDE_API_KEY_MODE === '1' && (transport !== 'sdk' || this.channel === INTERACTIVE)) {
+      throw new BridgeError('NO_TRANSPORT_AVAILABLE', 'Claude API key mode requires the non-interactive Agent SDK');
+    }
     this.#lastSdkOptions = null;
     this.#restoredCache = null;
     if (params.context_handoff?.after_turn && transport !== 'sdk') {
@@ -1918,6 +1935,7 @@ export class ClaudeBridgeSession {
   #handleStreamMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'rate_limit_event') {
+      if (process.env.HARNESS_CLAUDE_API_KEY_MODE === '1') return;
       const info = msg.rate_limit_info;
       const windows=rateLimitWindow(info);
       if (this.activeTurn && info?.status === 'rejected' && !info.isUsingOverage) {

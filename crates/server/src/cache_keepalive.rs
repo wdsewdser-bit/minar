@@ -533,6 +533,10 @@ impl ProviderRegistry {
             .lock()
             .expect("cache settings")
             .resolve(req.provider_id.as_str(), &req.model_id, kind, table_ttl.or(explicit));
+        if matches!(kind, "claude" | "claude-bridge") && harness_providers::claude_bridge::claude_api_key_mode() {
+            p.ttl_secs = 300;
+            p.ttl_source = "api_key".into();
+        }
         if kind == "chatgpt" {
             p.cache_metrics_note=Some("cache_read 仅在上游返回 cached_tokens 时可验证，未返回则无法验证命中；cache_write 未提供，费用未知".into());
         }

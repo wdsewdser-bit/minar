@@ -718,6 +718,7 @@ async fn execute_mcp_tool(
         return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"Subagent cancelled"})));
     }
     let history_input = window.map(|_| args.clone());
+    let hint_batch = match window { Some(w) => w.hint_batch().await, None => None };
     let special = if let Some(deploy) = deploy {
         Some((hot::enqueue_deploy(deploy, &reg.session_id, &args).await, true))
     } else if team_tool {
@@ -760,6 +761,9 @@ async fn execute_mcp_tool(
         });
     }
     let mut content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
+    if let (Some(window), Some(batch)) = (window, hint_batch.as_ref()) {
+        window.dedup_high_context_hint(batch, &exec_res, &mut content).await;
+    }
     if let (Some(window),Some(input))=(window,history_input) {
         for line in window.finish_tool(&req.tool,input,&exec_res,was_special && window_tool.is_none() && !team_tool).await {
             content.push(json!({"type":"text","text":line}));

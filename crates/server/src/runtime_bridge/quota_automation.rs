@@ -90,6 +90,7 @@ struct Target {
 }
 
 fn claude_account(registry: &ProviderRegistry) -> Option<String> {
+    if harness_providers::claude_bridge::claude_api_key_mode() { return None; }
     registry.claude_bridge().map(|b| {
         // The SDK choices share credentials; interactive CLI uses its own configuration.
         if b.channel() == harness_providers::ClaudeChannel::InteractiveCli {
