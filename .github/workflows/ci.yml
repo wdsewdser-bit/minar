@@ -123,6 +123,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Offline cold-cache route worksheet
+        run: node --test ../scratch/bench/route-break-even.test.mjs
       - run: npm ci --prefix claude --no-audit --no-fund
       # The Linux bridge resolves "claude" on PATH. Use the CLI from the SDK
       # lockfile, not a runner-global installation; real SDK tests use loopback.
