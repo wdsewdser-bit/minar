@@ -1511,6 +1511,32 @@ pub trait ClaudeBridgeRunner: Send + Sync + 'static {
 /// 真实系统 Node 桥接启动器 / Production `ClaudeBridgeRunner` spawning `node bridge/claude/main.mjs`.
 pub struct SystemClaudeBridgeRunner;
 
+/// Opt in with a mounted file; the parent never exports the credential.
+pub fn claude_api_key_mode() -> bool {
+    std::env::var_os("HARNESS_CLAUDE_API_KEY_FILE").is_some()
+}
+
+fn read_claude_api_key(path: &Path) -> Result<String, ProviderError> {
+    let invalid = || ProviderError::Protocol { message: "Claude API key file is unreadable or invalid".into() };
+    let raw = std::fs::read_to_string(path).map_err(|_| invalid())?;
+    parse_claude_api_key(&raw)
+}
+
+fn parse_claude_api_key(raw: &str) -> Result<String, ProviderError> {
+    let invalid = || ProviderError::Protocol { message: "Claude API key file is unreadable or invalid".into() };
+    let key = raw.trim_end_matches(['\r', '\n']);
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_graphic()) { return Err(invalid()); }
+    Ok(key.to_owned())
+}
+
+#[test]
+fn claude_api_key_file_fails_closed() {
+    for bad in ["", "  ", "dummy\nsecond"] {
+        assert!(parse_claude_api_key(bad).is_err());
+    }
+    assert_eq!(parse_claude_api_key("offline-example\r\n").unwrap(), "offline-example");
+}
+
 impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
     fn spawn(
         &self,
@@ -1550,6 +1576,8 @@ impl SystemClaudeBridgeRunner {
                 ),
             });
         }
+        let api_key = std::env::var_os("HARNESS_CLAUDE_API_KEY_FILE")
+            .map(|file| read_claude_api_key(Path::new(&file))).transpose()?;
         let cleaned_script = harness_process::path_for_node(script_path);
         let node_bin = harness_process::path_for_node(node_bin);
         // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
@@ -1566,6 +1594,15 @@ impl SystemClaudeBridgeRunner {
                 } else {
                     cmd.env(k, v);
                 }
+            }
+            if let Some(key) = &api_key {
+                for name in ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+                    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+                    "HARNESS_CLAUDE_API_KEY_FILE"] {
+                    cmd.env_remove(name);
+                }
+                cmd.env("ANTHROPIC_API_KEY", key).env("HARNESS_CLAUDE_API_KEY_MODE", "1");
             }
             cmd.stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1612,7 +1649,12 @@ impl SystemClaudeBridgeRunner {
             if let Some(stderr) = stderr {
                 drain_claude_stderr(BufReader::new(stderr), |line, truncated| {
                     let suffix = if truncated { " [truncated]" } else { "" };
-                    eprintln!("[claude-bridge {pid}] {line}{suffix}");
+                    if let Some(key) = &api_key {
+                        let safe = line.replace(key, "[REDACTED]");
+                        eprintln!("[claude-bridge {pid}] {safe}{suffix}");
+                    } else {
+                        eprintln!("[claude-bridge {pid}] {line}{suffix}");
+                    }
                 });
             }
             if let Some(mut c) = child_reap.lock().expect("child").take() {
