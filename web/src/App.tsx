@@ -31,7 +31,7 @@ import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "
 import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
-import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
+import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TimelineMessage, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
 import {
   buildChildSessionView,
   mergeChildEvents,
@@ -826,6 +826,15 @@ export function App() {
   };
 
   const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
+  const restoreWithdrawnDraft = (message: TimelineMessage) => {
+    const sid = message.session_id;
+    if (sid !== activeSessionId() || view() !== "chat" || activeArchived() || message.contentDeferred || message.attachments?.length) return;
+    if (composerComposing() || isSessionSending(sid) || attachmentDrafts.items().length || !composerDrafts.restoreEmpty(sid, message.text)) {
+      setActionFeedback("当前有草稿或发送操作，未覆盖。可以复制原文。");
+      return;
+    }
+    setActionFeedback("已恢复到草稿，未发送");
+  };
   const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
   const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported"): string => {
     if (reason === "sending") return "上一条消息仍在发送中，请等待服务端确认后再发";
@@ -2176,6 +2185,7 @@ export function App() {
                       onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
                       onCancelInput={queueWithdrawalEnabled() ? cancelQueuedInput : undefined}
+                      onRestoreWithdrawn={restoreWithdrawnDraft}
                       onFeedback={setActionFeedback}
                     />
                     </SubagentLive.Provider>

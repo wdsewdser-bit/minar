@@ -45,6 +45,7 @@ export interface MessageListProps {
   onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
   onSkipPrefetch: (sessionId: string, callId: string) => Promise<unknown>;
   onCancelInput?: (sessionId: string, inputId: string) => Promise<InputWithdrawal>;
+  onRestoreWithdrawn?: (msg: TimelineMessage) => void;
   onFeedback: (text: string) => void;
 }
 
@@ -205,6 +206,7 @@ export function MessageList(props: MessageListProps) {
                     deliveryLabel={inputDelivery().get(id)?.label}
                     cancelInputId={inputDelivery().get(id)?.cancelInputId}
                     onCancelInput={props.onCancelInput}
+                    onRestoreWithdrawn={props.onRestoreWithdrawn}
                     pinned={pinned().has(id)}
                     running={!!props.session?.activeRunId}
                     turnUsage={
@@ -576,6 +578,7 @@ function MessageItem(props: {
   deliveryLabel?: string;
   cancelInputId?: string;
   onCancelInput?: MessageListProps["onCancelInput"];
+  onRestoreWithdrawn?: MessageListProps["onRestoreWithdrawn"];
   pinned: boolean;
   running: boolean;
   turnUsage?: TurnUsageSummary;
@@ -637,6 +640,14 @@ function MessageItem(props: {
           <Show when={props.cancelInputId && props.onCancelInput && withdrawal() !== "cancelled" && withdrawal() !== "not_pending"}>
             <button type="button" class="btn-link queue-cancel-button" disabled={withdrawal() === "busy"}
               onClick={() => void withdraw()}>{withdrawal() === "busy" ? "正在撤回…" : "撤回待发消息"}</button>
+          </Show>
+          {/* Only the device that just received the exact cancellation ACK can
+              offer this shortcut; durable replay alone never populates a draft. */}
+          <Show when={withdrawal() === "cancelled"}>
+            <Show when={props.onRestoreWithdrawn && !m().contentDeferred}>
+              <button type="button" class="btn-link queue-cancel-button" onClick={() => props.onRestoreWithdrawn?.(m())}>恢复到草稿</button>
+            </Show>
+            <button type="button" class="btn-link queue-cancel-button" onClick={() => void copy()}>复制原文</button>
           </Show>
         </div>
       </Show>

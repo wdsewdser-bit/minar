@@ -24,6 +24,12 @@ export class ComposerDrafts {
     this.rows[1](old => new Map(old).set(session, row));
   }
 
+  restoreEmpty(session: string, text: string): boolean {
+    if (!text || this.get(session).length) return false;
+    this.set(session, text);
+    return true;
+  }
+
   moveUnassigned(session: string): void {
     const text = this.get(undefined);
     if (text && !this.get(session)) {
