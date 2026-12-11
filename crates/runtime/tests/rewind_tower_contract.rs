@@ -3483,6 +3483,84 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
 }
 
 #[tokio::test]
+async fn prepared_input_estimate_counts_fork_prefix_and_extra_layers_but_real_usage_wins() {
+    for actual in [None, Some(1_200)] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let sid = SessionId::new("fork-envelope");
+        let wid = WorkspaceId::new("ws-envelope");
+        let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+        let tools = json!({"mode":"classic_tools","tools":[{"name":"read","description":"Read a file."}]});
+        let inherited = vec!["甲".repeat(9_000), "project".into(), "prior context".into()];
+        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_store(store.clone())
+            .with_workspace(wid, root)
+            .with_context_config(test_context_config(200_000, ContextLimits::default()))
+            .with_in_turn_rollovers(12, Some((inherited.clone(), tools.clone())), tools.clone());
+        let mut events = vec![ModelEvent::TextDelta { text: "done".into() }];
+        if let Some(input_tokens) = actual {
+            events.push(ModelEvent::ContextSnapshot { input_tokens });
+        }
+        events.push(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None });
+        let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![ScriptedStep { events }]));
+        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+        let mut turn = TurnRequest::new("check");
+        turn.system_layers.push("乙".repeat(1_500));
+        handle.submit_turn(turn).await.unwrap();
+        let wire = backend.requests().pop().unwrap();
+        assert_eq!(&wire.system_layers[..3], inherited.as_slice());
+        let expected = wire.system_layers.iter().map(|s| estimate_tokens(s)).sum::<u64>()
+            + wire.messages.iter().map(harness_context::estimate_message_tokens).sum::<u64>()
+            + harness_context::sandwich::estimate_tool_schema_tokens(&wire.tools_schema);
+        let context = handle.context_snapshot().await.unwrap();
+        assert_eq!(context.effective_window_tokens, actual.unwrap_or(expected));
+        assert_eq!(context.window_usage_source, if actual.is_some() {
+            WindowUsageSource::ReportedCanonical
+        } else {
+            WindowUsageSource::LocalEstimated
+        });
+        handle.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cold_context_estimate_counts_restored_image_blocks_not_storage_refs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("image-envelope");
+    let wid = WorkspaceId::new("ws-image-envelope");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid, root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+    let handle = SessionActorHandle::spawn(cfg.clone(), backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let blob = store.put_blob(&vec![1; 150 * 1024], "image/png").unwrap();
+    let mut turn = TurnRequest::new("check images");
+    turn.user_content = std::iter::once(Block::Text { text: "check images".into() }).chain(
+        (0..20).map(|i| Block::Image { blob: blob.clone(), alt_text: Some(format!("fixture {i}")) })
+    ).collect();
+    handle.submit_turn(turn).await.unwrap();
+    handle.shutdown().await.unwrap();
+    let state = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    assert!(state.last_canonical_input_usage.is_none());
+    let expected = state.window_messages.iter().map(harness_context::estimate_message_tokens).sum::<u64>()
+        + state.tower_state.sealed_layer3_text.as_deref().map_or(0, estimate_tokens);
+    assert!(expected >= 23_000, "{expected}");
+    let handle = SessionActorHandle::spawn(cfg.with_reconstructed_context(state).with_initial_run_seq(2),
+        backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let context = handle.context_snapshot().await.unwrap();
+    assert_eq!(context.effective_window_tokens, expected);
+    assert_eq!(context.window_usage_source, WindowUsageSource::LocalEstimated);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_handoff() {
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");

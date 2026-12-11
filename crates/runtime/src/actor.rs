@@ -1713,6 +1713,12 @@ macro_rules! active_turn {
             fn progress(&self) -> ActiveProgress {
                 ActiveProgress { $( $field: self.$field.clone(), )* }
             }
+
+            fn estimated_prepared_input_tokens(&self) -> Option<u64> {
+                self.prepared_input_estimate.or_else(|| {
+                    self.last_assembled.as_ref().map(|ctx| ctx.budget.total_tokens)
+                })
+            }
         }
         impl ActiveProgress {
             fn attach(self, phase: InFlightPhase, fence: FenceSlot, input_control: Arc<crate::TurnInputControl>,
@@ -1744,6 +1750,8 @@ active_turn! {
     window_start_notes: u64,
     note_only_without_rollover: bool,
     last_assembled: Option<AssembledContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_input_estimate: Option<u64>,
     pre_request_handoff_decision: Option<HandoffDecision>,
     steps_executed: usize,
     applied_file_changes: usize,
@@ -2145,6 +2153,7 @@ where
             self.tier_router.notify_all_context_compacted();
             turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
             turn.last_assembled = None;
+            turn.prepared_input_estimate = None;
             self.last_assembled = None;
             return Ok(serde_json::json!({"epoch_id": out.handoff.new_epoch_id}));
         }
@@ -2803,6 +2812,7 @@ where
             window_start_notes: self.distinct_note_count(),
             note_only_without_rollover: false,
             last_assembled: None,
+            prepared_input_estimate: None,
             pre_request_handoff_decision: None,
             steps_executed: 0,
             applied_file_changes: notified_changes,
@@ -3123,9 +3133,21 @@ where
             None
         };
         let step_id = StepId(format!("{}-step-{}", turn.run_id.0, step_num));
+        // These layers are appended outside of the canonical cache envelope. Budget
+        // their actual contents before admitting any queued user inputs.
+        let base_estimate = turn.last_assembled.as_ref().map(|assembled| {
+            assembled.budget.total_tokens
+                + turn.request.system_layers.iter().map(|text| estimate_tokens(text)).sum::<u64>()
+        });
+        let message_count = req_messages.len();
         let dispatch = if injection_allowed {
-            self.plan_step_input(turn, &mut req_messages, &active, &step_id, window)
+            self.plan_step_input(turn, &mut req_messages, &active, &step_id, window, base_estimate.unwrap_or(0))
         } else { None };
+        // This is a host estimate; the adapter may add/remove context. Do not
+        // change cached fingerprints or present these estimates as provider usage.
+        turn.prepared_input_estimate = base_estimate.map(|base| {
+            base + req_messages[message_count..].iter().map(harness_context::estimate_message_tokens).sum::<u64>()
+        });
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
             run_id: turn.run_id.clone(),
@@ -3214,14 +3236,21 @@ where
         }
     }
 
-    fn plan_step_input(&mut self, turn: &mut ActiveTurn, wire_messages: &mut Vec<Message>, target: &ResolvedModelTarget, step: &StepId, window: Option<u64>) -> Option<Arc<crate::StepDispatch>> {
+    fn plan_step_input(
+        &mut self,
+        turn: &mut ActiveTurn,
+        wire_messages: &mut Vec<Message>,
+        target: &ResolvedModelTarget,
+        step: &StepId,
+        window: Option<u64>,
+        base_estimate: u64,
+    ) -> Option<Arc<crate::StepDispatch>> {
         const MAX_STEP_INPUTS: usize = 8;
         const MAX_STEP_INPUT_BYTES: usize = 16 * 1024;
         if self.pending_turns.is_empty() { return None; }
         let usage = turn.last_usage.as_ref().map(compute_handoff_input_usage).map_or(0, |u| u.total_input_tokens);
         let budget = window.map_or(MAX_STEP_INPUT_BYTES, |limit| {
-            let estimated = turn.last_assembled.as_ref().map_or(0, |a| a.budget.total_tokens);
-            limit.saturating_sub(estimated.max(usage)).saturating_sub(turn.request.max_output_tokens)
+            limit.saturating_sub(base_estimate.max(usage)).saturating_sub(turn.request.max_output_tokens)
                 .min(MAX_STEP_INPUT_BYTES as u64) as usize
         });
         let mut selected = Vec::new();
@@ -3770,7 +3799,7 @@ where
         let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
         let input = if sample > 0 { sample } else {
             turn.last_usage.as_ref().map(|u| compute_handoff_input_usage(u).total_input_tokens)
-                .or_else(|| turn.last_assembled.as_ref().map(|a| a.budget.total_tokens)).unwrap_or(0)
+                .or_else(|| turn.estimated_prepared_input_tokens()).unwrap_or(0)
         };
         let decision = engine.evaluate_handoff(input, &self.features, &caps, None);
         let reason = match decision.action {
@@ -4360,10 +4389,8 @@ where
                 }
             } else if status == RunStatus::Succeeded || self.last_canonical_input_usage.is_none() {
                 self.last_canonical_input_usage = None;
-                self.estimated_window_tokens = turn.last_assembled.as_ref().map_or_else(
-                    || estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages),
-                    |assembled| assembled.budget.total_tokens,
-                );
+                self.estimated_window_tokens = turn.estimated_prepared_input_tokens()
+                    .unwrap_or_else(|| estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages));
                 self.window_usage_source = WindowUsageSource::LocalEstimated;
             }
 
@@ -5967,13 +5994,9 @@ fn estimate_local_window_tokens(
     engine: Option<&TowerEngine>,
     window_messages: &[Message],
 ) -> u64 {
-    let msg_tokens: u64 = window_messages
-        .iter()
-        .map(|m| {
-            let s = serde_json::to_string(m).unwrap_or_default();
-            (s.len() as u64).div_ceil(4)
-        })
-        .sum();
+    // A restart may not know the final provider prefix, but known message
+    // blocks must have the same weights as assembly (including image refs).
+    let msg_tokens: u64 = window_messages.iter().map(harness_context::estimate_message_tokens).sum();
     let layer3_tokens = engine
         .and_then(|e| e.state().sealed_layer3_text.as_deref())
         .map(estimate_tokens)
