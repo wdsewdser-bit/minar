@@ -15,6 +15,8 @@ import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./To
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { formatElapsed, idleBackgroundNote, runActivity } from "./runStatusCore.ts";
 import { latestChatGptFast, lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
+import { RunReceiptDialog } from "./RunReceipt.tsx";
+import { receiptAvailable } from "./runReceiptCore.ts";
 import { MessageList } from "./Messages.tsx";
 import { ChildSessionOpener, SubagentLive, ToolContentReader, type SubagentLiveInfo } from "./ToolActivity.tsx";
 import { SubagentDetail, SubagentList, SubagentListStatus, TeamCards, childNearBottom, childScroller, followChildSessionEvents, type ChildTab, type ListMemory } from "./SubagentPanel.tsx";
@@ -719,6 +721,18 @@ export function App() {
   const activeSessionId = createMemo(() => activeSession()?.session_id ?? null);
   const activeEvents = createMemo(() => activeSession()?.events ?? []);
   const activeRunId = createMemo(() => activeSession()?.activeRunId ?? null);
+  const [shownReceipt, setShownReceipt] = createSignal<{ sessionId: string; runId: string }>();
+  const canReadReceipt = createMemo(() => {
+    const { advertisedMethods, unsupportedMethods } = state().connection;
+    return ready() && receiptAvailable(advertisedMethods, unsupportedMethods);
+  });
+  createEffect(() => {
+    const shown = shownReceipt();
+    if (shown && (!canReadReceipt() || shown.sessionId !== activeSessionId() || view() !== "chat")) setShownReceipt(undefined);
+  });
+  const openReceipt = (sessionId: string, runId: string) => {
+    if (canReadReceipt() && sessionId === activeSessionId()) setShownReceipt({ sessionId, runId });
+  };
   const activeArchived = createMemo(() => Boolean(activeSession()?.archived));
 
   const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
@@ -2165,6 +2179,7 @@ export function App() {
                       onRevert={(msg, turn) => { setRevertMode("context_only"); setRevertProblem(""); setRevertTarget({ messageId: msg.message_id, turn, text: msg.text }); }}
                       onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
                       onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
+                      onShowReceipt={canReadReceipt() ? openReceipt : undefined}
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
                       onFeedback={setActionFeedback}
                     />
@@ -2339,6 +2354,11 @@ export function App() {
             <Sheet title="额度与缓存" onBack={() => setSheet("controls")} onClose={() => setSheet(null)}><QuotaDetails {...quotaProps()} /></Sheet>
           </Show>
         </fieldset>
+
+        <Show when={shownReceipt()} keyed>{shown =>
+          <RunReceiptDialog sessionId={shown.sessionId} runId={shown.runId} client={client}
+            onClose={() => setShownReceipt(undefined)} />
+        }</Show>
 
         {/* Stop uses HTTP and must not inherit the timeline's offline fieldset. */}
         <Show when={authSession() && !ready() && running()}>
