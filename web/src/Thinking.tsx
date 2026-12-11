@@ -83,7 +83,7 @@ export function Thinking(props: { reasoning?: string; deferred?: boolean; onLoad
           <span class={`act-dot ${props.live ? "is-running" : "is-done"}`} aria-hidden="true" />
           <span class="k">思考</span>
           <span class="s">{props.live ? "进行中 · " : ""}{thinkingPreview(props.reasoning ?? "", props.live)}</span>
-          <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={props.reasoning && !props.deferred}><span class="t thinking-len">{(props.reasoning ?? "").length} 字</span></Show>}><span class="t">{props.tokens} tok</span></Show>
+          <Show when={(props.tokens ?? 0) > 0}><span class="t">{props.tokens} tok</span></Show>
           <span class="chev" aria-hidden="true" />
         </summary>
         {/* 滚动容器仍是 details 的直接子 <pre>，标题按块渲染在里面 / The scroller stays the details' direct <pre>; headings render inside it. */}

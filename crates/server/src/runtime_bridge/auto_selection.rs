@@ -45,6 +45,17 @@ pub(super) fn load(store:&Store,sid:&str)->Option<AutoSelection> {
  }
 
  #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+ async fn tier_switch_with_null_thinking_uses_new_tier_default() {
+  let f=Fixture::new();let sid=f.create();
+  f.service.session_update(&f.admin,command("pin-max",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"baseline_tier":"high","thinking":"max"}}))).await.unwrap();
+  f.service.session_update(&f.admin,command("switch",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"baseline_tier":"low","explicit_model":null,"thinking":null}}))).await.unwrap();
+  let (thinking,setting,default):(String,Option<String>,String)=f.service.store.read_with(|c|Ok(c.query_row(
+   "SELECT s.current_thinking,json_extract(s.settings_json,'$.thinking'),(SELECT default_thinking FROM tier_binding WHERE tier='low' AND scope='machine' LIMIT 1) FROM session s WHERE s.id=?1",[&sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?)).unwrap();
+  assert_eq!(setting,None);assert_eq!(thinking,default);assert_ne!(thinking,"max");
+  f.shutdown().await;
+ }
+
+ #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
  async fn manual_auto_lock_and_new_session_inheritance_are_explicit_and_durable() {
   let f=Fixture::new();let sid=f.create();
   f.service.session_update(&f.admin,command("manual-high",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"baseline_tier":"high","thinking":"high"}}))).await.unwrap();

@@ -1770,7 +1770,7 @@ export function App() {
     running: running(),
     policyId: activeSession()?.policyId,
     delivery: delivery(),
-    onTier: (v: string) => void (v === "auto" ? changeSession({ auto_tier_selection: { ...selection(), tier_auto: true } }) : changeSession({ baseline_tier: v })),
+    onTier: (v: string) => void (v === "auto" ? changeSession({ auto_tier_selection: { ...selection(), tier_auto: true } }) : changeSession({ baseline_tier: v, explicit_model: null, thinking: null })),
     onModel: (t: TierBindingTarget) => void changeSession({ explicit_model: t.provider_id + "/" + t.model_id, thinking: t.default_thinking }, t),
     onAutoThinking: () => void changeSession({ auto_tier_selection: { ...selection(), effort_auto: true } }),
     onBaseline: (v: string) => { const s = selection(); void changeSession({ auto_tier_selection: { ...s, ...(autoConfig()?.auto_tier_mode === "tier" ? { baseline_tier: v } : { baseline_effort: v }) } }); },
