@@ -707,7 +707,19 @@ impl ProviderRegistry {
             }
             agy_mcp.set_image_delivery(request.session_id.as_str(), resume_store.clone(), vision);
             let cache_ttl_secs = keeper_policy.ttl_secs;
-            let cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking});
+            use harness_types::UsageBillingProfile as Profile;
+            let billing_profile = if entry.kind == "chatgpt" {
+                Profile::ChatGptSubscription
+            } else {
+                harness_providers::direct_usage_billing_profile(&entry.kind, &entry.base_url)
+            };
+            let route = if entry.kind == "chatgpt" { "chatgpt_oauth" } else { "api" };
+            // Only the meter corrects a bucket inherited from the rejected route.
+            // Never change request preparation, validation or routing for accounting.
+            let metering_bucket = if fallback_reason.is_some() {
+                harness_providers::resolve_quota_bucket(&request.provider_id, &expanded_model, None, None)
+            } else { request.quota_bucket_id.clone() };
+            let mut cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"effective_model_id":expanded_model,"quota_bucket_id":metering_bucket,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking,"route":route,"billing_profile":billing_profile});
 
             if let Some(reason) = fallback_reason {
                 append_observed_event(
@@ -767,7 +779,14 @@ impl ProviderRegistry {
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "claude_bridge".to_owned(),
                 })?;
-                let interactive = claude.channel() == harness_providers::ClaudeChannel::InteractiveCli;
+                let channel = claude.channel();
+                let interactive = channel == harness_providers::ClaudeChannel::InteractiveCli;
+                cache_identity["route"] = json!(format!("claude_{}", channel.as_str()));
+                // Explicit SDK API-key mode is not subscription usage. Do not
+                // inherit the subscription assumptions or guess its invoice.
+                cache_identity["billing_profile"] = json!(if harness_providers::claude_bridge::claude_api_key_mode() {
+                    Profile::Unknown
+                } else { Profile::ClaudeSubscription });
                 let origin = request.messages.iter().rev().find(|message| {
                     matches!(message.source, Provenance::User { .. })
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
@@ -1226,6 +1245,7 @@ impl ProviderRegistry {
                 return Ok(with_request_backend(wrapped, gw_identity));
             }
             if entry.kind == "agy" {
+                cache_identity["route"] = json!("agy_native");
                 let cancel = cancel.child_token();
                 request.model_id = expanded_model;
                 if request

@@ -3,7 +3,7 @@
 //! 支持特性 / Supported features:
 //! - 按模型能力校验 `ThinkingLevel`：`Off` 明确发送 `"none"`，拒绝不支持的 `Off`/`XHigh`（B3）
 //! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认不回传（含工具循环），显式关闭摘除才原样重放（B2）
-//! - 端到端保留 `quota_bucket_id`（U1），区分 OpenAI 未知缓存写 `cache_write_known = false`（U3）
+//! - Quota buckets survive normalization; optional OpenAI write counts are not inferred.
 //! - 提前 EOF 报错并丢弃未确认工具调用（S2）、真实 `input_image` 解析（O1）、配置密钥脱敏与超时（SEC1/SEC2）
 
 use std::collections::BTreeMap;
@@ -177,6 +177,8 @@ impl RequestProvider for ResponsesProvider {
         let retry_policy = self.config.retry_policy.clone();
         let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
         let url = resolve_v1_endpoint(&self.config.base_url, "responses");
+        let read_openai_cache_writes = crate::direct_usage_billing_profile("responses", &self.config.base_url)
+            == harness_types::UsageBillingProfile::OpenAiApi;
         let api_key = self
             .config
             .api_key
@@ -210,7 +212,8 @@ impl RequestProvider for ResponsesProvider {
                 body,
             };
             let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
-            let decoder = ResponsesStreamDecoder::new(bucket);
+            let mut decoder = ResponsesStreamDecoder::new(bucket);
+            decoder.read_openai_cache_writes = read_openai_cache_writes;
             Ok(sse_bytes_to_model_stream_with_idle_timeout(
                 resp.stream,
                 decoder,
@@ -486,6 +489,8 @@ pub struct ResponsesStreamDecoder {
     saw_any_event: bool,
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,
+    // The subscription adapter and compatible relays are not the direct pricing protocol.
+    read_openai_cache_writes: bool,
 }
 
 impl ResponsesStreamDecoder {
@@ -497,6 +502,7 @@ impl ResponsesStreamDecoder {
             saw_any_event: false,
             saw_terminal_event: false,
             requested_service_tier: None,
+            read_openai_cache_writes: false,
         }
     }
 
@@ -529,23 +535,126 @@ impl ResponsesStreamDecoder {
             .pointer("/input_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let uncached_input = total_input.saturating_sub(cache_read_tokens);
+        let non_read_input = total_input.saturating_sub(cache_read_tokens);
+        let details = &usage["input_tokens_details"];
+        let writes = if self.read_openai_cache_writes {
+            let buckets = &details["cache_write_tokens_details"];
+            let split = match (buckets["ttl_30m_tokens"].as_u64(), buckets["ttl_12h_tokens"].as_u64()) {
+                (Some(short), Some(long)) => short.checked_add(long).map(|sum| (short, long, sum)),
+                _ => None,
+            };
+            let total = match details.get("cache_write_tokens") {
+                Some(total) => total.as_u64(),
+                None => split.map(|(_, _, sum)| sum),
+            }.filter(|&total| cache_read_tokens <= total_input && total <= non_read_input);
+            let split = split.filter(|(_, _, sum)| Some(*sum) == total);
+            (total, split)
+        } else { (None, None) };
+        let (cache_write_total, split) = writes;
         let reasoning_tokens = usage
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64);
         TokenUsage {
-            input_tokens: uncached_input,
+            // Official Responses writes and reads are disjoint subsets of input;
+            // exclude both from ordinary input. Missing/inconsistent writes stay unknown.
+            input_tokens: non_read_input - cache_write_total.unwrap_or(0),
             output_tokens,
             cache_read_tokens,
-            // U3: OpenAI Responses 不单独报告 cache_write，标记为 unknown (false)。
-            cache_write_tokens: 0,
+            cache_write_tokens: cache_write_total.unwrap_or(0),
             reasoning_tokens,
-            cache_write_known: false,
+            cache_write_known: cache_write_total.is_some(),
             cache_write_5m_tokens: None,
             cache_write_1h_tokens: None,
+            cache_write_30m_tokens: split.map(|(short, _, _)| short),
+            cache_write_12h_tokens: split.map(|(_, long, _)| long),
             quota_bucket_id: Some(self.quota_bucket_id.clone()),
         }
     }
+}
+
+#[tokio::test]
+async fn native_responses_meters_reported_openai_writes_without_applying_them_to_relays() {
+    use std::task::{Context, Poll};
+    struct BytesOnce(Option<bytes::Bytes>);
+    impl futures_core::Stream for BytesOnce {
+        type Item = Result<bytes::Bytes, ProviderError>;
+        fn poll_next(mut self: std::pin::Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.take().map(Ok))
+        }
+    }
+    struct Mock(Value);
+    impl HttpTransport for Mock {
+        fn post_sse(&self, _: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<crate::HttpSseResponse, crate::HttpTransportError>> {
+            let data = json!({ "type":"response.completed", "response":{"status":"completed","usage":self.0} });
+            Box::pin(async move {
+                Ok(crate::HttpSseResponse { status: 200, stream: Box::pin(BytesOnce(Some(
+                    bytes::Bytes::from(format!("event: response.completed\ndata: {data}\n\n"))
+                ))) })
+            })
+        }
+    }
+
+    let usage = json!({
+        "input_tokens":12000,"output_tokens":100,
+        "input_tokens_details":{
+            "cached_tokens":4000, "cache_write_tokens":7000,
+            "cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}
+        },
+        "output_tokens_details":{"reasoning_tokens":20}
+    });
+    let decode = async |base_url: &str, usage: Value| {
+        let provider = ResponsesProvider::with_transport(ResponsesConfig {
+            base_url: base_url.into(), api_key: Some("fixture-not-a-key".into()), ..Default::default()
+        }, Arc::new(Mock(usage)));
+        let wire = provider.prepare(PreparedRequest {
+            session_id: "fixture".into(), run_id: "r".into(), step_id: "s".into(),
+            provider_id: "openai".into(), model_id: "gpt-5".into(), tier: harness_types::Tier::Low,
+            thinking: harness_types::ThinkingLevel::Low, quota_bucket_id: "fixture".into(),
+            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 100,
+        }).unwrap();
+        let mut stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+        while let Some(event) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            if let ModelEvent::Usage { usage } = event.unwrap() { return usage; }
+        }
+        panic!("no usage on completed response");
+    };
+    let official = "https://api.openai.com/v1";
+    let u = decode(official, usage.clone()).await;
+    assert_eq!((u.input_tokens,u.cache_read_tokens,u.cache_write_tokens,u.total_input_tokens()), (1000,4000,7000,12000));
+    assert_eq!((u.output_tokens,u.reasoning_tokens), (100,Some(20)));
+    assert_eq!((u.cache_write_30m_tokens,u.cache_write_12h_tokens), (Some(3000),Some(4000)));
+    assert_eq!((u.cache_write_5m_tokens,u.cache_write_1h_tokens), (None,None));
+    assert!(u.cache_write_known);
+
+    // Existing compatible gateways may emit look-alike fields; no new billing categorization.
+    let relay = decode("https://relay.example/v1", usage.clone()).await;
+    assert_eq!((relay.input_tokens,relay.cache_write_known,relay.cache_write_30m_tokens), (8000,false,None));
+
+    let mut total_only = usage.clone();
+    total_only["input_tokens_details"].as_object_mut().unwrap().remove("cache_write_tokens_details");
+    let u = decode(official, total_only).await;
+    assert!(u.cache_write_known);
+    assert_eq!((u.input_tokens,u.cache_write_tokens,u.cache_write_30m_tokens), (1000,7000,None));
+
+    let mut wrong_split = usage.clone();
+    wrong_split["input_tokens_details"]["cache_write_tokens_details"]["ttl_30m_tokens"] = json!(5000);
+    let u = decode(official, wrong_split).await;
+    assert!(u.cache_write_known);
+    assert_eq!((u.input_tokens,u.cache_write_tokens,u.cache_write_12h_tokens), (1000,7000,None));
+
+    let mut impossible = usage.clone();
+    impossible["input_tokens_details"]["cache_write_tokens"] = json!(9000);
+    let u = decode(official, impossible).await;
+    assert_eq!((u.input_tokens,u.cache_write_known,u.cache_write_30m_tokens), (8000,false,None));
+
+    let mut absent = usage.clone();
+    absent["input_tokens_details"] = json!({"cached_tokens":4000});
+    let u = decode(official, absent.clone()).await;
+    assert_eq!((u.input_tokens,u.cache_write_known,u.cache_write_12h_tokens), (8000,false,None));
+    absent["input_tokens_details"]["cache_write_tokens"] = json!(0);
+    absent["input_tokens_details"]["cache_write_tokens_details"] = json!({"ttl_30m_tokens":0,"ttl_12h_tokens":0});
+    let u = decode(official, absent).await;
+    assert_eq!((u.input_tokens,u.cache_write_known,u.cache_write_12h_tokens), (8000,true,Some(0)));
 }
 
 #[test]

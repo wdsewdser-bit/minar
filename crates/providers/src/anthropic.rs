@@ -880,6 +880,8 @@ impl AnthropicStreamDecoder {
             cache_write_known: true,
             cache_write_5m_tokens: self.cache_write_5m_tokens,
             cache_write_1h_tokens: self.cache_write_1h_tokens,
+            cache_write_30m_tokens: None,
+            cache_write_12h_tokens: None,
             quota_bucket_id: Some(self.quota_bucket_id.clone()),
         }
     }

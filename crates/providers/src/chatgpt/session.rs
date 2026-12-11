@@ -918,13 +918,38 @@ impl RequestProvider for SessionProvider {
                 }
                 ok => ok,
             };
+            let account_ref = metering_account_ref(&account.record.key);
             if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_,_)| k == &key) {
                 *binding = (key, account, provider, Some(replay_wire.payload));
             }
-            result
+            result.map(|inner| Box::pin(MeteredAccountStream { account_ref: Some(account_ref), inner }) as ModelStream)
         })
     }
 }
+
+fn metering_account_ref(local_key: &str) -> String {
+    blake3::Hash::from_bytes(blake3::derive_key("Minar metering account reference v1", local_key.as_bytes()))
+        .to_hex().to_string()
+}
+
+struct MeteredAccountStream {
+    account_ref: Option<String>,
+    inner: ModelStream,
+}
+impl futures_core::Stream for MeteredAccountStream {
+    type Item = Result<harness_types::ModelEvent, ProviderError>;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(account_ref) = self.account_ref.take() {
+            return std::task::Poll::Ready(Some(Ok(harness_types::ModelEvent::NativeItemCaptured {
+                item: harness_types::NativeItem {
+                    backend: "chatgpt".into(), kind: "metering_account".into(), payload: json!({"account_ref": account_ref}),
+                },
+            })));
+        }
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
 fn provider_error(e: AuthError) -> ProviderError {
     ProviderError::AuthRequired {
         message: format!("{e}; sign in again or explicitly select CPA / API key"),

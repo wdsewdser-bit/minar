@@ -5726,7 +5726,7 @@ async fn execute_shadow_consult<B: RuntimeBackend>(
         };
         // Reuse stream metering without passing cache observations or native items to the actor.
         let (ignored_observations, _) = mpsc::channel(1);
-        let output = collect_step(stream, cancel.clone(), request.provider_id.0, meter,
+        let output = collect_step(stream, cancel.clone(), meter,
             None, None, Default::default(), clock, ignored_observations, FenceSlot::default(),
             StepModelOutput::default(), false).await?;
         let text = consult_prefix(output.text.trim(), 8192);
@@ -5775,7 +5775,6 @@ async fn execute_backend_step<B: RuntimeBackend>(
             _ = backend.at_cache_rebuild(&req.provider_id) => {},
         }
     }
-    let usage_backend = req.provider_id.as_str().to_owned();
     let stream = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -5783,12 +5782,12 @@ async fn execute_backend_step<B: RuntimeBackend>(
     };
     if let Some(dispatch) = dispatch { dispatch.confirm()?; }
 
-    collect_step(stream, cancel, usage_backend, meter, store, bg_context_sink, context_sample, clock,
+    collect_step(stream, cancel, meter, store, bg_context_sink, context_sample, clock,
         cache_observations, fence, StepModelOutput::default(), false).await
 }
 
 async fn collect_step(
-    mut stream: ModelStream, cancel: CancellationToken, usage_backend: String,
+    mut stream: ModelStream, cancel: CancellationToken,
     mut meter: hot::StepMeter, store: Option<Arc<Store>>,
     bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>, context_sample: Arc<std::sync::atomic::AtomicU64>,
     clock: Arc<dyn Clock>, cache_observations: mpsc::Sender<CacheRequestObservation>, fence: FenceSlot,
@@ -5834,6 +5833,13 @@ async fn collect_step(
                     meter.resume_after_fence(store.clone());
                     continue;
                 }
+                if item.kind == "request_backend" {
+                    meter.observe_effective_route(&item.payload);
+                }
+                if item.backend == "chatgpt" && item.kind == "metering_account" {
+                    meter.observe_effective_account(item.payload["account_ref"].as_str());
+                    continue; // Do not attach account metadata to conversation history.
+                }
                 if item.kind == "actual_model" { meter.actual_model = item.payload["model"].as_str().map(str::to_owned); }
                 if item.backend == "responses" && item.kind == "service_tier" {
                     if let Some(tier) = item.payload["service_tier"].as_str() { meter.service_tier = Some(tier.to_owned()); }
@@ -5869,6 +5875,8 @@ async fn collect_step(
                         cache_write_1h_tokens: usage
                             .cache_write_1h_tokens
                             .or(prev.cache_write_1h_tokens),
+                        cache_write_30m_tokens: usage.cache_write_30m_tokens.or(prev.cache_write_30m_tokens),
+                        cache_write_12h_tokens: usage.cache_write_12h_tokens.or(prev.cache_write_12h_tokens),
                         quota_bucket_id: usage.quota_bucket_id.or(prev.quota_bucket_id),
                     },
                 });
@@ -5944,7 +5952,7 @@ async fn collect_step(
     }
 
     if let Some(usage) = &last_usage {
-        native_items.push(harness_types::NativeItem { backend:usage_backend, kind:"token_usage".into(), payload:serde_json::json!(usage) });
+        native_items.push(harness_types::NativeItem { backend:meter.effective_provider().to_owned(), kind:"token_usage".into(), payload:serde_json::json!(usage) });
     }
     Ok(StepModelOutput {
         native_items,

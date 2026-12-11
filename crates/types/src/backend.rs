@@ -162,6 +162,20 @@ pub enum ControlLevel {
     Turn,
 }
 
+/// Trust boundary for pricing, not a claim that a request was charged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageBillingProfile {
+    #[default]
+    Unknown,
+    #[serde(rename = "openai_api")]
+    OpenAiApi,
+    AnthropicApi,
+    #[serde(rename = "chatgpt_subscription")]
+    ChatGptSubscription,
+    ClaudeSubscription,
+}
+
 /// 规范化 Token 用量统计 / Normalized token usage report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -183,6 +197,12 @@ pub struct TokenUsage {
     /// 1-hour TTL cache write token breakdown (e.g. Anthropic ephemeral_1h_input_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<u64>,
+    /// OpenAI Responses 30-minute writes; distinct from Anthropic 5m/1h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m_tokens: Option<u64>,
+    /// OpenAI Responses 12-hour writes; distinct from Anthropic 5m/1h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h_tokens: Option<u64>,
     /// 本次请求解析出的归属配额桶 ID / Resolved quota bucket ID for this request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_bucket_id: Option<QuotaBucketId>,
