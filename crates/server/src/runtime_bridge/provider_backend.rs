@@ -412,7 +412,7 @@ impl RuntimeBackend for SessionBackend {
         input_control: Arc<harness_runtime::TurnInputControl>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         *self.provider.lock().expect("provider") = request.provider_id.as_str().to_owned();
-        let Some(child) = &self.api_child else { return self.registry.run_step_with_origin(request, cancel, None, dispatch, input_control); };
+        let Some(child) = &self.api_child else { return self.registry.run_step_after_initial_check(request, cancel, None, dispatch, input_control); };
         let child = Arc::clone(child);
         let registry = Arc::clone(&self.registry);
         let id = self.session_id.clone();
@@ -426,7 +426,7 @@ impl RuntimeBackend for SessionBackend {
             registry.child_cache_start(request.clone());
             None
         };
-        let stream = registry.run_step_with_origin(request, cancel, Some(Arc::clone(&child)), None, input_control);
+        let stream = registry.run_step_after_initial_check(request, cancel, Some(Arc::clone(&child)), None, input_control);
         Box::pin(async move {
             let stream = stream.await?;
             if let Some((request, started)) = resident_baseline {
@@ -476,6 +476,30 @@ impl RuntimeBackend for ProviderRegistry {
 }
 
 impl ProviderRegistry {
+    fn run_step_after_initial_check(
+        self: &Arc<Self>,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+        child: Option<Arc<subagent::api::Execution>>,
+        dispatch: Option<Arc<harness_runtime::StepDispatch>>,
+        input_control: Arc<harness_runtime::TurnInputControl>,
+    ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        let Some(mut checked) = self.initial_provider_check(request.provider_id.as_str()) else {
+            return self.run_step_with_origin(request, cancel, child, dispatch, input_control);
+        };
+        let registry = Arc::clone(self);
+        Box::pin(async move {
+            // Admission/replay locks are not held here. An interrupted turn
+            // must never send a request when the selected probe later finishes.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                _ = checked.changed() => {}
+            }
+            registry.run_step_with_origin(request, cancel, child, dispatch, input_control).await
+        })
+    }
+
     fn run_isolated_consult(&self, mut request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
             // These routes can resume a native transcript or execute tools.

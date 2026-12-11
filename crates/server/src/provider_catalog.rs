@@ -3,6 +3,29 @@ use std::{collections::BTreeMap, path::PathBuf, sync::{Arc,Mutex}};
 use harness_providers::catalog::{ProviderConfig,assemble,inspect_with_clock_options};
 use serde_json::{json,Value};
 use crate::{auth::Device, runtime_bridge::{ProviderEntry,ProviderRegistry}, Error,Result};
+use std::time::Duration;
+use tokio::sync::watch;
+
+// Long enough for the existing Claude auth + discovery pair; a stalled catalog
+// must not hold even a *selected* route in the boot state indefinitely.
+const INITIAL_CHECK_LIMIT: Duration = Duration::from_secs(35);
+
+fn log_claude_self_check(report: harness_providers::claude_bridge::ClaudeSelfCheckReport) {
+    if !report.available {
+        eprintln!(
+            "Warning: claude-bridge unavailable/degraded: {}",
+            report.error.as_deref().unwrap_or("unknown error")
+        );
+    } else if !report.rewind_available {
+        eprintln!(
+            "Warning: claude-bridge rewind_available=false (degraded to window-handoff only): {}",
+            report.error.as_deref().unwrap_or("self-check failed")
+        );
+    }
+    for w in &report.warnings {
+        eprintln!("Warning: claude-bridge [{}]: {}", w.code, w.message);
+    }
+}
 
 #[derive(Default)]
 pub struct Catalog {
@@ -11,6 +34,7 @@ pub struct Catalog {
     pub(crate) path:Mutex<Option<PathBuf>>,
     pub(crate) save_lock:Mutex<ConfigGenerations>,
     auth_failures:Mutex<BTreeMap<String,Value>>,
+    initial_checks: Mutex<Option<BTreeMap<String, watch::Receiver<()>>>>,
 }
 #[derive(Default)]
 pub(crate) struct ConfigGenerations {
@@ -77,7 +101,80 @@ impl ProviderRegistry {
     pub fn catalog_available(&self,id:&str)->Option<bool>{self.catalog.states.lock().unwrap().get(id).and_then(|v|v["available"].as_bool())}
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
-        json!({"items": specs.values().filter(|p|p.id!="chatgpt").chain(specs.values().filter(|p|p.id=="chatgpt")).map(|p|states.get(&p.id).cloned().unwrap_or_else(||json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"reason":"检测中 / Checking","checked_at_ms":null,"models_source":"fallback","models_supplemental":p.models.iter().filter(|id|p.kind.starts_with("claude") && harness_providers::catalog::CLAUDE_KNOWN_AVAILABLE.contains(&id.as_str())).collect::<Vec<_>>()}))).collect::<Vec<_>>()})
+        let initial = self.catalog.initial_checks.lock().unwrap();
+        let items: Vec<_> = specs.values().filter(|p|p.id!="chatgpt")
+            .chain(specs.values().filter(|p|p.id=="chatgpt"))
+            .map(|p| states.get(&p.id).cloned().unwrap_or_else(|| {
+                // Keep older clients' Boolean field, but never publish a false
+                // catalog verdict to the route selector before a check completes.
+                let checking = initial.as_ref().is_none_or(|checks| {
+                    checks.get(&p.id).is_some_and(|done| done.has_changed().is_ok())
+                });
+                json!({
+                    "provider_id": p.id, "kind": p.kind, "base_url": p.base_url,
+                    "api_key_env": p.api_key_env, "models": p.models,
+                    "available": false, "connectivity": "unchecked",
+                    "conversation_status": if checking { "checking" } else { "unknown" },
+                    "reason": if checking { "检测中 / Checking" } else { "尚未确认 / Unconfirmed" },
+                    "checked_at_ms": null, "models_source": "fallback",
+                    "models_supplemental": p.models.iter().filter(|id|
+                        p.kind.starts_with("claude") &&
+                        harness_providers::catalog::CLAUDE_KNOWN_AVAILABLE.contains(&id.as_str())
+                    ).collect::<Vec<_>>()
+                })
+            }))
+            .collect();
+        json!({"items": items})
+    }
+
+    /// Start cold-launch probes once, without making the listener depend on
+    /// their completion. Waiters share completion, never start another probe.
+    pub fn start_initial_provider_checks(self: &Arc<Self>) {
+        let specs = self.catalog.specs.lock().unwrap();
+        let mut initial = self.catalog.initial_checks.lock().unwrap();
+        if initial.is_some() {
+            return;
+        }
+        self.prime_chatgpt_route();
+        let claude_done = specs.values().any(|p| p.kind.starts_with("claude"))
+            .then(|| self.claude_bridge())
+            .flatten()
+            .map(|bridge| {
+                let (done, completion) = watch::channel(());
+                tokio::spawn(async move {
+                    let _done = done;
+                    match tokio::time::timeout(INITIAL_CHECK_LIMIT, bridge.startup_self_check()).await {
+                        Ok(report) => log_claude_self_check(report),
+                        Err(_) => eprintln!("Warning: Claude startup self-check did not finish in time"),
+                    }
+                });
+                completion
+            });
+        let mut checks = BTreeMap::new();
+        for p in specs.values() {
+            let (done, completion) = watch::channel(());
+            let registry = Arc::clone(self);
+            let id = p.id.clone();
+            checks.insert(id.clone(), completion);
+            let self_check = claude_done.clone().filter(|_| p.kind.starts_with("claude"));
+            tokio::spawn(async move {
+                let _done = done;
+                let work = async {
+                    let _ = registry.check_provider(&id).await;
+                    if let Some(mut self_check) = self_check {
+                        let _ = self_check.changed().await;
+                    }
+                };
+                let _ = tokio::time::timeout(INITIAL_CHECK_LIMIT, work).await;
+            });
+        }
+        *initial = Some(checks);
+    }
+
+    pub(crate) fn initial_provider_check(&self, id: &str) -> Option<watch::Receiver<()>> {
+        let checks = self.catalog.initial_checks.lock().unwrap();
+        let done = checks.as_ref()?.get(id)?;
+        done.has_changed().ok().map(|_| done.clone())
     }
     // Caller holds save_lock from generation validation through publication.
     fn persist_provider_models_locked(&self, id: &str, models: &[String]) -> Result<()> {
