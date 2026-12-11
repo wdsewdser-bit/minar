@@ -1053,6 +1053,24 @@ fn resolve_target_from_store(
         .map_err(RuntimeError::from)
 }
 
+// The prepared event identifies the writer. Ultra leads can own writable members
+// whose writes never enter the root or lead stream. Follow durable session ancestry
+// (not live jobs), stay in the workspace, and keep legacy global journal entries.
+// Reuse the scope for both rewind candidates and forward-checkpoint protection.
+// Materialize the workspace children so SQLite can index parents for the recursive join.
+const REWIND_FILE_SOURCES: &str = "
+    WITH RECURSIVE workspace_children(id, parent_id) AS MATERIALIZED (
+        SELECT id, parent_session_id FROM session WHERE workspace_id = ?1 AND parent_session_id IS NOT NULL
+    ), rewind_session_tree(id) AS (
+        SELECT id FROM session WHERE id = ?3 AND workspace_id = ?1
+        UNION
+        SELECT child.id FROM workspace_children child
+        JOIN rewind_session_tree parent ON child.parent_id = parent.id
+    ), rewind_file_sources(id) AS (
+        SELECT id FROM rewind_session_tree
+        UNION ALL SELECT 'global'
+    )";
+
 fn query_file_changes_after_cut(
     store: &Store,
     workspace_id: &WorkspaceId,
@@ -1063,8 +1081,9 @@ fn query_file_changes_after_cut(
     let sid = session_id.0.clone();
     store
         .read_with(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT fc.id, fc.workspace_id, fc.call_id, fc.source_checkpoint_id,
+            let mut stmt = conn.prepare(&format!(
+                "{REWIND_FILE_SOURCES}
+                 SELECT fc.id, fc.workspace_id, fc.call_id, fc.source_checkpoint_id,
                         fc.path_display, fc.path_key, fc.operation,
                         fc.before_exists, fc.before_blob_hash, fc.before_blake3,
                         fc.after_exists, fc.after_blob_hash, fc.after_blake3,
@@ -1074,11 +1093,9 @@ fn query_file_changes_after_cut(
                  WHERE fc.workspace_id = ?1
                    AND fc.phase != 'restored'
                    AND fc.checkpoint_gseq > ?2
-                   AND (e.stream_id IN (?3, 'global') OR EXISTS (
-                       SELECT 1 FROM session child WHERE child.id=e.stream_id AND child.parent_session_id=?3
-                   ))
+                   AND e.stream_id IN (SELECT id FROM rewind_file_sources)
                  ORDER BY fc.prepared_gseq ASC, fc.id ASC",
-            )?;
+            ))?;
             let mut rows = stmt.query((ws.as_str(), file_change_cut as i64, sid.as_str()))?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -1650,12 +1667,11 @@ fn execute_store_revert_inner(
     // 预检前置：加载并校验全部快照 Blob 与磁盘只读哈希，任一缺失或损坏则零盘改动失败。
     let prepared_files = if do_files {
         let unreachable: bool = store.read_with(|c| Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_change fc JOIN event source ON source.gseq=fc.prepared_gseq
+            &format!("{REWIND_FILE_SOURCES}
+             SELECT EXISTS(SELECT 1 FROM file_change fc JOIN event source ON source.gseq=fc.prepared_gseq
              WHERE fc.workspace_id=?1 AND fc.phase='restored' AND fc.completed_gseq>?2
-             AND (source.stream_id IN (?3,'global') OR EXISTS (
-                 SELECT 1 FROM session child WHERE child.id=source.stream_id AND child.parent_session_id=?3
-             ))
-              AND fc.checkpoint_gseq <= ?2)",
+             AND source.stream_id IN (SELECT id FROM rewind_file_sources)
+             AND fc.checkpoint_gseq <= ?2)"),
              (resolved.workspace_id.as_str(), resolved.file_change_cut, req.session_id.as_str()), |r| r.get(0),
          )?))?;
         if unreachable {
