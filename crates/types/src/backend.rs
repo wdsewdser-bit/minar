@@ -60,7 +60,8 @@ pub struct RequestCapabilities {
     pub can_tail_strip_thinking: bool,
     /// 闪回能力在运行时是否可用（桥接启动自检结果；失败时退化为仅换窗瘦身并告警）/ Runtime self-check result for rewind availability.
     pub rewind_available: bool,
-    /// 缓存有效期（秒）：Claude 订阅 3600；原生 API 取各供应商默认（Anthropic 300 等）/ Per-channel cache TTL in seconds.
+    /// 通道缓存有效期（秒）；0 表示未指定，不能据此判定缓存过期。
+    /// Per-channel cache TTL in seconds; zero means unspecified, not immediately expired.
     pub cache_ttl_secs: u64,
     /// 思考文本流可用性 / Availability of thinking text in backend output.
     pub thinking_text_available: ThinkingTextAvailability,
