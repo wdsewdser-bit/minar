@@ -306,6 +306,199 @@ fn base_prepared_request(provider: &str, model: &str) -> PreparedRequest {
 }
 
 #[tokio::test]
+async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
+    use harness_types::features::{tool_surface_for_features, HarnessFeatures};
+
+    fn frame(sse: &mut String, kind: &str, mut payload: Value) {
+        payload["type"] = json!(kind);
+        sse.push_str(&format!("event: {kind}\ndata: {payload}\n\n"));
+    }
+
+    fn reply(id: &str, tool_cases: &[Value], stop_reason: &str) -> MockOutcome {
+        let mut sse = String::new();
+        frame(
+            &mut sse,
+            "message_start",
+            json!({
+                "message": {"id": id, "type": "message", "role": "assistant",
+                    "usage": {"input_tokens": 11, "output_tokens": 0}}
+            }),
+        );
+        for (index, case) in tool_cases.iter().enumerate() {
+            frame(
+                &mut sse,
+                "content_block_start",
+                json!({
+                    "index": index,
+                    "content_block": {"type":"tool_use", "id":case["id"], "name":"run_code", "input":{}}
+                }),
+            );
+            frame(
+                &mut sse,
+                "content_block_delta",
+                json!({
+                    "index": index,
+                    "delta": {"type":"input_json_delta", "partial_json":case["input"].to_string()}
+                }),
+            );
+            frame(&mut sse, "content_block_stop", json!({"index": index}));
+        }
+        frame(
+            &mut sse,
+            "message_delta",
+            json!({
+                "delta": {"stop_reason":stop_reason, "stop_sequence":null},
+                "usage": {"output_tokens":4}
+            }),
+        );
+        frame(&mut sse, "message_stop", json!({}));
+        MockOutcome::StreamChunks {
+            bytes: sse.into_bytes(),
+            chunk_size: 17,
+        }
+    }
+
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../bridge/mcp/fixtures/verification-wire.json"
+    ))
+    .unwrap();
+    let transport = MockTransport::with_outcomes(vec![
+        reply("msg_offline_actions", &cases, "tool_use"),
+        reply("msg_offline_done", &[], "end_turn"),
+    ]);
+    let provider = AnthropicProvider::with_transport(anthropic_test_config(), transport.clone());
+    let mut request = base_prepared_request("anthropic", "claude-opus-5-5");
+    let mut features = HarnessFeatures::ultra_saver();
+    features.targeted_verify = true;
+    features.proof_carrying_patch = true;
+    request.tools_schema = tool_surface_for_features(&features);
+    request.messages.truncate(1);
+    let stream = provider
+        .start(
+            provider.prepare(request.clone()).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let events = collect_model_events(stream)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(matches!(
+        events.last(), Some(ModelEvent::Finished { finish_reason, .. }) if finish_reason == "tool_calls"
+    ));
+    let calls: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            ModelEvent::ToolCall {
+                call_id,
+                name,
+                input,
+            } => Some(Block::ToolUse {
+                call_id,
+                name,
+                input,
+                rationale: None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), cases.len());
+    let mut results = Vec::new();
+    for (call, case) in calls.iter().zip(&cases) {
+        let Block::ToolUse {
+            call_id,
+            name,
+            input,
+            ..
+        } = call
+        else {
+            unreachable!()
+        };
+        assert_eq!(call_id.as_str(), case["id"].as_str().unwrap());
+        assert_eq!(name, "run_code");
+        assert_eq!(input, &case["input"]);
+        results.push(Block::ToolResult {
+            call_id: call_id.clone(),
+            content: case["result"].to_string(),
+            is_error: case["is_error"].as_bool().unwrap(),
+            artifact_ref: None,
+            images: Vec::new(),
+        });
+    }
+    // Inject tool outputs directly. Never evaluate the supplied run_code.
+    request.messages.extend([
+        sample_message("offline_calls", 2, Role::Assistant, calls, true, false),
+        sample_message("offline_results", 3, Role::Tool, results, true, false),
+    ]);
+    request.step_id = StepId::new("step_02");
+    let stream = provider
+        .start(provider.prepare(request).unwrap(), CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect_model_events(stream)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(matches!(
+        events.last(), Some(ModelEvent::Finished { native_finish_reason: Some(reason), .. }) if reason == "end_turn"
+    ));
+
+    let seen = transport.seen_requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let before = &seen[0].body;
+    let after = &seen[1].body;
+    assert_eq!(before["system"], after["system"]);
+    assert_eq!(before["tools"], after["tools"]);
+    let description = before["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "run_code")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("require_exact") && description.contains("proof_paths"));
+    let wire_results = |payload: &Value| -> Vec<(Value, Value, Value, Value)> {
+        payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|msg| {
+                msg["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|block| block["type"] == "tool_result")
+                    .map(|block| {
+                        (
+                            msg["role"].clone(),
+                            block["tool_use_id"].clone(),
+                            block["is_error"].clone(),
+                            block["content"].clone(),
+                        )
+                    })
+            })
+            .collect()
+    };
+    assert!(wire_results(before).is_empty());
+    assert_eq!(
+        wire_results(after),
+        cases
+            .iter()
+            .map(|case| (
+                json!("user"),
+                case["id"].clone(),
+                case["is_error"].clone(),
+                json!(case["result"].to_string())
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() {
     let raw = fixture_bytes("anthropic_stream.sse");
     let transport = MockTransport::single_stream(raw, 5);
