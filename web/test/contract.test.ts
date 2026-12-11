@@ -524,6 +524,7 @@ test("6. CAPABILITY_UNSUPPORTED (-32007) marks method unavailable without crashi
 
 import {
   bootstrapSessionSubscription,
+  refreshProviderCatalog,
   readArchivedSession,
   readOlderTimeline,
   readSessionEventsNewestFirst,
@@ -886,14 +887,16 @@ function syncBaseline(ws: MockWebSocket, key: string) {
   } });
 }
 
-test("bootstrap and automatic reconnect load both catalogs before subscribing to the open timeline only", async () => {
+test("bootstrap and automatic reconnect replay the chosen timeline before a slow catalog reply", async () => {
   MockWebSocket.instances = [];
   let applied = 0;
+  let catalogSettled = false;
   let reconnect: Promise<unknown> | undefined;
   let picked = "open";
   const boot = () => bootstrapSessionSubscription(client, {
     onProviders: () => { applied |= 1; },
     onTiers: () => { applied |= 2; },
+    onCatalogSettled: (loaded) => { catalogSettled = loaded; },
     applyDirectory: () => { applied |= 4; },
     activeSession: () => picked,
   });
@@ -906,43 +909,71 @@ test("bootstrap and automatic reconnect load both catalogs before subscribing to
     assert.equal(method(ws, 0), "initialize");
     reply(ws, 0, { log_epoch: "epoch-1", capabilities: {} });
   };
-  const drive = async (ws: MockWebSocket, id: string | null) => {
-    assert.deepEqual(ws.sent.map((req) => JSON.parse(req).method), ["initialize", "provider.list", "tier.list", "session.list"]);
-    assert.deepEqual(JSON.parse(ws.sent[3]).params, { limit: 500 });
-    reply(ws, 3, { items: [
+  const replay = async (ws: MockWebSocket, id: string | null) => {
+    assert.deepEqual(ws.sent.map((req) => JSON.parse(req).method), ["initialize", "session.list", "provider.list", "tier.list"]);
+    assert.deepEqual(JSON.parse(ws.sent[1]).params, { limit: 500 });
+    reply(ws, 1, { items: [
       { session_id: "archived", archived: true }, { session_id: "other" },
       { session_id: "open" }, { session_id: "legacy-archived", state: "archived" },
     ] });
-    reply(ws, 1, { items: [] });
     await turn();
-    assert.equal(ws.sent.length, 4, "a pending tier.list must keep the subscription off the wire");
-    reply(ws, 2, { tiers: [], available_models: [] });
-    await turn();
+    assert.equal(applied, 4, "directory is applied without waiting for either catalog reply");
     const sub = JSON.parse(ws.sent[4]);
     assert.equal(sub.method, "event.subscribe");
-    assert.equal(applied, 7);
     assert.deepEqual(sub.params, { session_ids: id ? [id] : [], include_global: true, mode: "baseline" });
     reply(ws, 4, { subscription_key: id ?? "global", mode: "baseline", cut_gseq: "12" });
     syncBaseline(ws, id ?? "global");
   };
+  const catalog = async (ws: MockWebSocket) => {
+    assert.equal(catalogSettled, false);
+    reply(ws, 3, { tiers: [], available_models: [] });
+    reply(ws, 2, { items: [] });
+    await turn();
+    assert.equal(applied, 7);
+    assert.equal(catalogSettled, true);
+  };
   try {
     const connected = client.connect();
-    initialize(MockWebSocket.instances[0]);
+    const ws = MockWebSocket.instances[0];
+    initialize(ws);
     await connected;
     const first = boot();
     void first.catch(() => {}); // If a wire assertion fails, disconnect also rejects bootstrap.
-    await drive(MockWebSocket.instances[0], "open");
+    await replay(ws, "open");
     assert.deepEqual(await first, { count: 4, listSupported: true });
+    await catalog(ws);
 
     picked = "archived";
     applied = 0;
-    MockWebSocket.instances[0].close(1006, "link lost");
+    catalogSettled = false;
+    ws.close(1006, "link lost");
     await turn();
-    const ws = MockWebSocket.instances[1];
-    initialize(ws);
+    const next = MockWebSocket.instances[1];
+    initialize(next);
     await turn();
-    await drive(ws, null);
+    await replay(next, null);
     await reconnect;
+    await catalog(next);
+  } finally { client.disconnect(); }
+});
+
+test("superseded parallel catalog replies cannot overwrite newer provider and tier snapshots", async () => {
+  const { client, ws } = await connectMockClient();
+  const received: string[] = [];
+  const targets = {
+    onProviders: (rows: any[]) => { received.push(rows[0].provider_id); },
+    onTiers: (_: any[], models: any[]) => { received.push(models[0].model_id); },
+  };
+  try {
+    const older = refreshProviderCatalog(client, targets);
+    const newer = refreshProviderCatalog(client, targets);
+    reply(ws, 3, { items: [{ provider_id: "new provider" }] });
+    reply(ws, 4, { tiers: [], available_models: [{ model_id: "new model" }] });
+    await newer;
+    reply(ws, 1, { items: [{ provider_id: "old provider" }] });
+    reply(ws, 2, { tiers: [], available_models: [{ model_id: "old model" }] });
+    await older;
+    assert.deepEqual(received, ["new provider", "new model"]);
   } finally { client.disconnect(); }
 });
 
@@ -1068,14 +1099,13 @@ test("bootstrap keeps a global-only subscription if session.list is unsupported 
       const boot = bootstrapSessionSubscription(client, {
         onProviders: () => {}, onTiers: () => {}, applyDirectory: () => {}, activeSession: () => "archive",
       });
-      reply(ws, 1, { items: [] });
-      reply(ws, 2, { tiers: [], available_models: [] });
-      await turn();
+      reply(ws, 2, { items: [] });
+      reply(ws, 3, { tiers: [], available_models: [] });
       if (unsupported) {
-        ws.receiveJson({ jsonrpc: "2.0", id: JSON.parse(ws.sent[3]).id, error: {
+        ws.receiveJson({ jsonrpc: "2.0", id: JSON.parse(ws.sent[1]).id, error: {
           code: -32007, message: "CAPABILITY_UNSUPPORTED", data: { code_name: "CAPABILITY_UNSUPPORTED" },
         } });
-      } else reply(ws, 3, { items: [{ session_id: "archive", archived: true }] });
+      } else reply(ws, 1, { items: [{ session_id: "archive", archived: true }] });
       await turn();
       assert.deepEqual(JSON.parse(ws.sent[4]).params.session_ids, []);
       reply(ws, 4, { subscription_key: "global", mode: "baseline", cut_gseq: "12" });

@@ -1,12 +1,12 @@
 import { For, Show, createSignal } from "solid-js";
-import type { ProviderStatus } from "./providerCore.ts";
+import { providerAvailability, unavailableProviderLabel, type ProviderStatus } from "./providerCore.ts";
 import { validateProviderDraft, type ProviderDraft } from "./settingsSave.ts";
 import type { ProviderDeleteResult } from "./types.ts";
 import { Dialog, Icon, Select } from "./ui.tsx";
 import { zhOnly, zhReason } from "./prefs.ts";
 
 const CONNECTIVITY: Record<string, string> = { unchecked: "未检测", reachable: "可连通", unreachable: "不可连通" };
-const CONVERSATION: Record<string, string> = { unverified: "待验证", ready: "已验证", auth_invalid: "认证无效", unavailable: "不可用" };
+const CONVERSATION: Record<string, string> = { unverified: "待验证", checking: "检测中", unknown: "未确认", ready: "已验证", auth_invalid: "认证无效", unavailable: "不可用" };
 const SOURCE: Record<string, string> = { fallback: "回退列表", discovered: "已发现", sdk: "SDK", config: "配置", api: "接口拉取" };
 const KIND_OPTIONS = [
   { value: "chat_completions", label: "OpenAI chat" },
@@ -74,7 +74,8 @@ export function ProvidersSection(props: {
   const [adding, setAdding] = createSignal(false);
   const [del, setDel] = createSignal<{ id: string; refs: ProviderDeleteResult["references"] | null; busy: boolean; error: string; done?: ProviderDeleteResult } | null>(null);
   const status = (p: ProviderStatus) =>
-    p.conversation_status === "ready" ? ["ok", "可对话"] : p.available ? ["ac", "可连通 · 对话待验证"] : ["warn", "不可用"];
+    p.conversation_status === "ready" ? ["ok", "可对话"] : p.available ? ["ac", "可连通 · 对话待验证"] :
+      [providerAvailability(p) === "unavailable" ? "warn" : "ac", unavailableProviderLabel(p)];
   const save = (d: ProviderDraft) =>
     props.onSave({ id: d.id.trim(), kind: d.kind, base_url: d.url.trim(), api_key_env: d.keyEnv.trim(), models: props.items.find((p) => p.provider_id === d.id)?.models ?? [] });
   const builtin = (p: ProviderStatus) => p.provider_id === "chatgpt" || p.kind === "chatgpt";
@@ -123,7 +124,7 @@ export function ProvidersSection(props: {
               </Show>
               <dl class="facts">
                 <dt>地址</dt><dd class="mono wrap">{p.base_url || "—"}</dd>
-                <dt>检测时间</dt><dd>{p.checked_at_ms ? new Date(p.checked_at_ms).toLocaleString("zh-CN") : "检测中"}</dd>
+                <dt>检测时间</dt><dd>{p.checked_at_ms ? new Date(p.checked_at_ms).toLocaleString("zh-CN") : providerAvailability(p) === "checking" ? "检测中" : "—"}</dd>
                 <dt>连通性</dt><dd>{CONNECTIVITY[p.connectivity ?? "unchecked"] ?? p.connectivity} · 对话 {CONVERSATION[p.conversation_status ?? "unverified"] ?? p.conversation_status}</dd>
                 <Show when={p.api_key_env}><dt>密钥变量</dt><dd><span class="mono">{p.api_key_env}</span> · {p.key_set ? "已设置" : <span class="warn-text">未设置</span>}</dd></Show>
                 <Show when={p.kind === "agy" || p.kind.startsWith("claude")}>
