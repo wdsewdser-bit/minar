@@ -183,6 +183,18 @@ test("top bar follows the current provider: Claude bucket for Claude, cache only
   assert.equal(quotaWindowLabel({ id: "five_hour" } as never), "5 小时");
 });
 
+test("cache panel shows the observed probe, not its legacy flag", () => {
+  const cacheEvents = [ev(1, "cache.keepalive", {
+    hit: true, status: "succeeded", cache_outcome: "partial_read",
+    usage: { cache_read_tokens: 100, cache_write_tokens: 99_900, cache_write_known: true },
+  })];
+  const props = { order: [], buckets: {}, cacheMs: 1000, connection: "connected", cacheEvents };
+  const idle = visible(renderToString(() => QuotaDetails(props)));
+  assert.match(idle, /读取 100，另写入 99,900 缓存 token/);
+  const running = visible(renderToString(() => QuotaDetails({ ...props, turnRunning: true })));
+  assert.doesNotMatch(running, /最近保活/);
+});
+
 test("model picker shows only enabled pool models and keeps the saved one marked", () => {
   const p = { provider_id: "x", kind: "chat_completions", base_url: "", api_key_env: "K", available: true, reason: "ready", checked_at_ms: 1, key_set: true, models_source: "api", models: ["a", "b", "c"] };
   const pool = [{ provider_id: "x", model_id: "a", enabled: true }, { provider_id: "x", model_id: "b", enabled: false }];

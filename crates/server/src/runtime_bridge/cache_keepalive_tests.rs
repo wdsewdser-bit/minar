@@ -215,7 +215,16 @@ async fn agy_is_disabled_and_never_launches_probe_even_when_configured() {
         .await;
     assert!(result.unwrap_err().to_string().contains("已停用保活"));
 }
-struct KeeperRecorder(Mutex<Vec<WireRequest>>);
+struct KeeperRecorder {
+    sent: Mutex<Vec<WireRequest>>,
+    usage: Option<TokenUsage>,
+    fail_after_usage: bool,
+}
+impl KeeperRecorder {
+    fn new(usage: Option<TokenUsage>, fail_after_usage: bool) -> Arc<Self> {
+        Arc::new(Self { sent: Mutex::new(Vec::new()), usage, fail_after_usage })
+    }
+}
 impl RequestProvider for KeeperRecorder {
     fn capabilities(&self) -> RequestCapabilities {
         RequestCapabilities::native_api(3600)
@@ -230,20 +239,21 @@ impl RequestProvider for KeeperRecorder {
     ) -> harness_providers::BoxFuture<
         std::result::Result<harness_providers::ModelStream, ProviderError>,
     > {
-        self.0.lock().unwrap().push(w);
-        Box::pin(async {
-            Ok(Box::pin(futures_util::stream::iter(vec![
-                Ok(ModelEvent::TextDelta {
-                    text: "discard me".into(),
-                }),
-                Ok(ModelEvent::Usage {
-                    usage: TokenUsage {
-                        cache_read_tokens: 8000,
-                        output_tokens: 1,
-                        ..Default::default()
-                    },
-                }),
-            ])) as harness_providers::ModelStream)
+        self.sent.lock().unwrap().push(w);
+        let mut events = vec![Ok(ModelEvent::TextDelta {
+            text: "discard me".into(),
+        })];
+        if let Some(usage) = self.usage.clone() {
+            events.push(Ok(ModelEvent::Usage { usage }));
+        }
+        if self.fail_after_usage {
+            events.push(Err(ProviderError::Transport {
+                message: "fake probe failure after usage".into(),
+                retryable: false,
+            }));
+        }
+        Box::pin(async move {
+            Ok(Box::pin(futures_util::stream::iter(events)) as harness_providers::ModelStream)
         })
     }
 }
@@ -251,7 +261,11 @@ impl RequestProvider for KeeperRecorder {
 async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
     let f = Fixture::new();
     let sid = f.create();
-    let recorder = Arc::new(KeeperRecorder(Mutex::new(vec![])));
+    let recorder = KeeperRecorder::new(Some(TokenUsage {
+        cache_read_tokens: 8000,
+        output_tokens: 1,
+        ..Default::default()
+    }), false);
     f.service.registry.register(ProviderEntry {
         id: "chatgpt".into(),
         kind: "chatgpt".into(),
@@ -288,14 +302,72 @@ async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
         .await
         .unwrap();
     assert_eq!(probe.hit, Some(true));
-    let sent = recorder.0.lock().unwrap()[0].payload.clone();
+    let sent = recorder.sent.lock().unwrap()[0].payload.clone();
     assert_eq!(sent["max_output_tokens"], 1);
     let mut expected = payload;
     expected["max_output_tokens"] = json!(1);
     assert_eq!(sent, expected);
     assert_eq!(f.events(&sid, "message.created").len(), before);
-    assert_eq!(f.events(&sid, "cache.keepalive").len(), 1);
+    let events = f.events(&sid, "cache.keepalive");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["cache_outcome"], "warm_read");
 }
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_keepalive_reports_observed_outcome_without_reinterpreting_legacy_hit() {
+    let reported = |read, write| Some(TokenUsage {
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        cache_write_known: true,
+        output_tokens: 1,
+        ..Default::default()
+    });
+    let cases = [
+        ("partial_read", reported(100, 99_900), false, true),
+        ("warm_read", reported(100_000, 0), false, true),
+        ("cold_write", reported(0, 100_000), false, false),
+        ("unknown", None, false, false),
+        ("unknown", Some(TokenUsage { input_tokens: 100_000, ..Default::default() }), false, false),
+        ("unknown", reported(100_000, 0), true, true),
+    ];
+    for (outcome, usage, fails, legacy_hit) in cases {
+        let f = Fixture::new();
+        let registry = &f.service.registry;
+        let sid = f.create();
+        let recorder = KeeperRecorder::new(usage.clone(), fails);
+        let req = probe_request(&sid, "chatgpt");
+        registry.register(ProviderEntry {
+            id: "chatgpt".into(),
+            kind: "chatgpt".into(),
+            base_url: "https://invalid.example/unused-fake".into(),
+            models: vec![],
+            has_key: true,
+            provider: Some(recorder.clone()),
+        });
+        registry.cache_keepalive.native.lock().unwrap().insert(sid.clone(), (
+            recorder,
+            WireRequest {
+                request_key: "fake".into(),
+                provider_id: req.provider_id.clone(),
+                model_id: req.model_id.clone(),
+                wire_hash: "fake".into(),
+                payload: json!({"input":"unchanged fake prefix","max_output_tokens":1024}),
+            },
+        ));
+        let result = registry.keeper_probe(req, CancellationToken::new()).await;
+        if fails {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().hit, Some(legacy_hit));
+        }
+        let events = f.events(&sid, "cache.keepalive");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["status"], if fails { "failed" } else { "succeeded" });
+        assert_eq!(events[0]["hit"], legacy_hit);
+        assert_eq!(events[0]["cache_outcome"], outcome);
+        assert_eq!(events[0]["usage"], json!(usage));
+    }
+}
+
 #[test]
 fn override_defaults_fixed_count() {
     let mut s = Settings::default();

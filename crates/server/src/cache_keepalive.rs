@@ -109,6 +109,36 @@ pub(crate) fn minimum_output(payload: &Value) -> u64 {
         .map(|n| n.saturating_add(1))
         .unwrap_or(1)
 }
+/// Observation, not the scheduler's legacy positive-read flag. A valid probe
+/// can read some cache and still pay to write most of its input. Without
+/// telemetry (or on failure), we cannot infer a miss from zero defaults.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CacheProbeOutcome {
+    Unknown,
+    // A read was reported; without write telemetry this does not assert zero writes.
+    WarmRead,
+    // Both counters are positive; this alone does not locate the rewritten tokens.
+    PartialRead,
+    ColdWrite,
+}
+
+impl CacheProbeOutcome {
+    fn observe(succeeded: bool, usage: Option<&TokenUsage>) -> Self {
+        let Some(usage) = usage.filter(|_| succeeded) else {
+            return Self::Unknown;
+        };
+        let has_read = usage.cache_read_tokens > 0;
+        let has_write = usage.cache_write_known && usage.cache_write_tokens > 0;
+        match (has_read, has_write) {
+            (true, true) => Self::PartialRead,
+            (true, false) => Self::WarmRead,
+            (false, true) => Self::ColdWrite,
+            (false, false) => Self::Unknown,
+        }
+    }
+}
+
 fn limit_output(payload: &mut Value) {
     let n = if payload.get("max_output_tokens").is_some() {
         16
@@ -783,8 +813,10 @@ impl ProviderRegistry {
                     })
                 }
             };
+            // Keep the public legacy flag and scheduler behavior unchanged.
             let hit = Some(usage.as_ref().is_some_and(|u| u.cache_read_tokens > 0));
-            let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
+            let cache_outcome = CacheProbeOutcome::observe(result.is_ok(), usage.as_ref());
+            let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"cache_outcome":cache_outcome,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
             crate::runtime_bridge::append_observed_event(
                 &dispatcher,
                 parent.as_deref().unwrap_or(req.session_id.as_str()),
