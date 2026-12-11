@@ -1,7 +1,7 @@
 import { createSignal } from "solid-js";
 
 export interface SubmittedDraft {
-  session: string;
+  session: string | undefined;
   text: string;
   version: number;
   attachmentKeys: readonly string[];
@@ -24,15 +24,19 @@ export class ComposerDrafts {
     this.rows[1](old => new Map(old).set(session, row));
   }
 
-  moveUnassigned(session: string): void {
-    const text = this.get(undefined);
-    if (text && !this.get(session)) {
-      this.set(session, text);
-      this.set(undefined, "");
-    }
+  /** Re-home a text draft without making it look like a new edit. */
+  moveUnassigned(session: string): boolean {
+    const rows = this.rows[0]();
+    const row = rows.get(undefined);
+    if (!row?.text || rows.get(session)?.text) return false;
+    const next = new Map(rows);
+    next.delete(undefined);
+    next.set(session, row);
+    this.rows[1](next);
+    return true;
   }
 
-  capture(session: string, attachmentKeys: readonly string[]): SubmittedDraft {
+  capture(session: string | undefined, attachmentKeys: readonly string[]): SubmittedDraft {
     const row = this.rows[0]().get(session);
     return { session, text: row?.text ?? "", version: row?.version ?? 0, attachmentKeys };
   }

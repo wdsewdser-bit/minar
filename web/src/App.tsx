@@ -2,10 +2,10 @@ import { backgroundJobsFromEvents } from "./stateCore.ts";
 import { ComposerDrafts, type SubmittedDraft } from "./composerDraftCore.ts";
 import { randomUuid } from "./uuid.ts";
 import { selectContextUsage } from "./turnCore.ts";
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
-import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
+import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
 import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, providerAvailability, type ProviderStatus } from "./providerCore.ts";
@@ -203,10 +203,6 @@ export function App() {
   const draftSession = createMemo(() => state().activeSessionId ?? undefined);
   const composerText = () => composerDrafts.get(draftSession());
   const setComposerText = (text: string) => composerDrafts.set(draftSession(), text);
-  createEffect(() => {
-    const sid = draftSession();
-    if (sid) untrack(() => composerDrafts.moveUnassigned(sid));
-  });
   const [autoConfig,setAutoConfig]=createSignal<DecisionSettings>();
   createEffect(()=>{if(ready())void client.call<DecisionSettings>("decision.get",{}).then(setAutoConfig).catch(()=>{});});
   const selection=()=>activeSession()?.auto_tier_selection??{tier_auto:false,effort_auto:false,baseline_tier:activeSession()?.baseline_tier??"med",baseline_effort:activeSession()?.thinking??"medium"};
@@ -298,7 +294,14 @@ export function App() {
   const [deletingSession, setDeletingSession] = createSignal(false);
   const [sendingSessions, setSendingSessions] = createSignal<Record<string, number>>({});
   const isSessionSending = (sid = draftSession()) => isSendSlotActive(sendingSessions(), sid);
-  const sending = () => isSessionSending(draftSession());
+  const sending = () => isSessionSending("") || isSessionSending();
+  createEffect(() => {
+    const sid = draftSession();
+    // During first-send creation only its acknowledgement may assign the home draft.
+    if (sid) untrack(() => {
+      if (!isSessionSending("")) composerDrafts.moveUnassigned(sid);
+    });
+  });
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,SessionChoiceOverride>>({});
@@ -914,7 +917,13 @@ export function App() {
         setActionFeedback(imageNotice()!); return;
       }
     }
-    const sendSessionKey = s?.session_id ?? "";
+    const connection = client.initResult;
+    if (!connection?.device.id || (!s && creating())) return;
+    // Capture at submission, not once the newly created session happens to be visible.
+    let draft = retry?.draft ?? composerDrafts.capture(s?.session_id, attachments.map(a => a.key));
+    const attachmentIds = attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []);
+    const submittedDelivery = delivery();
+    let sendSessionKey = s?.session_id ?? "";
     setSendingSessions((v) => acquireSendSlot(v, sendSessionKey));
     const SLOW_SEND_HINT = "正在等待服务端确认发送（若正在同步历史会稍候），请勿重复提交…";
     const slowTimer = setTimeout(() => {
@@ -924,27 +933,33 @@ export function App() {
     }, 3000);
     try {
       if (!s) {
-        await createDefaultSession();
-        if (composerText().trim() || attachmentDrafts.items().length) {
-          // 首页直接说要做的事：会话建好后把这条消息发出去，只试一次 / Send the first message once the session exists; one attempt only.
-          if (activeSession() && !homeSendInFlight) {
-            homeSendInFlight = true;
-            try { await handleSendTurn(e); } finally { homeSendInFlight = false; }
-            return;
-          }
-          setActionFeedback("已创建新会话，消息尚未发出，请再次点击发送");
+        const created = await createDefaultSession();
+        if (!created) return;
+        if (connection !== client.initResult || !ready()) {
+          setActionFeedback("已创建新会话，消息尚未发出，请连接恢复后重试");
+          return;
         }
-        return;
+        const sid = created.sessionId;
+        sessionRevisions.acknowledge(sid, created.seq);
+        batch(() => {
+          if (composerDrafts.moveUnassigned(sid)) draft = { ...draft, session: sid };
+          setSendingSessions(v => acquireSendSlot(releaseSendSlot(v, sendSessionKey), sid));
+          sendSessionKey = sid;
+          setSessionFilter("active");
+          dispatch({ type: "session.select", sessionId: sid, title: created.title });
+          setView("chat");
+          setSheet(null);
+        });
+        // Creation supplied the id and revision already; a slow directory read must not delay the send.
+        void refreshSessionDirectory();
       }
-      const sid = s.session_id;
-      const deviceId = client.initResult?.device.id;
-      if (!deviceId) return;
-      const draft = retry?.draft ?? composerDrafts.capture(sid, attachments.map(a => a.key));
+      const sid = sendSessionKey;
+      const expectedSeq = s?.lastSeq ?? sessionRevisions.next(sid, state().sessions[sid]?.lastSeq ?? "0");
       // Retry the same request body: expected_seq is part of the server's dedupe hash.
       const attempt: PendingSend = retry ?? {
-        draft, deviceId, commandId: randomUuid(),
-        params: { session_id: sid, expected_seq: s.lastSeq, text: draft.text,
-          attachments: attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []), delivery: delivery() },
+        draft, deviceId: connection.device.id, commandId: randomUuid(),
+        params: { session_id: sid, expected_seq: expectedSeq, text: draft.text,
+          attachments: attachmentIds, delivery: submittedDelivery },
       };
       const remember = (pending: boolean) => setUnconfirmedSends(old => {
         const next = new Map(old);
@@ -1408,14 +1423,13 @@ export function App() {
     const has = (id: string) => known.some((w) => w.workspace_id === id);
     return has(homeWorkspacePick()) ? homeWorkspacePick() : has("default") ? "default" : known[0]?.workspace_id ?? "default";
   };
-  let homeSendInFlight = false;
-  const createDefaultSession = singleFlight(async () => {
+  const createDefaultSession = async () => {
     setCreating(true);
     setActionFeedback("正在新建会话…");
     try {
       const defaultTitle = `会话 ${Object.keys(state().sessions).length + 1}`;
       const res = await safeRpc(() =>
-        client.mutate<{ session_id?: string }>("session.create", {
+        client.mutate<{ session_id?: string; seq?: string }>("session.create", {
           workspace_id: homeWorkspace(),
           title: defaultTitle,
           baseline_tier: defaultBaselineTier(),
@@ -1424,20 +1438,13 @@ export function App() {
         }),
       );
       if (res.ok && res.value?.session_id) {
-        const sid = res.value.session_id;
-        setSessionFilter("active");
-        dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
-        setView("chat");
-        setSheet(null);
-        await refreshSessionDirectory();
-        setActionFeedback("已创建并进入新会话");
-      } else {
-        setActionFeedback("新建失败，请查看错误提示并重试");
+        return { sessionId: res.value.session_id, title: defaultTitle, seq: res.value.seq ?? "1" };
       }
+      setActionFeedback("新建失败，请查看错误提示并重试");
     } finally {
       setCreating(false);
     }
-  });
+  };
 
   const openCreateModal = () => {
     setCreateUltra(false);

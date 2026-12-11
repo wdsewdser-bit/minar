@@ -1,4 +1,4 @@
-// Run from web/: node test/review-browser.mjs [path-to-Chrome-or-Edge]
+// Run from web/: node test/review-browser.mjs [path-to-Chrome-or-Edge] [--home-send-only]
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "vite";
+import { verifyHomeSend } from "./home-send-browser.mjs";
 
-const executable = process.argv[2] ?? process.env.CHROME_PATH ?? (process.platform === "win32"
+const homeSendOnly = process.argv.includes("--home-send-only");
+const executable = process.argv.slice(2).find(arg => arg !== "--home-send-only") ?? process.env.CHROME_PATH ?? (process.platform === "win32"
   ? "C:/Program Files/Google/Chrome/Application/chrome.exe" : "chromium");
 const profile = await mkdtemp(join(tmpdir(), "minar-web-test-"));
 const vite = await createServer({ logLevel: "silent", server: { host: "127.0.0.1", port: 0, hmr: false } });
@@ -20,7 +22,7 @@ async function until(fn) {
   }
   throw new Error("Condition timed out: " + fn);
 }
-try {
+browserChecks: try {
   await vite.listen();
   chrome = spawn(executable, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"], { stdio: "ignore" });
   let launchError;
@@ -57,6 +59,8 @@ try {
   const field = label => select('[aria-label="' + label + '"]');
   const fill = (label, value) => js('{const field=' + field(label) + ';field.value=' + text(value) + ';field.dispatchEvent(new Event("input",{bubbles:true}));}');
   const value = label => js(field(label) + '?.value');
+  await verifyHomeSend({ cdp, js, until, fill, value, url: vite.resolvedUrls.local[0] });
+  if (homeSendOnly) break browserChecks;
   const key = async (key, modifiers = 0, autoRepeat = false) => {
     const windowsVirtualKeyCode = key === "Tab" ? 9 : 27;
     await cdp("Input.dispatchKeyEvent", { type: "rawKeyDown", key, code: key, windowsVirtualKeyCode, modifiers, autoRepeat });
