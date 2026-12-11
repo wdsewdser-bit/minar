@@ -19,7 +19,7 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use backend::{
     BackendAck, BackendCommand, BackendEvent, ControlLevel, ModelEvent, OpenSession,
     OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
-    ThinkingTextAvailability, TokenUsage, WireRequest,
+    ThinkingTextAvailability, TokenUsage, UsageBillingProfile, WireRequest,
 };
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};
 pub use events::{

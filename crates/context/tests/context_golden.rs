@@ -1675,6 +1675,8 @@ fn handoff_input_usage_includes_cache_read_and_known_write_excludes_output() {
         cache_write_known: false,
         cache_write_5m_tokens: None,
         cache_write_1h_tokens: None,
+        cache_write_30m_tokens: None,
+        cache_write_12h_tokens: None,
         quota_bucket_id: None,
     };
     let h1 = compute_handoff_input_usage(&u1);
@@ -1698,6 +1700,8 @@ fn handoff_input_usage_includes_cache_read_and_known_write_excludes_output() {
         cache_write_known: true,
         cache_write_5m_tokens: None,
         cache_write_1h_tokens: None,
+        cache_write_30m_tokens: None,
+        cache_write_12h_tokens: None,
         quota_bucket_id: None,
     };
     let h2 = compute_handoff_input_usage(&u2);

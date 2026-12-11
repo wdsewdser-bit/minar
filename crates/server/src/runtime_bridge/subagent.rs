@@ -89,6 +89,10 @@ impl SubagentPartialState {
                 acc.cache_write_1h_tokens = match (acc.cache_write_1h_tokens, u.cache_write_1h_tokens) {
                     (Some(a), Some(b)) => Some(a.saturating_add(b)), _ => None,
                 };
+                acc.cache_write_30m_tokens = acc.cache_write_30m_tokens.zip(u.cache_write_30m_tokens)
+                    .map(|(a, b)| a.saturating_add(b));
+                acc.cache_write_12h_tokens = acc.cache_write_12h_tokens.zip(u.cache_write_12h_tokens)
+                    .map(|(a, b)| a.saturating_add(b));
                 acc.reasoning_tokens = match (acc.reasoning_tokens, u.reasoning_tokens) {
                     (Some(a), Some(b)) => Some(a.saturating_add(b)),
                     (Some(a), None) => Some(a),

@@ -804,3 +804,170 @@ async fn tool_state_meta_records_edit_success_and_stale_failure() {
     assert_eq!(ok_ev["meta"]["blake3"].as_str().unwrap().len(), 64);
     f.shutdown().await;
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_fallback_meters_actual_route_without_relabelling_the_request() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.registry.register(ProviderEntry {
+        id: "backup".into(), kind: "responses".into(),
+        base_url: "https://relay.example/v1".into(), models: vec!["two".into()],
+        has_key: true, provider: Some(f.model.clone()),
+    });
+    f.service.registry.set_test_availability("test", false);
+    f.service.registry.set_test_availability("backup", true);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+    f.service.store.write_with(|tx, _| {
+        tx.execute("UPDATE tier_binding SET fallback_provider_id='backup',fallback_model_id='two',fallback_thinking='low'", [])?;
+        Ok(())
+    }).unwrap();
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::PartialUsage { usage: TokenUsage { input_tokens: 30, quota_bucket_id: Some("test:default".into()), ..Default::default() } },
+        ModelEvent::Usage { usage: TokenUsage { input_tokens: 20, quota_bucket_id: Some("backup:reported".into()), ..Default::default() } },
+    ]);
+    f.service.turn_send(&f.admin, command("meter-configured-backup", json!({
+        "session_id": sid, "skip_prefetch": true, "content": [{"type":"text","text":"fixture"}]
+    }))).await.unwrap();
+    let samples = async |n: usize| {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let rows = f.events(&sid, "usage.recorded");
+                if rows.len() >= n { return rows; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap()
+    };
+    let first = samples(1).await;
+    let first = &first[0];
+    assert_eq!(first["requested_route"], json!({"provider_id":"test","model_id":"one"}));
+    assert_eq!(first["provider_id"], "backup");
+    assert_eq!(first["effective_route"]["model_id"], "two");
+    assert_eq!(first["effective_route"]["billing_profile"], "unknown");
+    assert_eq!(first["quota_bucket_id"], "backup:default");
+    assert_eq!(first["normalized"]["partial"], true);
+    gate.notify_one();
+    let final_rows = samples(2).await;
+    assert_eq!(final_rows[1]["usage_id"], first["usage_id"]);
+    assert_eq!(final_rows[1]["normalized"]["in"], 20);
+    assert_eq!(final_rows[1]["quota_bucket_id"], "backup:reported");
+    assert_eq!(final_rows[1]["normalized"]["partial"], false);
+    gate.notify_one();
+    f.finalized(&sid).await;
+    let restored = f.restart();
+    let values = restored.store.read_with(|c| Ok(c.query_row(
+        "SELECT count(*) OVER (),u.provider_id,u.model_id,u.input_uncached,
+            json_extract(u.native_json,'$.requested_route.provider_id'),
+            json_extract(u.native_json,'$.effective_route.route')
+         FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1",
+        [&sid], |r| Ok((r.get::<_, u64>(0)?,r.get::<_, String>(1)?,r.get::<_, String>(2)?,
+            r.get::<_, u64>(3)?,r.get::<_, String>(4)?,r.get::<_, String>(5)?)),
+    )?)).unwrap();
+    assert_eq!(values, (1, "backup".into(), "two".into(), 20, "test".into(), "api".into()));
+    let requests = f.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].provider_id.as_str(), "backup");
+    assert_eq!(requests[0].quota_bucket_id.as_str(), "test:default", "do not change the adapter request for bookkeeping");
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattaching_meter_keeps_effective_account_route_and_service_tier_local() {
+    use harness_store::metering::RequestMeter;
+    let f = Fixture::new();
+    let sid = f.create();
+    let request = PreparedRequest {
+        session_id: sid.clone().into(), run_id: "meter-fenced".into(), step_id: "meter-step".into(),
+        provider_id: "fixture".into(), model_id: "asked".into(), tier: Tier::Low,
+        thinking: ThinkingLevel::Low, quota_bucket_id: "fixture:default".into(),
+        system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 100,
+    };
+    let opaque = "1".repeat(64);
+    let mut previous = RequestMeter::new(Some(Arc::new(f.service.store.clone())), &request, 0);
+    previous.observe_effective_route(&json!({
+        "provider_id":"chatgpt","model_id":"wire","kind":"chatgpt","route":"chatgpt_oauth",
+        "billing_profile":"chatgpt_subscription","quota_bucket_id":"chatgpt:subscription",
+    }));
+    previous.observe_effective_account(Some("alice@example.test"));
+    previous.checkpoint();
+    f.service.store.read_with(|c| {
+        let valid: bool = c.query_row("SELECT json_extract(native_json,'$.effective_account_ref') IS NULL FROM usage", [], |r| r.get(0))?;
+        assert!(valid);
+        Ok(())
+    }).unwrap();
+    previous.observe_effective_account(Some(&opaque));
+    previous.service_tier = Some("default".into());
+    previous.requested_service_tier = Some("priority".into());
+    previous.usage = Some(TokenUsage { input_tokens: 30, ..Default::default() });
+    previous.usage_is_partial = true;
+    previous.pause_at_fence().unwrap();
+    drop(previous);
+    let restored = f.restart();
+    let mut attached = RequestMeter::attach_existing(Some(Arc::new(restored.store.clone())), request, None, true, None);
+    assert_eq!(attached.effective_provider(), "chatgpt");
+    attached.usage = Some(TokenUsage { input_tokens: 20, ..Default::default() });
+    attached.usage_is_partial = false;
+    attached.checkpoint(); // Drop updates the row but does not publish a usage event.
+    drop(attached);
+    restored.store.read_with(|c| {
+        let (count, input, raw): (u64,u64,String) = c.query_row(
+            "SELECT count(*) OVER (), input_uncached,native_json FROM usage", [],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        )?;
+        assert_eq!((count,input), (1,20));
+        let raw: Value = serde_json::from_str(&raw)?;
+        assert_eq!(raw["effective_account_ref"], opaque);
+        assert_eq!(raw["effective_route"]["billing_profile"], "chatgpt_subscription");
+        assert_eq!(raw["service_tier"], "default");
+        assert_eq!(raw["requested_service_tier"], "priority");
+        Ok(())
+    }).unwrap();
+    restored.store.read_with(|c| {
+        let raw: String = c.query_row(
+            "SELECT payload_json FROM event WHERE stream_id=?1 AND type='usage.recorded'",
+            [&sid], |r| r.get(0),
+        )?;
+        assert!(!raw.contains(&opaque));
+        assert!(!raw.contains("effective_account_ref"));
+        Ok(())
+    }).unwrap();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responses_cache_write_lifetimes_survive_projection_and_reopen() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let usage = TokenUsage {
+        input_tokens: 1000, cache_read_tokens: 4000, cache_write_tokens: 7000,
+        cache_write_known: true, cache_write_30m_tokens: Some(3000), cache_write_12h_tokens: Some(4000),
+        output_tokens: 20, ..Default::default()
+    };
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::PartialUsage { usage: usage.clone() },
+        ModelEvent::Usage { usage },
+        ModelEvent::TextDelta { text: "fixture response".into() },
+    ]);
+    f.service.turn_send(&f.admin, command("ttl-ledger", json!({
+        "session_id":sid, "skip_prefetch": true, "content":[{"type":"text","text":"fixture"}]
+    }))).await.unwrap();
+    f.finalized(&sid).await;
+    let events = f.events(&sid, "usage.recorded");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["usage_id"],events[1]["usage_id"]);
+    assert_eq!(events[0]["normalized"]["partial"],true);
+    assert_eq!(events[1]["normalized"]["partial"],false);
+    assert_eq!(events[1]["normalized"]["cache_write_30m"], 3000);
+    assert_eq!(events[1]["normalized"]["cache_write_12h"], 4000);
+    assert!(events[1]["normalized"]["cache_write_5m"].is_null());
+    assert!(events[1]["normalized"]["cache_write_1h"].is_null());
+    let restored = f.restart();
+    restored.store.read_with(|c| {
+        let reads = c.query_row(
+            "SELECT input_uncached,cache_read,cache_write_total,cache_write_30m,cache_write_12h,cache_write_5m,cache_write_1h FROM usage",
+            [], |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?,
+                row.get::<_, u64>(3)?, row.get::<_, u64>(4)?,
+                row.get::<_, Option<u64>>(5)?, row.get::<_, Option<u64>>(6)?)),
+        )?;
+        assert_eq!(reads,(1000,4000,7000,3000,4000,None,None));
+        Ok(())
+    }).unwrap();
+}
