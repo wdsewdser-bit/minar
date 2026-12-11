@@ -921,6 +921,12 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .dialog-title { font-size: 16px; }
 .dialog-body { display: flex; flex-direction: column; gap: var(--s3); font-size: var(--fs-ui); }
 .dialog-body p { margin: 0; }
+.codex-companion-prompt, .codex-companion-output {
+  width: 100%; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--surface); color: inherit; padding: 8px;
+}
+.codex-companion-prompt { resize: vertical; font: inherit; }
+.codex-companion-output { margin: 0; max-height: 38vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: var(--s2); padding-top: var(--s2); }
 .field { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sm); color: var(--sub); }
 .field > input, .field > select { width: 100%; }
