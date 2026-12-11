@@ -1057,9 +1057,10 @@ fn regression_skeletal_tower_contiguous_suffix_last_user_pin_notes_and_budget_ga
         image_ttl_turns: 3,
     };
     let t_b = build_skeletal_tower(&input_b, &HarnessFeatures::ultra_saver());
-    assert!(t_b.tier3_text.contains("📌 保留图像"), "Pin 消息图片不得被 TTL 折叠");
-    assert!(t_b.tier3_text.contains("let v20 = 20;"), "Pin 消息代码块不得脱水");
-    assert!(t_b.tier3_text.contains("已剥离正文后的结构化笔记"), "skeletonize_message 应补回 extracted_notes");
+    assert!(t_b.tier1_text.contains("📌 保留图像"), "Pin 消息图片不得被 TTL 折叠");
+    assert!(t_b.tier1_text.contains("let v20 = 20;"), "Pin 消息代码块不得脱水");
+    assert!(t_b.tier1_text.contains("已剥离正文后的结构化笔记"), "补回 extracted_notes");
+    assert_eq!(t_b.rendered_text.matches("let v20 = 20;").count(), 1);
     assert!(t_b.chapter_compression_candidate_seqs.contains(&6), "同 seq 被淘汰消息不得从候选集丢失");
 
     // 3. 审查 #2 示例 C & 审查 #5：Tier 1 未闭合任务优先 + evidence_seq 降序 + 摘要上限 + 总闸门 15k
