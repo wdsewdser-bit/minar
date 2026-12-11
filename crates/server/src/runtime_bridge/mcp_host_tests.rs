@@ -24,6 +24,35 @@ async fn wait_mcp_connected(registry: &ProviderRegistry, name: &str) -> Value {
     }).await.expect("fake MCP server never connected")
 }
 
+#[harness_fixture_test::test]
+async fn mcp_settings_read_requires_manage() {
+    use harness_types::DeviceScope::{Manage, Read};
+
+    let f = Fixture::new();
+    let allowlist = crate::auth::Allowlist::new(
+        vec!["127.0.0.1:1".into()],
+        vec!["http://127.0.0.1:1".into()],
+    ).unwrap();
+    let server = crate::Server::new(f.service.store.clone(), allowlist)
+        .unwrap()
+        .with_runtime(Arc::clone(&f.service));
+    let reader = Device { id: "test-reader".into(), scopes: vec![Read], ..f.admin.clone() };
+    let manager = Device { id: "test-manager".into(), scopes: vec![Read, Manage], ..f.admin.clone() };
+    let config = json!({"servers": {"sample": {
+        "enabled": false, "command": "fixture-only", "args": ["sample-arg"],
+        "env": {"SAMPLE": "sample-value"},
+    }}});
+    crate::rpc::dispatch(&server, &manager, "mcp.set", config).await.unwrap();
+
+    let denied = crate::rpc::dispatch(&server, &reader, "mcp.get", json!({})).await.unwrap_err();
+    assert_eq!((denied.code, denied.message), (-32002, "FORBIDDEN"));
+    let editable = crate::rpc::dispatch(&server, &manager, "mcp.get", json!({})).await.unwrap();
+    let sample = &editable["config"]["servers"]["sample"];
+    assert_eq!(sample["args"], json!(["sample-arg"]));
+    assert_eq!(sample["env"], json!({"SAMPLE": "sample-value"}));
+    assert_eq!(editable["runtime"]["servers"][0]["state"], "disabled");
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
     let f = Fixture::new();

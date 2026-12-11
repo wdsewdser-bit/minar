@@ -134,7 +134,7 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
         native: "old".into(),
         ..Window::default()
     };
-    assert!(turn.voluntary(&window).unwrap().unwrap().contains("stale"));
+    assert!(turn.voluntary(&window, true).unwrap().unwrap().contains("stale"));
     let seq=turn.event(ACTION,json!({"name":"run_code","input":{"code":"some code"},"output":"exact original","is_error":false})).unwrap();
     assert!(turn.successful_evidence(seq).unwrap());
     assert!(!turn.successful_evidence(seq + 1).unwrap());
@@ -154,15 +154,76 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
     turn.event(SWITCH, json!({"new_native_session":"old"}))
         .unwrap();
     assert!(
-        turn.voluntary(&window)
+        turn.voluntary(&window, true)
             .unwrap()
             .unwrap()
             .contains("cooldown")
     );
     window.requests = 30;
-    assert_eq!(turn.voluntary(&window).unwrap(), None);
+    assert_eq!(turn.voluntary(&window, true).unwrap(), None);
     turn.event(ACTION, json!({"mutated":true})).unwrap();
     assert!(!turn.fresh("old").unwrap());
+}
+
+#[tokio::test]
+async fn recent_main_window_can_request_another_switch_at_the_force_line() {
+    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
+        SessionActorHandle, TierRouterConfig, TurnRequest};
+    use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
+    use tokio::sync::Notify;
+
+    let (_dir, mut turn) = fixture();
+    let sid = SessionId::new(&turn.session);
+    let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
+            provider_id: ProviderId::new("fixture"), model_id: "fixture".into(),
+            default_thinking: ThinkingLevel::Off }, fallback: None }], enabled_pool: vec![] };
+    let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
+        .with_store(Arc::new(turn.store.clone()))
+        .with_context_config(ContextAssemblyConfig::default());
+    let backend = Arc::new(FakeBackend::default());
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let ready = started.notified();
+    backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
+    let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    turn.run = backend.recorded_requests()[0].run_id.to_string();
+    let mut reg = review_registration();
+    reg.actor = Some(actor.downgrade());
+
+    // Really switch once, so the next native window is subject to the main-session cooldown.
+    let observe = |native, request, tokens| json!({"op":"observe","native":native,"request":request,"tokens":tokens});
+    let prepare = |native| json!({"op":"prepare","native":native});
+    let commit = |native, plan: &Value| json!({"op":"commit","native":native,"token":plan["token"]});
+    turn.control(&reg, observe("old", "r0", 100)).await.unwrap();
+    let first = turn.control(&reg, prepare("old")).await.unwrap();
+    assert_eq!(first["switch"], true);
+    assert_eq!(turn.control(&reg, commit("short", &first)).await.unwrap()["committed"], true);
+
+    turn.control(&reg, observe("short", "r1", 89)).await.unwrap();
+    let ledger = json!({"task_id":"task","title":"Work","status":"in_progress",
+        "text":"First step done","next_step":"Check the result"});
+    assert_eq!(turn.execute_tool(&reg, "ledger_append", ledger.clone()).await.unwrap()["recorded"], true);
+    let request = || json!({"action":"new"});
+    assert!(turn.execute_tool(&reg, "context", request()).await.unwrap_err().contains("cooldown"));
+    turn.control(&reg, observe("short", "r2", 90)).await.unwrap();
+    let write = ToolExecResult { applied_file_changes: 1, ..ToolExecResult::ok_readonly("updated") };
+    let advice = turn.finish_tool("run_code", json!({}), &write, false).await;
+    assert!(advice.iter().any(|line| line.contains(CALL_NEW)));
+    assert!(turn.execute_tool(&reg, "context", request()).await.unwrap_err().contains("stale"));
+    assert_eq!(turn.execute_tool(&reg, "ledger_append", ledger).await.unwrap()["recorded"], true);
+    let status = turn.execute_tool(&reg, "context", json!({"action":"status"})).await.unwrap();
+    assert_eq!(status["requests_in_window"], 2);
+    assert_eq!(turn.control(&reg, prepare("short")).await.unwrap()["switch"], false);
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    let second = turn.control(&reg, prepare("short")).await.unwrap();
+    assert_eq!(second["switch"], true);
+    assert_eq!(turn.control(&reg, commit("next", &second)).await.unwrap()["committed"], true);
+
+    release.notify_one();
+    done.await.unwrap().unwrap();
+    actor.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -448,6 +509,27 @@ async fn automatic_handoff_requires_an_unambiguous_normal_end_and_latest_actiona
 }
 
 #[tokio::test]
+async fn completed_turn_auto_wake_still_observes_cooldown_at_the_force_line() {
+    use harness_types::events::RunStatus;
+    for (requests, eligible) in [(2, false), (30, true)] {
+        let (_dir, turn) = fixture();
+        let turn = turn.with_route("test".into(), "model".into(), None);
+        // The earlier switch must belong to another run: the wake has an independent same-run veto.
+        append_internal_event(&turn.dispatcher, &turn.session, SWITCH, Some("earlier"),
+            json!({"old_native_session":"previous","new_native_session":"old"}), None, 1).unwrap();
+        turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
+        for n in 1..=requests {
+            turn.observe(&json!({"native":"old","request":n.to_string(),"tokens":90})).await.unwrap();
+        }
+        record_auto_ledger(&turn, "next", "in_progress", "Run tests");
+        turn.control(&review_registration(), json!({"op":"complete","normal":true})).await.unwrap();
+        turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+        let wake = turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "可以在这里换窗").await.unwrap();
+        assert_eq!(wake.is_some(), eligible, "{requests} requests");
+    }
+}
+
+#[tokio::test]
 async fn automatic_handoff_is_cancelled_by_new_user_input_and_skips_model_requested_switch() {
     use harness_types::events::RunStatus;
     let (_dir, turn) = fixture();
@@ -529,5 +611,5 @@ fn switches_are_not_capped_per_hour() {
     }
     turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
     let window = Window { native: "old".into(), ..Window::default() };
-    assert_eq!(turn.voluntary(&window).unwrap(), None);
+    assert_eq!(turn.voluntary(&window, true).unwrap(), None);
 }

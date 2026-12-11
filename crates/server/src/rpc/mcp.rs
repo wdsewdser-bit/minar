@@ -8,7 +8,8 @@ use crate::Error;
 pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
         McpGet,
-        Read,
+        // This is the editable configuration; environment values and arguments may contain credentials.
+        Manage,
         handler!(|server, _, _, _| match &server.runtime {
             Some(rt) => Ok(rt.registry.mcp_get()),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),

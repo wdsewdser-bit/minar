@@ -684,7 +684,9 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "mcp"}>
-              <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} onDirtyChange={updateMcpDirty} />
+              <Show when={props.devices.canManage} fallback={<p class="muted">查看和编辑 MCP 配置需要管理权限。</p>}>
+                <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} onDirtyChange={updateMcpDirty} />
+              </Show>
             </Show>
 
             <Show when={props.section === "devices"}>
