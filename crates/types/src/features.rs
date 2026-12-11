@@ -545,7 +545,7 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
         lines.push("- h.bash results carry receipt_facts {file_changes, verified_coverage, unknowns, ...}: objective facts about what the command changed and verified; print and cite them instead of re-checking.");
     }
     if features.targeted_verify {
-        lines.push("- h.verify_targets(['tests/test_x.py::test_y', ...], timeout_ms?) or h.verify_targets({targets, cwd?, timeout_ms?, baseline_failures?}) runs only those pytest targets after an edit -> {status, passed_targets, failed_targets, new_failures?, scope_note}. A targeted pass is not a full-suite pass.");
+        lines.push("- h.verify_targets(['tests/test_x.py::test_y', ...], timeout_ms?) or h.verify_targets({targets, cwd?, timeout_ms?, baseline_failures?, require_exact?}) runs targeted pytest. Set require_exact:true for exact node IDs that must each explicitly pass; skipped/missing/incomplete results are not passes. A targeted pass is not a full-suite pass.");
     }
     if features.proof_carrying_patch {
         lines.push("- h.patch_proof({paths, diff_summary?, verify_result?}) after a verified edit -> {patch_id, valid, ...}; later h.patch_proof({action: 'verify', patch_id}) -> {valid, version_matches, stale_files} tells whether that verification still holds for the current files.");
@@ -763,6 +763,10 @@ fn verify_targets_tool_schema() -> Value {
                     "items": { "type": "string" },
                     "minItems": 1,
                     "description": "Pytest node IDs or file/test selectors to execute."
+                },
+                "require_exact": {
+                    "type": "boolean",
+                    "description": "Opt in: use up to 64 distinct exact pytest node IDs. All must explicitly pass in a complete report; skipped, missing or incomplete results do not pass."
                 },
                 "timeout_ms": {
                     "type": "integer",

@@ -5,7 +5,7 @@
 //! explicitly marks scope="targeted" so subset results are never mistaken
 //! for full-suite 0-regression.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use harness_store::Store;
@@ -13,10 +13,14 @@ use harness_types::{BlobRef, HarnessFeatures};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::exec::{combine_streams, execute_bash, BashOptions, BashShell};
+use crate::exec::{
+    combine_streams, execute_bash, resolve_workspace_cwd, BashOptions, BashResult, BashShell,
+};
+use crate::files::resolve_workspace_path;
 use crate::jobs::{CancelToken, JobRegistry};
 use crate::output_summary::{
-    normalize_summary_path, parse_pytest_detailed, strip_ansi, FailureSnippet, SummaryCounts,
+    normalize_summary_path, parse_pytest_with_exact_evidence, strip_ansi, FailureSnippet,
+    PytestDetailedParse, SummaryCounts,
     MAX_FAILURE_ITEMS,
 };
 use crate::ToolsError;
@@ -24,6 +28,7 @@ use crate::ToolsError;
 pub const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
+const MAX_EXACT_TARGETS: usize = 64;
 pub const TARGETED_VERIFY_SCOPE: &str = "targeted";
 pub const TARGETED_VERIFY_SCOPE_NOTE: &str =
     "子集结果，不代表全量 0 回归 / Targeted subset result only; does not represent full-suite 0 regression.";
@@ -31,6 +36,8 @@ pub const TARGETED_VERIFY_SCOPE_NOTE: &str =
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VerifyTargetsOptions {
     pub targets: Vec<String>,
+    #[serde(default)]
+    pub require_exact: bool,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -52,6 +59,25 @@ pub struct BaselineChanges {
     pub not_run: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExactIncompleteReason {
+    OutputIncomplete,
+    MissingTargets,
+    NotAllPassed,
+    InconsistentReport,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExactVerification {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nonpassing_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<ExactIncompleteReason>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyTargetsResult {
     pub status: String,
@@ -62,6 +88,8 @@ pub struct VerifyTargetsResult {
     pub passed_targets: Vec<String>,
     pub failed_targets: Vec<String>,
     pub skipped_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactVerification>,
     pub counts: SummaryCounts,
     pub baseline: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +146,97 @@ fn quote_shell_arg(arg: &str) -> String {
     }
 }
 
+fn exact_node_parts(node_id: &str) -> Option<(&str, &str)> {
+    let (file, node) = node_id.split_once("::")?;
+    let selector = node.split_once('[').map_or(node, |(name, _)| name);
+    (file.ends_with(".py")
+        && !file.starts_with('-')
+        && !node_id.chars().any(char::is_whitespace)
+        && !selector.split("::").any(str::is_empty))
+    .then_some((file, node))
+}
+
+fn exact_node_key(root: &Path, base: &Path, node_id: &str) -> Result<String, ToolsError> {
+    let (file, node) = exact_node_parts(node_id).ok_or_else(|| {
+        ToolsError::InvalidArgument(format!(
+            "require_exact expects pytest node IDs like tests/test_x.py::test_y, got '{node_id}'"
+        ))
+    })?;
+    let path = base.join(file);
+    let path = path.to_str().ok_or_else(|| {
+        ToolsError::InvalidArgument("pytest node path is not valid UTF-8".to_owned())
+    })?;
+    let key = resolve_workspace_path(root, path)?.key;
+    // A platform's path rules only apply to the file portion, not case names
+    // or parameter IDs (e.g. [a/b] and [a\b] are distinct).
+    Ok(format!("{key}::{node}"))
+}
+
+fn check_exact_evidence(
+    root: &Path,
+    cwd: &Path,
+    expected: &[(String, String)],
+    detailed: Option<&PytestDetailedParse>,
+    process: &BashResult,
+) -> ExactVerification {
+    use ExactIncompleteReason::*;
+    let evidence = detailed.and_then(|parsed| parsed.exact.as_ref());
+    let mut seen = HashMap::<String, bool>::new();
+    if let Some(evidence) = evidence {
+        let report_base = match evidence.rootdir.as_deref() {
+            Some(path) if Path::new(path).is_absolute() => resolve_workspace_cwd(root, Some(path)).ok(),
+            Some(_) => None,
+            None => Some(cwd.to_path_buf()),
+        };
+        if let Some(base) = report_base {
+            for (node, passed) in &evidence.observed_cases {
+                if let Ok(key) = exact_node_key(root, &base, node) {
+                    *seen.entry(key).or_insert(true) &= passed;
+                }
+            }
+        }
+    }
+    let mut missing_targets = Vec::new();
+    let mut nonpassing_targets = Vec::new();
+    for (target, key) in expected {
+        match seen.get(key) {
+            None => missing_targets.push(target.clone()),
+            Some(&false) => nonpassing_targets.push(target.clone()),
+            Some(_) => {}
+        }
+    }
+    let incomplete_reason = if process.stdout_truncated
+        || process.stderr_truncated
+        || process.stdout_lossy
+        || process.stderr_lossy
+        || process.cleanup_incomplete
+        || !evidence.is_some_and(|proof| proof.has_clean_footer)
+    {
+        Some(OutputIncomplete)
+    } else if !nonpassing_targets.is_empty() {
+        Some(NotAllPassed)
+    } else if !missing_targets.is_empty() {
+        Some(MissingTargets)
+    } else if !detailed.is_some_and(|d| {
+        d.collected_items == Some(expected.len())
+            && d.counts.passed == expected.len()
+            && d.counts.skipped == 0
+            && d.failed_tests.is_empty()
+            && d.skipped_tests.is_empty()
+    })
+        || !evidence.is_some_and(|e| e.observed_cases.len() == expected.len())
+    {
+        Some(InconsistentReport)
+    } else {
+        None
+    };
+    ExactVerification {
+        missing_targets,
+        nonpassing_targets,
+        incomplete_reason,
+    }
+}
+
 pub(crate) fn parse_verify_targets_args(
     args: &Value,
     cancel: Option<CancelToken>,
@@ -147,6 +266,14 @@ pub(crate) fn parse_verify_targets_args(
         })?;
         targets.push(s.to_owned());
     }
+
+    let require_exact = match obj.get("require_exact") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(ToolsError::InvalidArgument(
+            "verify_targets 'require_exact' must be a boolean".to_owned(),
+        )),
+    };
 
     let cwd = match obj.get("cwd") {
         None | Some(Value::Null) => None,
@@ -208,6 +335,7 @@ pub(crate) fn parse_verify_targets_args(
 
     Ok(VerifyTargetsOptions {
         targets,
+        require_exact,
         cwd,
         timeout_ms,
         max_capture_bytes: None,
@@ -239,6 +367,29 @@ pub fn execute_verify_targets(
         .map(|t| normalize_summary_path(t, None))
         .collect();
 
+    let exact_expected = if opts.require_exact {
+        if validated_targets.len() > MAX_EXACT_TARGETS {
+            return Err(ToolsError::InvalidArgument(format!(
+                "require_exact accepts at most {MAX_EXACT_TARGETS} node IDs"
+            )));
+        }
+        let cwd = resolve_workspace_cwd(workspace_root, opts.cwd.as_deref())?;
+        let mut unique = HashSet::new();
+        let mut expected = Vec::new();
+        for target in &validated_targets {
+            let key = exact_node_key(workspace_root, &cwd, target)?;
+            if !unique.insert(key.clone()) {
+                return Err(ToolsError::InvalidArgument(format!(
+                    "duplicate require_exact test node: {target}"
+                )));
+            }
+            expected.push((target.clone(), key));
+        }
+        Some((cwd, expected))
+    } else {
+        None
+    };
+
     let pytest_bin = match opts.pytest_bin.as_deref() {
         Some(bin) => validate_selector_token(bin, "pytest_bin")?,
         None => "pytest".to_owned(),
@@ -266,6 +417,9 @@ pub fn execute_verify_targets(
         pytest_bin.clone()
     });
     cmd_parts.push("-v".to_owned());
+    if opts.require_exact {
+        cmd_parts.push("--".to_owned());
+    }
     for t in &validated_targets {
         cmd_parts.push(quote_shell_arg(t));
     }
@@ -298,7 +452,14 @@ pub fn execute_verify_targets(
     let capture_truncated = bash_res.stdout_truncated || bash_res.stderr_truncated;
     let full_text = combine_streams(&bash_res.stdout, &bash_res.stderr);
     let clean_text = strip_ansi(&full_text);
-    let detailed = parse_pytest_detailed(&clean_text, bash_res.exit_code, true);
+    // Strict receipts use pytest's own stdout, never incidental stderr.
+    let stdout_only = opts.require_exact.then(|| strip_ansi(&bash_res.stdout));
+    let detailed = parse_pytest_with_exact_evidence(
+        stdout_only.as_deref().unwrap_or(&clean_text), bash_res.exit_code, true, opts.require_exact,
+    );
+    let exact = exact_expected.as_ref().map(|(cwd, expected)| {
+        check_exact_evidence(workspace_root, cwd, expected, detailed.as_ref(), &bash_res)
+    });
 
     let (
         parsed_ok,
@@ -349,6 +510,14 @@ pub fn execute_verify_targets(
         "cancelled"
     } else if no_tests_ran {
         "no_match"
+    } else if let Some(strict) = &exact {
+        if bash_res.exit_code != Some(0) || counts.failed > 0 || counts.errors > 0 {
+            "failed"
+        } else if strict.incomplete_reason.is_some() {
+            "incomplete"
+        } else {
+            "passed"
+        }
     } else if bash_res.exit_code == Some(0)
         && counts.failed == 0
         && counts.errors == 0
@@ -417,6 +586,7 @@ pub fn execute_verify_targets(
         passed_targets,
         failed_targets,
         skipped_targets,
+        exact,
         counts,
         baseline,
         new_failures,

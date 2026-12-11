@@ -934,6 +934,96 @@ node mock_pytest.js %*
 }
 
 #[test]
+fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut features = HarnessFeatures::ultra_saver();
+    features.targeted_verify = true;
+    gw.set_features(features);
+    fs::write(ws.join("strict-pytest.cjs"), r#"
+        const scenario = require('node:fs').readFileSync('scenario.txt', 'utf8');
+        const first = 'tests/test_a.py::test_one';
+        const second = 'tests/test_a.py::TestCases::test_two[p1]';
+        if (scenario === 'timeout') { setTimeout(() => {}, 30000); return; }
+        if (scenario === 'no_match') { console.log('collected 0 items'); process.exitCode = 5; return; }
+        const report = scenario === 'stderr_only' ? console.error : console.log;
+        report('============================= test session starts =============================');
+        report('rootdir: ' + process.cwd());
+        report('collected 2 items');
+        if (scenario !== 'footer_only') {
+            report(first + ' PASSED [ 50%]');
+            const id = scenario === 'different_case' ? second.replace('[p1]', '[p2]') : second;
+            const status = {skipped:'SKIPPED',failed:'FAILED',xfailed:'XFAIL',xpassed:'XPASS'}[scenario] || 'PASSED';
+            report(id + ' ' + status + ' [100%]');
+            if (scenario === 'conflicting') report(first + ' SKIPPED [100%]');
+        }
+        if (scenario === 'truncated') {
+            report('========================= 2 passed in 0.01s =========================');
+            report('x'.repeat(550000));
+        } else if (scenario !== 'no_footer') {
+            const footer = {skipped:'1 passed, 1 skipped', failed:'1 passed, 1 failed',
+                            xfailed:'1 passed, 1 xfailed', xpassed:'1 passed, 1 xpassed'};
+            report('========================= ' + (footer[scenario] || '2 passed') + ' in 0.01s =========================');
+        }
+        if (scenario === 'failed') process.exitCode = 1;
+    "#).unwrap();
+    let bin = if cfg!(windows) {
+        fs::write(ws.join("strict_pytest.cmd"), "@echo off\r\nnode strict-pytest.cjs %*\r\n").unwrap();
+        ".\\strict_pytest.cmd"
+    } else {
+        #[cfg(unix)]
+        write_executable_script(&ws.join("strict_pytest"), "#!/bin/sh\nexec node strict-pytest.cjs \"$@\"\n");
+        "./strict_pytest"
+    };
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    for (scenario, status, reason) in [
+        ("good", "passed", None),
+        ("skipped", "incomplete", Some("not_all_passed")),
+        ("xfailed", "incomplete", Some("not_all_passed")),
+        ("xpassed", "incomplete", Some("not_all_passed")),
+        ("different_case", "incomplete", Some("missing_targets")),
+        ("conflicting", "incomplete", Some("not_all_passed")),
+        ("footer_only", "incomplete", Some("missing_targets")),
+        ("no_footer", "incomplete", Some("output_incomplete")),
+        ("truncated", "incomplete", Some("output_incomplete")),
+        ("stderr_only", "incomplete", Some("output_incomplete")),
+        ("failed", "failed", Some("not_all_passed")),
+        ("no_match", "no_match", Some("output_incomplete")),
+        ("timeout", "timed_out", Some("output_incomplete")),
+    ] {
+        fs::write(ws.join("scenario.txt"), scenario).unwrap();
+        let options = serde_json::json!({
+            "require_exact": true, "pytest_bin": bin,
+            "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"],
+            "timeout_ms": if scenario == "timeout" { 400 } else { 5000 },
+        });
+        let out = runner.exec(scenario, &format!("return await h.verify_targets({options});"),
+            Some(10000), None, &mut gw).unwrap();
+        assert!(out.ok, "{scenario}: {:?}", out.error);
+        assert_eq!(out.value["status"], status, "{scenario}: {}", out.value);
+        assert_eq!(out.value["exact"]["incomplete_reason"].as_str(), reason,
+            "{scenario}: {}", out.value);
+        assert_eq!(out.value["is_full_suite"], false);
+    }
+
+    fs::write(ws.join("scenario.txt"), "skipped").unwrap();
+    let opts = serde_json::json!({ "pytest_bin": bin,
+        "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"] });
+    let legacy = runner.exec("legacy", &format!("return await h.verify_targets({opts});"),
+        Some(10000), None, &mut gw).unwrap();
+    assert!(legacy.ok);
+    assert_eq!(legacy.value["status"], "passed");
+    assert!(legacy.value.get("exact").is_none());
+
+    for targets in [vec!["tests/test_a.py"], vec!["tests/test_a.py::test_one", "./tests/test_a.py::test_one"]] {
+        let opts = serde_json::json!({ "require_exact": true, "targets": targets, "pytest_bin": bin });
+        let out = runner.exec("invalid-target", &format!("return await h.verify_targets({opts});"),
+            Some(10000), None, &mut gw).unwrap();
+        assert!(!out.ok, "unexpected success: {}", out.value);
+        assert!(out.error.unwrap().message.contains("require_exact"));
+    }
+}
+
+#[test]
 fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outside() {
     use harness_types::features::tool_surface_for_features;
     let dir = tempfile::tempdir().unwrap();
