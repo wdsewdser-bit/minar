@@ -92,7 +92,7 @@ test("running turn keeps the newest reasoning outside the tool group", () => {
   assert.deepEqual(live.map((s) => s.kind), ["group", "reasoning"]);
   assert.equal((live[1] as { text: string }).text, "newest");
   const html = strip(renderToString(() => Thinking({ reasoning: "新的思考内容", live: true })));
-  assert.match(html, /6 字/);
+  assert.doesNotMatch(html, / 字</); // 进行中没有真实 token 时不显示字数 / No char count while running
 });
 
 test("a reported blocker is an inline status, not a send error", () => {
