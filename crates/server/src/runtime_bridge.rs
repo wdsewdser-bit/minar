@@ -669,6 +669,8 @@ mod recovery_tests;
 #[cfg(test)]
 mod input_delivery_tests;
 #[cfg(test)]
+mod history_search_tests;
+#[cfg(test)]
 mod revert_target_tests;
 #[cfg(test)]
 mod session_list_tests;

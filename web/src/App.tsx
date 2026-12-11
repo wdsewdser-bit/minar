@@ -16,6 +16,8 @@ import { SubagentButtons } from "./SubagentButton.tsx";
 import { formatElapsed, idleBackgroundNote, runActivity } from "./runStatusCore.ts";
 import { latestChatGptFast, lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
 import { MessageList } from "./Messages.tsx";
+import { HistorySearchDialog } from "./HistorySearch.tsx";
+import type { HistorySearchHit } from "./historySearchCore.ts";
 import { ChildSessionOpener, SubagentLive, ToolContentReader, type SubagentLiveInfo } from "./ToolActivity.tsx";
 import { SubagentDetail, SubagentList, SubagentListStatus, TeamCards, childNearBottom, childScroller, followChildSessionEvents, type ChildTab, type ListMemory } from "./SubagentPanel.tsx";
 import { SidePanel, createDocked } from "./SidePanel.tsx";
@@ -1587,6 +1589,30 @@ export function App() {
       method,
     );
 
+  const [historySearchSession, setHistorySearchSession] = createSignal<string | null>(null);
+  const historySearchAvailable = () => !!activeSessionId() && !isUnsupported("history.search");
+  const openHistorySearch = () => {
+    if (ready() && historySearchAvailable()) setHistorySearchSession(activeSessionId());
+  };
+  createEffect(() => {
+    if (historySearchSession() && (!ready() || !historySearchAvailable()
+      || historySearchSession() !== activeSessionId() || view() !== "chat")) setHistorySearchSession(null);
+  });
+  const jumpToHistoryHit = (sessionId: string, hit: HistorySearchHit): boolean => {
+    if (activeSessionId() !== sessionId || hit.archived) return false;
+    const root = timelineContent();
+    const node = root?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(hit.message_id)}"]`);
+    if (!node || !node.getClientRects().length) return false;
+    setHistorySearchSession(null);
+    requestAnimationFrame(() => {
+      if (activeSessionId() !== sessionId || !node.isConnected) return;
+      node.scrollIntoView({ block: "center" });
+      node.classList.add("history-jump-focus");
+      setTimeout(() => node.classList.remove("history-jump-focus"), 1600);
+    });
+    return true;
+  };
+
   const pendingPermissions = () => activeSession()?.pendingPermissions ?? [];
   const running = () => !!activeSession()?.activeRunId;
   const showLogin = () => isLanEntry(window.location.hostname) && !authSession() && state().connection.status !== "connected";
@@ -2020,6 +2046,10 @@ export function App() {
               <Show when={running()}><span class="desktop-only">{stopButton("compact")}</span></Show>
             </Show>
             <Show when={view() === "chat"}>
+              <Show when={historySearchAvailable()}>
+                <button type="button" class="icon-btn touch" aria-label="搜索会话历史" title="搜索会话历史"
+                  disabled={!ready()} onClick={openHistorySearch}><Icon name="search" size={17} /></button>
+              </Show>
               <Show when={subagentCount() > 0}>
                 <SubagentButtons running={runningSubagents()} total={subagentCount()} active={subagentListOpen() || panelView()?.kind === "agent"} onOpen={toggleSubagentList} />
               </Show>
@@ -2347,6 +2377,11 @@ export function App() {
             {stopButton("", true)}
           </div>
         </Show>
+
+        <Show when={historySearchSession()} keyed>{sid =>
+          <HistorySearchDialog sessionId={sid} client={client} onClose={() => setHistorySearchSession(null)}
+            onJump={hit => jumpToHistoryHit(sid, hit)} />
+        }</Show>
 
         <Show when={createModalOpen()}>
           <Dialog

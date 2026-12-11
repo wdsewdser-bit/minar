@@ -72,6 +72,11 @@ pub(super) const ROUTES: &[Route] = &[
         }),
     ),
     Route::core(
+        HistorySearch,
+        Read,
+        handler!(|server, _, _, params| super::history::search(&server.auth.store, params)),
+    ),
+    Route::core(
         ToolContent,
         Read,
         handler!(|server, _, _, params| server.dispatcher.tool_content(params)),
