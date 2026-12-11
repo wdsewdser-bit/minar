@@ -196,34 +196,19 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     registry.set_store(store.clone());
     registry.configure_catalog(effective_config,cfg.providers.clone());
     if hot_manifest.is_none() {
-    registry.check_all().await;
-    if let Some(agy) = registry.agy_bridge() {
-        let sessions = store.read_with(|c| {
-            let mut query=c.prepare("SELECT id FROM session")?;
-            let sessions=query.query_map([], |r|r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::BTreeSet<_>,_>>()?;
-            Ok(sessions)
-        })?;
-        if let Err(err)=agy.cleanup_stale_agents_for_sessions(&sessions) {
-            eprintln!("Warning: AGY owned-agent cleanup skipped: {err}");
+        if let Some(agy) = registry.agy_bridge() {
+            let sessions = store.read_with(|c| {
+                let mut query=c.prepare("SELECT id FROM session")?;
+                let sessions=query.query_map([], |r|r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::BTreeSet<_>,_>>()?;
+                Ok(sessions)
+            })?;
+            if let Err(err)=agy.cleanup_stale_agents_for_sessions(&sessions) {
+                eprintln!("Warning: AGY owned-agent cleanup skipped: {err}");
+            }
         }
-    }
-    if let Some(claude) = registry.claude_bridge() {
-        let report = claude.startup_self_check().await;
-        if !report.available {
-            eprintln!(
-                "Warning: claude-bridge unavailable/degraded: {}",
-                report.error.as_deref().unwrap_or("unknown error")
-            );
-        } else if !report.rewind_available {
-            eprintln!(
-                "Warning: claude-bridge rewind_available=false (degraded to window-handoff only): {}",
-                report.error.as_deref().unwrap_or("self-check failed")
-            );
-        }
-        for w in &report.warnings {
-            eprintln!("Warning: claude-bridge [{}]: {}", w.code, w.message);
-        }
-    }
+        // Set up the selected-provider completion handles before interrupted
+        // inputs are resumed; the listener still waits for recovery and auth.
+        registry.start_initial_provider_checks();
     }
     let runtime = if let Some(bytes)=hot_manifest.as_deref() {
         let r=Arc::new(RuntimeService::assemble_pre_resume(store.clone(),server.dispatcher.clone(),registry,cfg.to_tier_bindings()));
