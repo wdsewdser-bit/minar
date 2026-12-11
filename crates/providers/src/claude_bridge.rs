@@ -1796,6 +1796,45 @@ mod ui2_quota_tests {
   update_quota_cache(&cache,&frame(5.0,100,true));
   let v=&cache.lock().unwrap().reading;assert_eq!(v["windows"][0]["used_percent"],41.0);assert_eq!(v["observed_at_ms"],200);assert_eq!(v["stale"],false);
  }
+ #[test]
+ fn weekly_event_from_another_bridge_does_not_republish_its_old_five_hour_reading() {
+     let usage = |id: &str, used: f64, at: i64| json!({
+         "id": id, "used_percent": used, "observed_at_ms": at,
+         "reset_at_ms": at + 18_000_000, "source": "claude:usage"
+     });
+     let frame = |at: i64, windows: Vec<Value>| json!({
+         "sample_order": at.to_string(), "observed_at_ms": at, "stale": false, "windows": windows
+     });
+     let old = usage("five_hour", 35.0, 100);
+     let new = usage("five_hour", 95.0, 200);
+     let weekly = json!({
+         "id": "seven_day", "used_percent": 13.0, "observed_at_ms": 300,
+         "reset_at_ms": 600_000_300, "source": "claude:rate_limit_event"
+     });
+     // A running pre-update bridge may still bundle cached windows into a delta.
+     for delta in [
+         vec![weekly.clone()],
+         vec![old.clone(), weekly.clone()],
+         vec![usage("five_hour", 35.0, 300), weekly.clone()],
+     ] {
+         let cache = Mutex::new(QuotaCache::default());
+         update_quota_cache(&cache, &frame(100, vec![old.clone()]));
+         update_quota_cache(&cache, &frame(200, vec![new.clone(), usage("seven_day", 12.0, 200)]));
+         update_quota_cache(&cache, &frame(300, delta));
+         {
+             let reading = &cache.lock().unwrap().reading;
+             assert_eq!(reading["windows"], json!([new, weekly]));
+             assert_eq!(reading["observed_at_ms"], 300);
+             assert_eq!(reading["stale"], false);
+         }
+         // A later real usage response omitting five_hour still removes it.
+         let full = usage("seven_day", 14.0, 400);
+         let mut cached_event = weekly.clone();
+         cached_event["id"] = json!("seven_day_opus");
+         update_quota_cache(&cache, &frame(400, vec![cached_event, full.clone()]));
+         assert_eq!(cache.lock().unwrap().reading["windows"], json!([full]));
+     }
+ }
 }
 struct QuotaCache {
     reading: Value,
@@ -1819,12 +1858,22 @@ fn apply_turn_sample(cache: &Mutex<QuotaCache>, value: &Value) {
     }
 }
 fn update_quota_cache(cache: &Mutex<QuotaCache>, value: &Value) {
-    let windows:Vec<Value>=value["windows"].as_array().into_iter().flatten().filter_map(|w|{
+    let mut windows:Vec<Value>=value["windows"].as_array().into_iter().flatten().filter_map(|w|{
         let id=w["id"].as_str()?;
         if !matches!(id,"five_hour"|"seven_day"|"seven_day_opus"|"seven_day_sonnet"|"seven_day_oauth_apps"){return None;}
         let used=w["used_percent"].as_f64()?.clamp(0.0,100.0);
         Some(json!({"id":id,"used_percent":used,"reset_at_ms":w["reset_at_ms"].as_i64(),"observed_at_ms":w["observed_at_ms"].as_i64(),"source":if w["source"]=="claude:rate_limit_event"{"claude:rate_limit_event"}else{"claude:usage"}}))
     }).collect();
+    // During hot handoff an older bridge may bundle its local cache with an
+    // event. Each SDK projection stamps all windows of one update together.
+    // Keep only that batch; on a mixed same-ms tie prefer the non-destructive delta.
+    if windows.iter().any(|w| w["source"] == "claude:rate_limit_event") {
+        let latest = windows.iter().filter_map(|w| w["observed_at_ms"].as_i64()).max();
+        let is_latest = |w: &Value| w["observed_at_ms"].as_i64() == latest;
+        let is_event = |w: &Value| w["source"] == "claude:rate_limit_event";
+        let delta = windows.iter().any(|w| is_latest(w) && is_event(w));
+        windows.retain(|w| is_latest(w) && is_event(w) == delta);
+    }
     let mut cache = cache.lock().expect("quota");
     let order = sample_order(value);
     match (order, cache.sample_order) {
