@@ -9,8 +9,8 @@ pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const QUOTA_BUCKET: &str = "chatgpt:subscription";
-/// Catalog compatibility version, not our User-Agent. Audited release rust-v0.169.0.
-pub const CATALOG_VERSION: &str = "0.169.0";
+/// Catalog compatibility version, not our User-Agent. Audited release rust-v0.177.1.
+pub const CATALOG_VERSION: &str = "0.177.1";
 pub const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 #[derive(Clone)]
 pub struct NativeOAuth {
