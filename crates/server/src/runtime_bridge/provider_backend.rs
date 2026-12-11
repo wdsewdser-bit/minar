@@ -1460,6 +1460,22 @@ impl ProviderRegistry {
                     catalog: None,
                 },
             );
+            // Only the actual primary native API step can see the current confirmed rule.
+            // The parent fork snapshot above, bridge transcripts and shadow consults do not.
+            let constraint = match resume_store.as_ref().filter(|_| {
+                !api_child && session_constraint::compatible_route(&entry.kind)
+            }) {
+                Some(store) => session_constraint::load(store, &session_id, None).map_err(|_| {
+                    ProviderError::Protocol { message: "Could not load confirmed session constraint".into() }
+                })?,
+                None => None,
+            };
+            let mut cache_identity = cache_identity;
+            let has_constraint = constraint.is_some();
+            if let Some(constraint) = constraint {
+                cache_identity["session_constraint_revision"] = json!(constraint.revision());
+                constraint.attach(&mut request);
+            }
             request.model_id = expanded_model;
             let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
             if matches!(keeper_policy.ttl_secs, 300 | 3600) {
@@ -1468,9 +1484,12 @@ impl ProviderRegistry {
             if wire.payload.get("max_output_tokens").is_some() {
                 wire.payload["store"] = json!(false);
             }
-            let mut exact_wire = Some((provider.clone(), wire.clone()));
+            // Confirmed rules are sent only on real requests, never via idle wire replay.
+            let mut exact_wire = (!has_constraint).then(|| (provider.clone(), wire.clone()));
             if !child.as_ref().is_some_and(|c| c.resident) {
-                keeper.native.lock().expect("cache native").insert(session_id.clone(),exact_wire.take().unwrap());
+                if let Some(exact) = exact_wire.take() {
+                    keeper.native.lock().expect("cache native").insert(session_id.clone(), exact);
+                }
             }
             let fingerprint = catalog.fingerprint(&entry.id);
             if let Some(dispatch) = &dispatch { dispatch.begin()?; }

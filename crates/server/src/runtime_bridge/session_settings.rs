@@ -646,6 +646,11 @@ impl RuntimeService {
 
     pub async fn session_update(&self, device: &Device, params: Value) -> Result<Value> {
         let _update_guard = self.update_gate.lock().await;
+        if params.get("patch").and_then(|p| p.get(session_constraint::KEY)).is_some() {
+            // A model, read/view device, or send-only device cannot promote text into an active rule.
+            device.require(harness_types::DeviceScope::Send)?;
+            device.require(harness_types::DeviceScope::Manage)?;
+        }
         let cmd = parse_idempotent_command(device, "session.update", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -665,6 +670,13 @@ impl RuntimeService {
         self.reject_while_rewinding(&session_id)?;
         let mut patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
+        let constraint_upd = patch_obj.get(session_constraint::KEY).map(|raw| {
+            if patch_obj.len() != 1 {
+                return Err(Error::invalid());
+            }
+            session_constraint::parse_patch(raw)
+        }).transpose()?;
+        let constraint_touched = constraint_upd.is_some();
         let ultra_upd = patch_obj
             .get("ultra")
             .map(|v| v.as_bool().ok_or_else(Error::invalid))
@@ -715,6 +727,7 @@ impl RuntimeService {
                     | "archived"
                     | "auto_tier_selection"
                     | "ultra"
+                    | session_constraint::KEY
             ) {
                 return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
             }
@@ -793,7 +806,11 @@ impl RuntimeService {
             (Some(selector), Some((settings_str, selected)), agy_prewarm_model, changed)
         };
         let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
-        if archived_upd == Some(true) {
+        if constraint_touched && sessions::is_archived(&self.store, &session_id)? {
+            return Err(Error::rpc(-32019, "SESSION_ARCHIVED"));
+        }
+        let require_idle = constraint_touched || archived_upd == Some(true);
+        if require_idle {
             if self
                 .pending_submissions
                 .lock()
@@ -817,11 +834,7 @@ impl RuntimeService {
         // Check expected_seq CAS, apply DB updates, insert session.changed, and record dedupe atomically.
         let sid = session_id.clone();
         let evt_id = format!("evt_{}", auth::random_secret()?);
-        let payload_str = serde_json::to_string(&json!({
-            "session_id": sid,
-            "patch": patch,
-            "revision_reason": "session.update",
-        }))?;
+        let confirmation_device = constraint_touched.then(|| device.clone());
         let f_str_opt = features_upd
             .as_ref()
             .map(|f| serde_json::to_string(f))
@@ -858,6 +871,16 @@ impl RuntimeService {
                             expected_seq,
                             actual_seq,
                         });
+                    }
+                    if require_idle {
+                        let has_active_run: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM run WHERE session_id=?1 AND state IN ('starting','running','gated','stopping'))",
+                            [&sid],
+                            |r| r.get(0),
+                        )?;
+                        if has_active_run {
+                            return Err(harness_store::StoreError::SessionBusy { session_id: sid });
+                        }
                     }
                     if let Some(selection_json) = selection_json {
                         tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("auto_selection:{sid}"),&selection_json))?;
@@ -901,16 +924,6 @@ impl RuntimeService {
                         )?;
                     }
                     if let Some(arch) = archived_upd {
-                        if arch {
-                            let has_active_run: bool = tx.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM run WHERE session_id = ?1 AND state IN ('starting','running','gated','stopping'))",
-                                [&sid],
-                                |r| r.get(0),
-                            )?;
-                            if has_active_run {
-                                return Err(harness_store::StoreError::SessionBusy { session_id: sid });
-                            }
-                        }
                         let st = if arch { "archived" } else { "idle" };
                         tx.execute(
                             "UPDATE session SET state=?1, updated_at_ms=?2 WHERE id=?3",
@@ -922,6 +935,21 @@ impl RuntimeService {
                         )?;
                     }
                     let next_seq = actual_seq + 1;
+                    let revision_reason = if let (Some(text), Some(device)) =
+                        (constraint_upd, confirmation_device)
+                    {
+                        patch[session_constraint::KEY] = serde_json::to_value(text.map(|text| {
+                            session_constraint::SessionConstraint::from_confirmation(text, &device, next_seq, now)
+                        }))?;
+                        session_constraint::REVISION_REASON
+                    } else {
+                        "session.update"
+                    };
+                    let payload_str = serde_json::to_string(&json!({
+                        "session_id": sid,
+                        "patch": patch,
+                        "revision_reason": revision_reason,
+                    }))?;
                     tx.execute(
                         "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
                         (next_seq as i64, &sid),
@@ -945,6 +973,10 @@ impl RuntimeService {
                 .map_err(Error::from)
         })?;
 
+        if constraint_touched {
+            // A prior exact wire no longer represents the next approved prompt.
+            self.registry.cache_keepalive.native.lock().expect("cache native").remove(&session_id);
+        }
         if let Some(features) = &features_upd {
             self.apply_agy_resident_setting(&session_id, features);
         }

@@ -1523,3 +1523,5 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .act-dot.is-running::before { animation: none; box-shadow: 0 0 0 3px var(--ac-soft); }
   .act-skeleton i { animation: none; background: var(--hover); }
 }
+
+.session-constraint-text { width: 100%; box-sizing: border-box; resize: vertical; }

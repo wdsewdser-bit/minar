@@ -24,6 +24,8 @@ import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, QuotaExpiry, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
+import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
+import { constraintPatch } from "./sessionConstraintCore.ts";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
 import { applyTheme, notifyPref, setSidebarCollapsed, sidebarCollapsed, themePref, zhOnly, zhReason } from "./prefs.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
@@ -2217,6 +2219,19 @@ export function App() {
                       <ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
                     </Show>
                     <span class={`status-live${statusTone()}`} role="status">{statusLine()}</span>
+                    <Show when={ready() && !isUnsupported("session.get") ? activeSessionId() : null} keyed>{sid =>
+                      <SessionConstraintCard
+                        canManage={canManage() && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send")}
+                        canEdit={canManage() && !activeArchived() && !running() && !sending() && !isUnsupported("session.update")}
+                        load={() => client.call("session.get", { session_id: sid })}
+                        save={async (expected_seq, text) => {
+                          const out = await client.mutate<{ seq: string }>("session.update", {
+                            session_id: sid, expected_seq, patch: constraintPatch(text),
+                          });
+                          sessionRevisions.acknowledge(sid, out.seq);
+                        }}
+                      />
+                    }</Show>
                     <Show when={subagentCount() > 0}>
                       <button type="button" class="status-link" aria-pressed={subagentListOpen()} title="打开子代理面板（Ctrl+J）" onClick={toggleSubagentList}>
                         {runningSubagents() > 0 ? `${runningSubagents()} 个子代理运行中` : `${subagentCount()} 个子代理`}
