@@ -241,6 +241,7 @@ rpc_methods! {
     JobCancel => "job.cancel",
     ArtifactGet => "artifact.get",
     HistorySearch => "history.search",
+    LedgerEvidence => "ledger.evidence",
     LedgerGet => "ledger.get",
     LedgerUpdate => "ledger.update",
     WorkspaceRestorePlan => "workspace.restore.plan",

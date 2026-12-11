@@ -1944,6 +1944,9 @@ export function App() {
       tower={tower()}
       towerBusy={towerBusy()}
       pinUnsupported={pinUnsupported()}
+      readEvidence={ready() && state().connection.advertisedMethods.includes("ledger.evidence")
+        && !isUnsupported("ledger.evidence") && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("read")
+        ? address => client.call("ledger.evidence", address) : undefined}
       onRefreshTower={() => void refreshTower()}
       onTogglePin={(kind, id, pinned) => void handleTogglePin(kind, id, pinned)}
     />;

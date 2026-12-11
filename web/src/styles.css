@@ -869,6 +869,13 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .cs-chip.st-blocked, .cs-chip.st-unverified_evidence { background: var(--attn-soft); color: var(--attn); }
 .lg-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--s2); min-width: 0; font-size: var(--fs-xs); color: var(--mute); }
 .lg-meta:not(:has(> :not(.spacer))) { display: none; }
+.lg-citations { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.lg-citations .btn-link { padding: 3px 5px; min-height: 28px; font-variant-numeric: tabular-nums; }
+.lg-citations [aria-expanded="true"] { background: var(--hover); border-radius: var(--r1); }
+.lg-source { order: 1; flex: 1 0 100%; min-width: 0; padding: var(--s2) var(--s3); border-radius: var(--r1); background: var(--sunken); color: var(--sub); overflow-wrap: anywhere; }
+.lg-source b { color: var(--text); }
+.lg-source p { margin: var(--s2) 0 0; white-space: pre-wrap; line-height: 1.6; font-size: var(--fs-sm); color: var(--text); }
+@media (pointer: coarse) { .lg-citations .btn-link { min-height: 40px; min-width: 40px; } }
 .lg-warn, .lg-pinned { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
 .lg-warn { color: var(--attn); }
 .lg-pinned { color: var(--ac-text); }

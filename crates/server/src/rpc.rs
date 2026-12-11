@@ -310,7 +310,7 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
 // Read scope alone does not rule out connection state or side effects.
 // In particular session.get can enqueue a decision warm-up audit write.
 fn is_parallel_read(method: &str) -> bool {
-    matches!(method, "session.list" | "session.subagents" | "usage.get" | "session.events" | "history.search" | "tool.content" | "message.content")
+    matches!(method, "session.list" | "session.subagents" | "usage.get" | "session.events" | "history.search" | "ledger.evidence" | "tool.content" | "message.content")
 }
 
 async fn check_current(server: &Server, device: &Device) -> Result<()> {

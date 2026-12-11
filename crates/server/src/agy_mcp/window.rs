@@ -234,6 +234,13 @@ struct Entry {
     evidence: Vec<u64>,
 }
 
+/// Read the persisted bridge schema, not arbitrary JSON from inline notes. Do
+/// not re-apply current append budgets to historically valid records.
+pub(crate) fn ledger_evidence(content: &str) -> Option<Vec<u64>> {
+    let entry: Entry = serde_json::from_str(content).ok()?;
+    (entry.evidence.len() <= 12).then_some(entry.evidence)
+}
+
 /// Durable binding between the finished user turn and the single fresh-window wake.
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct AutoHandoff {

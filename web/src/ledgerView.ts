@@ -6,6 +6,8 @@ import { groupLedger, type LedgerUpdate } from "./uiCore.ts";
 export interface LedgerItem extends ChildNote {
   /** 主会话笔记才有，用来钉住 / Only main-session notes can be pinned. */
   noteId?: string;
+  evidenceSeq?: string;
+  source?: string;
   pinned?: boolean;
   unverified?: boolean;
 }
@@ -41,6 +43,8 @@ export function ledgerItems(notes: readonly LedgerNote[]): LedgerItem[] {
     status: note.status,
     kind: note.kind,
     noteId: note.note_id,
+    evidenceSeq: note.evidence_seq,
+    source: note.source,
     pinned: note.is_pinned,
     unverified: !!note.evidence_status,
   }));
