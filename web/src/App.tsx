@@ -10,6 +10,8 @@ import { followTimeline } from "./followScroll.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
 import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
+import { ApprovalInbox } from "./ApprovalInbox.tsx";
+import { approvalInboxAvailable, type InboxSession } from "./approvalInboxCore.ts";
 import { hasActiveModal } from "./modalStack.ts";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { SubagentButtons } from "./SubagentButton.tsx";
@@ -1633,6 +1635,27 @@ export function App() {
     setSheet(null);
   };
 
+  const [approvalInboxOpen, setApprovalInboxOpen] = createSignal(false);
+  const approvalInboxSupported = createMemo(() => {
+    const { advertisedMethods, unsupportedMethods, device } = state().connection;
+    return approvalInboxAvailable(advertisedMethods, unsupportedMethods, device?.scopes ?? authSession()?.scopes ?? []);
+  });
+  const openInboxSession = (item: InboxSession) => {
+    if (!ready() || !approvalInboxSupported() || (view() === "settings" && !leaveSettings())) return;
+    if (!state().sessions[item.session_id]) {
+      // An active gate may belong to a session outside the bounded sidebar directory.
+      dispatch({ type: "session.directory_synced", items: [{ session_id: item.session_id, title: item.title }] });
+    }
+    const session = state().sessions[item.session_id];
+    if (!session || session.archived) return;
+    selectSession(session);
+    if (panelView()) panelNav.close();
+    setApprovalInboxOpen(false);
+  };
+  createEffect(() => {
+    if (!authSession() || (ready() && !approvalInboxSupported())) setApprovalInboxOpen(false);
+  });
+
   // 账本读失败的会话记在这里（连同当时的连接）；不用 signal，免得被下面的 effect 追踪。
   // The session whose ledger read failed, with its connection; a plain variable so the effect below does not track it.
   let towerFailed: { sessionId: string; connection: unknown } | undefined;
@@ -2010,6 +2033,10 @@ export function App() {
               <span class="top-ws mono desktop-only" title={activeSession()?.workspacePath ?? activeSession()?.workspaceId}>{activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? ""}</span>
             </Show>
             <span class="spacer" />
+            <Show when={ready() && approvalInboxSupported()}>
+              <button type="button" class="icon-btn touch" aria-label="跨会话待审批" title="跨会话待审批"
+                onClick={() => { setSheet(null); setApprovalInboxOpen(true); }}><Icon name="shield" size={18} /></button>
+            </Show>
             {/* 人在设置页时，运行和待审批在顶栏提示，点一下回到对话处理 / While in Settings, runs and approvals surface here. */}
             <Show when={view() === "settings" && (running() || pendingPermissions().length > 0)}>
               <button type="button" class={`top-alert${pendingPermissions().length > 0 ? " attn" : ""}`} onClick={() => void leaveSettings()}>
@@ -2339,6 +2366,10 @@ export function App() {
             <Sheet title="额度与缓存" onBack={() => setSheet("controls")} onClose={() => setSheet(null)}><QuotaDetails {...quotaProps()} /></Sheet>
           </Show>
         </fieldset>
+
+        <Show when={approvalInboxOpen()}>
+          <ApprovalInbox client={client} ready={ready()} onOpen={openInboxSession} onClose={() => setApprovalInboxOpen(false)} />
+        </Show>
 
         {/* Stop uses HTTP and must not inherit the timeline's offline fieldset. */}
         <Show when={authSession() && !ready() && running()}>

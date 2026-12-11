@@ -31,6 +31,14 @@ pub(super) const ROUTES: &[Route] = &[
         }),
     ),
     Route::runtime(
+        PermissionInbox,
+        Approve,
+        handler!(|server, device, _, _| match &server.runtime {
+            Some(rt) => rt.permission_inbox(device),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
         PermissionReply,
         Approve,
         handler!(|server, device, _, params| match &server.runtime {
