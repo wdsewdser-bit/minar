@@ -457,11 +457,16 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
 }
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+/// The identity embedded in this binary by the server build script.
+pub fn backend_build_commit() -> &'static str {
+    env!("HARNESS_BUILD_COMMIT")
+}
+
 async fn healthz(State(server): State<Server>) -> Json<Value> {
     let mut body = json!({
         "ok": true,
         "protocol_major": 1,
-        "backend_commit": env!("HARNESS_BUILD_COMMIT"),
+        "backend_commit": backend_build_commit(),
     });
     if let Some(dist) = server.serving_web_dist().await {
         if let Some(commit) = web_release::build_commit(&dist).await {

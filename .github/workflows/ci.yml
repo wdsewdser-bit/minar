@@ -99,8 +99,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: SQLite snapshot and cold rollback guards (isolated fixtures)
-        run: node --test scripts/deploy-snapshot.test.mjs scripts/deploy-rollback.test.mjs
+      - name: SQLite snapshot, cold rollback and staged build guards (isolated fixtures)
+        run: node --test scripts/deploy-snapshot.test.mjs scripts/deploy-rollback.test.mjs scripts/deploy-release.test.mjs
       - name: Keep build artifacts in runner temp
         run: '"CARGO_TARGET_DIR=$env:RUNNER_TEMP/minar-target" >> $env:GITHUB_ENV'
       - run: cargo check --locked --workspace --all-targets
@@ -110,6 +110,8 @@ jobs:
         run: cargo test --locked -p harness-runtime --test model_managed_window --test rewind_tower_contract
       - name: Native verification wire contract (scripted Anthropic, no network)
         run: cargo test --locked -p harness-providers --test recorded_streams offline_verification_wire_preserves_verdicts_and_call_ids
+      - name: Staged CLI build identity
+        run: cargo test --locked -p harness-cli --test release_build_identity
 
   bridge:
     runs-on: ubuntu-latest

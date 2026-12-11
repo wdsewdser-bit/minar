@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 
-const [portText, keyFile] = process.argv.slice(2);
+const [portText, keyFile, expectedCommit] = process.argv.slice(2);
 const deadline = setTimeout(() => { console.error('Headless smoke timed out'); process.exit(1); }, 30_000);
 let socket;
 let stage = 'healthz';
@@ -14,6 +14,9 @@ try {
   if (health.status !== 200) throw new Error(`HTTP ${health.status}`);
   const body = await health.json();
   if (body.ok !== true || body.protocol_major !== 1) throw new Error('Unexpected health response');
+  if (expectedCommit && body.backend_commit !== expectedCommit) {
+    throw new Error('Backend build does not match requested release ' + expectedCommit);
+  }
 
   stage = 'RPC initialize';
   const token = readFileSync(keyFile, 'utf8').trim();
