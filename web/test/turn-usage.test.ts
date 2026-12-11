@@ -111,7 +111,7 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
   assert.equal(session.messages.length, 2);
   assert.equal(turnUsageByRun(session.events).size, 1);
 
-  const render = (view: typeof session) => renderToString(() => MessageList({
+  const render = (view: typeof session, withReceipt = false) => renderToString(() => MessageList({
     session: view,
     live: [],
     noProvider: false,
@@ -121,6 +121,7 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
     onPin: () => {},
     onRevert: () => {},
     onLoadFull: () => {},
+    onShowReceipt: withReceipt ? () => {} : undefined,
     onSkipPrefetch: async () => {},
     onFeedback: () => {},
   })).replace(/<!--.*?-->/g, "");
@@ -131,10 +132,13 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
   assert.match(html, /<span class="ac-text">缓存读 0% · 写 12k<\/span>/);
   assert.match(visible(html), /输入 12.3k · 缓存读 0% · 写 12k · 输出 420/);
   assert(!html.includes("ka1"));
+  assert.doesNotMatch(html, /用量明细/);
+  assert.equal(render(session, true).match(/用量明细/g)?.length, 1);
 
   const withoutAssistant = render({ ...session, messages: session.messages.filter((m) => m.role === "user") });
   assert.equal(withoutAssistant.match(/class="turn-usage/g)?.length, 1);
   assert.match(visible(withoutAssistant), /输入 12.3k · 缓存读 0% · 写 12k · 输出 420/);
+  assert.equal(render({ ...session, messages: session.messages.filter((m) => m.role === "user") }, true).match(/用量明细/g)?.length, 1);
 
   const keepaliveOnly = render({ ...session, messages: [], events: events.filter((e) => e.type === "cache.keepalive") });
   assert.doesNotMatch(keepaliveOnly, /turn-usage|ka1/);

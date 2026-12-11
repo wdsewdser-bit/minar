@@ -125,6 +125,7 @@ use session_settings::parse_tier;
 use session_settings::thinking_to_str;
 use session_settings::tier_to_str;
 mod metering;
+mod usage_receipt;
 mod turns;
 pub(crate) mod turn_quota;
 #[cfg(test)]

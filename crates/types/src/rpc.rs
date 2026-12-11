@@ -247,6 +247,7 @@ rpc_methods! {
     WorkspaceRestorePlan => "workspace.restore.plan",
     WorkspaceRestoreApply => "workspace.restore.apply",
     UsageGet => "usage.get",
+    UsageReceipt => "usage.receipt",
     McpGet => "mcp.get",
     McpSet => "mcp.set",
     McpReconnect => "mcp.reconnect",

@@ -312,7 +312,7 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
 fn is_parallel_read(method: &str) -> bool {
     matches!(
         method,
-        "session.list" | "session.subagents" | "usage.get" | "session.events" | "history.search"
+        "session.list" | "session.subagents" | "usage.get" | "usage.receipt" | "session.events" | "history.search"
         | "ledger.evidence" | "tool.content" | "message.content" | "provider.list" | "tier.list"
     )
 }
