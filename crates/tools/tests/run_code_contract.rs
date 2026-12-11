@@ -216,6 +216,144 @@ line3
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_run_code_edit_preserves_executable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let path = ws.join("script.sh");
+    write_executable_script(&path, "#!/bin/sh\nprintf 'before'\n");
+
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let out = runner
+        .exec(
+            "unix-mode-edit",
+            r#"
+                const script = await h.read("script.sh");
+                return await h.edit("script.sh", [
+                    { start: 2, end: 2, old_anchor: "before", new_text: "after" }
+                ], { expected_rev: script.rev_short });
+            "#,
+            None,
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    let report = gw.commit_batch().unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert!(!report.changes[0].is_unchanged());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    let output = std::process::Command::new(&path).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"after");
+
+    assert!(
+        gw.rollback_committed_batch(report.batch_id).unwrap().all_restored
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "#!/bin/sh\nprintf 'before'\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_run_code_write_keeps_private_mode_and_new_file_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let path = ws.join("private.txt");
+    fs::write(&path, "before").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let default = ws.join("default.txt");
+    fs::write(&default, "control").unwrap();
+
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let out = runner
+        .exec(
+            "unix-mode-write",
+            r#"
+                const file = await h.read("private.txt");
+                await h.write("private.txt", "after", { expected_rev: file.rev_short });
+                await h.write("new.txt", "new");
+            "#,
+            None,
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(gw.commit_batch().unwrap().changes.len(), 2);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "after");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(ws.join("new.txt")).unwrap().permissions(),
+        fs::metadata(default).unwrap().permissions()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_run_code_unchanged_edit_does_not_replace_or_chmod_the_file() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let path = ws.join("script.sh");
+    write_executable_script(&path, "#!/bin/sh\nprintf 'same'\n");
+    let stamp = |path: &std::path::Path| {
+        let meta = fs::metadata(path).unwrap();
+        (
+            meta.ino(),
+            meta.mode(),
+            meta.modified().unwrap(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    };
+    let before = stamp(&path);
+
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let out = runner
+        .exec(
+            "unix-mode-noop",
+            r#"
+                const script = await h.read("script.sh");
+                return await h.edit("script.sh", [
+                    { start: 2, end: 2, old_anchor: "same", new_text: "same" }
+                ], { expected_rev: script.rev_short });
+            "#,
+            None,
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    let report = gw.commit_batch().unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert!(report.changes[0].is_unchanged());
+    assert_eq!(stamp(&path), before);
+
+    assert!(
+        gw.rollback_committed_batch(report.batch_id).unwrap().all_restored
+    );
+    assert_eq!(stamp(&path), before);
+}
+
 #[test]
 fn late_timers_and_promises_are_revoked_after_return() {
     let (_dir, ws, mut gw) = new_gateway_harness();
