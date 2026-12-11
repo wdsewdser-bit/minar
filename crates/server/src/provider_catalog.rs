@@ -176,6 +176,10 @@ impl ProviderRegistry {
         let done = checks.as_ref()?.get(id)?;
         done.has_changed().ok().map(|_| done.clone())
     }
+
+    pub(crate) fn initial_catalog_discovery_started(&self) -> bool {
+        self.catalog.initial_checks.lock().unwrap().is_some()
+    }
     // Caller holds save_lock from generation validation through publication.
     fn persist_provider_models_locked(&self, id: &str, models: &[String]) -> Result<()> {
         let mut specs = self.catalog.specs.lock().unwrap();

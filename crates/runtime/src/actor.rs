@@ -103,6 +103,10 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// 路由后按目标供应商查询能力 / Resolve capabilities for the routed provider.
     fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities { self.capabilities() }
 
+    /// A host may publish new local catalog entries after actor construction.
+    /// This is a local lookup, not an invitation to probe the provider.
+    fn discovered_models_for_explicit_lookup(&self) -> Option<Vec<harness_types::ModelPoolItem>> { None }
+
     /// 提交前验证原生锚点；纯数组后端无需外部预检 / Validate native anchors before commit; array backends need none.
     fn validate_rewind_target(&self, _session: &SessionId, _provider: &ProviderId, _anchor: &str) -> Result<(), RuntimeError> { Ok(()) }
 
@@ -2194,6 +2198,7 @@ where
                 None
             }
             ActorCommand::SetEffort { selector, reply } => {
+                self.include_discovered_model(&selector);
                 self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
@@ -2257,6 +2262,7 @@ where
                 None
             }
             ActorCommand::UpdateBaseline { selector, reply } => {
+                self.include_discovered_model(&selector);
                 self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 let res = self
@@ -2540,6 +2546,15 @@ where
             && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent")
     }
 
+    fn include_discovered_model(&mut self, selector: &ModelSelector) {
+        if let Some(requested) = selector.explicit_model.as_deref() {
+            let backend = &self.backend;
+            self.tier_router.include_discovered_model(requested, || {
+                backend.discovered_models_for_explicit_lookup()
+            });
+        }
+    }
+
     fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
         if let Some(store) = self.store.as_ref().filter(|_| !queued.request.job_notification_ids.is_empty()) {
             let request = &queued.request;
@@ -2649,6 +2664,9 @@ where
             }
         }
         if let Some(selector) = effective_selector {
+            if user_explicit {
+                self.include_discovered_model(&selector);
+            }
             let result=if let Some(d)=tier_decision.as_ref().filter(|d|!d.advice.shadow&&d.reason!="explicit_selection") {
                 self.tier_router.apply_auto_selection(selector,&caps,self.estimated_window_tokens,d.switch_breaks_cache)
             } else {self.tier_router.apply_override(selector,&caps,self.estimated_window_tokens)};
@@ -4142,6 +4160,7 @@ where
     fn apply_effort_tool_call(&mut self, turn: &mut ActiveTurn, input: &Value) -> (String, bool) {
         match parse_effort_selector(input) {
             Ok(selector) => {
+                self.include_discovered_model(&selector);
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 match self
                     .tier_router

@@ -358,6 +358,15 @@ impl RuntimeBackend for SessionBackend {
             None => RequestCapabilities::default(),
         }
     }
+
+    fn discovered_models_for_explicit_lookup(&self) -> Option<Vec<ModelPoolItem>> {
+        // Private children retain their narrower launch contract. Root
+        // actors can pick up an explicitly requested, newly discovered model
+        // without automatically changing their existing route or warm prefix.
+        (self.api_child.is_none() && self.registry.initial_catalog_discovery_started())
+            .then(|| self.registry.available_models())
+    }
+
     fn capabilities(&self) -> RequestCapabilities {
         let id = self.provider.lock().expect("provider");
         match self.registry.get_provider(&id) {
