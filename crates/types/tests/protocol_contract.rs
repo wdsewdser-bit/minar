@@ -470,9 +470,10 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 1.3 方法清单唯一性
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 77);
+    assert_eq!(RpcMethod::ALL.len(), 78);
     assert!(method_strs.contains("ledger.evidence"));
     assert!(method_strs.contains("usage.receipt"));
+    assert!(method_strs.contains("session.revert.preview"));
     assert!(method_strs.contains("session.subagents"));
     assert!(method_strs.contains("session.subagent_stop"));
     assert!(method_strs.contains("claude.channel.get"));

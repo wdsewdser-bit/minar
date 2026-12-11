@@ -97,6 +97,14 @@ pub(super) const ROUTES: &[Route] = &[
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         }),
     ),
+    Route::runtime(
+        SessionRevertPreview,
+        Read,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => rt.session_revert_preview(device, params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
     Route::runtime(SessionRevert, Send, SESSION_REVERT),
     Route::runtime(SessionCompact, Send, SESSION_REVERT),
 ];

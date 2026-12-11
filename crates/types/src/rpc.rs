@@ -185,6 +185,7 @@ rpc_methods! {
     ToolContent => "tool.content",
     SessionUpdate => "session.update",
     SessionRevert => "session.revert",
+    SessionRevertPreview => "session.revert.preview",
     SessionCompact => "session.compact",
     SessionArchive => "session.archive",
     SessionDelete => "session.delete",

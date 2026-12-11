@@ -678,6 +678,8 @@ mod ledger_evidence_tests;
 #[cfg(test)]
 mod revert_target_tests;
 #[cfg(test)]
+mod revert_preview_tests;
+#[cfg(test)]
 mod session_list_tests;
 #[path = "runtime_bridge/subagent.rs"]
 mod subagent;
