@@ -59,12 +59,21 @@ fn notification(job: &Job, event: &Value, output: &str, changes: usize) -> Value
     })
 }
 
-pub(super) fn finish(job: &Job, dispatcher: &Dispatcher, state: &str, event: Value, output: &str, changes: usize, now: i64) -> Result<bool> {
+pub(super) fn finish(job: &Job, dispatcher: &Dispatcher, state: &str, event: Value, output: &str, changes: usize, now: i64,
+    exact: Option<harness_store::team::CheckTicket>) -> Result<bool> {
     let payload = notification(job, &event, output, changes);
     let job = job.clone();
     let state = state.to_owned();
     dispatcher.commit(move |store| store.write_with(move |tx, _| {
-        settle_background_subagent_in_tx(tx, &job, &state, event, payload, now)
+        let Some(ticket) = &exact else {
+            return settle_background_subagent_in_tx(tx, &job, &state, event, payload, now);
+        };
+        tx.execute_batch("SAVEPOINT exact_team_settlement")?;
+        harness_store::team::finish_check(tx, ticket, Some(0))?;
+        let settled = settle_background_subagent_in_tx(tx, &job, &state, event, payload, now)?;
+        if !settled { tx.execute_batch("ROLLBACK TO exact_team_settlement")?; }
+        tx.execute_batch("RELEASE exact_team_settlement")?;
+        Ok(settled)
     }).map_err(Error::from))
 }
 

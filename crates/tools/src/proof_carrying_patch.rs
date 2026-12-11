@@ -201,6 +201,36 @@ fn file_version(root: &Path, input: &str, budget: &mut usize) -> Result<FileVers
     Ok(FileVersionStamp { path: wp.display, blake3, rev_short, bytes: raw.len() as u64 })
 }
 
+fn pytest_file_inputs(cwd: &str, targets: &[String]) -> Result<Vec<String>, ToolsError> {
+    if targets.is_empty() || targets.len() > MAX_EXACT_TARGETS {
+        return Err(ToolsError::InvalidArgument("expected 1-64 exact pytest node IDs".to_owned()));
+    }
+    let cwd = relative_path(cwd)?;
+    targets.iter().map(|target| {
+        let (file, _) = exact_node_parts(target.trim()).ok_or_else(|| {
+            ToolsError::InvalidArgument("proof_paths requires exact pytest node IDs".to_owned())
+        })?;
+        let path = cwd.join(relative_path(file)?);
+        path.to_str().map(str::to_owned).ok_or_else(|| {
+            ToolsError::InvalidArgument("pytest path is not valid UTF-8".to_owned())
+        })
+    }).collect()
+}
+
+/// Freeze the explicit test files (not the implementation) at card admission.
+pub fn exact_pytest_fixtures(root: &Path, cwd: &str, targets: &[String]) -> Result<Vec<(String, String)>, ToolsError> {
+    let mut seen = HashSet::new();
+    let mut budget = MAX_SCOPE_BYTES;
+    let mut fixtures = Vec::new();
+    for path in pytest_file_inputs(cwd, targets)? {
+        if seen.insert(path.clone()) {
+            let stamp = file_version(root, &path, &mut budget)?;
+            fixtures.push((stamp.path, stamp.blake3));
+        }
+    }
+    Ok(fixtures)
+}
+
 pub(crate) fn prepare_revision_scope(
     root: &Path,
     opts: &VerifyTargetsOptions,
@@ -215,21 +245,12 @@ pub(crate) fn prepare_revision_scope(
             "proof_paths needs require_exact:true, 1-64 exact node IDs, and 1-64 declared files".to_owned(),
         ));
     }
-    let cwd = relative_path(opts.cwd.as_deref().unwrap_or("."))?;
     let mut declared = Vec::with_capacity(paths.len() + opts.targets.len());
     for raw in paths {
         relative_path(raw)?;
         declared.push(raw.clone());
     }
-    for target in &opts.targets {
-        let (file, _) = exact_node_parts(target.trim()).ok_or_else(|| {
-            ToolsError::InvalidArgument("proof_paths requires exact pytest node IDs".to_owned())
-        })?;
-        let path = cwd.join(relative_path(file)?);
-        declared.push(path.to_str().ok_or_else(|| {
-            ToolsError::InvalidArgument("pytest path is not valid UTF-8".to_owned())
-        })?.to_owned());
-    }
+    declared.extend(pytest_file_inputs(opts.cwd.as_deref().unwrap_or("."), &opts.targets)?);
     let mut seen = HashSet::new();
     let mut budget = MAX_SCOPE_BYTES;
     let mut frozen = Vec::new();
@@ -323,6 +344,11 @@ pub(crate) fn record_verification_receipt(
 
 fn receipt_passed(verify: &PatchVerifyBinding) -> bool {
     verify.status == "passed" && !verify.new_failures.as_ref().is_some_and(|f| !f.is_empty())
+}
+
+pub fn verification_receipt_is_current(root: &Path, session_id: &str, receipt_id: &str, store: &Store) -> Result<bool, ToolsError> {
+    let receipt: VerificationReceipt = load_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, receipt_id)?;
+    Ok(receipt_passed(&receipt.verify) && stale_inputs(root, &receipt.inputs).is_empty())
 }
 
 pub fn create_patch_proof(

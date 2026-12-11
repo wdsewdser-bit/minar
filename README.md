@@ -17,6 +17,14 @@ Minar 在本机运行；Web、TUI 和 CLI 共用会话、工作区工具与配�
 
 详见 [系统架构](./ARCHITECTURE.md) 和 [Claude 桥接协议](./bridge/claude/PROTOCOL.md)。
 
+Ultra 卡片可选择严格 pytest 验收。普通 `named_test` 的 Bash 验收及判断型卡片保持不变；需要严格验收时，负责人可为允许执行的非组长后台卡片指定：
+
+```json
+{"kind":"named_test","cwd":".","exact_pytest":{"targets":["tests/test_example.py::test_expected"],"proof_paths":["src/example.py"]}}
+```
+
+宿主冻结指定测试文件，要求全部精确用例通过，并在结算前重新校验源码、指定配置和测试文件回执。跳过、找不到用例、超时、文件变更或过程失败不算通过，不接受命令退出码或模型文字代替。使用受信的工作区与默认 `pytest`；范围仅限指定文件及测试，不等于完整回归或对测试环境的安全隔离。
+
 ## 环境要求
 
 - Rust（工作区使用 Rust 2021）、Node.js 与 npm。Windows 部署的忙碌探测需要 Node.js 24+ 内置 SQLite。
