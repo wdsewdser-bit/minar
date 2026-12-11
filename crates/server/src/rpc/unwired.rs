@@ -5,7 +5,6 @@ use harness_types::{DeviceScope::*, RpcMethod::*};
 use super::registry::Route;
 
 pub(super) const ROUTES: &[Route] = &[
-    Route::unsupported(InputCancel, Send),
     Route::unsupported(PinToggle, Send),
     Route::unsupported(DaemonList, Read),
     Route::unsupported(DaemonControl, Exec),
