@@ -10,8 +10,12 @@
 use crate::{attachments::plain_text, Error, Result};
 use harness_store::{blobs, Store, StoreError};
 use harness_types::{BlobRef, Block, HarnessFeatures, Message, Provenance, Role};
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
+
+mod evidence;
+pub(super) use evidence::lookup as evidence;
 
 const SCAN_ROWS: usize = 256;
 const ITEM_BYTES: u64 = 1024 * 1024;
@@ -67,7 +71,11 @@ fn parse_cursor(sid: &str, query: &str, token: &str) -> Result<(u64, u64)> {
 fn snippet(text: &str, query: &str) -> Option<(String, usize, usize)> {
     let pos = text.find(query)?;
     let end = pos + query.len();
-    let left = text[..pos].char_indices().rev().nth(47).map_or(0, |(i, _)| i);
+    let left = text[..pos]
+        .char_indices()
+        .rev()
+        .nth(47)
+        .map_or(0, |(i, _)| i);
     let right = text[end..]
         .char_indices()
         .nth(72)
@@ -83,7 +91,12 @@ fn snippet(text: &str, query: &str) -> Option<(String, usize, usize)> {
 // The user row may already have been replaced by a model-facing finalization.
 // Require an immutable display link owned by the original input event. Only
 // pre-attachment, single-body plain text is safe without this link.
-fn display_ref(data: &Value, input: bool, direct_hash: Option<&str>, linked: bool) -> Option<BlobRef> {
+fn display_ref(
+    data: &Value,
+    input: bool,
+    direct_hash: Option<&str>,
+    linked: bool,
+) -> Option<BlobRef> {
     let reference = if input && data.get("display_content_ref").is_some() {
         if !linked {
             return None;
@@ -138,7 +151,10 @@ fn display_body(data: &Value, input: bool, seq: u64, media: &str, bytes: &[u8]) 
         || message.seq != seq
         || data["message_id"] != message.id.as_str()
         || !matches!(message.source, Provenance::Model { .. })
-        || message.native_items.iter().any(|i| i.kind == "job_notification")
+        || message
+            .native_items
+            .iter()
+            .any(|i| i.kind == "job_notification")
     {
         return None;
     }
@@ -150,6 +166,118 @@ fn display_body(data: &Value, input: bool, seq: u64, media: &str, bytes: &[u8]) 
     } else {
         harness_context::extract_notes(&text, &HarnessFeatures::ultra_saver()).cleaned_text
     })
+}
+
+struct Source<'a> {
+    session: &'a str,
+    event_id: &'a str,
+    seq: u64,
+    input: bool,
+    data: &'a Value,
+}
+
+enum Projection<'a> {
+    Visible {
+        id: &'a str,
+        role: &'static str,
+        archived: bool,
+        text: String,
+    },
+    Hidden,
+    Missing,
+    Evicted,
+    Unsupported,
+}
+
+// A single projection policy for search hits and explicitly cited sources.
+// Nothing here falls back to the model body, even on eviction or corruption.
+impl<'a> Source<'a> {
+    fn project(
+        &self,
+        tx: &Connection,
+        store: &Store,
+        remaining: &mut u64,
+    ) -> std::result::Result<Projection<'a>, StoreError> {
+        use Projection::*;
+        let Source {
+            session,
+            event_id,
+            seq,
+            input,
+            data,
+        } = *self;
+        let role = if input { "user" } else { "assistant" };
+        if data.get("notification").is_some()
+            || data["role"] == "system_notification"
+            || (!input && matches!(data["role"].as_str(), Some("user" | "tool" | "system")))
+        {
+            return Ok(Hidden);
+        }
+        let Some(id) = data["message_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        else {
+            return Ok(Unsupported);
+        };
+        let has_user_id = data["input_id"].as_str().is_some_and(|id| !id.is_empty());
+        if (input && !has_user_id)
+            || ((!input || data.get("role").is_some()) && data["role"] != role)
+        {
+            return Ok(Unsupported);
+        }
+        let mut identity = tx.prepare_cached(
+            "SELECT is_squashed, CASE WHEN source_event_id=?4 AND finalized_seq=?5 THEN body_hash END,
+             EXISTS(SELECT 1 FROM event_blob WHERE event_id=?4 AND blob_hash=?6 AND purpose='input_display_content')
+             FROM message WHERE session_id=?1 AND id=?2 AND role=?3")?;
+        let record = identity
+            .query_row(
+                (
+                    session,
+                    id,
+                    role,
+                    event_id,
+                    seq,
+                    data["display_content_ref"]["blake3"].as_str(),
+                ),
+                |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((archived, direct_hash, linked)) = record else {
+            return Ok(Missing);
+        };
+        let text = if input && data.get("display_text").is_some() {
+            data["display_text"].as_str().map(str::to_owned)
+        } else {
+            let Some(body) = display_ref(data, input, direct_hash.as_deref(), linked) else {
+                return Ok(Unsupported);
+            };
+            *remaining -= body.bytes.min(ITEM_BYTES);
+            if body.bytes > ITEM_BYTES {
+                return Ok(Unsupported);
+            }
+            let Some(bytes) =
+                blobs::read_verified_blob_with_conn(tx, store.root_dir(), &body, ITEM_BYTES)?
+            else {
+                return Ok(match blobs::get_blob_meta_with_conn(tx, &body.blake3)? {
+                    Some(meta) if meta.storage == harness_store::BlobStorageKind::Evicted => {
+                        Evicted
+                    }
+                    None => Missing,
+                    _ => Unsupported,
+                });
+            };
+            display_body(data, input, seq, &body.media_type, &bytes)
+        };
+        Ok(match text {
+            Some(text) => Visible {
+                id,
+                role,
+                archived,
+                text,
+            },
+            None => Unsupported,
+        })
+    }
 }
 
 pub(super) fn search(store: &Store, params: Value) -> Result<Value> {
@@ -174,7 +302,10 @@ pub(super) fn search(store: &Store, params: Value) -> Result<Value> {
     let page = params
         .get("cursor")
         .map(|v| {
-            let token = v.as_str().filter(|s| s.len() <= 128).ok_or_else(Error::invalid)?;
+            let token = v
+                .as_str()
+                .filter(|s| s.len() <= 128)
+                .ok_or_else(Error::invalid)?;
             parse_cursor(sid, query, token)
         })
         .transpose()?;
@@ -195,11 +326,6 @@ pub(super) fn search(store: &Store, params: Value) -> Result<Value> {
             "SELECT type, event_id, at_ms,
                CASE WHEN event_version=1 AND octet_length(payload_json)<=?3 THEN payload_json END
              FROM event WHERE stream_id=?1 AND seq=?2")?;
-        let mut identity = tx.prepare_cached(
-            "SELECT is_squashed, CASE WHEN source_event_id=?4 AND finalized_seq=?5 THEN body_hash END,
-             EXISTS(SELECT 1 FROM event_blob WHERE event_id=?4 AND blob_hash=?6 AND purpose='input_display_content')
-             FROM message WHERE session_id=?1 AND id=?2 AND role=?3")?;
-
         let mut hits = Vec::new();
         let mut skipped = 0;
         let mut remaining = PAGE_BYTES;
@@ -224,39 +350,17 @@ pub(super) fn search(store: &Store, params: Value) -> Result<Value> {
             let Some(raw) = e.get::<_, Option<String>>(3)? else { skipped += 1; continue };
             remaining -= raw.len() as u64;
             let Ok(data) = serde_json::from_str::<Value>(&raw) else { skipped += 1; continue };
-            let role = if input { "user" } else { "assistant" };
-            if data.get("notification").is_some() || data["role"] == "system_notification"
-                || (!input && matches!(data["role"].as_str(), Some("user" | "tool" | "system")))
-            {
-                continue;
-            }
-            let Some(id) = data["message_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 256)
-                else { skipped += 1; continue };
-            let has_user_id = data["input_id"].as_str().is_some_and(|id| !id.is_empty());
-            let declared = data.get("role");
-            if (input && !has_user_id) || ((!input || declared.is_some()) && data["role"] != role) {
-                skipped += 1;
-                continue;
-            }
-            let mut records = identity.query((sid, id, role, e.get::<_, String>(1)?, seq,
-                data["display_content_ref"]["blake3"].as_str()))?;
-            let Some(record) = records.next()? else { skipped += 1; continue };
-            let text = if input && data.get("display_text").is_some() {
-                data["display_text"].as_str().map(str::to_owned)
-            } else {
-                let direct_hash = record.get::<_, Option<String>>(1)?;
-                let Some(body) = display_ref(&data, input, direct_hash.as_deref(), record.get(2)?)
-                    else { skipped += 1; continue };
-                remaining -= body.bytes.min(ITEM_BYTES);
-                let Some(bytes) = blobs::read_verified_blob_with_conn(&tx, store.root_dir(), &body, ITEM_BYTES)?
-                    else { skipped += 1; continue };
-                display_body(&data, input, seq, &body.media_type, &bytes)
+            let event_id: String = e.get(1)?;
+            let source = Source { session: sid, event_id: &event_id, seq, input, data: &data };
+            let (id, role, archived, text) = match source.project(&tx, store, &mut remaining)? {
+                Projection::Visible { id, role, archived, text } => (id, role, archived, text),
+                Projection::Hidden => continue,
+                _ => { skipped += 1; continue; }
             };
-            let Some(text) = text else { skipped += 1; continue };
             if let Some((snippet, start, end)) = snippet(&text, query) {
                 hits.push(json!({
                     "message_id":id, "seq":seq.to_string(), "role":role,
-                    "at_ms":e.get::<_, i64>(2)?, "archived":record.get::<_, bool>(0)?,
+                    "at_ms":e.get::<_, i64>(2)?, "archived":archived,
                     "snippet":snippet, "match_start":start, "match_end":end,
                 }));
             }

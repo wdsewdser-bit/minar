@@ -737,6 +737,7 @@ dependencies = [
  "harness-tools",
  "harness-types",
  "http-body-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

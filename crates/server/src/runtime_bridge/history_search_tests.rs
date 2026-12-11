@@ -4,7 +4,7 @@ use super::*;
 use crate::{auth::Allowlist, rpc::dispatch, Server};
 use harness_types::DeviceScope::{Read, Send};
 
-fn reader(f: &Fixture) -> (Server, Device) {
+pub(super) fn reader(f: &Fixture) -> (Server, Device) {
     let allow = Allowlist::new(vec!["127.0.0.1:1".into()], vec!["http://127.0.0.1:1".into()]).unwrap();
     // No runtime attached: the read cannot start an actor, warm a model or call a provider.
     let server = Server::new(f.service.store.clone(), allow).unwrap();
@@ -17,7 +17,7 @@ fn reader(f: &Fixture) -> (Server, Device) {
     )
 }
 
-async fn send(f: &Fixture, sid: &str, key: &str, text: &str, reply: &str) {
+pub(super) async fn send(f: &Fixture, sid: &str, key: &str, text: &str, reply: &str) {
     let before = f.events(sid, "run.finished").len();
     f.model.scripts.lock().unwrap().push_back(vec![
         ModelEvent::ReasoningDelta {

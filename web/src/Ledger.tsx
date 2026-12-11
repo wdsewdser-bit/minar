@@ -1,4 +1,5 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createContext, createEffect, createMemo, createSignal, on, onCleanup, useContext } from "solid-js";
+import { citations, evidenceViewer, type EvidenceView, type ReadEvidence } from "./ledgerEvidence.ts";
 import type { PinnedItem, SessionView } from "./types.ts";
 import { isFoldOpen, ledgerStatusLabel, setFoldOpen, towerDigest } from "./uiCore.ts";
 import {
@@ -49,6 +50,44 @@ function Flags(props: { record: LedgerRecord }) {
   </>;
 }
 
+// Only the main ledger supplies a reader. The shared child tab keeps plain citations.
+const EvidenceReader = createContext<() => { sessionId: string; read: ReadEvidence } | undefined>();
+
+function Evidence(props: { record: LedgerRecord }) {
+  const context = useContext(EvidenceReader);
+  const refs = createMemo(() => citations(props.record));
+  const [current, setCurrent] = createSignal<EvidenceView>();
+  const viewer = evidenceViewer(setCurrent);
+  const scope = createMemo(() => JSON.stringify([context?.()?.sessionId, props.record.noteId, refs()]));
+  createEffect(on(scope, viewer.close));
+  onCleanup(viewer.close);
+  const toggle = (seq: string) => {
+    if (current()?.seq === seq) return viewer.close();
+    const reader = context?.();
+    const note = props.record.noteId;
+    if (reader && note) void viewer.open(reader.read, { session_id: reader.sessionId, note_id: note, seq });
+  };
+  return <Show when={refs().length}>
+    <span class="lg-citations">证据 <For each={refs()}>{(ref) =>
+      <Show when={ref.readable && context?.()} fallback={<span>#{ref.seq}</span>}>
+        <button type="button" class="btn-link" aria-label={"查看证据 #" + ref.seq} aria-expanded={current()?.seq === ref.seq}
+          onClick={() => toggle(ref.seq)}>#{ref.seq}</button>
+      </Show>
+    }</For></span>
+    <Show when={current()}>{(view) =>
+      <div class="lg-source" role="status" aria-busy={!!view().loading}>
+        <div class="lg-meta">
+          <b>#{view().seq} · {view().title}</b>
+          <span class="spacer" />
+          <button type="button" class="btn-ghost btn-sm" onClick={viewer.close}>收起</button>
+        </div>
+        <Show when={view().meta}><span>{view().meta}</span></Show>
+        <Show when={view().text}><p>{view().text}</p></Show>
+      </div>
+    }</Show>
+  </Show>;
+}
+
 function PinButton(props: { record: LedgerRecord; pin?: PinControl }) {
   return <Show when={props.pin && props.record.noteId}>
     <button type="button" class="btn-ghost btn-sm lg-pin" disabled={props.pin!.disabled} onClick={() => props.pin!.toggle(props.record.noteId!, !props.record.pinned)}>
@@ -61,7 +100,7 @@ function PinButton(props: { record: LedgerRecord; pin?: PinControl }) {
 function KeptRecord(props: { record: LedgerRecord; foldId: string; pin?: PinControl }) {
   return <li class="lg-record">
     <LongText text={props.record.text || recordLine(props.record)} foldId={props.foldId} limit={120} />
-    <div class="lg-meta"><Flags record={props.record} /><span class="spacer" /><PinButton record={props.record} pin={props.pin} /></div>
+    <div class="lg-meta"><Flags record={props.record} /><Evidence record={props.record} /><span class="spacer" /><PinButton record={props.record} pin={props.pin} /></div>
   </li>;
 }
 
@@ -72,7 +111,7 @@ function HistoryEntry(props: { record: LedgerRecord; foldId: string; pin?: PinCo
       <Show when={isFoldOpen(props.foldId)}>
         <LongText text={props.record.text || props.record.content} foldId={props.foldId + ":text"} limit={600} />
         <Show when={props.record.entry?.next_step}><p class="lg-entry-next"><b class="lg-label">下一步：</b>{props.record.entry?.next_step}</p></Show>
-        <div class="lg-meta"><Flags record={props.record} /><span class="spacer" /><PinButton record={props.record} pin={props.pin} /></div>
+        <div class="lg-meta"><Flags record={props.record} /><Evidence record={props.record} /><span class="spacer" /><PinButton record={props.record} pin={props.pin} /></div>
       </Show>
     </details>
   </li>;
@@ -115,7 +154,7 @@ export function LedgerTaskCard(props: { card: LedgerCard; foldKey: string; pin?:
           }</For></div>
         </Show>
         <div class="lg-meta">
-          <Show when={entry()?.evidence.length}><span>证据 {entry()!.evidence.map((n) => "#" + n).join("、")}</span></Show>
+          <Evidence record={card().latest} />
           <Show when={card().latest.pinned}><span class="lg-pinned"><Icon name="pin" size={12} />已钉住</span></Show>
           <span class="spacer" />
           <PinButton record={card().latest} pin={props.pin} />
@@ -164,6 +203,7 @@ export function LedgerTasks(props: { model: LedgerModel; foldPrefix: string; pin
                 <Show when={record.kind}><span class="tag">{NOTE_KINDS[record.kind!] ?? record.kind}</span></Show>
                 <StatusChip status={record.status} />
                 <Flags record={record} />
+                <Evidence record={record} />
                 <span class="spacer" />
                 <PinButton record={record} pin={props.pin} />
               </div>
@@ -185,6 +225,7 @@ export function LedgerPanel(props: {
   tower: TowerSnapshot | null;
   towerBusy: boolean;
   pinUnsupported: boolean;
+  readEvidence?: ReadEvidence;
   onRefreshTower: () => void;
   onTogglePin: (kind: "message" | "file_slice" | "note", id: string, pinned: boolean) => void;
 }) {
@@ -253,7 +294,10 @@ export function LedgerPanel(props: {
         </section>
       </Show>
 
-      <LedgerTasks model={model()} foldPrefix={prefix()} pin={pin} emptyText="暂无笔记" />
+      <EvidenceReader.Provider value={() => props.session && props.readEvidence
+        ? { sessionId: props.session.session_id, read: props.readEvidence } : undefined}>
+        <LedgerTasks model={model()} foldPrefix={prefix()} pin={pin} emptyText="暂无笔记" />
+      </EvidenceReader.Provider>
 
       <Show when={props.session && !props.session.pinnedItems.length}><p class="empty-hint lg-pin-hint">还没有钉住的内容。可在消息的操作菜单里“钉住”。</p></Show>
 
