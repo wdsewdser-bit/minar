@@ -2699,6 +2699,9 @@ fn execute_store_handoff_inner(
         events_out.push((next_seq, ctx_ev));
 
         if let Some(m) = migration {
+            // The run ID survives the native switch; the last tool-closed assistant UUID does not.
+            // A fresh candidate anchor arrives after this commit, or the run must seal without one.
+            tx.execute("DELETE FROM meta WHERE key=?1", [format!("backend_anchor:{}:{}", sid.as_str(), m.run_id)])?;
             let resume_key = format!("provider_resume:{}:{}", m.backend_kind, sid.as_str());
             let ack_key = format!("context_ack:{}:{}", m.backend_kind, sid.as_str());
             let resume = serde_json::json!({"native_ref": m.new_ref, "system_prompt": m.system_prompt}).to_string();

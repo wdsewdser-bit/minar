@@ -3742,6 +3742,25 @@ where
         }
     }
 
+    /// A handoff starts a native transcript; it is not itself an assistant message we can rewind to.
+    /// For automatic squash only, keep the prefix through the first anchored completed turn in
+    /// that window. Never substitute a cut from another epoch or the turn we are about to squash.
+    fn automatic_squash_basis(&self, needs_native_anchor: bool) -> Option<&CheckpointEntry> {
+        let boundary = self.tx_start_checkpoint.as_ref()?;
+        if needs_native_anchor && boundary.checkpoint_id.as_str().starts_with("ckpt-handoff-") {
+            if let Some(tip) = self.active_checkpoint.as_ref().filter(|cp| cp.epoch_no == boundary.epoch_no) {
+                if let Some(first) = self.checkpoints.iter().find(|cp| {
+                    cp.epoch_no == boundary.epoch_no && cp.through_seq > boundary.through_seq
+                        && cp.through_seq < tip.through_seq && cp.checkpoint_id.as_str().starts_with("ckpt-turn-")
+                        && cp.backend_checkpoint_ref.as_deref().is_some_and(|s| !s.trim().is_empty())
+                }) {
+                    return Some(first);
+                }
+            }
+        }
+        Some(boundary)
+    }
+
     fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
         let Some(limit) = self.in_turn_rollover_limit else { return Ok(false); };
         let target = self.tier_router.active();
@@ -4536,8 +4555,9 @@ where
                 let provider = self.tier_router.active().provider_id.clone();
                 let caps = self.backend.capabilities_for(&provider);
                 let needs_anchor = caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt;
-                let tx_anchor = self.tx_start_checkpoint.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
-                let validation = if needs_anchor && self.tx_start_checkpoint.is_some() {
+                let tx_cp = self.automatic_squash_basis(needs_anchor).cloned();
+                let tx_anchor = tx_cp.as_ref().and_then(|cp| self.checkpoint_anchor(cp));
+                let validation = if needs_anchor && tx_cp.is_some() {
                     tx_anchor.as_deref()
                         .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))
                         .and_then(|anchor| self.backend.validate_rewind_target(&self.session_id, &provider, anchor))
@@ -4555,7 +4575,7 @@ where
                     self.cumulative_tx_thinking_tokens = 0;
                     hot_cache_preserved = true;
                     squash_outcome = Some(SquashOutcome::NoActiveTransaction);
-                } else if let Some(tx_cp) = self.tx_start_checkpoint.clone() {
+                } else if let Some(tx_cp) = tx_cp {
                     let through_seq = self
                         .active_checkpoint
                         .as_ref()

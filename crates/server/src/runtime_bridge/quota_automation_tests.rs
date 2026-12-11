@@ -5,7 +5,10 @@ const PROVIDER: &str = "claude-fixture";
 const MODEL: &str = "claude-haiku-5-5";
 
 async fn fixture() -> (Fixture, String, String, i64, i64) {
-    let f = Fixture::new();
+    fixture_from(Fixture::new()).await
+}
+
+async fn fixture_from(f: Fixture) -> (Fixture, String, String, i64, i64) {
     let first_reset = auth::now_ms() + 240_000;
     let next_reset = first_reset + 18_000_000;
     let path = f._dir.path().join("quota-automation-bridge.mjs");
@@ -60,6 +63,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   const prompt = p.prompt ?? '';
   if (prompt === 'below') meter(89.9, FIRST_RESET);
   if (prompt === 'cross') meter(90, FIRST_RESET);
+  if (prompt === 'keeper-weekly-only') emit({type:'event',event:'quota',data:{stale:false,observed_at_ms:Date.now(),windows:[observed('seven_day',99,NEXT_RESET)]}});
   if (prompt === 'next-high') meter(97, NEXT_RESET);
   if (prompt === 'arm-resume-rejection') rejectResume = true;
   const retry = rejectResume && prompt.includes('额度已恢复，请读账本继续');
@@ -534,6 +538,40 @@ async fn settings_are_enabled_by_default_and_patch_persisted() {
         json!({"config":{"enabled":false,"threshold_percent":93}})
     );
     f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_cache_keeper_stops_at_reported_five_hour_limit() {
+    let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
+    let (f, reporter, idle, _, _) = fixture_from(Fixture::with_clock(clock.clone())).await;
+    let registry = &f.service.registry;
+    let request = PreparedRequest {
+        session_id: SessionId::new(&idle), run_id: RunId::new("keeper"), step_id: StepId::new("keeper"),
+        provider_id: ProviderId::new(PROVIDER), model_id: MODEL.into(), tier: Tier::Low,
+        thinking: ThinkingLevel::Low, quota_bucket_id: "claude:weekly".into(), system_layers: vec![],
+        messages: vec![], tools_schema: json!([]), max_output_tokens: 16,
+    };
+    // Go through the bridge's NDJSON event and normalized account report, not a hand-built bucket.
+    for (i, (prompt, expected)) in [
+        ("below", Some(89.9)), ("keeper-weekly-only", None), ("cross", Some(90.0))
+    ].into_iter().enumerate() {
+        send(&f, &f.service, &reporter, prompt).await;
+        assert_eq!(finished(&f, &reporter, i + 1).await[i]["status"], "succeeded");
+        assert_eq!(registry.keeper_quota(&request), expected, "{prompt}");
+    }
+
+    // At 90% an otherwise due SDK fork must stop before the provider request or metering event.
+    let interval = registry.keeper_policy(&request).effective_interval_secs();
+    registry.child_cache_start(request);
+    registry.child_cache_request_usage(&idle, 8_000, 0);
+    clock.advance_ms(interval as i64 * 1000);
+    assert!(registry.finish_child_cache(&idle));
+    assert_eq!(registry.cache_keepalive.status.lock().unwrap()[&idle]["reason"], "quota_limit");
+    let task = registry.cache_keepalive.child_tasks.lock().unwrap().remove(&idle);
+    if let Some(task) = task {
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+    assert!(f.events(&idle, "cache.keepalive").is_empty());
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

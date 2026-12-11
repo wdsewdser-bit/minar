@@ -613,6 +613,12 @@ pub trait PreflightChecker: Send + Sync + 'static {
         None
     }
 
+    /// No configured compiler is NotRun, not a configured check that skipped or timed out.
+    /// Existing injected checkers implement check_tier2 and remain enabled by default.
+    fn has_tier2(&self) -> bool {
+        true
+    }
+
     /// Tier 2（编译/类型检查，带超时预算）/ Tier 2 compiler/type check with timeout budget.
     fn check_tier2(
         &self,
@@ -795,6 +801,10 @@ impl PreflightChecker for SyntaxPreflightChecker {
         }
     }
 
+    fn has_tier2(&self) -> bool {
+        false
+    }
+
     fn check_tier2(
         &self,
         _workspace_root: &Path,
@@ -844,6 +854,10 @@ impl PreflightChecker for DefaultPreflightChecker {
             deadline,
             partial_diagnostics,
         )
+    }
+
+    fn has_tier2(&self) -> bool {
+        false
     }
 
     fn check_tier2(
@@ -906,6 +920,7 @@ fn run_tier1_files_until_deadline(
             };
         }
         if matches!(file.operation, ChangeOperation::Delete) || !file.abs_path.exists() {
+            any_skipped = true;
             continue;
         }
         let Some(ext) = file.abs_path.extension().and_then(|e| e.to_str()) else {
@@ -1098,7 +1113,7 @@ pub fn run_preflight_gate_with_timeouts(
         }
     };
 
-    let tier2_status = if run_tier2 {
+    let tier2_status = if run_tier2 && checker.has_tier2() {
         if tier2_timeout.is_zero() {
             PreflightStatus::Skipped
         } else {
@@ -1228,7 +1243,7 @@ pub fn run_preflight_gate_arc(
         }
     };
 
-    let tier2_status = if run_tier2 {
+    let tier2_status = if run_tier2 && checker.has_tier2() {
         if tier2_timeout.is_zero() {
             PreflightStatus::Skipped
         } else {

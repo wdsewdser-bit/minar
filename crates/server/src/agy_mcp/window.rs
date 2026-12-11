@@ -573,7 +573,7 @@ impl WindowTurn {
         let state = self.state.lock().await;
         let window = &state.window;
         if state.degraded || !state.observed || !state.terminal_normal || state.model_requested || state.pending.is_some()
-            || self.level(window.tokens) == 0 || self.voluntary(window)?.is_some()
+            || self.level(window.tokens) == 0 || self.voluntary(window, false)?.is_some()
         {
             return Ok(None);
         }
@@ -700,7 +700,7 @@ impl WindowTurn {
         }).map_err(|e| e.to_string())
     }
 
-    fn voluntary(&self, window: &Window) -> Result<Option<&'static str>, String> {
+    fn voluntary(&self, window: &Window, model_requested: bool) -> Result<Option<&'static str>, String> {
         if window.native.is_empty() {
             return Ok(Some("No native context usage received yet"));
         }
@@ -709,7 +709,11 @@ impl WindowTurn {
                 "Ledger is stale: record progress after the current request and recent edits",
             ));
         }
-        if self.rollover_budget.is_some() { return Ok(None); }
+        // Never tell the model to switch now and then reject its request for cooldown.
+        // The completed-turn auto-wake is not a model request and keeps its original guard.
+        if self.rollover_budget.is_some() || (model_requested && self.level(window.tokens) == 3) {
+            return Ok(None);
+        }
         let (was_switched, _) = self.switch_counts(&window.native)?;
         if was_switched && window.requests < self.cooldown {
             return Ok(Some("Request cooldown has not elapsed"));
@@ -817,7 +821,7 @@ impl WindowTurn {
                         || state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
                         return Err("A switch attempt already failed in this window; the same attempt will not be repeated this run".into());
                     }
-                    if let Some(reason) = self.voluntary(&state.window)? {
+                    if let Some(reason) = self.voluntary(&state.window, true)? {
                         return Err(reason.into());
                     }
                     state.requested = true;
@@ -1058,7 +1062,7 @@ impl WindowTurn {
         let level = self.level(state.window.tokens);
         let requested = automatic || (!resume && state.requested
             && state.failed_requested_native.as_deref() != Some(old)
-            && self.voluntary(&state.window)?.is_none());
+            && self.voluntary(&state.window, true)?.is_none());
         let under_budget = if let Some(limit) = self.rollover_budget {
             if self.child_must_stop(&state) {
                 if level == 3 {

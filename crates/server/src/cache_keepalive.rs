@@ -655,7 +655,8 @@ impl ProviderRegistry {
             })
             .flat_map(|b| b["windows"].as_array().into_iter().flatten())
             .filter(|w| {
-                w["kind"] == "five_hour"
+                (kind.starts_with("claude") && w["id"] == "five_hour")
+                    || w["kind"] == "five_hour"
                     || w["window_seconds"] == 18000
                     || w["window_minutes"] == 300
                     || w["id"].as_str().is_some_and(|id| id.contains("5h"))

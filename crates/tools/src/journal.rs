@@ -173,6 +173,7 @@ pub struct JournalEntry {
     pub after_blob: Option<BlobRef>,
     pub unified_diff: String,
     pub phase: ChangePhase,
+    /// Outcome of the batch's checks, not an independent check of this revision.
     pub preflight_status: PreflightStatus,
 }
 
@@ -519,7 +520,7 @@ impl ChangeJournal {
     }
 
     /// 更新指定日志索引的预检状态；若绑定了会话上下文，同时追加一条 file.preflight 持久化事件。
-    /// Update preflight status in memory and append a persistent file.preflight event when session is attached.
+    /// Each change inherits the batch outcome; a check may span files or stop before reaching one.
     pub fn set_preflight_status(
         &mut self,
         batch_id: u64,

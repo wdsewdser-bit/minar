@@ -359,6 +359,32 @@ function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $H
 function CopySnapshot([string]$Destination) {
     Native 'node' @((Join-Path $PSScriptRoot 'deploy-snapshot.mjs'),$HarnessHome,$Destination)
 }
+# Run on the still-serving instance for an explicit downgrade. Older cold-only
+# releases lack this read-only command; a missing default config is valid for serve.
+function CheckRollbackTarget($Desc) {
+    $data = Join-Path $HarnessHome 'data'
+    $config = Join-Path $HarnessHome 'config.json'
+    if (!(Test-Path -LiteralPath (Join-Path $data 'database.sqlite'))) { return }
+    if (!(HasKeeperProtocol $Desc)) {
+        Log 'WARNING: cold-only rollback release has no read-only preflight; DB compatibility is unverified (no snapshot will be restored)'
+        return
+    }
+    if (!(Test-Path -LiteralPath $config)) {
+        Log 'WARNING: preflight requires config.json, but cold serve can use its in-memory defaults; DB compatibility is unverified (no snapshot will be restored)'
+        return
+    }
+    try { Native $Desc.exe @('keeper','preflight',$Desc.release,$data,$config) }
+    catch { throw "Rollback target refused read-only preflight; no process stopped or data restored. $_" }
+}
+function AssertAutoRollbackSchema([string]$Snapshot) {
+    $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
+    $live = Join-Path $HarnessHome 'data/database.sqlite'
+    try {
+        $reason = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
+        if ($LASTEXITCODE -eq 0) { return }
+    } catch { $reason = $_.Exception.Message }
+    throw "Manual recovery required: cannot verify that the prior release can use the current schema ($reason). Current data left intact; do NOT restore the pre-stop snapshot over later writes. Use a compatible release, or rehearse recovery in a separate copy. Backup: $Snapshot"
+}
 function Read-DeployBusy([int]$TimeoutMs) {
     $program = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $info = New-Object Diagnostics.ProcessStartInfo
@@ -737,7 +763,7 @@ try {
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; backup root=$plannedBackupRoot; release root=$ReleaseRoot"
         Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> wait for idle -> online SQLite and file backup -> recheck idle -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
-        Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
+        Log "Failure after stop: restart the previous executable only if the pre-stop migration ledger still matches (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
         if ($Managed -or ($state -and $state.PSObject.Properties['keeper'] -and $state.keeper)) {
             Log 'Managed cold plan: verify current brain and keeper; stop the keeper tree; start managed unless rollback release is cold-only'
         }
@@ -809,6 +835,7 @@ try {
         if ($rollbackTarget.commit -ne $Hash) { throw "Rollback target mismatch: previous commit is $($rollbackTarget.commit)" }
         $Target = $rollbackTarget
         CheckBridge $Target.working_dir
+        CheckRollbackTarget $Target
     }
     $wasManaged = [bool]($managedOwner -or (!$owner -and $state -and $state.PSObject.Properties['keeper'] -and $state.keeper))
     $asManaged = [bool]($Managed -or $wasManaged)
@@ -881,6 +908,7 @@ try {
         try {
             if ($NewProcess) { StopOwned $NewProcess }
             if ($Previous) {
+                AssertAutoRollbackSchema $Backup
                 Log "Automatic rollback: $($Previous.release); reason: $reason"
                 $restoreManaged = [bool]($wasManaged -and (HasKeeperProtocol $Previous))
                 $restored = StartRelease $Previous -AsManaged:$restoreManaged

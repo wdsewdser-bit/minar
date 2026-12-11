@@ -2017,13 +2017,120 @@ fn round3_preflight_rust_2024_gen_syntax_not_failed() {
 
 #[test]
 fn unsupported_python_is_skipped_with_reason_not_tier2_success() {
-    let fx=TestFixture::new();
-    let mut gw=ToolGateway::new(&fx.workspace_root,fx.open_store(),HarnessFeatures::ultra_saver());
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures::ultra_saver(),
+    );
     gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
-    gw.write("broken.py","def f()\n    pass\n",WriteOptions::default()).unwrap();
-    let report=gw.commit_batch().unwrap();let pf=report.preflight.unwrap();
-    assert_eq!(pf.status,PreflightStatus::Skipped);assert_eq!(pf.tier1_status,PreflightStatus::Skipped);assert_eq!(pf.tier2_status,PreflightStatus::Skipped);
-    assert!(pf.diagnostics.iter().any(|d|d.message.contains("PRECHECK_SKIPPED")));
+    gw.write("broken.py", "def f()\n    pass\n", WriteOptions::default())
+        .unwrap();
+    let report = gw.commit_batch().unwrap();
+    let pf = report.preflight.unwrap();
+    assert_eq!(pf.status, PreflightStatus::Skipped);
+    assert_eq!(pf.tier1_status, PreflightStatus::Skipped);
+    assert_eq!(pf.tier2_status, PreflightStatus::NotRun);
+    assert!(pf
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("PRECHECK_SKIPPED")));
+}
+
+#[test]
+fn default_preflight_persists_a_real_syntax_pass_without_a_compiler() {
+    let fx = TestFixture::new();
+    let store = fx.open_store();
+    let mut gw = ToolGateway::new(
+        &fx.workspace_root,
+        store.clone(),
+        HarnessFeatures::ultra_saver(),
+    );
+    gw.bootstrap_session().unwrap();
+    gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
+    gw.write("valid.json", r#"{"valid":true}"#, WriteOptions::default())
+        .unwrap();
+    let report = gw.commit_batch().unwrap();
+    let pf = report.preflight.unwrap();
+    assert_eq!(pf.status, PreflightStatus::Passed);
+    assert_eq!(pf.tier1_status, PreflightStatus::Passed);
+    assert_eq!(pf.tier2_status, PreflightStatus::NotRun);
+    assert!(report.squash_allowed);
+    assert!(pf.diagnostics.is_empty());
+    let id = &gw.journal().entries()[0].change_id;
+    assert_eq!(
+        store.get_file_change_status(id).unwrap(),
+        Some(("applied".into(), "passed".into()))
+    );
+
+    // The direct gate and ToolGateway's thread-bounded gate report the same tiers.
+    let direct = run_preflight_gate(
+        &DefaultPreflightChecker,
+        &fx.workspace_root,
+        &[TouchedFile {
+            path_display: "valid.json".into(),
+            abs_path: fx.workspace_root.join("valid.json"),
+            operation: ChangeOperation::Create,
+        }],
+        true,
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        (direct.status, direct.tier2_status),
+        (pf.status, pf.tier2_status)
+    );
+}
+
+#[test]
+fn default_preflight_real_failure_is_not_hidden_by_a_later_unsupported_file() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures::ultra_saver(),
+    );
+    gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
+    gw.write("bad.json", "{]", WriteOptions::default()).unwrap();
+    gw.write("notes.txt", "no checker", WriteOptions::default())
+        .unwrap();
+
+    let report = gw.commit_batch().unwrap();
+    let pf = report.preflight.unwrap();
+    assert_eq!(
+        (pf.status, pf.tier1_status),
+        (PreflightStatus::Failed, PreflightStatus::Failed)
+    );
+    assert_eq!(pf.tier2_status, PreflightStatus::NotRun);
+    assert_eq!(
+        report.rejection_code,
+        Some(RejectionCode::PreflightFailedNoSquash)
+    );
+    assert!(!report.squash_allowed);
+    assert_eq!(pf.diagnostics.len(), 1);
+    assert_eq!(pf.diagnostics[0].path.as_deref(), Some("bad.json"));
+    assert_eq!(fx.read_disk("bad.json"), b"{]"); // existing policy: writes stay landed
+}
+
+#[test]
+fn default_preflight_does_not_pass_a_batch_with_a_missing_input() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures::ultra_saver(),
+    );
+    gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
+    gw.write("ok.json", "{}", WriteOptions::default()).unwrap();
+    gw.write("gone.json", "[]", WriteOptions::default())
+        .unwrap();
+    fs::remove_file(fx.workspace_root.join("gone.json")).unwrap();
+
+    let report = gw.commit_batch().unwrap();
+    let pf = report.preflight.unwrap();
+    assert_eq!(pf.status, PreflightStatus::Skipped);
+    assert_eq!(pf.tier1_status, PreflightStatus::Skipped);
+    assert_eq!(pf.tier2_status, PreflightStatus::NotRun);
+    assert!(report.squash_allowed);
 }
 
 #[test]

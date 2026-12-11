@@ -116,6 +116,115 @@ async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
     store.shutdown().unwrap();
 }
 
+// A real native handoff is committed while the actor is running. Only the provider stream
+// is faked: the fixture writes the same per-run anchor observation as the Claude adapter.
+async fn run_post_handoff_squash(fresh_anchor: bool) {
+    use harness_runtime::{FakeBackend, FakeStepScript};
+    use harness_runtime::rewind::{sealed_checkpoint_native_ref, NativeHandoffCommit};
+    use tokio::sync::Notify;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("post-handoff");
+    let wid = WorkspaceId::new("ws-handoff");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let record_anchor = |run: &str, anchor: &str| {
+        let key = format!("backend_anchor:{sid}:{run}");
+        let value = json!({ "anchor": anchor }).to_string();
+        store.write_with(move |db, _| {
+            db.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,?2)", (key, value))?;
+            Ok(())
+        }).unwrap();
+    };
+
+    let mut caps = RequestCapabilities::claude_subscription();
+    caps.rewind_available = true;
+    let backend = Arc::new(FakeBackend::new(caps));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let thinking = |text: &str| {
+        let mut script = FakeStepScript::text("reply");
+        script.events.insert(0, Ok(ModelEvent::ReasoningDelta { text: text.into() }));
+        script
+    };
+    let heavy = "exploration ".repeat(3_000);
+    backend.push_scripts([
+        FakeStepScript::text("old native turn"),
+        thinking(if fresh_anchor { "reorientation" } else { &heavy }).with_barriers(started.clone(), release.clone()),
+        thinking(&heavy),
+    ]);
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid, root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+
+    record_anchor("post-handoff-run-1", "old-uuid");
+    handle.submit_turn(TurnRequest::new("first")).await.unwrap();
+    let old = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    assert_eq!(sealed_checkpoint_native_ref(&store, sid.as_str(), old.as_str()).unwrap().0, "old-uuid");
+
+    let run = "post-handoff-run-2";
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("switch windows").with_explicit_squash(!fresh_anchor)).await.unwrap();
+    listener.await;
+    record_anchor(run, "old-last-uuid");
+    let preview = handle.bridge_handoff(run.into(), None, None).await.unwrap();
+    let epoch = preview["epoch_id"].as_str().unwrap().to_owned();
+    handle.bridge_handoff(run.into(), Some(epoch), Some(NativeHandoffCommit {
+        backend_kind: "claude-bridge".into(), run_id: run.into(),
+        old_ref: "old-session".into(), new_ref: "new-session".into(), token: "proposal".into(),
+        input_tokens: 10_000, forced: false, system_prompt: None, first_sdk_request: None,
+    })).await.unwrap();
+    let boundary = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    assert!(boundary.as_str().starts_with("ckpt-handoff-"));
+    assert!(sealed_checkpoint_native_ref(&store, sid.as_str(), old.as_str()).is_none());
+    assert!(sealed_checkpoint_native_ref(&store, sid.as_str(), boundary.as_str()).is_none());
+    if fresh_anchor { record_anchor(run, "new-uuid"); }
+    release.notify_one();
+    let switched = turn.await.unwrap().unwrap();
+    assert_eq!(switched.status, RunStatus::Succeeded);
+    if !fresh_anchor {
+        assert!(switched.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning {
+            code, .. } if code == "REWIND_SQUASH_SKIPPED")), "no safe cut in the first post-switch turn");
+    }
+    let first_new = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+
+    let out = handle.submit_turn(TurnRequest::new("finish exploration").with_explicit_squash(true)).await.unwrap();
+    assert!(out.squash_triggered);
+    // Manual targeting is exact; the automatic narrower cut is not a substitute for this checkpoint.
+    let manual = handle.compact(ActorCompactRequest {
+        mode: CompactMode::RewindSquash, target_checkpoint_id: Some(boundary), explicit_squash_requested: true,
+    }).await.unwrap_err();
+    assert!(manual.to_string().contains("UNSAFE_REWIND_ANCHOR"), "{manual}");
+    let activated = store.read_with(|db| Ok(db.query_row(
+        "SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='context.activated'
+         AND json_extract(payload_json,'$.reason')='rewind_squash'", [sid.as_str()], |r| r.get::<_,u64>(0),
+    )?)).unwrap();
+    if fresh_anchor {
+        assert!(matches!(&out.squash_outcome, Some(SquashOutcome::Executed {
+            command: harness_types::BackendCommand::RewindTo { checkpoint_id, backend_checkpoint_ref: Some(anchor), .. }, ..
+        }) if checkpoint_id == &first_new && anchor == "new-uuid"), "{:?}", out.squash_outcome);
+        assert_eq!(activated, 1);
+    } else {
+        assert!(sealed_checkpoint_native_ref(&store, sid.as_str(), first_new.as_str()).is_none(),
+            "a turn sealed after handoff must not carry the old half's anchor");
+        assert_eq!(activated, 0, "never substitute an old UUID when the new window has none");
+    }
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn automatic_squash_after_native_handoff_uses_first_new_window_boundary() {
+    run_post_handoff_squash(true).await;
+}
+
+#[tokio::test]
+async fn automatic_squash_after_native_handoff_without_fresh_anchor_keeps_history() {
+    run_post_handoff_squash(false).await;
+}
+
 fn state_seal_seq(store: &Store, sid: &SessionId, checkpoint: &str) -> u64 {
     store.read_with(|c| Ok(c.query_row(
         "SELECT seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
