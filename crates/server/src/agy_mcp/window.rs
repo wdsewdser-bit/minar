@@ -922,15 +922,17 @@ impl WindowTurn {
     }
 
     fn entries(&self, task: Option<&str>) -> Result<Vec<Value>, String> {
-        self.store.read_with(|c| {
-            let mut q=c.prepare("SELECT n.content FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%' AND (?2 IS NULL OR n.task_key=?2) ORDER BY e.seq DESC LIMIT 100")?;
-            let mut seen=std::collections::HashSet::new();
-            let mut rows=q.query((&self.session,task))?;
-            let mut output=Vec::new();
-            while let Some(row)=rows.next()? {
-                let Ok(value)=serde_json::from_str::<Value>(&row.get::<_,String>(0)?) else { continue };
-                if task.is_some() || seen.insert(value["task_id"].as_str().unwrap_or("").to_owned()) { output.push(value); }
-                if output.len()==25 { break; }
+        self.store.read_with(|db| {
+            let Some(task) = task else {
+                return harness_store::queries::latest_bridge_ledger(db, &self.session, None);
+            };
+            let mut stmt = db.prepare("SELECT n.content FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%' AND n.task_key=?2 ORDER BY e.seq DESC LIMIT 100")?;
+            let mut rows = stmt.query((&self.session, task))?;
+            let mut output = Vec::new();
+            while let Some(row) = rows.next()? {
+                let Ok(value) = serde_json::from_str::<Value>(&row.get::<_, String>(0)?) else { continue };
+                output.push(value);
+                if output.len() == 25 { break; }
             }
             Ok(output)
         }).map_err(|e| e.to_string())
