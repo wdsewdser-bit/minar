@@ -488,6 +488,7 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.shell !== undefined) payload.shell = opts.shell;
         if (opts.max_log_lines !== undefined) payload.max_log_lines = opts.max_log_lines;
         if (opts.port !== undefined) payload.port = opts.port;
+        if (opts.persist !== undefined) payload.persist = opts.persist;
       }
       return invokeHost("h.daemon_start", payload);
     },
