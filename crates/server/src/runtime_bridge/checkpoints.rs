@@ -183,6 +183,70 @@ impl RuntimeService {
         Ok(())
     }
 
+    /// Read-only preview: no actor creation, native bridge, tools, cancellation, or writer.
+    pub fn session_revert_preview(&self, device: &Device, params: Value) -> Result<Value> {
+        device.require(harness_types::DeviceScope::Read)?;
+        let sid = params["session_id"].as_str().ok_or_else(Error::invalid)?;
+        let mode: harness_types::rpc::RevertMode = serde_json::from_value(params["mode"].clone())?;
+        if params.get("undo").is_some() {
+            return Err(Error::invalid());
+        }
+        if mode != harness_types::rpc::RevertMode::ContextOnly {
+            device.require(harness_types::DeviceScope::Exec)?;
+        }
+        self.reject_while_rewinding(sid)?;
+        if self.pending_submissions.lock().expect("pending").contains_key(sid) {
+            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
+        if sessions::is_child_session(&self.store, sid)? {
+            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
+        }
+        let (expected, workspace, busy, archived) = self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT st.last_seq, w.path_display, EXISTS(SELECT 1 FROM run r WHERE r.session_id=s.id
+                   AND r.state IN ('starting','running','gated','stopping')), s.state='archived'
+                 FROM session s JOIN stream st ON st.id=s.id JOIN workspace w ON w.id=s.workspace_id
+                 WHERE s.id=?1 AND s.state<>'deleted'",
+            )?;
+            let mut rows = q.query([sid])?;
+            Ok(if let Some(row) = rows.next()? {
+                Some((row.get::<_, u64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?, row.get::<_, bool>(3)?))
+            } else {
+                None
+            })
+        })?.ok_or_else(Error::not_found)?;
+        if busy {
+            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
+        if archived {
+            return Err(Error::rpc(-32019, "SESSION_ARCHIVED"));
+        }
+        let context = harness_runtime::reconstruct_session_context_up_to(
+            &self.store, &SessionId::new(sid), Some(expected), None,
+        ).map_err(runtime_rpc_error)?;
+        let checkpoint = params.get("target_checkpoint_id").and_then(Value::as_str)
+            .map(|id| context.checkpoints.iter().find(|c| c.checkpoint_id.as_str() == id).ok_or_else(Error::not_found))
+            .transpose()?;
+        let (target, _) = self.resolve_revert_target(sid, &params, &context.window_messages, checkpoint)?;
+        let workspace = PathBuf::from(workspace);
+        let plan = harness_runtime::rewind::RevertRequest {
+            session_id: SessionId::new(sid),
+            target, mode,
+            workspace_root: Some(std::fs::canonicalize(&workspace).unwrap_or(workspace)),
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: Some(expected),
+            operation_id: None,
+        };
+        let preview = harness_runtime::rewind::preview_store_revert(&self.store, &plan)
+            .map_err(runtime_rpc_error)?;
+        if self.store.get_stream_last_seq(sid)? != Some(expected) {
+            return Err(Error::rpc(-32005, "REVISION_CONFLICT"));
+        }
+        let mut response = serde_json::to_value(preview)?;
+        response["expected_seq"] = json!(expected.to_string());
+        Ok(response)
+    }
+
     /// 三向回退与显式压缩；持久事件直接由 replay 补发 / Revert and compact; replay the runtime's durable events.
     pub async fn session_context_mutate(
         &self,
@@ -242,34 +306,19 @@ impl RuntimeService {
                 Some(self.undoable_revert(sid)?.ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_UNDO"))?)
             } else { None };
             let op = undo.as_ref().map_or(op, |(reverted, _)| format!("undo:{reverted}"));
-            let revert_target = if let Some((_, before)) = &undo {
-                RevertTarget::Seq(*before)
-            } else if let Some(cp) = cp {
-                RevertTarget::Checkpoint(cp.checkpoint_id.clone())
+            let (revert_target, cutoff) = if let Some((_, before)) = &undo {
+                (RevertTarget::Seq(*before), *before)
             } else {
-                // Default means undo the latest active user turn, not the latest (post-turn) checkpoint.
-                let before = params.get("before_message_id").and_then(Value::as_str);
-                let message = match before {
-                    Some(id) => context
-                        .window_messages
-                        .iter()
-                        .find(|m| m.id.as_str() == id && m.role == Role::User),
-                    None => context
-                        .window_messages
-                        .iter()
-                        .rev()
-                        .find(|m| m.role == Role::User),
-                }
-                .ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_REVERT"))?;
-                let accepted:Option<u64>=self.store.read_with(|c|{
-                    let mut q=c.prepare("SELECT seq FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1")?;
-                    let mut rows=q.query((sid,message.id.as_str()))?;Ok(if let Some(row)=rows.next()?{Some(row.get(0)?)}else{None})
-                })?;
-                RevertTarget::Seq(accepted.unwrap_or(message.seq).saturating_sub(1))
+                self.resolve_revert_target(sid, &params, &context.window_messages, cp)?
             };
+            let reviewed = params.get("reviewed_fingerprint").map(|value| {
+                value.as_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(Error::invalid)
+            }).transpose()?;
             let mode: harness_types::rpc::RevertMode =
                 serde_json::from_value(params["mode"].clone())?;
-            if undo.is_some() && mode != harness_types::rpc::RevertMode::ContextOnly {
+            if undo.is_some() && (mode != harness_types::rpc::RevertMode::ContextOnly || reviewed.is_some()) {
                 return Err(Error::invalid());
             }
             if mode != harness_types::rpc::RevertMode::ContextOnly {
@@ -282,10 +331,6 @@ impl RuntimeService {
                         native.as_ref().map(|(anchor, _)| anchor.as_str()))?;
                 }
             }
-            let cutoff = match &revert_target {
-                RevertTarget::Seq(seq) => *seq,
-                _ => cp.map(|c| c.through_seq).unwrap_or(0),
-            };
             let workspace_root = self.sessions.lock().expect("sessions").get(sid)
                 .map(|session| session.workspace_root.clone());
             let plan = harness_runtime::rewind::RevertRequest {
@@ -293,7 +338,16 @@ impl RuntimeService {
                 context_revert_mode: ContextRevertMode::Truncate, expected_seq: None, operation_id: None,
             };
             let refreshed;
+            // Reviewed applies only: reject root CAS or a changed file plan before cancelling jobs.
+            if let Some(fingerprint) = reviewed {
+                self.check_reviewed_revert(&plan, expected, fingerprint).await?;
+            }
             (gate, refreshed) = self.cancel_rewound_jobs(sid, cutoff, Some(&plan), expected, gate).await?;
+            // Allowed settlement events can change the revision and write journal. The
+            // user's reviewed scope still must match; actual restoration keeps its own disk CAS.
+            if let Some(fingerprint) = reviewed {
+                self.check_reviewed_revert(&plan, refreshed, fingerprint).await?;
+            }
             let out = handle
                 .revert(ActorRevertRequest {
                     target: revert_target,
@@ -382,6 +436,55 @@ impl RuntimeService {
                 .map_err(Error::from)
         })?;
         Ok(result)
+    }
+
+    fn resolve_revert_target(
+        &self,
+        sid: &str,
+        params: &Value,
+        messages: &[Message],
+        checkpoint: Option<&harness_runtime::rewind::CheckpointEntry>,
+    ) -> Result<(RevertTarget, u64)> {
+        if let Some(cp) = checkpoint {
+            return Ok((RevertTarget::Checkpoint(cp.checkpoint_id.clone()), cp.through_seq));
+        }
+        // Default means undo the latest active user turn, not the latest post-turn checkpoint.
+        let before = params.get("before_message_id").and_then(Value::as_str);
+        let message = match before {
+            Some(id) => messages.iter().find(|m| m.id.as_str() == id && m.role == Role::User),
+            None => messages.iter().rev().find(|m| m.role == Role::User),
+        }.ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_REVERT"))?;
+        let accepted: Option<u64> = self.store.read_with(|c| {
+            let mut q = c.prepare("SELECT seq FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1")?;
+            let mut rows = q.query((sid, message.id.as_str()))?;
+            Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
+        })?;
+        let cutoff = accepted.unwrap_or(message.seq).saturating_sub(1);
+        Ok((RevertTarget::Seq(cutoff), cutoff))
+    }
+
+    async fn check_reviewed_revert(
+        &self,
+        plan: &harness_runtime::rewind::RevertRequest,
+        expected: u64,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let store = self.store.clone();
+        let mut plan = plan.clone();
+        plan.expected_seq = Some(expected);
+        let fingerprint = fingerprint.to_owned();
+        crate::blocking(move || {
+            let current = harness_runtime::rewind::preview_store_revert(&store, &plan)
+                .map_err(runtime_rpc_error)?;
+            if fingerprint != current.fingerprint {
+                return Err(Error::rpc(-32005, "REVERT_PREVIEW_STALE"));
+            }
+            // This opt-in path never accepts partial file scope or invisible rows.
+            if current.conflict_count > 0 || current.path_count != current.paths.len() {
+                return Err(Error::rpc(-32019, "REVERT_PREVIEW_BLOCKED"));
+            }
+            Ok(())
+        }).await
     }
 
     /// 最新一次激活是纯上下文回退且之后没有发消息时，返回它的操作号与回退前序号

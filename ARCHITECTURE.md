@@ -171,6 +171,7 @@ flowchart TB
 - **回退与闪回折叠（`rewind_squash.rs`, `rewind.rs`, `session.revert`）**：
   - **Rewind-Squash**：微事务边界将试错过程折叠为精简摘要（原生轨道直接回退消息数组；Claude Bridge 优先尝试 `resumeSessionAt`，自检失败时自动降级为仅换窗并上报告警）。
   - **会话回退（`session.revert`）**：支持回退到指定消息/检查点，并在文件层执行三向回退（检测文件是否被外部修改，存在冲突时报告而不静默覆盖）。
+  - **回退预览（`session.revert.preview`）**：用同一回退计划计算器显示上下文变化、文件动作和冲突。不创建会话执行体、不停止作业、不修改上下文或磁盘。文件预览仍需要 `exec` 权限。Web 确认带上已预览的序号和计划指纹；服务端拒绝变更、冲突或未完整显示的计划，最后仍用实际文件 CAS。旧客户端的回退接口不变。
 - **图片与尾部思考清理**：超过 `DEFAULT_IMAGE_TTL_TURNS` 的工具图片自动折叠为占位说明（`fold_expired_images`）；Claude Bridge 支持在 Idle 边界通过 `jsonl_strip.mjs` 对本地转写文件执行尾部思考块剥离（`enable_thinking_tail_strip`）。
 
 ---
