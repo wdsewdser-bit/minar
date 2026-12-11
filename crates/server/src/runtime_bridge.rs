@@ -119,6 +119,7 @@ mod sessions;
 use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
 mod session_settings;
+mod session_constraint;
 use session_settings::parse_session_selector;
 use session_settings::parse_thinking;
 use session_settings::parse_tier;

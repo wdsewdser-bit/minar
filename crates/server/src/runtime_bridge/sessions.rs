@@ -547,6 +547,9 @@ impl RuntimeService {
             .as_str()
             .ok_or_else(Error::internal)
             .and_then(decimal)?;
+        resp["summary"][session_constraint::KEY] = json!(
+            session_constraint::load(&self.store, &session_id, Some(cut))?
+        );
         let context = harness_runtime::reconstruct_session_context_up_to(
             &self.store,
             &SessionId::new(&session_id),

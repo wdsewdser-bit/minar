@@ -2015,6 +2015,33 @@ async fn create_agy_session(f: &Fixture) -> String {
         .to_owned()
 }
 
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_constraint_is_not_sent_to_the_agy_bridge() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    let sid = create_agy_session(&f).await;
+    let text = "user-confirmed-only-for-native-http";
+    f.service.session_update(&f.admin, command("agy-rule", json!({
+        "session_id": sid, "expected_seq": f.seq(&sid),
+        "patch": {"session_constraint": {"text": text, "confirmed": true}}
+    }))).await.unwrap();
+
+    mock.push(vec![agy_init_line("card-agy"), agy_result_line("card-agy", "fixture response")], Duration::ZERO);
+    f.service.turn_send(&f.admin, command("agy-rule-turn", json!({
+        "session_id": sid, "skip_prefetch": true,
+        "content":[{"type":"text","text":"bridge fixture request"}]
+    }))).await.unwrap();
+    f.finalized(&sid).await;
+
+    assert_eq!(mock.call_count(), 1);
+    assert!(!mock.last_argv().contains(text));
+    let stdin = mock.stdin.lock().unwrap();
+    assert!(stdin[0].contains("bridge fixture request"));
+    assert!(!stdin[0].contains(text));
+    assert_eq!(f.service.session_get(json!({"session_id": sid})).unwrap()["summary"]["session_constraint"]["text"], text);
+}
+
 // 取消后立即回退：终态前正文和笔记已完成 / Finalize partial text and notes before an immediate post-cancel revert.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
