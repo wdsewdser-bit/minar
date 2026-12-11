@@ -108,6 +108,8 @@ jobs:
         run: cargo test --locked -p harness-types -p harness-context -p harness-store
       - name: Runtime handoff and rewind contracts (scripted providers)
         run: cargo test --locked -p harness-runtime --test model_managed_window --test rewind_tower_contract
+      - name: Native verification wire contract (scripted Anthropic, no network)
+        run: cargo test --locked -p harness-providers --test recorded_streams offline_verification_wire_preserves_verdicts_and_call_ids
 
   bridge:
     runs-on: ubuntu-latest
