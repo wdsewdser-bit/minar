@@ -5,6 +5,7 @@ import { selectContextUsage } from "./turnCore.ts";
 import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
+import { PersistentCompanion } from "./PersistentCompanion.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
@@ -2194,6 +2195,9 @@ export function App() {
             <Show when={ready() && approvalInboxSupported()}>
               <button type="button" class="icon-btn touch" aria-label="跨会话待审批" title="跨会话待审批"
                 onClick={() => { setSheet(null); setApprovalInboxOpen(true); }}><Icon name="shield" size={18} /></button>
+            </Show>
+            <Show when={!isLanEntry(window.location.hostname) && authSession()?.scopes.includes("manage") && authSession()?.csrf_token} keyed>
+              {csrf => <PersistentCompanion csrf={csrf} />}
             </Show>
             {/* 人在设置页时，运行和待审批在顶栏提示，点一下回到对话处理 / While in Settings, runs and approvals surface here. */}
             <Show when={view() === "settings" && (running() || pendingPermissions().length > 0)}>

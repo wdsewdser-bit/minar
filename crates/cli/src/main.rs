@@ -228,6 +228,9 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     server = server
         .with_runtime(runtime)
         .with_web_dist(web_dist);
+    if let Some(script) = codex_companion_script() {
+        server = server.with_codex_companion(&auth_dir, script);
+    }
     if managed.is_some() {
         server = server.with_web_overlay(&auth_dir, port)?;
     }
@@ -271,4 +274,20 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     }
     serve_result?;
     Ok(())
+}
+
+fn codex_companion_script() -> Option<PathBuf> {
+    // A staged or installed release must run its own adjacent script, never
+    // a stale source path captured by the compiler or a mutable web overlay.
+    let adjacent = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent().map(|dir| dir.join("scripts/codex-persistent.mjs"))
+    }).filter(|script| script.is_file());
+    if adjacent.is_some() { return adjacent; }
+    #[cfg(debug_assertions)]
+    {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/codex-persistent.mjs");
+        script.is_file().then_some(script)
+    }
+    #[cfg(not(debug_assertions))]
+    None
 }
