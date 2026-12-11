@@ -1,7 +1,7 @@
 //! Shared server-owned cache protection settings and isolated provider requests.
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 use futures_util::StreamExt;
-use harness_providers::{BoxFuture, RequestProvider};
+use harness_providers::{BoxFuture, ModelStream, RequestProvider};
 use harness_runtime::cache_keepalive::{Keeper, Policy, Probe, SavedKeeper, Settings};
 use harness_providers::claude_bridge::{ClaudeCacheBaseline, CACHE_PREFIX_CHANGED};
 use harness_store::{queries::{cache_keeper_session, CacheKeeperSession}, Store};
@@ -41,6 +41,50 @@ pub(crate) struct ChildBaseline {
     pub usage: Option<TokenUsage>,
     request_usage: bool,
 }
+// Identity of the exact in-memory adapter that prepared the wire. It is never
+// serialized, and carries no credential or endpoint metadata.
+#[derive(Default)]
+pub(crate) struct ProviderRegistration {
+    revoked: CancellationToken,
+    admission: Mutex<()>,
+}
+
+fn registration_changed() -> ProviderError {
+    ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() }
+}
+
+impl ProviderRegistration {
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.is_cancelled()
+    }
+
+    pub(crate) fn revoke(&self) {
+        let _admission = self.admission.lock().expect("keeper admission");
+        self.revoked.cancel();
+    }
+
+    fn start(
+        &self,
+        provider: &dyn RequestProvider,
+        wire: WireRequest,
+        cancel: CancellationToken,
+    ) -> std::result::Result<BoxFuture<std::result::Result<ModelStream, ProviderError>>, ProviderError> {
+        // Linearize admission with revocation. Never hold the lock while
+        // polling the provider future or consuming the stream.
+        let _admission = self.admission.lock().expect("keeper admission");
+        if self.is_revoked() {
+            return Err(registration_changed());
+        }
+        Ok(provider.start(wire, cancel))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct NativeBaseline {
+    registration: Arc<ProviderRegistration>,
+    wire: WireRequest,
+}
+
 pub(crate) struct State {
     pub(crate) hot_probes: crate::HotWriteGate,
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
@@ -51,12 +95,33 @@ pub(crate) struct State {
     pub child_quota_notes: Arc<Mutex<HashMap<String, String>>>,
     pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pub settings: Mutex<Settings>,
-    pub native: Mutex<HashMap<String, (Arc<dyn RequestProvider>, WireRequest)>>,
+    pub native: Mutex<HashMap<String, NativeBaseline>>,
     pub status: Mutex<HashMap<String, Value>>,
     pub subagents: Mutex<HashMap<String, usize>>,
     pub active_subagents: Mutex<HashSet<String>>,
     pub claude_verified: std::sync::atomic::AtomicBool,
 }
+impl State {
+    pub(crate) fn remember_native(
+        &self,
+        sid: String,
+        registration: Arc<ProviderRegistration>,
+        wire: WireRequest,
+    ) {
+        // Insertion happens under the same lock as eviction. A late real
+        // response from a revoked adapter cannot recreate its baseline.
+        let mut native = self.native.lock().expect("cache native");
+        if !registration.is_revoked() {
+            native.insert(sid, NativeBaseline { registration, wire });
+        }
+    }
+
+    pub(crate) fn evict_native_provider(&self, id: &str) {
+        self.native.lock().expect("cache native")
+            .retain(|_, baseline| baseline.wire.provider_id.as_str() != id);
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -674,10 +739,8 @@ impl ProviderRegistry {
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<Probe, ProviderError>> {
         let p = self.keeper_policy(&req);
-        let kind = self
-            .get_provider(req.provider_id.as_str())
-            .map(|e| e.kind)
-            .unwrap_or_default();
+        let registered = self.provider_registration(req.provider_id.as_str());
+        let kind = registered.as_ref().map(|(entry, _)| entry.kind.clone()).unwrap_or_default();
         let native = self
             .cache_keepalive
             .native
@@ -706,6 +769,10 @@ impl ProviderRegistry {
             let mut cost = None;
             let mut output_limit = None;
             let work = async {
+                let (entry, registration) = registered.ok_or_else(registration_changed)?;
+                if registration.is_revoked() {
+                    return Err(registration_changed());
+                }
                 if !p.enabled || p.blocked_reason.is_some() {
                     return Err(ProviderError::Protocol {
                         message: p
@@ -744,9 +811,12 @@ impl ProviderRegistry {
                     cost = c;
                     output_limit = cap;
                 } else {
-                    let (provider, mut wire) = native.ok_or_else(|| ProviderError::Protocol {
-                        message: "No exact native request baseline".into(),
-                    })?;
+                    let NativeBaseline { registration: captured, mut wire } =
+                        native.ok_or_else(registration_changed)?;
+                    if !Arc::ptr_eq(&registration, &captured) {
+                        return Err(registration_changed());
+                    }
+                    let provider = entry.provider.ok_or_else(registration_changed)?;
                     if wire.provider_id != req.provider_id || wire.model_id != req.model_id {
                         return Err(ProviderError::Protocol {
                             message: "Backend changed: awaiting real request".into(),
@@ -765,11 +835,21 @@ impl ProviderRegistry {
                         .or_else(|| wire.payload.get("max_completion_tokens"))
                         .and_then(Value::as_u64);
                     // Keep model/system/tools/thinking/messages/cache breakpoints byte-for-byte.
-                    let mut stream = provider.start(wire, cancel.clone()).await?;
-                    while let Some(event) = stream.next().await {
-                        if let ModelEvent::Usage { usage: u } = event? {
-                            usage = Some(u);
-                        }
+                    let probe_cancel = registration.revoked.child_token();
+                    let _cancel_on_drop = probe_cancel.clone().drop_guard();
+                    tokio::select! {
+                        biased;
+                        _ = registration.revoked.cancelled() => return Err(registration_changed()),
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        result = async {
+                            let mut stream = registration.start(provider.as_ref(), wire, probe_cancel)?.await?;
+                            while let Some(event) = stream.next().await {
+                                if let ModelEvent::Usage { usage: u } = event? {
+                                    usage = Some(u);
+                                }
+                            }
+                            Ok::<(), ProviderError>(())
+                        } => result?,
                     }
                 }
                 Ok::<(), ProviderError>(())

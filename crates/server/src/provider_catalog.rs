@@ -42,6 +42,8 @@ impl ProviderRegistry {
         }
         let key=format!("provider_deleted:{id}");let auth_key=format!("provider_auth:{id}");
         self.store().ok_or_else(Error::internal)?.write_with(move|tx,_|{tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,'true')",[key])?;tx.execute("DELETE FROM meta WHERE key=?1",[auth_key])?;Ok(())})?;
+        // The database tombstone has committed even if the following file rename fails.
+        self.revoke_provider_keeper(id);
         std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
         specs.remove(id);save.by_id.remove(id);self.catalog.states.lock().unwrap().remove(id);self.catalog.auth_failures.lock().unwrap().remove(id);
         Ok(())
@@ -165,6 +167,9 @@ impl ProviderRegistry {
             let tmp = path.with_extension("json.provider-save-tmp");
             std::fs::write(&tmp,serde_json::to_string_pretty(&value)?).map_err(|_|Error::internal())?;
             std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
+            // Don't replay the previous route while discovery is in flight. Even
+            // saving the same key reference can replace its freshly loaded value.
+            self.revoke_provider_keeper(&p.id);
             {
                 let mut specs = self.catalog.specs.lock().unwrap();
                 *specs = providers;

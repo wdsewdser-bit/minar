@@ -448,11 +448,12 @@ impl RuntimeBackend for ProviderRegistry {
         let map = self.providers.lock().expect("providers");
         if let Some(caps) = map
             .values()
-            .find_map(|e| e.provider.as_ref().map(|p| p.capabilities()))
+            .find_map(|e| e.entry.provider.as_ref().map(|p| p.capabilities()))
         {
             return caps;
         }
-        for e in map.values() {
+        for registered in map.values() {
+            let e = &registered.entry;
             if e.kind == "claude-bridge" || e.kind == "claude" {
                 return self
                     .claude_bridge()
@@ -567,7 +568,7 @@ impl ProviderRegistry {
                 }
             }
         }
-        let provider = self.get_provider(request.provider_id.as_str());
+        let provider = self.provider_registration(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
         let agy_bridge = self.agy_bridge();
@@ -587,12 +588,12 @@ impl ProviderRegistry {
         let cap_table = self.capability_table();
         let expanded_model = provider
             .as_ref()
-            .map(|entry| {
+            .map(|(entry, _)| {
                 cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking)
             })
             .unwrap_or_else(|| request.model_id.clone());
 
-        let claude_supports_effort = provider.as_ref().is_some_and(|entry| {
+        let claude_supports_effort = provider.as_ref().is_some_and(|(entry, _)| {
             matches!(entry.kind.as_str(), "claude" | "claude-bridge")
                 && self.thinking_capability(&entry.id, &expanded_model).map_or_else(|| {
                     harness_providers::auto_effort::map_effort(&entry.kind, &expanded_model, ThinkingLevel::High)
@@ -601,14 +602,14 @@ impl ProviderRegistry {
         });
         let resolved_window = provider
             .as_ref()
-            .map(|entry| self.resolve_context_window(&entry.id, &request.model_id));
+            .map(|(entry, _)| self.resolve_context_window(&entry.id, &request.model_id));
         let context_window = resolved_window.map(|r| r.tokens);
         let context_window_source = resolved_window.map(|r| r.source.as_str().to_owned());
         let physical_window = resolved_window.and_then(|r| r.physical_window);
         let clamped = resolved_window.is_some_and(|r| r.clamped);
 
         Box::pin(async move {
-            let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
+            let (entry, cache_registration) = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
             // Append at the wire boundary, after routing and the epoch-locked system layers.
@@ -1160,11 +1161,7 @@ impl ProviderRegistry {
                 );
                 let provider: Arc<dyn RequestProvider> = agy_gateway_provider;
                 let wire = provider.prepare_with_capability_table(request, &cap_table)?;
-                keeper
-                    .native
-                    .lock()
-                    .expect("cache native")
-                    .insert(session_id.clone(), (provider.clone(), wire.clone()));
+                // AGY explicitly disallows cache keepalive, including on this gateway.
                 // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
                 if let Some(dispatch) = &dispatch { dispatch.begin()?; }
                 let inner = provider.start(wire, cancel).await?;
@@ -1468,9 +1465,9 @@ impl ProviderRegistry {
             if wire.payload.get("max_output_tokens").is_some() {
                 wire.payload["store"] = json!(false);
             }
-            let mut exact_wire = Some((provider.clone(), wire.clone()));
+            let mut exact_wire = Some(wire.clone());
             if !child.as_ref().is_some_and(|c| c.resident) {
-                keeper.native.lock().expect("cache native").insert(session_id.clone(),exact_wire.take().unwrap());
+                keeper.remember_native(session_id.clone(), cache_registration.clone(), exact_wire.take().unwrap());
             }
             let fingerprint = catalog.fingerprint(&entry.id);
             if let Some(dispatch) = &dispatch { dispatch.begin()?; }
@@ -1489,7 +1486,7 @@ impl ProviderRegistry {
                 }
             };
             if let Some(exact_wire) = exact_wire {
-                keeper.native.lock().expect("cache native").insert(session_id.clone(), exact_wire);
+                keeper.remember_native(session_id.clone(), cache_registration, exact_wire);
             }
             // start returned the response stream for this exact prepared wire.
             // A prepare failure, rejected send, preview or prefetch never advances the cursor.
