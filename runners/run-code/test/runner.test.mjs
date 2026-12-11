@@ -155,6 +155,29 @@ test("h.browser is a thin JSON host callback without Node capability exposure", 
   assert.deepEqual(result.value, { completed: [{ step: 0 }], error: null });
 });
 
+test("h.daemon_start forwards persist and preserves existing options", async (t) => {
+  const runner = new RunnerHarness(() => ({ state: "running" }));
+  t.after(() => runner.close());
+  await runner.ready();
+  const result = await runner.exec("daemon-options", `
+    await h.daemon_start("persistent", "serve", {
+      cwd: "site", shell: "sh", max_log_lines: 40, port: 5000, persist: true,
+    });
+    await h.daemon_start("temporary", "serve", { persist: false });
+    return await h.daemon_start("default", "serve");
+  `);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value, { state: "running" });
+  assert.deepEqual(runner.rpcCalls.map(({ tool, args }) => [tool, args]), [
+    ["h.daemon_start", {
+      id: "persistent", cmd: "serve", cwd: "site", shell: "sh",
+      max_log_lines: 40, port: 5000, persist: true,
+    }],
+    ["h.daemon_start", { id: "temporary", cmd: "serve", persist: false }],
+    ["h.daemon_start", { id: "default", cmd: "serve" }],
+  ]);
+});
+
 test("warm runner wakeup latency and persistent reuse", async (t) => {
   const runner = new RunnerHarness();
   t.after(() => runner.close());
