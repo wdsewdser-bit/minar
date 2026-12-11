@@ -190,6 +190,8 @@ impl RuntimeService {
             } else {
                 None
             };
+            let cancelable_before_dispatch = delivery == "queue" && override_sel.is_none() && attachments.is_empty()
+                && !user_text.trim().is_empty() && display_blocks.iter().all(|block| matches!(block, Block::Text { .. }));
             let payload_str = serde_json::to_string(&json!({
                 "input_id": inp_tx,
                 "message_id": user_msg_id,
@@ -200,6 +202,7 @@ impl RuntimeService {
                 "model_content_ref": content_ref,
                 "display_content_ref": display_content_ref,
                 "requested_delivery": delivery,
+                "cancelable_before_dispatch": cancelable_before_dispatch,
                 "admission_version": 1,
                 "skip_prefetch": skip_prefetch,
                 "override_selector": override_sel,

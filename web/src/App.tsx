@@ -12,6 +12,7 @@ import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisio
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
 import { hasActiveModal } from "./modalStack.ts";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
+import { canWithdrawInput, withdrawInput, type InputWithdrawal } from "./inputCancelCore.ts";
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { formatElapsed, idleBackgroundNote, runActivity } from "./runStatusCore.ts";
 import { latestChatGptFast, lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
@@ -720,6 +721,14 @@ export function App() {
   const activeEvents = createMemo(() => activeSession()?.events ?? []);
   const activeRunId = createMemo(() => activeSession()?.activeRunId ?? null);
   const activeArchived = createMemo(() => Boolean(activeSession()?.archived));
+  const queueWithdrawalEnabled = createMemo(() => {
+    const { advertisedMethods, unsupportedMethods, device } = state().connection;
+    return ready() && !activeArchived() && canWithdrawInput(advertisedMethods, unsupportedMethods,
+      device?.scopes ?? authSession()?.scopes ?? []);
+  });
+  const cancelQueuedInput = async (sessionId: string, inputId: string): Promise<InputWithdrawal> =>
+    queueWithdrawalEnabled() && sessionId === activeSessionId()
+      ? withdrawInput(client, sessionId, inputId) : "unconfirmed";
 
   const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
   const backgroundJobs = createMemo(() => backgroundJobsFromEvents(activeEvents()));
@@ -2166,6 +2175,7 @@ export function App() {
                       onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
                       onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
+                      onCancelInput={queueWithdrawalEnabled() ? cancelQueuedInput : undefined}
                       onFeedback={setActionFeedback}
                     />
                     </SubagentLive.Provider>

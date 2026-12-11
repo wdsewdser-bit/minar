@@ -832,6 +832,7 @@ pub enum InputBoundary { Api, ClaudeSdk, NextTurn }
 pub enum InputDisposition { Prepare, Injected, Uncertain }
 
 type TurnReply = oneshot::Receiver<Result<TurnOutcome, RuntimeError>>;
+type PendingInputFence = Box<dyn FnOnce(&MessageId) -> Result<bool, RuntimeError> + Send>;
 pub type AcceptedInputChannels = (oneshot::Receiver<InputDisposition>, oneshot::Sender<TurnRequest>, TurnReply);
 
 struct DeferredInput {
@@ -864,6 +865,11 @@ enum ActorCommand {
     UpdateFeatures {
         features: HarnessFeatures,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    WithdrawQueuedInput {
+        input_id: InputId,
+        commit: PendingInputFence,
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
     },
     CancelActiveTurn {
         reply: oneshot::Sender<Result<bool, RuntimeError>>,
@@ -1209,6 +1215,20 @@ impl SessionActorHandle {
             mpsc::error::TrySendError::Full(_) => RuntimeError::QueueFull { capacity: self.tx.max_capacity() },
         })?;
         Ok(channels)
+    }
+
+    /// Withdraw an input still in this actor's FIFO. The durable fence runs before
+    /// removal, while this actor alone owns it; prepared or step-selected inputs
+    /// cannot be withdrawn through this boundary.
+    pub async fn withdraw_queued_input(
+        &self,
+        input_id: InputId,
+        commit: impl FnOnce(&MessageId) -> Result<bool, RuntimeError> + Send + 'static,
+    ) -> Result<bool, RuntimeError> {
+        let (reply, received) = oneshot::channel();
+        self.tx.send(ActorCommand::WithdrawQueuedInput { input_id, commit: Box::new(commit), reply })
+            .await.map_err(|_| RuntimeError::ActorClosed)?;
+        received.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     fn accepted_command(request: TurnRequest, policy: InputPolicy, device_id: DeviceId) -> (ActorCommand, AcceptedInputChannels) {
@@ -2191,6 +2211,29 @@ where
                 let device_id = deferred.as_ref().map_or_else(|| DeviceId::new("local-device"), |d| d.device_id.clone());
                 self.pending_turns.push_back(QueuedTurn { input_id, device_id, request, deferred, reply });
                 if !busy { self.start_next_queued_turn(); }
+                None
+            }
+            ActorCommand::WithdrawQueuedInput { input_id, commit, reply } => {
+                let index = self.pending_turns.iter().position(|turn| {
+                    turn.input_id == input_id
+                        && turn.deferred.as_ref().is_some_and(|input| input.policy != InputPolicy::Steer)
+                        && turn.request.override_selector.is_none() && turn.request.job_notification_meta.is_none()
+                        && turn.request.accepted_message_id.is_some()
+                });
+                let result = index.map_or(Ok(false), |i| {
+                    let message_id = self.pending_turns[i].request.accepted_message_id.as_ref().expect("queued user message");
+                    if !commit(message_id)? { return Ok(false); }
+                    // Drop the admission channels: their waiter treats this as closed
+                    // and leaves the cancellation already committed by the fence alone.
+                    self.pending_turns.remove(i);
+                    if self.pending_turns.is_empty() {
+                        if let Some(turn) = &self.active_turn {
+                            if turn.dispatching.is_none() { turn.input_control.clear_queue_waiting(); }
+                        }
+                    }
+                    Ok(true)
+                });
+                let _ = reply.send(result);
                 None
             }
             ActorCommand::SetEffort { selector, reply } => {
@@ -5589,7 +5632,8 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         | ActorCommand::UpdateFeatures { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::CancelActiveTurn { reply } | ActorCommand::CancelRun { reply, .. } => {
+        ActorCommand::CancelActiveTurn { reply } | ActorCommand::CancelRun { reply, .. }
+        | ActorCommand::WithdrawQueuedInput { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::RefreshTierBindings { reply, .. } => {

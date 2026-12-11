@@ -52,6 +52,14 @@ impl TurnInputControl {
         self.state.send_modify(|s| { if !s.hard_stopped { s.waiting = true; s.steer |= steer; } });
         *open
     }
+    pub(crate) fn clear_queue_waiting(&self) {
+        let _fence = self.fence.lock().expect("run admission fence");
+        self.state.send_if_modified(|state| {
+            if state.steer || !state.waiting { return false; }
+            state.waiting = false;
+            true
+        });
+    }
     pub(crate) fn hard_stop(&self) {
         let _fence = self.fence.lock().expect("run admission fence");
         self.state.send_modify(|s| s.hard_stopped = true);

@@ -126,6 +126,7 @@ use session_settings::thinking_to_str;
 use session_settings::tier_to_str;
 mod metering;
 mod turns;
+mod pending_input;
 pub(crate) mod turn_quota;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;

@@ -4,6 +4,7 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCle
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
+import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.ts";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, cleanRationale, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
@@ -43,6 +44,7 @@ export interface MessageListProps {
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
   onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
   onSkipPrefetch: (sessionId: string, callId: string) => Promise<unknown>;
+  onCancelInput?: (sessionId: string, inputId: string) => Promise<InputWithdrawal>;
   onFeedback: (text: string) => void;
 }
 
@@ -201,6 +203,8 @@ export function MessageList(props: MessageListProps) {
                     footer={footers().has(id)}
                     turn={userTurn().get(id)}
                     deliveryLabel={inputDelivery().get(id)?.label}
+                    cancelInputId={inputDelivery().get(id)?.cancelInputId}
+                    onCancelInput={props.onCancelInput}
                     pinned={pinned().has(id)}
                     running={!!props.session?.activeRunId}
                     turnUsage={
@@ -570,6 +574,8 @@ function MessageItem(props: {
   thinkingScroll: Map<string, number>;
   turn?: number;
   deliveryLabel?: string;
+  cancelInputId?: string;
+  onCancelInput?: MessageListProps["onCancelInput"];
   pinned: boolean;
   running: boolean;
   turnUsage?: TurnUsageSummary;
@@ -584,6 +590,19 @@ function MessageItem(props: {
   const m = () => props.msg;
   const [toggled, setToggled] = createSignal(false);
   const isUser = () => m().role === "user";
+  const [withdrawal, setWithdrawal] = createSignal<InputWithdrawal | "busy">();
+  const withdraw = async () => {
+    const cancel = props.onCancelInput, inputId = props.cancelInputId;
+    if (!cancel || !inputId || withdrawal() === "busy" || withdrawal() === "cancelled" || withdrawal() === "not_pending") return;
+    setWithdrawal("busy");
+    setWithdrawal(await cancel(m().session_id, inputId));
+  };
+  const deliveryText = () => {
+    if (props.deliveryLabel === INPUT_WITHDRAWN_LABEL || withdrawal() === "cancelled") return INPUT_WITHDRAWN_LABEL;
+    if (withdrawal() === "not_pending") return "已开始准备或不在待发队列，未撤回";
+    if (withdrawal() === "unconfirmed") return "撤回未确认，请查看此条消息的投递状态";
+    return props.deliveryLabel;
+  };
   const failed = () => m().status === "failed" || m().status === "uncertain";
   const copy = async () => {
     if (m().contentDeferred) props.onFeedback("正在读取完整正文…");
@@ -612,7 +631,15 @@ function MessageItem(props: {
         <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>已收到回复，但后续步骤失败：{zhOnly(explainError(m().failureReason ?? ""))}<details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></div></div>
       </Show>
       <Show when={m().status === "interrupted" || m().status === "cancelled"}><div class="inline-note">已中断</div></Show>
-      <Show when={isUser() && props.deliveryLabel}><div class="inline-note" role="status">{props.deliveryLabel}</div></Show>
+      <Show when={isUser() && deliveryText()}>
+        <div class="inline-note queue-cancel-row">
+          <span role="status">{deliveryText()}</span>
+          <Show when={props.cancelInputId && props.onCancelInput && withdrawal() !== "cancelled" && withdrawal() !== "not_pending"}>
+            <button type="button" class="btn-link queue-cancel-button" disabled={withdrawal() === "busy"}
+              onClick={() => void withdraw()}>{withdrawal() === "busy" ? "正在撤回…" : "撤回待发消息"}</button>
+          </Show>
+        </div>
+      </Show>
       <Show when={m().role === "tool"}>
         <details class="fold act tool-result" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
           <summary><span class="act-dot is-done" aria-hidden="true" /><span class="chev" aria-hidden="true" /><span class="k">工具结果</span> <span class="s">{m().text.split(/\r?\n/).find((l) => l.trim()) ?? ""}</span></summary>
