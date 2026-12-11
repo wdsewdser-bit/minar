@@ -85,3 +85,149 @@ async fn selected_user_boundary_applies_to_files_and_context_independently() {
  let timeline=f.service.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap();assert_eq!(timeline["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="user").count(),2);
  f.service.session_context_mutate(&f.admin,"session.revert",command("context-before-second",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","before_message_id":second}))).await.unwrap();assert_eq!(f.service.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap()["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="user").count(),1);
 }
+
+fn create_rewind_ultra_root(f: &Fixture, command_id: &str) -> String {
+    f.service.session_create(&f.admin, command(command_id, json!({
+        "workspace_id":"isolated", "ultra":true, "baseline_tier":"med",
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned()
+}
+
+fn admit_rewind_team_child(f: &Fixture, parent: &str, child: &str, kind: harness_store::team::TeamKind) {
+    use harness_store::{job_notifications::BackgroundSubagentJob, team::TeamCardSpec};
+
+    // Use the real team/session admission, but leave workers idle. The rewind
+    // must use their durable ancestry even without a live agent to enumerate.
+    sessions::insert_api_child_session(
+        &f.service.dispatcher,
+        parent,
+        child,
+        "test",
+        "one",
+        Tier::Med,
+        ThinkingLevel::Off,
+        &HarnessFeatures::default(),
+        subagent::api::ChildSettings { readonly: false, max_rollovers: 0, native_claude: false },
+        sessions::ChildSessionMeta {
+            name_base: child, task_summary: "write fixture files", call_id: child,
+            trigger: "explicit", trigger_reason: None, brief: "write fixture files",
+            readonly: false, automatic: false,
+        },
+        Some(BackgroundSubagentJob {
+            id: format!("job-{child}"), parent: parent.into(), origin_run: format!("run-{parent}"),
+            child: child.into(), call: child.into(),
+            team: Some(TeamCardSpec { task: "write fixture files".into(), needs: None, acceptance: None }),
+        }),
+        Some(kind),
+    ).unwrap();
+}
+
+fn rewind_checkpoint(f: &Fixture, sid: &str) -> Value {
+    let cp = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
+    assert!(cp.is_string(), "{cp}");
+    cp
+}
+
+fn rewind_fixture_write(f: &Fixture, sid: &str, path: &str, contents: &str) {
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let mut gateway = ToolGateway::new(&root, f.service.store.clone(), HarnessFeatures::vanilla_classic());
+    gateway.attach_session(WorkspaceId::new("isolated"), SessionId::new(sid));
+    gateway.write(path, contents, harness_tools::WriteOptions { force: true, ..Default::default() }).unwrap();
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_rewind_tracks_ultra_members_and_isolates_same_workspace_roots() {
+    use harness_store::team::TeamKind::{Lead, OneShot};
+
+    let f = Fixture::new();
+    let sid = create_rewind_ultra_root(&f, "own-root");
+    let other = create_rewind_ultra_root(&f, "other-root");
+    admit_rewind_team_child(&f, &sid, "own-lead", Lead);
+    admit_rewind_team_child(&f, "own-lead", "own-member", OneShot);
+    admit_rewind_team_child(&f, &other, "other-lead", Lead);
+    admit_rewind_team_child(&f, "other-lead", "other-member", OneShot);
+    let revert = |who: &str, id: &str, mode: &str, cp: &Value| {
+        f.service.session_context_mutate(&f.admin, "session.revert", command(id, json!({
+            "session_id":who, "expected_seq":f.seq(who), "target_checkpoint_id":cp, "mode":mode,
+        })))
+    };
+    let disk = f.service.resolve_workspace_path("isolated").unwrap();
+
+    send(&f, &other, "other anchor").await;
+    let other_cp = rewind_checkpoint(&f, &other);
+    rewind_fixture_write(&f, "other-member", "other-undone.txt", "not ours");
+    send(&f, &sid, "root anchor").await;
+    let before = rewind_checkpoint(&f, &sid);
+    // An unrelated change was present at the root's checkpoint, then restored
+    // by its own root. It must not render our root's checkpoint unreachable.
+    revert(&other, "other rollback", "files_only", &other_cp).await.unwrap();
+    assert!(!disk.join("other-undone.txt").exists());
+
+    rewind_fixture_write(&f, "own-member", "overlap.txt", "ours");
+    rewind_fixture_write(&f, "other-member", "overlap.txt", "other edit");
+    send(&f, &sid, "after the conflicted file").await;
+    let conflicted = rewind_checkpoint(&f, &sid);
+    rewind_fixture_write(&f, "own-member", "member-only.txt", "member result");
+    rewind_fixture_write(&f, "other-member", "other-kept.txt", "not ours");
+    send(&f, &sid, "after the clean file").await;
+    let after = rewind_checkpoint(&f, &sid);
+
+    revert(&sid, "context-back", "context_only", &before).await.unwrap();
+    assert_eq!(std::fs::read(disk.join("member-only.txt")).unwrap(), b"member result");
+    assert_eq!(revert(&sid, "files-still-intact", "files_only", &after).await.unwrap_err().message, "NOTHING_TO_REVERT");
+
+    let out = revert(&sid, "root file rollback", "files_only", &before).await.unwrap();
+    assert_eq!(out["file_report"]["restored_paths"], json!(["member-only.txt"]), "{out}");
+    assert_eq!(out["file_report"]["conflicts"][0]["path_display"], "overlap.txt", "{out}");
+    assert_eq!(out["file_report"]["conflicts"].as_array().unwrap().len(), 1, "{out}");
+    assert!(!disk.join("member-only.txt").exists());
+    assert_eq!(std::fs::read(disk.join("overlap.txt")).unwrap(), b"other edit");
+    assert_eq!(std::fs::read(disk.join("other-kept.txt")).unwrap(), b"not ours");
+
+    // Only the checkpoint containing the actually restored change is blocked.
+    let seq = f.seq(&sid);
+    assert_eq!(revert(&sid, "conflict-not-restored", "files_only", &conflicted).await.unwrap_err().message, "NOTHING_TO_REVERT");
+    for mode in ["both", "files_only"] {
+        let err = revert(&sid, mode, mode, &after).await.unwrap_err();
+        assert_eq!(err.message, "UNREACHABLE_FILE_CHECKPOINT");
+        assert_eq!(f.seq(&sid), seq);
+        assert!(!disk.join("member-only.txt").exists());
+    }
+    revert(&sid, "context-forward", "context_only", &after).await.unwrap();
+    assert!(!disk.join("member-only.txt").exists());
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_squash_summarizes_ultra_member_writes_without_restoring_them() {
+    use harness_store::team::TeamKind::{Lead, Resident};
+
+    let f = Fixture::new();
+    *f.model.caps.lock().unwrap() = Some(RequestCapabilities::native_api(300));
+    let sid = create_rewind_ultra_root(&f, "summary-own-root");
+    let other = create_rewind_ultra_root(&f, "summary-other-root");
+    admit_rewind_team_child(&f, &sid, "summary-lead", Lead);
+    admit_rewind_team_child(&f, "summary-lead", "summary-resident", Resident);
+    send(&f, &sid, "before writing").await;
+    let before = rewind_checkpoint(&f, &sid);
+    rewind_fixture_write(&f, "summary-resident", "member-evidence.txt", "member's actual change");
+    rewind_fixture_write(&f, &other, "other-evidence.txt", "outside change");
+    send(&f, &sid, "summarize what changed").await;
+
+    let out = f.service.session_context_mutate(&f.admin, "session.compact", command("summarize-branch", json!({
+        "session_id":sid, "expected_seq":f.seq(&sid), "target_checkpoint_id":before, "mode":"rewind_squash",
+    }))).await.unwrap();
+    let summary = out["squash_outcome"]["summary"].as_str().unwrap_or_default();
+    assert!(summary.contains("member-evidence.txt"), "{out}");
+    assert!(!summary.contains("other-evidence.txt"), "{out}");
+    let disk = f.service.resolve_workspace_path("isolated").unwrap();
+    assert_eq!(std::fs::read(disk.join("member-evidence.txt")).unwrap(), b"member's actual change");
+    assert_eq!(std::fs::read(disk.join("other-evidence.txt")).unwrap(), b"outside change");
+
+    let out = f.service.session_context_mutate(&f.admin, "session.revert", command("rewind-branch", json!({
+        "session_id":sid, "expected_seq":f.seq(&sid), "target_checkpoint_id":before, "mode":"both",
+    }))).await.unwrap();
+    assert_eq!(out["file_report"]["restored_paths"], json!(["member-evidence.txt"]), "{out}");
+    assert!(!disk.join("member-evidence.txt").exists());
+    assert_eq!(std::fs::read(disk.join("other-evidence.txt")).unwrap(), b"outside change");
+    f.shutdown().await;
+}
