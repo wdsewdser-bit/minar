@@ -70,7 +70,7 @@ pub use model_view::{
     project_tool_result_with_features,
 };
 pub use proof_carrying_patch::{
-    create_patch_proof, verify_patch_proof, CreatePatchProofOptions, FileVersionStamp,
+    create_patch_proof, exact_pytest_fixtures, verification_receipt_is_current, verify_patch_proof, CreatePatchProofOptions, FileVersionStamp,
     PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo, VerifyPatchProofOptions,
 };
 pub use trace_bundling::{

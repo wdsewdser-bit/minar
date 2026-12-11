@@ -309,6 +309,14 @@ impl SessionToolRunner {
         }
         let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
         let admitted_job_id = job.as_ref().map(|job| job.id.clone());
+        let exact_pytest = job.as_ref().and_then(|job| job.team.as_ref()).is_some_and(|team| {
+            matches!(team.acceptance.as_ref(), Some(harness_store::team::TeamAcceptance::NamedTest { exact_pytest: Some(_), .. }))
+        }) || (dispatch.is_resume && self.store.read_with(|db| {
+            harness_store::team::needs_exact_pytest(db, child_id)
+        }).unwrap_or(false));
+        if exact_pytest && !settings.readonly {
+            features.targeted_verify = true;
+        }
         // Native residents can also span several real requests per resume;
         // reuse the same live snapshot and final overwrite as the Claude path.
         let meter = (is_claude || dispatch.team_kind==Some(TeamKind::Resident)).then(|| ChildUsageMeter {
@@ -467,14 +475,20 @@ impl SessionToolRunner {
             "换窗前请用 <note kind=\"progress\">…</note> 保存关键发现。调查完成后只提交一份最终报告。"
         };
         let effective_brief = if let Some(job) = team_job.as_deref() {
+            let exact = self.store.read_with(|db| harness_store::team::exact_check(db, child_id, job))
+                .ok().flatten();
             let check = self.store.read_with(|db| harness_store::team::named_check(db, child_id, job))
                 .ok().flatten();
-            let instructions = match check {
-                Some((command, cwd)) => format!(
+            let instructions = match (exact, check) {
+                (Some((cwd, profile)), _) => format!(
+                    "Run the frozen exact pytest check after your final write via verify_targets or h.verify_targets. Use these exact options without replacing the pytest executable or editing the frozen test fixtures. The host rechecks the receipt at completion.\n{}",
+                    json!({"cwd":cwd,"targets":profile.targets,"proof_paths":profile.proof_paths,"require_exact":true})
+                ),
+                (None, Some((command, cwd))) => format!(
                     "Run the frozen host bash check after your final write. Use the exact cmd and cwd below; the host, not the final report, records the result.\n{}",
                     json!({"cmd":command,"cwd":cwd})
                 ),
-                None => "For a judgment deliverable, read the actual artifact and cite its host-printed evidence handle in a team fact or final report.".into(),
+                (None, None) => "For a judgment deliverable, read the actual artifact and cite its host-printed evidence handle in a team fact or final report.".into(),
             };
             let members = if team_lead {
                 "\nYou may dispatch fresh one_shot or resident members. Their reports arrive as direct task notifications; don't poll. Resume a resident by ID with the next task on the same route; board changes do not wake it. Your residents stay attached during verification and rework. They are released when your card is accepted or you are stopped."

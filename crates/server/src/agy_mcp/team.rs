@@ -38,12 +38,31 @@ pub(crate) fn card_spec(task: &str, input: &Value, workspace: &std::path::Path) 
         Some(value) => {
             let mut acceptance = serde_json::from_value::<team::TeamAcceptance>(value.clone()).map_err(|e| e.to_string())?;
             match &mut acceptance {
-                team::TeamAcceptance::NamedTest { command, cwd } => {
+                team::TeamAcceptance::NamedTest { command, cwd, exact_pytest } => {
                     let resolved = harness_tools::files::resolve_workspace_path(workspace, cwd).map_err(|e| e.to_string())?;
-                    if command.trim().is_empty() || !resolved.abs.is_dir() {
+                    if !resolved.abs.is_dir() {
                         return Err("Named test needs a non-empty command and an existing workspace cwd".into());
                     }
                     *cwd = resolved.display;
+                    if let Some(exact) = exact_pytest {
+                        if !command.is_empty() || exact.proof_paths.is_empty() || exact.proof_paths.len() > 64 {
+                            return Err("Exact pytest requires 1-64 proof_paths and no shell command".into());
+                        }
+                        for path in &exact.proof_paths {
+                            if path.trim().is_empty() || std::path::Path::new(path).has_root()
+                                || std::path::Path::new(path).components().any(|c| matches!(c, std::path::Component::Prefix(_))) {
+                                return Err("Exact pytest proof_paths must be workspace-relative".into());
+                            }
+                            harness_tools::files::resolve_workspace_path(workspace, path).map_err(|e| e.to_string())?;
+                        }
+                        exact.frozen_fixtures = harness_tools::exact_pytest_fixtures(workspace, cwd, &exact.targets)
+                            .map_err(|e| e.to_string())?;
+                        // The legacy views display a command label; the exact
+                        // profile below, not this label, is authoritative.
+                        *command = format!("pytest · {} exact case(s)", exact.targets.len());
+                    } else if command.trim().is_empty() {
+                        return Err("Named test needs a non-empty command and an existing workspace cwd".into());
+                    }
                 }
                 team::TeamAcceptance::Judgment { criterion } if criterion.trim().is_empty() => {
                     return Err("Judgment needs a non-empty criterion".into());
@@ -64,6 +83,11 @@ fn card_definition() -> Value {
             "needs":{"type":"object","properties":{"producer":{"type":"string"},"key":{"type":"string"},"paths":{"type":"array","items":{"type":"string"},"description":"Exact workspace-relative contract files this consumer depends on. Applied writes by the named producer trigger a reread notice; use post_fact to explain why."}},"required":["producer","key"],"additionalProperties":false},
             "acceptance":{"oneOf":[
                 {"type":"object","properties":{"kind":{"const":"named_test"},"command":{"type":"string"},"cwd":{"type":"string"}},"required":["kind","command","cwd"],"additionalProperties":false},
+                {"type":"object","properties":{"kind":{"const":"named_test"},"cwd":{"type":"string"},"exact_pytest":{
+                    "type":"object","description":"Optional strict acceptance; use existing owner pytest fixtures and bind implementation/config files. No shell command.",
+                    "properties":{"targets":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64},
+                        "proof_paths":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":64}},
+                    "required":["targets","proof_paths"],"additionalProperties":false}},"required":["kind","cwd","exact_pytest"],"additionalProperties":false},
                 {"type":"object","properties":{"kind":{"const":"judgment"},"criterion":{"type":"string"}},"required":["kind","criterion"],"additionalProperties":false}
             ]}
         },

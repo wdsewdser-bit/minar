@@ -556,7 +556,13 @@ impl SessionRunCodeHost {
                 (feat, root, result)
             } else {
                 let mut gw = self.gateway.lock().expect("gateway");
-                let result = gw.call_tool_with_images(tool, args, cancel);
+                let result = if matches!(tool, "verify_targets" | "h.verify_targets") {
+                    let root = gw.workspace_root().to_owned();
+                    team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args,
+                        || gw.call_tool_with_images(tool, args, cancel))
+                } else {
+                    gw.call_tool_with_images(tool, args, cancel)
+                };
                 // Record the successful inner edit before allowing the next h.* call.
                 // run_code's JS value and end-of-batch report lose this ordering.
                 if let (Some(job), Ok((value, _))) = (&self.h_summary.receipt_job, &result) {

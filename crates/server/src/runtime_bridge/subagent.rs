@@ -1259,6 +1259,10 @@ output,
                     let card = input.get("team_card").unwrap_or(&empty);
                     match crate::agy_mcp::team::card_spec(brief_base, card, &self.workspace_root) {
                         Ok(spec) => {
+                            if kind == TeamKind::Lead && matches!(&spec.acceptance,
+                                Some(harness_store::team::TeamAcceptance::NamedTest { exact_pytest: Some(_), .. })) {
+                                return (subagent_error("Exact pytest acceptance requires a non-lead card; leads can have still-running member writes after their turn"), SubagentRunMeta::default());
+                            }
                             if readonly && matches!(&spec.acceptance, Some(harness_store::team::TeamAcceptance::NamedTest { .. })) {
                                 return (subagent_error("Named test cards must allow host bash; use allow_write:true"), SubagentRunMeta::default());
                             }
@@ -1857,7 +1861,9 @@ output,
         let wake = bg_job.is_some_and(|job| {
             // Keep the durable job's existing cancellation state while exposing interrupted to the parent.
             let job_state = if explicitly_cancelled { "cancelled" } else { status };
-            subagent_background::finish(job, &self.dispatcher, job_state, terminal_event, &parent_output, total_changes, finished_at).unwrap_or_else(|error| {
+            let exact = (job_state == "succeeded").then(|| super::team_receipts::current_exact_ticket(
+                &self.store, &self.workspace_root, &job.child, &job.id)).flatten();
+            subagent_background::finish(job, &self.dispatcher, job_state, terminal_event, &parent_output, total_changes, finished_at, exact).unwrap_or_else(|error| {
                 eprintln!("background subagent {} could not persist completion: {error}", job.child);
                 false
             })
