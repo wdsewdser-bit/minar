@@ -19,6 +19,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::Mutex,
+    time::{timeout, timeout_at, Instant},
 };
 
 type Phase<T = ()> = Result<T, String>;
@@ -26,6 +27,21 @@ type Phase<T = ()> = Result<T, String>;
 /// Cold startup after a failed switch. Far above the 30 s hot admission limit,
 /// but bounded: cold deployment stays refused while this holds the slot.
 const RECOVERY_START: Duration = Duration::from_secs(180);
+const BRAIN_REAP: Duration = Duration::from_secs(5);
+
+struct CutoverTimeouts {
+    validate: Duration,
+    detach: Duration,
+}
+
+impl Default for CutoverTimeouts {
+    fn default() -> Self {
+        Self {
+            validate: Duration::from_secs(10),
+            detach: Duration::from_secs(30),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Launch {
@@ -177,9 +193,22 @@ impl Peer {
         {
             self.process.start_kill().map_err(|e| e.to_string())?;
         }
-        self.process.wait().await.map_err(|e| e.to_string())?;
+        timeout(BRAIN_REAP, self.process.wait())
+            .await
+            .map_err(|_| "brain exit after terminate deadline")?
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
+}
+
+/// Keep the handle until the OS confirms exit. An unsuccessful reap is not
+/// permission to start another writer.
+async fn reap_peer(slot: &mut Option<Peer>) -> Phase {
+    if let Some(peer) = slot.as_mut() {
+        peer.reap().await?;
+        *slot = None;
+    }
+    Ok(())
 }
 
 /// Cold-start `release`: no manifest and no hot admission deadline.
@@ -218,6 +247,7 @@ pub(crate) struct Manager {
     broker: BridgeBroker,
     processes: ProcessBroker,
     serving: std::sync::RwLock<Serving>,
+    cutover_timeouts: CutoverTimeouts,
 }
 impl Manager {
     pub async fn start(
@@ -236,6 +266,7 @@ impl Manager {
             broker,
             processes,
             serving: std::sync::RwLock::new(Serving { pid: Some(pid), current: identity, previous: None }),
+            cutover_timeouts: CutoverTimeouts::default(),
         }))
     }
     pub(crate) fn status(&self) -> Value {
@@ -309,12 +340,18 @@ impl Manager {
                 old_known_serving: true,
             };
             let result = hot_switch::switch(&manager.book, id, &mut p).await;
-            if matches!(result, DeployStatus::RecoveryFailed { .. }) {
-                // Nothing left of the failed switch may keep the writer or the port.
-                for target in [Brain::Candidate, Brain::Previous] {
-                    let _ = p.reap(target).await;
+            if let DeployStatus::RecoveryFailed { reason } = &result {
+                // Do not cold-start over a brain whose exit could not be confirmed.
+                match p.reap_failed_brains().await {
+                    Ok(()) => {
+                        *slot = manager.recover(id, &p.previous_release, current, previous).await;
+                    }
+                    Err(error) => {
+                        let reason = format!("{reason}; {error}; automatic restart skipped");
+                        eprintln!("Hot deployment {id}: {reason}");
+                        manager.book.finish(id, DeployStatus::RecoveryFailed { reason });
+                    }
                 }
-                *slot = manager.recover(id, &p.previous_release, current, previous).await;
             } else {
                 let line = match &result {
                     DeployStatus::Switched => format!(
@@ -390,6 +427,24 @@ impl Deployment {
             Brain::Previous => &mut self.replacement,
         }
     }
+
+    async fn reap_failed_brains(&mut self) -> Phase {
+        let mut errors = Vec::new();
+        for (name, peer) in [
+            ("active", &mut self.active),
+            ("candidate", &mut self.candidate),
+            ("replacement", &mut self.replacement),
+        ] {
+            if let Err(e) = reap_peer(peer).await {
+                errors.push(format!("cannot confirm {name} brain exit: {e}"));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
 }
 impl Participants for Deployment {
     async fn prepare(&mut self) -> Phase {
@@ -422,16 +477,28 @@ impl Participants for Deployment {
         };
         // The new executable must recognize the manifest before the old writer is told to exit.
         let m = std::str::from_utf8(&manifest).map_err(|e| e.to_string())?;
-        self.candidate
-            .as_mut()
-            .unwrap()
-            .request(json!({"op":"validate","manifest":m}))
-            .await?;
+        let candidate = self.candidate.as_mut().unwrap();
+        timeout(
+            self.manager.cutover_timeouts.validate,
+            candidate.request(json!({"op":"validate","manifest":m})),
+        )
+        .await
+        .map_err(|_| "candidate validate deadline")??;
         self.manager.serving.write().unwrap().pid = None;
-        self.old_known_serving = false; // Lost reply after COMMIT is not evidence of an old serving brain.
-        old.request(json!({"op":"detach","deploy_id":self.id,"manifest":m}))
-            .await?;
-        let status = old.process.wait().await.map_err(|e| e.to_string())?;
+        // After detach may have been sent, neither an abort nor replaying the
+        // manifest is safe on timeout. The ack and actual exit share one budget.
+        self.old_known_serving = false;
+        let deadline = Instant::now() + self.manager.cutover_timeouts.detach;
+        timeout_at(
+            deadline,
+            old.request(json!({"op":"detach","deploy_id":self.id,"manifest":m})),
+        )
+        .await
+        .map_err(|_| "old detach acknowledgement deadline")??;
+        let status = timeout_at(deadline, old.process.wait())
+            .await
+            .map_err(|_| "old exit after detach deadline")?
+            .map_err(|e| e.to_string())?;
         if !status.success() {
             return Err("old writer did not exit cleanly".into());
         }
@@ -526,10 +593,7 @@ impl Participants for Deployment {
         Ok(())
     }
     async fn reap(&mut self, target: Brain) -> Phase {
-        if let Some(mut peer) = self.peer(target).take() {
-            peer.reap().await?
-        }
-        Ok(())
+        reap_peer(self.peer(target)).await
     }
     async fn terminate_bridges(&mut self) {
         self.manager.serving.write().unwrap().pid = None;
@@ -546,9 +610,6 @@ impl Participants for Deployment {
         // Give Node one bounded cleanup opportunity; never let a parked SDK reach its 600s timeout.
         tokio::time::sleep(Duration::from_millis(250)).await;
         self.manager.broker.stop_all().await;
-        if let Some(mut peer) = self.active.take() {
-            let _ = peer.reap().await;
-        }
     }
 }
 
