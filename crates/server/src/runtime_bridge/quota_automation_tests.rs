@@ -575,6 +575,33 @@ async fn claude_cache_keeper_stops_at_reported_five_hour_limit() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeper_retry_reset_ignores_other_accounts_routes_and_proactive_wraps() {
+    let (f, parent, child, reset, _) = fixture().await;
+    let reg = &f.service.registry;
+    let now = reg.clock.now_ms();
+    let account = current_account(reg, PROVIDER, MODEL).unwrap();
+    let (p, c, a) = (parent.clone(), child.clone(), account.clone());
+    f.service.store.write_with(move |tx, _| {
+        tx.execute(WAIT, (&c, "unrelated-account", PROVIDER, MODEL, reset, true))?;
+        tx.execute(WAIT, (&c, &a, PROVIDER, "unrelated-model", reset, true))?;
+        tx.execute(WAIT, (&p, &a, PROVIDER, MODEL, reset, false))?;
+        Ok(())
+    }).unwrap();
+    let hint = |now| reg.keeper_reported_reset_at_ms(&child, Some(&parent), PROVIDER, MODEL, now);
+    assert_eq!(hint(now), None);
+
+    let p = parent.clone();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute(WAIT, (&p, &account, PROVIDER, MODEL, reset, true))?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(hint(now), Some(reset));
+    assert_eq!(hint(reset), None, "a past or reached reset is not a lockout");
+    assert_eq!(reg.keeper_reported_reset_at_ms(&child, None, PROVIDER, MODEL, now), None);
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keeper_quota_wake_only_for_subscription_waits_and_expires() {
     let (f, sid, _, reset, _) = fixture().await;
     let reg = &f.service.registry;

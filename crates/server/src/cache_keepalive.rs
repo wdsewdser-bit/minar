@@ -415,7 +415,8 @@ impl ProviderRegistry {
             "ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,
             "cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"failures":keeper.failures,"max_idle_keepalives":p.max_idle,
             "max_idle_source":p.max_idle_source,"quota_wake_in_secs":keeper.quota_wake_in_secs,
-            "next_at_ms":if reason.is_none(){age.map(|ms|clock.now_ms()+((interval as i64*1000)-ms).max(0))}else{None}
+            "next_at_ms":if reason.is_none(){keeper.next_probe_in_ms(p, elapsed)
+                .map(|ms|clock.now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))}else{None}
         }));
         reason.is_none()
     }
@@ -464,7 +465,8 @@ impl ProviderRegistry {
                     let started = harness_runtime::clock_util::now(clock.as_ref());
                     let claude = registry.get_provider(request.provider_id.as_str()).is_some_and(|e| e.kind.starts_with("claude"));
                     let result = registry.keeper_probe(request.clone(), CancellationToken::new()).await;
-                    keeper.apply_probe(started, &result, claude);
+                    let finished = harness_runtime::clock_util::now(clock.as_ref());
+                    keeper.apply_probe(started, finished, &result, claude);
                     if let Some(saved) = keeper.snapshot(clock.as_ref()) { registry.save_keeper(&request, saved, false); }
                 }
                 drop(permit);
@@ -696,7 +698,14 @@ impl ProviderRegistry {
         let durable = if kind.starts_with("claude") {
             self.store().and_then(|s| load_durable(&s, req.session_id.as_str()))
         } else { None };
-        let wall_now = self.clock.now_ms();
+        let clock = self.clock.clone();
+        let wall_now = clock.now_ms();
+        // The retained SDK baseline must match the current bridge channel.
+        // An OAuth request may have pinned an account different from the globally active one;
+        // on that route trust only the error from this probe itself.
+        let known_reset = kind.starts_with("claude").then(|| self.keeper_reported_reset_at_ms(
+            req.session_id.as_str(), parent.as_deref(), req.provider_id.as_str(), &req.model_id, wall_now,
+        )).flatten();
 
         let dispatcher = self.dispatcher.clone();
         Box::pin(async move {
@@ -798,7 +807,23 @@ impl ProviderRegistry {
                 usage,
                 cost_usd: cost,
                 hit,
-            })
+            }).map_err(|error| keeper_retry_hint(error, known_reset, clock.now_ms()))
         })
     }
+}
+
+/// Feed the already known deadline to the keeper only. Logged provider errors and quota wakes
+/// keep their original meanings; an unknown/transport error never becomes a rate limit here.
+fn keeper_retry_hint(mut error: ProviderError, known_reset: Option<i64>, now: i64) -> ProviderError {
+    if let ProviderError::RateLimited { message, retry_after_ms } = &mut error {
+        *retry_after_ms = (*retry_after_ms)
+            .into_iter()
+            .chain(
+                harness_providers::quota_reset_from_message(message, now).into_iter().chain(known_reset)
+                    .filter(|at| *at > now)
+                    .map(|at| at.saturating_sub(now) as u64),
+            )
+            .max();
+    }
+    error
 }

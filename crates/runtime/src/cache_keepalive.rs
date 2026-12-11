@@ -1,6 +1,6 @@
 //! Idle cache protection. Monotonic request-start timestamps; never infer a renewed TTL from completion.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,6 +236,7 @@ pub struct Probe {
 }
 /// 额度唤醒前的缓存余量 / Cache margin required before a quota wake request.
 pub const QUOTA_WAKE_SAFETY_SECS: u64 = 120;
+const RATE_LIMIT_FALLBACK_MS: u64 = 30_000;
 #[derive(Default, Debug)]
 pub struct Keeper {
     pub started: Option<Instant>,
@@ -246,6 +247,8 @@ pub struct Keeper {
     pub require_hit: bool,
     pub background_active: bool,
     pub last_attempt: Option<Instant>,
+    /// (Observed rejection time, minimum delay). Never renews the cache TTL.
+    rate_limit_backoff: Option<(Instant, u64)>,
     /// 订阅额度等待：距 quota_wait 唤醒（重置+90s）的剩余秒数；None 表示无待唤醒。
     /// Seconds until a pending subscription quota wake (reset + 90s); None when not waiting.
     pub quota_wake_in_secs: Option<u64>,
@@ -255,6 +258,8 @@ pub struct Keeper {
 pub struct SavedKeeper {
     pub started_ms: i64,
     last_attempt_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rate_limit_retry_at_ms: Option<i64>,
     prefix: u64,
     count: u32,
     failures: u32,
@@ -270,7 +275,11 @@ impl Keeper {
         let now = crate::clock_util::now(clock);
         let wall = clock.now_ms();
         let at_ms = |at| wall.saturating_sub(now.saturating_duration_since(at).as_millis() as i64);
+        let remaining = self.rate_limit_wait_ms(|t| now.saturating_duration_since(t));
+        let rate_limit_retry_at_ms = (remaining > 0)
+            .then(|| wall.saturating_add(i64::try_from(remaining).unwrap_or(i64::MAX)));
         Some(SavedKeeper { started_ms: at_ms(self.started?), last_attempt_ms: self.last_attempt.map(at_ms),
+            rate_limit_retry_at_ms,
             prefix: self.prefix, count: self.count, failures: self.failures, paused: self.paused.clone() })
     }
 
@@ -283,13 +292,22 @@ impl Keeper {
         let paused = if age < 0 { Some("clock_changed".into()) }
             else if age as u64 >= ttl_secs.saturating_mul(1000) || started.is_none() { Some("ttl_expired".into()) }
             else { saved.paused };
+        let rate_limit_backoff = saved.rate_limit_retry_at_ms
+            .filter(|at| *at > wall)
+            .map(|at| (now, at.saturating_sub(wall) as u64));
         Self { started, prefix: saved.prefix, count: saved.count, failures: saved.failures,
-            paused, last_attempt: saved.last_attempt_ms.and_then(at), ..Self::default() }
+            paused, last_attempt: saved.last_attempt_ms.and_then(at), rate_limit_backoff, ..Self::default() }
     }
 
     pub fn stop(&mut self, reason: &str) { self.paused = Some(reason.into()); }
 
-    pub fn apply_probe(&mut self, started: Instant, result: &Result<Probe, harness_types::ProviderError>, check_rewrite: bool) -> bool {
+    pub fn apply_probe(
+        &mut self,
+        started: Instant,
+        finished: Instant,
+        result: &Result<Probe, harness_types::ProviderError>,
+        check_rewrite: bool,
+    ) -> bool {
         let cold = check_rewrite && result.as_ref().ok().and_then(|probe| probe.usage.as_ref()).is_some_and(|u| {
             u.cache_read_tokens < self.prefix / 4 && u.cache_write_tokens >= self.prefix.saturating_mul(3) / 4
                 && u.cache_write_tokens > 500
@@ -306,6 +324,13 @@ impl Keeper {
         }
         let hit = !cold && result.as_ref().is_ok_and(|r| r.hit.unwrap_or(true));
         self.probe_finished(started, hit);
+        if let Err(harness_types::ProviderError::RateLimited { retry_after_ms, .. }) = result {
+            // Use the existing failure streak to bound fallback to 30/60/120s.
+            // A provider-reported deadline may be longer; the original TTL still wins.
+            let fallback = RATE_LIMIT_FALLBACK_MS << self.failures.saturating_sub(1).min(2);
+            let delay = retry_after_ms.filter(|ms| *ms > 0).unwrap_or(fallback);
+            self.rate_limit_backoff = Some((finished, delay));
+        }
         if cold { self.paused = Some("cache_prefix_rewritten".into()); }
         hit
     }
@@ -333,6 +358,7 @@ impl Keeper {
         self.count = 0;
         self.failures = 0;
         self.last_attempt = None;
+        self.rate_limit_backoff = None;
         self.paused = None;
         self.require_hit = false;
     }
@@ -380,6 +406,27 @@ impl Keeper {
         }
         None
     }
+    fn rate_limit_wait_ms(&self, elapsed: impl Fn(Instant) -> Duration) -> u64 {
+        self.rate_limit_backoff.map_or(0, |(since, delay)| {
+            delay.saturating_sub(u64::try_from(elapsed(since).as_millis()).unwrap_or(u64::MAX))
+        })
+    }
+
+    /// Status forecast only. The due check still applies quota and cache policy.
+    pub fn next_probe_in_ms(
+        &self,
+        p: &Policy,
+        elapsed: impl Fn(Instant) -> Duration,
+    ) -> Option<u64> {
+        let age = u64::try_from(elapsed(self.started?).as_millis()).unwrap_or(u64::MAX);
+        let interval = p.effective_interval_secs().saturating_mul(1000).saturating_sub(age);
+        let backoff = self.rate_limit_wait_ms(elapsed);
+        if backoff > 0 && backoff >= p.ttl_secs.saturating_mul(1000).saturating_sub(age) {
+            return None;
+        }
+        Some(interval.max(backoff))
+    }
+
     pub fn due(&self, p: &Policy, running: bool, quota: Option<f64>) -> bool {
         self.due_with(p, running, quota, |t| t.elapsed())
     }
@@ -391,6 +438,7 @@ impl Keeper {
         elapsed: impl Fn(Instant) -> std::time::Duration,
     ) -> bool {
         self.reason_with(p, running, quota, &elapsed).is_none()
+            && self.rate_limit_wait_ms(&elapsed) == 0
             && self
                 .started
                 .is_some_and(|t| elapsed(t).as_secs() >= p.effective_interval_secs())
@@ -409,13 +457,14 @@ impl Keeper {
     pub fn probe_finished(&mut self, started: Instant, hit: bool) {
         self.count += 1;
         self.last_attempt = Some(started);
+        self.rate_limit_backoff = None;
         if hit {
             self.failures = 0;
             self.started = Some(started);
         } else {
             self.failures += 1;
         }
-        // Only a confirmed hit renews expiration. Failed probes retry at most every 5s, before the OLD expiry.
+        // Only a confirmed hit renews expiration. Ordinary failures retain the 5s retry floor.
     }
 }
 #[cfg(test)]
@@ -448,6 +497,56 @@ mod tests {
         tokio::time::advance(Duration::from_secs(50)).await;
         assert!(!k.due(&p, false, None));
     }
+    #[test]
+    fn rate_limit_backoff_survives_restore_and_honors_reported_delay_from_failure() {
+        use harness_types::{ManualClock, ProviderError};
+
+        let mut settings = Settings::default();
+        settings.max_idle_keepalives = 4;
+        settings.max_consecutive_failures = 4;
+        let policy = settings.resolve("p", "m", "claude", None);
+        let clock = ManualClock::new(1_000_000);
+        let now = || crate::clock_util::now(&clock);
+        let elapsed = |at| crate::clock_util::elapsed(&clock, at);
+        let baseline = now();
+        let mut keeper = Keeper::default();
+        keeper.baseline(baseline, 8000, 0);
+
+        clock.advance_ms(3_120_000);
+        let start = now();
+        assert!(keeper.due_with(&policy, false, None, elapsed));
+        clock.advance_ms(18_000); // simulate a slow rejection, not an instant response
+        let rate_limit = |retry_after_ms| Err(ProviderError::RateLimited {
+            message: "HTTP 429".into(),
+            retry_after_ms,
+        });
+        assert!(!keeper.apply_probe(start, now(), &rate_limit(Some(77_321)), false));
+        assert_eq!(keeper.started, Some(baseline));
+        assert_eq!(keeper.next_probe_in_ms(&policy, elapsed), Some(77_321));
+
+        clock.advance_ms(10_000);
+        let encoded = serde_json::to_string(&keeper.snapshot(&clock).unwrap()).unwrap();
+        let saved = serde_json::from_str(&encoded).unwrap();
+        let mut keeper = Keeper::restore(saved, &clock, policy.ttl_secs);
+        assert_eq!(keeper.next_probe_in_ms(&policy, elapsed), Some(67_321));
+        clock.advance_ms(67_320);
+        assert!(!keeper.due_with(&policy, false, None, elapsed));
+        clock.advance_ms(1);
+        assert!(keeper.due_with(&policy, false, None, elapsed));
+
+        // Subsequent confirmed rejection without a deadline: bounded fallback.
+        assert!(!keeper.apply_probe(now(), now(), &rate_limit(None), false));
+        assert_eq!(keeper.next_probe_in_ms(&policy, elapsed), Some(60_000));
+        clock.advance_ms(60_000);
+        assert!(keeper.due_with(&policy, false, None, elapsed));
+        assert!(!keeper.apply_probe(now(), now(), &rate_limit(Some(u64::MAX)), false));
+        assert_eq!(keeper.next_probe_in_ms(&policy, elapsed), None);
+        clock.advance_ms(500_000);
+        assert!(!keeper.due_with(&policy, false, None, elapsed));
+        assert_eq!(keeper.reason_with(&policy, false, None, elapsed).as_deref(), Some("ttl_expired"));
+        assert_eq!(keeper.started, Some(baseline));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn child_cache_is_independent_and_one_probe_default() {
         let s = Settings::default();
@@ -628,8 +727,8 @@ mod tests {
         let probe = |read, write| Ok(Probe { usage: Some(harness_types::TokenUsage {
             cache_read_tokens: read, cache_write_tokens: write, ..Default::default()
         }), hit: Some(read > 0), ..Default::default() });
-        assert!(keeper.apply_probe(now, &probe(7800, 374), true));
-        assert!(!keeper.apply_probe(now, &probe(100, 7900), true));
+        assert!(keeper.apply_probe(now, now, &probe(7800, 374), true));
+        assert!(!keeper.apply_probe(now, now, &probe(100, 7900), true));
         let restored = Keeper::restore(keeper.snapshot(&clock).unwrap(), &clock, 3600);
         assert_eq!(restored.count, 2);
         assert_eq!(restored.failures, 1);

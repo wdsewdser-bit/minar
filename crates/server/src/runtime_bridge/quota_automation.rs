@@ -204,6 +204,28 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
 }
 
 impl ProviderRegistry {
+    /// Read-only hint for an already rejected keeper probe, never schedules a wake.
+    /// A proactive wrap (not yet rejected) or a sibling route's wait is not a hard limit.
+    pub(crate) fn keeper_reported_reset_at_ms(
+        &self, sid: &str, parent: Option<&str>, provider: &str, model: &str, now: i64,
+    ) -> Option<i64> {
+        let account = current_account(self, provider, model)?;
+        let rejected_wait = self.store().and_then(|store| store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT MAX(reset_at_ms) FROM quota_wait
+                 WHERE (session_id=?1 OR session_id=?2) AND account=?3
+                   AND provider_id=?4 AND model_id=?5 AND rejected=1 AND reset_at_ms>?6",
+                (sid, parent, &account, provider, model, now),
+                |r| r.get::<_, Option<i64>>(0),
+            )?)
+        }).ok().flatten());
+        cached_windows(self, &account, now).into_iter()
+            .filter(|w| w.used >= 100.0)
+            .map(|w| w.reset)
+            .chain(rejected_wait)
+            .max()
+    }
+
     /// Earliest pending quota wake (reset + resume delay) for a session, if any.
     pub(crate) fn quota_wake_at_ms(&self, sid: &str) -> Option<i64> {
         let store = self.store()?;
