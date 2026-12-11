@@ -100,6 +100,7 @@ use prefetch_context::query_session_logs;
 use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
 mod permissions;
+mod permission_inbox;
 mod tool_dispatch;
 
 pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "高上下文（>=90k tokens）下连续多步未产生文件修改；若是编码任务，请收敛目标、合并写入并验证；若是只读分析或审查，忽略本提示。";

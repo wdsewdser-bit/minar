@@ -313,7 +313,7 @@ fn is_parallel_read(method: &str) -> bool {
     matches!(
         method,
         "session.list" | "session.subagents" | "usage.get" | "usage.receipt" | "session.events" | "history.search"
-        | "ledger.evidence" | "tool.content" | "message.content" | "provider.list" | "tier.list"
+        | "ledger.evidence" | "tool.content" | "message.content" | "provider.list" | "tier.list" | "permission.inbox"
     )
 }
 

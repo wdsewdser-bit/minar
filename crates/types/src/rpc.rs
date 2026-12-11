@@ -194,6 +194,7 @@ rpc_methods! {
     PrefetchSkip => "prefetch.skip",
     InputCancel => "input.cancel",
     PermissionReply => "permission.reply",
+    PermissionInbox => "permission.inbox",
     TierList => "tier.list",
     TierSet => "tier.set",
     FeaturesGet => "features.get",
