@@ -3384,7 +3384,12 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             "#!/bin/sh\nexec node mock_pytest_w11.js \"$@\"\n",
         )
         .unwrap();
-        "sh ./pytest_w11.sh"
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("pytest_w11.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        "./pytest_w11.sh"
     };
 
     // 1. Flags off: patch_proof rejected, bash failure has no trace_bundle
@@ -3461,10 +3466,11 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             "run_code".into(),
             json!({
                 "code": format!(r#"
-                    const v = await h.verify_targets({{ targets: ["tests/test_calc.py::test_ok"], pytest_bin: "{bin}" }});
+                    const v = await h.verify_targets({{ targets: ["tests/test_calc.py::test_ok"], pytest_bin: "{bin}",
+                        require_exact: true, proof_paths: ["src/calc.py"] }});
                     const p = await h.patch_proof({{ action: "create", paths: ["src/calc.py"] }});
                     const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
-                    return {{ p, c1 }};
+                    return {{ p, c1, revision: v.revision }};
                 "#)
             }),
             CancellationToken::new(),
@@ -3472,7 +3478,9 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
         .await;
     assert!(!rc.is_error, "run_code failed: {}", rc.output);
     let rc_json: Value = serde_json::from_str(&rc.output).unwrap();
-    assert_eq!(rc_json["value"]["p"]["valid"], true);
+    assert_eq!(rc_json["value"]["revision"]["state"], "bound");
+    assert_eq!(rc_json["value"]["revision"]["receipt_id"], rc_json["value"]["p"]["receipt_id"]);
+    assert_eq!(rc_json["value"]["p"]["valid"], true, "{}", rc.output);
     assert_eq!(rc_json["value"]["c1"]["valid"], true);
     assert_eq!(rc_json["value"]["c1"]["is_full_suite"], false);
 

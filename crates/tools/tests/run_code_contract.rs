@@ -1141,7 +1141,9 @@ fn p3_73_proof_carrying_patch_off_byte_identical_on_binds_and_invalidates_on_cha
     // Fake pytest script
     fs::write(
         root.join("mock_pytest_pp.js"),
-        "console.log('============================= test session starts =============================');
+        "const fs = require('node:fs');
+if (fs.existsSync('mutate_during.txt')) fs.appendFileSync('src/mod.py', '# changed while checking');
+console.log('============================= test session starts =============================');
 console.log('collected 1 item');
 console.log('tests/test_mod.py::test_add PASSED                                       [100%]');
 console.log('============================== 1 passed in 0.01s ==============================');
@@ -1211,13 +1213,14 @@ process.exit(0);
     );
 
     // 3. Run verify_targets + create proof + verify proof + invalidate on file change
-    gw.set_features(on);
+    gw.set_features(on.clone());
     let res = runner
         .exec(
             "pp-on",
             &format!(
                 r#"
-                const v = await h.verify_targets({{ targets: ["tests/test_mod.py::test_add"], pytest_bin: "{bin}" }});
+                const v = await h.verify_targets({{ targets: ["tests/test_mod.py::test_add"], pytest_bin: "{bin}",
+                    require_exact: true, proof_paths: ["src/mod.py"] }});
                 const p = await h.patch_proof({{ action: "create", paths: ["src/mod.py"], diff_summary: "add impl" }});
                 const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
                 return {{ v, p, c1 }};
@@ -1230,6 +1233,8 @@ process.exit(0);
         .unwrap();
     assert!(res.ok, "pp-on failed: {:?}", res.error);
     let proof = &res.value["p"];
+    assert_eq!(res.value["v"]["revision"]["state"], "bound");
+    assert_eq!(res.value["v"]["revision"]["receipt_id"], proof["receipt_id"]);
     assert_eq!(proof["valid"], true, "v={} proof={}", res.value["v"], proof);
     assert_eq!(proof["verify"]["scope"], "targeted");
     assert_eq!(proof["verify"]["is_full_suite"], false);
@@ -1240,6 +1245,7 @@ process.exit(0);
         .iter()
         .any(|x| x == "full_suite_regression_not_run"));
     assert_eq!(proof["file_versions"][0]["path"], "src/mod.py");
+    assert_eq!(proof["file_versions"][1]["path"], "tests/test_mod.py");
     assert!(proof["proof_ref"]["blake3"].as_str().is_some());
 
     let c1 = &res.value["c1"];
@@ -1247,6 +1253,31 @@ process.exit(0);
     assert_eq!(c1["version_matches"], true);
     assert_eq!(c1["is_full_suite"], false);
     assert_eq!(c1["full_suite_verified"], false);
+
+    // A new gateway and reopened store must resolve the same session's IDs.
+    let (workspace_id, session_id): (String, String) = gw.journal().store().read_with(|db| {
+        Ok(db.query_row("SELECT workspace_id,id FROM session LIMIT 1", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?)
+    }).unwrap();
+    drop(gw);
+    let mut cfg = StoreConfig::new(_dir.path().join("data"));
+    cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
+    let store = Store::open(cfg).unwrap();
+    let mut gw = ToolGateway::new(root, store, on);
+    gw.attach_session(harness_types::WorkspaceId::new(workspace_id.clone()), harness_types::SessionId::new(session_id.clone()));
+    let verify = serde_json::json!({ "action": "verify", "patch_id": proof["patch_id"] });
+    assert_eq!(gw.call_tool("patch_proof", verify.clone()).unwrap()["valid"], true);
+
+    fs::write(root.join("tests/test_mod.py"), "def test_add(): assert False\n").unwrap();
+    let stale_test = gw.call_tool("patch_proof", verify.clone()).unwrap();
+    assert_eq!(stale_test["valid"], false);
+    assert_eq!(stale_test["stale_files"][0]["path"], "tests/test_mod.py");
+    fs::remove_file(root.join("tests/test_mod.py")).unwrap();
+    let missing_test = gw.call_tool("patch_proof", verify.clone()).unwrap();
+    assert_eq!(missing_test["valid"], false);
+    assert_eq!(missing_test["stale_files"][0]["reason"], "missing");
+    fs::write(root.join("tests/test_mod.py"), "def test_add(): assert True\n").unwrap();
 
     // Modify file -> proof must become invalid
     fs::write(root.join("src/mod.py"), "def add(a, b):\n    return a + b + 1\n").unwrap();
@@ -1266,13 +1297,49 @@ process.exit(0);
         .unwrap()
         .contains("file_version_changed"));
 
+    // Creating a new proof after editing cannot put the old pass on new bytes.
+    let stale_create = gw.call_tool("patch_proof", serde_json::json!({
+        "action": "create", "paths": ["src/mod.py"], "receipt_id": proof["receipt_id"]
+    })).unwrap();
+    assert_eq!(stale_create["valid"], false);
+    assert_eq!(stale_create["file_versions"][0], proof["file_versions"][0]);
+
+    for args in [
+        serde_json::json!({ "action": "create", "paths": ["src/mod.py"], "verify_result": res.value["v"] }),
+        serde_json::json!({ "action": "verify", "proof": proof }),
+        serde_json::json!({ "action": "create", "paths": ["mock_pytest_pp.js"], "receipt_id": proof["receipt_id"] }),
+        serde_json::json!({ "action": "verify", "patch_id": "evh_missing" }),
+        serde_json::json!({ "action": "create", "paths": ["src/mod.py"], "receipt_id": "evh_missing" }),
+    ] {
+        assert!(gw.call_tool("patch_proof", args).is_err());
+    }
+
+    gw.attach_session(harness_types::WorkspaceId::new(workspace_id.clone()), harness_types::SessionId::new("other-session"));
+    assert!(gw.call_tool("patch_proof", verify).is_err());
+    gw.attach_session(harness_types::WorkspaceId::new(workspace_id), harness_types::SessionId::new(session_id));
+
+    fs::write(root.join("mutate_during.txt"), "fixture switch").unwrap();
+    let changed = runner.exec("proof-changed-during-test", &format!(r#"
+        return await h.verify_targets({{targets:["tests/test_mod.py::test_add"], pytest_bin:"{bin}",
+            require_exact:true, proof_paths:["src/mod.py"]}});
+    "#), Some(10000), None, &mut gw).unwrap();
+    assert!(changed.ok, "{:?}", changed.error);
+    assert_eq!(changed.value["status"], "incomplete");
+    assert_eq!(changed.value["revision"]["state"], "changed");
+    assert!(changed.value["revision"].get("receipt_id").is_none());
+    assert_eq!(changed.value["revision"]["stale_paths"][0], "src/mod.py");
+    assert!(gw.call_tool("patch_proof", serde_json::json!({
+        "action": "create", "paths": ["src/mod.py"]
+    })).is_err());
+
     // Outside workspace path must be rejected
     let esc_err = gw
         .call_tool(
             "patch_proof",
             serde_json::json!({
                 "action": "create",
-                "paths": [outside_file.to_string_lossy().to_string()]
+                "paths": [outside_file.to_string_lossy().to_string()],
+                "receipt_id": proof["receipt_id"]
             }),
         )
         .unwrap_err();

@@ -28,7 +28,7 @@ use crate::ToolsError;
 pub const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
 pub const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
-const MAX_EXACT_TARGETS: usize = 64;
+pub(crate) const MAX_EXACT_TARGETS: usize = 64;
 pub const TARGETED_VERIFY_SCOPE: &str = "targeted";
 pub const TARGETED_VERIFY_SCOPE_NOTE: &str =
     "子集结果，不代表全量 0 回归 / Targeted subset result only; does not represent full-suite 0 regression.";
@@ -38,6 +38,10 @@ pub struct VerifyTargetsOptions {
     pub targets: Vec<String>,
     #[serde(default)]
     pub require_exact: bool,
+    /// Additional workspace-relative source/config paths to bind. Selected
+    /// pytest files are included automatically by the host.
+    #[serde(default)]
+    pub proof_paths: Option<Vec<String>>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default)]
@@ -78,6 +82,24 @@ pub struct ExactVerification {
     pub incomplete_reason: Option<ExactIncompleteReason>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationRevisionState {
+    Bound,
+    Changed,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationRevision {
+    pub state: VerificationRevisionState,
+    pub file_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_paths: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyTargetsResult {
     pub status: String,
@@ -90,6 +112,8 @@ pub struct VerifyTargetsResult {
     pub skipped_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<ExactVerification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<VerificationRevision>,
     pub counts: SummaryCounts,
     pub baseline: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,7 +170,7 @@ fn quote_shell_arg(arg: &str) -> String {
     }
 }
 
-fn exact_node_parts(node_id: &str) -> Option<(&str, &str)> {
+pub(crate) fn exact_node_parts(node_id: &str) -> Option<(&str, &str)> {
     let (file, node) = node_id.split_once("::")?;
     let selector = node.split_once('[').map_or(node, |(name, _)| name);
     (file.ends_with(".py")
@@ -274,6 +298,12 @@ pub(crate) fn parse_verify_targets_args(
             "verify_targets 'require_exact' must be a boolean".to_owned(),
         )),
     };
+    let proof_paths = match obj.get("proof_paths") {
+        None => None,
+        Some(value) => Some(serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| {
+            ToolsError::InvalidArgument("verify_targets 'proof_paths' must be a string array".to_owned())
+        })?),
+    };
 
     let cwd = match obj.get("cwd") {
         None | Some(Value::Null) => None,
@@ -336,6 +366,7 @@ pub(crate) fn parse_verify_targets_args(
     Ok(VerifyTargetsOptions {
         targets,
         require_exact,
+        proof_paths,
         cwd,
         timeout_ms,
         max_capture_bytes: None,
@@ -587,6 +618,7 @@ pub fn execute_verify_targets(
         failed_targets,
         skipped_targets,
         exact,
+        revision: None,
         counts,
         baseline,
         new_failures,

@@ -3,20 +3,31 @@
 //! and explicit scope. Any file version change invalidates the proof, and
 //! targeted subset verification is never conflated with full-suite 0 regression.
 
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::io::{self, Read};
+use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_store::Store;
+use harness_store::{EvidenceHandleMeta, Store};
 use harness_types::BlobRef;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::files::{compute_blake3, resolve_workspace_path};
+use crate::files::{compute_blake3, is_reparse_or_symlink, resolve_workspace_path};
 use crate::targeted_verify::{
-    BaselineChanges, VerifyTargetsResult, TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
+    exact_node_parts, BaselineChanges, ExactVerification, VerifyTargetsOptions, VerifyTargetsResult,
+    MAX_EXACT_TARGETS, TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
 };
 use crate::ToolsError;
+
+const VERIFY_RECEIPT_SOURCE: &str = "targeted_verify_revision_v1";
+const PATCH_PROOF_SOURCE: &str = "patch_proof_v2";
+const MAX_DECLARED_FILES: usize = 64;
+const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SCOPE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
+const SCOPE_NOTE: &str = "Only the declared file contents and exact pytest nodes are bound; not the full suite or environment.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileVersionStamp {
@@ -36,6 +47,8 @@ pub struct PatchVerifyBinding {
     pub targets: Vec<String>,
     pub passed_targets: Vec<String>,
     pub failed_targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactVerification>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_failures: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -66,6 +79,7 @@ impl From<&VerifyTargetsResult> for PatchVerifyBinding {
             targets: res.targets.clone(),
             passed_targets: res.passed_targets.clone(),
             failed_targets: res.failed_targets.clone(),
+            exact: res.exact.clone(),
             new_failures: res.new_failures.clone(),
             baseline_changes: res.baseline_changes.clone(),
             evidence_ref: res.evidence_ref.clone().or_else(|| res.output_ref.clone()),
@@ -76,6 +90,7 @@ impl From<&VerifyTargetsResult> for PatchVerifyBinding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchProof {
     pub patch_id: String,
+    pub receipt_id: String,
     pub file_versions: Vec<FileVersionStamp>,
     pub verify: PatchVerifyBinding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,15 +135,26 @@ pub struct CreatePatchProofOptions {
     #[serde(default)]
     pub diff_summary: Option<String>,
     #[serde(default)]
-    pub verify_result: Option<VerifyTargetsResult>,
+    pub receipt_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifyPatchProofOptions {
-    #[serde(default)]
-    pub patch_id: Option<String>,
-    #[serde(default)]
-    pub proof: Option<PatchProof>,
+    pub patch_id: String,
+}
+
+/// Preserve the relative path used at verification as well as the resolved
+/// file. Repointing a symlink must not silently keep an earlier proof valid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VersionedInput {
+    input_path: String,
+    version: FileVersionStamp,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VerificationReceipt {
+    inputs: Vec<VersionedInput>,
+    verify: PatchVerifyBinding,
 }
 
 fn now_ms() -> u64 {
@@ -138,183 +164,261 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn relative_path(raw: &str) -> Result<&Path, ToolsError> {
+    let path = Path::new(raw);
+    if raw.trim().is_empty()
+        || path.components().any(|p| matches!(p, Component::RootDir | Component::Prefix(_)))
+    {
+        return Err(ToolsError::InvalidArgument(
+            "revision verification needs nonempty workspace-relative paths, targets and cwd".to_owned(),
+        ));
+    }
+    Ok(path)
+}
+
+fn file_version(root: &Path, input: &str, budget: &mut usize) -> Result<FileVersionStamp, ToolsError> {
+    let wp = resolve_workspace_path(root, input)?;
+    let meta = fs::symlink_metadata(&wp.abs)?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(ToolsError::InvalidArgument(format!(
+            "proof path {} is not a regular file", wp.display
+        )));
+    }
+    let cap = MAX_FILE_BYTES.min(*budget);
+    let limit = || ToolsError::InvalidArgument(format!(
+        "proof scope exceeds the file (8 MiB) or aggregate (32 MiB) read limit at {}", wp.display
+    ));
+    if meta.len() > cap as u64 {
+        return Err(limit());
+    }
+    let mut raw = Vec::new();
+    fs::File::open(&wp.abs)?.take(cap as u64 + 1).read_to_end(&mut raw)?;
+    if raw.len() > cap {
+        return Err(limit());
+    }
+    *budget -= raw.len();
+    let (blake3, rev_short) = compute_blake3(&raw);
+    Ok(FileVersionStamp { path: wp.display, blake3, rev_short, bytes: raw.len() as u64 })
+}
+
+pub(crate) fn prepare_revision_scope(
+    root: &Path,
+    opts: &VerifyTargetsOptions,
+) -> Result<Option<Vec<VersionedInput>>, ToolsError> {
+    let Some(paths) = opts.proof_paths.as_ref() else {
+        return Ok(None);
+    };
+    if !opts.require_exact || paths.is_empty() || paths.len() > MAX_DECLARED_FILES
+        || opts.targets.is_empty() || opts.targets.len() > MAX_EXACT_TARGETS
+    {
+        return Err(ToolsError::InvalidArgument(
+            "proof_paths needs require_exact:true, 1-64 exact node IDs, and 1-64 declared files".to_owned(),
+        ));
+    }
+    let cwd = relative_path(opts.cwd.as_deref().unwrap_or("."))?;
+    let mut declared = Vec::with_capacity(paths.len() + opts.targets.len());
+    for raw in paths {
+        relative_path(raw)?;
+        declared.push(raw.clone());
+    }
+    for target in &opts.targets {
+        let (file, _) = exact_node_parts(target.trim()).ok_or_else(|| {
+            ToolsError::InvalidArgument("proof_paths requires exact pytest node IDs".to_owned())
+        })?;
+        let path = cwd.join(relative_path(file)?);
+        declared.push(path.to_str().ok_or_else(|| {
+            ToolsError::InvalidArgument("pytest path is not valid UTF-8".to_owned())
+        })?.to_owned());
+    }
+    let mut seen = HashSet::new();
+    let mut budget = MAX_SCOPE_BYTES;
+    let mut frozen = Vec::new();
+    for input_path in declared {
+        if seen.insert(input_path.clone()) {
+            let version = file_version(root, &input_path, &mut budget)?;
+            frozen.push(VersionedInput { input_path, version });
+        }
+    }
+    Ok(Some(frozen))
+}
+
+pub(crate) fn stale_inputs(root: &Path, inputs: &[VersionedInput]) -> Vec<StaleFileInfo> {
+    let mut budget = MAX_SCOPE_BYTES;
+    inputs.iter().filter_map(|input| {
+        let expected = &input.version;
+        let (actual_blake3, reason) = match file_version(root, &input.input_path, &mut budget) {
+            Ok(live) if live == *expected => return None,
+            Ok(live) if live.path == expected.path => (Some(live.blake3), "modified"),
+            Ok(live) => (Some(live.blake3), "path_changed"),
+            Err(ToolsError::PathEscape { .. }) => (None, "outside_workspace"),
+            Err(ToolsError::Io(err)) if err.kind() == io::ErrorKind::NotFound => (None, "missing"),
+            Err(_) => (None, "unavailable"),
+        };
+        Some(StaleFileInfo {
+            path: expected.path.clone(),
+            expected_blake3: expected.blake3.clone(),
+            actual_blake3,
+            reason: reason.to_owned(),
+        })
+    }).collect()
+}
+
+fn issue_artifact(
+    store: &Store,
+    session_id: &str,
+    source: &str,
+    artifact: &impl Serialize,
+) -> Result<(String, BlobRef), ToolsError> {
+    let bytes = serde_json::to_vec(artifact)?;
+    if bytes.len() > MAX_ARTIFACT_BYTES {
+        return Err(ToolsError::InvalidArgument("verification artifact too large".to_owned()));
+    }
+    let blob = store.put_blob(&bytes, "application/json")?;
+    let handle = store.issue_evidence_handle(session_id, &blob.blake3, EvidenceHandleMeta {
+        captured_bytes: bytes.len(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+        stdout_lossy: false,
+        stderr_lossy: false,
+        streams_merged_not_interleaved: false,
+        source_tool: source.to_owned(),
+    })?;
+    Ok((handle, blob))
+}
+
+fn load_artifact<T: DeserializeOwned>(
+    store: &Store,
+    session_id: &str,
+    source: &str,
+    id: &str,
+) -> Result<T, ToolsError> {
+    let unavailable = || ToolsError::InvalidArgument(
+        "verification receipt/proof is not available in this session; rerun the scoped check".to_owned(),
+    );
+    let hash = store.read_with(|db| {
+        let mut stmt = db.prepare("SELECT blob_hash FROM evidence_handle
+            WHERE session_id=?1 AND source_tool=?2 AND handle=?3 AND captured_bytes<=?4")?;
+        let mut rows = stmt.query((session_id, source, id, MAX_ARTIFACT_BYTES as i64))?;
+        Ok(rows.next()?.map(|row| row.get::<_, String>(0)).transpose()?)
+    })?.ok_or_else(unavailable)?;
+    let bytes = store.get_blob(&hash)?.ok_or_else(unavailable)?;
+    if bytes.len() > MAX_ARTIFACT_BYTES || compute_blake3(&bytes).0 != hash {
+        return Err(unavailable());
+    }
+    Ok(serde_json::from_slice(&bytes).map_err(|_| unavailable())?)
+}
+
+pub(crate) fn record_verification_receipt(
+    store: &Store,
+    session_id: &str,
+    inputs: Vec<VersionedInput>,
+    result: &VerifyTargetsResult,
+) -> Result<String, ToolsError> {
+    let mut verify = PatchVerifyBinding::from(result);
+    verify.scope_note.push(' ');
+    verify.scope_note.push_str(SCOPE_NOTE);
+    let receipt = VerificationReceipt { inputs, verify };
+    Ok(issue_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, &receipt)?.0)
+}
+
+fn receipt_passed(verify: &PatchVerifyBinding) -> bool {
+    verify.status == "passed" && !verify.new_failures.as_ref().is_some_and(|f| !f.is_empty())
+}
+
 pub fn create_patch_proof(
     workspace_root: &Path,
     opts: CreatePatchProofOptions,
-    last_verify: Option<&VerifyTargetsResult>,
-    store: Option<&Store>,
+    last_receipt_id: Option<&str>,
+    session_id: &str,
+    store: &Store,
 ) -> Result<PatchProof, ToolsError> {
-    if opts.paths.is_empty() {
+    if opts.paths.is_empty() || opts.paths.len() > MAX_DECLARED_FILES {
         return Err(ToolsError::InvalidArgument(
-            "patch_proof create requires at least one workspace file path".to_owned(),
+            "patch_proof create requires 1-64 workspace file paths".to_owned(),
         ));
     }
-
-    let verify_res = opts
-        .verify_result
-        .as_ref()
-        .or(last_verify)
-        .ok_or_else(|| {
-            ToolsError::InvalidArgument(
-                "patch_proof create requires 'verify_result' or a prior verify_targets result"
-                    .to_owned(),
-            )
-        })?;
-
-    let mut file_versions = Vec::with_capacity(opts.paths.len());
-    let mut hasher = blake3::Hasher::new();
-
-    for raw_path in &opts.paths {
-        let resolved = resolve_workspace_path(workspace_root, raw_path)?;
-        if !resolved.abs.is_file() {
+    let receipt_id = opts.receipt_id.as_deref().or(last_receipt_id).ok_or_else(|| {
+        ToolsError::InvalidArgument(
+            "patch_proof needs a host receipt: run verify_targets with require_exact:true and proof_paths".to_owned(),
+        )
+    })?;
+    let receipt: VerificationReceipt = load_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, receipt_id)?;
+    for path in &opts.paths {
+        let resolved = resolve_workspace_path(workspace_root, path)?;
+        let covered = receipt.inputs.iter().any(|input| {
+            let covered = &input.version.path;
+            if cfg!(windows) { covered.eq_ignore_ascii_case(&resolved.display) } else { covered == &resolved.display }
+        });
+        if !covered {
             return Err(ToolsError::InvalidArgument(format!(
-                "patch_proof path is not a regular file: {}",
-                resolved.display
+                "{} was not covered when this check ran; rerun verify_targets with that proof path",
+                resolved.display,
             )));
         }
-        let raw_bytes = fs::read(&resolved.abs)?;
-        let (blake3, rev_short) = compute_blake3(&raw_bytes);
-        hasher.update(resolved.display.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(blake3.as_bytes());
-        hasher.update(b"\n");
-        file_versions.push(FileVersionStamp {
-            path: resolved.display,
-            blake3,
-            rev_short,
-            bytes: raw_bytes.len() as u64,
-        });
     }
-
-    let verify = PatchVerifyBinding::from(verify_res);
-    for t in &verify.targets {
-        hasher.update(t.as_bytes());
-        hasher.update(b"\n");
+    let stale = stale_inputs(workspace_root, &receipt.inputs);
+    let verify = receipt.verify;
+    let valid = stale.is_empty() && receipt_passed(&verify);
+    let mut unverified_items = vec!["full_suite_regression_not_run".to_owned()];
+    if !stale.is_empty() {
+        unverified_items.push("file_version_changed".to_owned());
     }
-    hasher.update(verify.scope.as_bytes());
-    if let Some(ev) = &verify.evidence_ref {
-        hasher.update(ev.blake3.as_bytes());
-    }
-    let patch_id = format!("pp_{}", &hasher.finalize().to_hex()[..16]);
-
-    let mut unverified_items = Vec::new();
-    if !verify.is_full_suite {
-        unverified_items.push("full_suite_regression_not_run".to_owned());
-    }
-    if verify.status != "passed" {
+    if !receipt_passed(&verify) {
         unverified_items.push(format!("verify_status_{}", verify.status));
     }
-
-    let mut evidence_refs = Vec::new();
-    if let Some(ev) = &verify.evidence_ref {
-        evidence_refs.push(ev.clone());
-    }
-
-    let has_new_failures = verify
-        .new_failures
-        .as_ref()
-        .is_some_and(|failures| !failures.is_empty());
-    let valid = verify.status == "passed" && !has_new_failures;
-
     let mut proof = PatchProof {
-        patch_id,
-        file_versions,
+        patch_id: String::new(),
+        receipt_id: receipt_id.to_owned(),
+        // Keep the entire receipt scope, including test files, even if the
+        // caller requested only an implementation path for the patch.
+        file_versions: receipt.inputs.into_iter().map(|input| input.version).collect(),
+        evidence_refs: verify.evidence_ref.iter().cloned().collect(),
         verify,
         diff_summary: opts.diff_summary,
         unverified_items,
-        evidence_refs,
         proof_ref: None,
         valid,
         created_at_ms: now_ms(),
     };
-
-    if let Some(st) = store {
-        if let Ok(json_bytes) = serde_json::to_vec(&proof) {
-            if let Ok(blob_ref) = st.put_blob(&json_bytes, "application/json") {
-                proof.proof_ref = Some(blob_ref.clone());
-                if !proof.evidence_refs.contains(&blob_ref) {
-                    proof.evidence_refs.push(blob_ref);
-                }
-            }
-        }
-    }
-
+    let (id, blob) = issue_artifact(store, session_id, PATCH_PROOF_SOURCE, &proof)?;
+    proof.patch_id = id;
+    proof.evidence_refs.push(blob.clone());
+    proof.proof_ref = Some(blob);
     Ok(proof)
 }
 
-pub fn verify_patch_proof(workspace_root: &Path, proof: &PatchProof) -> PatchProofCheckResult {
-    let mut stale_files = Vec::new();
-
-    for stamp in &proof.file_versions {
-        let resolved = match resolve_workspace_path(workspace_root, &stamp.path) {
-            Ok(wp) => wp,
-            Err(_) => {
-                stale_files.push(StaleFileInfo {
-                    path: stamp.path.clone(),
-                    expected_blake3: stamp.blake3.clone(),
-                    actual_blake3: None,
-                    reason: "outside_workspace".to_owned(),
-                });
-                continue;
-            }
-        };
-
-        let Ok(raw_bytes) = fs::read(&resolved.abs) else {
-            stale_files.push(StaleFileInfo {
-                path: stamp.path.clone(),
-                expected_blake3: stamp.blake3.clone(),
-                actual_blake3: None,
-                reason: "missing".to_owned(),
-            });
-            continue;
-        };
-
-        let (actual_blake3, _) = compute_blake3(&raw_bytes);
-        if actual_blake3 != stamp.blake3 {
-            stale_files.push(StaleFileInfo {
-                path: stamp.path.clone(),
-                expected_blake3: stamp.blake3.clone(),
-                actual_blake3: Some(actual_blake3),
-                reason: "modified".to_owned(),
-            });
-        }
-    }
-
+pub fn verify_patch_proof(
+    workspace_root: &Path,
+    patch_id: &str,
+    session_id: &str,
+    store: &Store,
+) -> Result<PatchProofCheckResult, ToolsError> {
+    let proof: PatchProof = load_artifact(store, session_id, PATCH_PROOF_SOURCE, patch_id)?;
+    let receipt: VerificationReceipt =
+        load_artifact(store, session_id, VERIFY_RECEIPT_SOURCE, &proof.receipt_id)?;
+    let stale_files = stale_inputs(workspace_root, &receipt.inputs);
     let version_matches = stale_files.is_empty();
-    let has_new_failures = proof
-        .verify
-        .new_failures
-        .as_ref()
-        .is_some_and(|failures| !failures.is_empty());
-    let verify_passed = proof.verify.status == "passed" && !has_new_failures;
-
+    let verify = receipt.verify;
+    let verify_passed = receipt_passed(&verify);
     let invalidated_reason = if !version_matches {
         let changed: Vec<&str> = stale_files.iter().map(|s| s.path.as_str()).collect();
         Some(format!("file_version_changed: {}", changed.join(", ")))
     } else if !verify_passed {
-        Some(format!("verify_not_passed: {}", proof.verify.status))
+        Some(format!("verify_not_passed: {}", verify.status))
     } else {
         None
     };
-
-    let is_full_suite = proof.verify.is_full_suite && proof.verify.scope == "full";
-    let valid = version_matches && verify_passed;
-
-    PatchProofCheckResult {
-        patch_id: proof.patch_id.clone(),
-        valid,
+    Ok(PatchProofCheckResult {
+        patch_id: patch_id.to_owned(),
+        valid: version_matches && verify_passed,
         version_matches,
         stale_files,
-        scope: proof.verify.scope.clone(),
-        is_full_suite,
-        full_suite_verified: valid && is_full_suite,
-        scope_note: if is_full_suite {
-            proof.verify.scope_note.clone()
-        } else {
-            TARGETED_VERIFY_SCOPE_NOTE.to_owned()
-        },
+        scope: verify.scope,
+        is_full_suite: false,
+        full_suite_verified: false,
+        scope_note: format!("{} {SCOPE_NOTE}", TARGETED_VERIFY_SCOPE_NOTE),
         invalidated_reason,
-    }
+    })
 }
 
 pub enum PatchProofAction {
@@ -332,6 +436,11 @@ pub fn parse_patch_proof_args(args: &Value) -> Result<PatchProofAction, ToolsErr
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("create");
+    if obj.contains_key("verify_result") || obj.contains_key("proof") {
+        return Err(ToolsError::InvalidArgument(
+            "patch_proof requires a host receipt_id or patch_id, not an inline verification result or proof".to_owned(),
+        ));
+    }
     match action {
         "create" => {
             let opts: CreatePatchProofOptions = serde_json::from_value(args.clone())
@@ -341,11 +450,6 @@ pub fn parse_patch_proof_args(args: &Value) -> Result<PatchProofAction, ToolsErr
         "verify" => {
             let opts: VerifyPatchProofOptions = serde_json::from_value(args.clone())
                 .map_err(|e| ToolsError::InvalidArgument(format!("invalid patch_proof verify args: {e}")))?;
-            if opts.patch_id.is_none() && opts.proof.is_none() {
-                return Err(ToolsError::InvalidArgument(
-                    "patch_proof verify requires 'patch_id' or 'proof'".to_owned(),
-                ));
-            }
             Ok(PatchProofAction::Verify(opts))
         }
         other => Err(ToolsError::InvalidArgument(format!(
