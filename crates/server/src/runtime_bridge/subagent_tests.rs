@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "subagent_background_tests.rs"]
 mod background;
+#[path = "subagent_claude_catalog_tests.rs"]
+mod claude_catalog;
 #[path = "ultra_api_tests.rs"]
 mod ultra_api;
 
