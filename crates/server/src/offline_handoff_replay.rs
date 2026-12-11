@@ -33,7 +33,7 @@ pub fn compatible_wire_template() -> bool {
         .collect::<String>().replace('\n', "\\n");
     source.contains(&template)
         && source.contains(&HANDOFF_SECTIONS[5].1.replace('\n', "\\n"))
-        && source.contains("ORDER BY e.seq DESC LIMIT 100")
+        && source.contains("harness_store::queries::latest_bridge_ledger(db, &self.session, None)")
         && source.contains("ORDER BY seq DESC LIMIT 8")
 }
 
@@ -74,18 +74,7 @@ fn dedupe_tower(text: &str) -> (String, BTreeSet<usize>) {
 
 
 fn read_ledger_entries(store: &Store, session: &str, cut: i64) -> Result<Vec<Value>, StoreError> {
-    store.read_with(|c| {
-        let mut q = c.prepare("SELECT n.content FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%' AND e.seq<=?2 ORDER BY e.seq DESC LIMIT 100")?;
-        let mut rows = q.query((session, cut))?;
-        let mut seen = BTreeSet::new();
-        let mut entries = Vec::new();
-        while let Some(row) = rows.next()? {
-            let Ok(value) = serde_json::from_str::<Value>(&row.get::<_, String>(0)?) else { continue };
-            if seen.insert(value["task_id"].as_str().unwrap_or("").to_owned()) { entries.push(value); }
-            if entries.len() == 25 { break; }
-        }
-        Ok(entries)
-    })
+    store.read_with(|db| harness_store::queries::latest_bridge_ledger(db, session, Some(cut)))
 }
 
 fn read_recent_actions(store: &Store, session: &str, run: &str, cut: i64) -> Result<Value, StoreError> {
@@ -623,6 +612,11 @@ pub fn report(baseline: &[Sample], candidate: Option<&[Sample]>, window: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_template_matches_the_live_handoff() {
+        assert!(compatible_wire_template());
+    }
 
     #[test]
     fn tier1_counts_surviving_fields_inside_partially_elided_json() {

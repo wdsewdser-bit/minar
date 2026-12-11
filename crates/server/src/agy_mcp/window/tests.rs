@@ -64,6 +64,68 @@ async fn dedup_high_context_hint_only_within_the_same_native_response() {
     assert_eq!(stale, block()); assert_eq!(fresh, block());
 }
 
+fn append_ledger_fixture(turn: &WindowTurn, id: usize, task: &str, status: &str) {
+    let stored_status = match status {
+        "in_progress" => "active",
+        "superseded" => "revoked",
+        other => other,
+    };
+    let note = LedgerNoteEntry {
+        id: format!("bridge-ledger-fixture-{id}"),
+        kind: "progress".into(),
+        task_key: Some(task.into()),
+        status: Some(stored_status.into()),
+        content: json!({"task_id":task, "status":status, "revision":id}).to_string(),
+        evidence_seq: None,
+        is_pinned: false,
+    };
+    harness_runtime::rewind::execute_store_record_note(
+        &turn.store, &SessionId::new(&turn.session), &note,
+    ).unwrap();
+}
+
+#[test]
+fn ledger_latest_keeps_old_open_task_after_one_hundred_updates() {
+    let (_dir, turn) = fixture();
+    append_ledger_fixture(&turn, 0, "old-open", "in_progress");
+    for id in 1..=100 {
+        append_ledger_fixture(&turn, id, "frequently-updated", "in_progress");
+    }
+    let entries = turn.entries(None).unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["revision"], 100);
+    assert_eq!(entries[1]["task_id"], "old-open");
+
+    let history = turn.entries(Some("frequently-updated")).unwrap();
+    assert_eq!(history.len(), 25);
+    assert_eq!(history[0]["revision"], 100);
+    assert_eq!(history[24]["revision"], 76);
+}
+
+#[test]
+fn ledger_latest_ranks_only_latest_state_and_keeps_the_existing_cap() {
+    let (_dir, turn) = fixture();
+    append_ledger_fixture(&turn, 0, "old-blocked", "blocked");
+    append_ledger_fixture(&turn, 1, "old-open", "in_progress");
+    append_ledger_fixture(&turn, 2, "finished", "in_progress");
+    append_ledger_fixture(&turn, 3, "finished", "done");
+    append_ledger_fixture(&turn, 4, "replaced", "blocked");
+    append_ledger_fixture(&turn, 5, "replaced", "superseded");
+    for id in 6..=30 {
+        append_ledger_fixture(&turn, id, &format!("recent-{id}"), "done");
+    }
+    let entries = turn.entries(None).unwrap();
+    assert_eq!(entries.len(), 25);
+    assert_eq!(entries[0]["task_id"], "old-open");
+    assert_eq!(entries[1]["task_id"], "old-blocked");
+    assert_eq!(entries[2]["revision"], 30);
+    assert_eq!(entries[24]["revision"], 8);
+    assert!(!entries.iter().any(|entry| matches!(entry["task_id"].as_str(),
+        Some("finished" | "replaced"))));
+    assert_eq!(turn.entries(Some("finished")).unwrap()[0]["status"], "done");
+    assert_eq!(turn.entries(Some("replaced")).unwrap()[0]["status"], "superseded");
+}
+
 #[test]
 fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
     let schema = definitions().into_iter().find(|tool| tool["name"] == "ledger_append").unwrap();
