@@ -198,8 +198,40 @@ pub struct LayerBudgetUsage {
     pub layer3_cap_tokens: u64,
     pub layer3_within_cap: bool,
     pub layer4_tokens: u64,
+    /// Host-side estimate of the selected tool declarations. The provider may render them differently.
+    #[serde(default)]
+    pub tool_schema_tokens: u64,
+    #[serde(default)]
+    pub additional_system_tokens: u64,
+    /// Estimated input, not a provider usage sample or a billing event.
     pub total_tokens: u64,
     pub bridge_overhead: BridgeOverheadReport,
+}
+
+/// Estimate the selected JSON declarations, not the internal catalog wrapper.
+pub fn estimate_tool_schema_tokens(schema: &Value) -> u64 {
+    schema.as_array()
+        .or_else(|| schema.get("tools").and_then(Value::as_array))
+        .map_or(0, |tools| tools.iter().map(|tool| estimate_tokens(&tool.to_string())).sum())
+}
+
+impl LayerBudgetUsage {
+    fn refresh_prefix(&mut self, layers: &[String], tools: &Value) {
+        let mut layers = layers.iter().map(|text| estimate_tokens(text));
+        self.layer1_tokens = layers.next().unwrap_or(0) + self.bridge_overhead.counted_overhead_tokens;
+        self.layer2_tokens = layers.next().unwrap_or(0);
+        self.layer3_tokens = layers.next().unwrap_or(0);
+        self.additional_system_tokens = layers.sum();
+        self.tool_schema_tokens = estimate_tool_schema_tokens(tools);
+        self.layer1_within_cap = self.layer1_tokens <= LAYER1_SOFT_CAP_TOKENS;
+        self.layer2_within_cap = self.layer2_tokens <= LAYER2_SOFT_CAP_TOKENS;
+        self.layer3_within_cap = self.layer3_tokens <= self.layer3_cap_tokens;
+        let system = self.layer1_tokens + self.layer2_tokens + self.layer3_tokens + self.additional_system_tokens;
+        // This pre-existing hint is a system-prefix approximation, not a cache guarantee.
+        self.bridge_overhead.meets_min_cacheable_prefix = self.bridge_overhead
+            .min_cacheable_prefix_tokens.is_none_or(|min| system >= u64::from(min));
+        self.total_tokens = system + self.tool_schema_tokens + self.layer4_tokens;
+    }
 }
 
 /// 确定性拼装结果 / Deterministic assembled context output.
@@ -241,6 +273,7 @@ struct CanonicalPrefix<'a> {
 
 /// Preserve a previously sent prefix verbatim while rebuilding only the active tail.
 pub fn retain_epoch_prefix(assembled:&mut AssembledContext,system_layers:Vec<String>,tools_schema:Value) {
+    assembled.budget.refresh_prefix(&system_layers, &tools_schema);
     assembled.system_layers=system_layers;assembled.tools_schema=tools_schema;
     assembled.canonical_bytes=serde_json::to_vec(&CanonicalEnvelope{epoch_no:assembled.epoch_no,system_layers:&assembled.system_layers,tools_schema:&assembled.tools_schema,messages:&assembled.messages}).expect("canonical envelope");
     assembled.canonical_blob=BlobRef::from_bytes(&assembled.canonical_bytes,"application/json");
@@ -315,33 +348,22 @@ pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
     // -------------------------------------------------------------------------
     let messages = build_layer4(input);
 
-    // 计算体积与桥接开销 / Compute token budgets and bridge overhead.
-    let l1_tokens = estimate_tokens(&layer1);
-    let l2_tokens = estimate_tokens(&layer2);
-    let l3_tokens = layer3.as_deref().map(estimate_tokens).unwrap_or(0);
-    let l4_tokens: u64 = messages.iter().map(estimate_message_tokens).sum();
-
-    let bridge_overhead = compute_bridge_overhead(
-        &input.capabilities,
-        input.is_first_turn_in_session,
-        l1_tokens + l2_tokens + l3_tokens,
-    );
-    let l1_effective_tokens = l1_tokens + bridge_overhead.counted_overhead_tokens;
-    let total_tokens = l1_effective_tokens + l2_tokens + l3_tokens + l4_tokens;
-
-    let budget = LayerBudgetUsage {
+    let mut budget = LayerBudgetUsage {
         effective_limit_tokens: effective_limit,
-        layer1_tokens: l1_effective_tokens,
-        layer1_within_cap: l1_effective_tokens <= LAYER1_SOFT_CAP_TOKENS,
-        layer2_tokens: l2_tokens,
-        layer2_within_cap: l2_tokens <= LAYER2_SOFT_CAP_TOKENS,
-        layer3_tokens: l3_tokens,
+        layer1_tokens: 0,
+        layer1_within_cap: true,
+        layer2_tokens: 0,
+        layer2_within_cap: true,
+        layer3_tokens: 0,
         layer3_cap_tokens: tower_budget.total_tokens,
-        layer3_within_cap: l3_tokens <= tower_budget.total_tokens,
-        layer4_tokens: l4_tokens,
-        total_tokens,
-        bridge_overhead,
+        layer3_within_cap: true,
+        layer4_tokens: messages.iter().map(estimate_message_tokens).sum(),
+        tool_schema_tokens: 0,
+        additional_system_tokens: 0,
+        total_tokens: 0,
+        bridge_overhead: compute_bridge_overhead(&input.capabilities, input.is_first_turn_in_session),
     };
+    budget.refresh_prefix(&system_layers, &tools_schema);
 
     // 确定性规范字节序列化 / Deterministic canonical byte serialization.
     let canonical_bytes = serde_json::to_vec(&CanonicalEnvelope {
@@ -679,7 +701,6 @@ fn synthetic_user_message(seq: u64, blocks: Vec<Block>) -> Message {
 fn compute_bridge_overhead(
     capabilities: &RequestCapabilities,
     is_first_turn_in_session: bool,
-    total_prefix_tokens: u64,
 ) -> BridgeOverheadReport {
     let (first_turn_fixed_tokens, continuation_tail_delta_tokens, counted_overhead_tokens) =
         if capabilities.squash_strategy == SquashStrategy::ResumeSessionAt {
@@ -698,17 +719,11 @@ fn compute_bridge_overhead(
             (0, 0, 0)
         };
 
-    let effective_prefix = total_prefix_tokens + counted_overhead_tokens;
-    let meets_min_cacheable_prefix = capabilities
-        .min_cacheable_prefix_tokens
-        .map(|min_tok| effective_prefix >= min_tok as u64)
-        .unwrap_or(true);
-
     BridgeOverheadReport {
         first_turn_fixed_tokens,
         continuation_tail_delta_tokens,
         counted_overhead_tokens,
         min_cacheable_prefix_tokens: capabilities.min_cacheable_prefix_tokens,
-        meets_min_cacheable_prefix,
+        meets_min_cacheable_prefix: true,
     }
 }

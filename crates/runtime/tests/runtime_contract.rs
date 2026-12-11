@@ -3264,7 +3264,8 @@ async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
         (CallId::new("b"), "read".into(), json!({})),
     ]));
     backend.push_script(FakeStepScript::text("finished"));
-    let cfg = SessionActorConfig::new(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let cfg = SessionActorConfig::new(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low))
+        .with_context_config(harness_runtime::ContextAssemblyConfig::default());
     let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("ok")));
     let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
     let first_started = started.notified();
@@ -3290,6 +3291,13 @@ async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
     }).collect();
     assert_eq!(tail, ["a", "b", "queued A", "queued B"]);
     assert_eq!(outcome.status, RunStatus::Succeeded);
+    let actual_request = &requests[1];
+    let expected = actual_request.system_layers.iter().map(|s| harness_context::estimate_tokens(s)).sum::<u64>()
+        + actual_request.messages.iter().map(harness_context::estimate_message_tokens).sum::<u64>()
+        + harness_context::sandwich::estimate_tool_schema_tokens(&actual_request.tools_schema);
+    let ctx = actor.context_snapshot().await.unwrap();
+    assert_eq!(ctx.window_usage_source, harness_runtime::WindowUsageSource::LocalEstimated);
+    assert_eq!(ctx.effective_window_tokens, expected, "includes both user inputs admitted after the tool batch");
 }
 
 #[tokio::test]
