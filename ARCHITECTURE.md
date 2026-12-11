@@ -165,7 +165,7 @@ flowchart TB
 
 - **上下文三明治（`sandwich.rs`）**：固定分层拼装系统指令、章节塔记忆、账本笔记、热文件摘要、历史对话与当前预取切片。
 - **记忆账本（`ledger_note` + `note_parser.rs`）**：支持从模型输出正文流式提取 `<note>...</note>`（感知代码块围栏，避免误提取代码中的标签），持久化为 `ledger_note`；同时支持在允许的后端剥离历史 `thinking` 块，或要求输出 `rationale`。
-- **三级章节塔（`skeletal_tower.rs`）**：当窗口上下文增长时，将早期消息压缩为分层章节卡片（`chapter_card`），控制历史记忆体积并保留关键事实与文件变更索引。
+- **三级章节塔（`skeletal_tower.rs`）**：当窗口上下文增长时，将早期消息压缩为分层章节卡片（`chapter_card`），控制历史记忆体积并保留关键事实与文件变更索引。 最近的真实用户输入优先于旧 Pin 占用的篇幅；后台通知仍可进入近期流，但不会冒充用户指令。消息 Pin 按 ID 只投影一次，过长时保留带原文序号的摘录，不改动历史原文。
 - **热文件工作集（`file_workset`）**：追踪近期读写的文件路径与当前 BLAKE3 修订哈希，供预取与上下文拼装参考。
 - **抽骨换窗（`skeletal_handoff` / `claude_in_turn_handoff`）**：当达到上下文阈值或窗口容量预算时，通过 `context.activated` 开启新上下文纪元（`epoch`），携带章节塔与账本摘要重建轻量新窗口；Claude Bridge 还支持回合内工具边界的 `claude_in_turn_handoff`。注：对于 `agy-bridge`，`SquashStrategy::MicroWindowRebuild` 仅做换窗重建，不做窗口内 Rewind-Squash。
 - **回退与闪回折叠（`rewind_squash.rs`, `rewind.rs`, `session.revert`）**：

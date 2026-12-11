@@ -3793,8 +3793,8 @@ where
         turn.window_start_notes = notes;
         let store = self.store.as_ref().expect("delegation store");
         let engine = self.tower_engine.as_mut().expect("delegation context tower");
-        let outcome = execute_store_skeletal_handoff(store, &self.session_id, engine,
-            &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
+        let outcome = crate::rewind::execute_store_api_delegation_handoff(store, &self.session_id,
+            engine, &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
         turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
@@ -5338,9 +5338,16 @@ where
                 squash_outcome = Some(out);
             }
             CompactMode::SkeletalHandoff => {
+                let api_delegation = self.in_turn_rollover_limit.is_some()
+                    && !self.is_claude_window(&self.tier_router.active().provider_id);
                 let handoff = if let Some(store) = self.store.clone() {
                     let engine = self.tower_engine.as_mut().expect("checked");
-                    let out = execute_store_skeletal_handoff(
+                    let execute = if api_delegation {
+                        crate::rewind::execute_store_api_delegation_handoff
+                    } else {
+                        execute_store_skeletal_handoff
+                    };
+                    let out = execute(
                         &store,
                         &self.session_id,
                         engine,
@@ -5359,7 +5366,13 @@ where
                     out.handoff
                 } else {
                     let engine = self.tower_engine.as_mut().expect("checked");
-                    engine.execute_handoff(
+                    let execute = if api_delegation {
+                        TowerEngine::execute_api_delegation_handoff
+                    } else {
+                        TowerEngine::execute_handoff
+                    };
+                    execute(
+                        engine,
                         &self.features,
                         &self.window_messages,
                         HandoffReason::UrgeThreshold,

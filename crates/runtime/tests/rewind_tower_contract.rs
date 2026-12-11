@@ -3139,6 +3139,174 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
     }
 }
 
+fn context_retention_fixture(
+    sid: &str,
+    backend: Arc<RecordingBackend>,
+    delegation: bool,
+) -> (TempDir, Arc<Store>, SessionActorConfig, SessionActorHandle) {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new(sid);
+    let wid = WorkspaceId::new("retention-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid, root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    if delegation {
+        cfg = cfg.with_in_turn_rollovers(12, None, json!({"mode":"classic_tools","tools":[]}));
+    }
+    let handle = SessionActorHandle::spawn(cfg.clone(), backend, Arc::new(ScriptedToolRunner::new(vec![
+        ToolExecResult::ok_readonly("TOOL_EVIDENCE"),
+    ]))).unwrap();
+    (tmp, store, cfg, handle)
+}
+
+async fn skeletal_switch(handle: &SessionActorHandle) -> harness_runtime::SkeletalHandoffResult {
+    handle.compact(ActorCompactRequest {
+        mode: CompactMode::SkeletalHandoff,
+        target_checkpoint_id: None,
+        explicit_squash_requested: false,
+    }).await.unwrap().handoff_result.unwrap()
+}
+
+#[tokio::test]
+async fn handoff_keeps_real_user_input_alongside_later_job_notification() {
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "甲".repeat(10_500) },
+            ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+        ] },
+    ]));
+    let (_tmp, store, cfg, handle) = context_retention_fixture("notice-retention", backend.clone(), false);
+    let instruction = format!("{} NEVER_DEPLOY", "查看现有数据即可。".repeat(16));
+    handle.submit_turn(TurnRequest::new(&instruction)).await.unwrap();
+    let mut notice = TurnRequest::new("<task-notification>JOB_DONE</task-notification>");
+    notice.job_notification_meta = Some(json!({"kind":"job.subagent"}));
+    handle.submit_turn(notice).await.unwrap();
+    let switched = skeletal_switch(&handle).await;
+    assert!(switched.tower.tier3_text.contains(&instruction));
+    assert!(switched.tower.tier3_text.contains("NOTICE] <task-notification>JOB_DONE"));
+    assert!(!switched.tower.tier3_text.contains("USER] <task-notification>JOB_DONE"));
+    handle.shutdown().await.unwrap();
+
+    let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("notice-retention")).unwrap();
+    assert_eq!(rebuilt.tower_state.sealed_layer3_text.as_deref(), Some(switched.tower.rendered_text.as_str()));
+    let handle = SessionActorHandle::spawn(cfg.with_reconstructed_context(rebuilt).with_initial_run_seq(3),
+        backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
+    let wire = backend.requests().pop().unwrap();
+    assert!(wire.system_layers.iter().any(|s| s.contains(&instruction) && s.contains("NOTICE] <task-notification>JOB_DONE")));
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn message_pin_projects_once_before_budget_and_cannot_displace_latest_input() {
+    for pin_size in [7_550, 20_000] {
+        let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+        let (_tmp, store, _, handle) = context_retention_fixture("pin-retention", backend.clone(), false);
+        let original = format!("PIN_MARKER {} PIN_ORIGINAL_TAIL", "甲".repeat(pin_size));
+        handle.submit_turn(TurnRequest::new(&original)).await.unwrap();
+        let first = handle.context_snapshot().await.unwrap().window_messages[0].clone();
+        assert!(handle.toggle_pin(PinTargetKind::Message, first.id.as_str(), true).await.unwrap().changed);
+        let latest = format!("{} READ_ONLY", "继续复核。".repeat(40));
+        handle.submit_turn(TurnRequest::new(&latest)).await.unwrap();
+
+        let switched = skeletal_switch(&handle).await;
+        assert_eq!(switched.tower.rendered_text.matches("PIN_MARKER").count(), 1);
+        assert!(switched.tower.tier3_text.contains(&latest));
+        assert!(switched.tower.total_tokens <= 15_000, "{}", switched.tower.total_tokens);
+        assert_eq!(switched.tower.tier1_text.contains("PIN_ORIGINAL_TAIL"), pin_size == 7_550);
+        if pin_size > 15_000 {
+            assert!(switched.tower.tier1_text.contains(&format!("[原文见 #{}]", first.seq)));
+        }
+
+        handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
+        let wire = backend.requests().pop().unwrap();
+        let system = wire.system_layers.join("\n");
+        assert!(system.contains(&latest));
+        assert_eq!(system.matches("PIN_MARKER").count(), 1);
+        handle.shutdown().await.unwrap();
+        let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("pin-retention")).unwrap();
+        assert!(rebuilt.tower_state.pinned_items.iter().any(|pin| pin.id == first.id.0 && pin.content == original));
+        assert_eq!(rebuilt.tower_state.recent_skeletal_history.iter().find(|m| m.id == first.id).unwrap().blocks, first.blocks);
+        store.shutdown().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn api_delegation_rollover_sends_live_task_brief_once_with_recent_evidence() {
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "<note kind=\"progress\" task=\"check\" status=\"active\">NEXT_STEP_MARKER</note>".into() },
+            ModelEvent::ToolCall { call_id: CallId::new("inspect"), name: "read".into(), input: json!({"path":"fixture.txt"}) },
+            ModelEvent::ContextSnapshot { input_tokens: 175_000 },
+            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+        ] },
+    ]));
+    let (_tmp, store, cfg, handle) = context_retention_fixture("brief-retention", backend.clone(), true);
+    let brief = format!("TASK_BRIEF_MARKER {}", "甲".repeat(1_050));
+    handle.submit_turn(TurnRequest::new(&brief)).await.unwrap();
+
+    let requests = backend.requests();
+    assert_eq!(requests.len(), 2);
+    let wire = &requests[1];
+    assert_eq!(wire.system_layers.iter().map(|s| s.matches("TASK_BRIEF_MARKER").count()).sum::<usize>(), 0);
+    assert!(wire.system_layers[2].split("[L3.3").next().unwrap().contains("NEXT_STEP_MARKER"));
+    assert_eq!(wire.messages.iter().filter(|m| m.is_pinned && m.is_real_user_input() && m.blocks.iter().any(|b| {
+        matches!(b, Block::Text { text } if text == &brief)
+    })).count(), 1);
+    assert!(wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
+        matches!(b, Block::ToolResult { call_id, content, .. } if call_id.as_str() == "inspect" && content == "TOOL_EVIDENCE")
+    }));
+    assert!(wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
+        matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == "inspect")
+    }));
+    handle.shutdown().await.unwrap();
+    let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("brief-retention")).unwrap();
+    assert!(rebuilt.window_messages.iter().any(|m| {
+        m.is_pinned && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == &brief))
+    }));
+    assert!(rebuilt.tower_state.pinned_items.iter().any(|p| p.kind == "message" && p.content == brief));
+    let handle = SessionActorHandle::spawn(
+        cfg.with_reconstructed_context(rebuilt).with_initial_run_seq(2),
+        backend.clone(),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    ).unwrap();
+    handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
+    let wire = serde_json::to_string(&backend.requests().pop().unwrap()).unwrap();
+    assert_eq!(wire.matches("TASK_BRIEF_MARKER").count(), 1);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn native_handoff_preview_does_not_hide_task_brief_from_the_tower() {
+    use harness_runtime::{FakeBackend, FakeStepScript};
+    use tokio::sync::Notify;
+
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    backend.push_scripts([FakeStepScript::text("done").with_barriers(started.clone(), release.clone())]);
+    let (_tmp, store, cfg, initial) = context_retention_fixture(
+        "native-brief-retention", Arc::new(RecordingBackend::new(RequestCapabilities::claude_subscription(), vec![])), true,
+    );
+    initial.shutdown().await.unwrap();
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let entered = started.notified();
+    let answer = handle.submit_turn_channel(TurnRequest::new("SDK_TASK_BRIEF")).await.unwrap();
+    entered.await;
+    let proposal = handle.bridge_handoff("native-brief-retention-run-1".into(), None, None).await.unwrap();
+    assert_eq!(proposal["tower"].as_str().unwrap().matches("SDK_TASK_BRIEF").count(), 1);
+    release.notify_one();
+    assert_eq!(answer.await.unwrap().unwrap().status, RunStatus::Succeeded);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
 #[tokio::test]
 async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handoff_pin() {
     let tmp = TempDir::new().unwrap();

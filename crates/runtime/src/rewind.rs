@@ -2514,7 +2514,21 @@ pub fn execute_store_skeletal_handoff(
     reason: HandoffReason,
     file_change_cut: u64,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None)
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, false)
+}
+
+pub(crate) fn execute_store_api_delegation_handoff(
+    store: &Store,
+    session_id: &SessionId,
+    tower_engine: &mut TowerEngine,
+    features: &HarnessFeatures,
+    window_messages: &[Message],
+    reason: HandoffReason,
+    file_change_cut: u64,
+) -> Result<StoreHandoffOutcome, RuntimeError> {
+    execute_store_handoff_inner(
+        store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, true,
+    )
 }
 
 /// Numeric-only telemetry for the initial user payload submitted to the new SDK window.
@@ -2559,7 +2573,7 @@ pub fn execute_store_bridge_handoff(
     migration: NativeHandoffCommit,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     let reason = if migration.forced { HandoffReason::ForceThreshold } else { HandoffReason::UrgeThreshold };
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration))
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration), false)
 }
 
 fn execute_store_handoff_inner(
@@ -2571,11 +2585,16 @@ fn execute_store_handoff_inner(
     reason: HandoffReason,
     file_change_cut: u64,
     migration: Option<NativeHandoffCommit>,
+    api_delegation: bool,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     // 写时复制：在副本上执行抽骨计算，仅当 Store 事务提交成功后才替换在线状态。
     let prev_epoch_id = tower_engine.state().epoch_id.clone();
     let mut working_engine = tower_engine.clone();
-    let handoff = working_engine.execute_handoff(features, window_messages, reason);
+    let handoff = if api_delegation {
+        working_engine.execute_api_delegation_handoff(features, window_messages, reason)
+    } else {
+        working_engine.execute_handoff(features, window_messages, reason)
+    };
     let now_ms = now_unix_ms();
 
     let state = working_engine.state().clone();
