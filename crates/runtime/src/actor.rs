@@ -32,6 +32,7 @@ use harness_tools::ToolsError;
 use harness_types::events::{
     PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus,
 };
+use harness_types::backend::StableDeveloperPrefix;
 use harness_types::features::tool_surface_for_features;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
@@ -159,7 +160,7 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Whether the actor or the native backend owns the tool loop for this route.
     fn input_boundary(&self, _session: &SessionId, _provider: &ProviderId, _run: &RunId) -> InputBoundary { InputBoundary::Api }
 
-    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, _input_control: Arc<crate::TurnInputControl>) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, _input_control: Arc<crate::TurnInputControl>, _stable_prefix: Option<StableDeveloperPrefix>) -> BoxFuture<Result<ModelStream, ProviderError>> {
         if let Some(dispatch) = dispatch {
             if let Err(error) = dispatch.begin() { return Box::pin(async { Err(error) }); }
         }
@@ -3075,11 +3076,12 @@ where
         }
 
         let mcp_tools = self.tools.mcp_tools_schema();
-        let native_chatgpt = self.backend.tier_cache_provider_kind(&active.provider_id) == "chatgpt"
+        let route_kind = self.backend.tier_cache_provider_kind(&active.provider_id);
+        let native_chatgpt = route_kind == "chatgpt"
             && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api;
         let deploy_schema = native_chatgpt.then(|| self.tools.hot_deploy_tool_schema()).flatten();
         let measure_native_finalization = deploy_schema.is_some();
-        let (system_layers, mut req_messages, tools_schema) =
+        let (system_layers, mut req_messages, tools_schema, stable_prefix) =
             if let Some(engine) = self.tower_engine.as_mut() {
                 if engine.state().legacy_prompt_prefix.is_none() {
                     if let (Some(store),Some(hash))=(&self.store,&engine.state().last_canonical_blake3) {
@@ -3108,6 +3110,11 @@ where
                     engine.state_mut().last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
                     engine.state_mut().last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
                 }
+                // Only freshly assembled standing layers are classified. A retained
+                // handoff can carry a flattened legacy prompt of unknown provenance.
+                let stable_prefix = (engine.state().legacy_prompt_prefix.is_none()
+                    && route_kind == "responses" && self.in_turn_rollover_limit.is_none())
+                    .then(|| StableDeveloperPrefix::capture(&assembled.system_layers)).flatten();
                 let mut layers = assembled.system_layers.clone();
                 if !turn.request.system_layers.is_empty() {
                     layers.extend(turn.request.system_layers.clone());
@@ -3116,7 +3123,7 @@ where
                 let schema = assembled.tools_schema.clone();
                 turn.last_assembled = Some(assembled.clone());
                 self.last_assembled = Some(assembled);
-                (layers, msgs, schema)
+                (layers, msgs, schema, stable_prefix)
             } else {
                 let mut schema = tool_surface_for_features(&self.features);
                 harness_context::sandwich::append_sorted_extra_tools(
@@ -3128,6 +3135,7 @@ where
                     turn.request.system_layers.clone(),
                     turn.messages.clone(),
                     schema,
+                    None,
                 )
             };
 
@@ -3207,7 +3215,7 @@ where
         turn.cache_observations = Some(receiver);
         let handle = tokio::spawn(execute_backend_step(
             backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink,
-            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(), measure_native_finalization, cache_rebuild,
+            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(), measure_native_finalization, cache_rebuild, stable_prefix,
         ));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
@@ -5759,6 +5767,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     fence: FenceSlot,
     measure_native_finalization: bool,
     cache_rebuild: bool,
+    stable_prefix: Option<StableDeveloperPrefix>,
 ) -> Result<StepModelOutput, ProviderError> {
     let meter = hot::StepMeter {
         meter: harness_store::metering::RequestMeter::new(store.clone(), &req, epoch),
@@ -5778,7 +5787,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     let stream = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        res = backend.run_step_with_dispatch(req, cancel.clone(), dispatch.clone(), input_control) => res?,
+        res = backend.run_step_with_dispatch(req, cancel.clone(), dispatch.clone(), input_control, stable_prefix) => res?,
     };
     if let Some(dispatch) = dispatch { dispatch.confirm()?; }
 

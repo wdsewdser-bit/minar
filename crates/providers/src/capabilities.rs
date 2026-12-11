@@ -19,6 +19,13 @@ use crate::prefetch_cost::TokenPrices;
 /// 默认原生 API 缓存有效期（秒）/ Default native API cache TTL in seconds (Anthropic 5m = 300s).
 pub const DEFAULT_NATIVE_CACHE_TTL_SECS: u64 = 300;
 
+/// Exact model IDs documented to cache the initial developer block, while
+/// rendering top-level instructions at the tail. This is not a routing allowlist.
+/// https://developers.openai.com/api/docs/guides/prompt-caching
+pub(crate) fn supports_openai_responses_developer_prefix(model_id: &str) -> bool {
+    matches!(model_id, "gpt-6.3-astra" | "gpt-6.2-astra" | "gpt-6.2-sol")
+}
+
 /// DeepSeek 每日免费池显式模型白名单 / Explicit allowlist of DeepSeek free-daily pool model IDs.
 pub const DEEPSEEK_FREE_POOL_MODELS: &[&str] = &["ds4.1f", "ds4.1-flash"];
 

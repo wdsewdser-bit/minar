@@ -1,6 +1,7 @@
 //! Provider and per-session implementations of the runtime backend.
 
 use super::*;
+use harness_types::backend::StableDeveloperPrefix;
 
 fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     let classic = request.tools_schema["mode"] == "classic_tools";
@@ -410,7 +411,7 @@ impl RuntimeBackend for SessionBackend {
     }
 
     fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        self.run_step_with_dispatch(request, cancel, None, Default::default())
+        self.run_step_with_dispatch(request, cancel, None, Default::default(), None)
     }
 
     fn run_step_with_dispatch(
@@ -419,9 +420,10 @@ impl RuntimeBackend for SessionBackend {
         cancel: CancellationToken,
         dispatch: Option<Arc<harness_runtime::StepDispatch>>,
         input_control: Arc<harness_runtime::TurnInputControl>,
+        stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         *self.provider.lock().expect("provider") = request.provider_id.as_str().to_owned();
-        let Some(child) = &self.api_child else { return self.registry.run_step_after_initial_check(request, cancel, None, dispatch, input_control); };
+        let Some(child) = &self.api_child else { return self.registry.run_step_after_initial_check(request, cancel, None, dispatch, input_control, stable_prefix); };
         let child = Arc::clone(child);
         let registry = Arc::clone(&self.registry);
         let id = self.session_id.clone();
@@ -435,7 +437,7 @@ impl RuntimeBackend for SessionBackend {
             registry.child_cache_start(request.clone());
             None
         };
-        let stream = registry.run_step_after_initial_check(request, cancel, Some(Arc::clone(&child)), None, input_control);
+        let stream = registry.run_step_after_initial_check(request, cancel, Some(Arc::clone(&child)), None, input_control, None);
         Box::pin(async move {
             let stream = stream.await?;
             if let Some((request, started)) = resident_baseline {
@@ -480,7 +482,7 @@ impl RuntimeBackend for ProviderRegistry {
         request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        self.run_step_with_origin(request, cancel, None, None, Default::default())
+        self.run_step_with_origin(request, cancel, None, None, Default::default(), None)
     }
 }
 
@@ -492,9 +494,10 @@ impl ProviderRegistry {
         child: Option<Arc<subagent::api::Execution>>,
         dispatch: Option<Arc<harness_runtime::StepDispatch>>,
         input_control: Arc<harness_runtime::TurnInputControl>,
+        stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let Some(mut checked) = self.initial_provider_check(request.provider_id.as_str()) else {
-            return self.run_step_with_origin(request, cancel, child, dispatch, input_control);
+            return self.run_step_with_origin(request, cancel, child, dispatch, input_control, stable_prefix);
         };
         let registry = Arc::clone(self);
         Box::pin(async move {
@@ -505,7 +508,7 @@ impl ProviderRegistry {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 _ = checked.changed() => {}
             }
-            registry.run_step_with_origin(request, cancel, child, dispatch, input_control).await
+            registry.run_step_with_origin(request, cancel, child, dispatch, input_control, stable_prefix).await
         })
     }
 
@@ -536,6 +539,7 @@ impl ProviderRegistry {
         child: Option<Arc<subagent::api::Execution>>,
         dispatch: Option<Arc<harness_runtime::StepDispatch>>,
         input_control: Arc<harness_runtime::TurnInputControl>,
+        stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let api_child = child.is_some();
         if self.provider_deleted(request.provider_id.as_str()) {
@@ -1514,7 +1518,10 @@ impl ProviderRegistry {
                 },
             );
             request.model_id = expanded_model;
-            let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
+            let mut wire = match (entry.kind.as_str(), stable_prefix) {
+                ("responses", Some(prefix)) => provider.prepare_with_stable_developer_prefix(request, &cap_table, &prefix)?,
+                _ => provider.prepare_with_capability_table(request, &cap_table)?,
+            };
             if matches!(keeper_policy.ttl_secs, 300 | 3600) {
                 crate::cache_keepalive::set_wire_ttl(&mut wire.payload, keeper_policy.ttl_secs);
             }
