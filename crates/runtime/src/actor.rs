@@ -4243,11 +4243,10 @@ where
             turn.rejections.push(rej.clone());
         }
 
-        let mut hot_cache_preserved = squash_decision.keep_hot_cache();
         let squash_triggered = squash_decision.should_squash();
-        if squash_triggered {
-            self.tier_router.notify_all_context_compacted();
-        }
+        // Eligibility is not a rewrite: keep the cache baseline and any pending
+        // validation until a squash actually changes the active window.
+        let mut hot_cache_preserved = true;
         self.completed_turns += 1;
 
         let mut squash_outcome: Option<SquashOutcome> = None;
@@ -4573,7 +4572,6 @@ where
                     self.exploration_basis_checkpoint = None;
                     self.cumulative_tx_exploration_tokens = 0;
                     self.cumulative_tx_thinking_tokens = 0;
-                    hot_cache_preserved = true;
                     squash_outcome = Some(SquashOutcome::NoActiveTransaction);
                 } else if let Some(tx_cp) = tx_cp {
                     let through_seq = self
@@ -4649,6 +4647,8 @@ where
                             rewound_messages, ..
                         } => {
                             self.window_messages = rewound_messages.clone();
+                            self.tier_router.notify_all_context_compacted();
+                            hot_cache_preserved = false;
                             self.tx_start_checkpoint = None;
                             self.exploration_basis_checkpoint = None;
                             self.cumulative_tx_exploration_tokens = 0;
