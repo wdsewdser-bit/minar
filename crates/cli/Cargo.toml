@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 tempfile = "3"
+harness-context = { path = "../context" }
 harness-process = { path = "../process" }
 harness-tools = { path = "../tools" }
 ratatui = { workspace = true }

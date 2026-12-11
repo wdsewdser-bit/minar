@@ -1,5 +1,6 @@
 //! Harness CLI 入口（W11 装配 + W16a 局域网入口）/ Harness CLI entrypoint (W11 wiring + W16a LAN ingress).
 
+mod backup_verify;
 mod hot;
 mod hot_bridge;
 mod hot_ipc;
@@ -26,6 +27,7 @@ async fn main() -> CliResult {
     let mut args = std::env::args().skip(1);
     let command = args.next();
     match command.as_deref() {
+        Some("backup") => std::process::exit(backup_verify::entry(&args.collect::<Vec<_>>())),
         Some("keeper") => keeper_entry(args.collect()).await,
         Some("deploy") => {
             let args: Vec<_> = args.collect();

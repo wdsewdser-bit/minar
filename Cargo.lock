@@ -627,6 +627,7 @@ dependencies = [
  "crossterm",
  "futures-core",
  "futures-util",
+ "harness-context",
  "harness-process",
  "harness-providers",
  "harness-runtime",
