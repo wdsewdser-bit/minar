@@ -168,7 +168,7 @@ impl Server {
     }
     fn with_dispatcher(store: Store, allowlist: Allowlist, dispatcher: Dispatcher) -> Result<Self> {
         let auth = Auth::new(store.clone());
-        // Cap the six parallel routes below the pool size; other traffic shares the pool.
+        // Cap parallel reads below the pool size; other traffic shares the pool.
         let rpc_read_slots = Arc::new(tokio::sync::Semaphore::new(Self::rpc_read_slot_count(&store)));
         Ok(Self {
             hot_ingress:None,

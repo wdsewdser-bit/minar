@@ -8,7 +8,7 @@ import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
-import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
+import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, providerAvailability, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
 import { hasActiveModal } from "./modalStack.ts";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
@@ -302,19 +302,39 @@ export function App() {
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,SessionChoiceOverride>>({});
-  const providerReady=(id:string)=>providers().some(p=>p.provider_id===id && p.available);
-  const tierReady=(tier:Tier)=>{const t=state().tiers.find(t=>t.tier===tier);return !!t && (providerReady(t.primary.provider_id)||!!t.fallback&&providerReady(t.fallback.provider_id));};
+  const [catalogState, setCatalogState] = createSignal<"pending" | "loaded" | "unknown">("pending");
+  const providerStatus = (id: string) => providers().find(p => p.provider_id === id);
+  const providerReady = (id: string) => providerAvailability(providerStatus(id)) === "ready";
+  const providerUnavailable = (id: string) => {
+    const provider = providerStatus(id);
+    return provider ? providerAvailability(provider) === "unavailable" : catalogState() === "loaded";
+  };
+  const tierReady = (tier: Tier) => {
+    const t = state().tiers.find(t => t.tier === tier);
+    return !!t && (providerReady(t.primary.provider_id) ||
+      providerUnavailable(t.primary.provider_id) && !!t.fallback && providerReady(t.fallback.provider_id));
+  };
   const catalogTargets: Parameters<typeof refreshProviderCatalog>[1] = {
     onProviders: setProviders,
     onTiers: (tiers, availableModels) => dispatch({ type: "tiers.updated", tiers, availableModels }),
+    onCatalogSettled: loaded => setCatalogState(previous => loaded ? "loaded" : previous === "pending" ? "unknown" : previous),
   };
   const refreshProviders = () => refreshProviderCatalog(client, catalogTargets);
   // A hot-switched server answers before its provider check finishes; reload until every entry is checked.
   // Bounded, so a server that never checks (an older backend under a newer page) is not polled forever.
-  const providersUnchecked = () => providers().some((p) => p.checked_at_ms === null);
+  const providersUnchecked = createMemo(() => providers().some(p => providerAvailability(p) === "checking"));
+  const [checkWaitExpired, setCheckWaitExpired] = createSignal(false);
+  createEffect(() => {
+    setCheckWaitExpired(false);
+    if (!ready() || !providersUnchecked()) return;
+    // Older servers can stay unchecked, or a recheck reply can be lost. Once the
+    // local wait budget is spent, let the server validate an explicit send.
+    const timer = setTimeout(() => setCheckWaitExpired(true), 30_000);
+    onCleanup(() => clearTimeout(timer));
+  });
   let providerRechecks = 0;
   createEffect(() => {
-    if (!ready() || !providersUnchecked()) { providerRechecks = 0; return; }
+    if (!ready() || !providers().some(p => providerAvailability(p) === "checking")) { providerRechecks = 0; return; }
     if (providerRechecks++ >= 20) return;
     const timer = setTimeout(() => void safeRpc(refreshProviders), 1500);
     onCleanup(() => clearTimeout(timer));
@@ -352,6 +372,7 @@ export function App() {
         buildVersion.cancel();
         setBuildReloadTarget(undefined);
         setTimelineEnabled(false);
+        setCatalogState("pending");
         clearTimeout(directoryTimer);
         directoryTimer = undefined;
       }
@@ -602,12 +623,13 @@ export function App() {
           });
         }
       }) : undefined;
-      await Promise.all([boot, features]);
+      await boot;
+      if (connection !== client.initResult) return;
+      setTimelineEnabled(true);
+      if (!firstBootstrap) return;
+      await features;
       if (connection !== client.initResult) return;
       bootstrapped = true;
-      setTimelineEnabled(true);
-      // 没有会话时停在首页，等用户选好工作目录发第一条消息再建 / With no sessions we stay on the home screen; the first message creates one.
-      if (!firstBootstrap) return;
       await safeRpc(async () => {
         const usageSession = state().activeSessionId;
         const usageRes = await client.call<{
@@ -818,7 +840,9 @@ export function App() {
 
   const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
   const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
-  const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported"): string => {
+  const ROUTE_CHECKING_HINT = "正在检查当前模型，草稿会保留";
+  const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported" | "route"): string => {
+    if (reason === "route") return ROUTE_CHECKING_HINT;
     if (reason === "sending") return "上一条消息仍在发送中，请等待服务端确认后再发";
     if (reason === "disconnected") {
       return state().connection.status === "connecting"
@@ -833,6 +857,12 @@ export function App() {
   const currentUnconfirmedSend = createMemo(() => {
     const pending = unconfirmedSends().get(draftSession() ?? "");
     return pending?.deviceId === state().connection.device?.id ? pending : undefined;
+  });
+  const routeChecking = createMemo(() => ready() && !activeSession()?.archived && !currentUnconfirmedSend()
+    && (catalogState() === "pending" || (catalogState() === "loaded" && !checkWaitExpired()
+      && providerAvailability(providerStatus(currentTarget().provider_id)) === "checking")));
+  createEffect(() => {
+    if (!routeChecking()) setActionFeedback(prev => prev === ROUTE_CHECKING_HINT ? "" : prev);
   });
   const unconfirmedHint = "送达未确认；连接恢复后可重试确认上一条，当前草稿会保留";
   const reconcileUnconfirmedSends = (events: readonly DurableEvent[]) => {
@@ -867,6 +897,10 @@ export function App() {
     const retry = currentUnconfirmedSend();
     const attachments = attachmentDrafts.items();
     if (!retry) {
+      if (routeChecking()) {
+        setActionFeedback(ROUTE_CHECKING_HINT);
+        return;
+      }
       if (s?.archived) {
         setActionFeedback(ARCHIVED_SEND_HINT);
         return;
@@ -1541,8 +1575,8 @@ export function App() {
     const s=activeSession();const override=sessionChoices()[s?.session_id??""];
     if(isChoiceOverrideActive(override,s?.lastSeq))return override.target;
     if(s?.explicit_model){const slash=s.explicit_model.indexOf("/");return {provider_id:s.explicit_model.slice(0,slash),model_id:s.explicit_model.slice(slash+1),default_thinking:s.thinking??"off"};}
-    const binding=state().tiers.find(t=>t.tier===s?.baseline_tier)??state().tiers[0];
-    if(binding?.fallback && !providerReady(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return {...binding.fallback,default_thinking:s?.thinking??binding.fallback.default_thinking};
+    const binding=state().tiers.find(t=>t.tier===(s?.baseline_tier??defaultBaselineTier()))??state().tiers[0];
+    if(binding?.fallback && providerUnavailable(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return {...binding.fallback,default_thinking:s?.thinking??binding.fallback.default_thinking};
     const target=binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off" as const};
     return {...target,default_thinking:s?.thinking??target.default_thinking};
   };
@@ -1724,7 +1758,7 @@ export function App() {
         : "连接已断开，正在自动重连，重连前无法发送";
     }
     if (pendingPermissions().length > 0) return `等你批准 ${pendingPermissions().length} 项`;
-    if (!running()) return activeSession() ? "空闲" : "";
+    if (!running()) return routeChecking() ? ROUTE_CHECKING_HINT : activeSession() ? "空闲" : "";
     const w = waiting();
     return `运行中${w ? ` ${formatElapsed(w.seconds)}` : ""}${w?.activity ? ` · ${w.activity}` : ""}`;
   };
@@ -2156,7 +2190,9 @@ export function App() {
                       showTurnQuota={state().features.enable_turn_quota !== false && activeSession()?.turnQuotaEnabled !== false}
                       live={liveBlockList()}
                       loading={historyLoading()}
-                      noProvider={ready() && !providersUnchecked() && !state().tiers.some((t) => tierReady(t.tier))}
+                      noProvider={ready() && catalogState() === "loaded" &&
+                        !providers().some(p => ["checking", "unknown"].includes(providerAvailability(p))) &&
+                        !state().tiers.some(t => tierReady(t.tier))}
                       waiting={waiting()}
                       idleNote={idleBackgroundNote(running(), runningSubagents())}
                       unsupported={isUnsupported}
@@ -2197,6 +2233,7 @@ export function App() {
                     disconnected={!ready()}
                     onBlockedSend={(reason) => setActionFeedback(blockedSendMessage(reason))}
                     sendUnsupported={!ready() || isUnsupported("turn.send")}
+                    routeChecking={routeChecking()}
                     running={running()}
                     delivery={delivery()}
                     onDelivery={setDelivery}
