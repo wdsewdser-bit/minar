@@ -9,7 +9,7 @@ use std::{
 use harness_providers::{
     AgyBridge, AgyBridgeConfig, AnthropicConfig, AnthropicProvider, ChatCompletionsConfig,
     ClaudeBridge, ClaudeBridgeConfig,
-    ChatCompletionsDialect, ChatCompletionsProvider, RequestProvider, ResponsesConfig,
+    ChatCompletionsDialect, ChatCompletionsProvider, RequestProvider,
     ResponsesProvider,
 };
 use harness_server::{
@@ -363,9 +363,7 @@ impl AppConfig {
                         Some(Arc::new(AnthropicProvider::new(cfg).with_image_resolver(Arc::new(harness_server::image_resolver::StoreImageResolver(image_store.clone()?)))) as Arc<dyn RequestProvider>)
                     }
                     "responses" => {
-                        let mut cfg = ResponsesConfig::default();
-                        cfg.base_url = p.base_url.clone();
-                        cfg.api_key = Some(api_key.clone());
+                        let cfg = p.responses_config(api_key.clone());
                         Some(Arc::new(ResponsesProvider::new(cfg).with_image_resolver(Arc::new(harness_server::image_resolver::StoreImageResolver(image_store.clone()?)))) as Arc<dyn RequestProvider>)
                     }
                     "chat_completions" => {

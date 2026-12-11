@@ -97,6 +97,15 @@ pub trait RequestProvider: Send + Sync + 'static {
     ) -> Result<WireRequest, ProviderError> {
         self.prepare(request)
     }
+    /// Optional host standing-guidance layout. Non-opted-in adapters must ignore the hint.
+    fn prepare_with_stable_developer_prefix(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+        _prefix: &harness_types::backend::StableDeveloperPrefix,
+    ) -> Result<WireRequest, ProviderError> {
+        self.prepare_with_capability_table(request, table)
+    }
     fn start(
         &self,
         request: WireRequest,

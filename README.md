@@ -89,6 +89,8 @@ cd web
 npm run dev
 ```
 
+仅官方 OpenAI Responses API 可手动开启[稳定开发者前缀实验](./docs/responses-stable-prefix.md)，默认关闭；不影响 ChatGPT OAuth 和兼容中转。
+
 ### Windows 部署
 
 `scripts/deploy.ps1` 按提交准备发行版；`-DryRun` 预览计划，`-StageOnly` 只准备发布。普通冷部署会重启服务；`scripts/deploy-busy.mjs` 在同一只读 SQLite 快照里检查父/子回合、运行中的后台作业和待处理的已接纳输入，等待超时则推迟部署。`-Force` 可绕过冷部署的空闲检查。

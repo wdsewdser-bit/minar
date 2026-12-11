@@ -742,3 +742,78 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
     f.shutdown().await;
 }
 
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stable_developer_prefix_real_actor_keeps_turn_guidance_outside_standing_layers() {
+    use harness_providers::{CapabilityTable, ModelStream as ProviderStream, ResponsesConfig, ResponsesProvider};
+    use harness_types::{backend::StableDeveloperPrefix, WireRequest};
+
+    struct FixtureResponses {
+        codec: ResponsesProvider,
+        started: Mutex<Vec<WireRequest>>,
+    }
+    impl RequestProvider for FixtureResponses {
+        fn capabilities(&self) -> RequestCapabilities {
+            self.codec.capabilities()
+        }
+        fn prepare(&self, request: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
+            self.codec.prepare(request)
+        }
+        fn prepare_with_stable_developer_prefix(
+            &self, request: PreparedRequest, table: &CapabilityTable, prefix: &StableDeveloperPrefix,
+        ) -> std::result::Result<WireRequest, ProviderError> {
+            self.codec.prepare_with_stable_developer_prefix(request, table, prefix)
+        }
+        fn start(
+            &self, wire: WireRequest, _: CancellationToken,
+        ) -> BoxFuture<std::result::Result<ProviderStream, ProviderError>> {
+            self.started.lock().unwrap().push(wire);
+            Box::pin(async {
+                let events = futures_util::stream::iter([
+                    Ok(ModelEvent::TextDelta { text: "offline fixture".into() }),
+                    Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
+                ]);
+                Ok(Box::pin(events) as ProviderStream)
+            })
+        }
+    }
+
+    let f = Fixture::new();
+    let mock = Arc::new(FixtureResponses {
+        codec: ResponsesProvider::new(ResponsesConfig {
+            stable_developer_prefix: true, ..ResponsesConfig::default()
+        }),
+        started: Mutex::new(vec![]),
+    });
+    f.service.registry.register(ProviderEntry {
+        id: "official-test".into(), kind: "responses".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        models: vec!["gpt-6.3-astra".into()], provider: Some(mock.clone()), has_key: true,
+    });
+    let sid = f.service.session_create(&f.admin, command("create-prefix-opt-in", json!({
+        "workspace_id":"isolated", "baseline_tier":"high",
+        "explicit_model":"official-test/gpt-6.3-astra", "thinking":"high"
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    for (user, dynamic) in [("first user", "first turn detail"), ("second user", "second turn detail")] {
+        let mut turn = TurnRequest::new(user);
+        turn.system_layers.push(dynamic.into());
+        let result = handle.submit_turn(turn).await.unwrap();
+        assert_eq!(result.status, RunStatus::Succeeded);
+    }
+
+    let started = mock.started.lock().unwrap();
+    assert_eq!(started.len(), 2);
+    let first = &started[0].payload;
+    let second = &started[1].payload;
+    assert_eq!(first["input"][0]["role"], "developer");
+    assert_eq!(first["input"][0], second["input"][0]);
+    assert!(first["input"][0]["content"][0]["text"].as_str().unwrap().contains("[Layer 1:"));
+    assert_eq!(first["instructions"], "first turn detail");
+    assert_eq!(second["instructions"], "second turn detail");
+    assert_eq!(first["input"][1]["role"], "user");
+    assert_eq!(first["input"][1]["content"][0]["text"], "first user");
+    assert_eq!(second["input"].as_array().unwrap().last().unwrap()["role"], "user");
+    assert_eq!(second["input"].as_array().unwrap().last().unwrap()["content"][0]["text"], "second user");
+    assert!(second.get("prompt_cache_options").is_none());
+}

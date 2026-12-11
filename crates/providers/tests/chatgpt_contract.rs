@@ -967,3 +967,32 @@ mod status_and_generation {
         );
     }
 }
+
+#[cfg(feature = "chatgpt-experimental")]
+#[test]
+fn stable_developer_prefix_hint_does_not_change_oauth_wire() {
+    use harness_types::backend::StableDeveloperPrefix;
+    let h = http();
+    let a = manager(
+        true,
+        memory(Some(token(unix_now() + 3600))),
+        Arc::new(OAuthFake::new(Err(AuthError::Permanent))),
+    );
+    let p = ChatGptProvider::with_transport(
+        ChatGptConfig { enabled: true, responses_url: "https://chatgpt.com/backend-api/codex/responses".into() },
+        a, h.clone(),
+    ).unwrap();
+    let mut req = prepared();
+    req.model_id = "gpt-6.3-astra".into();
+    req.thinking = harness_types::ThinkingLevel::Max;
+    req.system_layers = vec!["Standing rules".into()];
+    let prefix = StableDeveloperPrefix::capture(&req.system_layers).unwrap();
+    req.system_layers.push("Run-specific rules".into());
+    let table = harness_providers::CapabilityTable::default();
+    let legacy = p.prepare_with_capability_table(req.clone(), &table).unwrap();
+    let hinted = p.prepare_with_stable_developer_prefix(req, &table, &prefix).unwrap();
+    assert_eq!(hinted, legacy);
+    assert_eq!(hinted.payload["instructions"], "Standing rules\n\nRun-specific rules");
+    assert_eq!(hinted.payload["input"], serde_json::json!([]));
+    assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+}

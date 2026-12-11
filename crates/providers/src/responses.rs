@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
+use harness_types::backend::StableDeveloperPrefix;
 use harness_types::{
     Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError,
     QuotaBucketId, RequestCapabilities, Role, TokenUsage, WireRequest,
@@ -38,6 +39,7 @@ pub struct ResponsesConfig {
     pub base_url: String,
     pub api_key: Option<String>,
     pub cache_ttl_secs: u64,
+    pub stable_developer_prefix: bool,
     pub strip_historical_thinking: bool,
     pub reasoning_summary: Option<String>,
     pub default_quota_bucket_id: QuotaBucketId,
@@ -52,6 +54,7 @@ impl fmt::Debug for ResponsesConfig {
             .field("base_url", &self.base_url)
             .field("api_key", &redacted_key)
             .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("stable_developer_prefix", &self.stable_developer_prefix)
             .field("strip_historical_thinking", &self.strip_historical_thinking)
             .field("reasoning_summary", &self.reasoning_summary)
             .field("default_quota_bucket_id", &self.default_quota_bucket_id)
@@ -67,12 +70,24 @@ impl Default for ResponsesConfig {
             base_url: "https://api.openai.com".to_owned(),
             api_key: None,
             cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
+            stable_developer_prefix: false,
             strip_historical_thinking: true,
             reasoning_summary: Some("auto".to_owned()),
             default_quota_bucket_id: QuotaBucketId::new("openai:api"),
             retry_policy: RetryPolicy::default(),
             http_timeouts: HttpTimeoutConfig::default(),
         }
+    }
+}
+
+pub(crate) fn is_official_responses_endpoint(base_url: &str) -> bool {
+    reqwest::Url::parse(&resolve_v1_endpoint(base_url, "responses"))
+        .is_ok_and(|url| url.as_str() == "https://api.openai.com/v1/responses")
+}
+
+impl ResponsesConfig {
+    fn stable_prefix_enabled(&self) -> bool {
+        self.stable_developer_prefix && is_official_responses_endpoint(&self.base_url)
     }
 }
 
@@ -87,7 +102,12 @@ pub struct ResponsesProvider {
 
 impl ResponsesProvider {
     pub fn new(config: ResponsesConfig) -> Self {
-        let transport = Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts));
+        let transport = Arc::new(if config.stable_prefix_enabled() {
+            // An opted-in first-party payload must not leave this endpoint via a redirect.
+            ReqwestTransport::without_redirects(config.http_timeouts)
+        } else {
+            ReqwestTransport::with_timeouts(config.http_timeouts)
+        });
         Self::with_transport(config, transport)
     }
 
@@ -125,6 +145,33 @@ impl ResponsesProvider {
             self.image_resolver.as_deref(),
         )
     }
+
+    fn prepare_with_layout(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+        stable_prefix: Option<&StableDeveloperPrefix>,
+    ) -> Result<WireRequest, ProviderError> {
+        let payload = build_responses_payload_inner(
+            &request, &self.config, table, self.image_resolver.as_deref(), stable_prefix,
+        )?;
+        let request_key = build_request_key(&request);
+        let wire_hash = compute_wire_hash(&payload)?;
+        let bucket = resolve_quota_bucket(
+            &request.provider_id,
+            &request.model_id,
+            Some(&request.quota_bucket_id),
+            Some(&self.config.default_quota_bucket_id),
+        );
+        self.buckets.insert(&request_key, &wire_hash, bucket);
+        Ok(WireRequest {
+            request_key,
+            provider_id: request.provider_id,
+            model_id: request.model_id,
+            wire_hash,
+            payload,
+        })
+    }
 }
 
 impl RequestProvider for ResponsesProvider {
@@ -147,25 +194,16 @@ impl RequestProvider for ResponsesProvider {
         request: PreparedRequest,
         table: &CapabilityTable,
     ) -> Result<WireRequest, ProviderError> {
-        let payload = build_responses_payload_with_options(
-            &request, &self.config, table, self.image_resolver.as_deref(),
-        )?;
-        let request_key = build_request_key(&request);
-        let wire_hash = compute_wire_hash(&payload)?;
-        let bucket = resolve_quota_bucket(
-            &request.provider_id,
-            &request.model_id,
-            Some(&request.quota_bucket_id),
-            Some(&self.config.default_quota_bucket_id),
-        );
-        self.buckets.insert(&request_key, &wire_hash, bucket);
-        Ok(WireRequest {
-            request_key,
-            provider_id: request.provider_id,
-            model_id: request.model_id,
-            wire_hash,
-            payload,
-        })
+        self.prepare_with_layout(request, table, None)
+    }
+
+    fn prepare_with_stable_developer_prefix(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+        prefix: &StableDeveloperPrefix,
+    ) -> Result<WireRequest, ProviderError> {
+        self.prepare_with_layout(request, table, Some(prefix))
     }
 
     fn start(
@@ -237,18 +275,29 @@ pub fn build_responses_payload_with_options(
     table: &CapabilityTable,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Value, ProviderError> {
+    build_responses_payload_inner(req, config, table, image_resolver, None)
+}
+
+fn build_responses_payload_inner(
+    req: &PreparedRequest,
+    config: &ResponsesConfig,
+    table: &CapabilityTable,
+    image_resolver: Option<&dyn ImageResolver>,
+    stable_prefix: Option<&StableDeveloperPrefix>,
+) -> Result<Value, ProviderError> {
     let mut payload = Map::new();
     payload.insert("model".to_owned(), json!(req.model_id));
     payload.insert("max_output_tokens".to_owned(), json!(req.max_output_tokens));
     payload.insert("stream".to_owned(), json!(true));
 
-    let mut instructions: Vec<&str> = req
-        .system_layers
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .collect();
-    // 系统折叠消息必须进入原生请求前缀 / System squash messages belong in the native prefix.
+    let (standing, remaining) = stable_prefix
+        .filter(|_| config.stable_prefix_enabled()
+            && req.provider_id.as_str() != "chatgpt"
+            && crate::capabilities::supports_openai_responses_developer_prefix(&req.model_id))
+        .and_then(|prefix| prefix.split_verified(&req.system_layers))
+        .unwrap_or((&[], &req.system_layers));
+    let mut instructions: Vec<&str> = nonempty_layers(remaining).collect();
+    // Retain existing top-level placement for system squash and other system message text.
     instructions.extend(req.messages.iter().filter(|m|m.role == Role::System).flat_map(|m|m.blocks.iter().filter_map(|b|match b {Block::SystemSquash{summary,..} => Some(summary.as_str()), Block::Text{text} => Some(text.as_str()), _ => None})));
     if !instructions.is_empty() {
         payload.insert("instructions".to_owned(), json!(instructions.join("\n\n")));
@@ -316,14 +365,29 @@ pub fn build_responses_payload_with_options(
         payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
-    let input = convert_responses_messages(
+    let mut input = convert_responses_messages(
         &req.messages,
         config.strip_historical_thinking,
         image_resolver,
     )?;
+    if !standing.is_empty() {
+        let text = nonempty_layers(standing).collect::<Vec<_>>().join("\n\n");
+        // On these models OpenAI renders top-level developer guidance after
+        // input. Keeping the suffix there avoids moving turn-specific guidance
+        // or changing the role/order of user, assistant and tool items.
+        input.insert(0, json!({
+            "type": "message",
+            "role": "developer",
+            "content": [{ "type": "input_text", "text": text }],
+        }));
+    }
     payload.insert("input".to_owned(), Value::Array(input));
 
     Ok(Value::Object(payload))
+}
+
+fn nonempty_layers(layers: &[String]) -> impl Iterator<Item = &str> {
+    layers.iter().map(String::as_str).filter(|layer| !layer.is_empty())
 }
 
 fn convert_responses_messages(
