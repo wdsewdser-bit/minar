@@ -1652,8 +1652,9 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
     handle.submit_turn(TurnRequest::new("Turn 2 wrote a,b,c")).await.unwrap();
     handle.shutdown().await.unwrap();
 
+    // Match the restore planner's resolved spelling, including on Windows.
     let hook = Arc::new(FailSecondHook {
-        target_fail: ws_root.join("b.txt"),
+        target_fail: harness_tools::files::resolve_workspace_path(&ws_root, "b.txt").unwrap().abs,
     });
     let outcome = execute_store_revert_with_hook(
         &store,
@@ -1836,8 +1837,8 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
     handle.shutdown().await.unwrap();
 
     let hook = Arc::new(RaceModifyHook {
-        write_race: ws_root.join("modify.txt"),
-        delete_race: ws_root.join("created.txt"),
+        write_race: harness_tools::files::resolve_workspace_path(&ws_root, "modify.txt").unwrap().abs,
+        delete_race: harness_tools::files::resolve_workspace_path(&ws_root, "created.txt").unwrap().abs,
     });
     let outcome = execute_store_revert_with_hook(
         &store,
