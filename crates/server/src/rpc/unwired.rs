@@ -19,7 +19,6 @@ pub(super) const ROUTES: &[Route] = &[
     Route::unsupported(JobGet, Read),
     Route::unsupported(JobCancel, Send),
     Route::unsupported(ArtifactGet, Read),
-    Route::unsupported(HistorySearch, Read),
     Route::unsupported(LedgerGet, Read),
     Route::unsupported(LedgerUpdate, Send),
     Route::unsupported(WorkspaceRestorePlan, Exec),

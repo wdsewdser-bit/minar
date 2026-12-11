@@ -39,6 +39,7 @@ macro_rules! handler {
 mod catalog;
 mod decision;
 mod devices;
+mod history;
 mod keepalive;
 mod mcp;
 mod metering;
@@ -311,7 +312,7 @@ fn log_slow_request(method: &str, id: &str, device: &Device, received_at: Instan
 fn is_parallel_read(method: &str) -> bool {
     matches!(
         method,
-        "session.list" | "session.subagents" | "usage.get" | "session.events"
+        "session.list" | "session.subagents" | "usage.get" | "session.events" | "history.search"
         | "tool.content" | "message.content" | "provider.list" | "tier.list"
     )
 }
