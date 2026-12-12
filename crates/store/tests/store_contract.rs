@@ -859,6 +859,60 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
 }
 
 #[test]
+fn delete_prepared_file_change_collects_unreferenced_before_blob() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, ws, sess) = setup_base(&store);
+
+    let record = |id: &str, path: &str, before: &[u8], phase: &str, at_ms: i64| {
+        store
+            .record_file_change(RecordFileChangeRequest {
+                change_id: ChangeId::new(id),
+                workspace_id: ws.clone(),
+                session_id: sess.clone(),
+                call_id: None,
+                source_checkpoint_id: None,
+                path_display: path.to_owned(),
+                path_key: path.to_owned(),
+                // Before-only rows: a pending replace, or an applied delete.
+                operation: if phase == "prepared" { "replace" } else { "delete" }.to_owned(),
+                before_bytes: Some(before.to_vec()),
+                after_bytes: None,
+                unified_diff: String::new(),
+                phase: phase.to_owned(),
+                event_id: EventId::new(format!("ev-{id}")),
+                at_ms,
+            })
+            .expect("record file change");
+    };
+
+    // Unique before snapshot, large enough to be stored as a blob file.
+    let unique = vec![b'u'; INLINE_BLOB_THRESHOLD * 4];
+    let unique_hash = BlobRef::from_bytes(&unique, "application/octet-stream").blake3;
+    record("fc-gc-unique", "src/u.rs", &unique, "prepared", 200);
+    let unique_path = tmp.path().join("blobs").join(&unique_hash);
+    assert!(store.get_blob_meta(&unique_hash).expect("meta").is_some());
+    assert!(unique_path.exists());
+
+    assert!(store
+        .delete_prepared_file_change(&ChangeId::new("fc-gc-unique"))
+        .expect("delete prepared"));
+    assert!(store.get_blob_meta(&unique_hash).expect("meta").is_none());
+    assert!(!unique_path.exists());
+
+    // A before snapshot still referenced by another change must be kept.
+    let shared = vec![b's'; INLINE_BLOB_THRESHOLD * 4];
+    let shared_hash = BlobRef::from_bytes(&shared, "application/octet-stream").blake3;
+    record("fc-gc-keep", "src/s.rs", &shared, "applied", 201);
+    record("fc-gc-shared", "src/s2.rs", &shared, "prepared", 202);
+    assert!(store
+        .delete_prepared_file_change(&ChangeId::new("fc-gc-shared"))
+        .expect("delete prepared"));
+    assert!(store.get_blob_meta(&shared_hash).expect("meta").is_some());
+    assert!(tmp.path().join("blobs").join(&shared_hash).exists());
+}
+
+#[test]
 fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8() {
     let tmp = TempDir::new().expect("tempdir");
     let mut cfg = StoreConfig::new(tmp.path());
