@@ -299,7 +299,7 @@ fn notification(target: &Target, kind: &str, reset: i64, summary: &str) -> (Stri
     (id, payload.to_string())
 }
 
-fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: i64) -> Result<()> {
+fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: i64, warn_only: bool) -> Result<()> {
     let Window {
         period,
         used,
@@ -308,7 +308,9 @@ fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: 
     let warning = format!(
         "订阅额度提醒：{}已用 {used:.1}%，已安排{}。",
         period.label(),
-        if period == Period::FiveHour {
+        if warn_only {
+            "当前有备用账号，不暂停任务"
+        } else if period == Period::FiveHour {
             "收尾，重置后将自动唤醒"
         } else {
             "写交接文档"
@@ -320,15 +322,26 @@ fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: 
         period.label(),
         period.instructions()
     );
-    let (id, payload) = notification(target, period.notice(), reset, &summary);
+    let (id, payload) = notification(target, if warn_only { "quota.pool_warning" } else { period.notice() }, reset, &summary);
     let target = target.clone();
     dispatcher.commit(|store| Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(()); }
         // A still-high reading must not replace an earlier recovery that has come due.
-        if period == Period::FiveHour && tx.query_row("SELECT EXISTS(SELECT 1 FROM quota_wait
+        if !warn_only && period == Period::FiveHour && tx.query_row("SELECT EXISTS(SELECT 1 FROM quota_wait
             WHERE session_id=?1 AND account=?2 AND reset_at_ms<=?3) OR EXISTS(SELECT 1 FROM job_notification
             WHERE session_id=?1 AND kind='quota.resume' AND delivered_at IS NULL
             AND json_extract(payload,'$.quota_account')=?2)", (&target.sid,&target.account,now), |r| r.get::<_,bool>(0))? {
+            return Ok(());
+        }
+        if warn_only {
+            // A pool warning is not a pause receipt. In particular it must not be
+            // counted as a paused child or suppress a later genuine wrap.
+            let inserted = tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                SELECT ?1,id,last_seq+1,'provider.warning',1,?3,?4 FROM stream WHERE id=?2
+                ON CONFLICT(event_id) DO NOTHING", (format!("evt_{id}"), &target.sid, now,
+                json!({"code":"QUOTA_HIGH","provider_id":target.provider,"message":warning,"window":period.id(),
+                    "used_percent":used,"reset_at_ms":reset}).to_string()))?;
+            if inserted != 0 { tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&target.sid])?; }
             return Ok(());
         }
         // Never use a changed reset timestamp to re-notify before the prior period expires.
@@ -522,6 +535,10 @@ fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<(
     Ok(())
 }
 
+pub(super) fn chatgpt_has_quota_alternate(registry: &ProviderRegistry, provider: &str, account: &str) -> bool {
+    is_chatgpt_route(registry, provider, account) && registry.chatgpt.can_rotate_to_another_account()
+}
+
 fn is_chatgpt_route(registry: &ProviderRegistry, provider: &str, account: &str) -> bool {
     account.starts_with("gpt:") && registry.get_provider(provider)
         .is_some_and(|entry| crate::usage::provider_class(&entry.kind) == "gpt")
@@ -622,16 +639,17 @@ impl RuntimeService {
             return self.quota_deliver_due(now);
         }
         let candidates = self.store.read_with(|c| {
-            let mut q = c.prepare("SELECT s.id,COALESCE(r.backend_id,s.backend_id),COALESCE(r.model_id,s.model_id)
+            let mut q = c.prepare("SELECT s.id,COALESCE(r.backend_id,s.backend_id),COALESCE(r.model_id,s.model_id),
+                COALESCE(r.thinking_level,s.current_thinking)
                 FROM session s LEFT JOIN run r ON r.session_id=s.id AND r.state IN ('starting','running','gated','stopping')
                 WHERE s.parent_session_id IS NULL AND s.state IN ('idle','running') AND (r.id IS NOT NULL OR s.state='running'
                     OR EXISTS(SELECT 1 FROM job j WHERE j.session_id=s.id AND j.state='running')
                     OR EXISTS(SELECT 1 FROM event e WHERE e.stream_id=s.id AND e.at_ms>=?1 AND e.type='input.enqueued'
                     AND COALESCE(json_extract(e.payload_json,'$.role'),'user')='user'))")?;
-            let rows = q.query_map([now.saturating_sub(ACTIVE_MS)], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
+            let rows = q.query_map([now.saturating_sub(ACTIVE_MS)], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
         })?;
-        for (sid, provider, model) in candidates {
+        for (sid, provider, model, thinking) in candidates {
             let Some(account) = current_account(&self.registry, &provider, &model) else {
                 continue;
             };
@@ -645,10 +663,12 @@ impl RuntimeService {
                 model,
             };
             for window in windows {
-                if team::root_is_ultra(&self.store, &target.sid)? {
+                let warn_only = thinking != "persistent"
+                    && chatgpt_has_quota_alternate(&self.registry, &target.provider, &target.account);
+                if !warn_only && team::root_is_ultra(&self.store, &target.sid)? {
                     team::root_notice(self, &target, *window, now)?;
                 } else {
-                    record_notice(&self.dispatcher, &target, *window, now)?;
+                    record_notice(&self.dispatcher, &target, *window, now, warn_only)?;
                 }
             }
         }
@@ -660,11 +680,12 @@ impl RuntimeService {
             let Some(window) = cache.get(&account).and_then(|w| w.iter().find(|w| w.period == Period::FiveHour)) else {
                 continue;
             };
+            if chatgpt_has_quota_alternate(&self.registry, &provider, &account) { continue; }
             // The parent owns the wake. It is asked to stop only when it spends the same account.
             let parent_account = self.session_route(&parent)?.and_then(|(p, m)| current_account(&self.registry, &p, &m));
             let target = Target { sid: parent, account: account.clone(), provider, model };
             if parent_account.as_deref() == Some(account.as_str()) {
-                record_notice(&self.dispatcher, &target, *window, now)?;
+                record_notice(&self.dispatcher, &target, *window, now, false)?;
             } else {
                 let reset = window.reset;
                 self.store.write_with(move |tx, _| {

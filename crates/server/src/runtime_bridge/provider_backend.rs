@@ -563,20 +563,29 @@ impl ProviderRegistry {
                 })
             });
         }
-        let quota_notice = request.messages.iter().rposition(|message| message.role == Role::User)
-            .and_then(|index| request.messages[index].native_items.iter().find(|item| item.kind == "job_notification"
-                && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota.")))
-                .map(|item| (index, &item.payload)));
-        // A switch can happen after the worker admitted the synthetic wrap, including
-        // at the turn's cache rebuild. Drop its entire prompt, not just its metadata.
-        let quota_notice = match quota_notice {
-            Some((index, payload)) if quota_automation::stale_chatgpt_wrap(self, payload) => {
-                request.messages.remove(index);
-                None
+        // A wrap may already be in history when the pool changes accounts.
+        // Replace its stop instruction, without altering durable history or touching real user input.
+        if request.provider_id.as_str() == "chatgpt" {
+            for message in request.messages.iter_mut().filter(|message| message.role == Role::User) {
+                let mut replacement = None;
+                message.native_items.retain(|item| {
+                    if item.kind != "job_notification" || item.payload["kind"] != "quota.wrap" { return true; }
+                    if quota_automation::stale_chatgpt_wrap(self, &item.payload) {
+                        replacement = Some("【Harness】已切换 ChatGPT 订阅账号。旧账号的额度收尾指令已撤销；请从当前进度继续原任务，无需等待旧账号重置。");
+                        false
+                    } else if !persistent && item.payload["quota_account"].as_str().is_some_and(|account|
+                        quota_automation::chatgpt_has_quota_alternate(self, "chatgpt", account)) {
+                        replacement = Some("【Harness】ChatGPT 有可用备用账号。此条额度提醒不要求收尾，请继续原任务。");
+                        false
+                    } else { true }
+                });
+                if let Some(text) = replacement { message.blocks = vec![Block::Text { text: text.to_owned() }]; }
             }
-            Some((_, payload)) => Some(payload),
-            None => None,
-        };
+        }
+        let quota_notice = request.messages.iter().rev().find(|message| message.role == Role::User)
+            .and_then(|message| message.native_items.iter().find(|item| item.kind == "job_notification"
+                && item.payload["kind"].as_str().is_some_and(|kind| kind.starts_with("quota."))))
+            .map(|item| &item.payload);
         if quota_notice.is_some_and(|payload| !quota_automation::route_matches(self, payload)
             || (payload["kind"] != "quota.resume" && payload["provider_id"] != request.provider_id.as_str())) {
             return Box::pin(async { Err(ProviderError::AuthRequired {
