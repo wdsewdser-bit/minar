@@ -43,6 +43,7 @@ pub fn executable() -> Result<PathBuf> {
 }
 
 /// Linux/macOS installs put the browser launcher on PATH rather than under Program Files.
+/// Empty or relative entries resolve against the server's cwd, so they are skipped.
 fn find_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
     const NAMES: [&str; 6] = [
         "microsoft-edge",
@@ -54,6 +55,7 @@ fn find_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
     ];
     NAMES.iter().find_map(|name| {
         std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join(name))
             .find(|p| p.is_file())
     })
@@ -319,6 +321,13 @@ mod tests {
         let path = std::env::join_paths([empty.path(), bin.path()]).unwrap();
         assert_eq!(find_on_path(&path), Some(chromium));
         let path = std::env::join_paths([empty.path()]).unwrap();
+        assert_eq!(find_on_path(&path), None);
+
+        let cwd = std::env::current_dir().unwrap();
+        let local = tempfile::tempdir_in(&cwd).unwrap();
+        std::fs::write(local.path().join("chromium"), "").unwrap();
+        let relative = local.path().strip_prefix(&cwd).unwrap();
+        let path = std::env::join_paths([relative, empty.path()]).unwrap();
         assert_eq!(find_on_path(&path), None);
     }
 }
