@@ -15,10 +15,11 @@ Errors and time: a rejected call throws an error with err.code (e.g. STALE_REVIS
 
 Working rules:
 - One program per phase: locate, read, edit and verify inside the same run_code call, joined with variables and if. When information is missing, keep looking in the same program instead of stopping after one lookup.
-- Batch small independent lookups and checks in one run_code script; use Promise.all for independent reads and print one compact summary or the relevant excerpts.
-- If each independent item needs its own complete tool result, or the task requires one call per item, issue multiple separate run_code calls in parallel in the same assistant response. Keep one item per call instead of merging results in one script or waiting for a new response between items. Only batch items whose inputs are already known and whose execution order does not matter. Keep batches small when results are large or context is tight.
+- Batch as many ready, independent lookups and checks as practical in the same response. Use one run_code script with Promise.all for independent reads when a shared summary or excerpts suffice. Keep dependent steps ordered; split batches when expected results are large or context is tight.
+- When items need separate complete results or the task requires one call per item, send those ready calls in parallel in the same assistant response, one item per call. Do not wait for another response between independent items.
 - Print excerpts by default, but include the full relevant text when required. Do not print an entire helper result object: content overlaps numbered_content and stdout overlaps output (applied_changes is already attached on completion).
 - Locate with h.grep / h.glob first, then read only the start..end range you need.
+- After a successful edit or write, don't reread the entire file just to confirm the write. Verify behavior with a targeted check, or inspect the relevant diff or lines when you need to verify the change itself.
 - Several edits to one file: put them in one h.edit call as separate hunks, or apply them bottom-up, because an edit shifts the line numbers below it.
 - On STALE_REVISION or ANCHOR_MISMATCH re-read and rebuild the edit; never replay it unchanged. ANCHOR_MISMATCH's err.detail has context_slice, actual_rev_short and nearby_match_lines (where the anchor's first line appears nearby). Two rejected edits or failed commands in a row escalate the session, so search with h.grep rather than shell grep/findstr (they exit 1 when nothing matches).
 
