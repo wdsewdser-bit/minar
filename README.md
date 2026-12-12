@@ -170,6 +170,10 @@ harness backup verify --snapshot-db "<快照目录>/data/database.sqlite" --sess
 | `sidecars/agy-gateway/` | 可选 AGY/Gemini 本机网关 |
 | `scripts/` | 部署、冒烟与维护脚本 |
 
+## 评测结果
+
+[查看逐题得分、结果和折算费用](./docs/benchmarks/README.md)。短任务选取 Terminal-Bench 2.0 和 SWE-bench Verified 共 30 题，长任务单列 TinyLedger V6s。表中费用不是账单，未完成项不按失败计。
+
 ## 测试命令
 
 - **Rust 工作区测试**：
