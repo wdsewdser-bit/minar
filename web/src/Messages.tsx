@@ -47,6 +47,7 @@ export interface MessageListProps {
   onSkipPrefetch: (sessionId: string, callId: string) => Promise<unknown>;
   onCancelInput?: (sessionId: string, inputId: string) => Promise<InputWithdrawal>;
   onRestoreWithdrawn?: (msg: TimelineMessage) => void;
+  onRestoreFailed?: (msg: TimelineMessage) => void;
   onFeedback: (text: string) => void;
 }
 
@@ -248,6 +249,7 @@ export function MessageList(props: MessageListProps) {
                     cancelInputId={inputDelivery().get(id)?.cancelInputId}
                     onCancelInput={props.onCancelInput}
                     onRestoreWithdrawn={props.onRestoreWithdrawn}
+                    onRestoreFailed={props.onRestoreFailed}
                     pinned={pinned().has(id)}
                     running={!!props.session?.activeRunId}
                     turnUsage={
@@ -628,6 +630,7 @@ function MessageItem(props: {
   cancelInputId?: string;
   onCancelInput?: MessageListProps["onCancelInput"];
   onRestoreWithdrawn?: MessageListProps["onRestoreWithdrawn"];
+  onRestoreFailed?: MessageListProps["onRestoreFailed"];
   pinned: boolean;
   running: boolean;
   turnUsage?: TurnUsageSummary;
@@ -663,12 +666,13 @@ function MessageItem(props: {
   };
   const revertReason = () =>
     props.unsupported("session.revert") ? "当前服务不支持回退" : props.running ? "回合运行中，请先停止" : "";
-  const pinReason = () => (props.unsupported("pin.toggle") ? "当前服务不支持钉住" : "");
   const actions = (): MenuItem[] => {
     const items: MenuItem[] = [
       { label: "复制", icon: "copy", onSelect: () => void copy() },
-      { label: props.pinned ? "取消钉住" : "钉住", icon: "pin", disabled: !!pinReason(), hint: pinReason() || undefined, onSelect: () => props.onPin(m().message_id, !props.pinned) },
     ];
+    if (!props.unsupported("pin.toggle")) {
+      items.push({ label: props.pinned ? "取消钉住" : "钉住", icon: "pin", onSelect: () => props.onPin(m().message_id, !props.pinned) });
+    }
     if (isUser() && props.turn) {
       items.push({ label: "回退到此轮之前…", icon: "undo", disabled: !!revertReason(), hint: revertReason() || undefined, onSelect: () => props.onRevert(m(), props.turn!) });
     }
@@ -678,7 +682,15 @@ function MessageItem(props: {
   return (
     <article class={`msg msg-${isUser() ? "user" : "assistant"}${failed() ? " is-failed" : ""}${props.footer ? " msg-footer" : ""}`} data-message-id={m().message_id}>
       <Show when={failed()}>
-        <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>发送失败：{zhOnly(explainError(m().failureReason ?? ""))}<details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></div></div>
+        <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>
+          {m().status === "uncertain" ? "执行结果未确认，请先核对记录，勿重复发送。" : "本轮失败："}
+          {zhOnly(explainError(m().failureReason ?? ""))}
+          <Show when={m().failureReason}><details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></Show>
+          <Show when={props.onRestoreFailed && !props.running && m().status === "failed" && isUser()
+            && !m().contentDeferred && !m().attachments?.length && m().text.trim()}>
+            <button type="button" class="btn-link" onClick={() => props.onRestoreFailed?.(m())}>恢复到草稿后重试（不自动发送）</button>
+          </Show>
+        </div></div>
       </Show>
       <Show when={m().status === "partial"}>
         <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>已收到回复，但后续步骤失败：{zhOnly(explainError(m().failureReason ?? ""))}<details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></div></div>

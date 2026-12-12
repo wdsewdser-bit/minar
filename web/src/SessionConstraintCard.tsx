@@ -1,9 +1,10 @@
 import { createSignal, onCleanup, Show } from "solid-js";
 import { explainError } from "./providerCore.ts";
-import { constraintBytes, CONSTRAINT_MAX_BYTES, readConstraintView, validConstraint, type ConstraintView } from "./sessionConstraintCore.ts";
+import { constraintRoute, constraintBytes, CONSTRAINT_MAX_BYTES, readConstraintView, validConstraint, type ConstraintView } from "./sessionConstraintCore.ts";
 import { Dialog } from "./ui.tsx";
 
 export function SessionConstraintCard(props: {
+  routeKind?: string;
   canManage: boolean;
   canEdit: boolean;
   load: () => Promise<unknown>;
@@ -46,11 +47,16 @@ export function SessionConstraintCard(props: {
     generation++;
     setOpen(false);
   };
+  const route = () => constraintRoute(props.routeKind);
+  const supported = () => route() === "supported";
+  const routeNote = () => route() === "unknown"
+    ? "当前通道尚未确认，暂不能启用或替换约束。"
+    : "当前所选通道不接收任务约束。已保存的约束仍可查看或停用，切到兼容通道后才会生效。";
   const editReady = () => props.canManage && props.canEdit && !!view() && !loading() && !saving();
   const save = async (text: string | null) => {
     const before = view();
     if (!before || !editReady()
-      || (text !== null && (!validConstraint(text) || text === before.constraint?.text))
+      || (text !== null && (!supported() || !validConstraint(text) || text === before.constraint?.text))
       || (text === null && (!before.constraint || !revoke()))) return;
     const ticket = generation;
     setSaving(true);
@@ -74,7 +80,7 @@ export function SessionConstraintCard(props: {
       setOpen(true);
       setFeedback("");
       void load();
-    }}>任务约束</button>
+    }} title={supported() ? "仅对兼容的原生 API 主模型生效" : routeNote()}>任务约束{supported() ? "" : route() === "unknown" ? " · 待确认" : " · 不适用"}</button>
     <Show when={open()}>
       <Dialog title="会话任务约束" onClose={close} busy={saving()} footer={<>
         <button type="button" class="btn-secondary" onClick={close} disabled={saving()}>关闭</button>
@@ -83,11 +89,12 @@ export function SessionConstraintCard(props: {
             if (revoke()) void save(null); else setRevoke(true);
           }}>{revoke() ? "确认停用" : "停用约束"}</button>
         </Show>
-        <Show when={view() && props.canManage && !revoke()}>
+        <Show when={view() && supported() && props.canManage && !revoke()}>
           <button type="button" class="btn-primary" disabled={!editReady() || !validConstraint(draft()) || draft() === view()?.constraint?.text}
             onClick={() => void save(draft())}>{view()?.constraint ? "确认替换" : "确认启用"}</button>
         </Show>
       </>}>
+        <Show when={!supported()}><p class="warn-text" role="status">{routeNote()}</p></Show>
         <p class="muted">从下一次兼容请求起，只向本会话的原生 API 主模型发送，不送给订阅通道、Claude/AGY 桥接、子代理或后台保活。它不是工具权限设置。</p>
         <Show when={loading()}><p class="muted" role="status">正在读取任务约束…</p></Show>
         <Show when={view()} keyed>{(current) => <>
@@ -98,14 +105,14 @@ export function SessionConstraintCard(props: {
           }</Show>
           <Show when={!props.canManage}><p class="muted">当前设备只能查看；启用、替换和停用需要管理和发送权限。</p></Show>
           <Show when={props.canManage && !props.canEdit}><p class="muted">仅可在会话空闲、未归档且已连接时修改。</p></Show>
-          <Show when={props.canManage || current.constraint}>
+          <Show when={props.canManage && supported() || current.constraint}>
             <label class="field">
               <span>约束原文</span>
-              <textarea class="code-input session-constraint-text" rows={4} value={props.canManage ? draft() : current.constraint?.text ?? ""}
-                readonly={!editReady()} onInput={e => { setDraft(e.currentTarget.value); setRevoke(false); }} />
+              <textarea class="code-input session-constraint-text" rows={4} value={props.canManage && supported() ? draft() : current.constraint?.text ?? ""}
+                readonly={!supported() || !editReady()} onInput={e => { setDraft(e.currentTarget.value); setRevoke(false); }} />
             </label>
           </Show>
-          <Show when={props.canManage}>
+          <Show when={props.canManage && supported()}>
             <p class="muted">{constraintBytes(draft())} / {CONSTRAINT_MAX_BYTES} 字节</p>
           </Show>
           <Show when={revoke()}><p>停用只停止今后附带这条约束，不删除已有会话记录。</p></Show>

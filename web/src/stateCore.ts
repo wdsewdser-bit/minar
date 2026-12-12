@@ -536,8 +536,8 @@ export type StateAction =
       device: { id: string; scopes: DeviceScope[] };
       advertisedMethods: string[];
     }
-  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string }
-  | { type: "event.received"; event: DurableEvent }
+  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string; keepHome?: boolean }
+  | { type: "event.received"; event: DurableEvent; keepHome?: boolean }
   | { type: "session.history_prepended"; sessionId: string; before: string; events: DurableEvent[]; earlier?: string }
   | { type: "tool.content.loaded"; sessionId: string; seq: string; fields: Record<string, unknown> }
   | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string; field?: "text" | "reasoning" }
@@ -546,7 +546,7 @@ export type StateAction =
   | { type: "watermark.update"; cursor: Cursor }
   | { type: "session.select"; sessionId: string; title?: string }
   | { type: "session.history_loaded"; sessionId: string; events: DurableEvent[] }
-  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[]; openedArchive?: string | null }
+  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[]; openedArchive?: string | null; keepHome?: boolean }
   | { type: "session.deleted"; sessionId: string }
   | { type: "capability.unsupported"; method: string; message?: string }
   | {
@@ -1171,7 +1171,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ? state.activeSessionId
           : null;
       const activeSessionId =
-        keepExisting ?? sortedActive[0]?.session_id ?? sortedAll[0]?.session_id ?? null;
+        action.keepHome && !state.activeSessionId ? null : keepExisting ?? sortedActive[0]?.session_id ?? sortedAll[0]?.session_id ?? null;
 
       return {
         ...state,
@@ -1281,7 +1281,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ...nextState.sessions,
           [sid]: updatedSession,
         },
-        activeSessionId: nextState.activeSessionId ?? sid,
+        activeSessionId: nextState.activeSessionId ?? (action.keepHome ? null : sid),
         cursor: nextCursor,
       };
     }
@@ -1447,7 +1447,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ? state.activeSessionId
           : null;
       const activeSessionId =
-        keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
+        action.keepHome && !state.activeSessionId ? null : keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
       const nextWorkspaces =
         Array.isArray(action.workspaces) && action.workspaces.length > 0
           ? action.workspaces

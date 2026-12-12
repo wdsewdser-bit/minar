@@ -172,6 +172,7 @@ export interface SettingsProps {
   onDirtyChange?: (dirty: boolean) => void;
   onMcpDirtyChange?: (dirty: boolean) => void;
   devices: DevicesProps & { canManage: boolean; deviceId?: string; scopes: string[] };
+  localDrafts?: { enabled: boolean; set: (enabled: boolean) => void };
   logout?: JSX.Element;
 }
 
@@ -730,6 +731,15 @@ export function Settings(props: SettingsProps) {
               </div>
               <h3 class="group-h">消息与通知</h3>
               <div class="settings-group">
+                <Show when={props.localDrafts}>{local =>
+                  <div class="row">
+                    <div class="row-l">
+                      <div>本机保存文字草稿</div>
+                      <div class="row-d">仅在此浏览器明文保存最近 12 个会话的草稿，7 天内可恢复。每条最多 32,000 字符；不存附件、首页或发送待确认的内容。关闭或注销时清除。共用电脑不建议开启。</div>
+                    </div>
+                    <Toggle label="本机保存文字草稿" checked={local().enabled} onChange={enabled => local().set(enabled)} />
+                  </div>
+                }</Show>
                 <div class="row">
                   <div class="row-l"><div>消息时间</div><div class="row-d">在每条消息旁显示发送时间，按本机时区</div></div>
                   <Toggle label="消息时间" checked={showTimePref()} onChange={setShowTimePref} />

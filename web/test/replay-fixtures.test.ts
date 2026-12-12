@@ -246,3 +246,20 @@ test("job.bridge: render a typed, collapsed result, without changing delivery or
     }
   }
 });
+
+test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {
+  const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const base = get("job-notification").session;
+  for (const variant of ["failed", "uncertain", "partial", "attachment", "busy", "deferred"]) {
+    const message = {...base.messages[0],status:variant === "uncertain" || variant === "partial" ? variant : "failed",failureReason:"error",
+      contentDeferred:variant === "deferred", attachments:variant === "attachment" ? [{name:"file",id:"a",session_id:"s",blob:{bytes:10,media_type:"text/plain",blake3:"x"}}] : []};
+    let restored=0;
+    const html=renderToString(() => MessageList({
+      session:{...base,messages:[message],activeRunId:variant === "busy"?"run":null,events:[]},live:[],waiting:null,noProvider:false,
+      unsupported:()=>true,onRestoreFailed:()=>restored++,
+    }));
+    assert.equal(html.includes("恢复到草稿后重试"),variant === "failed", variant);
+    assert.doesNotMatch(html,/钉住/);
+    assert.equal(restored,0);
+  }
+});

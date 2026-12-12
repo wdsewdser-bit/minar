@@ -28,3 +28,12 @@ test("only a valid server revision and explicit capability enable constraint edi
   assert.equal(view({ ...card, applies_to: "claude_sdk" }), undefined);
   assert.equal(view({ ...card, source: { ...card.source, device_id: null } }), undefined);
 });
+
+import { constraintRoute } from "../src/sessionConstraintCore.ts";
+test("the selected route, not a provider name, controls whether constraint changes can apply", () => {
+  for (const kind of ["anthropic", "responses", "chat_completions", "deepseek", "gemini_native"])
+    assert.equal(constraintRoute(kind), "supported");
+  for (const kind of ["chatgpt", "claude-bridge", "agy", "unfamiliar"])
+    assert.equal(constraintRoute(kind), "unsupported");
+  assert.equal(constraintRoute(undefined), "unknown");
+});

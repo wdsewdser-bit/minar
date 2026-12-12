@@ -29,3 +29,10 @@ export async function readApprovalInbox(client: Pick<HarnessRpcClient, "call">):
   }
   return result;
 }
+
+// A truncated snapshot reports a lower bound; never present it as a global total.
+export function approvalBadge(snapshot: ApprovalInboxSnapshot): string {
+  const total = snapshot.items.reduce((count, item) => count + item.pending_count, 0);
+  if (!total) return "";
+  return total > 99 ? "99+" : String(total) + (snapshot.truncated ? "+" : "");
+}
