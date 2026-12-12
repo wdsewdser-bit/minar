@@ -5,6 +5,7 @@ use harness_runtime::{
 };
 use harness_types::*;
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
@@ -106,6 +107,7 @@ struct Mock {
     limit: u32,
     persisted: Arc<Mutex<Option<(PreparedRequest, String)>>>,
     status: Mutex<serde_json::Value>,
+    probe_errors: Arc<Mutex<VecDeque<ProviderError>>>,
 }
 impl Mock {
     fn new(limit: u32) -> Self {
@@ -118,6 +120,7 @@ impl Mock {
             limit,
             persisted: Default::default(),
             status: Default::default(),
+            probe_errors: Default::default(),
         }
     }
 }
@@ -159,11 +162,15 @@ impl RuntimeBackend for Mock {
         let g = self.gate.clone();
         let started = self.started.clone();
         let hold = self.hold.clone();
+        let probe_errors = self.probe_errors.clone();
         Box::pin(async move {
             n.fetch_add(1, Ordering::SeqCst);
             started.notify_one();
             if hold.load(Ordering::SeqCst) {
                 g.notified().await;
+            }
+            if let Some(error) = probe_errors.lock().unwrap().pop_front() {
+                return Err(error);
             }
             Ok(Probe {
                 hit: Some(true),
@@ -225,6 +232,75 @@ async fn cache_keepalive_saved_actor_ticks_after_restart_but_not_after_expiry() 
     clock.advance_ms(10_000);
     actor.snapshot().await.unwrap();
     assert_eq!(third.probes.load(Ordering::SeqCst), 0);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let b = Arc::new(Mock::new(4));
+    *b.probe_errors.lock().unwrap() = VecDeque::from([
+        ProviderError::RateLimited { message: "HTTP 429".into(), retry_after_ms: None },
+        ProviderError::Transport { message: "connection closed".into(), retryable: true },
+    ]);
+    b.fake.push_scripts([FakeStepScript::text_with_cache_read("warm", 8000)]);
+    let actor = spawn_with_clock(b.clone(), clock.clone());
+    actor.submit_turn(TurnRequest::new("real")).await.unwrap();
+    tokio::task::yield_now().await;
+    clock.advance_ms(245_000);
+    b.started.notified().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(b.status.lock().unwrap()["next_at_ms"], 375_000);
+    assert_eq!(b.status.lock().unwrap()["expires_at_ms"], 400_000);
+
+    for _ in 0..5 {
+        clock.advance_ms(5_000);
+        tokio::task::yield_now().await;
+        actor.snapshot().await.unwrap();
+        assert_eq!(b.probes.load(Ordering::SeqCst), 1, "no repeated dials at 5s");
+    }
+    clock.advance_ms(5_000);
+    b.started.notified().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(b.probes.load(Ordering::SeqCst), 2);
+    // A subsequent real transport error retains the former 5-second behavior.
+    clock.advance_ms(4_000);
+    tokio::task::yield_now().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(b.probes.load(Ordering::SeqCst), 2);
+    clock.advance_ms(1_000);
+    b.started.notified().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(b.probes.load(Ordering::SeqCst), 3);
+    assert_eq!(b.status.lock().unwrap()["count"], 3);
+    assert_eq!(b.status.lock().unwrap()["failures"], 0);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cache_keepalive_cooldown_does_not_block_foreground_turn() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let b = Arc::new(Mock::new(3));
+    b.probe_errors.lock().unwrap().push_back(ProviderError::RateLimited {
+        message: "HTTP 429".into(),
+        retry_after_ms: Some(600_000),
+    });
+    b.fake.push_scripts([
+        FakeStepScript::text_with_cache_read("initial", 8000),
+        FakeStepScript::text_with_cache_read("resumed", 8000),
+    ]);
+    let actor = spawn_with_clock(b.clone(), clock.clone());
+    actor.submit_turn(TurnRequest::new("real")).await.unwrap();
+    tokio::task::yield_now().await;
+    clock.advance_ms(245_000);
+    b.started.notified().await;
+    actor.snapshot().await.unwrap();
+    assert!(b.status.lock().unwrap()["next_at_ms"].is_null());
+    // Foreground resumption is ordinary work, not an idle keeper probe.
+    actor.submit_turn(TurnRequest::new("quota resumed")).await.unwrap();
+    assert_eq!(b.probes.load(Ordering::SeqCst), 1);
+    assert_eq!(b.status.lock().unwrap()["expires_at_ms"], 645_000);
+    assert_eq!(b.status.lock().unwrap()["failures"], 0);
     actor.shutdown().await.unwrap();
 }
 
