@@ -22,6 +22,25 @@ pub struct ChatGptProvider {
     responses: ResponsesConfig,
 }
 impl ChatGptProvider {
+    fn responses_config() -> ResponsesConfig {
+        ResponsesConfig {
+            default_quota_bucket_id: super::native::QUOTA_BUCKET.into(),
+            cache_ttl_secs: 0,
+            strip_historical_thinking: false,
+            ..ResponsesConfig::default()
+        }
+    }
+
+    pub(super) fn subscription_capabilities() -> RequestCapabilities {
+        let mut c = Self::responses_config().capabilities();
+        // Images reuse the A1 Responses resolver; subscription cache-write accounting stays unknown.
+        c.supports_vision = true;
+        c.reports_cache_write = false;
+        c.can_strip_thinking_in_window = false;
+        c.rewind_available = false;
+        c.thinking_text_available = harness_types::ThinkingTextAvailability::BestEffort;
+        c
+    }
     pub fn with_image_resolver(mut self, resolver: Arc<dyn crate::ImageResolver>) -> Self {
         self.codec = self.codec.with_image_resolver(resolver);
         self
@@ -47,12 +66,7 @@ impl ChatGptProvider {
                 return Err(AuthError::InvalidConfig);
             }
         }
-        let responses = ResponsesConfig {
-            default_quota_bucket_id: super::native::QUOTA_BUCKET.into(),
-            cache_ttl_secs: 0,
-            strip_historical_thinking: false,
-            ..ResponsesConfig::default()
-        };
+        let responses = Self::responses_config();
         let codec = ResponsesProvider::with_transport(responses.clone(), Arc::clone(&transport));
         Ok(Self {
             config,
@@ -65,15 +79,9 @@ impl ChatGptProvider {
 }
 impl RequestProvider for ChatGptProvider {
     fn capabilities(&self) -> RequestCapabilities {
-        let mut c = self.codec.capabilities();
-        // Images reuse the A1 Responses resolver; subscription cache-write accounting stays unknown.
-        c.supports_vision = true;
-        c.reports_cache_write = false;
-        c.can_strip_thinking_in_window = false;
-        c.rewind_available = false;
-        c.thinking_text_available = harness_types::ThinkingTextAvailability::BestEffort;
-        c
+        Self::subscription_capabilities()
     }
+
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
         self.prepare_with_capability_table(request, &crate::CapabilityTable::default())
     }

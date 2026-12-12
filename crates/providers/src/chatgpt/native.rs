@@ -140,13 +140,16 @@ impl OAuthTransport for NativeOAuth {
     }
 }
 pub fn client() -> reqwest::Client {
-    reqwest::Client::builder()
+    // Pool metadata requests independently of long-running response streams.
+    // Authorization remains per-request; the pool has no cookies or default credentials.
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .user_agent(concat!("harness/", env!("CARGO_PKG_VERSION")))
         .build()
-        .expect("TLS client")
+        .expect("TLS client")).clone()
 }
 pub fn browser_config(port: u16) -> OAuthConfig {
     OAuthConfig {

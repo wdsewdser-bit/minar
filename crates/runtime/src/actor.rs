@@ -4943,6 +4943,19 @@ where
             }
             self.last_cache_activity_ms = Some(self.clock.now_ms());
         }
+        // A rejected Persistent step has no valid provider continuation. Seal
+        // the local user input and completed exchanges, not a partially streamed
+        // reply. Notification turns already have an atomic checkpoint above.
+        if status == RunStatus::Failed && turn.quota_recovery_scheduled && !notification_turn
+            && effective_target.thinking == ThinkingLevel::Persistent
+            && self.in_turn_rollover_limit.is_none() && self.tower_engine.is_some()
+        {
+            if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None) {
+                turn.warnings.push(EphemeralNotification::ServerWarning {
+                    code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
+                });
+            }
+        }
         if status == RunStatus::Cancelled && !turn.closed_for_steer && !notification_turn && self.in_turn_rollover_limit.is_none() {
             if let Err(error) = self.keep_cancelled_input(&mut turn) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {

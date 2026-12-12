@@ -86,6 +86,16 @@ pub(crate) fn is_official_responses_endpoint(base_url: &str) -> bool {
 }
 
 impl ResponsesConfig {
+    pub(crate) fn capabilities(&self) -> RequestCapabilities {
+        let mut caps = RequestCapabilities::native_api(self.cache_ttl_secs);
+        caps.can_strip_thinking_in_window = self.strip_historical_thinking;
+        caps.can_strip_thinking_mid_tool_loop = self.strip_historical_thinking;
+        caps.supports_explicit_cache_breakpoints = false;
+        caps.reports_cache_write = false;
+        caps.lossless_thinking_switch = false;
+        caps
+    }
+
     fn stable_prefix_enabled(&self) -> bool {
         self.stable_developer_prefix && is_official_responses_endpoint(&self.base_url)
     }
@@ -176,13 +186,7 @@ impl ResponsesProvider {
 
 impl RequestProvider for ResponsesProvider {
     fn capabilities(&self) -> RequestCapabilities {
-        let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
-        caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
-        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking;
-        caps.supports_explicit_cache_breakpoints = false;
-        caps.reports_cache_write = false;
-        caps.lossless_thinking_switch = false;
-        caps
+        self.config.capabilities()
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {

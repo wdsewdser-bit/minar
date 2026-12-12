@@ -494,6 +494,7 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     let expires = (quota && !is_resume).then(|| notification["reset_at_ms"].as_i64()).flatten();
     let admission_route = route.clone();
     let auto_check = auto_handoff.clone();
+    let handoff = (is_resume && notification["persistent_handoff"].is_object()).then(|| notification.clone());
     let accepted = dispatcher.commit(move |s| s.write_with(move |tx, _| {
         if !harness_store::job_notifications::job_wake_allowed(tx, &sid, &ids, borrow_route(&admission_route), is_resume, now)? {
             return Ok(false);
@@ -508,6 +509,9 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
         if expires.is_some_and(|reset| now >= reset) {
             for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; }
             return Ok(false);
+        }
+        if let Some(payload) = &handoff {
+            if !quota_automation::persistent::admit(tx, &sid, payload)? { return Ok(false); }
         }
         // A restart after the card was written reuses the same input and message IDs.
         let inserted = tx.execute(
@@ -532,11 +536,24 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     }).map_err(Error::from))?;
     if !accepted { return Ok(None); }
     let mut request = TurnRequest::new(prompt).with_input_id(input_id).with_content(blocks);
+    if is_resume && notification["persistent_handoff"].is_object() {
+        request.override_selector = Some(ModelSelector {
+            tier: None,
+            explicit_model: Some(format!("chatgpt/{}", harness_providers::chatgpt::persistent::MODEL)),
+            thinking: Some(ThinkingLevel::Persistent),
+            duration: OverrideDuration::Turn,
+        });
+    }
     if quota && !is_resume {
         if let (Some(provider),Some(model)) = (notification["provider_id"].as_str(),notification["model_id"].as_str()) {
+            let native = provider == "chatgpt" && model == harness_providers::chatgpt::persistent::MODEL
+                && store.read_with(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM session
+                    WHERE id=?1 AND backend_id=?2 AND model_id=?3 AND current_thinking='persistent')",
+                    (&row.session_id, provider, model), |r| r.get::<_, bool>(0))?))?;
             request.override_selector = Some(ModelSelector {
-                tier:None, explicit_model:Some(format!("{provider}/{model}")), thinking:None,
-                duration:OverrideDuration::Turn,
+                tier: None, explicit_model: Some(format!("{provider}/{model}")),
+                thinking: native.then_some(ThinkingLevel::Persistent),
+                duration: OverrideDuration::Turn,
             });
         }
     }

@@ -30,6 +30,24 @@ impl ProviderRegistry {
         });
     }
 
+    /// Auto-rotation can happen inside the transport, independently of the
+    /// account menu. A watch signal coalesces consecutive switches.
+    pub(crate) fn watch_chatgpt_rotations(self: &Arc<Self>) {
+        let mut changes = self.chatgpt.subscribe_rotations();
+        let registry = Arc::downgrade(self);
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let Some(active) = registry.upgrade() else { break; };
+                if let Some(mut state) = active.catalog.state_of("chatgpt") {
+                    state["thinking_capabilities"] = json!({});
+                    state["models_stale"] = json!(true);
+                    active.catalog.set_chatgpt_state(state);
+                }
+                active.check_chatgpt().await;
+            }
+        });
+    }
+
     pub async fn check_chatgpt(&self) -> Value {
         let status = self.chatgpt.status().await;
         let logged_in = status.as_ref().is_ok_and(|s| s["logged_in"] == true);
@@ -38,12 +56,19 @@ impl ProviderRegistry {
         } else {
             Err(harness_providers::chatgpt::AuthError::LoginRequired)
         };
-        if logged_in {
-            self.chatgpt.request_usage();
+        use harness_providers::chatgpt::AuthError;
+        if matches!(discovery, Err(AuthError::DiscoverySuperseded)) {
+            return self.catalog.state_of("chatgpt").unwrap_or_else(|| json!({
+                "provider_id": "chatgpt", "conversation_status": "checking", "available": false
+            }));
         }
         let models = self.chatgpt.models();
-        let available = logged_in && discovery.is_ok();
-        let reason = if available {
+        let stale = logged_in && !models.is_empty()
+            && matches!(discovery, Err(AuthError::Temporary | AuthError::KeyringUnavailable));
+        let available = logged_in && (discovery.is_ok() || stale);
+        let reason = if stale {
+            "ChatGPT 模型目录暂时无法刷新，沿用当前账号上次确认的能力".into()
+        } else if available {
             "ChatGPT 已登录，模型已从订阅端点获取".into()
         } else {
             discovery
@@ -52,8 +77,10 @@ impl ProviderRegistry {
                 .or_else(|| status.as_ref().err().map(|e| e.to_string()))
                 .unwrap_or_else(|| "ChatGPT login required".into())
         };
-        self.register_chatgpt_route(logged_in, models.clone());
-        let state = json!({"provider_id":"chatgpt","kind":"chatgpt","base_url":native::BASE_URL,"api_key_env":"","key_set":logged_in,"models":models,"available":available,"reason":reason,"models_source":"chatgpt:/codex/models","checked_at_ms":self.clock.now_ms(),"subscription":true,"thinking_capabilities":self.chatgpt.thinking_capabilities()});
+        if !stale {
+            self.register_chatgpt_route(logged_in, self.runtime_model_ids("chatgpt", "chatgpt", &[], &models));
+        }
+        let state = json!({"provider_id":"chatgpt","kind":"chatgpt","base_url":native::BASE_URL,"api_key_env":"","key_set":logged_in,"models":models,"available":available,"reason":reason,"models_source":"chatgpt:/codex/models","models_stale":stale,"checked_at_ms":self.clock.now_ms(),"subscription":true,"thinking_capabilities":self.chatgpt.thinking_capabilities()});
         self.catalog.set_chatgpt_state(state.clone());
         state
     }

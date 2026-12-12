@@ -515,6 +515,13 @@ impl ProviderRegistry {
                 biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 _ = checked.changed() => {}
+                // Only restored, ordinary subscription routes can use local
+                // readiness. Persistent requires an explicit live policy.
+                true = registry.chatgpt.local_account_ready(),
+                    if request.provider_id.as_str() == "chatgpt"
+                        && request.thinking != ThinkingLevel::Persistent
+                        && registry.get_provider("chatgpt")
+                            .is_some_and(|entry| entry.models.contains(&request.model_id)) => {}
             }
             registry.run_step_with_origin(request, cancel, child, dispatch, input_control, stable_prefix).await
         })
