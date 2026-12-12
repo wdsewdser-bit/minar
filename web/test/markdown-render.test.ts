@@ -1,5 +1,5 @@
 import test,{after} from "node:test";import assert from "node:assert/strict";import {createServer} from "vite";import solid from "vite-plugin-solid";import {renderToString} from "solid-js/web";
-const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true},appType:"custom"});after(()=>vite.close());const {Markdown}=await vite.ssrLoadModule("/src/Markdown.tsx");const {stripNotes}=await vite.ssrLoadModule("/src/turnCore.ts");
+const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true},optimizeDeps:{noDiscovery:true},appType:"custom"});after(()=>vite.close());const {Markdown}=await vite.ssrLoadModule("/src/Markdown.tsx");const {stripNotes}=await vite.ssrLoadModule("/src/turnCore.ts");
 test("real Markdown rendering supports bold, lists, code blocks and safe links",()=>{const html=renderToString(()=>Markdown({text:"**bold**\n\n- one\n- two\n\n1. first\n2. second\n\n\x60\x60\x60js\nconst x = 1;\n\x60\x60\x60\n\n[site](https://example.com)"}));for(const pattern of [/<strong[^>]*>bold<\/strong>/,/<ul/,/<ol/,/<li/,/<pre[^>]*><code/,/href="https:\/\/example.com"/,/noopener noreferrer/])assert.match(html,pattern);});
 test("raw HTML, script tags, event attributes, javascript/data URLs are inert",()=>{const html=renderToString(()=>Markdown({text:'<script>window.INJECTED=true</script>\n<img src=x onerror=alert(1)>\n\n[x](javascript:alert) [x](data:text/html,bad) [ok](/relative)'}));assert(!html.includes('<script>'));assert(!html.includes('<img'));assert.match(html,/&lt;script/);assert(!/href="(?:javascript|data):/i.test(html));assert.match(html,/href="\/relative"/);});
 test("headings, GFM tables, rules and quotes render; code pipes stay in one cell",()=>{const html=renderToString(()=>Markdown({text:"## Title\ntext\n|a|b|\n|---|--:|\n|\x60x|y\x60|2|\n\n---\n> quoted"}));for(const pattern of [/md-h2[^>]*>(<!--[^>]*-->)*Title/,/<table/,/<th[^>]*>(<!--[^>]*-->)*a/,/x\|y/,/text-align:right/,/<hr/,/<blockquote/])assert.match(html,pattern);assert.equal((html.match(/<td/g)||[]).length,2);assert(!html.includes("##"));});
@@ -52,4 +52,57 @@ test("indented list items nest instead of flattening or splitting the list",asyn
  assert.deepEqual(parseBlocks("- a\n  - b\n    - c\n  - d\n- e")[0].depths,[0,1,2,1,0]);
  const first=reuseBlocks([],list);assert.equal(reuseBlocks(first,parseBlocks(src))[0],first[0]);
  const split=parseBlocks("1. a\n- x\n2. b");assert.deepEqual(split.map((b:{kind:string})=>b.kind),["ol","ul","ol"]);
+});
+test("loose numbered lists stay one list and interrupted lists keep their start number",async()=>{
+ const {parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");const F="\x60\x60\x60";
+ const loose=parseBlocks("1. first\n\n2. second\n\n3. third");
+ assert.equal(loose.length,1);assert.equal(loose[0].kind,"ol");assert.deepEqual(loose[0].items,["first","second","third"]);
+ assert.equal((renderToString(()=>Markdown({text:"1. first\n\n2. second\n\n3. third"})).match(/<ol/g)||[]).length,1);
+ const src="1. step\n"+F+"sh\nls\n"+F+"\n2. next";const split=parseBlocks(src);
+ assert.deepEqual(split.map((b:{kind:string})=>b.kind),["ol","code","ol"]);assert.equal(split[2].start,2);
+ assert.match(renderToString(()=>Markdown({text:src})),/<ol[^>]*start="2"/);
+ assert.equal(parseBlocks("3. foo")[0].start,3);
+ assert.match(renderToString(()=>Markdown({text:"3. a\n   - x"})),/<ol[^>]*start="3"/);
+ assert.equal(parseBlocks("1. a\n2. b")[0].start,undefined);
+ assert.deepEqual(parseBlocks("1. a\n\n- x").map((b:{kind:string})=>b.kind),["ol","ul"]);
+ assert.deepEqual(parseBlocks("1. a\n\n   - x\n\n2. b")[0].depths,[0,1,0]);
+ assert.deepEqual(parseBlocks("1. a\n\ntext").map((b:{kind:string})=>b.kind),["ol","paragraph"]);
+});
+test("a line opening with inline triple-backtick code is not a fence",async()=>{
+ const {parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");const F="\x60\x60\x60";
+ const src=F+"bash"+F+"\nrest of message";const parsed=parseBlocks(src);
+ assert(!parsed.some((b:{kind:string})=>b.kind==="code"));
+ const html=renderToString(()=>Markdown({text:src}));assert(!html.includes("<pre"));assert.match(html,/rest of message/);
+ assert.equal(parseBlocks("run\n"+F+"npm install"+F+" then\nmore").length,1);
+ const span=renderToString(()=>Markdown({text:F+"npm install"+F+" then run it, or \x60ls\x60"}));
+ assert.match(span,/<code[^>]*>(<!--[^>]*-->)*npm install(<!--[^>]*-->)*<\/code>/);assert(!span.includes("\x60"));assert.match(span,/<code[^>]*>(<!--[^>]*-->)*ls(<!--[^>]*-->)*<\/code>/);
+ const fenced=parseBlocks(F+"js\nx\n"+F);assert.equal(fenced.length,1);assert.equal(fenced[0].kind,"code");assert.equal(fenced[0].lang,"js");
+});
+test("link URLs keep balanced parentheses",()=>{
+ const html=renderToString(()=>Markdown({text:"[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) end"}));
+ assert.match(html,/href="https:\/\/en.wikipedia.org\/wiki\/Rust_\(programming_language\)"/);assert.doesNotMatch(html,/<\/a>(<!--[^>]*-->)*\)/);
+ assert.match(renderToString(()=>Markdown({text:"[x](https://a.b/c) (aside)"})),/href="https:\/\/a.b\/c"/);
+ assert.doesNotMatch(renderToString(()=>Markdown({text:"[x](javascript:alert(1))"})),/href=/);
+});
+test("a list cannot absorb a thematic break or the header of a table",async()=>{
+ const {parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");
+ const kinds=(text:string)=>parseBlocks(text).map((b:{kind:string})=>b.kind);
+ for(const marker of ["-","*"]){
+  for(const gap of ["\n","\n\n"]){
+   assert.deepEqual(kinds("- first"+gap+[marker,marker,marker].join(" ")+"\n\n- last"),["ul","hr","ul"]);
+  }
+ }
+ assert.deepEqual(kinds("- first\n\n- header | B\n---|---\na|b"),["ul","table"]);
+ assert.deepEqual(kinds("1. first\n\n2. header | B\n---|---\na|b"),["ol","table"]);
+});
+test("inline code only matches whole runs of the same width on one line",()=>{
+ const render=(text:string)=>renderToString(()=>Markdown({text})).replace(/<!--.*?-->/g,"");
+ const tick="\x60";
+ assert.doesNotMatch(render("a "+tick.repeat(3)+"x"+tick.repeat(2)+" b"),/<code/);
+ assert.doesNotMatch(render("a "+tick.repeat(2)+"x"+tick.repeat(3)+" b"),/<code/);
+ assert.doesNotMatch(render("a "+tick+"x\nb"+tick+" c"),/<code/);
+ assert.match(render("a "+tick.repeat(2)+"x"+tick+"y"+tick.repeat(2)+" b"),/<code[^>]*>x\x60y<\/code>/);
+ const run=tick.repeat(20_000),tail="prefix "+run+"x".repeat(20_000);
+ assert.ok(render(tail).includes(tail));
+ assert.match(render(tail+run+" **done**"),/<code[^>]*>x{20000}<\/code> <strong[^>]*>done<\/strong>/);
 });
