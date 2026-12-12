@@ -33,6 +33,11 @@ jobs:
           (( ${#tests[@]} > 0 ))
           node --test "${tests[@]}"
           # Keep the real browser away from concurrent Vite cache rebuilds.
+          # The runner also ships Edge. Use Chrome explicitly rather than
+          # whichever browser the developer-workstation discovery finds first.
+          export HARNESS_REPLAY_BROWSER="$(command -v google-chrome)"
+          test -x "$HARNESS_REPLAY_BROWSER"
+          "$HARNESS_REPLAY_BROWSER" --version
           node --test test/thinking-scroll.test.ts
 
   rust:
