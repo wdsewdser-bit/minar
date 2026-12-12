@@ -631,7 +631,9 @@ macro_rules! command_help {
 
 #[cfg(windows)]
 command_help!("Host: Windows. Default shell: cmd.exe; shell:'power_shell' for PowerShell. Do not assume Unix tools. With persistent storage, h.daemon_start accepts persist:true to survive shutdown until stopped or expired (1h).");
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+command_help!("Host: Linux. Default shell: Bash. For verification pipelines use {pipefail:true} with the default shell to retain failures before tail; leave it off for intentional early closes (head). Only for explicitly requested foreground services, persist:true with a stored session and GNU /usr/bin/timeout survives shutdown up to 1h; use h.daemon_stop(id).");
+#[cfg(not(any(windows, target_os = "linux")))]
 command_help!("Host: Unix. Default shell: Bash. For verification pipelines use {pipefail:true} with the default shell to retain failures before tail; leave it off for intentional early closes (head). Daemons are session-only: omit persist.");
 
 pub fn subagent_tool_schema() -> Value {
@@ -1040,7 +1042,8 @@ mod patch_completeness_tests {
         let off = desc(&base).expect("run_code present");
         assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
         assert_eq!(off.contains("cmd.exe"), cfg!(windows));
-        assert_eq!(off.contains("persist:true"), cfg!(windows));
+        assert_eq!(off.contains("persist:true"), cfg!(any(windows, target_os = "linux")));
+        assert_eq!(off.contains("GNU /usr/bin/timeout"), cfg!(target_os = "linux"));
         assert_eq!(off.contains("pipefail:true"), !cfg!(windows));
         assert!(off.contains("10% of the remaining context"));
         assert!(RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/"));

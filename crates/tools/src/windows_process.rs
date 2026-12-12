@@ -1378,13 +1378,19 @@ mod unix_impl {
 
         #[cfg(target_os = "linux")]
         pub(crate) fn retain_background(&self, owner: &crate::BackgroundOwner, pid: u32) -> io::Result<()> {
+            self.register_background(pid, |start| owner.retain_group(pid, start))
+        }
+
+        // Transfer ownership only once the durable receipt has been written.
+        #[cfg(target_os = "linux")]
+        pub(crate) fn register_background(&self, pid: u32, register: impl FnOnce(u64) -> io::Result<()>) -> io::Result<()> {
             let mut group = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if group.terminated || group.retained {
                 return Ok(());
             }
             let start = group.leader_start.filter(|_| group.pgid == i32::try_from(pid).ok())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing background group identity"))?;
-            owner.retain_group(pid, start)?;
+            register(start)?;
             group.retained = true;
             Ok(())
         }

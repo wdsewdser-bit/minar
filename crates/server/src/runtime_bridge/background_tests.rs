@@ -66,7 +66,8 @@ async fn run_code_daemon_persist_reaches_daemon_manager() {
         e["name"] == "run_code" && matches!(e["state"].as_str(), Some("completed" | "failed"))
     }).expect("terminal run_code state");
 
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    let delete_pid;
     {
         assert_eq!(state["state"], "completed", "{state}");
         let output: Value = serde_json::from_str(state["output"].as_str().unwrap()).unwrap();
@@ -82,13 +83,18 @@ async fn run_code_daemon_persist_reaches_daemon_manager() {
         assert_eq!(stopped.pid, Some(pid));
         assert!(alive, "daemon must still be alive after run.finished");
         assert!(!harness_tools::is_process_alive(pid), "explicit stop must terminate the daemon");
+        #[cfg(target_os = "linux")]
+        {
+            delete_pid = gateway.daemon_start("delete-test", "sleep 30", harness_tools::DaemonStartOptions {
+                persist: true, ..Default::default()
+            }).unwrap().pid.unwrap();
+            assert!(harness_tools::is_process_alive(delete_pid));
+        }
     }
 
     f.service.session_delete(&f.admin, command("delete-persist-daemon-session", json!({"session_id": sid}))).await.unwrap();
     #[cfg(target_os = "linux")]
-    {
-        assert_eq!(state["state"], "failed", "{state}");
-        let error = state["error"].as_str().expect("tool error message");
-        assert!(error.contains("persistent daemons require Windows Job Objects"), "{error}");
-    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while harness_tools::is_process_alive(delete_pid) { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.expect("deletion must not strand a persistent service");
 }

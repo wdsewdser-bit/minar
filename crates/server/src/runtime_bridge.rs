@@ -565,14 +565,25 @@ impl RuntimeService {
         &self.startup_warnings
     }
 
-    fn close_background_session(&self, session: &str) {
-        let owner = harness_tools::BackgroundOwner {
+    fn background_owner(&self, session: &str) -> harness_tools::BackgroundOwner {
+        harness_tools::BackgroundOwner {
             root: self.store.root_dir().to_owned(),
             session: session.to_owned(),
             policy: *self.registry.background_on_session_end.lock().unwrap(),
             breakaway: false,
-        };
-        if let Err(error) = owner.close() { eprintln!("background session cleanup failed: {error}"); }
+        }
+    }
+
+    fn close_background_session(&self, session: &str) {
+        if let Err(error) = self.background_owner(session).close() { eprintln!("background session cleanup failed: {error}"); }
+    }
+
+    fn delete_background_session(&self, session: &str) {
+        self.close_background_session(session);
+        #[cfg(target_os = "linux")]
+        if let Err(error) = self.background_owner(session).delete_session_daemons() {
+            eprintln!("deleted session daemon cleanup failed: {error}");
+        }
     }
 
     pub(crate) fn close_background_sessions(&self) {
