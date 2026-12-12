@@ -1,7 +1,7 @@
 //! Shared server-owned cache protection settings and isolated provider requests.
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 use futures_util::StreamExt;
-use harness_providers::{BoxFuture, RequestProvider};
+use harness_providers::{BoxFuture, ModelStream, RequestProvider};
 use harness_runtime::cache_keepalive::{Keeper, Policy, Probe, SavedKeeper, Settings};
 use harness_providers::claude_bridge::{ClaudeCacheBaseline, CACHE_PREFIX_CHANGED};
 use harness_store::{queries::{cache_keeper_session, CacheKeeperSession}, Store};
@@ -41,6 +41,50 @@ pub(crate) struct ChildBaseline {
     pub usage: Option<TokenUsage>,
     request_usage: bool,
 }
+// Identity of the exact in-memory adapter that prepared the wire. It is never
+// serialized, and carries no credential or endpoint metadata.
+#[derive(Default)]
+pub(crate) struct ProviderRegistration {
+    revoked: CancellationToken,
+    admission: Mutex<()>,
+}
+
+fn registration_changed() -> ProviderError {
+    ProviderError::CapabilityUnsupported { capability: CACHE_PREFIX_CHANGED.into() }
+}
+
+impl ProviderRegistration {
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.is_cancelled()
+    }
+
+    pub(crate) fn revoke(&self) {
+        let _admission = self.admission.lock().expect("keeper admission");
+        self.revoked.cancel();
+    }
+
+    fn start(
+        &self,
+        provider: &dyn RequestProvider,
+        wire: WireRequest,
+        cancel: CancellationToken,
+    ) -> std::result::Result<BoxFuture<std::result::Result<ModelStream, ProviderError>>, ProviderError> {
+        // Linearize admission with revocation. Never hold the lock while
+        // polling the provider future or consuming the stream.
+        let _admission = self.admission.lock().expect("keeper admission");
+        if self.is_revoked() {
+            return Err(registration_changed());
+        }
+        Ok(provider.start(wire, cancel))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct NativeBaseline {
+    registration: Arc<ProviderRegistration>,
+    wire: WireRequest,
+}
+
 pub(crate) struct State {
     pub(crate) hot_probes: crate::HotWriteGate,
     pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
@@ -51,12 +95,33 @@ pub(crate) struct State {
     pub child_quota_notes: Arc<Mutex<HashMap<String, String>>>,
     pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pub settings: Mutex<Settings>,
-    pub native: Mutex<HashMap<String, (Arc<dyn RequestProvider>, WireRequest)>>,
+    pub native: Mutex<HashMap<String, NativeBaseline>>,
     pub status: Mutex<HashMap<String, Value>>,
     pub subagents: Mutex<HashMap<String, usize>>,
     pub active_subagents: Mutex<HashSet<String>>,
     pub claude_verified: std::sync::atomic::AtomicBool,
 }
+impl State {
+    pub(crate) fn remember_native(
+        &self,
+        sid: String,
+        registration: Arc<ProviderRegistration>,
+        wire: WireRequest,
+    ) {
+        // Insertion happens under the same lock as eviction. A late real
+        // response from a revoked adapter cannot recreate its baseline.
+        let mut native = self.native.lock().expect("cache native");
+        if !registration.is_revoked() {
+            native.insert(sid, NativeBaseline { registration, wire });
+        }
+    }
+
+    pub(crate) fn evict_native_provider(&self, id: &str) {
+        self.native.lock().expect("cache native")
+            .retain(|_, baseline| baseline.wire.provider_id.as_str() != id);
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -77,28 +142,36 @@ impl Default for State {
         }
     }
 }
-/// Cache control is applied to REAL and keepalive requests alike. Unsupported custom TTLs
-/// are not silently encoded as 5m: policy blocks those Anthropic requests for protection.
-pub(crate) fn set_wire_ttl(value: &mut Value, ttl: u64) {
-    match value {
-        Value::Object(obj) => {
-            if let Some(cc) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
-                if ttl == 3600 {
-                    cc.insert("ttl".into(), json!("1h"));
-                } else {
-                    cc.remove("ttl");
-                }
-            }
-            for v in obj.values_mut() {
-                set_wire_ttl(v, ttl);
+/// Rewrite only Anthropic wire cache markers, never nested application data.
+pub(crate) fn set_wire_ttl(kind: &str, payload: &mut Value, ttl: u64) {
+    if kind != "anthropic" || !matches!(ttl, 300 | 3600) {
+        return;
+    }
+    let rewrite = |block: &mut Value| {
+        let Some(marker) = block.get_mut("cache_control").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if marker.get("type").and_then(Value::as_str) != Some("ephemeral") {
+            return;
+        }
+        if ttl == 3600 {
+            marker.insert("ttl".into(), json!("1h"));
+        } else {
+            marker.remove("ttl");
+        }
+    };
+    rewrite(payload);
+    for key in ["tools", "system"] {
+        if let Some(blocks) = payload.get_mut(key).and_then(Value::as_array_mut) {
+            blocks.iter_mut().for_each(&rewrite);
+        }
+    }
+    if let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) {
+                blocks.iter_mut().for_each(&rewrite);
             }
         }
-        Value::Array(a) => {
-            for v in a {
-                set_wire_ttl(v, ttl);
-            }
-        }
-        _ => {}
     }
 }
 pub(crate) fn minimum_output(payload: &Value) -> u64 {
@@ -109,6 +182,36 @@ pub(crate) fn minimum_output(payload: &Value) -> u64 {
         .map(|n| n.saturating_add(1))
         .unwrap_or(1)
 }
+/// Observation, not the scheduler's legacy positive-read flag. A valid probe
+/// can read some cache and still pay to write most of its input. Without
+/// telemetry (or on failure), we cannot infer a miss from zero defaults.
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CacheProbeOutcome {
+    Unknown,
+    // A read was reported; without write telemetry this does not assert zero writes.
+    WarmRead,
+    // Both counters are positive; this alone does not locate the rewritten tokens.
+    PartialRead,
+    ColdWrite,
+}
+
+impl CacheProbeOutcome {
+    fn observe(succeeded: bool, usage: Option<&TokenUsage>) -> Self {
+        let Some(usage) = usage.filter(|_| succeeded) else {
+            return Self::Unknown;
+        };
+        let has_read = usage.cache_read_tokens > 0;
+        let has_write = usage.cache_write_known && usage.cache_write_tokens > 0;
+        match (has_read, has_write) {
+            (true, true) => Self::PartialRead,
+            (true, false) => Self::WarmRead,
+            (false, true) => Self::ColdWrite,
+            (false, false) => Self::Unknown,
+        }
+    }
+}
+
 fn limit_output(payload: &mut Value) {
     let n = if payload.get("max_output_tokens").is_some() {
         16
@@ -156,11 +259,54 @@ mod tests {
         }
     }
     #[test]
+    fn ttl_does_not_rewrite_application_data() {
+        let application_data = json!({"cache_control":{"type":"ephemeral","ttl":"user-value"}});
+        let inert_control = json!({"type":"custom","ttl":"custom-value"});
+        let mut wire = json!({
+            "cache_control":{"type":"ephemeral"},
+            "tools":[
+                {"name":"sample","cache_control":{"type":"ephemeral","ttl":"1h"},
+                 "input_schema":{"type":"object","examples":[application_data.clone()]}},
+                {"name":"custom","cache_control":inert_control.clone()}
+            ],
+            "system":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}}],
+            "messages":[{"role":"assistant","content":[
+                {"type":"tool_use","input":application_data.clone(),"cache_control":{"type":"ephemeral"}},
+                {"type":"tool_result","content":[application_data.clone()]}
+            ]}]
+        });
+
+        for ttl in [300, 3600] {
+            set_wire_ttl("anthropic", &mut wire, ttl);
+            let long = json!("1h");
+            let expected = (ttl == 3600).then_some(&long);
+            for marker in ["/cache_control", "/tools/0/cache_control", "/system/0/cache_control",
+                "/messages/0/content/0/cache_control"] {
+                assert_eq!(wire.pointer(marker).unwrap().get("ttl"), expected);
+            }
+            assert_eq!(wire["tools"][0]["input_schema"]["examples"][0], application_data);
+            assert_eq!(wire["tools"][1]["cache_control"], inert_control);
+            assert_eq!(wire["messages"][0]["content"][0]["input"], application_data);
+            assert_eq!(wire["messages"][0]["content"][1]["content"][0], application_data);
+        }
+    }
+
+    #[test]
+    fn ttl_leaves_compatible_wires_and_unsupported_settings_unchanged() {
+        let orig = json!({"tools":[{"cache_control":{"type":"ephemeral","ttl":"1h"}}]});
+        for (kind, ttl) in [("openai", 300), ("chatgpt", 300), ("anthropic", 301)] {
+            let mut copy = orig.clone();
+            set_wire_ttl(kind, &mut copy, ttl);
+            assert_eq!(copy, orig);
+        }
+    }
+
+    #[test]
     fn ttl_applies_identically_without_moving_breakpoints() {
         let mut v = json!({"system":[{"text":"prefix","cache_control":{"type":"ephemeral"}}],"messages":[{"content":[{"text":"stable","cache_control":{"type":"ephemeral"}}]}]});
-        set_wire_ttl(&mut v, 3600);
+        set_wire_ttl("anthropic", &mut v, 3600);
         assert_eq!(v["system"][0]["cache_control"]["ttl"], "1h");
-        set_wire_ttl(&mut v, 300);
+        set_wire_ttl("anthropic", &mut v, 300);
         assert!(v["system"][0]["cache_control"].get("ttl").is_none());
         assert_eq!(v["messages"][0]["content"][0]["text"], "stable");
     }
@@ -415,7 +561,8 @@ impl ProviderRegistry {
             "ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,
             "cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"failures":keeper.failures,"max_idle_keepalives":p.max_idle,
             "max_idle_source":p.max_idle_source,"quota_wake_in_secs":keeper.quota_wake_in_secs,
-            "next_at_ms":if reason.is_none(){age.map(|ms|clock.now_ms()+((interval as i64*1000)-ms).max(0))}else{None}
+            "next_at_ms":if reason.is_none(){keeper.next_probe_in_ms(p, elapsed)
+                .map(|ms|clock.now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)))}else{None}
         }));
         reason.is_none()
     }
@@ -464,7 +611,8 @@ impl ProviderRegistry {
                     let started = harness_runtime::clock_util::now(clock.as_ref());
                     let claude = registry.get_provider(request.provider_id.as_str()).is_some_and(|e| e.kind.starts_with("claude"));
                     let result = registry.keeper_probe(request.clone(), CancellationToken::new()).await;
-                    keeper.apply_probe(started, &result, claude);
+                    let finished = harness_runtime::clock_util::now(clock.as_ref());
+                    keeper.apply_probe(started, finished, &result, claude);
                     if let Some(saved) = keeper.snapshot(clock.as_ref()) { registry.save_keeper(&request, saved, false); }
                 }
                 drop(permit);
@@ -674,10 +822,8 @@ impl ProviderRegistry {
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<Probe, ProviderError>> {
         let p = self.keeper_policy(&req);
-        let kind = self
-            .get_provider(req.provider_id.as_str())
-            .map(|e| e.kind)
-            .unwrap_or_default();
+        let registered = self.provider_registration(req.provider_id.as_str());
+        let kind = registered.as_ref().map(|(entry, _)| entry.kind.clone()).unwrap_or_default();
         let native = self
             .cache_keepalive
             .native
@@ -696,7 +842,14 @@ impl ProviderRegistry {
         let durable = if kind.starts_with("claude") {
             self.store().and_then(|s| load_durable(&s, req.session_id.as_str()))
         } else { None };
-        let wall_now = self.clock.now_ms();
+        let clock = self.clock.clone();
+        let wall_now = clock.now_ms();
+        // The retained SDK baseline must match the current bridge channel.
+        // An OAuth request may have pinned an account different from the globally active one;
+        // on that route trust only the error from this probe itself.
+        let known_reset = kind.starts_with("claude").then(|| self.keeper_reported_reset_at_ms(
+            req.session_id.as_str(), parent.as_deref(), req.provider_id.as_str(), &req.model_id, wall_now,
+        )).flatten();
 
         let dispatcher = self.dispatcher.clone();
         Box::pin(async move {
@@ -706,6 +859,10 @@ impl ProviderRegistry {
             let mut cost = None;
             let mut output_limit = None;
             let work = async {
+                let (entry, registration) = registered.ok_or_else(registration_changed)?;
+                if registration.is_revoked() {
+                    return Err(registration_changed());
+                }
                 if !p.enabled || p.blocked_reason.is_some() {
                     return Err(ProviderError::Protocol {
                         message: p
@@ -744,9 +901,12 @@ impl ProviderRegistry {
                     cost = c;
                     output_limit = cap;
                 } else {
-                    let (provider, mut wire) = native.ok_or_else(|| ProviderError::Protocol {
-                        message: "No exact native request baseline".into(),
-                    })?;
+                    let NativeBaseline { registration: captured, mut wire } =
+                        native.ok_or_else(registration_changed)?;
+                    if !Arc::ptr_eq(&registration, &captured) {
+                        return Err(registration_changed());
+                    }
+                    let provider = entry.provider.ok_or_else(registration_changed)?;
                     if wire.provider_id != req.provider_id || wire.model_id != req.model_id {
                         return Err(ProviderError::Protocol {
                             message: "Backend changed: awaiting real request".into(),
@@ -765,11 +925,21 @@ impl ProviderRegistry {
                         .or_else(|| wire.payload.get("max_completion_tokens"))
                         .and_then(Value::as_u64);
                     // Keep model/system/tools/thinking/messages/cache breakpoints byte-for-byte.
-                    let mut stream = provider.start(wire, cancel.clone()).await?;
-                    while let Some(event) = stream.next().await {
-                        if let ModelEvent::Usage { usage: u } = event? {
-                            usage = Some(u);
-                        }
+                    let probe_cancel = registration.revoked.child_token();
+                    let _cancel_on_drop = probe_cancel.clone().drop_guard();
+                    tokio::select! {
+                        biased;
+                        _ = registration.revoked.cancelled() => return Err(registration_changed()),
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        result = async {
+                            let mut stream = registration.start(provider.as_ref(), wire, probe_cancel)?.await?;
+                            while let Some(event) = stream.next().await {
+                                if let ModelEvent::Usage { usage: u } = event? {
+                                    usage = Some(u);
+                                }
+                            }
+                            Ok::<(), ProviderError>(())
+                        } => result?,
                     }
                 }
                 Ok::<(), ProviderError>(())
@@ -783,8 +953,10 @@ impl ProviderRegistry {
                     })
                 }
             };
+            // Keep the public legacy flag and scheduler behavior unchanged.
             let hit = Some(usage.as_ref().is_some_and(|u| u.cache_read_tokens > 0));
-            let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
+            let cache_outcome = CacheProbeOutcome::observe(result.is_ok(), usage.as_ref());
+            let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"cache_outcome":cache_outcome,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
             crate::runtime_bridge::append_observed_event(
                 &dispatcher,
                 parent.as_deref().unwrap_or(req.session_id.as_str()),
@@ -798,7 +970,23 @@ impl ProviderRegistry {
                 usage,
                 cost_usd: cost,
                 hit,
-            })
+            }).map_err(|error| keeper_retry_hint(error, known_reset, clock.now_ms()))
         })
     }
+}
+
+/// Feed the already known deadline to the keeper only. Logged provider errors and quota wakes
+/// keep their original meanings; an unknown/transport error never becomes a rate limit here.
+fn keeper_retry_hint(mut error: ProviderError, known_reset: Option<i64>, now: i64) -> ProviderError {
+    if let ProviderError::RateLimited { message, retry_after_ms } = &mut error {
+        *retry_after_ms = (*retry_after_ms)
+            .into_iter()
+            .chain(
+                harness_providers::quota_reset_from_message(message, now).into_iter().chain(known_reset)
+                    .filter(|at| *at > now)
+                    .map(|at| at.saturating_sub(now) as u64),
+            )
+            .max();
+    }
+    error
 }

@@ -1448,6 +1448,19 @@ fn claude_usage_exhaustion_is_rate_limited_and_preserves_reset_detail() {
 }
 
 #[test]
+fn claude_keepalive_rpc_rate_limit_keeps_provider_reset() {
+    // BridgeProcessClient maps failed cache_keepalive RPCs using this same classifier.
+    let detail = r#"[KEEPALIVE_FAILED] API Error: 429 {"type":"error","error":{"type":"rate_limit_error","reset_at_ms":46000}}"#;
+    let ProviderError::RateLimited { message, retry_after_ms } = classify_claude_error(detail, false) else {
+        panic!("SDK rate limit was not typed");
+    };
+    assert_eq!(retry_after_ms, None);
+    assert_eq!(super::quota_reset_from_message(&message, 1000), Some(46_000));
+    assert!(matches!(classify_claude_error("[KEEPALIVE_FAILED] Ephemeral query failed or ended without result", false),
+        ProviderError::Transport { .. }));
+}
+
+#[test]
 fn claude_overload_takes_precedence_over_rate_limit_text() {
     for detail in [r#"API Error: 429 {"type":"overloaded_error"}"#, "HTTP 529: Overloaded"] {
         assert!(matches!(classify_claude_error(detail, false),

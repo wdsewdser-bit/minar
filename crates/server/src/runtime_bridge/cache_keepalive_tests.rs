@@ -215,13 +215,33 @@ async fn agy_is_disabled_and_never_launches_probe_even_when_configured() {
         .await;
     assert!(result.unwrap_err().to_string().contains("已停用保活"));
 }
-struct KeeperRecorder(Mutex<Vec<WireRequest>>);
+struct KeeperRecorder {
+    sent: Mutex<Vec<WireRequest>>,
+    usage: Option<TokenUsage>,
+    fail_after_usage: bool,
+}
+impl KeeperRecorder {
+    fn new(usage: Option<TokenUsage>, fail_after_usage: bool) -> Arc<Self> {
+        Arc::new(Self { sent: Mutex::new(Vec::new()), usage, fail_after_usage })
+    }
+}
 impl RequestProvider for KeeperRecorder {
     fn capabilities(&self) -> RequestCapabilities {
         RequestCapabilities::native_api(3600)
     }
-    fn prepare(&self, _: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
-        unreachable!()
+    fn prepare(&self, req: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
+        let payload = json!({
+            "model": req.model_id,
+            "messages": [{"role":"user","content":"fixture"}],
+            "max_tokens": req.max_output_tokens
+        });
+        Ok(WireRequest {
+            request_key: req.step_id.to_string(),
+            provider_id: req.provider_id,
+            model_id: req.model_id,
+            wire_hash: "fixture".into(),
+            payload,
+        })
     }
     fn start(
         &self,
@@ -230,20 +250,21 @@ impl RequestProvider for KeeperRecorder {
     ) -> harness_providers::BoxFuture<
         std::result::Result<harness_providers::ModelStream, ProviderError>,
     > {
-        self.0.lock().unwrap().push(w);
-        Box::pin(async {
-            Ok(Box::pin(futures_util::stream::iter(vec![
-                Ok(ModelEvent::TextDelta {
-                    text: "discard me".into(),
-                }),
-                Ok(ModelEvent::Usage {
-                    usage: TokenUsage {
-                        cache_read_tokens: 8000,
-                        output_tokens: 1,
-                        ..Default::default()
-                    },
-                }),
-            ])) as harness_providers::ModelStream)
+        self.sent.lock().unwrap().push(w);
+        let mut events = vec![Ok(ModelEvent::TextDelta {
+            text: "discard me".into(),
+        })];
+        if let Some(usage) = self.usage.clone() {
+            events.push(Ok(ModelEvent::Usage { usage }));
+        }
+        if self.fail_after_usage {
+            events.push(Err(ProviderError::Transport {
+                message: "fake probe failure after usage".into(),
+                retryable: false,
+            }));
+        }
+        Box::pin(async move {
+            Ok(Box::pin(futures_util::stream::iter(events)) as harness_providers::ModelStream)
         })
     }
 }
@@ -251,7 +272,11 @@ impl RequestProvider for KeeperRecorder {
 async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
     let f = Fixture::new();
     let sid = f.create();
-    let recorder = Arc::new(KeeperRecorder(Mutex::new(vec![])));
+    let recorder = KeeperRecorder::new(Some(TokenUsage {
+        cache_read_tokens: 8000,
+        output_tokens: 1,
+        ..Default::default()
+    }), false);
     f.service.registry.register(ProviderEntry {
         id: "chatgpt".into(),
         kind: "chatgpt".into(),
@@ -273,13 +298,9 @@ async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
         wire_hash: "identity".into(),
         payload: payload.clone(),
     };
-    f.service
-        .registry
-        .cache_keepalive
-        .native
-        .lock()
-        .unwrap()
-        .insert(sid.clone(), (recorder.clone(), wire));
+    let registry = &f.service.registry;
+    let (_, registration) = registry.provider_registration("chatgpt").unwrap();
+    registry.cache_keepalive.remember_native(sid.clone(), registration, wire);
     let before = f.events(&sid, "message.created").len();
     let probe = f
         .service
@@ -288,14 +309,250 @@ async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
         .await
         .unwrap();
     assert_eq!(probe.hit, Some(true));
-    let sent = recorder.0.lock().unwrap()[0].payload.clone();
+    let sent = recorder.sent.lock().unwrap()[0].payload.clone();
     assert_eq!(sent["max_output_tokens"], 1);
     let mut expected = payload;
     expected["max_output_tokens"] = json!(1);
     assert_eq!(sent, expected);
     assert_eq!(f.events(&sid, "message.created").len(), before);
-    assert_eq!(f.events(&sid, "cache.keepalive").len(), 1);
+    let events = f.events(&sid, "cache.keepalive");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["cache_outcome"], "warm_read");
 }
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cache_keepalive_reports_observed_outcome_without_reinterpreting_legacy_hit() {
+    let reported = |read, write| Some(TokenUsage {
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        cache_write_known: true,
+        output_tokens: 1,
+        ..Default::default()
+    });
+    let cases = [
+        ("partial_read", reported(100, 99_900), false, true),
+        ("warm_read", reported(100_000, 0), false, true),
+        ("cold_write", reported(0, 100_000), false, false),
+        ("unknown", None, false, false),
+        ("unknown", Some(TokenUsage { input_tokens: 100_000, ..Default::default() }), false, false),
+        ("unknown", reported(100_000, 0), true, true),
+    ];
+    for (outcome, usage, fails, legacy_hit) in cases {
+        let f = Fixture::new();
+        let registry = &f.service.registry;
+        let sid = f.create();
+        let recorder = KeeperRecorder::new(usage.clone(), fails);
+        let req = probe_request(&sid, "chatgpt");
+        registry.register(ProviderEntry {
+            id: "chatgpt".into(),
+            kind: "chatgpt".into(),
+            base_url: "https://invalid.example/unused-fake".into(),
+            models: vec![],
+            has_key: true,
+            provider: Some(recorder.clone()),
+        });
+        let (_, registration) = registry.provider_registration("chatgpt").unwrap();
+        registry.cache_keepalive.remember_native(sid.clone(), registration,
+            WireRequest {
+                request_key: "fake".into(),
+                provider_id: req.provider_id.clone(),
+                model_id: req.model_id.clone(),
+                wire_hash: "fake".into(),
+                payload: json!({"input":"unchanged fake prefix","max_output_tokens":1024}),
+            },
+        );
+        let result = registry.keeper_probe(req, CancellationToken::new()).await;
+        if fails {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap().hit, Some(legacy_hit));
+        }
+        let events = f.events(&sid, "cache.keepalive");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["status"], if fails { "failed" } else { "succeeded" });
+        assert_eq!(events[0]["hit"], legacy_hit);
+        assert_eq!(events[0]["cache_outcome"], outcome);
+        assert_eq!(events[0]["usage"], json!(usage));
+    }
+}
+
+const REVOKE_PROVIDER: &str = "keeper-revoke-fixture";
+const REVOKE_OLD_URL: &str = "https://old.keeper-fixture.invalid";
+
+fn register_revoke_fixture(registry: &ProviderRegistry, recorder: Arc<KeeperRecorder>) {
+    registry.register(ProviderEntry {
+        id: REVOKE_PROVIDER.into(),
+        kind: "anthropic".into(),
+        base_url: REVOKE_OLD_URL.into(),
+        models: vec!["gpt-test".into()],
+        has_key: true,
+        provider: Some(recorder),
+    });
+}
+
+fn configure_revoke_fixture(f: &Fixture) {
+    let spec = harness_providers::catalog::ProviderConfig {
+        id: REVOKE_PROVIDER.into(),
+        kind: "anthropic".into(),
+        base_url: REVOKE_OLD_URL.into(),
+        api_key_env: String::new(),
+        models: vec!["gpt-test".into()],
+    };
+    let path = f._dir.path().join("keeper-revoke.json");
+    std::fs::write(&path, json!({"providers":[spec]}).to_string()).unwrap();
+    f.service.registry.configure_catalog(path, vec![spec]);
+    f.service.registry.cache_keepalive_set(
+        &f.admin,
+        json!({"config":{"enabled":true,"providers":{(REVOKE_PROVIDER):300}}}),
+    ).unwrap();
+}
+
+async fn capture_real_wire(registry: &ProviderRegistry, sid: &str, tag: &str) -> PreparedRequest {
+    let mut req = probe_request(sid, REVOKE_PROVIDER);
+    req.run_id = RunId::new(format!("{sid}-{tag}-run"));
+    req.step_id = StepId::new(format!("{sid}-{tag}-step"));
+    req.thinking = ThinkingLevel::Off;
+    let mut stream = registry.run_step(req.clone(), CancellationToken::new()).await.unwrap();
+    while let Some(event) = stream.next().await {
+        event.unwrap();
+    }
+    // This fixture uses the real dispatch path without a session actor.
+    // Settle that run before changing its route or starting the next turn.
+    append_internal_event(
+        &registry.dispatcher,
+        sid,
+        "run.finished",
+        Some(req.run_id.as_str()),
+        json!({"run_id":req.run_id,"status":"succeeded"}),
+        None,
+        auth::now_ms(),
+    ).unwrap();
+    req
+}
+
+fn assert_revoked(result: std::result::Result<harness_runtime::cache_keepalive::Probe, ProviderError>) {
+    assert_eq!(
+        result.unwrap_err(),
+        ProviderError::CapabilityUnsupported {
+            capability: harness_providers::claude_bridge::CACHE_PREFIX_CHANGED.into()
+        }
+    );
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_delete_revokes_main_and_child_wires_and_unpolled_probes() {
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    configure_revoke_fixture(&f);
+    let old = KeeperRecorder::new(Some(TokenUsage { cache_read_tokens: 8000, output_tokens: 1, ..Default::default() }), false);
+    register_revoke_fixture(registry, old.clone());
+
+    let parent = f.create();
+    let child = f.service.session_create(&f.admin, super::w11_review_tests::command(
+        "create-keeper-revoke-child", json!({"workspace_id":"isolated"})
+    )).unwrap()["session_id"].as_str().unwrap().to_owned();
+    registry.cache_keepalive.child_parents.lock().unwrap().insert(child.clone(), parent.clone());
+    let main_req = capture_real_wire(registry, &parent, "before-delete").await;
+    let child_req = capture_real_wire(registry, &child, "before-delete").await;
+
+    // Publishing the same live adapter does not invalidate a truly valid cache.
+    register_revoke_fixture(registry, old.clone());
+    for req in [&main_req, &child_req] {
+        assert_eq!(registry.keeper_probe(req.clone(), CancellationToken::new()).await.unwrap().hit, Some(true));
+    }
+    let admitted_old_wire = old.prepare(child_req.clone()).unwrap();
+    let (_, old_registration) = registry.provider_registration(REVOKE_PROVIDER).unwrap();
+    let queued_main = registry.keeper_probe(main_req.clone(), CancellationToken::new());
+    let queued_child = registry.keeper_probe(child_req.clone(), CancellationToken::new());
+    assert_eq!(old.sent.lock().unwrap().len(), 4);
+
+    let result = f.service.provider_delete(
+        &f.admin, json!({"provider_id":REVOKE_PROVIDER, "force":true})
+    ).await.unwrap();
+    assert_eq!(result["deleted"], true);
+    // A real response finishing after deletion must not reinsert a stale wire.
+    registry.cache_keepalive.remember_native(child.clone(), old_registration, admitted_old_wire);
+    assert!(registry.cache_keepalive.native.lock().unwrap().is_empty());
+    assert_revoked(queued_main.await);
+    assert_revoked(queued_child.await);
+    for req in [main_req, child_req] {
+        assert_revoked(registry.keeper_probe(req, CancellationToken::new()).await);
+    }
+    assert_eq!(old.sent.lock().unwrap().len(), 4);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_save_revokes_before_discovery_and_needs_a_fresh_real_wire() {
+    use axum::{routing::{get, post}, Json, Router};
+    use std::sync::atomic::AtomicUsize;
+
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    configure_revoke_fixture(&f);
+    let old = KeeperRecorder::new(Some(TokenUsage { cache_read_tokens: 8000, output_tokens: 1, ..Default::default() }), false);
+    register_revoke_fixture(registry, old.clone());
+    let sid = f.create();
+    let req = capture_real_wire(registry, &sid, "before-save").await;
+    let queued = registry.keeper_probe(req.clone(), CancellationToken::new());
+    assert_eq!(old.sent.lock().unwrap().len(), 1);
+
+    let checking = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let (health_started, health_release) = (checking.clone(), release.clone());
+    let new_requests = requests.clone();
+    let app = Router::new()
+        .route("/v1/models", get(move || async move {
+            health_started.notify_one();
+            health_release.notified().await;
+            Json(json!({"data":[{"id":"gpt-test"}]}))
+        }))
+        .route("/v1/messages", post(move || async move {
+            new_requests.fetch_add(1, Ordering::SeqCst);
+            ([("content-type", "text/event-stream")], concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"fixture\",\"usage\":{\"cache_read_input_tokens\":8000}}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    const ENV: &str = "HARNESS_KEEPER_REVOKE_OFFLINE_FIXTURE_KEY";
+    struct RemoveFixtureKey;
+    impl Drop for RemoveFixtureKey {
+        fn drop(&mut self) { std::env::remove_var(ENV); }
+    }
+    std::env::set_var(ENV, "fixture-only");
+    let _env = RemoveFixtureKey;
+    let service = f.service.clone();
+    let admin = f.admin.clone();
+    let the_new_url = url.clone();
+    let saved = tokio::spawn(async move {
+        service.provider_save(&admin, json!({"provider":{
+            "id": REVOKE_PROVIDER, "kind": "anthropic", "base_url": the_new_url,
+            "api_key_env": ENV, "models": ["gpt-test"]
+        }})).await
+    });
+    tokio::time::timeout(Duration::from_secs(10), checking.notified()).await.unwrap();
+    // Discovery has not published a replacement yet, but the older adapter is already revoked.
+    assert!(registry.cache_keepalive.native.lock().unwrap().is_empty());
+    assert_revoked(queued.await);
+    assert_revoked(registry.keeper_probe(req.clone(), CancellationToken::new()).await);
+    assert_eq!(old.sent.lock().unwrap().len(), 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    release.notify_one();
+    assert_eq!(saved.await.unwrap().unwrap()["base_url"], url);
+
+    assert_revoked(registry.keeper_probe(req, CancellationToken::new()).await);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    let latest = capture_real_wire(registry, &sid, "after-save").await;
+    assert_eq!(registry.keeper_probe(latest, CancellationToken::new()).await.unwrap().hit, Some(true));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(old.sent.lock().unwrap().len(), 1);
+
+    server.abort();
+    let _ = server.await;
+}
+
 #[test]
 fn override_defaults_fixed_count() {
     let mut s = Settings::default();

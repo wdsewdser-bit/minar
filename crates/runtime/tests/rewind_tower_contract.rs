@@ -32,6 +32,9 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[path = "cases/rewind_squash_cost.rs"]
+mod rewind_squash_cost;
+
 // cpA -> cpB -> both(cpA) -> both(cpB) 必须在副作用前拒绝 / Reject an undone forward file branch before any side effects.
 #[tokio::test]
 async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() {

@@ -1,7 +1,7 @@
-import { cacheKeepaliveText } from "./cacheKeepaliveCore.ts";
+import { cacheKeepaliveText, latestCacheKeepaliveText } from "./cacheKeepaliveCore.ts";
 import { For, Show, type JSX } from "solid-js";
 import { formatCountdown, formatQuotaPool, quotaWindowLabel } from "./usageCore.ts";
-import type { CurrentProvider, QuotaBucketStatus } from "./types.ts";
+import type { CurrentProvider, DurableEvent, QuotaBucketStatus } from "./types.ts";
 import { worstQuotaPercent } from "./uiCore.ts";
 import { Icon, Popover } from "./ui.tsx";
 
@@ -20,6 +20,7 @@ export interface QuotaProps {
   buckets: Record<string, QuotaBucketStatus>;
   cacheMs: number | null;
   cacheKeepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;
+  cacheEvents?: readonly DurableEvent[];
   connection: string;
   deviceId?: string;
   /** 主会话回合进行中 / A main-session turn is running. */
@@ -82,6 +83,9 @@ export function QuotaDetails(props: QuotaProps) {
       <div class="pop-h">缓存</div>
       <div class="kv"><span>提示缓存剩余</span><b class="mono">{props.turnRunning && props.cacheMs === null ? "回合进行中，等待首个请求" : formatCountdown(props.cacheMs)}</b></div>
       <div class="kv"><span class="wrap">{cacheKeepaliveText(props.cacheKeepalive, { turnRunning: props.turnRunning })}</span></div>
+      <Show when={!props.turnRunning && latestCacheKeepaliveText(props.cacheEvents ?? [])}>
+        {(label) => <div class="kv"><small class="muted wrap">{label()}</small></div>}
+      </Show>
       <div class="pop-h">连接</div>
       <div class="kv">
         <span>服务端</span>

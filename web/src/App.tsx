@@ -2009,6 +2009,7 @@ export function App() {
     buckets: state().quotaBuckets,
     cacheMs: panelCacheMs(),
     cacheKeepalive:cacheKeepalive(),
+    cacheEvents: activeSession()?.events,
     turnRunning: running(),
     connection: state().connection.status,
     deviceId: state().connection.device?.id,
