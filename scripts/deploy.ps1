@@ -589,6 +589,27 @@ function ResolveKeeperRelease([string]$CommitHash, [string]$Directory, $Remember
     if ($Remembered -and $Remembered.commit -eq $CommitHash -and $Remembered.release -ieq $Directory) { return $Remembered }
     return NewReleaseDescriptor $CommitHash $Directory
 }
+function CanonicalPath([string]$Path) {
+    # The keeper reports std::fs::canonicalize paths: junctions, symlinks, subst and mapped drives resolved.
+    if (!('Harness.Native.FinalPath' -as [type])) {
+        Add-Type -Namespace Harness.Native -Name FinalPath -MemberDefinition '[DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template); [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] public static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file,System.Text.StringBuilder path,uint size,uint flags);'
+    }
+    # No access rights, share all, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (directories too).
+    $handle = [Harness.Native.FinalPath]::CreateFileW($Path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+    if ($handle.IsInvalid) { throw "Cannot open $Path to resolve its final path" }
+    try {
+        $buffer = New-Object Text.StringBuilder 32768
+        if (![Harness.Native.FinalPath]::GetFinalPathNameByHandleW($handle, $buffer, 32768, 0)) { throw "Cannot resolve the final path of $Path" }
+        $final = $buffer.ToString()
+    } finally { $handle.Dispose() }
+    # Same prefix stripping as harness_process::path_for_node.
+    if ($final.StartsWith('\\?\UNC\')) { return '\\' + $final.Substring(8) }
+    if ($final -match '^\\\\\?\\[A-Za-z]:\\') { return $final.Substring(4) }
+    return $final
+}
+function SameRelease($Descriptor, [string]$CommitHash, $Target) {
+    return ($Descriptor.commit -eq $CommitHash -and (CanonicalPath $Descriptor.release) -ieq (CanonicalPath $Target.release))
+}
 function InspectManaged($State, $KeeperProcess) {
     $keeper = $State.keeper
     $keeperCim = Get-CimInstance Win32_Process -Filter "ProcessId=$($keeper.id)"
@@ -714,6 +735,8 @@ function AssertHotDeploymentState($Current, $Previous, $Running) {
 }
 function WaitHotResult($Keeper, $Id) {
     # Keeper's prepare/drain/ready/refusal budgets run independently of this command.
+    # Worst case before a verdict: prepare 60 + fence 150 + validate 10 + detach 30 +
+    # candidate attach 30 + reap 5 + previous attach 30 + confirmation 30 + grace 30 + exit 1 = 376 s.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         try { $status = InvokeKeeper $Keeper.exe @('keeper','status',$Keeper.endpoint,[string]$Id) }
@@ -730,7 +753,7 @@ function WaitHotResult($Keeper, $Id) {
             'committed_unconfirmed' { return $status }
             default { throw "Hot deploy $Id returned an unexpected status; no cold fallback" }
         }
-    } while ($clock.Elapsed.TotalSeconds -lt 360)
+    } while ($clock.Elapsed.TotalSeconds -lt 450)
     throw "Hot deploy $Id verdict still unavailable after polling; query keeper status with that ID; no cold fallback"
 }
 function Smoke($Running, [string]$ExpectedCommit) {
@@ -862,7 +885,7 @@ try {
             throw '-Hot requires a keeper that writes deploy state; cold-start this release once with -Managed. No cold fallback.'
         }
         if (!(HasKeeperProtocol $Target)) { throw 'Staged release is not hot-capable; no cold fallback' }
-        if ($owner.descriptor.commit -eq $Hash -and $owner.descriptor.exe -ieq $Target.exe) { throw 'Already current; refusing a redundant hot deploy' }
+        if (SameRelease $owner.descriptor $Hash $Target) { throw 'Already current; refusing a redundant hot deploy' }
         $queued = InvokeKeeper $managedOwner.exe @('deploy','--hot',$Target.release,'--keeper-ipc',$managedOwner.endpoint)
         if ($queued.status -ne 'queued' -or !$queued.deploy_id) { throw 'Invalid hot queue acknowledgement; no cold fallback' }
         Log "Hot deploy $($queued.deploy_id) queued"
@@ -877,7 +900,7 @@ try {
         }
         Log "Hot deploy $($queued.deploy_id) switched"
         $verified = WaitManagedOwner $state $managedOwner (Get-Process -Id $managedOwner.id)
-        if ($verified.descriptor.commit -ne $Hash -or $verified.descriptor.exe -ine $Target.exe) {
+        if (!(SameRelease $verified.descriptor $Hash $Target)) {
             throw 'Hot verdict was switched, but the requested release is no longer serving; no cold fallback'
         }
         $running = [pscustomobject]@{id=$verified.brain_id; ticks=$verified.brain_ticks; keeper=$managedOwner; stdout=$null; stderr=$null}
