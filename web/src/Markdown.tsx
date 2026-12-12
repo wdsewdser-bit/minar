@@ -6,15 +6,33 @@ function safeLink(href:string):string|undefined {
  if(/[\u0000-\u0020\u007f]/.test(href))return;
  return /^(https?:|mailto:)/i.test(href)||/^(#|\/|\.\.?\/)/.test(href)?href:undefined;
 }
+// 一次扫描找出同行下一个等长反引号串；流式文本末尾未闭合也只扫描一次。
+// Match whole backtick runs by width without backtracking over an unfinished stream.
+function codeClosers(text:string){
+ const last=new Map<number,number>(),next=new Map<number,number>();
+ for(const run of text.matchAll(/\x60+|\n/g)){
+  if(run[0]==="\n"){last.clear();continue;}
+  const width=run[0].length,prev=last.get(width);
+  if(prev!==undefined)next.set(prev,run.index);
+  last.set(width,run.index);
+ }
+ return next;
+}
 function inline(text:string,depth=0):JSX.Element {
  if(depth>8)return text;
  // 链接地址允许一层成对括号（如维基百科词条）/ Link URLs may hold one level of balanced parentheses (e.g. Wikipedia titles).
  // 行内代码两端反引号个数相同，"```npm i```" 也是行内代码 / A code span closes with a backtick run as long as its opener, so "```npm i```" is inline code too.
- const pieces:JSX.Element[]=[];const pattern=/((\x60+)[^\x60\n]+\2(?!\x60)|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:[^\s()]|\([^\s()]*\))+\))/g;let at=0;
- for(const match of text.matchAll(pattern)){
-  const n=match.index??0;pieces.push(text.slice(at,n));const token=match[0];
-  if(match[2])pieces.push(<code>{token.slice(match[2].length,-match[2].length)}</code>);
-  else if(token.startsWith("**"))pieces.push(<strong>{inline(token.slice(2,-2),depth+1)}</strong>);
+ const pieces:JSX.Element[]=[];const pattern=/\x60+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:[^\s()]|\([^\s()]*\))+\)/g;let at=0;
+ const closes=text.includes("\x60")?codeClosers(text):undefined;
+ for(let match;(match=pattern.exec(text));){
+  const n=match.index,token=match[0];
+  if(token.startsWith("\x60")){
+   const close=closes?.get(n);if(close===undefined)continue;
+   pieces.push(text.slice(at,n),<code>{text.slice(n+token.length,close)}</code>);
+   at=pattern.lastIndex=close+token.length;continue;
+  }
+  pieces.push(text.slice(at,n));
+  if(token.startsWith("**"))pieces.push(<strong>{inline(token.slice(2,-2),depth+1)}</strong>);
   else {const split=token.indexOf("](");const label=token.slice(1,split),url=safeLink(token.slice(split+2,-1));pieces.push(url?<a href={url} target="_blank" rel="noopener noreferrer">{inline(label,depth+1)}</a>:token);}
   at=n+token.length;
  }pieces.push(text.slice(at));return pieces;
@@ -45,8 +63,9 @@ function blocks(source:string):Block[]{
    const ordered=!!list[3],start=ordered?Number(list[3]):undefined,items:string[]=[],depths:number[]=[],orders:boolean[]=[];let stack:number[]=[];
    while(n<lines.length){
     // 空行后若是嵌套条目或同类顶层条目，仍属同一个（松散）列表 / After blank lines, a nested item or a same-type top-level item continues the (loose) list.
-    if(!lines[n].trim()){let k=n+1;while(k<lines.length&&!lines[k].trim())k++;const after=k<lines.length?lines[k].match(LIST):null;if(after&&(after[1].replace(/\t/g,"    ").length>=stack[0]+2||!!after[3]===ordered)){n=k;continue;}break;}
-    const m=lines[n].match(LIST);if(!m)break;
+    if(!lines[n].trim()){n++;continue;}
+    // 分隔线和表格优先级高于列表 / Keep block precedence even between list items.
+    const m=lines[n].match(LIST);if(!m||RULE.test(lines[n])||isTable(lines,n))break;
     const indent=m[1].replace(/\t/g,"    ").length,next=stack.slice();
     while(next.length>1&&indent<next[next.length-1])next.pop();
     if(!next.length||indent>=next[next.length-1]+2)next.push(indent);else if(next.length===1)next[0]=Math.min(next[0],indent);
