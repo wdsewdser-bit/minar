@@ -50,6 +50,39 @@ export interface MessageListProps {
   onFeedback: (text: string) => void;
 }
 
+// Trust only the envelope: raw tool output can look like a failure even on success.
+function backgroundJob(m: TimelineMessage): string | undefined {
+  const job = m.notification;
+  if (job?.kind !== "job.bridge" || (job.job_kind !== "run_code" && job.job_kind !== "exec")) return;
+  const status = new Map([
+    ["succeeded", "执行成功"], ["failed", "执行失败"], ["interrupted", "已中断"],
+    ["cancelled", "已取消"], ["timed_out", "已超时"],
+  ]).get(job.status) ?? "有新结果";
+  return `${job.job_kind} · ${status}${Number.isInteger(job.exit_code) ? " · 退出码 " + job.exit_code : ""}`;
+}
+
+function NotificationBody(props: { msg: TimelineMessage; onLoadFull: MessageListProps["onLoadFull"] }) {
+  const job = createMemo(() => backgroundJob(props.msg));
+  const [open, setOpen] = createSignal(false);
+  return <>
+    <div class="msg-meta"><span class="role">{job() ? "后台任务" : "系统通知"}</span><MessageTime at={props.msg.at_ms} /></div>
+    <Show when={job()} fallback={<div>{props.msg.text}</div>}>
+      {(summary) => <>
+        <div>{summary()}</div>
+        <details class="raw" onToggle={e => setOpen(e.currentTarget.open)}>
+          <summary>查看原始输出</summary>
+          <Show when={open()}>
+            <pre>{props.msg.text}</pre>
+            <Show when={props.msg.contentDeferred}>
+              <button type="button" class="btn-link" onClick={() => void props.onLoadFull(props.msg)}>加载完整正文</button>
+            </Show>
+          </Show>
+        </details>
+      </>}
+    </Show>
+  </>;
+}
+
 const isTurnInput = (m: TimelineMessage) => m.role === "user" || m.role === "system_notification";
 
 const NOTABLE_STATUS = new Set(["failed", "uncertain", "partial", "interrupted", "cancelled"]);
@@ -202,8 +235,7 @@ export function MessageList(props: MessageListProps) {
                 <>
                   <Show when={msg().role !== "system_notification"} fallback={
                     <article class="msg job-notification" data-message-id={id}>
-                      <div class="msg-meta"><span class="role">系统通知</span><MessageTime at={msg().at_ms} /></div>
-                      <div>{msg().text}</div>
+                      <NotificationBody msg={msg()} onLoadFull={props.onLoadFull} />
                       <Show when={inputDelivery().get(id)?.label}>{(label) => <div class="inline-note" role="status">{label()}</div>}</Show>
                     </article>
                   }>
