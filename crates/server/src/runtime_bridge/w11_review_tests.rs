@@ -3994,6 +3994,109 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
 
 }
 
+
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn hot_persistent_success_queues_exactly_one_fresh_turn() {
+    exercise_persistent_hot_verdict(true).await;
+}
+
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn hot_persistent_failed_switch_resumes_original_turn_with_no_cue() {
+    exercise_persistent_hot_verdict(false).await;
+}
+
+async fn exercise_persistent_hot_verdict(switched: bool) {
+    let f = Fixture::new();
+    let model_id = harness_providers::chatgpt::persistent::MODEL;
+    let provider = || ProviderEntry {
+        id:"chatgpt".into(),kind:"chatgpt".into(),base_url:String::new(),
+        models:vec![model_id.into()],has_key:true,provider:Some(f.model.clone()),
+    };
+    let old = &f.service;
+    old.registry.register(provider());
+    old.registry.chatgpt.set_test_account("persistent-owner");
+    old.registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let queued = Arc::new(AtomicBool::new(false));
+    let queued_tool = queued.clone();
+    let model = f.model.clone();
+    let weak = Arc::downgrade(old);
+    old.registry.agy_mcp().set_hot_deployer(move |sid, _| {
+        let (weak,queued,model) = (weak.clone(),queued_tool.clone(),model.clone());
+        Box::pin(async move {
+            let service = weak.upgrade().unwrap();
+            let run = model.requests.lock().unwrap()[0].run_id.clone();
+            service.registry.chatgpt.pin_test_persistent_run(run.as_str());
+            service.hot_arm_session(&sid, 59).await?;
+            queued.store(true, Ordering::Release);
+            Ok(json!({"ok":true,"status":"queued","deploy_id":59}))
+        })
+    });
+    let workspace = f._dir.path().join("persistent-hot-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let sid = old.session_create(&f.admin, command("persistent-hot-create", json!({
+        "workspace_path":workspace, "policy_id":"auto_approve", "thinking":"persistent",
+        "explicit_model":format!("chatgpt/{model_id}"),
+        "features_override":{"tool_surface_mode":"classic_tools","enable_prefetch":false,
+            "enable_rationale":false,"enable_turn_quota":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.model.scripts.lock().unwrap().extend([
+        vec![
+            ModelEvent::ToolCall { call_id: CallId::new("persistent-write"), name:"write".into(),
+                input:json!({"path":"written.txt","content":"exactly once"}) },
+            ModelEvent::ToolCall { call_id: CallId::new("persistent-deploy"), name:"deploy_hot".into(),
+                input:json!({"release_dir":f._dir.path()}) },
+        ],
+        vec![ModelEvent::TextDelta {text:"done".into()}],
+    ]);
+    old.turn_send(&f.admin, command("persistent-hot-send",json!({
+        "session_id":sid,"content":[{"type":"text","text":"write and deploy"}],"skip_prefetch":true
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !queued.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+
+    let gate = crate::HotWriteGate::default();
+    let manifest = old.hot_fence_manifest(59, &gate).await.unwrap();
+    let packed: Value = serde_json::from_slice(&manifest).unwrap();
+    assert!(packed["native_turns"][0]["persistent"].is_object());
+    assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+    old.hot_commit_detach(59, &manifest).await.unwrap();
+    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+    registry.register(provider());
+    registry.chatgpt.set_test_account("persistent-owner");
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    registry.agy_mcp().set_hot_deployer(|_,_| Box::pin(async {Err("must not replay deploy".into())}));
+    let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(),dispatcher,registry,
+        old.default_bindings.lock().unwrap().clone()));
+    f.restarts.lock().unwrap().push(new.clone());
+    new.hot_bind_manifest(&manifest).await.unwrap();
+    new.hot_attach_after_go(&manifest).await.unwrap();
+    // Production GO primes the genuine native route; keep this acceptance offline.
+    new.registry.register(provider());
+    assert_eq!(f.model.requests.lock().unwrap().len(), 1, "no request until the keeper verdict");
+    let line = if switched {"[部署 59] 已切换到 next。"} else {"[部署 59] 未切换：candidate refused。"};
+    new.hot_resume_native(59,Some(&sid),Some(line)).await.unwrap();
+    new.hot_resume_native(59,Some(&sid),Some(line)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while f.events(&sid,"run.finished").len() < if switched {2} else {1} {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("no terminal result: {:?}, pending: {:?}",
+        f.events(&sid,"run.finished"), old.store.list_undelivered_job_notifications(Some(&sid)).unwrap()
+            .iter().map(|r|r.kind.clone()).collect::<Vec<_>>()));
+    let reqs = f.model.requests.lock().unwrap();
+    assert_eq!(reqs.len(),2,"exactly one next request");
+    assert_eq!(reqs[0].thinking,ThinkingLevel::Persistent);
+    assert_eq!(reqs[1].thinking,ThinkingLevel::Persistent);
+    assert_eq!(reqs[0].run_id != reqs[1].run_id,switched);
+    let next = serde_json::to_string(&reqs[1].messages).unwrap();
+    assert_eq!(next.contains("不要重跑已执行的工具"),switched);
+    assert_eq!(f.events(&sid,"tool.state").iter()
+        .filter(|e|e["call_id"]=="persistent-write" && e["state"]=="completed").count(),1);
+    assert_eq!(std::fs::read_to_string(workspace.join("written.txt")).unwrap(),"exactly once");
+}
+
 /// No keeper socket or real model: run the same fence/bind/GO calls as the keeper.
 #[harness_fixture_test::test]
 async fn hot_handoff_preserves_only_session_always_approval() {

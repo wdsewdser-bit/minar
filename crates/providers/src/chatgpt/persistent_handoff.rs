@@ -2,6 +2,14 @@
 //! encrypted state, prepared wire or bearer is copied between accounts.
 use super::*;
 
+/// Local, non-secret state needed if the old release has to reattach.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct HotPersistentState {
+    account: String,
+    started_at_ms: i64,
+    policy: super::super::persistent::Policy,
+}
+
 pub struct PersistentHandoff {
     source: String,
     target: Account,
@@ -24,6 +32,32 @@ fn below_threshold(account: &Account, now: i64, threshold: u8) -> bool {
 }
 
 impl ChatGptSession {
+    pub fn export_hot_persistent(&self, run: &str) -> Option<HotPersistentState> {
+        let (account, started_at) = self.persistent_runs.lock().unwrap().get(run)?.clone();
+        if self.current_account_key().as_deref() != Some(account.as_str()) { return None; }
+        let policy = self.persistent_policy.lock().unwrap().as_ref()
+            .filter(|(key, _)| key == &account).map(|(_, p)| p.clone());
+        #[cfg(feature = "test-support")]
+        let policy = policy.or_else(|| self.test_account.lock().unwrap().as_ref().map(|_| super::super::persistent::Policy {
+            budget_seconds: 86_400, refresh_seconds: None,
+        }));
+        Some(HotPersistentState { account, started_at_ms: started_at.timestamp_millis(), policy: policy? })
+    }
+
+    pub async fn restore_hot_persistent(&self, run: &str, state: HotPersistentState) -> bool {
+        let _op = self.operation.lock().await;
+        if self.current_account_key().is_none() && self.load().is_err() { return false; }
+        if self.current_account_key().as_deref() != Some(state.account.as_str())
+            || !(1..=86_400).contains(&state.policy.budget_seconds)
+            || state.policy.refresh_seconds.is_some_and(|v| !(1..state.policy.budget_seconds).contains(&v)) {
+            return false;
+        }
+        let Some(started_at) = chrono::DateTime::from_timestamp_millis(state.started_at_ms) else { return false; };
+        *self.persistent_policy.lock().unwrap() = Some((state.account.clone(), state.policy));
+        self.persistent_runs.lock().unwrap().insert(run.to_owned(), (state.account, started_at));
+        true
+    }
+
     pub fn persistent_account_key(&self, run: &str) -> Option<String> {
         self.persistent_runs
             .lock()
