@@ -134,6 +134,22 @@ pub(super) fn notification_session_route(store: &Store, sid: &str) -> Result<Opt
 }
 
 fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<Window> {
+    cached_windows_for(registry, account, now, QuotaUse::Automation)
+}
+
+#[derive(Clone, Copy)]
+enum QuotaUse { Automation, Keeper }
+
+impl QuotaUse {
+    // A stale notice must not permanently retire a keeper. Use each window's own
+    // sample, not the last report time: weekly updates can retain an older 5h row.
+    fn accepts(self, observed: Option<i64>, now: i64) -> bool {
+        matches!(self, Self::Automation)
+            || observed.is_some_and(|at| (-5_000..=300_000).contains(&now.saturating_sub(at)))
+    }
+}
+
+fn cached_windows_for(registry: &ProviderRegistry, account: &str, now: i64, usage: QuotaUse) -> Vec<Window> {
     let mut windows = Vec::new();
     // Inspect weekly first, so a handoff can be written before the 5h stop request.
     for period in [Period::Week, Period::FiveHour] {
@@ -147,6 +163,9 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
                     .as_array()?
                     .iter()
                     .find(|w| w["id"] == period.id())?;
+                if !usage.accepts(w["observed_at_ms"].as_i64(), now) {
+                    return None;
+                }
                 Some((w["used_percent"].as_f64()?, w["reset_at_ms"].as_i64()?))
             })
         } else if let Some(key) = account.strip_prefix("gpt:") {
@@ -163,12 +182,13 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
                     w.limit_id == "codex"
                         && w.window_minutes == length
                         && now.saturating_sub(w.observed_at_ms) <= 300_000
+                        && usage.accepts(Some(w.observed_at_ms), now)
                 })
                 .and_then(|w| Some((w.used_percent, w.reset_at_ms?)))
         } else if account.starts_with("agy:") {
             registry.agy_bridge().and_then(|b| {
                 let cache = b.cached_usage();
-                if cache.stale {
+                if cache.stale || !usage.accepts(cache.observed_at_ms, now) {
                     return None;
                 }
                 let snap = cache.snapshot?;
@@ -204,6 +224,15 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
 }
 
 impl ProviderRegistry {
+    /// Do not run usage.get (which requests fresh GPT usage for *every* provider).
+    /// Bridge samples and quota resets use Unix wall time, independent of the
+    /// scheduler's monotonic TTL clock. Never substitute a weekly limit.
+    pub(crate) fn keeper_quota(&self, req: &harness_types::PreparedRequest) -> Option<f64> {
+        let account = current_account(self, req.provider_id.as_str(), &req.model_id)?;
+        cached_windows_for(self, &account, crate::auth::now_ms(), QuotaUse::Keeper)
+            .into_iter().find(|w| w.period == Period::FiveHour).map(|w| w.used)
+    }
+
     /// Read-only hint for an already rejected keeper probe, never schedules a wake.
     /// A proactive wrap (not yet rejected) or a sibling route's wait is not a hard limit.
     pub(crate) fn keeper_reported_reset_at_ms(
@@ -219,7 +248,7 @@ impl ProviderRegistry {
                 |r| r.get::<_, Option<i64>>(0),
             )?)
         }).ok().flatten());
-        cached_windows(self, &account, now).into_iter()
+        cached_windows_for(self, &account, now, QuotaUse::Keeper).into_iter()
             .filter(|w| w.used >= 100.0)
             .map(|w| w.reset)
             .chain(rejected_wait)

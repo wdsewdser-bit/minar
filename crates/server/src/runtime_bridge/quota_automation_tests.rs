@@ -622,6 +622,16 @@ async fn settings_are_enabled_by_default_and_patch_persisted() {
     f.shutdown().await;
 }
 
+#[test]
+fn keeper_ignores_old_or_unknown_windows_without_changing_quota_automation() {
+    let now = 1_000_000;
+    assert!(QuotaUse::Keeper.accepts(Some(now - 300_000), now));
+    for old in [None, Some(now - 300_001), Some(now + 60_000)] {
+        assert!(!QuotaUse::Keeper.accepts(old, now));
+        assert!(QuotaUse::Automation.accepts(old, now));
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_cache_keeper_stops_at_reported_five_hour_limit() {
     let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
