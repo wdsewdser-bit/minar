@@ -710,6 +710,18 @@ impl Auth {
         loopback: bool,
         at: i64,
     ) -> Result<(PairGrant, String)> {
+        self.consume_at_ingress(secret, label, kind, loopback, loopback, at)
+    }
+    /// `loopback_ingress` 只按真实入口选择短码限流预算 / `loopback_ingress` picks the short-code budget from the real ingress only.
+    pub fn consume_at_ingress(
+        &self,
+        secret: &str,
+        label: &str,
+        kind: &str,
+        loopback: bool,
+        loopback_ingress: bool,
+        at: i64,
+    ) -> Result<(PairGrant, String)> {
         let short = canonical_pair_code(secret).is_some();
         if !(short || valid_secret(secret))
             || label.trim().is_empty()
@@ -718,7 +730,7 @@ impl Auth {
         {
             return Err(Error::invalid());
         }
-        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[usize::from(loopback)].admit(at) {
+        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[usize::from(loopback_ingress)].admit(at) {
             return Err(Error::rpc(-32001, "PAIR_CODE_RATE_LIMITED"));
         }
         if !loopback && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {

@@ -716,3 +716,25 @@ async fn lan_host_and_origin_entries_are_exact_and_not_interchangeable() {
         .check(&f.headers(LOOPBACK_HOST, Some(LAN_ORIGIN)))
         .is_ok());
 }
+
+#[tokio::test]
+async fn lan_short_code_flood_does_not_rate_limit_loopback_native_pairing() {
+    let f = Fixture::new();
+    let junk = |kind: &str| json!({"code_or_token":"ZZZZ-ZZZZ","label":"junk","client_kind":kind});
+    for _ in 0..12 {
+        let (status, _, body) = f
+            .http(true, "POST", "/auth/pair/consume", LAN_HOST, Some(LAN_ORIGIN), None, junk("web"))
+            .await;
+        assert_eq!(body["error"]["message"], "UNAUTHENTICATED", "{status} {body}");
+    }
+    let (_, _, body) = f
+        .http(true, "POST", "/auth/pair/consume", LAN_HOST, Some(LAN_ORIGIN), None, junk("web"))
+        .await;
+    assert_eq!(body["error"]["message"], "PAIR_CODE_RATE_LIMITED", "{body}");
+    // 本机原生客户端不带 Origin，但走真实回环入口，使用本机预算 / Origin-less native pairing on loopback keeps the local budget.
+    let (status, _, body) = f
+        .http(false, "POST", "/auth/pair/consume", LOOPBACK_HOST, None, None, junk("native"))
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["message"], "UNAUTHENTICATED", "{body}");
+}

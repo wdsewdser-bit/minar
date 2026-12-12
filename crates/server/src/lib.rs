@@ -680,11 +680,12 @@ async fn consume(
     }
     // 无 Origin 原生配对仍必须提供一次性码；主密钥不经 HTTP 返回 / Native pairing needs a one-shot code; the master key is never returned over HTTP.
     let (mut grant, token) = tokio::task::spawn_blocking(move || {
-        server.auth.consume(
+        server.auth.consume_at_ingress(
             &input.code_or_token,
             &input.label,
             &input.client_kind,
             local,
+            !lan,
             auth::now_ms(),
         )
     })
