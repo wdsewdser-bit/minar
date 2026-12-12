@@ -3,9 +3,10 @@
 use harness_types::backend::{RequestCapabilities, SquashStrategy, TokenUsage};
 use harness_types::events::{Block, Message, NoteTag, Role};
 use harness_types::features::{ContextLimits, HarnessFeatures};
+use harness_types::MessageId;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::{
     count_token_chars, estimate_tokens, normalize_message, normalize_newlines,
@@ -154,7 +155,8 @@ pub fn evaluate_handoff(
         HandoffAction::ForceHandoff {
             reason: HandoffReason::ForceThreshold,
         }
-    } else if idle_secs > capabilities.cache_ttl_secs
+    } else if capabilities.cache_ttl_secs > 0
+        && idle_secs > capabilities.cache_ttl_secs
         && meets_ratio_threshold(
             current_usage_tokens,
             effective_limit,
@@ -312,7 +314,7 @@ pub struct SkeletalTower {
     pub tier3_tokens: u64,
     pub total_tokens: u64,
     /// 第一级 Pin 永驻项是否超出 tier1_tokens 软预算（永驻项绝不丢弃，仅置位告警标记）。
-    /// True if permanent pinned items alone exceed tier1_tokens (pins are never evicted).
+    /// True if message pin previews had to be shortened or the permanent pins exceed the Tier 1 soft budget.
     pub pinned_overflow: bool,
     /// 因超出第三级预算而被移出近期流、可压缩为章节卡的消息 seq 列表。
     /// Message seqs evicted from Tier 3 due to budget, candidates for chapter_card compression.
@@ -532,27 +534,63 @@ impl LineTokenTracker {
     }
 }
 
+const TIER1_HEADER: &str = "[L3.1 核心账本与 Pin 永驻]";
+const TIER3_HEADER: &str = "[L3.3 近期抽骨对话流]";
+
 /// 构建 15k 三级抽骨记忆塔（纯函数，字节确定性输出）。
 /// Build the 3-level skeletal memory tower (pure & byte-deterministic).
 pub fn build_skeletal_tower(
     input: &SkeletalTowerInput,
     features: &HarnessFeatures,
 ) -> SkeletalTower {
+    build_skeletal_tower_with_live_pins(input, features, &BTreeSet::new())
+}
+
+/// Skip tower bodies already retained verbatim in the API child's live messages.
+/// Only use this when those messages will actually be sent in the new window.
+pub fn build_skeletal_tower_with_live_pins(
+    input: &SkeletalTowerInput,
+    features: &HarnessFeatures,
+    live_pins: &BTreeSet<MessageId>,
+) -> SkeletalTower {
     if !features.enable_skeletal_handoff {
         return SkeletalTower::disabled();
     }
 
-    let normalized_messages: Vec<Message> = input.messages.iter().map(normalize_message).collect();
-
-    // -------------------------------------------------------------------------
-    // Tier 1: 核心账本 + 📌 Pin 永驻项（含 Pin 消息）+ 未闭合优先 <note> + 热文件
-    // -------------------------------------------------------------------------
-    let (tier1_text, tier1_tokens, pinned_overflow) = build_tier1(input, &normalized_messages);
-
-    // 受 budget.total_tokens (默认 15k) 总闸门约束：若 Tier 1 Pin 溢出则压减后续层级预算
-    // Enforce total_tokens gate across Tier 1 -> Tier 2 -> Tier 3.
-    let remaining_after_t1 = input.budget.total_tokens.saturating_sub(tier1_tokens);
-    let effective_t2_budget = input.budget.tier2_tokens.min(remaining_after_t1);
+    let messages = fold_expired_images(&input.messages, input.image_ttl_turns);
+    let latest_user = messages.iter().rev().find(|msg| msg.is_real_user_input());
+    // A latest input retained in the live window or already projected as a pin has
+    // its own place. Otherwise reserve its Tier 3 space before admitting old pins/cards.
+    let recent: Vec<_> = messages
+        .iter()
+        .filter(|msg| !msg.is_pinned && !live_pins.contains(&msg.id))
+        .filter_map(|message| {
+            skeletonize_message(message).map(|line| RenderedTier3Msg { message, line })
+        })
+        .collect();
+    let latest_user_idx = latest_user.and_then(|user| {
+        recent.iter().rposition(|entry| entry.message.id == user.id)
+    });
+    let user_reserve = latest_user_idx.map_or(0, |idx| {
+        let line = &recent[idx].line;
+        estimate_tokens(TIER3_HEADER)
+            .saturating_add(estimate_tokens(line))
+            .saturating_add(1)
+            .min(input.budget.tier3_tokens)
+            .min(input.budget.total_tokens.saturating_sub(estimate_tokens(TIER1_HEADER) + 2))
+    });
+    let old_history_budget = input.budget.total_tokens.saturating_sub(user_reserve + 2);
+    let (tier1_text, tier1_tokens, pinned_overflow) = build_tier1(
+        input,
+        &messages,
+        live_pins,
+        latest_user.map(|m| &m.id),
+        old_history_budget,
+    );
+    let effective_t2_budget = input
+        .budget
+        .tier2_tokens
+        .min(old_history_budget.saturating_sub(tier1_tokens));
 
     // -------------------------------------------------------------------------
     // Tier 2: 远古历史章节卡目录（连续后缀，保留 user_quotes 与 [start_seq..end_seq]）
@@ -567,16 +605,14 @@ pub fn build_skeletal_tower(
         .saturating_sub(tier1_tokens)
         .saturating_sub(tier2_tokens)
         .saturating_sub(section_sep_reserve);
-    let effective_t3_budget = input.budget.tier3_tokens.min(remaining_after_t2);
+    // Non-message pins (e.g. pinned notes) may themselves exceed the soft tower
+    // cap. Even then do not silently drop the latest user's input.
+    let effective_t3_budget = input.budget.tier3_tokens.min(remaining_after_t2.max(user_reserve));
 
-    // -------------------------------------------------------------------------
-    // Tier 3: 近期完整抽骨纯文字对话流（连续后缀不跳孔 + 必留最后一轮用户输入 + Pin 永驻）
-    // -------------------------------------------------------------------------
     let (tier3_text, tier3_tokens, chapter_compression_candidate_seqs) = build_tier3(
-        &normalized_messages,
-        input.image_ttl_turns,
+        &recent,
         effective_t3_budget,
-        features,
+        latest_user_idx,
     );
 
     let mut sections = Vec::new();
@@ -607,13 +643,34 @@ pub fn build_skeletal_tower(
     }
 }
 
-fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (String, u64, bool) {
-    let mut tracker = LineTokenTracker::default();
-    tracker.push("[L3.1 核心账本与 Pin 永驻]".to_string());
+struct MessagePin<'a> {
+    id: &'a str,
+    prefix: String,
+    body: String,
+    source_seq: Option<u64>,
+}
 
-    // 1. 📌 所有 Pin 永驻项无条件先行写入（绝不因预算淘汰）
-    // 1. All pinned items (PinnedItem, pinned notes, pinned files, pinned messages) are never evicted.
-    let mut sorted_pins = input.pinned_items.clone();
+fn build_tier1(
+    input: &SkeletalTowerInput,
+    messages: &[Message],
+    live_pins: &BTreeSet<MessageId>,
+    latest_user: Option<&MessageId>,
+    hard_limit: u64,
+) -> (String, u64, bool) {
+    let mut tracker = LineTokenTracker::default();
+    tracker.push(TIER1_HEADER.to_owned());
+
+    // Keep one projection per message ID, not per sequence or by matching text.
+    // Prefer the rich projection while the structured message is still available;
+    // older snapshots can still render just the durable Pin record.
+    let mut pinned_msgs: Vec<_> = messages.iter().filter(|m| m.is_pinned).collect();
+    pinned_msgs.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+    let by_id: HashMap<_, _> = pinned_msgs.iter().map(|m| (m.id.as_str(), *m)).collect();
+    let mut seen_messages = HashSet::new();
+    let live_ids: HashSet<_> = live_pins.iter().map(MessageId::as_str).collect();
+    let mut message_pins = Vec::new();
+
+    let mut sorted_pins: Vec<_> = input.pinned_items.iter().collect();
     sorted_pins.sort_by(|a, b| {
         a.source_seq
             .cmp(&b.source_seq)
@@ -622,19 +679,36 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.content.cmp(&b.content))
     });
-    for pin in &sorted_pins {
-        let seq_hint = pin
-            .source_seq
-            .map(|s| format!(" @#{}", s))
-            .unwrap_or_default();
-        let line = format!(
-            "- 📌 [PIN:{}{}] {}: {}",
+    for pin in sorted_pins {
+        let source = (pin.kind == "message")
+            .then(|| by_id.get(pin.id.as_str()).copied())
+            .flatten();
+        let source_seq = source.map(|m| m.seq).or(pin.source_seq);
+        let seq_hint = source_seq.map(|s| format!(" @#{s}")).unwrap_or_default();
+        let prefix = format!(
+            "- 📌 [PIN:{}{}] {}: ",
             normalize_newlines(&pin.kind),
             seq_hint,
             normalize_newlines(&pin.title),
-            normalize_newlines(&pin.content)
         );
-        tracker.push(line);
+        if pin.kind != "message" {
+            tracker.push(format!("{prefix}{}", normalize_newlines(&pin.content)));
+        } else if seen_messages.insert(pin.id.as_str()) && !live_ids.contains(pin.id.as_str()) {
+            let body = source
+                .and_then(render_pinned_message)
+                .unwrap_or_else(|| normalize_newlines(&pin.content));
+            message_pins.push(MessagePin { id: &pin.id, prefix, body, source_seq });
+        }
+    }
+    for msg in pinned_msgs {
+        if seen_messages.insert(msg.id.as_str()) && !live_pins.contains(&msg.id) {
+            message_pins.push(MessagePin {
+                id: msg.id.as_str(),
+                prefix: format!("- 📌 [MSG #{}] ", msg.seq),
+                body: render_pinned_message(msg).unwrap_or_else(|| normalize_newlines(&msg.skeletal_summary)),
+                source_seq: Some(msg.seq),
+            });
+        }
     }
 
     // Bridge appends have distinct IDs, and notes retain append order across checkpoints and replay.
@@ -691,21 +765,12 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
         ));
     }
 
-    // 消息级 Pin 永驻索引：保护未重复写入 pinned_items 的 Message { is_pinned: true }
-    let mut pinned_msgs: Vec<&Message> = normalized_messages
-        .iter()
-        .filter(|m| m.is_pinned)
-        .collect();
-    pinned_msgs.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.0.cmp(&b.id.0)));
-    for m in pinned_msgs {
-        if let Some(rendered) = render_pinned_message(m) {
-            tracker.push(format!("- 📌 [MSG #{}] {}", m.seq, rendered));
-        }
-    }
-
-    let pinned_overflow = tracker.current_tokens() > input.budget.tier1_tokens;
-
-    let limit = input.budget.tier1_tokens;
+    // Reserve all pin index lines before spending the remaining room on bodies.
+    // A pinned latest input gets first claim; always leave a durable #seq for a shortened pin.
+    message_pins.sort_by_key(|pin| latest_user.is_none_or(|id| id.as_str() != pin.id));
+    let shortened_pins = push_message_pins(&mut tracker, message_pins, hard_limit);
+    let pinned_overflow = shortened_pins || tracker.current_tokens() > input.budget.tier1_tokens;
+    let limit = input.budget.tier1_tokens.min(hard_limit);
     // Reconstruct the previous renderer's exact starting budget if a historical Pin changed size.
     let mut legacy = reserve_bridge_notes.then(|| {
         let mut prefix = LineTokenTracker::default();
@@ -765,13 +830,55 @@ fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (
             f.rev_short,
             f.last_touched_seq
         );
-        if tracker.tokens_if_push(&line) <= input.budget.tier1_tokens {
+        if tracker.tokens_if_push(&line) <= limit {
             tracker.push(line);
         }
     }
 
     let (text, tokens) = tracker.finish();
     (text, tokens, pinned_overflow)
+}
+
+fn push_message_pins(
+    tracker: &mut LineTokenTracker,
+    pins: Vec<MessagePin<'_>>,
+    limit: u64,
+) -> bool {
+    let pins: Vec<_> = pins.into_iter().map(|pin| {
+        let hint = pin.source_seq.map_or_else(
+            || "[原文见消息记录]".to_owned(),
+            |seq| format!("[原文见 #{seq}]"),
+        );
+        let full = format!("{}{}", pin.prefix, pin.body);
+        let reference = format!("{}{hint}", pin.prefix);
+        let reserve = if pin.body.is_empty() {
+            estimate_tokens(&reference)
+        } else {
+            estimate_tokens(&full).min(estimate_tokens(&reference))
+        } + 1;
+        (pin, hint, full, reference, reserve)
+    }).collect();
+    let mut remaining = pins.iter().map(|(_, _, _, _, reserve)| *reserve).sum::<u64>();
+    let mut shortened = false;
+    for (pin, hint, full, reference, reserve) in pins {
+        remaining -= reserve;
+        let available = limit.saturating_sub(remaining);
+        if !pin.body.is_empty()
+            && (tracker.tokens_if_push(&full) <= available || estimate_tokens(&full) <= estimate_tokens(&reference))
+        {
+            tracker.push(full);
+            continue;
+        }
+        shortened |= !pin.body.is_empty();
+        let room = available.saturating_sub(tracker.tokens_if_push(&reference) + 1);
+        let excerpt = truncate_to_token_budget(&pin.body, room);
+        tracker.push(if excerpt.is_empty() {
+            reference
+        } else {
+            format!("{}{excerpt} {hint}", pin.prefix)
+        });
+    }
+    shortened
 }
 
 fn push_tier1_summary(tracker: &mut LineTokenTracker, summary: &str, limit: u64) {
@@ -926,7 +1033,7 @@ fn render_pinned_message(msg: &Message) -> Option<String> {
             }
             Block::Image { blob, alt_text } => {
                 let alt = alt_text.as_deref().unwrap_or("原始图像");
-                parts.push(format!("[PIN图像 #{}: {}]", blob.rev_short, alt));
+                parts.push(format!("[📌 保留图像 #{}: {}]", blob.rev_short, alt));
             }
             Block::ToolUse { name, rationale, .. } => {
                 let rat = rationale
@@ -1083,188 +1190,74 @@ fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {
     (text, tokens)
 }
 
-struct RenderedTier3Msg {
-    seq: u64,
-    is_user: bool,
-    is_pinned: bool,
+struct RenderedTier3Msg<'a> {
+    message: &'a Message,
     line: String,
 }
 
 fn build_tier3(
-    messages: &[Message],
-    image_ttl_turns: u64,
+    rendered: &[RenderedTier3Msg<'_>],
     budget_tokens: u64,
-    features: &HarnessFeatures,
+    latest_user_idx: Option<usize>,
 ) -> (String, u64, Vec<u64>) {
-    if messages.is_empty() || budget_tokens == 0 {
-        return (String::new(), 0, Vec::new());
+    let mut tracker = LineTokenTracker::default();
+    tracker.push(TIER3_HEADER.to_owned());
+    let mut start = rendered.len();
+    while start > 0 && tracker.tokens_if_push(&rendered[start - 1].line) <= budget_tokens {
+        start -= 1;
+        tracker.push(rendered[start].line.clone());
     }
 
-    let folded = fold_expired_images(messages, image_ttl_turns);
-    let mut rendered_msgs: Vec<RenderedTier3Msg> = Vec::new();
-
-    for msg in &folded {
-        if let Some(line) = skeletonize_message(msg, features) {
-            rendered_msgs.push(RenderedTier3Msg {
-                seq: msg.seq,
-                is_user: msg.role == Role::User,
-                is_pinned: msg.is_pinned,
-                line,
-            });
+    let mut user_anchor = None;
+    if let Some(idx) = latest_user_idx.filter(|idx| *idx < start) {
+        let line = &rendered[idx].line;
+        let (prefix, body) = split_tier3_user_prefix(line);
+        let mut header_only = LineTokenTracker::default();
+        header_only.push(TIER3_HEADER.to_owned());
+        let minimum = format!("{prefix}{}", truncate_to_token_budget(body, 4));
+        let required = if header_only.tokens_if_push(line) <= budget_tokens { line } else { &minimum };
+        // Keep the contiguous suffix unless it would displace a latest user
+        // input that fits, or the useful start of an input longer than the tier.
+        // A separate job notification can stay in the suffix across a gap.
+        let has_job_notice = rendered[start..].iter().any(|m| is_job_notice(m.message));
+        if (start > idx + 1 && !has_job_notice) || tracker.tokens_if_push(required) > budget_tokens {
+            start = rendered.len();
+            tracker = header_only;
+        }
+        if tracker.tokens_if_push(line) <= budget_tokens {
+            user_anchor = Some((idx, line.clone()));
+        } else {
+            let room = budget_tokens.saturating_sub(tracker.tokens_if_push(prefix));
+            let excerpt = truncate_to_token_budget(body, room);
+            let candidate = format!("{prefix}{excerpt}").trim_end().to_owned();
+            if tracker.tokens_if_push(&candidate) <= budget_tokens {
+                user_anchor = Some((idx, candidate));
+            }
         }
     }
 
-    if rendered_msgs.is_empty() {
-        return (String::new(), 0, Vec::new());
-    }
-
-    let header = "[L3.3 近期抽骨对话流]".to_string();
-    let (h_ascii, h_non_ascii) = count_token_chars(&header);
-    if h_ascii.div_ceil(4) + h_non_ascii > budget_tokens {
-        let candidates = rendered_msgs
-            .iter()
-            .filter(|m| !m.is_pinned)
-            .map(|m| m.seq)
-            .collect();
+    let (anchor_idx, anchor) = user_anchor.unzip();
+    let candidates = rendered[..start].iter().enumerate()
+        .filter(|(idx, _)| Some(*idx) != anchor_idx)
+        .map(|(_, m)| m.message.seq)
+        .collect();
+    if anchor.is_none() && start == rendered.len() {
         return (String::new(), 0, candidates);
     }
-
-    let last_user_idx = rendered_msgs.iter().rposition(|m| m.is_user);
-    let mut kept_flags = vec![false; rendered_msgs.len()];
-
-    // 1. 先无条件锁定全部消息级 is_pinned 永驻项 / Unconditionally retain all message-level Pins first.
-    for (idx, item) in rendered_msgs.iter().enumerate() {
-        if item.is_pinned {
-            kept_flags[idx] = true;
-        }
-    }
-
-    // 2. 倒序填充连续非 Pin 后缀；遇到第一条放不下的非 Pin 消息立即 break（绝不跳孔）。
-    // 2. Reverse scan for contiguous non-pinned suffix; break immediately on first overflow.
-    let mut tracker = build_tracker_from_flags(&header, &rendered_msgs, &kept_flags);
-    let mut break_at: Option<usize> = None;
-    for idx in (0..rendered_msgs.len()).rev() {
-        if kept_flags[idx] {
-            continue;
-        }
-        if tracker.tokens_if_push(&rendered_msgs[idx].line) <= budget_tokens {
-            tracker.push(rendered_msgs[idx].line.clone());
-            kept_flags[idx] = true;
-        } else {
-            break_at = Some(idx);
-            break;
-        }
-    }
-
-    // 3. 若最后一轮用户输入未入选（包括自身超预算或被后续消息占满预算），保障：
-    //    - 连续后缀不二次跳孔（清空 lu_idx 之后的非 Pin 消息腾出预算，若需要）；
-    //    - 保留 "[#seq USER] " 头部，仅截断正文至剩余预算内；
-    //    - 非 Pin 场景下严格不突破 budget_tokens 总上限。
-    // 3. Guarantee last_user_idx without hole-skipping, body-swallowing, or budget overflow.
-    if let Some(lu_idx) = last_user_idx {
-        if !kept_flags[lu_idx] {
-            // 若在 lu_idx 之后就发生了 break，先清空 (lu_idx + 1).. 非 Pin 消息消除二次跳孔。
-            if break_at.map(|s| s > lu_idx).unwrap_or(false) {
-                for i in (lu_idx + 1)..rendered_msgs.len() {
-                    if !rendered_msgs[i].is_pinned {
-                        kept_flags[i] = false;
-                    }
-                }
-            }
-
-            let (prefix, body) = split_tier3_user_prefix(&rendered_msgs[lu_idx].line);
-            let prefix_tokens = estimate_tokens(prefix);
-            let min_useful_body = estimate_tokens(body).min(4);
-
-            // 若当前剩余预算不足以容纳前缀 + 最小有效正文，则驱逐 (lu_idx + 1).. 全部非 Pin 消息腾出预算。
-            let mut base_tracker = build_tracker_from_flags(&header, &rendered_msgs, &kept_flags);
-            let min_required_line = format!("{}{}", prefix, truncate_to_token_budget(body, min_useful_body));
-            if base_tracker.tokens_if_push(&min_required_line) > budget_tokens {
-                for i in (lu_idx + 1)..rendered_msgs.len() {
-                    if !rendered_msgs[i].is_pinned {
-                        kept_flags[i] = false;
-                    }
-                }
-                base_tracker = build_tracker_from_flags(&header, &rendered_msgs, &kept_flags);
-            }
-
-            // 计算严格不超 budget_tokens 的最大正文可用预算，保留头部仅截断正文。
-            let avail_line_tokens = budget_tokens
-                .saturating_sub(base_tracker.current_tokens())
-                .saturating_sub(1);
-            let mut max_body_tokens = avail_line_tokens.saturating_sub(prefix_tokens);
-            let mut candidate = if max_body_tokens == 0 && prefix_tokens > 0 {
-                // 极窄预算下优先保证前缀 + 非空最小正文，仅当 Pin 已本身超预算时做保底
-                if base_tracker.current_tokens() <= budget_tokens {
-                    let room = budget_tokens.saturating_sub(base_tracker.current_tokens());
-                    let b_tok = room.saturating_sub(prefix_tokens);
-                    format!("{}{}", prefix, truncate_to_token_budget(body, b_tok))
-                } else {
-                    format!("{}{}", prefix, truncate_to_token_budget(body, 4))
-                }
-            } else {
-                format!("{}{}", prefix, truncate_to_token_budget(body, max_body_tokens))
-            };
-
-            // 消除 div_ceil 拼接边界可能多出的 1 token，确保严格 <= budget_tokens（Pin 本身未超限前提下）
-            if base_tracker.current_tokens() <= budget_tokens {
-                while base_tracker.tokens_if_push(&candidate) > budget_tokens {
-                    if max_body_tokens > 0 {
-                        max_body_tokens -= 1;
-                        candidate = format!("{}{}", prefix, truncate_to_token_budget(body, max_body_tokens));
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            if base_tracker.tokens_if_push(&candidate) <= budget_tokens
-                || base_tracker.current_tokens() > budget_tokens
-            {
-                rendered_msgs[lu_idx].line = candidate;
-                kept_flags[lu_idx] = true;
-            }
-        }
-    }
-
-    // 3. 按元素下标追踪淘汰候选集（修复同 seq 消息去重漏记缺陷）
-    let candidate_seqs: Vec<u64> = rendered_msgs
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| !kept_flags[*idx])
-        .map(|(_, m)| m.seq)
-        .collect();
-
-    let kept_lines: Vec<String> = rendered_msgs
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, m)| if kept_flags[idx] { Some(m.line) } else { None })
-        .collect();
-
-    if kept_lines.is_empty() {
-        return (String::new(), 0, candidate_seqs);
-    }
-
-    let mut lines = vec![header];
-    lines.extend(kept_lines);
-    let text = lines.join("\n");
+    let text = std::iter::once(TIER3_HEADER)
+        .chain(anchor.as_deref())
+        .chain(rendered[start..].iter().map(|m| m.line.as_str()))
+        .collect::<Vec<_>>().join("\n");
     let tokens = estimate_tokens(&text);
-    (text, tokens, candidate_seqs)
+    (text, tokens, candidates)
 }
 
-fn build_tracker_from_flags(
-    header: &str,
-    rendered_msgs: &[RenderedTier3Msg],
-    kept_flags: &[bool],
-) -> LineTokenTracker {
-    let mut tracker = LineTokenTracker::default();
-    tracker.push(header.to_string());
-    for (idx, item) in rendered_msgs.iter().enumerate() {
-        if kept_flags[idx] {
-            tracker.push(item.line.clone());
-        }
-    }
-    tracker
+fn is_job_notice(msg: &Message) -> bool {
+    msg.role == Role::User
+        && !msg.is_real_user_input()
+        && msg.native_items.iter().any(|item| {
+            item.backend == "harness" && item.kind == "job_notification"
+        })
 }
 
 fn split_tier3_user_prefix(line: &str) -> (&str, &str) {
@@ -1275,8 +1268,9 @@ fn split_tier3_user_prefix(line: &str) -> (&str, &str) {
     }
 }
 
-fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<String> {
+fn skeletonize_message(msg: &Message) -> Option<String> {
     let role_label = match msg.role {
+        Role::User if is_job_notice(msg) => "NOTICE",
         Role::User => "USER",
         Role::Assistant => "ASSISTANT",
         Role::System => "SYSTEM",
@@ -1294,8 +1288,8 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
             | Block::HarnessNote { .. } => {}
             Block::Text { text } => {
                 let normalized = normalize_newlines(text);
-                // Pin 消息永不脱水长代码块；非 Pin 助手消息按 15 行阈值脱水
-                let processed = if msg.role == Role::Assistant && !msg.is_pinned {
+                // Pinned messages have their own projection in Tier 1.
+                let processed = if msg.role == Role::Assistant {
                     dehydrate_long_code_blocks(&normalized, msg.seq)
                 } else {
                     normalized.trim().to_string()
@@ -1323,14 +1317,10 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("已归档图像");
-                if msg.is_pinned {
-                    parts.push(format!("[📌 保留图像 #{}: {}]", blob.rev_short, summary));
-                } else {
-                    parts.push(format!(
-                        "[图片附件 #{}: 已在第 #{} 轮识别 -> {}]",
-                        blob.rev_short, msg.seq, summary
-                    ));
-                }
+                parts.push(format!(
+                    "[图片附件 #{}: 已在第 #{} 轮识别 -> {}]",
+                    blob.rev_short, msg.seq, summary
+                ));
             }
             Block::SystemSquash { summary, .. } => {
                 let s = normalize_newlines(summary.trim());
@@ -1358,14 +1348,7 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
     if parts.is_empty() {
         None
     } else {
-        let pin_tag = if msg.is_pinned { " 📌PIN" } else { "" };
-        Some(format!(
-            "[#{} {}{}] {}",
-            msg.seq,
-            role_label,
-            pin_tag,
-            parts.join("\n")
-        ))
+        Some(format!("[#{} {}] {}", msg.seq, role_label, parts.join("\n")))
     }
 }
 

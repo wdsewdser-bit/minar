@@ -1690,6 +1690,41 @@ async fn websocket_parallel_read_does_not_block_normal_request() {
     running.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_catalog_reads_do_not_block_replay() {
+    let mut f = Fixture::new();
+    enable_parallel_read_test_runtime(&mut f);
+    let slots = f.server.rpc_read_slots();
+    let held = slots.try_acquire_many(slots.available_permits() as u32).unwrap();
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    ws.feed(parallel_read_request("providers", "provider.list", json!({}))).await.unwrap();
+    ws.feed(parallel_read_request("tiers", "tier.list", json!({}))).await.unwrap();
+    ws.send(parallel_read_request("replay", "event.subscribe", json!({
+        "session_ids": [], "include_global": true, "mode": "baseline"
+    }))).await.unwrap();
+    let first = recv(&mut ws).await;
+    assert_eq!(first["id"], "replay", "catalog queries waiting for permits must not block replay: {first}");
+    assert!(first["result"]["subscription_key"].is_string(), "{first}");
+    loop {
+        let frame = recv(&mut ws).await;
+        if frame["method"] == "subscription.synced" { break; }
+        assert_eq!(frame["method"], "subscription.snapshot", "{frame}");
+    }
+    drop(held);
+    let mut pending = std::collections::BTreeSet::from(["providers", "tiers"]);
+    for _ in 0..2 {
+        let reply = recv(&mut ws).await;
+        let id = reply["id"].as_str().unwrap_or("");
+        assert!(pending.remove(id), "{reply}");
+        assert!(reply["result"][if id == "providers" { "items" } else { "tiers" }].is_array(), "{reply}");
+    }
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
+}
+
 #[tokio::test]
 async fn websocket_parallel_read_observes_preceding_write() {
     let mut f = Fixture::new();

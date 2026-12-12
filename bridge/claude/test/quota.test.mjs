@@ -55,6 +55,41 @@ test('active SDK queries usage proactively then keeps timestamped cache on failu
  await session.initialize({cwd:process.cwd(),model:'haiku'});const turn=await session.sendTurn({prompt:'test',streaming_input:true});await turn.completion;
  const quota=await session.queryUsage();assert.equal(calls,2);assert.equal(quota.windows.find(w=>w.id==='five_hour').used_percent,35);assert.equal(quota.windows.find(w=>w.id==='seven_day').used_percent,20);assert.equal(quota.stale,true);assert.equal(typeof quota.observed_at_ms,'number');assert(!JSON.stringify(events).includes('SECRET'));assert(!events.some(e=>e.event==='stream_message'&&e.data.type==='rate_limit_event'));await session.stop();
 });
+test('quota events and cached RPC replies carry only the latest update, not unrelated local windows', async () => {
+  for (const failedRefresh of [false, true]) {
+    const updates = [];
+    let calls = 0;
+    const session = new ClaudeBridgeSession({
+      quotaMinIntervalMs: 0, quotaResultMinIntervalMs: 0,
+      emitEvent: event => { if (event.event === 'quota') updates.push(event.data); },
+      selfCheckFn: async () => ({ sdk: { available: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] }),
+      sdkQuery: () => ({
+        async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET() {
+          if (++calls === 1) return { rate_limits: { five_hour: { utilization: 35 } } };
+          if (failedRefresh) throw new Error('fixture');
+          return { rate_limits: { seven_day: { utilization: 14 } } };
+        },
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'system', subtype: 'init', session_id: 'A' };
+          yield { type: 'rate_limit_event', rate_limit_info: { rateLimitType: 'seven_day', utilization: 0.13 } };
+          yield { type: 'result', session_id: 'A', is_error: false, result: 'ok' };
+        },
+        close() {},
+      }),
+    });
+    try {
+      await session.initialize({ cwd: process.cwd(), model: 'haiku' });
+      const turn = await session.sendTurn({ prompt: 'fixture', streaming_input: true });
+      await turn.completion;
+      assert.deepEqual(updates.map(u => u.windows.map(w => w.used_percent)), [[35], [13], [failedRefresh ? 13 : 14]]);
+      assert.equal(updates[2].stale, failedRefresh);
+      assert.deepEqual(await session.queryUsageFrame(), updates[2]);
+      assert.equal(calls, 2);
+    } finally {
+      await session.stop();
+    }
+  }
+});
 test('SDK rejection with a generic terminal error preserves its structured reset', async () => {
   const events = [];
   const reset = Math.ceil(Date.now() / 1000) + 3600;

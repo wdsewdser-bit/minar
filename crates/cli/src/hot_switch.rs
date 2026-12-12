@@ -56,8 +56,8 @@ type Phase<T = ()> = Result<T, String>;
 pub(crate) trait Participants: Send {
     /// Start candidate read-only. The old brain is still serving and owns the writer.
     fn prepare(&mut self) -> impl Future<Output = Phase> + Send;
-    /// Ok only after the old writer and ports are released; Err is an explicit refusal by
-    /// the still-serving old brain, not a lost connection interpreted as a refusal.
+    /// Ok only after the old writer and ports are released. On Err, only
+    /// resume_old_after_refusal can confirm that the original writer still serves.
     fn release(&mut self) -> impl Future<Output = Phase<Vec<u8>>> + Send;
     /// Binding/validation allowed; do not admit, migrate, consume suffix or execute before GO.
     fn attach(&mut self, target: Brain, manifest: &[u8]) -> impl Future<Output = Phase> + Send;
@@ -110,7 +110,8 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
     let manifest = match manifest {
         Ok(bytes) => bytes,
         Err(mut reason) => {
-            // The current writer never yielded; never restart it on a preflight refusal.
+            // Keep the original writer on a preflight refusal. If detach may
+            // already have begun, do not resume that writer or attach this manifest.
             if let Err(err) = p.reap(Candidate).await {
                 reason.push_str(&format!("; standby cleanup: {err}"));
             }

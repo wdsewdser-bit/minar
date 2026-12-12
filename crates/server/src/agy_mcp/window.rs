@@ -28,6 +28,9 @@ pub(crate) const AUTO_WAKE_PROMPT: &str = "已换窗。请读账本，只做最�
 const AUTO_WAKE_SUMMARY: &str = "自动换窗：读账本，继续下一步";
 const CALL_NEW: &str = "Call context(action:new) yourself; do not leave the switch to the user for confirmation. Call it immediately after writing the ledger.";
 
+mod anchors;
+use anchors::snippets;
+
 #[cfg(test)]
 mod tests;
 
@@ -59,7 +62,8 @@ pub(super) fn definitions() -> Vec<Value> {
                 "work_style": {"type":"string","description":format!("Optional working method for the next window. Describe which operations can be batched or run in parallel, and which need ordered execution or their own result. Record what worked here, not a fixed batch size. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
                 "anchors": {"type":"array","items":{"type":"object","properties":{
                     "path": byte_string(ANCHOR_PATH_MAX_BYTES),
-                    "text": byte_string(ANCHOR_TEXT_MAX_BYTES)
+                    "text": byte_string(ANCHOR_TEXT_MAX_BYTES),
+                    "rev": {"type":"string","description":"Optional BLAKE3 or rev_short from read. If the file changed, the anchor asks for a fresh read instead of reusing the excerpt.","pattern":"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{64})$"}
                 },"required":["path","text"],"additionalProperties":false}},
                 "evidence": {"type":"array","items":{"type":"integer","minimum":1}}
             }),
@@ -219,6 +223,8 @@ struct Pending {
 struct Anchor {
     path: String,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rev: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -236,6 +242,13 @@ struct Entry {
     anchors: Vec<Anchor>,
     #[serde(default)]
     evidence: Vec<u64>,
+}
+
+/// Read the persisted bridge schema, not arbitrary JSON from inline notes. Do
+/// not re-apply current append budgets to historically valid records.
+pub(crate) fn ledger_evidence(content: &str) -> Option<Vec<u64>> {
+    let entry: Entry = serde_json::from_str(content).ok()?;
+    (entry.evidence.len() <= 12).then_some(entry.evidence)
 }
 
 /// Durable binding between the finished user turn and the single fresh-window wake.
@@ -968,15 +981,17 @@ impl WindowTurn {
     }
 
     fn entries(&self, task: Option<&str>) -> Result<Vec<Value>, String> {
-        self.store.read_with(|c| {
-            let mut q=c.prepare("SELECT n.content FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%' AND (?2 IS NULL OR n.task_key=?2) ORDER BY e.seq DESC LIMIT 100")?;
-            let mut seen=std::collections::HashSet::new();
-            let mut rows=q.query((&self.session,task))?;
-            let mut output=Vec::new();
-            while let Some(row)=rows.next()? {
-                let Ok(value)=serde_json::from_str::<Value>(&row.get::<_,String>(0)?) else { continue };
-                if task.is_some() || seen.insert(value["task_id"].as_str().unwrap_or("").to_owned()) { output.push(value); }
-                if output.len()==25 { break; }
+        self.store.read_with(|db| {
+            let Some(task) = task else {
+                return harness_store::queries::latest_bridge_ledger(db, &self.session, None);
+            };
+            let mut stmt = db.prepare("SELECT n.content FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%' AND n.task_key=?2 ORDER BY e.seq DESC LIMIT 100")?;
+            let mut rows = stmt.query((&self.session, task))?;
+            let mut output = Vec::new();
+            while let Some(row) = rows.next()? {
+                let Ok(value) = serde_json::from_str::<Value>(&row.get::<_, String>(0)?) else { continue };
+                output.push(value);
+                if output.len() == 25 { break; }
             }
             Ok(output)
         }).map_err(|e| e.to_string())
@@ -1388,6 +1403,9 @@ impl Entry {
             if !relative_path(&anchor.path) || anchor.text.trim().is_empty() {
                 return Err(format!("anchors[{i}] requires a workspace-relative path and nonempty text"));
             }
+            if anchor.rev.as_deref().is_some_and(|rev| !anchors::valid_revision(rev)) {
+                return Err(format!("anchors[{i}].rev must be a BLAKE3 digest (64 hex digits) or rev_short (8 hex digits)"));
+            }
         }
         Ok(())
     }
@@ -1401,65 +1419,6 @@ fn relative_path(path: &str) -> bool {
         && std::path::Path::new(path)
             .components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
-}
-
-fn snippets(workspace: &std::path::Path, entries: &[Value]) -> String {
-    use std::io::Read;
-    let mut out = String::new();
-    for entry in entries
-        .iter()
-        .filter(|e| matches!(e["status"].as_str(), Some("in_progress" | "blocked")))
-    {
-        for anchor in entry["anchors"].as_array().into_iter().flatten() {
-            let path = anchor["path"].as_str().unwrap_or_default();
-            let text = anchor["text"].as_str().unwrap_or_default();
-            if text.is_empty() || !relative_path(path) {
-                continue;
-            }
-            let excerpt = (|| {
-                let target = std::fs::canonicalize(workspace.join(path)).ok()?;
-                if !target.starts_with(workspace) || !target.is_file() {
-                    return None;
-                }
-                const MAX_ANCHOR_FILE_BYTES: u64 = 512 * 1024;
-                let file = std::fs::File::open(target).ok()?;
-                // Skip large files without a body read; keep the hard cap if the file grows after stat.
-                if file.metadata().ok()?.len() > MAX_ANCHOR_FILE_BYTES { return None; }
-                let mut bytes = Vec::new();
-                file.take(MAX_ANCHOR_FILE_BYTES + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                if bytes.len() as u64 > MAX_ANCHOR_FILE_BYTES {
-                    return None;
-                }
-                let content = String::from_utf8(bytes).ok()?;
-                let mut matches = content.match_indices(text);
-                let (pos, _) = matches.next()?;
-                if matches.next().is_some() {
-                    return None;
-                }
-                let line = content[..pos].bytes().filter(|c| *c == b'\n').count();
-                Some(format!(
-                    "line {}:\n{}",
-                    line + 1,
-                    content
-                        .lines()
-                        .skip(line.saturating_sub(3))
-                        .take(9)
-                        .flat_map(|s| s.chars().take(160).chain(std::iter::once('\n')))
-                        .collect::<String>()
-                ))
-            })()
-            .unwrap_or_else(|| {
-                "Anchor moved, ambiguous, or unavailable; inspect the file before editing.".into()
-            });
-            out.push_str(&format!("\n{path} {excerpt}\n"));
-            if out.len() > 7500 {
-                return out;
-            }
-        }
-    }
-    out
 }
 
 pub(super) async fn handle(

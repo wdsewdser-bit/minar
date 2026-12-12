@@ -1,0 +1,6 @@
+.receipt-content { display: flex; flex-direction: column; gap: var(--s2); max-height: min(57dvh, 33rem); overflow: auto; }
+.receipt-content h4 { margin: var(--s2) 0 0; }
+.receipt-content dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr); gap: var(--s1) var(--s2); margin: 0; }
+.receipt-content dd { margin: 0; overflow-wrap: anywhere; }
+.receipt-content small { display: inline-block; }
+.receipt-attempt dl { padding: var(--s2); }

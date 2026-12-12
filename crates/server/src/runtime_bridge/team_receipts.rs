@@ -64,6 +64,52 @@ pub(super) fn bash(
     result
 }
 
+pub(super) fn exact_verify<T>(
+    job: Option<&ReceiptJob>, root: &Path, args: &Value,
+    execute: impl FnOnce() -> Result<(Value, T), ToolsError>,
+) -> Result<(Value, T), ToolsError> {
+    let Some(job) = job else { return execute(); };
+    let Some((cwd, profile)) = job.store.read_with(|db| team::exact_check(db, &job.child, &job.job))?
+        else { return execute(); };
+    if args["require_exact"].as_bool() != Some(true)
+        || args.get("pytest_bin").is_some()
+        || args["targets"] != serde_json::json!(profile.targets)
+        || args["proof_paths"] != serde_json::json!(profile.proof_paths)
+        || !same_cwd(root, args["cwd"].as_str().unwrap_or("."), &cwd)
+    {
+        // Other checks may be useful to the model, but cannot satisfy this card.
+        return execute();
+    }
+    let (child, id) = (job.child.clone(), job.job.clone());
+    let ticket = job.store.write_with(move |tx, _| team::begin_exact_check(tx, &child, &id))?;
+    if ticket.is_some() && (profile.frozen_fixtures.is_empty()
+        || harness_tools::exact_pytest_fixtures(root, &cwd, &profile.targets)? != profile.frozen_fixtures)
+    {
+        return Err(ToolsError::InvalidArgument("Frozen pytest fixture changed; the team check needs the owner's original test files".to_owned()));
+    }
+    let (out, extra) = execute()?;
+    if let Some(ticket) = ticket {
+        if out["status"] == "passed" && out["exit_code"] == 0 && out["revision"]["state"] == "bound" {
+            if let Some(receipt) = out["revision"]["receipt_id"].as_str() {
+                let receipt = receipt.to_owned();
+                job.store.write_with(move |tx, _| team::save_exact_candidate(tx, &ticket, &receipt))?;
+            }
+        }
+    }
+    Ok((out, extra))
+}
+
+pub(super) fn current_exact_ticket(
+    store: &Store, root: &Path, child: &str, job: &str,
+) -> Option<team::CheckTicket> {
+    let (ticket, handle) = store.read_with(|db| team::exact_candidate(db, child, job)).ok().flatten()?;
+    let (cwd, profile) = store.read_with(|db| team::exact_check(db, child, job)).ok().flatten()?;
+    let fixtures = harness_tools::exact_pytest_fixtures(root, &cwd, &profile.targets).ok()?;
+    (!profile.frozen_fixtures.is_empty() && fixtures == profile.frozen_fixtures
+        && harness_tools::verification_receipt_is_current(root, child, &handle, store).unwrap_or(false))
+        .then_some(ticket)
+}
+
 impl super::SessionToolRunner {
     pub(super) fn receipt_job(&self) -> Option<ReceiptJob> {
         self.team_job.as_ref().map(|job| ReceiptJob {
@@ -101,7 +147,7 @@ mod tests {
             BackgroundSubagentJob {
                 id:id.into(), parent, child:child.into(), call:"dispatch".into(), origin_run:"board".into(),
                 team:Some(team::TeamCardSpec { task:"fixture".into(), needs:None,
-                    acceptance:Some(team::TeamAcceptance::NamedTest { command:"node check.cjs".into(), cwd:".".into() }) }),
+                    acceptance:Some(team::TeamAcceptance::NamedTest { command:"node check.cjs".into(), cwd:".".into(), exact_pytest:None }) }),
             }.insert(tx, 0)?;
             Ok(())
         }).unwrap();
@@ -146,5 +192,96 @@ mod tests {
         std::fs::write(root.join("fails"), "").unwrap();
         let _ = call("newer-failing-check","bash",check).await;
         assert!(!green(), "the latest real process exit wins");
+    }
+
+    #[cfg(unix)]
+    #[harness_fixture_test::test]
+    async fn exact_pytest_card_only_accepts_current_frozen_host_ticket() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let parent = f.create();
+        let child = "exact-fixture-child";
+        let id = "exact-fixture-job";
+        let store = f.service.store.clone();
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        std::fs::write(root.join("impl.py"), "value = 1\n").unwrap();
+        let original_test = "def test_value(): assert True\n";
+        std::fs::write(root.join("test_owner.py"), original_test).unwrap();
+        let profile = crate::agy_mcp::team::card_spec("fixture", &json!({"acceptance":{
+            "kind":"named_test","cwd":".","exact_pytest":{
+                "targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]
+            }
+        }}), &root).unwrap();
+        let bin = root.join("strict-pytest-fixture");
+        std::fs::write(&bin, r#"#!/bin/sh
+printf '%s\n' '============================= test session starts =============================' 'collected 1 item'
+if test -f skip_test; then
+  printf '%s\n' 'test_owner.py::test_value SKIPPED [100%]' '======================= 1 skipped in 0.01s ======================='
+else
+  printf '%s\n' 'test_owner.py::test_value PASSED [100%]' '======================= 1 passed in 0.01s ======================='
+fi
+"#).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        store.write_with(move |tx, _| {
+            tx.execute("INSERT INTO stream(id,kind) VALUES (?1,'session')", [child])?;
+            tx.execute("INSERT INTO session(id,workspace_id,parent_session_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                VALUES (?1,'isolated',?2,'exact receipt','test','one','{}','{}','{}','idle',0,0)", (child,&parent))?;
+            BackgroundSubagentJob { id:id.into(), parent, child:child.into(), call:"dispatch".into(),
+                origin_run:"board".into(), team:Some(profile) }.insert(tx, 0)?;
+            Ok(())
+        }).unwrap();
+        let receipt_job = ReceiptJob { store:store.clone(), child:child.into(), job:id.into() };
+        let mut features = HarnessFeatures::vanilla_classic();
+        features.targeted_verify = true;
+        let mut gw = harness_tools::ToolGateway::new(&root, store.clone(), features);
+        gw.attach_session(harness_types::WorkspaceId::new("isolated"), harness_types::SessionId::new(child));
+        let frozen = json!({"require_exact":true,"cwd":".","targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]});
+        let mut run = |claim: &Value| exact_verify(Some(&receipt_job), &root, claim, || {
+            // The fixture supplies a stand-in for the host's configured pytest.
+            // Production passes the matched options without this override.
+            let mut actual = frozen.clone();
+            actual["pytest_bin"] = json!("./strict-pytest-fixture");
+            gw.call_tool("verify_targets", actual).map(|result| (result, ()))
+        });
+        let current = || current_exact_ticket(&store, &root, child, id);
+        let green = || store.read_with(|db| team::has_green_check(db, child, id)).unwrap();
+
+        assert!(store.read_with(|db| team::named_check(db, child, id)).unwrap().is_none());
+        assert!(store.write_with(|tx, _| team::begin_check(tx, child, id, "pytest · 1 exact case(s)", "."))
+            .unwrap().is_none(), "Bash exit alone cannot satisfy an exact card");
+        let mut override_bin = frozen.clone();
+        override_bin["pytest_bin"] = json!("custom-wrapper");
+        assert_eq!(run(&override_bin).unwrap().0["status"], "passed");
+        assert!(current().is_none(), "no candidate for a caller-supplied executable");
+        let mut wrong = frozen.clone();
+        wrong["proof_paths"] = json!(["other.py"]);
+        assert_eq!(run(&wrong).unwrap().0["status"], "passed");
+        assert!(current().is_none(), "only the frozen file scope counts");
+
+        assert_eq!(run(&frozen).unwrap().0["status"], "passed");
+        assert!(current().is_some() && !green(), "passing is provisional until settlement");
+        std::fs::write(root.join("skip_test"), "fixture switch").unwrap();
+        assert_eq!(run(&frozen).unwrap().0["status"], "incomplete");
+        assert!(current().is_none(), "a later skipped check supersedes the previous pass");
+        std::fs::remove_file(root.join("skip_test")).unwrap();
+
+        assert_eq!(run(&frozen).unwrap().0["status"], "passed");
+        std::fs::write(root.join("impl.py"), "value = 2\n").unwrap();
+        assert!(current().is_none(), "external changes make even a real receipt stale");
+        std::fs::write(root.join("test_owner.py"), "def test_value(): pass\n").unwrap();
+        assert!(run(&frozen).unwrap_err().to_string().contains("Frozen pytest fixture changed"));
+        assert!(current().is_none());
+        std::fs::write(root.join("test_owner.py"), original_test).unwrap();
+
+        assert_eq!(run(&frozen).unwrap().0["status"], "passed");
+        let ticket = current().expect("host checked current, frozen evidence");
+        receipt_job.record_write().unwrap();
+        store.write_with(move |tx, _| team::finish_check(tx, &ticket, Some(0))).unwrap();
+        assert!(!green(), "an intervening tracked write wins over settlement using an older ticket");
+        assert_eq!(run(&frozen).unwrap().0["status"], "passed");
+        let ticket = current().unwrap();
+        store.write_with(move |tx, _| team::finish_check(tx, &ticket, Some(0))).unwrap();
+        assert!(green());
+        f.shutdown().await;
     }
 }

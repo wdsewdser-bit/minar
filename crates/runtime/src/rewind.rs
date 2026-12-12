@@ -193,6 +193,35 @@ pub struct RevertOutcome {
     pub operation_id: OperationId,
 }
 
+/// Read-only output from the same journal/snapshot checks used by a revert.
+#[derive(Clone, Debug, Serialize)]
+pub struct RevertPreview {
+    pub target_through_seq: String,
+    pub target_checkpoint_id: Option<CheckpointId>,
+    pub target_file_change_cut: String,
+    pub mode: RevertMode,
+    pub context_messages_removed: usize,
+    pub context_messages_restored: usize,
+    pub paths: Vec<RevertPreviewPath>,
+    pub conflicts: Vec<RevertPreviewConflict>,
+    pub path_count: usize,
+    pub conflict_count: usize,
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RevertPreviewPath {
+    pub path: String,
+    pub action: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RevertPreviewConflict {
+    pub path: String,
+    pub code: RejectionCode,
+    pub reason: String,
+}
+
 /// 存入 context.activated.context_spec_ref 的自描述上下文纪元快照 / Self-describing context epoch spec blob.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextSpecPayload {
@@ -1053,6 +1082,24 @@ fn resolve_target_from_store(
         .map_err(RuntimeError::from)
 }
 
+// The prepared event identifies the writer. Ultra leads can own writable members
+// whose writes never enter the root or lead stream. Follow durable session ancestry
+// (not live jobs), stay in the workspace, and keep legacy global journal entries.
+// Reuse the scope for both rewind candidates and forward-checkpoint protection.
+// Materialize the workspace children so SQLite can index parents for the recursive join.
+const REWIND_FILE_SOURCES: &str = "
+    WITH RECURSIVE workspace_children(id, parent_id) AS MATERIALIZED (
+        SELECT id, parent_session_id FROM session WHERE workspace_id = ?1 AND parent_session_id IS NOT NULL
+    ), rewind_session_tree(id) AS (
+        SELECT id FROM session WHERE id = ?3 AND workspace_id = ?1
+        UNION
+        SELECT child.id FROM workspace_children child
+        JOIN rewind_session_tree parent ON child.parent_id = parent.id
+    ), rewind_file_sources(id) AS (
+        SELECT id FROM rewind_session_tree
+        UNION ALL SELECT 'global'
+    )";
+
 fn query_file_changes_after_cut(
     store: &Store,
     workspace_id: &WorkspaceId,
@@ -1063,8 +1110,9 @@ fn query_file_changes_after_cut(
     let sid = session_id.0.clone();
     store
         .read_with(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT fc.id, fc.workspace_id, fc.call_id, fc.source_checkpoint_id,
+            let mut stmt = conn.prepare(&format!(
+                "{REWIND_FILE_SOURCES}
+                 SELECT fc.id, fc.workspace_id, fc.call_id, fc.source_checkpoint_id,
                         fc.path_display, fc.path_key, fc.operation,
                         fc.before_exists, fc.before_blob_hash, fc.before_blake3,
                         fc.after_exists, fc.after_blob_hash, fc.after_blake3,
@@ -1074,11 +1122,9 @@ fn query_file_changes_after_cut(
                  WHERE fc.workspace_id = ?1
                    AND fc.phase != 'restored'
                    AND fc.checkpoint_gseq > ?2
-                   AND (e.stream_id IN (?3, 'global') OR EXISTS (
-                       SELECT 1 FROM session child WHERE child.id=e.stream_id AND child.parent_session_id=?3
-                   ))
+                   AND e.stream_id IN (SELECT id FROM rewind_file_sources)
                  ORDER BY fc.prepared_gseq ASC, fc.id ASC",
-            )?;
+            ))?;
             let mut rows = stmt.query((ws.as_str(), file_change_cut as i64, sid.as_str()))?;
             let mut out = Vec::new();
             while let Some(row) = rows.next()? {
@@ -1603,13 +1649,20 @@ pub fn execute_store_revert_with_hook(
     features: &HarnessFeatures,
     hook: Option<Arc<dyn RestoreApplyHook>>,
 ) -> Result<RevertOutcome, RuntimeError> {
-    Ok(execute_store_revert_inner(store, req, Some((context_cfg, features)), hook)?
+    Ok(execute_store_revert_inner(store, req, Some((context_cfg, features)), hook, None)?
         .expect("applying a revert returns an outcome"))
 }
 
 /// Validate the same plan used by apply, without changing disk or context.
 pub fn preflight_store_revert(store: &Store, req: &RevertRequest) -> Result<(), RuntimeError> {
-    execute_store_revert_inner(store, req, None, None).map(|_| ())
+    execute_store_revert_inner(store, req, None, None, None).map(|_| ())
+}
+
+/// Observe the exact planned target and file conflicts, without opening any writer.
+pub fn preview_store_revert(store: &Store, req: &RevertRequest) -> Result<RevertPreview, RuntimeError> {
+    let mut result = None;
+    execute_store_revert_inner(store, req, None, None, Some(&mut result))?;
+    Ok(result.expect("successful preview returns its plan"))
 }
 
 fn execute_store_revert_inner(
@@ -1617,6 +1670,7 @@ fn execute_store_revert_inner(
     req: &RevertRequest,
     apply: Option<(&ContextAssemblyConfig, &HarnessFeatures)>,
     hook: Option<Arc<dyn RestoreApplyHook>>,
+    preview: Option<&mut Option<RevertPreview>>,
 ) -> Result<Option<RevertOutcome>, RuntimeError> {
     let resolved = resolve_target_from_store(store, &req.session_id, &req.target)?;
 
@@ -1650,12 +1704,11 @@ fn execute_store_revert_inner(
     // 预检前置：加载并校验全部快照 Blob 与磁盘只读哈希，任一缺失或损坏则零盘改动失败。
     let prepared_files = if do_files {
         let unreachable: bool = store.read_with(|c| Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM file_change fc JOIN event source ON source.gseq=fc.prepared_gseq
+            &format!("{REWIND_FILE_SOURCES}
+             SELECT EXISTS(SELECT 1 FROM file_change fc JOIN event source ON source.gseq=fc.prepared_gseq
              WHERE fc.workspace_id=?1 AND fc.phase='restored' AND fc.completed_gseq>?2
-             AND (source.stream_id IN (?3,'global') OR EXISTS (
-                 SELECT 1 FROM session child WHERE child.id=source.stream_id AND child.parent_session_id=?3
-             ))
-              AND fc.checkpoint_gseq <= ?2)",
+             AND source.stream_id IN (SELECT id FROM rewind_file_sources)
+             AND fc.checkpoint_gseq <= ?2)"),
              (resolved.workspace_id.as_str(), resolved.file_change_cut, req.session_id.as_str()), |r| r.get(0),
          )?))?;
         if unreachable {
@@ -1763,7 +1816,59 @@ fn execute_store_revert_inner(
         return Err(RuntimeError::InvalidArgument("NOTHING_TO_REVERT: 没有可回退的内容".into()));
     }
 
-    if apply.is_none() { return Ok(None); }
+    if apply.is_none() {
+        if let Some(preview) = preview {
+            // Bind the reviewed scope to real journal rows, resolved paths and BLAKE3s,
+            // not just the displayed filenames. No file bytes or absolute paths leave this function.
+            let (ready, blocked) = prepared_files.as_ref().map_or(
+                (&[][..], &[][..]),
+                |(ready, blocked)| (ready.as_slice(), blocked.as_slice()),
+            );
+            const MAX_DISPLAY: usize = 100;
+            let current_ids: BTreeSet<_> = latest_ctx.window_messages.iter().map(|m| &m.id).collect();
+            let restored_ids: Vec<_> = base_active_messages.iter()
+                .filter(|m| !current_ids.contains(&m.id) && squash_template.as_ref().is_none_or(|s| s.id != m.id))
+                .map(|m| &m.id)
+                .collect();
+            let final_ids: BTreeSet<_> = base_active_messages.iter().map(|m| &m.id).collect();
+            let removed_ids: Vec<_> = latest_ctx.window_messages.iter().filter(|m| !final_ids.contains(&m.id))
+                .map(|m| &m.id).collect();
+            let signature = ready.iter().map(|path| json!([
+                path.path_key, path.abs_path.to_string_lossy(), path.change_ids,
+                path.before_exists, path.before_blake3, path.sampled_disk_blake3,
+            ])).collect::<Vec<_>>();
+            let plan = serde_json::to_vec(&json!([
+                "rewind-review-v1", req.session_id, req.mode, req.target, req.context_revert_mode,
+                resolved.checkpoint_id, resolved.through_seq, resolved.through_gseq, resolved.file_change_cut,
+                resolved.workspace_id, prev_epoch_id, removed_ids, restored_ids, signature, blocked,
+            ])).map_err(StoreError::from)?;
+            *preview = Some(RevertPreview {
+                target_through_seq: resolved.through_seq.to_string(),
+                target_checkpoint_id: resolved.checkpoint_id,
+                target_file_change_cut: resolved.file_change_cut.to_string(),
+                mode: req.mode,
+                context_messages_removed: removed_ids.len(),
+                context_messages_restored: restored_ids.len(),
+                paths: ready.iter().take(MAX_DISPLAY).map(|path| RevertPreviewPath {
+                    path: path.path_display.clone(),
+                    action: if path.before_exists { "restore" } else { "remove" },
+                }).collect(),
+                conflicts: blocked.iter().take(MAX_DISPLAY).map(|conflict| RevertPreviewConflict {
+                    path: conflict.path_display.clone(),
+                    code: conflict.code,
+                    reason: if conflict.reason.starts_with("unsafe or unresolvable restore path:") {
+                        "unsafe or unresolvable restore path".to_owned()
+                    } else {
+                        conflict.reason.clone()
+                    },
+                }).collect(),
+                path_count: ready.len(),
+                conflict_count: blocked.len(),
+                fingerprint: blake3::hash(&plan).to_hex().to_string(),
+            });
+        }
+        return Ok(None);
+    }
     let operation_id = req.operation_id.clone().unwrap_or_else(|| OperationId(next_uid("op-revert")));
     let now_ms = now_unix_ms();
     let intent_id = match &prepared_files {
@@ -2514,7 +2619,21 @@ pub fn execute_store_skeletal_handoff(
     reason: HandoffReason,
     file_change_cut: u64,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None)
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, false)
+}
+
+pub(crate) fn execute_store_api_delegation_handoff(
+    store: &Store,
+    session_id: &SessionId,
+    tower_engine: &mut TowerEngine,
+    features: &HarnessFeatures,
+    window_messages: &[Message],
+    reason: HandoffReason,
+    file_change_cut: u64,
+) -> Result<StoreHandoffOutcome, RuntimeError> {
+    execute_store_handoff_inner(
+        store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None, true,
+    )
 }
 
 /// Numeric-only telemetry for the initial user payload submitted to the new SDK window.
@@ -2559,7 +2678,7 @@ pub fn execute_store_bridge_handoff(
     migration: NativeHandoffCommit,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     let reason = if migration.forced { HandoffReason::ForceThreshold } else { HandoffReason::UrgeThreshold };
-    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration))
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration), false)
 }
 
 fn execute_store_handoff_inner(
@@ -2571,11 +2690,16 @@ fn execute_store_handoff_inner(
     reason: HandoffReason,
     file_change_cut: u64,
     migration: Option<NativeHandoffCommit>,
+    api_delegation: bool,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
     // 写时复制：在副本上执行抽骨计算，仅当 Store 事务提交成功后才替换在线状态。
     let prev_epoch_id = tower_engine.state().epoch_id.clone();
     let mut working_engine = tower_engine.clone();
-    let handoff = working_engine.execute_handoff(features, window_messages, reason);
+    let handoff = if api_delegation {
+        working_engine.execute_api_delegation_handoff(features, window_messages, reason)
+    } else {
+        working_engine.execute_handoff(features, window_messages, reason)
+    };
     let now_ms = now_unix_ms();
 
     let state = working_engine.state().clone();

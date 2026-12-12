@@ -129,7 +129,9 @@ function Assert-HarnessListener($Running, [int]$InstancePort) {
     $p = Get-Process -Id $Running.id
     if ($p.StartTime.ToUniversalTime().Ticks -ne $Running.ticks) { throw 'PID changed after readiness' }
 }
-function Invoke-HarnessSmoke([int]$InstancePort, [string]$HomeDirectory) {
-    & node (Join-Path $PSScriptRoot 'instance-smoke.mjs') "$InstancePort" (Join-Path $HomeDirectory 'auth.key') | Out-Host
+function Invoke-HarnessSmoke([int]$InstancePort, [string]$HomeDirectory, [string]$ExpectedCommit = '') {
+    $smokeArgs = @((Join-Path $PSScriptRoot 'instance-smoke.mjs'), "$InstancePort", (Join-Path $HomeDirectory 'auth.key'))
+    if ($ExpectedCommit) { $smokeArgs += $ExpectedCommit }
+    & node @smokeArgs | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "Headless smoke failed (exit $LASTEXITCODE)" }
 }

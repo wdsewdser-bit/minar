@@ -48,11 +48,30 @@ pub fn delete_user_key(name:&str)->std::result::Result<(),String> {
     }
     std::env::remove_var(name);Ok(())
 }
+impl ProviderConfig {
+    /// Process-local opt-in for the native API adapter, not a saved provider field.
+    pub fn responses_config(&self, api_key: String) -> ResponsesConfig {
+        let enabled = std::env::var("HARNESS_OPENAI_STABLE_DEVELOPER_PREFIX")
+            .is_ok_and(|value| value == "1");
+        self.responses_config_with_opt_in(api_key, enabled)
+    }
+
+    fn responses_config_with_opt_in(&self, api_key: String, enabled: bool) -> ResponsesConfig {
+        ResponsesConfig {
+            base_url: self.base_url.clone(),
+            api_key: Some(api_key),
+            stable_developer_prefix: enabled && self.kind == "responses" && self.id != "chatgpt"
+                && crate::responses::is_official_responses_endpoint(&self.base_url),
+            ..ResponsesConfig::default()
+        }
+    }
+}
+
 pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
     let key = user_key(&p.api_key_env)?;
     match p.kind.as_str() {
         "anthropic" => { let mut c=AnthropicConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); Some(Arc::new(AnthropicProvider::new(c))) }
-        "responses" => { let mut c=ResponsesConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); Some(Arc::new(ResponsesProvider::new(c))) }
+        "responses" => Some(Arc::new(ResponsesProvider::new(p.responses_config(key)))),
         "chat_completions" | "deepseek" => { let mut c=ChatCompletionsConfig::openai(); c.base_url=p.base_url.clone(); c.api_key=Some(key); if p.kind=="deepseek" {c.dialect=ChatCompletionsDialect::DeepSeek;} Some(Arc::new(ChatCompletionsProvider::new(c))) }
         _ => None,
     }
@@ -436,6 +455,22 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
 }
 
 #[cfg(test)] mod tests {
+    #[test]
+    fn stable_developer_prefix_local_config_does_not_opt_in_non_api_routes() {
+        let mut provider = ProviderConfig {
+            id: "direct".into(), kind: "responses".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key_env: "FIXTURE_KEY_NAME".into(), models: vec![],
+        };
+        assert!(!provider.responses_config_with_opt_in("fixture".into(), false).stable_developer_prefix);
+        assert!(provider.responses_config_with_opt_in("fixture".into(), true).stable_developer_prefix);
+        provider.kind = "chat_completions".into();
+        assert!(!provider.responses_config_with_opt_in("fixture".into(), true).stable_developer_prefix);
+        provider.kind = "responses".into();
+        provider.base_url = "https://moyuu.example/v1".into();
+        assert!(!provider.responses_config_with_opt_in("fixture".into(), true).stable_developer_prefix);
+    }
+
     // Re-enter this test binary as a fake CLI, without replacing PATH or touching
     // the developer's Claude installation. On Windows it spawns a descendant too.
     fn fake_cli_command() -> std::process::Command {

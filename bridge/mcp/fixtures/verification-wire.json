@@ -1,0 +1,61 @@
+[
+  {
+    "id": "toolu_offline_exact_pass",
+    "input": {"code": "return await h.verify_targets({targets:['tests/test_math.py::test_add'], require_exact:true, proof_paths:['src/math.py']});"},
+    "is_error": false,
+    "result": {
+      "ok": true,
+      "value": {
+        "status": "passed",
+        "scope": "targeted",
+        "is_full_suite": false,
+        "scope_note": "仅针对选定测试 / Targeted subset only",
+        "passed_targets": ["tests/test_math.py::test_add"],
+        "exact": {},
+        "revision": {"state": "bound", "file_count": 2, "receipt_id": "offline_example_receipt"}
+      }
+    }
+  },
+  {
+    "id": "toolu_offline_exact_skip",
+    "input": {"code": "return await h.verify_targets({targets:['tests/test_math.py::test_add','tests/test_math.py::test_optional'], require_exact:true});"},
+    "is_error": false,
+    "result": {
+      "ok": true,
+      "value": {
+        "status": "incomplete",
+        "scope": "targeted",
+        "is_full_suite": false,
+        "passed_targets": ["tests/test_math.py::test_add"],
+        "skipped_targets": ["tests/test_math.py::test_optional"],
+        "exact": {"nonpassing_targets": ["tests/test_math.py::test_optional"], "incomplete_reason": "not_all_passed"}
+      }
+    }
+  },
+  {
+    "id": "toolu_offline_stale_proof",
+    "input": {"code": "return await h.patch_proof({action:'verify', patch_id:'offline_example_patch'});"},
+    "is_error": false,
+    "result": {
+      "ok": true,
+      "value": {
+        "patch_id": "offline_example_patch",
+        "scope": "targeted",
+        "is_full_suite": false,
+        "full_suite_verified": false,
+        "valid": false,
+        "version_matches": false,
+        "invalidated_reason": "file_version_changed: src/math.py"
+      }
+    }
+  },
+  {
+    "id": "toolu_offline_tool_error",
+    "input": {"code": "return await h.verify_targets({targets:['tests/test_math.py::test_add'], require_exact:true});"},
+    "is_error": true,
+    "result": {
+      "ok": false,
+      "error": {"code": "PERMISSION_DENIED", "message": "Verification was not approved."}
+    }
+  }
+]

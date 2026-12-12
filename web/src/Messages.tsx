@@ -4,6 +4,7 @@ import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCle
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
+import { INPUT_WITHDRAWN_LABEL, type InputWithdrawal } from "./inputCancelCore.ts";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, cleanRationale, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
@@ -42,7 +43,10 @@ export interface MessageListProps {
   onRevert: (msg: TimelineMessage, turn: number) => void;
   onLoadFull: (msg: TimelineMessage) => Promise<unknown> | void;
   onLoadReasoning?: (msg: TimelineMessage) => Promise<unknown> | void;
+  onShowReceipt?: (sessionId: string, runId: string) => void;
   onSkipPrefetch: (sessionId: string, callId: string) => Promise<unknown>;
+  onCancelInput?: (sessionId: string, inputId: string) => Promise<InputWithdrawal>;
+  onRestoreWithdrawn?: (msg: TimelineMessage) => void;
   onFeedback: (text: string) => void;
 }
 
@@ -98,6 +102,10 @@ export function MessageList(props: MessageListProps) {
     }
     return map;
   });
+  const receiptLink = (runId: string | undefined) => {
+    const sessionId = props.session?.session_id, open = props.onShowReceipt;
+    return runId && sessionId && open ? () => open(sessionId, runId) : undefined;
+  };
   /** 有持久分块的回合：正文由分块按 seq 穿插渲染，聚合消息只留页脚 / Turns rendered from durable parts. */
   const partTurns = createMemo(() => projection().partTurns);
   const footers = createMemo(() => {
@@ -201,6 +209,9 @@ export function MessageList(props: MessageListProps) {
                     footer={footers().has(id)}
                     turn={userTurn().get(id)}
                     deliveryLabel={inputDelivery().get(id)?.label}
+                    cancelInputId={inputDelivery().get(id)?.cancelInputId}
+                    onCancelInput={props.onCancelInput}
+                    onRestoreWithdrawn={props.onRestoreWithdrawn}
                     pinned={pinned().has(id)}
                     running={!!props.session?.activeRunId}
                     turnUsage={
@@ -215,6 +226,8 @@ export function MessageList(props: MessageListProps) {
                     onRevert={props.onRevert}
                     onLoadFull={props.onLoadFull}
                     onLoadReasoning={props.onLoadReasoning}
+                    onShowReceipt={msg().role === "assistant" && msg().run_id && lastAssistantByRun().get(msg().run_id!) === id
+                      ? receiptLink(msg().run_id!) : undefined}
                     onFeedback={props.onFeedback}
                   />
                   </Show>
@@ -239,6 +252,10 @@ export function MessageList(props: MessageListProps) {
                       fallbackQuota={(() => {
                         const rid = inputRunIds().get(id);
                         return rid && !lastAssistantByRun().has(rid) ? turnQuotas().get(rid) : undefined;
+                      })()}
+                      onShowReceipt={(() => {
+                        const rid = inputRunIds().get(id);
+                        return rid && !lastAssistantByRun().has(rid) ? receiptLink(rid) : undefined;
                       })()}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
                     />
@@ -294,10 +311,11 @@ function MessageTime(props: { at?: number }) {
   );
 }
 
-function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
+function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[]; onShowReceipt?: () => void }) {
   const view = () => props.usage && formatTurnUsage(props.usage);
+  const link = () => <Show when={props.onShowReceipt}><button type="button" class="btn-link" onClick={props.onShowReceipt}>用量明细</button></Show>;
   return (
-    <Show when={view()} fallback={<div class="turn-usage"><QuotaText lines={props.quota ?? []} /></div>}>
+    <Show when={view()} fallback={<div class="turn-usage"><QuotaText lines={props.quota ?? []} />{link()}</div>}>
       {(v) => <div class={`turn-usage${v().cacheInvalidated ? " is-cache-miss" : ""}`}>
         <span>{v().inputText}</span>
         <span aria-hidden="true"> · </span>
@@ -305,6 +323,7 @@ function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
         <span aria-hidden="true"> · </span>
         <span>{v().outputText}</span>
         <Show when={props.quota}>{(lines) => <><span aria-hidden="true"> · </span><QuotaText lines={lines()} /></>}</Show>
+        {link()}
       </div>}
     </Show>
   );
@@ -420,7 +439,7 @@ function ToolGroup(props: {
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
@@ -559,7 +578,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
         </article>
       </Show>
       <Show when={blocker()}>{(summary) => <div class="inline-note" role="status">需要人工介入：{summary()}</div>}</Show>
-      <Show when={props.fallbackUsage || props.fallbackQuota}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} /></Show>
+      <Show when={props.fallbackUsage || props.fallbackQuota || props.onShowReceipt}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} onShowReceipt={props.onShowReceipt} /></Show>
     </>
   );
 }
@@ -570,10 +589,14 @@ function MessageItem(props: {
   thinkingScroll: Map<string, number>;
   turn?: number;
   deliveryLabel?: string;
+  cancelInputId?: string;
+  onCancelInput?: MessageListProps["onCancelInput"];
+  onRestoreWithdrawn?: MessageListProps["onRestoreWithdrawn"];
   pinned: boolean;
   running: boolean;
   turnUsage?: TurnUsageSummary;
   turnQuota?: string[];
+  onShowReceipt?: () => void;
   unsupported: (method: string) => boolean;
   onPin: (messageId: string, pinned: boolean) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
@@ -584,6 +607,19 @@ function MessageItem(props: {
   const m = () => props.msg;
   const [toggled, setToggled] = createSignal(false);
   const isUser = () => m().role === "user";
+  const [withdrawal, setWithdrawal] = createSignal<InputWithdrawal | "busy">();
+  const withdraw = async () => {
+    const cancel = props.onCancelInput, inputId = props.cancelInputId;
+    if (!cancel || !inputId || withdrawal() === "busy" || withdrawal() === "cancelled" || withdrawal() === "not_pending") return;
+    setWithdrawal("busy");
+    setWithdrawal(await cancel(m().session_id, inputId));
+  };
+  const deliveryText = () => {
+    if (props.deliveryLabel === INPUT_WITHDRAWN_LABEL || withdrawal() === "cancelled") return INPUT_WITHDRAWN_LABEL;
+    if (withdrawal() === "not_pending") return "已开始准备或不在待发队列，未撤回";
+    if (withdrawal() === "unconfirmed") return "撤回未确认，请查看此条消息的投递状态";
+    return props.deliveryLabel;
+  };
   const failed = () => m().status === "failed" || m().status === "uncertain";
   const copy = async () => {
     if (m().contentDeferred) props.onFeedback("正在读取完整正文…");
@@ -612,7 +648,23 @@ function MessageItem(props: {
         <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>已收到回复，但后续步骤失败：{zhOnly(explainError(m().failureReason ?? ""))}<details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></div></div>
       </Show>
       <Show when={m().status === "interrupted" || m().status === "cancelled"}><div class="inline-note">已中断</div></Show>
-      <Show when={isUser() && props.deliveryLabel}><div class="inline-note" role="status">{props.deliveryLabel}</div></Show>
+      <Show when={isUser() && deliveryText()}>
+        <div class="inline-note queue-cancel-row">
+          <span role="status">{deliveryText()}</span>
+          <Show when={props.cancelInputId && props.onCancelInput && withdrawal() !== "cancelled" && withdrawal() !== "not_pending"}>
+            <button type="button" class="btn-link queue-cancel-button" disabled={withdrawal() === "busy"}
+              onClick={() => void withdraw()}>{withdrawal() === "busy" ? "正在撤回…" : "撤回待发消息"}</button>
+          </Show>
+          {/* Only the device that just received the exact cancellation ACK can
+              offer this shortcut; durable replay alone never populates a draft. */}
+          <Show when={withdrawal() === "cancelled"}>
+            <Show when={props.onRestoreWithdrawn && !m().contentDeferred}>
+              <button type="button" class="btn-link queue-cancel-button" onClick={() => props.onRestoreWithdrawn?.(m())}>恢复到草稿</button>
+            </Show>
+            <button type="button" class="btn-link queue-cancel-button" onClick={() => void copy()}>复制原文</button>
+          </Show>
+        </div>
+      </Show>
       <Show when={m().role === "tool"}>
         <details class="fold act tool-result" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
           <summary><span class="act-dot is-done" aria-hidden="true" /><span class="chev" aria-hidden="true" /><span class="k">工具结果</span> <span class="s">{m().text.split(/\r?\n/).find((l) => l.trim()) ?? ""}</span></summary>
@@ -649,7 +701,7 @@ function MessageItem(props: {
       <Show when={m().contentDeferred}>
         <button type="button" class="btn-link" onClick={() => void props.onLoadFull(m())}>加载完整正文</button>
       </Show>
-      <Show when={props.turnUsage || props.turnQuota}><TurnUsageLine usage={props.turnUsage} quota={props.turnQuota} /></Show>
+      <Show when={props.turnUsage || props.turnQuota || props.onShowReceipt}><TurnUsageLine usage={props.turnUsage} quota={props.turnQuota} onShowReceipt={props.onShowReceipt} /></Show>
       <div class="msg-actions" hidden={m().role === "tool"}>
         <Show when={props.footer && (m().actualModel || props.pinned || (showTimePref() && m().at_ms))}>
           <span class="msg-foot-meta"><Show when={m().actualModel}><span title="实际响应的模型">{m().actualModel}</span></Show><MessageTime at={m().at_ms} /><Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show></span>

@@ -1318,3 +1318,48 @@ fn periodic_checkpoint_retries_when_reader_releases_during_idle() {
     assert!(wal_len() < 512 * 1024, "idle truncation did not run: {} bytes", wal_len());
     store.shutdown().expect("shutdown");
 }
+
+#[test]
+fn bridge_ledger_selects_latest_states_at_the_requested_cut() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(StoreConfig::new(tmp.path())).unwrap();
+    let (_, _, session) = setup_base(&store);
+    let session_for_write = session.clone();
+    store.write_with(move |tx, _| {
+        let session = &session_for_write;
+        for (seq, note, task, row_status, wire_status) in [
+            (2, "bridge-ledger-2", "older", "active", "in_progress"),
+            (3, "bridge-ledger-3", "newer", "blocked", "blocked"),
+            (4, "bridge-ledger-4", "older", "done", "done"),
+            (5, "manual-note-5", "newer", "active", "in_progress"),
+        ] {
+            let event = format!("ledger-test-{seq}");
+            tx.execute(
+                "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                 VALUES (?1,?2,?3,'note.recorded',1,?3,'{}')",
+                (&event, session.as_str(), seq),
+            )?;
+            tx.execute(
+                "INSERT INTO ledger_note(id,session_id,kind,task_key,status,content,source_event_id,created_at_ms,updated_at_ms)
+                 VALUES (?1,?2,'progress',?3,?4,?5,?6,?7,?7)",
+                (note, session.as_str(), task, row_status,
+                 json!({"task_id":task,"status":wire_status}).to_string(), &event, seq),
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+
+    let read = |cut| store.read_with(|db| {
+        harness_store::queries::latest_bridge_ledger(db, session.as_str(), cut)
+    }).unwrap();
+    assert_eq!(read(Some(2)), vec![json!({"task_id":"older","status":"in_progress"})]);
+    assert_eq!(read(Some(3)), vec![
+        json!({"task_id":"newer","status":"blocked"}),
+        json!({"task_id":"older","status":"in_progress"}),
+    ]);
+    assert_eq!(read(None), vec![
+        json!({"task_id":"newer","status":"blocked"}),
+        json!({"task_id":"older","status":"done"}),
+    ]);
+    assert_eq!(read(Some(5)), read(None));
+}

@@ -1,6 +1,7 @@
 //! Provider and per-session implementations of the runtime backend.
 
 use super::*;
+use harness_types::backend::StableDeveloperPrefix;
 
 fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     let classic = request.tools_schema["mode"] == "classic_tools";
@@ -358,6 +359,15 @@ impl RuntimeBackend for SessionBackend {
             None => RequestCapabilities::default(),
         }
     }
+
+    fn discovered_models_for_explicit_lookup(&self) -> Option<Vec<ModelPoolItem>> {
+        // Private children retain their narrower launch contract. Root
+        // actors can pick up an explicitly requested, newly discovered model
+        // without automatically changing their existing route or warm prefix.
+        (self.api_child.is_none() && self.registry.initial_catalog_discovery_started())
+            .then(|| self.registry.available_models())
+    }
+
     fn capabilities(&self) -> RequestCapabilities {
         let id = self.provider.lock().expect("provider");
         match self.registry.get_provider(&id) {
@@ -401,7 +411,7 @@ impl RuntimeBackend for SessionBackend {
     }
 
     fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        self.run_step_with_dispatch(request, cancel, None, Default::default())
+        self.run_step_with_dispatch(request, cancel, None, Default::default(), None)
     }
 
     fn run_step_with_dispatch(
@@ -410,9 +420,10 @@ impl RuntimeBackend for SessionBackend {
         cancel: CancellationToken,
         dispatch: Option<Arc<harness_runtime::StepDispatch>>,
         input_control: Arc<harness_runtime::TurnInputControl>,
+        stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         *self.provider.lock().expect("provider") = request.provider_id.as_str().to_owned();
-        let Some(child) = &self.api_child else { return self.registry.run_step_with_origin(request, cancel, None, dispatch, input_control); };
+        let Some(child) = &self.api_child else { return self.registry.run_step_after_initial_check(request, cancel, None, dispatch, input_control, stable_prefix); };
         let child = Arc::clone(child);
         let registry = Arc::clone(&self.registry);
         let id = self.session_id.clone();
@@ -426,7 +437,7 @@ impl RuntimeBackend for SessionBackend {
             registry.child_cache_start(request.clone());
             None
         };
-        let stream = registry.run_step_with_origin(request, cancel, Some(Arc::clone(&child)), None, input_control);
+        let stream = registry.run_step_after_initial_check(request, cancel, Some(Arc::clone(&child)), None, input_control, None);
         Box::pin(async move {
             let stream = stream.await?;
             if let Some((request, started)) = resident_baseline {
@@ -471,11 +482,36 @@ impl RuntimeBackend for ProviderRegistry {
         request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        self.run_step_with_origin(request, cancel, None, None, Default::default())
+        self.run_step_with_origin(request, cancel, None, None, Default::default(), None)
     }
 }
 
 impl ProviderRegistry {
+    fn run_step_after_initial_check(
+        self: &Arc<Self>,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+        child: Option<Arc<subagent::api::Execution>>,
+        dispatch: Option<Arc<harness_runtime::StepDispatch>>,
+        input_control: Arc<harness_runtime::TurnInputControl>,
+        stable_prefix: Option<StableDeveloperPrefix>,
+    ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        let Some(mut checked) = self.initial_provider_check(request.provider_id.as_str()) else {
+            return self.run_step_with_origin(request, cancel, child, dispatch, input_control, stable_prefix);
+        };
+        let registry = Arc::clone(self);
+        Box::pin(async move {
+            // Admission/replay locks are not held here. An interrupted turn
+            // must never send a request when the selected probe later finishes.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                _ = checked.changed() => {}
+            }
+            registry.run_step_with_origin(request, cancel, child, dispatch, input_control, stable_prefix).await
+        })
+    }
+
     fn run_isolated_consult(&self, mut request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
             // These routes can resume a native transcript or execute tools.
@@ -503,6 +539,7 @@ impl ProviderRegistry {
         child: Option<Arc<subagent::api::Execution>>,
         dispatch: Option<Arc<harness_runtime::StepDispatch>>,
         input_control: Arc<harness_runtime::TurnInputControl>,
+        stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let api_child = child.is_some();
         if self.provider_deleted(request.provider_id.as_str()) {
@@ -674,7 +711,19 @@ impl ProviderRegistry {
             }
             agy_mcp.set_image_delivery(request.session_id.as_str(), resume_store.clone(), vision);
             let cache_ttl_secs = keeper_policy.ttl_secs;
-            let cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking});
+            use harness_types::UsageBillingProfile as Profile;
+            let billing_profile = if entry.kind == "chatgpt" {
+                Profile::ChatGptSubscription
+            } else {
+                harness_providers::direct_usage_billing_profile(&entry.kind, &entry.base_url)
+            };
+            let route = if entry.kind == "chatgpt" { "chatgpt_oauth" } else { "api" };
+            // Only the meter corrects a bucket inherited from the rejected route.
+            // Never change request preparation, validation or routing for accounting.
+            let metering_bucket = if fallback_reason.is_some() {
+                harness_providers::resolve_quota_bucket(&request.provider_id, &expanded_model, None, None)
+            } else { request.quota_bucket_id.clone() };
+            let mut cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"effective_model_id":expanded_model,"quota_bucket_id":metering_bucket,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking,"route":route,"billing_profile":billing_profile});
 
             if let Some(reason) = fallback_reason {
                 append_observed_event(
@@ -734,7 +783,14 @@ impl ProviderRegistry {
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "claude_bridge".to_owned(),
                 })?;
-                let interactive = claude.channel() == harness_providers::ClaudeChannel::InteractiveCli;
+                let channel = claude.channel();
+                let interactive = channel == harness_providers::ClaudeChannel::InteractiveCli;
+                cache_identity["route"] = json!(format!("claude_{}", channel.as_str()));
+                // Explicit SDK API-key mode is not subscription usage. Do not
+                // inherit the subscription assumptions or guess its invoice.
+                cache_identity["billing_profile"] = json!(if harness_providers::claude_bridge::claude_api_key_mode() {
+                    Profile::Unknown
+                } else { Profile::ClaudeSubscription });
                 let origin = request.messages.iter().rev().find(|message| {
                     matches!(message.source, Provenance::User { .. })
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
@@ -1193,6 +1249,7 @@ impl ProviderRegistry {
                 return Ok(with_request_backend(wrapped, gw_identity));
             }
             if entry.kind == "agy" {
+                cache_identity["route"] = json!("agy_native");
                 let cancel = cancel.child_token();
                 request.model_id = expanded_model;
                 if request
@@ -1460,17 +1517,39 @@ impl ProviderRegistry {
                     catalog: None,
                 },
             );
+            // Only the actual primary native API step can see the current confirmed rule.
+            // The parent fork snapshot above, bridge transcripts and shadow consults do not.
+            let constraint = match resume_store.as_ref().filter(|_| {
+                !api_child && session_constraint::compatible_route(&entry.kind)
+            }) {
+                Some(store) => session_constraint::load(store, &session_id, None).map_err(|_| {
+                    ProviderError::Protocol { message: "Could not load confirmed session constraint".into() }
+                })?,
+                None => None,
+            };
+            let mut cache_identity = cache_identity;
+            let has_constraint = constraint.is_some();
+            if let Some(constraint) = constraint {
+                cache_identity["session_constraint_revision"] = json!(constraint.revision());
+                constraint.attach(&mut request);
+            }
             request.model_id = expanded_model;
-            let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
+            let mut wire = match (entry.kind.as_str(), stable_prefix) {
+                ("responses", Some(prefix)) => provider.prepare_with_stable_developer_prefix(request, &cap_table, &prefix)?,
+                _ => provider.prepare_with_capability_table(request, &cap_table)?,
+            };
             if matches!(keeper_policy.ttl_secs, 300 | 3600) {
                 crate::cache_keepalive::set_wire_ttl(&mut wire.payload, keeper_policy.ttl_secs);
             }
             if wire.payload.get("max_output_tokens").is_some() {
                 wire.payload["store"] = json!(false);
             }
-            let mut exact_wire = Some((provider.clone(), wire.clone()));
+            // Confirmed rules are sent only on real requests, never via idle wire replay.
+            let mut exact_wire = (!has_constraint).then(|| (provider.clone(), wire.clone()));
             if !child.as_ref().is_some_and(|c| c.resident) {
-                keeper.native.lock().expect("cache native").insert(session_id.clone(),exact_wire.take().unwrap());
+                if let Some(exact) = exact_wire.take() {
+                    keeper.native.lock().expect("cache native").insert(session_id.clone(), exact);
+                }
             }
             let fingerprint = catalog.fingerprint(&entry.id);
             if let Some(dispatch) = &dispatch { dispatch.begin()?; }

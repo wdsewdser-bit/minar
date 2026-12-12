@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "workload": {"horizon_hours": 10, "completed_tasks_per_hour": 4},
+  "routes": {
+    "a": {
+      "effective_route": "Illustrative warm provider / model-a / standard",
+      "billing": {
+        "kind": "direct_api_usd",
+        "rates_per_million_tokens": {"fresh_input": 2, "cache_read": 0.5, "output": 5}
+      },
+      "event_costs": {
+        "cold_start": 0,
+        "warm_completion": {
+          "token_counts": {"fresh_input": 100000, "cache_read": 200000, "output": 20000},
+          "fixed_units": 0
+        }
+      },
+      "frequencies": {"refreshes_per_hour": 0, "failed_attempts_per_completion": 0, "redos_per_completion": 0}
+    },
+    "b": {
+      "effective_route": "Illustrative cold provider / model-b / standard",
+      "billing": {
+        "kind": "direct_api_usd",
+        "rates_per_million_tokens": {"cache_write_30m": 5, "cache_write_12h": 10}
+      },
+      "event_costs": {
+        "cold_start": {"token_counts": {"cache_write_30m": 200000, "cache_write_12h": 200000}, "fixed_units": 0},
+        "warm_completion": 0.25,
+        "refresh": 1,
+        "failed_attempt": 0.2,
+        "redo": 0.8
+      },
+      "frequencies": {"refreshes_per_hour": 0, "failed_attempts_per_completion": 0, "redos_per_completion": 0}
+    }
+  },
+  "sensitivity": [
+    {"name": "more refreshes on B", "b": {"refreshes_per_hour": 0.6}},
+    {"name": "more failed attempts on B", "b": {"failed_attempts_per_completion": 0.5}},
+    {"name": "more rework on B", "b": {"redos_per_completion": 0.25}}
+  ]
+}

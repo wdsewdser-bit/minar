@@ -5,7 +5,6 @@ use harness_types::{DeviceScope::*, RpcMethod::*};
 use super::registry::Route;
 
 pub(super) const ROUTES: &[Route] = &[
-    Route::unsupported(InputCancel, Send),
     Route::unsupported(PinToggle, Send),
     Route::unsupported(DaemonList, Read),
     Route::unsupported(DaemonControl, Exec),
@@ -19,7 +18,6 @@ pub(super) const ROUTES: &[Route] = &[
     Route::unsupported(JobGet, Read),
     Route::unsupported(JobCancel, Send),
     Route::unsupported(ArtifactGet, Read),
-    Route::unsupported(HistorySearch, Read),
     Route::unsupported(LedgerGet, Read),
     Route::unsupported(LedgerUpdate, Send),
     Route::unsupported(WorkspaceRestorePlan, Exec),

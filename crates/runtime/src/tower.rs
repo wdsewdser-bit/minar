@@ -8,6 +8,7 @@ use harness_context::{
     HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
     SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
+use harness_context::skeletal_tower::build_skeletal_tower_with_live_pins;
 use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
 use harness_types::{
     BlobRef, EpochId, HarnessFeatures, Message, RequestCapabilities, Role, Tier,
@@ -420,6 +421,27 @@ impl TowerEngine {
         window_messages: &[Message],
         reason: HandoffReason,
     ) -> SkeletalHandoffResult {
+        self.execute_handoff_inner(features, window_messages, reason, false)
+    }
+
+    /// On this route retained TaskBriefs are actually sent as live API messages.
+    /// Claude SDK handoffs use the tower instead, so leave their pin bodies in it.
+    pub(crate) fn execute_api_delegation_handoff(
+        &mut self,
+        features: &HarnessFeatures,
+        window_messages: &[Message],
+        reason: HandoffReason,
+    ) -> SkeletalHandoffResult {
+        self.execute_handoff_inner(features, window_messages, reason, true)
+    }
+
+    fn execute_handoff_inner(
+        &mut self,
+        features: &HarnessFeatures,
+        window_messages: &[Message],
+        reason: HandoffReason,
+        live_briefs: bool,
+    ) -> SkeletalHandoffResult {
         let previous_epoch_no = self.state.epoch_no;
         let previous_epoch_id = self.state.epoch_id.clone();
 
@@ -467,9 +489,27 @@ impl TowerEngine {
             self.promote_pinned_message(msg);
         }
 
+        // Retain the actual brief and newest complete assistant/tool exchange.
+        let retained_messages = if self.delegation_tools_schema.is_some() {
+            let recent_tool = combined_messages.iter().rposition(|m| m.role == harness_types::Role::Tool);
+            let recent_assistant = recent_tool.and_then(|i| i.checked_sub(1)).filter(|&i| {
+                combined_messages[i].role == harness_types::Role::Assistant
+            });
+            combined_messages.iter().enumerate().filter(|(i, m)| {
+                m.is_pinned || Some(*i) == recent_tool || Some(*i) == recent_assistant
+            }).map(|(_, m)| m.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        let live_pins = retained_messages.iter().filter(|msg| {
+            live_briefs && msg.is_pinned && msg.is_real_user_input()
+                && msg.extracted_notes.is_empty()
+                && msg.blocks.iter().all(|block| matches!(block, Block::Text { .. }))
+        }).map(|msg| msg.id.clone()).collect();
+
         let budget = self.tower_budget();
         let initial_input = self.build_tower_input(budget, &combined_messages);
-        let initial_tower = build_skeletal_tower(&initial_input, features);
+        let initial_tower = build_skeletal_tower_with_live_pins(&initial_input, features, &live_pins);
 
         let mut evicted_seqs: BTreeSet<u64> = initial_tower
             .chapter_compression_candidate_seqs
@@ -505,7 +545,7 @@ impl TowerEngine {
             }
 
             let mid_input = self.build_tower_input(budget, &tier3_retained);
-            let mid_tower = build_skeletal_tower(&mid_input, features);
+            let mid_tower = build_skeletal_tower_with_live_pins(&mid_input, features, &live_pins);
             if !mid_tower.chapter_compression_candidate_seqs.is_empty() {
                 evicted_seqs.extend(mid_tower.chapter_compression_candidate_seqs.iter().copied());
                 tier3_retained = combined_messages
@@ -527,7 +567,7 @@ impl TowerEngine {
                     }
                 }
                 let final_input = self.build_tower_input(budget, &tier3_retained);
-                build_skeletal_tower(&final_input, features)
+                build_skeletal_tower_with_live_pins(&final_input, features, &live_pins)
             } else {
                 mid_tower
             }
@@ -535,18 +575,6 @@ impl TowerEngine {
             initial_tower
         };
 
-        // Retain the actual brief and newest complete assistant/tool exchange.
-        let retained_messages = if self.delegation_tools_schema.is_some() {
-            let recent_tool = combined_messages.iter().rposition(|m| m.role == harness_types::Role::Tool);
-            let recent_assistant = recent_tool.and_then(|i| i.checked_sub(1)).filter(|&i| {
-                combined_messages[i].role == harness_types::Role::Assistant
-            });
-            combined_messages.iter().enumerate().filter(|(i, m)| {
-                m.is_pinned || Some(*i) == recent_tool || Some(*i) == recent_assistant
-            }).map(|(_, m)| m.clone()).collect()
-        } else {
-            Vec::new()
-        };
         self.state.recent_skeletal_history = tier3_retained;
 
         let new_epoch_no = previous_epoch_no + 1;

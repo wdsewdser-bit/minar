@@ -4,8 +4,22 @@ use super::*;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TeamAcceptance {
-    NamedTest { command: String, cwd: String },
+    NamedTest {
+        #[serde(default)]
+        command: String,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact_pytest: Option<ExactPytest>,
+    },
     Judgment { criterion: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExactPytest {
+    pub targets: Vec<String>,
+    pub proof_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frozen_fixtures: Vec<(String, String)>,
 }
 
 fn invalid(s: &str) -> StoreError {
@@ -64,8 +78,23 @@ pub fn resolve_for_actor(conn:&Connection,actor:&str,root:bool,selector:Option<&
 
 pub fn named_check(conn:&Connection,child:&str,job:&str) -> Result<Option<(String,String)>,StoreError> {
     Ok(conn.query_row("SELECT json_extract(acceptance,'$.command'),json_extract(acceptance,'$.cwd')
-        FROM team_cards WHERE child=?1 AND job_id=?2 AND state='running' AND json_extract(acceptance,'$.kind')='named_test'",
+        FROM team_cards WHERE child=?1 AND job_id=?2 AND state='running' AND json_extract(acceptance,'$.kind')='named_test'
+          AND json_extract(acceptance,'$.exact_pytest') IS NULL",
         (child,job),|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+}
+
+pub fn exact_check(conn: &Connection, child: &str, job: &str) -> Result<Option<(String, ExactPytest)>, StoreError> {
+    let row: Option<(String, String)> = conn.query_row("SELECT json_extract(acceptance,'$.cwd'),json_extract(acceptance,'$.exact_pytest')
+        FROM team_cards WHERE child=?1 AND job_id=?2 AND state='running' AND json_extract(acceptance,'$.kind')='named_test'
+          AND json_type(acceptance,'$.exact_pytest')='object'", (child,job), |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    row.map(|(cwd, raw)| serde_json::from_str(&raw).map(|spec| (cwd, spec))
+        .map_err(|_| invalid("invalid frozen exact pytest card"))).transpose()
+}
+
+pub fn needs_exact_pytest(conn: &Connection, child: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM team_card WHERE child=?1
+        AND json_extract(acceptance,'$.kind')='named_test' AND json_type(acceptance,'$.exact_pytest')='object')",
+        [child], |r| r.get(0))?)
 }
 
 #[derive(Clone, Debug)]
@@ -78,8 +107,38 @@ pub fn begin_check(tx:&Transaction<'_>,child:&str,job:&str,command:&str,cwd:&str
     let number = tx.query_row("UPDATE team_card SET check_number=check_number+1,check_exit=NULL
         WHERE child=?1 AND job_id=?2 AND EXISTS (SELECT 1 FROM job WHERE id=?2 AND state='running')
           AND json_extract(acceptance,'$.kind')='named_test' AND json_extract(acceptance,'$.command')=?3
+          AND json_extract(acceptance,'$.exact_pytest') IS NULL
           AND json_extract(acceptance,'$.cwd')=?4 RETURNING check_number",(child,job,command,cwd),|r|r.get(0)).optional()?;
     Ok(number.map(|number| CheckTicket{job:job.into(),number}))
+}
+
+pub fn begin_exact_check(tx: &Transaction<'_>, child: &str, job: &str) -> Result<Option<CheckTicket>, StoreError> {
+    let number = tx.query_row("UPDATE team_card SET check_number=check_number+1,check_exit=NULL
+        WHERE child=?1 AND job_id=?2 AND EXISTS (SELECT 1 FROM job WHERE id=?2 AND state='running')
+          AND json_extract(acceptance,'$.kind')='named_test' AND json_type(acceptance,'$.exact_pytest')='object'
+          RETURNING check_number", (child, job), |r| r.get(0)).optional()?;
+    Ok(number.map(|number| CheckTicket { job: job.to_owned(), number }))
+}
+
+fn exact_candidate_key(job: &str) -> String { format!("team_exact_check:{job}") }
+
+/// A green exact test is only a candidate; the supervisor must re-check the
+/// scoped receipt just before settling this very ticket.
+pub fn save_exact_candidate(tx: &Transaction<'_>, ticket: &CheckTicket, receipt: &str) -> Result<(), StoreError> {
+    tx.execute("INSERT INTO meta(key,value_json) SELECT ?1,json_object('number',?2,'receipt',?3)
+        WHERE EXISTS(SELECT 1 FROM team_card c JOIN job j ON j.id=c.job_id
+            WHERE c.job_id=?4 AND c.check_number=?2 AND j.state='running'
+            AND json_type(c.acceptance,'$.exact_pytest')='object')
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+        (exact_candidate_key(&ticket.job), ticket.number, receipt, &ticket.job))?;
+    Ok(())
+}
+
+pub fn exact_candidate(conn: &Connection, child: &str, job: &str) -> Result<Option<(CheckTicket, String)>, StoreError> {
+    Ok(conn.query_row("SELECT c.check_number,json_extract(m.value_json,'$.receipt') FROM team_card c JOIN meta m ON m.key=?3
+        JOIN job j ON j.id=c.job_id WHERE c.child=?1 AND c.job_id=?2 AND j.state='running'
+        AND c.check_number=json_extract(m.value_json,'$.number') AND json_type(c.acceptance,'$.exact_pytest')='object'",
+        (child, job, exact_candidate_key(job)), |r| Ok((CheckTicket { job: job.to_owned(), number: r.get(0)? }, r.get(1)?))).optional()?)
 }
 
 // A superseded attempt or overlapping older check cannot overwrite a newer receipt.
@@ -205,7 +264,13 @@ pub(super) fn extend_card(conn:&Connection,card:&mut Value)->Result<(),StoreErro
     if let Some(phase) = resident { card["resident_phase"] = json!(phase); }
     card["card_state"]=json!(state);
     card["acceptance"]=match acc {
-        Some(raw)=>serde_json::from_str(&raw).map_err(|_|invalid("Invalid stored card acceptance"))?,
+        Some(raw) => {
+            let mut acceptance: Value = serde_json::from_str(&raw).map_err(|_|invalid("Invalid stored card acceptance"))?;
+            if let Some(spec) = acceptance.get_mut("exact_pytest").and_then(Value::as_object_mut) {
+                spec.remove("frozen_fixtures"); // internal stamps never repeat in the model's card view
+            }
+            acceptance
+        }
         None=>json!({"kind":"judgment","criterion":card["task"]}),
     };
     Ok(())
@@ -213,10 +278,12 @@ pub(super) fn extend_card(conn:&Connection,card:&mut Value)->Result<(),StoreErro
 
 // No polling or wakes: these ride the completion notice already going to the direct owner.
 pub(super) fn settlement_reminders(tx:&Transaction<'_>,job:&str,payload:&mut Value)->Result<(),StoreError> {
-    let card:Option<(String,String,String,Option<String>)>=tx.query_row(
-        "SELECT child,coalesce(label,child),card_state,json_extract(acceptance,'$.command') FROM team_cards WHERE job_id=?1",
-        [job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-    let Some((child,label,state,command))=card else {return Ok(())};
+    let card:Option<(String,String,String,Option<String>,bool)>=tx.query_row(
+        "SELECT child,coalesce(label,child),card_state,json_extract(acceptance,'$.command'),
+            coalesce(json_type(acceptance,'$.exact_pytest')='object',0) FROM team_cards WHERE job_id=?1",
+        [job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+    let Some((child,label,state,command,exact))=card else {return Ok(())};
+    if exact { tx.execute("DELETE FROM meta WHERE key=?1", [exact_candidate_key(job)])?; }
     let mut s=tx.prepare("SELECT d.child,coalesce(d.label,d.child),d.needs_key FROM team_cards d WHERE d.needs_producer=?1 AND d.state='running'
         AND NOT EXISTS (SELECT 1 FROM team_fact f WHERE f.kind='fact' AND NOT f.owner_fallback AND f.evidence_seq IS NOT NULL AND f.producer=?1 AND f.contract_key=d.needs_key)")?;
     let waiting=s.query_map([&child],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
@@ -228,7 +295,11 @@ pub(super) fn settlement_reminders(tx:&Transaction<'_>,job:&str,payload:&mut Val
     }
     if let Some(cmd)=command.filter(|_|state=="needs_work") {
         if once(tx,&child,"accept:named_test")? {
-            reminders.push(format!("卡 {label} 的运行已结束，但还没有 {cmd} 通过的证据。请验收后再标已通过；没过就留待验收。"));
+            reminders.push(if exact {
+                format!("卡 {label} 的运行已结束，但没有当前版本的严格 pytest 回执；须用冻结的测试选项重新验证。")
+            } else {
+                format!("卡 {label} 的运行已结束，但还没有 {cmd} 通过的证据。请验收后再标已通过；没过就留待验收。")
+            });
         }
     }
     if !reminders.is_empty() {

@@ -472,12 +472,24 @@ export class ClaudeBridgeSession {
   }
 
   #quota = {windows:[],observed_at_ms:null,stale:true};
+  #quotaDelta = null;
   #quotaOrder = 0n;
-  #publishQuota(reading, order) {
+  // Local callers can inspect all known windows. The host shares one account
+  // across bridges: never stamp another window's cached value with this order.
+  #quotaFrame() {
+    return this.#quotaDelta ? { ...this.#quota, windows: this.#quotaDelta } : this.#quota;
+  }
+  async queryUsageFrame() {
+    await this.queryUsage();
+    return this.#quotaFrame();
+  }
+  #publishQuota(reading, order, delta = false) {
     if (order <= this.#quotaOrder) return false;
     this.#quotaOrder = order;
-    this.#quota = { ...reading, sample_order: order.toString() };
-    this.emit('quota', this.#quota);
+    this.#quotaDelta = delta ? reading.windows : null;
+    const windows = delta ? mergeWindows(this.#quota.windows, reading.windows) : reading.windows;
+    this.#quota = { ...reading, windows, sample_order: order.toString() };
+    this.emit('quota', this.#quotaFrame());
     return true;
   }
   #quotaPromise = null;
@@ -528,11 +540,11 @@ export class ClaudeBridgeSession {
       } catch { /* a failed poll is not a new reading */ }
       finally {clearTimeout(timer);}
       if (windows?.length) {
-        if (this.#publishQuota({windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false}, order)) this.#quotaFailures=0;
+        if (this.#publishQuota({windows,observed_at_ms:Date.now(),stale:false}, order)) this.#quotaFailures=0;
       } else if (order > this.#quotaOrder) {
         this.#quota={...this.#quota,stale:true};
         this.#quotaFailures++;
-        this.emit('quota',this.#quota);
+        this.emit('quota',this.#quotaFrame());
       }
       return this.#quota;
     })();
@@ -1942,7 +1954,7 @@ export class ClaudeBridgeSession {
         const reset = windows.find(window => window.id === info.rateLimitType)?.reset_at_ms;
         if (Number.isSafeInteger(reset) && reset > Date.now()) this.activeTurn.quotaResetAtMs = reset;
       }
-      if (windows.length) this.#publishQuota({windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false}, quotaSampleOrder());
+      if (windows.length) this.#publishQuota({windows,observed_at_ms:Date.now(),stale:false}, quotaSampleOrder(), true);
       return; // Raw SDK data must never enter persisted native items.
     }
     if (msg.type === 'result' && msg.is_error && this.activeTurn?.quotaResetAtMs) {
