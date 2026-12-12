@@ -1881,8 +1881,14 @@ where
 {
     async fn run_loop(mut self, mut rx: mpsc::Receiver<ActorCommand>) {
         let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
+        let mut last_cache_tick = crate::clock_util::now(self.clock.as_ref());
 
         loop {
+            // A snapshot or other control message must not postpone the next
+            // probe by restarting a relative sleep from scratch.
+            let cache_deadline = if self.active_turn.is_none() && self.preparing.is_none() && self.cache_probe.is_none() {
+                self.idle_cache_deadline(last_cache_tick)
+            } else { None };
             match self.active_turn.take() {
                 None => match tokio::select! {
                     biased;
@@ -1914,7 +1920,8 @@ where
                         }
                         continue;
                     }
-                    _ = crate::clock_util::sleep_for(self.clock.as_ref(), Duration::from_secs(1)), if self.cache_request.is_some() && self.preparing.is_none() && self.cache_probe.is_none() => {
+                    _ = crate::clock_util::sleep_until(self.clock.as_ref(), cache_deadline.unwrap_or(last_cache_tick)), if cache_deadline.is_some() => {
+                        last_cache_tick = crate::clock_util::now(self.clock.as_ref());
                         self.tick_cache_keepalive();
                         continue;
                     }
@@ -2039,20 +2046,43 @@ where
             .map(|ms| self.clock.now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)));
         self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"failures":self.cache_keeper.failures,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"quota_wake_in_secs":self.cache_keeper.quota_wake_in_secs,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
     }
+    /// The actor still receives user input, job notifications, control commands and
+    /// in-flight probe completions directly. Only the idle keeper timer is coalesced.
+    fn idle_cache_deadline(&self, last_tick: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.cache_request.as_ref()?;
+        let keeper = &self.cache_keeper;
+        let start = keeper.started?;
+        if keeper.paused.is_some() { return None; }
+        let checked = last_tick.max(start);
+        // No current policy can also mean a transient hot-deploy fence.
+        let Some(p) = &self.cache_policy else { return Some(checked + Duration::from_secs(1)); };
+        let elapsed = |at| checked.saturating_duration_since(at);
+        let ttl = Duration::from_secs(p.ttl_secs).saturating_sub(elapsed(start));
+        // Expiry was already observed; only fresh user/model work can establish
+        // another baseline. Do not burn a database read per idle session/sec.
+        if ttl.is_zero() { return None; }
+        // Refresh dynamic quota/idle counters promptly while waiting or running a
+        // background job, and at the existing 1s cadence once a probe is due.
+        let cap = if keeper.background_active || keeper.quota_wake_in_secs.is_some() { 1_000 } else { 15_000 };
+        let delay = keeper.next_probe_in_ms(p, elapsed).unwrap_or(cap).clamp(1_000, cap);
+        Some(checked + ttl.min(Duration::from_millis(delay)))
+    }
+
     fn tick_cache_keepalive(&mut self) {
         self.cache_keeper.background(self.tools.has_background_work());
-        let Some((req,_))=self.cache_request.clone() else{return;};
-        let Some(p)=self.backend.cache_keepalive_policy(&req) else{return;};
+        let Some((req,_))=&self.cache_request else{return;};
+        let Some(p)=self.backend.cache_keepalive_policy(req) else{return;};
         if self.cache_policy.as_ref().is_some_and(|old|old.ttl_secs!=p.ttl_secs || old.enabled!=p.enabled) {self.invalidate_cache("ttl_configuration_changed");}
         self.cache_policy=Some(p.clone());
-        self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(&req));
-        if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(&req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
+        let Some((req,_))=&self.cache_request else{return;};
+        self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(req));
+        if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
             let cancel = CancellationToken::new();
             self.cache_probe = Some(CacheProbe {
                 started: crate::clock_util::now(self.clock.as_ref()),
                 claude: self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude"),
                 invalidated: false,
-                result: self.backend.cache_keepalive(req, cancel.clone()),
+                result: self.backend.cache_keepalive(req.clone(), cancel.clone()),
                 cancel,
             });
         } else {
