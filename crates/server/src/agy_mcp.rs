@@ -82,7 +82,7 @@ impl SessionMcpRegistration {
     fn mistake_trial_allowed(&self, opted_in: bool) -> bool {
         // Allowing dispatch does not turn the main executor into a child or team participant.
         opted_in && !self.is_subagent
-            && !self.team_root && !self.team_child && !self.team_lead
+            && !self.team_child && !self.team_lead
             && self.tool_runner.readonly_tool_access().is_none()
     }
 

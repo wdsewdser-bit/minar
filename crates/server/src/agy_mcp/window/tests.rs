@@ -1301,7 +1301,7 @@ async fn opt_in_progress_excerpt_is_bounded_deduplicated_and_never_replayed() {
 }
 
 #[test]
-fn mistake_trial_is_exact_and_never_inherited_by_children_or_teams() {
+fn mistake_trial_supports_dispatch_and_team_root_but_not_workers() {
     let mut reg = review_registration();
     assert!(!reg.mistake_trial_allowed(false));
     assert!(!reg.subagents_off);
@@ -1309,9 +1309,16 @@ fn mistake_trial_is_exact_and_never_inherited_by_children_or_teams() {
     assert!(reg.mistake_trial_allowed(true));
     reg.subagents_off = true;
     assert!(reg.mistake_trial_allowed(true));
+    reg.subagents_off = false;
     reg.team_root = true;
-    assert!(!reg.mistake_trial_allowed(true));
+    assert!(reg.mistake_trial_allowed(true), "Ultra root can dispatch and still record its own notes");
     reg.team_root = false;
+    reg.team_child = true;
+    assert!(!reg.mistake_trial_allowed(true));
+    reg.team_child = false;
+    reg.team_lead = true;
+    assert!(!reg.mistake_trial_allowed(true));
+    reg.team_lead = false;
     reg.is_subagent = true;
     assert!(!reg.mistake_trial_allowed(true));
     assert!(definitions().iter().all(|def| def["name"] != MISTAKE_TOOL));
