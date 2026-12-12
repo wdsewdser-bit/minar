@@ -896,3 +896,87 @@ fn switches_are_not_capped_per_hour() {
     let window = Window { native: "old".into(), ..Window::default() };
     assert_eq!(turn.voluntary(&window, true).unwrap(), None);
 }
+
+#[tokio::test]
+async fn stale_request_does_not_disable_the_later_after_turn_wake() {
+    let (_dir, turn) = fixture();
+    let turn = turn.with_route("test".into(), "model".into(), None);
+    let reg = review_registration();
+    turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    assert!(turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap_err().contains("stale"));
+    record_auto_ledger(&turn, "next", "in_progress", "Run tests");
+    turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+    turn.control(&reg, json!({"op":"complete","normal":true})).await.unwrap();
+    assert!(turn.plan_auto_handoff("r", "inp", harness_types::events::RunStatus::Succeeded,
+        "可以在这里换窗").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn boundary_rejection_is_explained_once_and_does_not_switch_a_later_batch() {
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    turn.observe(&json!({"native":"old","request":"m","tokens":70})).await.unwrap();
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap();
+    turn.event(ACTION, json!({"mutated":true})).unwrap();
+    let veto = turn.prepare(&reg, &json!({"native":"old"})).await.unwrap();
+    assert_eq!(veto["switch"], false);
+    assert!(veto["switch_rejected"].as_str().unwrap().contains("stale"));
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap(), json!({"switch":false}));
+}
+
+#[tokio::test]
+async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_commit() {
+    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
+        SessionActorHandle, TierRouterConfig, TurnRequest};
+    use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
+    use tokio::sync::Notify;
+
+    let (_dir, mut turn) = fixture();
+    let sid = SessionId::new(&turn.session);
+    let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
+            provider_id: ProviderId::new("fixture"), model_id: "fixture".into(),
+            default_thinking: ThinkingLevel::Off }, fallback: None }], enabled_pool: vec![] };
+    let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
+        .with_store(Arc::new(turn.store.clone()))
+        .with_context_config(ContextAssemblyConfig::default());
+    let backend = Arc::new(FakeBackend::default());
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let ready = started.notified();
+    backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
+    let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    turn.run = backend.recorded_requests()[0].run_id.to_string();
+    let mut reg = review_registration();
+    reg.actor = Some(actor.downgrade());
+
+    let request = || json!({"action":"new"});
+    let ledger = |next_step| json!({"task_id":"task","title":"Work","status":"in_progress",
+        "text":"A real checkpoint","next_step":next_step});
+    turn.observe(&json!({"native":"old","request":"m1","tokens":75})).await.unwrap();
+    turn.execute_tool(&reg, "ledger_append", ledger("Run tests")).await.unwrap();
+    for (step, rejected) in [("Run tests", "new progress"), ("Report test results", "no more voluntary retries")] {
+        turn.execute_tool(&reg, "context", request()).await.unwrap();
+        assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap()["switch"], true);
+        turn.control(&reg, json!({"op":"failed","message":"candidate failed"})).await.unwrap();
+        turn.execute_tool(&reg, "ledger_append", ledger(step)).await.unwrap();
+        assert!(turn.execute_tool(&reg, "context", request()).await.unwrap_err().contains(rejected));
+        turn.execute_tool(&reg, "ledger_append", ledger("Inspect test results")).await.unwrap();
+    }
+    turn.observe(&json!({"native":"old","request":"m2","tokens":101})).await.unwrap();
+    let forced = turn.prepare(&reg, &json!({"native":"old"})).await.unwrap();
+    turn.commit(&reg, &json!({"token":forced["token"],"native":"new"})).await.unwrap();
+    {
+        let state = turn.state.lock().await;
+        assert_eq!(state.rollovers, 1);
+        assert!(!state.model_requested && !state.voluntary_retry_used && !state.observed);
+        assert!(state.failed_requested_native.is_none() && state.failed_hard_native.is_none());
+    }
+    release.notify_one();
+    done.await.unwrap().unwrap();
+    actor.shutdown().await.unwrap();
+}

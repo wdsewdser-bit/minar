@@ -203,6 +203,8 @@ struct State {
     observed: bool,
     terminal_normal: bool,
     failed_requested_native: Option<String>,
+    #[serde(default)]
+    voluntary_retry_used: bool,
     failed_hard_native: Option<String>,
     degraded: bool,
 }
@@ -865,7 +867,6 @@ impl WindowTurn {
             "context" => {
                 let action = required(&input, "action", 10)?;
                 if action == "new" {
-                    state.model_requested = true;
                     if state.batch_ledger_failed {
                         return Err(LEDGER_BATCH_FAILED.into());
                     }
@@ -876,13 +877,21 @@ impl WindowTurn {
                         // 还能补记进展后换窗，不让子代理以为已被中断 / Recoverable: record progress, then ask again.
                         return Err("This window and the previous one record no progress yet. Record what changed with ledger_append (new next_step, status or evidence), then call context(action:new) again.".into());
                     }
-                    if state.failed_requested_native.as_deref() == Some(state.window.native.as_str())
-                        || state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
-                        return Err("A switch attempt already failed in this window; the same attempt will not be repeated this run".into());
+                    if state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
+                        return Err("The hard-limit handoff failed in this window; no further attempts this run.".into());
+                    }
+                    if state.failed_requested_native.as_deref() == Some(state.window.native.as_str()) {
+                        return Err(if state.voluntary_retry_used {
+                            "The voluntary handoff retry failed; no more voluntary retries in this window this run."
+                        } else {
+                            "Handoff failed. After new progress (changed next_step, task status or evidence), update the ledger before retrying once."
+                        }.into());
                     }
                     if let Some(reason) = self.voluntary(&state.window, true)? {
                         return Err(reason.into());
                     }
+                    // A rejected tool call must not veto a later after-turn handoff.
+                    state.model_requested = true;
                     state.requested = true;
                     Ok(
                         json!({"requested":true,"message":"Switch requested, not yet approved. It will be decided after the complete tool batch; do not repeat completed work."}),
@@ -924,7 +933,9 @@ impl WindowTurn {
                         .as_ref()
                         .and_then(|actor| actor.upgrade())
                         .ok_or("No session actor")?;
-                    let advances = self.rollover_budget.is_some() && self.advances_ledger(&entry)?;
+                    let may_retry = !state.voluntary_retry_used &&
+                        state.failed_requested_native.as_deref() == Some(state.window.native.as_str());
+                    let advances = (self.rollover_budget.is_some() || may_retry) && self.advances_ledger(&entry)?;
                     let id = format!(
                         "bridge-ledger-{}",
                         auth::random_secret().map_err(|e| e.to_string())?
@@ -956,7 +967,13 @@ impl WindowTurn {
                         "context.bridge_ledger",
                         json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
                     )?;
-                    if advances && !state.window.progressed {
+                    // Only a durable, meaningful change can re-arm an explicit retry.
+                    // A duplicate note or a failed write must not create a retry loop.
+                    if advances && may_retry {
+                        state.voluntary_retry_used = true;
+                        state.failed_requested_native = None;
+                    }
+                    if self.rollover_budget.is_some() && advances && !state.window.progressed {
                         state.window.progressed = true;
                         self.persist(&state.window)?;
                     }
@@ -1073,6 +1090,12 @@ impl WindowTurn {
         Ok(result)
     }
 
+    fn reject_at_boundary(&self, native: &str, reason: &str) -> Result<Value, String> {
+        let message = format!("Context switch cancelled at the tool boundary: {reason}. Continue in this window; request a switch again only when ready.");
+        self.event("context.bridge_handoff_cancelled", json!({"native":native,"message":message}))?;
+        Ok(json!({"switch":false,"switch_rejected":message}))
+    }
+
     async fn prepare(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
         let automatic = args["op"] == "prepare_auto";
         let old = if automatic {
@@ -1104,9 +1127,13 @@ impl WindowTurn {
         if state.window.native != old || state.pending.is_some() {
             return Ok(json!({"switch":false}));
         }
-        let ledger_rejected = !automatic && !resume && state.requested && state.batch_ledger_failed;
-        if ledger_rejected { state.requested = false; }
+        // A request belongs to one tool batch. Don't silently switch on a later batch.
+        let explicit = !automatic && !resume && std::mem::take(&mut state.requested);
+        let ledger_rejected = explicit && state.batch_ledger_failed;
         if unsafe_boundary(reg) {
+            if explicit && !ledger_rejected {
+                return self.reject_at_boundary(old, "tools or background jobs are still active, or the run was cancelled");
+            }
             return Ok(if ledger_rejected { json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}) }
                 else { json!({"switch":false}) });
         }
@@ -1121,9 +1148,8 @@ impl WindowTurn {
             return Ok(json!({"switch":false}));
         }
         let level = self.level(state.window.tokens);
-        let requested = automatic || (!resume && state.requested
-            && state.failed_requested_native.as_deref() != Some(old)
-            && self.voluntary(&state.window, true)?.is_none());
+        let rejected = if explicit && !ledger_rejected { self.voluntary(&state.window, true)? } else { None };
+        let requested = automatic || (explicit && !ledger_rejected && rejected.is_none());
         let under_budget = if let Some(limit) = self.rollover_budget {
             if self.child_must_stop(&state) {
                 if level == 3 {
@@ -1159,6 +1185,9 @@ impl WindowTurn {
         if ledger_rejected && decision != ForcePlan::Switch {
             return Ok(json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}));
         }
+        if let Some(reason) = rejected.filter(|_| decision != ForcePlan::Switch) {
+            return self.reject_at_boundary(old, reason);
+        }
         if !requested && decision == ForcePlan::AskLedger {
             state.window.force_asked = true;
             self.persist(&state.window)?;
@@ -1178,6 +1207,7 @@ impl WindowTurn {
             .await
             .map_err(|e| e.to_string())?;
         if preview["has_steer"] == true {
+            if explicit { return self.reject_at_boundary(old, "a new user instruction is pending"); }
             return Ok(json!({"switch":false}));
         }
         let entries = self.entries(None)?;
@@ -1271,15 +1301,14 @@ impl WindowTurn {
             .bridge_handoff(self.run.clone(), Some(pending.epoch), Some(migration))
             .await
             .map_err(|e| e.to_string())?;
-        state.pending = None;
-        state.rollovers = state.rollovers.saturating_add(1);
-        // 续派前的换窗不算一个无进展窗口 / The switch preceding a resume is not a stalled window.
+        // Carry only run-level counters. Request, observed, terminal, hint and retry
+        // flags belong to the previous native window, not to the rest of the run.
         let stalled = if pending.resume || state.window.progressed { 0 } else { state.window.stalled + 1 };
-        state.window = Window {
-            native: new.into(),
-            run: self.run.clone(),
-            stalled,
-            ..Window::default()
+        *state = State {
+            rollovers: state.rollovers.saturating_add(1),
+            degraded: state.degraded,
+            window: Window { native: new.into(), run: self.run.clone(), stalled, ..Window::default() },
+            ..State::default()
         };
         if self.rollover_budget.is_some() {
             self.persist(&state.window)?;
