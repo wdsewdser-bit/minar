@@ -15,6 +15,9 @@ pub(crate) enum DeployStatus {
     Switched,
     NotSwitched { reason: String },
     RecoveryFailed { reason: String },
+    // GO was sent and the recipient has not been observed to exit. Never
+    // translate a missing acknowledgement into permission to replace it.
+    CommittedUnconfirmed { reason: String },
 }
 
 // Entries live in the keeper, including when *neither* brain can answer status requests.
@@ -77,6 +80,12 @@ pub(crate) trait Participants: Send {
         -> impl Future<Output = Phase> + Send {
         async { Ok(()) }
     }
+    fn confirmation_budgets(&self) -> (Duration, Duration) {
+        (Duration::from_secs(30), Duration::from_secs(30))
+    }
+    fn confirmed_exit(&mut self) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
     fn terminate_bridges(&mut self) -> impl Future<Output = ()> + Send;
 }
 
@@ -98,6 +107,35 @@ pub(crate) async fn switch(book: &StatusBook, id: u64, p: &mut impl Participants
         p.terminate_bridges().await;
     }
     result
+}
+
+async fn confirm_go(p: &mut impl Participants, refusal: Option<&str>) -> DeployStatus {
+    let (deadline, grace) = p.confirmation_budgets();
+    let result = {
+        let confirm = async {
+            p.serving_after_go().await?;
+            p.release_native_after_go(refusal).await
+        };
+        tokio::pin!(confirm);
+        match tokio::time::timeout(deadline, &mut confirm).await {
+            Ok(result) => result,
+            Err(_) => {
+                // Keep polling the SAME operation. Never resend GO/resume_native
+                // or mistake a late response for the next control message.
+                eprintln!("Late acknowledgement after GO; retaining committed writer");
+                tokio::time::timeout(grace, confirm).await
+                    .unwrap_or_else(|_| Err("confirmation deadline after GO".into()))
+            }
+        }
+    };
+    match result {
+        Ok(()) => match refusal {
+            None => DeployStatus::Switched,
+            Some(reason) => DeployStatus::NotSwitched { reason: reason.into() },
+        },
+        Err(reason) if p.confirmed_exit().await => DeployStatus::RecoveryFailed { reason },
+        Err(reason) => DeployStatus::CommittedUnconfirmed { reason },
+    }
 }
 
 async fn handoff(p: &mut impl Participants) -> DeployStatus {
@@ -132,15 +170,7 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
 
     // Transfer of authority is the successful send of GO, not a reply from a running brain.
     let failed = match attach_and_go(p, Candidate, &manifest, "new ready").await {
-        Ok(()) => {
-            return match until(30, "serving after GO", async {
-                p.serving_after_go().await?;
-                p.release_native_after_go(None).await
-            }).await {
-                Ok(()) => Switched,
-                Err(reason) => RecoveryFailed { reason },
-            }
-        }
+        Ok(()) => return confirm_go(p, None).await,
         Err(reason) => reason,
     };
     // A failed-ready candidate may already hold the writer/ports.
@@ -150,13 +180,7 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
         };
     }
     match attach_and_go(p, Previous, &manifest, "old ready").await {
-        Ok(()) => match until(30, "previous serving after GO", async {
-            p.serving_after_go().await?;
-            p.release_native_after_go(Some(&failed)).await
-        }).await {
-            Ok(()) => NotSwitched { reason: failed },
-            Err(reason) => RecoveryFailed { reason },
-        },
+        Ok(()) => confirm_go(p, Some(&failed)).await,
         Err(err) => {
             let _ = p.reap(Previous).await;
             RecoveryFailed {

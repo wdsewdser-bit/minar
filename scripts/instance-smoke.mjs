@@ -3,8 +3,12 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 
-const [portText, keyFile, expectedCommit] = process.argv.slice(2);
-const deadline = setTimeout(() => { console.error('Headless smoke timed out'); process.exit(1); }, 30_000);
+import { waitForClaude } from './deploy-readiness.mjs';
+const args = process.argv.slice(2);
+const requireClaudeReady = args.at(-1) === '--require-claude-ready';
+if (requireClaudeReady) args.pop();
+const [portText, keyFile, expectedCommit] = args;
+const deadline = setTimeout(() => { console.error('Headless smoke timed out'); process.exit(1); }, requireClaudeReady ? 70_000 : 30_000);
 let socket;
 let stage = 'healthz';
 try {
@@ -59,6 +63,11 @@ try {
   stage = 'cache.keepalive.get';
   const cache = await call(stage);
   if (typeof cache?.config?.enabled !== 'boolean') throw new Error('Missing cache-keepalive configuration');
+  if (requireClaudeReady) {
+    stage = 'Claude bridge readiness';
+    await waitForClaude(call);
+    console.log('Claude catalog and startup self-check passed');
+  }
   console.log('Smoke passed: healthz, session.list, decision.get, cache.keepalive.get');
 } catch (error) {
   console.error(`Smoke failed at ${stage}: ${error.message}`);

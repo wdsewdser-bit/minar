@@ -54,6 +54,8 @@ const activeWriter = () => {
       case 'arm': log('arm'); await yes('armed'); break;
       case 'fence':
         log('fence');
+        if (scenario === 'fence_timeout') break;
+        if (scenario === 'late_fence') await new Promise(resolve => setTimeout(resolve, 400));
         if (scenario === 'fence_refused') await send({ok:false,error:'synthetic native turn still generating'});
         else await send({ok:true,manifest:stamp});
         break;
@@ -86,8 +88,15 @@ const activeWriter = () => {
         db.prepare('INSERT INTO proof(value) VALUES(?)').run(label);
         db.exec('COMMIT'); log('go');
         if (scenario === 'post_go' && label === 'new') process.exit(23);
+        if (scenario === 'late_serving') await new Promise(resolve => setTimeout(resolve, 400));
         await yes('serving'); break;
-      case 'resume_native': send({ok:true}); break;
+      case 'resume_native':
+        if (scenario === 'late_resume' || scenario === 'missing_resume') {
+          log('resume_native');
+          if (scenario === 'missing_resume') break;
+          await new Promise(resolve => setTimeout(resolve, 400));
+        }
+        await send({ok:true}); break;
       default: throw Error('unexpected keeper phase '+m.op);
     }
   }
@@ -182,6 +191,11 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         .unwrap();
     let deadlines = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
     match scenario {
+        "late_fence" | "fence_timeout" => deadlines.fence = Duration::from_millis(150),
+        "late_serving" | "late_resume" | "missing_resume" => {
+            deadlines.confirmation = Duration::from_millis(150);
+            deadlines.grace = if scenario == "missing_resume" { Duration::from_millis(500) } else { Duration::from_secs(5) };
+        }
         "validate_timeout" => deadlines.validate = Duration::from_secs(1),
         "detach_ack_timeout" | "detach_exit_timeout" => deadlines.detach = Duration::from_secs(1),
         _ => (),
@@ -200,7 +214,12 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         .expect("managed deployment did not settle");
     let terminal = book.status(id).unwrap();
     let saved = read_state();
-    if terminal == DeployStatus::Switched {
+    if scenario == "missing_resume" {
+        assert!(slot.as_ref().is_some_and(|p| p.control_uncertain));
+        assert_eq!(saved["current"]["commit"], manager.status()["brain_commit"]);
+        assert_eq!(saved["process_id"], manager.status()["brain_pid"]);
+        assert_ne!(saved["process_id"], original_pid);
+    } else if terminal == DeployStatus::Switched {
         let status = manager.status();
         assert_eq!(saved["current"]["commit"], status["brain_commit"]);
         assert_eq!(saved["current"]["release"], status["brain_release"]);
@@ -227,7 +246,7 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         assert!(status["previous_brain_commit"].is_null(), "{status}");
     } else {
         assert!(kept.unwrap().running, "a settled hot switch keeps keeper processes");
-        if scenario == "validate_timeout" {
+        if matches!(scenario, "validate_timeout" | "fence_timeout" | "late_fence") {
             assert_eq!(manager.status()["brain_pid"], original_pid);
         }
     }
@@ -365,6 +384,35 @@ async fn hot_managed_keeper_records_both_model_and_external_switches() {
     for deployer in [None, Some("synthetic-deployer")] {
         let (status, _, writes) = exercise("success", deployer).await;
         assert_eq!(status, DeployStatus::Switched);
+        assert_eq!(writes, ["new"]);
+    }
+}
+
+
+#[tokio::test]
+async fn hot_managed_missing_or_late_fence_still_waits_for_abort() {
+    for scenario in ["fence_timeout", "late_fence"] {
+        let (status, phases, writes) = exercise(scenario, None).await;
+        assert_eq!(status, DeployStatus::NotSwitched { reason: "old fence acknowledgement deadline".into() });
+        assert_eq!(phases, ["old:boot", "new:prepared", "old:fence", "old:abort"]);
+        assert!(writes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn hot_managed_late_acknowledgements_preserve_the_committed_writer() {
+    for scenario in ["late_serving", "late_resume", "missing_resume"] {
+        let (status, phases, writes) = exercise(scenario, None).await;
+        if scenario == "missing_resume" {
+            assert!(matches!(status, DeployStatus::CommittedUnconfirmed { .. }));
+        } else {
+            assert_eq!(status, DeployStatus::Switched);
+        }
+        assert_eq!(phases.iter().filter(|s| *s == "old:boot").count(), 1);
+        assert_eq!(phases.iter().filter(|s| *s == "new:go").count(), 1);
+        if scenario != "late_serving" {
+            assert_eq!(phases.iter().filter(|s| *s == "new:resume_native").count(), 1);
+        }
         assert_eq!(writes, ["new"]);
     }
 }

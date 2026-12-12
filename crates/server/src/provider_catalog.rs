@@ -104,7 +104,7 @@ impl ProviderRegistry {
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
         let initial = self.catalog.initial_checks.lock().unwrap();
-        let items: Vec<_> = specs.values().filter(|p|p.id!="chatgpt")
+        let mut items: Vec<_> = specs.values().filter(|p|p.id!="chatgpt")
             .chain(specs.values().filter(|p|p.id=="chatgpt"))
             .map(|p| states.get(&p.id).cloned().unwrap_or_else(|| {
                 // Keep older clients' Boolean field, but never publish a false
@@ -126,6 +126,16 @@ impl ProviderRegistry {
                 })
             }))
             .collect();
+        // The catalog can be reachable before SDK startup finishes. Publish
+        // only a tri-state verdict, never raw diagnostic strings from the SDK.
+        for item in &mut items {
+            if item["kind"].as_str().is_some_and(|k| k.starts_with("claude")) {
+                item["claude_self_check"] = json!(match self.claude_bridge() {
+                    Some(bridge) => bridge.cached_self_check().map(|report| report.available),
+                    None => Some(false),
+                });
+            }
+        }
         json!({"items": items})
     }
 

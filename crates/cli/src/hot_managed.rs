@@ -30,6 +30,9 @@ const RECOVERY_START: Duration = Duration::from_secs(180);
 const BRAIN_REAP: Duration = Duration::from_secs(5);
 
 struct CutoverTimeouts {
+    fence: Duration,
+    confirmation: Duration,
+    grace: Duration,
     validate: Duration,
     detach: Duration,
 }
@@ -37,6 +40,10 @@ struct CutoverTimeouts {
 impl Default for CutoverTimeouts {
     fn default() -> Self {
         Self {
+            // Server-side pre-drain + rendezvous already allow 120s + 20s.
+            fence: Duration::from_secs(150),
+            confirmation: Duration::from_secs(30),
+            grace: Duration::from_secs(30),
             validate: Duration::from_secs(10),
             detach: Duration::from_secs(30),
         }
@@ -103,6 +110,7 @@ impl Launch {
 }
 
 struct Peer {
+    control_uncertain: bool,
     process: Child,
     input: ChildStdin,
     output: Lines<BufReader<ChildStdout>>,
@@ -151,6 +159,7 @@ impl Peer {
         Ok(Self {
             #[cfg(windows)]
             _job: job,
+            control_uncertain: false,
             input: process.stdin.take().unwrap(),
             output: BufReader::new(process.stdout.take().unwrap()).lines(),
             process,
@@ -295,6 +304,9 @@ impl Manager {
             .try_lock_owned()
             .map_err(|_| "another hot deploy is in progress".to_string())?;
         let old = slot.as_mut().ok_or("no serving brain")?;
+        if old.control_uncertain {
+            return Err("post-GO acknowledgement unresolved; inspect the serving process before cold restart".into());
+        }
         let destination = std::fs::canonicalize(release).map_err(|e| e.to_string())?;
         // The cold launcher owns the first state write. Do not race it before
         // it has published this keeper's identity.
@@ -352,6 +364,18 @@ impl Manager {
                         manager.book.finish(id, DeployStatus::RecoveryFailed { reason });
                     }
                 }
+            } else if let DeployStatus::CommittedUnconfirmed { reason } = &result {
+                // A peer with an unread acknowledgement cannot safely take
+                // another command. Retain its process + job ownership and
+                // leave the real writer alone until explicit intervention.
+                let peer = p.active.as_mut().unwrap();
+                peer.control_uncertain = true;
+                eprintln!("Hot deployment {id} committed but unconfirmed: {reason}; no rollback");
+                if manager.serving.read().unwrap().pid.is_some() {
+                    let line = format!("[部署 {id}] 监听已就绪，恢复确认未到；请核对，不要重复部署。");
+                    manager.broker.release_all(id, p.deployer.as_deref(), &line, GateDecision::Release).await;
+                }
+                *slot = p.active.take();
             } else {
                 let line = match &result {
                     DeployStatus::Switched => format!(
@@ -466,7 +490,13 @@ impl Participants for Deployment {
     }
     async fn release(&mut self) -> Phase<Vec<u8>> {
         let old = self.active.as_mut().unwrap();
-        let fenced = old.request(json!({"op":"fence","deploy_id":self.id})).await;
+        let deadline = Instant::now() + self.manager.cutover_timeouts.fence;
+        // A partial command frame cannot safely be followed by an abort.
+        self.old_known_serving = false;
+        timeout_at(deadline, old.send(json!({"op":"fence","deploy_id":self.id})))
+            .await.map_err(|_| "old fence send deadline")??;
+        self.old_known_serving = true;
+        let fenced = timeout_at(deadline, old.ack()).await.map_err(|_| "old fence acknowledgement deadline")?;
         let manifest = match fenced {
             Ok(v) => v["manifest"]
                 .as_str()
@@ -515,11 +545,13 @@ impl Participants for Deployment {
             "[部署 {}] 未切换：{}；当前仍为 {}。",
             self.id, reason, self.old_commit
         );
-        self.active
-            .as_mut()
-            .unwrap()
-            .request(json!({"op":"abort","deploy_id":self.id,"deployer":self.deployer,"line":line}))
-            .await?;
+        let old = self.active.as_mut().unwrap();
+        let ack = old.request(json!({"op":"abort","deploy_id":self.id,"deployer":self.deployer,"line":line})).await?;
+        // A slow fence can finish after the keeper sent abort. Drain the
+        // manifest and wait for the actual abort before allowing reuse.
+        if ack.get("manifest").is_some() {
+            old.ack().await?;
+        }
         Ok(())
     }
     async fn attach(&mut self, target: Brain, manifest: &[u8]) -> Phase {
@@ -573,8 +605,6 @@ impl Participants for Deployment {
             Some(reason) => format!("[部署 {id}] 未切换：{reason}；当前仍为 {}。", self.old_commit),
             None => format!("[部署 {id}] 已切换到 {}。可验证当前服务版本。", peer.commit),
         };
-        peer.request(json!({"op":"resume_native","deploy_id":id,
-            "deployer":self.deployer,"line":line})).await?;
         if reason.is_none() {
             if let Some(state) = self.deploy_state.take() {
                 let current = ReleaseIdentity::from(&*peer);
@@ -590,7 +620,18 @@ impl Participants for Deployment {
                 }
             }
         }
+        peer.request(json!({"op":"resume_native","deploy_id":id,
+            "deployer":self.deployer,"line":line})).await?;
         Ok(())
+    }
+    fn confirmation_budgets(&self) -> (Duration, Duration) {
+        let limits = &self.manager.cutover_timeouts;
+        (limits.confirmation, limits.grace)
+    }
+    async fn confirmed_exit(&mut self) -> bool {
+        // EOF can precede the OS exit notification by a few milliseconds.
+        let Some(peer) = self.active.as_mut() else { return false };
+        matches!(timeout(Duration::from_secs(1), peer.process.wait()).await, Ok(Ok(_)))
     }
     async fn reap(&mut self, target: Brain) -> Phase {
         reap_peer(self.peer(target)).await
