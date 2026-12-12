@@ -61,6 +61,21 @@ mod rotation {
     }
 
     #[tokio::test]
+    async fn capabilities_are_local_and_real_preparations_reuse_the_stream_pool() {
+        let (s, http) = fixture(vec![]).await;
+        let p = s.provider(None);
+        assert!(!p.capabilities().reports_cache_write);
+        assert!(s.stream_client.get().is_none());
+        assert!(start(&s).await.is_ok());
+        let pool = s.stream_client.get().unwrap();
+        s.switch_account(&ChatGptSession::key(&tokens("bob"))).await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert!(std::ptr::eq(pool, s.stream_client.get().unwrap()));
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        assert!(matches!(provider_error(AuthError::Temporary), ProviderError::Transport { retryable: true, .. }));
+    }
+
+    #[tokio::test]
     async fn same_user_can_add_personal_and_team_and_fast_tracks_rotation() {
         let http = Arc::new(Upstream { fail: vec!["plus-workspace"], ..Default::default() });
         let vault = Arc::new(MemoryVault::default());
@@ -174,6 +189,98 @@ mod rotation {
         s.rotate_at_cache_boundary().await.unwrap();
         assert!(start(&s).await.is_ok());
         assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+    }
+
+    fn persistent_catalog() -> Value {
+        json!({"models":[{
+            "slug": crate::chatgpt::persistent::MODEL,
+            "use_responses_lite": true,
+            "supported_reasoning_levels": [{"effort":"max"},{"effort":"persistent"}],
+            "model_messages": {"persistent_turn_budget": {"budget_seconds": 86400}}
+        }]})
+    }
+
+    #[tokio::test]
+    async fn discovery_transient_failure_preserves_confirmed_policy_only_for_same_login() {
+        let (s, _) = fixture(vec![]).await;
+        let alice = s.active().unwrap();
+        assert_eq!(s.discover_with(|_| async { Err(AuthError::Temporary) }).await, Err(AuthError::Temporary));
+        assert!(s.persistent_policy_for(&alice).is_none());
+        s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
+        let deadline = s.persistent_deadline(&alice, "same-run").unwrap();
+        assert_eq!(s.discover_with(|_| async { Err(AuthError::Temporary) }).await, Err(AuthError::Temporary));
+        assert_eq!(deadline, s.persistent_deadline(&alice, "same-run").unwrap());
+        s.discover_with(|_| async { Ok(json!({"models":[{"slug":"regular"}]})) }).await.unwrap();
+        assert!(s.persistent_policy_for(&alice).is_none());
+        s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
+        assert_eq!(s.discover_with(|_| async { Err(AuthError::LoginRequired) }).await, Err(AuthError::LoginRequired));
+        assert!(s.persistent_policy_for(&alice).is_none());
+        assert!(s.models().is_empty());
+        s.switch_account(&ChatGptSession::key(&tokens("bob"))).await.unwrap();
+        assert!(!s.can_rotate_to_another_account(), "rejected login is ineligible");
+    }
+
+    #[tokio::test]
+    async fn late_catalog_cannot_overwrite_switch_or_a_more_recent_refresh() {
+        let (s, _) = fixture(vec![]).await;
+        for switch in [false, true] {
+            let (hold, release) = tokio::sync::oneshot::channel();
+            let mut pending = std::pin::pin!(s.discover_with(|_| async move {
+                release.await.unwrap();
+                Ok(persistent_catalog())
+            }));
+            assert!(matches!(std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(pending.as_mut(), cx))).await, std::task::Poll::Pending));
+            assert!(s.operation.try_lock().is_ok(), "account control held by network I/O");
+            if switch {
+                s.switch_account(&ChatGptSession::key(&tokens("bob"))).await.unwrap();
+            }
+            s.discover_with(|_| async { Ok(json!({"models":[{"slug":"current"}]})) }).await.unwrap();
+            hold.send(()).unwrap();
+            assert_eq!(pending.await, Err(AuthError::DiscoverySuperseded));
+            assert_eq!(s.models(), ["current"]);
+            assert!(s.persistent_policy_for(&s.active().unwrap()).is_none());
+        }
+    }
+
+    fn sample_usage(account: &Account, used: u64, now: i64) {
+        account.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{
+            "used_percent": used, "limit_window_seconds": 18000, "reset_at": now/1000 + 3600
+        }}}), now);
+    }
+
+    #[tokio::test]
+    async fn auto_rotation_prefers_fresh_headroom_and_invalidates_previous_catalog() {
+        let (s, http) = fixture(vec!["alice"]).await;
+        for id in ["full", "busy", "fresh", "tie", "old"] {
+            s.install(tokens(id), true).await.unwrap();
+        }
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        let now = quota_now_ms();
+        for (a, used) in entries[2..].iter().zip([100, 84, 21, 21, 1]) {
+            sample_usage(a, used, if used == 1 { now - 301_000 } else { now });
+        }
+        let rotations = s.subscribe_rotations();
+        s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "fresh"]);
+        assert!(rotations.has_changed().unwrap());
+        assert!(s.models().is_empty());
+        assert!(s.persistent_policy_for(&entries[0]).is_none());
+    }
+
+    #[tokio::test]
+    async fn full_accounts_do_not_count_as_usable_or_trigger_another_send() {
+        let (s, http) = fixture(vec![]).await;
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        for account in &entries { sample_usage(account, 100, quota_now_ms()); }
+        assert!(!s.has_available_account() && !s.can_rotate_to_another_account());
+        assert!(matches!(start(&s).await, Err(ProviderError::RateLimited { .. })));
+        assert!(http.sent.lock().unwrap().is_empty());
+        sample_usage(&entries[1], 15, quota_now_ms());
+        assert!(s.has_available_account() && s.can_rotate_to_another_account());
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
     }
 
     #[tokio::test]

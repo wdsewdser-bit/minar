@@ -10,6 +10,7 @@ export interface ChatGptAccount {
   email: string | null;
   display_name: string | null;
   active: boolean;
+  needs_login?: boolean;
   space_type: "personal" | "team" | "unknown";
   plan_type: string | null;
   workspace_name: string | null;
