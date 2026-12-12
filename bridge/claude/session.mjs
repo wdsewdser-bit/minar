@@ -94,7 +94,7 @@ export class InvalidStateTransitionError extends Error {
 }
 
 import { teamUpdates } from "./team-updates.mjs";
-import { addUsage, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
+import { addUsage, handoffPrompt, requestSample, transcriptTokens, windowClient, WindowRejected } from "./handoff.mjs";
 
 export class BridgeError extends Error {
   constructor(code, message, details = {}) {
@@ -386,17 +386,22 @@ function transcriptHasRewindAnchor(file, sessionId, anchor) {
 }
 
 // Called once at candidate SDK submit, before any follow-up or steer enters the queue.
-function firstRequestSize(prompt) {
+function firstRequestSize(prompt, teamBytes) {
   try {
     if (typeof prompt === 'string') return { text_utf8_bytes: Buffer.byteLength(prompt), image_count: 0 };
     if (!Array.isArray(prompt)) return undefined;
-    let bytes = 0, images = 0;
-    for (const block of prompt) {
-      if (block?.type === 'text' && typeof block.text === 'string') bytes += Buffer.byteLength(block.text);
-      else if (block?.type === 'image') images++;
+    let bytes = 0, images = 0, referenceBytes = 0;
+    for (const [i, block] of prompt.entries()) {
+      if (block?.type === 'text' && typeof block.text === 'string') {
+        const size = Buffer.byteLength(block.text);
+        bytes += size;
+        // Image origins/references sit between the prepared text and the optional team tail.
+        if (i > 0 && !(teamBytes && i === prompt.length - 1)) referenceBytes += size;
+      } else if (block?.type === 'image') images++;
       else return undefined;
     }
-    return { text_utf8_bytes: bytes, image_count: images };
+    return { text_utf8_bytes: bytes, image_count: images,
+      ...(referenceBytes ? { image_reference_bytes: referenceBytes } : {}) };
   } catch {
     return undefined;
   }
@@ -1377,8 +1382,7 @@ export class ClaudeBridgeSession {
     let hasWindowUsage = false;
     const active = () => this.#turnGeneration === turnGen && this.activeTurn && !this.activeTurn.interrupted;
     const fresh = plan => {
-      const images = Array.isArray(p.prompt) ? p.prompt.filter(block => block.type === 'image') : [];
-      const prompt = images.length ? [{ type: 'text', text: plan.prompt }, ...images] : plan.prompt;
+      const prompt = handoffPrompt(plan.prompt, p.prompt);
       return { ...p, mcpServers: window.servers, sessionId: null, resumeSessionAt: null, resumeDropsTurn: null, prompt, streamingInput: true };
     };
     if (p.contextHandoff.after_turn && active()) {
@@ -1467,7 +1471,7 @@ export class ClaudeBridgeSession {
       const control = {
         hooks, candidate: Boolean(candidate), budgetExhausted: () => budgetExhausted,
         captureFirstRequest: candidate ? (prompt, teamBytes) => {
-          firstSdkRequest = firstRequestSize(prompt);
+          firstSdkRequest = firstRequestSize(prompt, teamBytes);
           if (firstSdkRequest && teamBytes) firstSdkRequest.team_bytes = teamBytes;
         } : undefined,
         frame: async (msg, confirmFirstTeamOffer) => {

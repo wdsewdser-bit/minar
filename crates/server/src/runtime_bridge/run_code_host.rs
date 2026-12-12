@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod receipt;
+
 impl Drop for RpcCancelHookGuard {
     fn drop(&mut self) {
         if let (Some(c), Some(id)) = (self.cancel.as_ref(), self.hook_id.take()) {
@@ -69,6 +71,17 @@ pub(super) struct HSummary {
     pub read: ReadSummary,
     pub logs_bytes: usize,
     pub value_bytes: usize,
+    // Older keeper snapshots have no command records. Never reconstruct from JS output.
+    #[serde(default, skip_serializing_if = "receipt::Receipt::is_empty")]
+    receipt: receipt::Receipt,
+}
+
+impl HSummary {
+    pub(super) fn attach_receipt(&self, out: &mut serde_json::Map<String, Value>) {
+        if !self.receipt.is_empty() {
+            out.insert("receipt".to_owned(), json!(self.receipt));
+        }
+    }
 }
 
 /// 在单次工具批次内合并热文件条目（按规范化路径去重并保留最新修订）。
@@ -237,6 +250,7 @@ impl HSummaryTracker {
             }
         }
         self.summary.total_calls += 1;
+        self.summary.receipt.observe(self.summary.total_calls, canonical, res);
         *self.summary.by_tool.entry(canonical.to_owned()).or_insert(0) += 1;
 
         match canonical {
@@ -352,6 +366,10 @@ impl HSummaryTracker {
             let code = encode_tools_error_info(err).code;
             *self.summary.error_codes.entry(code).or_insert(0) += 1;
         }
+    }
+
+    pub(super) fn record_batch(&mut self, report: &BatchReport) {
+        self.summary.receipt.commit(report);
     }
 
     pub(super) fn take_hot_files(&mut self) -> Vec<harness_context::HotFileEntry> {
@@ -803,7 +821,7 @@ pub(super) fn annotate_log_truncation(
 pub(super) fn format_run_code_failure_json(
     err: &RunCodeErrorInfo,
     logs: &[String],
-    report: Option<&BatchReport>,
+    batch: Option<(&BatchReport, &HSummary)>,
     compact_edit_ack: bool,
 ) -> String {
     let mut err_obj = serde_json::Map::new();
@@ -824,18 +842,20 @@ pub(super) fn format_run_code_failure_json(
     if !logs.is_empty() {
         out_obj.insert("logs".to_owned(), json!(logs));
     }
-    if let Some(report) = report {
+    if let Some((report, summary)) = batch {
+        summary.attach_receipt(&mut out_obj);
         if !report.changes.is_empty() {
             out_obj.insert(
                 "applied_changes".to_owned(),
                 model_view_applied_changes(&report.changes, compact_edit_ack),
             );
             out_obj.insert("applied_writes_retained".to_owned(), Value::Bool(true));
+            let applied = report.changes.iter().filter(|c| !c.is_unchanged()).count();
             out_obj.insert(
                 "note".to_owned(),
                 json!(format!(
-                    "{} file write(s) in this batch remain applied on disk and were not rolled back.",
-                    report.changes.len()
+                    "{applied} write(s) changed files; {} left content unchanged. No automatic rollback.",
+                    report.changes.len() - applied
                 )),
             );
         }

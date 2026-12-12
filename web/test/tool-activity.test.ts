@@ -160,3 +160,27 @@ test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negativ
   assert.match(text(autoOff), /净收益 -3/);
 });
 
+
+test("run_code card separates JS completion from host outcomes, including deferred replay", () => {
+  function summary(state:string, receipt:unknown, extra:Record<string,unknown>={}) {
+    const data={name:"run_code",call_id:"rc",state,h_summary:{receipt},...extra};
+    const events=[
+      {type:"tool.state",data:{name:"run_code",call_id:"rc",state:"running",rationale:"执行检查"}},
+      {type:"tool.state",data},
+    ];
+    assert.equal(toolActivity(events)[0].state,state);
+    const html=renderToString(()=>ToolActivity({events}));
+    return text(html.match(/<summary>([\s\S]*?)<\/summary>/)![1]);
+  }
+  const steps=[{tool:"bash",status:"failed",exit_code:7},{tool:"bash",status:"succeeded",exit_code:0}];
+  assert.match(summary("completed",{steps},{replay_content_deferred:true}),/脚本完成 命令曾失败（退出码 7） · 执行检查/);
+  assert.match(summary("completed",{preflight:"failed",applied_writes:1}),/脚本完成 预检失败 · 已写入 1 次/);
+  assert.match(summary("failed",{preflight:"skipped",applied_writes:5,unchanged_writes:1}),/脚本失败 已写入 5 次 · 预检已跳过/);
+  assert.match(summary("completed",{steps:[{tool:"verify_targets",status:"incomplete",exit_code:0}]}),/定向验证不完整/);
+  assert.match(summary("completed",{preflight:"not_run"}),/脚本完成 预检未运行/);
+  for (const receipt of [undefined, {preflight:"passed"}, {steps:[{tool:"bash",status:"unknown"}]}]) {
+    const line=summary("completed",receipt,{output:JSON.stringify({receipt:{steps}})});
+    assert.match(line,/完成 执行检查/);
+    assert.doesNotMatch(line,/失败|跳过|已写入/);
+  }
+});

@@ -7,6 +7,47 @@ import path from 'node:path';
 // Match axum's default Json request-body limit on the /mcp/window route.
 const WINDOW_JSON_LIMIT = 2 * 1024 * 1024;
 
+// claude_bridge.rs puts the effective request first, then native_images emits
+// origin text (including tool paths) interleaved with the actual images.
+// Replace only that first request. Never rewrite the live or fallback prompt.
+export function handoffPrompt(prepared, original) {
+  if (!Array.isArray(original)) return prepared;
+  const attachments = original.slice(original[0]?.type === 'text' ? 1 : 0);
+  const seen = new Map(), references = [];
+  for (const block of attachments) {
+    if (block.type !== 'image') continue;
+    const position = references.length + 1;
+    const { source } = block;
+    // Only plain validated base64 blocks are interchangeable. Unknown metadata
+    // may change the meaning of an occurrence and cannot be moved to a reference.
+    if (Object.keys(block).length !== 2 || Object.keys(source).length !== 3) {
+      references.push(position);
+      continue;
+    }
+    // Compare exact canonical base64 within each MIME type. No decoding, hash
+    // collisions, or extra copies of large image strings.
+    if (!seen.has(source.media_type)) seen.set(source.media_type, new Map());
+    const byData = seen.get(source.media_type);
+    if (!byData.has(source.data)) byData.set(source.data, position);
+    references.push(byData.get(source.data));
+  }
+  if (!references.length) return prepared;
+  const prompt = [{ type: 'text', text: prepared }];
+  if (references.every((n, i) => n === i + 1)) return [...prompt, ...attachments];
+  let position = 0;
+  for (const block of attachments) {
+    if (block.type === 'text') {
+      prompt.push(block);
+      continue;
+    }
+    const first = references[position++];
+    prompt.push({ type: 'text', text: first === position
+      ? `[Original image #${position}]` : `[Original image #${position}: same bytes as #${first}]` });
+    if (first === position) prompt.push(block);
+  }
+  return prompt;
+}
+
 export function windowClient(config, mcp, hostCall = work => work()) {
   const token = mcp?.harness?.env?.HARNESS_MCP_TOKEN;
   if (!config?.nonce || !token || !config.endpoint || !config.catalog_id) return null;

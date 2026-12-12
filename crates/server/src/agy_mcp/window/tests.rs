@@ -420,14 +420,16 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
     assert!(!turn.fresh("old").unwrap());
 }
 
-#[tokio::test]
-async fn recent_main_window_can_request_another_switch_at_the_force_line() {
+// Keep a real actor and store alive across prepare + commit, with no provider or timing races.
+async fn active_window_fixture() -> (
+    tempfile::TempDir, WindowTurn, SessionMcpRegistration, impl std::future::Future<Output = ()>,
+) {
     use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
         SessionActorHandle, TierRouterConfig, TurnRequest};
     use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
     use tokio::sync::Notify;
 
-    let (_dir, mut turn) = fixture();
+    let (dir, mut turn) = fixture();
     let sid = SessionId::new(&turn.session);
     let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
         tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
@@ -446,7 +448,17 @@ async fn recent_main_window_can_request_another_switch_at_the_force_line() {
     turn.run = backend.recorded_requests()[0].run_id.to_string();
     let mut reg = review_registration();
     reg.actor = Some(actor.downgrade());
+    let finish = async move {
+        release.notify_one();
+        done.await.unwrap().unwrap();
+        actor.shutdown().await.unwrap();
+    };
+    (dir, turn, reg, finish)
+}
 
+#[tokio::test]
+async fn recent_main_window_can_request_another_switch_at_the_force_line() {
+    let (_dir, turn, reg, finish) = active_window_fixture().await;
     // Really switch once, so the next native window is subject to the main-session cooldown.
     let observe = |native, request, tokens| json!({"op":"observe","native":native,"request":request,"tokens":tokens});
     let prepare = |native| json!({"op":"prepare","native":native});
@@ -476,34 +488,64 @@ async fn recent_main_window_can_request_another_switch_at_the_force_line() {
     assert_eq!(second["switch"], true);
     assert_eq!(turn.control(&reg, commit("next", &second)).await.unwrap()["committed"], true);
 
-    release.notify_one();
-    done.await.unwrap().unwrap();
-    actor.shutdown().await.unwrap();
+    finish.await;
 }
 
 #[tokio::test]
 async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
-    let (_dir, turn) = fixture();
-    let reg = review_registration();
+    let (_dir, turn, reg, finish) = active_window_fixture().await;
     let request = || json!({"action":"new"});
-    let boundary = || json!({"native":"old"});
+    let boundary = |native| json!({"op":"prepare","native":native});
+    let commit = |native, plan: &Value| json!({"op":"commit","native":native,"token":plan["token"]});
+    let good = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"checkpoint","next_step":"verify"});
     let bad = || json!({"task_id":"t","title":"Work","status":"in_progress","text":"字".repeat(601),"next_step":"retry"});
-    turn.observe(&json!({"native":"old","request":"m1","tokens":50})).await.unwrap();
-    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
-    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    // A fresh durable checkpoint must not mask a failed update, in either tool ordering.
+    turn.observe(&json!({"native":"old","request":"m0","tokens":50})).await.unwrap();
+    assert_eq!(turn.execute_tool(&reg, "ledger_append", good()).await.unwrap()["recorded"], true);
     let error = turn.execute_tool(&reg, "ledger_append", bad()).await.unwrap_err();
     assert_eq!(error, "text is 1803 UTF-8 bytes; maximum is 1800 bytes");
     assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
-    let rejected = turn.prepare(&reg, &boundary()).await.unwrap();
+    assert_eq!(turn.control(&reg, boundary("old")).await.unwrap()["switch"], false);
+
+    // Already above the force reminder line, but one token short of the actual hard limit.
+    turn.observe(&json!({"native":"old","request":"m1","tokens":99})).await.unwrap();
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
+    assert!(turn.execute_tool(&reg, "ledger_append", bad()).await.is_err());
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    let rejected = turn.control(&reg, boundary("old")).await.unwrap();
     assert_eq!(rejected["switch"], false);
     assert_eq!(rejected["ledger_rejected"], LEDGER_BATCH_FAILED);
-    turn.observe(&json!({"native":"old","request":"m2","tokens":50})).await.unwrap();
-    assert_eq!(turn.prepare(&reg, &boundary()).await.unwrap()["switch"], false);
+    assert!(rejected.get("token").is_none());
+    assert_eq!(turn.switch_counts("old").unwrap().1, 0);
+    let entries = turn.entries(Some("t")).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["text"], "checkpoint");
+
+    // Do not replay the rejected switch. Only a new explicit request should commit.
+    turn.observe(&json!({"native":"old","request":"m2","tokens":99})).await.unwrap();
+    assert_eq!(turn.control(&reg, boundary("old")).await.unwrap()["switch"], false);
     assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
-    assert_eq!(turn.prepare(&reg, &boundary()).await.unwrap_err(), "No session actor");
-    turn.observe(&json!({"native":"old","request":"m3","tokens":101})).await.unwrap();
+    let retry = turn.control(&reg, boundary("old")).await.unwrap();
+    assert_eq!(retry["switch"], true);
+    assert_eq!(turn.control(&reg, commit("next", &retry)).await.unwrap()["committed"], true);
+
+    // Even a vetoed pending request cannot prevent the hard-limit guard at exactly 100%.
+    turn.observe(&json!({"native":"next","request":"m3","tokens":100})).await.unwrap();
+    assert_eq!(turn.execute_tool(&reg, "ledger_append", good()).await.unwrap()["recorded"], true);
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap()["requested"], true);
     assert!(turn.execute_tool(&reg, "ledger_append", bad()).await.is_err());
-    assert_eq!(turn.prepare(&reg, &boundary()).await.unwrap_err(), "No session actor");
+    assert_eq!(turn.execute_tool(&reg, "context", request()).await.unwrap_err(), LEDGER_BATCH_FAILED);
+    let forced = turn.control(&reg, boundary("next")).await.unwrap();
+    assert_eq!(forced["switch"], true);
+    assert_eq!(turn.control(&reg, commit("final", &forced)).await.unwrap()["committed"], true);
+    let reasons = turn.store.read_with(|db| {
+        let mut q = db.prepare("SELECT json_extract(payload_json,'$.reason') FROM event
+            WHERE stream_id=?1 AND type=?2 ORDER BY seq")?;
+        let rows = q.query_map((&turn.session, SWITCH), |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }).unwrap();
+    assert_eq!(reasons, ["requested", "force"]);
+    finish.await;
 }
 
 #[test]
@@ -516,10 +558,140 @@ fn history_empty_page_has_cursor_to_older_match() {
     let page = turn.history(&json!({"action":"search","query":"unique"})).unwrap();
     assert_eq!(page["records"], json!([]));
     assert_eq!(page["search_truncated"], true);
+    assert!(page.get("hint").is_none(), "do not suggest changing a query mid-scan");
     let last = turn.history(&json!({"action":"search","query":"unique","before_seq":page["next_before_seq"]})).unwrap();
     assert_eq!(last["records"][0]["seq"], old);
     assert_eq!(last["search_truncated"], false);
     assert!(last.get("next_before_seq").is_none());
+}
+
+#[test]
+fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
+    let (_dir, turn) = fixture();
+    let prefix = "İK🪐".repeat(300);
+    let body = format!("{prefix}{}NeEdLe.[5]{}", "字".repeat(70), "人🚀\n".repeat(1200));
+    let seq = turn.store.record_message(harness_store::RecordMessageRequest {
+        message_id: harness_types::MessageId::new("fixture-msg"), session_id: SessionId::new("s"),
+        event_id: harness_types::EventId::new("fixture-event"), run_id: None, role: "assistant".into(),
+        body_bytes: body.as_bytes().to_vec(), media_type: "text/plain".into(), skeletal_summary: "fixture".into(),
+        rationale_text: String::new(), is_pinned: false, complete: true, at_ms: 1,
+    }).unwrap().seq;
+    let full = turn.history(&json!({"action":"read","seq":seq})).unwrap();
+    assert_eq!(full, json!({"records":[{"seq":seq,"kind":"message.finalized","original":body}],"search_truncated":false}));
+    let search = turn.history(&json!({"action":"search","query":"needle.[5]"})).unwrap();
+    let hit = &search["records"][0];
+    assert_eq!(hit["seq"], seq);
+    assert_eq!(hit["offset_bytes"], prefix.len());
+    assert_eq!(hit["total_bytes"], body.len());
+    let near = turn.history(&json!({"action":"read","seq":seq,"offset_bytes":hit["offset_bytes"]})).unwrap();
+    let excerpt = near["records"][0]["excerpt"].as_str().unwrap();
+    assert!(excerpt.starts_with(hit["snippet"].as_str().unwrap()) && excerpt.contains("NeEdLe.[5]"));
+    assert!(excerpt.len() <= HISTORY_PAGE_BYTES && near["records"][0].get("original").is_none());
+
+    let mut assembled = String::new();
+    let mut args = json!({"action":"read","seq":seq,"max_bytes":257});
+    loop {
+        let page = turn.history(&args).unwrap();
+        let record = &page["records"][0];
+        assert_eq!(record["offset_bytes"], assembled.len());
+        let text = record["excerpt"].as_str().unwrap();
+        assert!(!text.is_empty() && text.len() <= 257);
+        assembled.push_str(text);
+        assert!(body.starts_with(&assembled));
+        if record["next_offset_bytes"].is_null() { break; }
+        assert_eq!(record["next_offset_bytes"], assembled.len());
+        args["offset_bytes"] = record["next_offset_bytes"].clone();
+    }
+    assert_eq!(assembled, body);
+    assert!(turn.history(&json!({"action":"read","seq":seq,"offset_bytes":1})).unwrap_err().contains("UTF-8 boundary"));
+    let eof = turn.history(&json!({"action":"read","seq":seq,"offset_bytes":body.len()})).unwrap();
+    assert_eq!(eof["records"][0]["excerpt"], "");
+    assert!(eof["records"][0]["next_offset_bytes"].is_null());
+    let emoji = turn.history(&json!({"action":"read","seq":seq,"offset_bytes":"İK".len(),"max_bytes":4})).unwrap();
+    assert_eq!(emoji["records"][0]["excerpt"], "🪐");
+}
+
+#[tokio::test]
+async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
+    let (dir, turn) = fixture();
+    let first = turn.event(ACTION, json!({"output":"first body"})).unwrap();
+    let gap = turn.event("diagnostic.hint", json!({"output":"hidden diagnostic"})).unwrap();
+    let last = turn.event("note.recorded", json!({"text":"last body"})).unwrap();
+    let blob = turn.store.put_blob(b"hidden other body", "text/plain").unwrap();
+    turn.store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES('other','session',?1)", [gap])?;
+        tx.execute("INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+            SELECT 'other',workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,1,1 FROM session WHERE id='s'", [])?;
+        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+            VALUES('other-event','other',?1,'context.bridge_ledger',1,1,?2)", (gap, json!({"text":"hidden ledger"}).to_string()))?;
+        // Even inconsistent projection metadata must not turn an unrelated event into a readable message.
+        tx.execute("INSERT INTO message(id,session_id,role,finalized_seq,body_hash,skeletal_summary,complete,source_event_id)
+            SELECT 'other-message','other','user',?1,?2,'',1,event_id FROM event WHERE stream_id='s' AND seq=?1", (gap, blob.blake3))?;
+        Ok(())
+    }).unwrap();
+    let server = AgyMcpServer::new();
+    let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    server.set_claude_window("s", Some(Arc::new(turn)));
+    let invoke = |token: &str, catalog: &str, arguments: Value| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-harness-mcp-token", token.parse().unwrap());
+        headers.insert("x-harness-mcp-catalog", catalog.parse().unwrap());
+        handle_mcp_tool(axum::extract::State(server.inner.clone()), headers,
+            Json(McpToolRequest { tool: "history".into(), arguments, call_id: None }))
+    };
+    let args = json!({"action":"read","seq":gap,"max_bytes":64});
+    let (status, Json(denied)) = invoke("not-registered", "catalog", args.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!denied.to_string().contains("[#"));
+    let (status, Json(unpinned)) = invoke(&token, "wrong", args.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!unpinned.to_string().contains("[#"));
+    let (status, Json(miss)) = invoke(&token, "catalog", args).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(miss["is_error"], true);
+    let message = miss["output"].as_str().unwrap();
+    assert!(message.contains(&format!("[#{first}] {ACTION}")) && message.contains(&format!("[#{last}] note.recorded")));
+    assert!(!message.contains("body") && !message.contains("diagnostic") && !message.contains("ledger"));
+    let (_, Json(search)) = invoke(&token, "catalog", json!({"action":"search","query":"hidden"})).await;
+    let empty: Value = serde_json::from_str(search["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(empty["records"], json!([]));
+    assert!(empty["hint"].as_str().unwrap().contains("shorter"));
+    let (_, Json(read)) = invoke(&token, "catalog", json!({"action":"read","seq":first,"max_bytes":64})).await;
+    let page: Value = serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(page["records"][0]["excerpt"], json!({"output":"first body"}).to_string());
+}
+
+#[test]
+fn history_page_schema_and_errors_do_not_fall_back_to_unbounded_reads() {
+    let schema = definitions().into_iter().find(|tool| tool["name"] == "history").unwrap();
+    let props = &schema["inputSchema"]["properties"];
+    assert!(schema["description"].as_str().unwrap().contains("literal substring"));
+    assert_eq!(props["max_bytes"]["maximum"], HISTORY_PAGE_BYTES);
+    assert_eq!(props["offset_bytes"]["minimum"], 0);
+    let (_dir, turn) = fixture();
+    let seq = turn.event(ACTION, json!({"output":"a b c"})).unwrap();
+    for args in [
+        json!({"action":"read","seq":seq,"max_bytes":3}),
+        json!({"action":"read","seq":seq,"max_bytes":HISTORY_PAGE_BYTES+1}),
+        json!({"action":"read","seq":seq,"max_bytes":null}),
+        json!({"action":"read","seq":seq,"max_bytes":"512"}),
+        json!({"action":"read","seq":seq,"max_byte":512}),
+        json!({"action":"read","seq":seq,"offset_bytes":-1}),
+        json!({"action":"read","seq":seq,"offset_bytes":1.5}),
+        json!({"action":"read","seq":seq,"offset_bytes":u64::MAX}),
+        json!({"action":"read","seq":seq,"offset_bytes":null}),
+        json!({"action":"read","seq":seq,"query":"b"}),
+        json!({"action":"read","seq":seq,"before_seq":seq}),
+        json!({"action":"read","seq":u64::MAX}),
+        json!({"action":"search","query":"a","seq":seq}),
+        json!({"action":"search","query":"a","max_bytes":4}),
+        json!({"action":"search","query":"字".repeat(67)}),
+    ] {
+        assert!(turn.history(&args).is_err(), "{args}");
+    }
+    let empty = turn.history(&json!({"action":"search","query":"a.*c"})).unwrap();
+    assert_eq!(empty["records"], json!([]));
+    assert!(empty["hint"].as_str().unwrap().contains("shorter"));
 }
 
 #[test]
@@ -582,6 +754,8 @@ async fn review_history_read_reattaches_trusted_screenshot_blob() {
     assert_eq!(content[1]["data"], harness_providers::encode_base64(bytes));
     let search = turn.execute(&reg, "history", json!({"action":"search","query":"captured"})).await;
     assert!(search.images.is_empty());
+    let page = turn.execute(&reg, "history", json!({"action":"read","seq":seq,"max_bytes":64})).await;
+    assert!(!page.is_error && page.images.is_empty());
 }
 
 #[test]
@@ -879,6 +1053,25 @@ fn first_sdk_request_counts_framing_and_ignores_bad_measurements() {
     let witnessed = confirm_first_sdk_request(metrics.clone(), &wit).unwrap();
     assert_eq!(witnessed.text_utf8_bytes, (prompt.len() + tail_bytes) as u64);
     assert_eq!(witnessed.image_count, 2);
+    let labels = "[来源：甲.png][Original image #1][Original image #2: same bytes as #1]".len();
+    let total = prompt.len() + tail_bytes + labels;
+    let mut images = json!({"text_utf8_bytes": total, "team_bytes":tail_bytes, "image_count":1,
+        "image_reference_bytes":labels});
+    let confirmed = confirm_first_sdk_request(metrics.clone(), &images).unwrap();
+    assert_eq!(confirmed.text_utf8_bytes, total as u64);
+    assert_eq!(confirmed.image_count, 1);
+    assert!(serde_json::to_value(confirmed).unwrap().get("image_reference_bytes").is_none());
+    images["image_count"] = json!(0);
+    assert!(confirm_first_sdk_request(metrics.clone(), &images).is_none());
+    images["image_count"] = json!(1);
+    for invalid in [json!(labels - 1), json!(-1), json!("path"), json!(null)] {
+        images["image_reference_bytes"] = invalid;
+        assert!(confirm_first_sdk_request(metrics.clone(), &images).is_none());
+    }
+    let oversized = 2 * 1024 * 1024 + 1;
+    images["image_reference_bytes"] = json!(oversized);
+    images["text_utf8_bytes"] = json!(prompt.len() + tail_bytes + oversized);
+    assert!(confirm_first_sdk_request(metrics.clone(), &images).is_none());
     assert!(public.as_object().unwrap().values().all(Value::is_u64));
     assert!(confirm_first_sdk_request(metrics.clone(), &json!({})).is_none());
     assert!(confirm_first_sdk_request(metrics.clone(), &json!({"text_utf8_bytes":prompt.len(),"image_count":-1})).is_none());

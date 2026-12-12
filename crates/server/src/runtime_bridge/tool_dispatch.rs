@@ -1742,7 +1742,8 @@ impl SessionToolRunner {
         let name = "run_code";
         let effect_class = "exec";
         match joined_res {
-            Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, h_summary, batch_hot_files)) => {
+            Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, mut h_summary, batch_hot_files)) => {
+                h_summary.record_batch(&report);
                 let hot_files = if self_subagent.is_subagent {
                     Vec::new()
                 } else {
@@ -1780,6 +1781,7 @@ impl SessionToolRunner {
                         let summary = h_summary.finish(&outcome.logs, Some(&outcome.value));
                         let mut out_obj = serde_json::Map::new();
                         out_obj.insert("ok".to_owned(), Value::Bool(true));
+                        summary.attach_receipt(&mut out_obj);
                         out_obj.insert("value".to_owned(), outcome.value);
                         if !outcome.logs.is_empty() {
                             out_obj.insert("logs".to_owned(), json!(outcome.logs));
@@ -1914,7 +1916,7 @@ impl SessionToolRunner {
                         let out_str = format_run_code_failure_json(
                             &err,
                             &model_logs,
-                            Some(&report),
+                            Some((&report, &summary)),
                             features.compact_edit_ack,
                         );
                         append_observed_event(
@@ -1979,7 +1981,7 @@ impl SessionToolRunner {
                         let err_summary =
                             format!("{}: {}", err_info.code, err_info.message);
                         let out_str =
-                            format_run_code_failure_json(&err_info, &[], Some(&report), features.compact_edit_ack);
+                            format_run_code_failure_json(&err_info, &[], Some((&report, &summary)), features.compact_edit_ack);
                         append_observed_event(
                             &dispatcher,
                             &tool_event_session,
