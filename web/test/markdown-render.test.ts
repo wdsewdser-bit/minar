@@ -53,3 +53,18 @@ test("indented list items nest instead of flattening or splitting the list",asyn
  const first=reuseBlocks([],list);assert.equal(reuseBlocks(first,parseBlocks(src))[0],first[0]);
  const split=parseBlocks("1. a\n- x\n2. b");assert.deepEqual(split.map((b:{kind:string})=>b.kind),["ol","ul","ol"]);
 });
+test("loose numbered lists stay one list and interrupted lists keep their start number",async()=>{
+ const {parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");const F="\x60\x60\x60";
+ const loose=parseBlocks("1. first\n\n2. second\n\n3. third");
+ assert.equal(loose.length,1);assert.equal(loose[0].kind,"ol");assert.deepEqual(loose[0].items,["first","second","third"]);
+ assert.equal((renderToString(()=>Markdown({text:"1. first\n\n2. second\n\n3. third"})).match(/<ol/g)||[]).length,1);
+ const src="1. step\n"+F+"sh\nls\n"+F+"\n2. next";const split=parseBlocks(src);
+ assert.deepEqual(split.map((b:{kind:string})=>b.kind),["ol","code","ol"]);assert.equal(split[2].start,2);
+ assert.match(renderToString(()=>Markdown({text:src})),/<ol[^>]*start="2"/);
+ assert.equal(parseBlocks("3. foo")[0].start,3);
+ assert.match(renderToString(()=>Markdown({text:"3. a\n   - x"})),/<ol[^>]*start="3"/);
+ assert.equal(parseBlocks("1. a\n2. b")[0].start,undefined);
+ assert.deepEqual(parseBlocks("1. a\n\n- x").map((b:{kind:string})=>b.kind),["ol","ul"]);
+ assert.deepEqual(parseBlocks("1. a\n\n   - x\n\n2. b")[0].depths,[0,1,0]);
+ assert.deepEqual(parseBlocks("1. a\n\ntext").map((b:{kind:string})=>b.kind),["ol","paragraph"]);
+});

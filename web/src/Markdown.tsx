@@ -17,7 +17,7 @@ function inline(text:string,depth=0):JSX.Element {
   at=n+token.length;
  }pieces.push(text.slice(at));return pieces;
 }
-type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;lang?:string;items?:string[];depths?:number[];orders?:boolean[];level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
+type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;lang?:string;items?:string[];depths?:number[];orders?:boolean[];start?:number;level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
 const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/,QUOTE=/^ {0,3}>\s?/,FENCE=/^\s*(\x60{3,})(.*)$/,LIST=/^(\s*)(?:([-+*])|([0-9]+)[.)])\s+(.+)$/;
 // 行内代码里的竖线和转义竖线不分列 / Pipes inside code spans or escaped pipes do not split cells.
 const cells=(line:string)=>{const parts=line.trim().match(/(?:\\\||\x60[^\x60]*\x60|[^|])+|\|/g)??[];const out:string[]=[""];for(const p of parts){if(p==="|")out.push("");else out[out.length-1]+=p;}const t=line.trim();if(t.startsWith("|"))out.shift();if(t.endsWith("|")&&!t.endsWith("\\|"))out.pop();return out.map(c=>c.trim().replace(/\\\|/g,"|"));};
@@ -38,8 +38,11 @@ function blocks(source:string):Block[]{
   if(list){
    // 条目保持扁平字符串（流式复用按 === 比较），层级另存在 depths；只有顶层类型变了才断开列表。
    // Items stay flat strings (stream reuse compares with ===) and nesting lives in depths; only a top-level type change ends the list.
-   const ordered=!!list[3],items:string[]=[],depths:number[]=[],orders:boolean[]=[];let stack:number[]=[];
+   // 有序列表记下首项编号，被代码块等打断后从原编号接着显示 / An ordered list keeps its first number, so a list resumed after a code block shows the right step.
+   const ordered=!!list[3],start=ordered?Number(list[3]):undefined,items:string[]=[],depths:number[]=[],orders:boolean[]=[];let stack:number[]=[];
    while(n<lines.length){
+    // 空行后若是嵌套条目或同类顶层条目，仍属同一个（松散）列表 / After blank lines, a nested item or a same-type top-level item continues the (loose) list.
+    if(!lines[n].trim()){let k=n+1;while(k<lines.length&&!lines[k].trim())k++;const after=k<lines.length?lines[k].match(LIST):null;if(after&&(after[1].replace(/\t/g,"    ").length>=stack[0]+2||!!after[3]===ordered)){n=k;continue;}break;}
     const m=lines[n].match(LIST);if(!m)break;
     const indent=m[1].replace(/\t/g,"    ").length,next=stack.slice();
     while(next.length>1&&indent<next[next.length-1])next.pop();
@@ -47,7 +50,7 @@ function blocks(source:string):Block[]{
     const depth=next.length-1;if(depth===0&&!!m[3]!==ordered)break;
     stack=next;items.push(m[4]);depths.push(depth);orders.push(!!m[3]);n++;
    }
-   out.push(depths.some(d=>d>0)?{kind:ordered?"ol":"ul",items,depths,orders}:{kind:ordered?"ol":"ul",items});continue;
+   const block:Block=depths.some(d=>d>0)?{kind:ordered?"ol":"ul",items,depths,orders}:{kind:ordered?"ol":"ul",items};if(start!==undefined&&start!==1)block.start=start;out.push(block);continue;
   }
   const paragraph:string[]=[lines[n++]];while(n<lines.length&&lines[n].trim()&&!/^\s*(\x60{3}|[-+*]\s|[0-9]+[.)]\s)/.test(lines[n])&&!HEADING.test(lines[n])&&!RULE.test(lines[n])&&!QUOTE.test(lines[n])&&!isTable(lines,n))paragraph.push(lines[n++]);out.push({kind:"paragraph",text:paragraph.join("\n")});
  }return out;
@@ -77,15 +80,15 @@ function listTree(block:Block):ListNode[]{
  });
  return root;
 }
-function nestedList(nodes:ListNode[],ordered:boolean):JSX.Element{
+function nestedList(nodes:ListNode[],ordered:boolean,start?:number):JSX.Element{
  const body=()=><For each={nodes}>{node=><li>{inline(node.text)}{node.children.length?nestedList(node.children,node.children[0].ordered):null}</li>}</For>;
- return ordered?<ol>{body()}</ol>:<ul>{body()}</ul>;
+ return ordered?<ol start={start}>{body()}</ol>:<ul>{body()}</ul>;
 }
 function render(block:Block):JSX.Element{
  switch(block.kind){
   case "code":return <CodeBlock block={block}/>;
   case "ul":return block.depths?nestedList(listTree(block),false):<ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>;
-  case "ol":return block.depths?nestedList(listTree(block),true):<ol><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
+  case "ol":return block.depths?nestedList(listTree(block),true,block.start):<ol start={block.start}><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
   case "heading":return <div class={`md-h md-h${block.level}`} role="heading" aria-level={block.level}>{inline(block.text??"")}</div>;
   case "hr":return <hr/>;
   case "quote":return <blockquote><Markdown text={block.text??""}/></blockquote>;
@@ -94,7 +97,7 @@ function render(block:Block):JSX.Element{
  }
 }
 const sameList=(a?:readonly unknown[],b?:readonly unknown[])=>a===b||(!!a&&!!b&&a.length===b.length&&a.every((v,i)=>v===b[i]));
-const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.lang===b.lang&&a.level===b.level&&sameList(a.items,b.items)&&sameList(a.depths,b.depths)&&sameList(a.orders,b.orders)&&sameList(a.head,b.head)&&sameList(a.align,b.align)
+const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.lang===b.lang&&a.level===b.level&&a.start===b.start&&sameList(a.items,b.items)&&sameList(a.depths,b.depths)&&sameList(a.orders,b.orders)&&sameList(a.head,b.head)&&sameList(a.align,b.align)
  &&(a.rows===b.rows||(!!a.rows&&!!b.rows&&a.rows.length===b.rows.length&&a.rows.every((row,i)=>sameList(row,b.rows![i]))));
 /**
  * 同一位置内容没变的块沿用上一次的对象，<For> 就保留它的节点；流式追加时只重建变化的尾块。
