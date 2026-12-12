@@ -4,6 +4,7 @@ use super::*;
 use harness_providers::chatgpt::persistent::MODEL;
 
 const CUE: &str = "【Harness】原任务因额度暂停，旧账号的收尾和等重置提示已失效。已切换订阅账号，在同一会话开启新的 GPT-6.3 Astra 持久（∞）回合；不继承原账号的原生推理或缓存。请核对台账、已完成的工具结果和当前文件，从未完成处继续原任务。不要重放已执行或结果不明的操作。";
+pub(super) const SWITCH_NOTICE: &str = "你的额度即将用尽，请收尾当前一步。接下来会自动切换账号并继续。";
 const PREFIX: &str = "quota.resume:persistent:";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,7 +73,14 @@ const READY: &str = "
       AND s.state='idle' AND s.parent_session_id IS NULL AND s.backend_id=w.provider_id
       AND s.model_id=w.model_id AND s.current_thinking='persistent'
       AND r.backend_id=w.provider_id AND r.model_id=w.model_id AND r.thinking_level='persistent'
-      AND r.epoch_no=s.epoch_no AND r.ended_at_ms IS NOT NULL
+      AND r.ended_at_ms IS NOT NULL AND c.epoch_no=s.epoch_no
+      AND (r.epoch_no=s.epoch_no OR (r.epoch_no<s.epoch_no
+          AND EXISTS (SELECT 1 FROM event h WHERE h.stream_id=s.id AND h.seq>e.seq
+              AND h.seq<=c.through_seq AND h.type='context.activated'
+              AND json_extract(h.payload_json,'$.reason')='skeletal_handoff')))
+      AND NOT EXISTS (SELECT 1 FROM event h WHERE h.stream_id=s.id AND h.seq>first.seq
+          AND h.type='context.activated'
+          AND COALESCE(json_extract(h.payload_json,'$.reason'),'')<>'skeletal_handoff')
       AND r.state=CASE WHEN w.rejected THEN 'failed' ELSE 'succeeded' END
       AND EXISTS (SELECT 1 FROM event cp WHERE cp.stream_id=s.id AND cp.type='checkpoint.sealed'
                   AND cp.run_id=r.id AND cp.seq<=c.through_seq)
@@ -156,6 +164,38 @@ impl RuntimeService {
         Ok(pending.filter(|b| run_account(&self.registry, &b.run).is_none_or(|key| key == b.from)))
     }
 
+    /// Verify a backup's quota and native catalog before promising a switch.
+    /// This is metadata only; the actual idle handoff independently rechecks it.
+    pub(super) async fn preview_persistent_handoff(&self, now: i64) -> Result<Option<String>> {
+        let config: String = self.store.read_with(|db| Ok(db.query_row(SETTINGS, [], |r| r.get(0))?))?;
+        let config: Settings = serde_json::from_str(&config)?;
+        if !config.enabled || !self.registry.chatgpt.can_rotate_to_another_account() {
+            return Ok(None);
+        }
+        let Some(from) = gpt_account(&self.registry) else { return Ok(None); };
+        let Some(source) = from.strip_prefix("gpt:") else { return Ok(None); };
+        if !cached_windows(&self.registry, &from, now).iter().any(|window|
+            window.period == Period::FiveHour && window.used >= f64::from(config.threshold_percent)) {
+            return Ok(None);
+        }
+        let pending = self.store.read_with(|db| {
+            let mut q = db.prepare("SELECT r.id FROM run r JOIN session s ON s.id=r.session_id
+                WHERE s.parent_session_id IS NULL AND r.backend_id='chatgpt' AND r.model_id=?1
+                  AND r.thinking_level='persistent' AND r.state IN ('starting','running','gated','stopping')
+                  AND NOT EXISTS (SELECT 1 FROM quota_notice n WHERE n.session_id=s.id
+                    AND n.account=?2 AND n.window='five_hour' AND n.reset_at_ms>?3)")?;
+            let rows = q.query_map((MODEL, &from, now), |r| r.get::<_,String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+        })?;
+        if !pending.iter().any(|run| run_account(&self.registry, run).as_deref() == Some(&from)) {
+            return Ok(None);
+        }
+        let blocked = self.store.read_with(|db| blocked_targets(db, now))?;
+        let ready = self.registry.chatgpt.reserve_persistent_handoff(source, config.threshold_percent, &blocked)
+            .await.is_some();
+        Ok(ready.then_some(from))
+    }
+
     pub(super) async fn try_persistent_handoff(&self, b: Boundary) -> Result<()> {
         let config: String = self
             .store
@@ -170,8 +210,7 @@ impl RuntimeService {
         let blocked = self
             .store
             .read_with(|db| blocked_targets(db, auth::now_ms()))?;
-        // Uses the existing throttled metadata sampler only, never a model probe.
-        self.registry.chatgpt.request_usage();
+        // Account quota and catalog metadata only; never a model probe.
         let Some(reservation) = self
             .registry
             .chatgpt

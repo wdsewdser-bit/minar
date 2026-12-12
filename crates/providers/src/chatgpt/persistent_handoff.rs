@@ -64,6 +64,43 @@ impl ChatGptSession {
         threshold: u8,
         blocked: &std::collections::BTreeSet<String>,
     ) -> Option<PersistentHandoff> {
+        // The normal usage poll is fire-and-forget. A stale backup reading
+        // cannot prove eligibility, so await metadata priming before choosing.
+        let unknown: Vec<_> = {
+            let accounts = self.accounts.lock().unwrap();
+            if !accounts.auto_rotate || accounts.active.as_deref() != Some(source) {
+                return None;
+            }
+            let now = quota_now_ms();
+            accounts.entries.iter().filter(|a| {
+                a.record.key != source && !blocked.contains(&a.record.key)
+                    && a.eligible(now) && a.usage_pressure(now).is_none()
+            }).cloned().collect()
+        };
+        let mut refresh = tokio::task::JoinSet::new();
+        for account in unknown {
+            refresh.spawn(async move {
+                let now = auth::unix_now();
+                let last = account.usage_attempt.load(Ordering::Acquire);
+                if now.saturating_sub(last) >= 60 && account.usage_attempt.compare_exchange(
+                    last, now, Ordering::AcqRel, Ordering::Acquire,
+                ).is_ok() {
+                    let _ = Self::refresh_usage(&account).await;
+                } else if now.saturating_sub(account.usage_attempt.load(Ordering::Acquire)) <= 3 {
+                    // A regular pool refresh may already hold this slot.
+                    let _ = timeout(Duration::from_secs(3), async {
+                        while account.usage_pressure(quota_now_ms()).is_none() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }).await;
+                }
+            });
+        }
+        let _ = timeout(Duration::from_secs(3), async {
+            while refresh.join_next().await.is_some() {}
+        }).await;
+        // Do not cancel a real sample just because this notice could not wait.
+        refresh.detach_all();
         self.reserve_with(source, threshold, blocked, Self::fetch_models)
             .await
     }

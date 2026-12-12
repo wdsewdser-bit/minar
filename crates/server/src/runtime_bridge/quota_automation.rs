@@ -370,6 +370,11 @@ pub(super) fn quota_pause_confirmed(registry: &ProviderRegistry, sid: &str, run:
 }
 
 fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: i64, warn_only: bool) -> Result<()> {
+    record_notice_with_switch(dispatcher, target, window, now, warn_only, false)
+}
+
+fn record_notice_with_switch(dispatcher: &Dispatcher, target: &Target, window: Window,
+    now: i64, warn_only: bool, switch: bool) -> Result<()> {
     let Window {
         period,
         used,
@@ -380,6 +385,8 @@ fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: 
         period.label(),
         if warn_only {
             "当前有备用账号，不暂停任务"
+        } else if switch {
+            "收尾当前一步后切换账号并继续"
         } else if period == Period::FiveHour {
             "收尾，重置后将自动唤醒"
         } else {
@@ -387,11 +394,11 @@ fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: 
         }
     );
     let minutes = reset.saturating_sub(now).saturating_add(59_999) / 60_000;
-    let summary = format!(
+    let summary = if switch { persistent::SWITCH_NOTICE.to_owned() } else { format!(
         "【Harness 额度自动通知】{}已用 {used:.1}%，约 {minutes} 分钟后重置。{}",
         period.label(),
         period.instructions()
-    );
+    ) };
     let (id, payload) = notification(target, if warn_only { "quota.pool_warning" } else { period.notice() }, reset, &summary);
     let target = target.clone();
     dispatcher.commit(|store| Ok(store.write_with(move |tx, _| {
@@ -690,7 +697,12 @@ impl RuntimeService {
         self.quota_automation_get()
     }
 
+    #[cfg(test)]
     pub(super) fn quota_tick(&self, now: i64) -> Result<()> {
+        self.quota_tick_with_switch(now, None)
+    }
+
+    fn quota_tick_with_switch(&self, now: i64, switch_account: Option<&str>) -> Result<()> {
         let raw: String = self
             .store
             .read_with(|c| Ok(c.query_row(SETTINGS, [], |r| r.get(0))?))?;
@@ -757,13 +769,18 @@ impl RuntimeService {
                 provider,
                 model,
             };
+            let switch = thinking == "persistent" && target.provider == "chatgpt"
+                && target.model == harness_providers::chatgpt::persistent::MODEL
+                && switch_account == Some(target.account.as_str())
+                && windows.iter().any(|w| w.period == Period::FiveHour);
             for window in windows {
+                if switch && window.period == Period::Week { continue; }
                 let warn_only = thinking != "persistent"
                     && chatgpt_has_quota_alternate(&self.registry, &target.provider, &target.account);
                 if !warn_only && team::root_is_ultra(&self.store, &target.sid)? {
-                    team::root_notice(self, &target, *window, now)?;
+                    team::root_notice(self, &target, *window, now, switch)?;
                 } else {
-                    record_notice(&self.dispatcher, &target, *window, now, warn_only)?;
+                    record_notice_with_switch(&self.dispatcher, &target, *window, now, warn_only, switch)?;
                 }
             }
         }
@@ -891,7 +908,12 @@ impl RuntimeService {
                 } => {
                     let Ok(_permit) = self.registry.cache_keepalive.hot_probes.enter().await else { continue; };
                     let now = auth::now_ms();
-                    if let Err(error) = self.quota_tick(now) { eprintln!("quota automation: {error}"); }
+                    let switch = self.preview_persistent_handoff(now).await.unwrap_or_else(|error| {
+                        eprintln!("persistent quota preview: {error}");
+                        None
+                    });
+                    let now = auth::now_ms();
+                    if let Err(error) = self.quota_tick_with_switch(now, switch.as_deref()) { eprintln!("quota automation: {error}"); }
                     while handoff.try_join_next().is_some() {}
                     if handoff.is_empty() {
                         if let Ok(Some(boundary)) = self.persistent_boundary(now) {
