@@ -61,6 +61,21 @@ mod rotation {
     }
 
     #[tokio::test]
+    async fn capabilities_are_local_and_real_preparations_reuse_the_stream_pool() {
+        let (s, http) = fixture(vec![]).await;
+        let p = s.provider(None);
+        assert!(!p.capabilities().reports_cache_write);
+        assert!(s.stream_client.get().is_none());
+        assert!(start(&s).await.is_ok());
+        let pool = s.stream_client.get().unwrap();
+        s.switch_account(&ChatGptSession::key(&tokens("bob"))).await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert!(std::ptr::eq(pool, s.stream_client.get().unwrap()));
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        assert!(matches!(provider_error(AuthError::Temporary), ProviderError::Transport { retryable: true, .. }));
+    }
+
+    #[tokio::test]
     async fn same_user_can_add_personal_and_team_and_fast_tracks_rotation() {
         let http = Arc::new(Upstream { fail: vec!["plus-workspace"], ..Default::default() });
         let vault = Arc::new(MemoryVault::default());
@@ -174,6 +189,184 @@ mod rotation {
         s.rotate_at_cache_boundary().await.unwrap();
         assert!(start(&s).await.is_ok());
         assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+    }
+
+    #[tokio::test]
+    async fn persistent_handoff_starts_a_fresh_lite_run_only_after_confirmed_eligible_reserve() {
+        use harness_types::*;
+        use crate::chatgpt::persistent::MODEL;
+        let (s, http) = fixture(vec!["alice"]).await;
+        observe(&s);
+        s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
+        let mut request = PreparedRequest {
+            session_id: "same-session".into(), run_id: "old".into(), step_id: "start".into(),
+            provider_id: "chatgpt".into(), model_id: MODEL.into(), tier: Tier::XHigh,
+            thinking: ThinkingLevel::Persistent, quota_bucket_id: native::QUOTA_BUCKET.into(),
+            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 16,
+        };
+        let p = s.provider(None);
+        let first = p.prepare(request.clone()).unwrap();
+        assert!(matches!(p.start(first, CancellationToken::new()).await, Err(ProviderError::RateLimited { .. })));
+        let old = s.current_account_key().unwrap();
+        let new = ChatGptSession::key(&tokens("bob"));
+        let blocked = Default::default();
+        assert_eq!(s.persistent_account_key("old"), Some(old.clone()));
+        assert!(s.reserve_with(&old, 90, &blocked, |_| async { Ok(json!({"models":[]})) }).await.is_none());
+        assert!(s.reserve_with(&old, 90, &blocked, |_| async { Err(AuthError::Temporary) }).await.is_none());
+        assert!(s.reserve_with(&old, 90, &[new.clone()].into_iter().collect(), |_| async { Ok(persistent_catalog()) }).await.is_none());
+        assert!(s.reserve_with(&old, 20, &blocked, |_| async { Ok(persistent_catalog()) }).await.is_none());
+        let reserve = s.reserve_with(&old, 90, &blocked, |_| async { Ok(persistent_catalog()) }).await.unwrap();
+        assert_eq!(reserve.target_key(), new);
+        assert_eq!(s.current_account_key().as_ref(), Some(&old));
+        assert_eq!(*http.sent.lock().unwrap(), ["alice"]);
+        assert!(s.activate_persistent_handoff(reserve).unwrap());
+        assert!(s.persistent_target_ready(&new));
+        assert!(p.prepare(request.clone()).is_err(), "never move or replay the old run");
+        assert_eq!(s.persistent_account_key("old"), Some(old));
+        request.run_id = "fresh".into();
+        let message = |role: &str, text: &str, backend: &str, kind: &str, payload: Value| -> Message {
+            serde_json::from_value(json!({
+                "id":role,"seq":0,"role":role,"blocks":[{"type":"text","text":text}],
+                "source":{"kind":"core_synthetic"},"extracted_notes":[],"skeletal_summary":"",
+                "is_pinned":false,"complete":true,"native_items":[{"backend":backend,"kind":kind,"payload":payload}]
+            })).unwrap()
+        };
+        request.messages = vec![
+            message("assistant","progress checkpoint","responses","reasoning",json!({"encrypted_content":"OLD-OPAQUE-ITEM"})),
+            message("user","continue from checkpoint","harness","job_notification",json!({"kind":"quota.resume","persistent_handoff": {"to":format!("gpt:{new}")}})),
+        ];
+        let mut changed = request.clone();
+        changed.messages[1].native_items[0].payload["persistent_handoff"]["to"] = json!("gpt:changed");
+        assert!(p.prepare(changed).is_err());
+        let mut downgraded = request.clone();
+        downgraded.thinking = ThinkingLevel::Max;
+        assert!(p.prepare(downgraded).is_err());
+        assert!(!s.is_persistent_run("fresh"));
+        let fresh = p.prepare(request).unwrap();
+        assert!(fresh.payload.to_string().contains("progress checkpoint"));
+        assert!(!fresh.payload.to_string().contains("OLD-OPAQUE-ITEM"));
+        assert!(crate::chatgpt::persistent::is_wire(&fresh.payload));
+        assert_eq!(s.persistent_account_key("fresh"), Some(new));
+        assert!(p.start(fresh, CancellationToken::new()).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        assert_eq!(*http.lite.lock().unwrap(), [true, true]);
+    }
+
+    #[tokio::test]
+    async fn persistent_reservation_loses_to_manual_changes_cooldown_and_auto_rotate_off() {
+        let (s, http) = fixture(vec![]).await;
+        let old = s.current_account_key().unwrap();
+        let new = ChatGptSession::key(&tokens("bob"));
+        let blocked = Default::default();
+        let confirm = |_| async { Ok(persistent_catalog()) };
+        assert!(s.reserve_with(&old, 90, &blocked, confirm).await.is_none(), "quota unknown");
+        observe(&s);
+        let reserve = s.reserve_with(&old, 90, &blocked, confirm).await.unwrap();
+        s.switch_account(&new).await.unwrap();
+        s.switch_account(&old).await.unwrap();
+        assert!(!s.activate_persistent_handoff(reserve).unwrap());
+        let reserve = s.reserve_with(&old, 90, &blocked, confirm).await.unwrap();
+        s.set_auto_rotate(false).await.unwrap();
+        assert!(!s.activate_persistent_handoff(reserve).unwrap());
+        assert!(s.reserve_with(&old, 90, &blocked, confirm).await.is_none());
+        s.set_auto_rotate(true).await.unwrap();
+        let reserve = s.reserve_with(&old, 90, &blocked, confirm).await.unwrap();
+        s.accounts.lock().unwrap().entries[1].record.cooldown = Some(Cooldown { until:quota_now_ms()+60_000, estimated:false });
+        assert!(!s.activate_persistent_handoff(reserve).unwrap());
+        assert_eq!(s.current_account_key(), Some(old));
+        assert!(http.sent.lock().unwrap().is_empty());
+    }
+
+    fn persistent_catalog() -> Value {
+        json!({"models":[{
+            "slug": crate::chatgpt::persistent::MODEL,
+            "use_responses_lite": true,
+            "supported_reasoning_levels": [{"effort":"max"},{"effort":"persistent"}],
+            "model_messages": {"persistent_turn_budget": {"budget_seconds": 86400}}
+        }]})
+    }
+
+    #[tokio::test]
+    async fn discovery_transient_failure_preserves_confirmed_policy_only_for_same_login() {
+        let (s, _) = fixture(vec![]).await;
+        let alice = s.active().unwrap();
+        assert_eq!(s.discover_with(|_| async { Err(AuthError::Temporary) }).await, Err(AuthError::Temporary));
+        assert!(s.persistent_policy_for(&alice).is_none());
+        s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
+        let deadline = s.persistent_deadline(&alice, "same-run").unwrap();
+        assert_eq!(s.discover_with(|_| async { Err(AuthError::Temporary) }).await, Err(AuthError::Temporary));
+        assert_eq!(deadline, s.persistent_deadline(&alice, "same-run").unwrap());
+        s.discover_with(|_| async { Ok(json!({"models":[{"slug":"regular"}]})) }).await.unwrap();
+        assert!(s.persistent_policy_for(&alice).is_none());
+        s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
+        assert_eq!(s.discover_with(|_| async { Err(AuthError::LoginRequired) }).await, Err(AuthError::LoginRequired));
+        assert!(s.persistent_policy_for(&alice).is_none());
+        assert!(s.models().is_empty());
+        s.switch_account(&ChatGptSession::key(&tokens("bob"))).await.unwrap();
+        assert!(!s.can_rotate_to_another_account(), "rejected login is ineligible");
+    }
+
+    #[tokio::test]
+    async fn late_catalog_cannot_overwrite_switch_or_a_more_recent_refresh() {
+        let (s, _) = fixture(vec![]).await;
+        for switch in [false, true] {
+            let (hold, release) = tokio::sync::oneshot::channel();
+            let mut pending = std::pin::pin!(s.discover_with(|_| async move {
+                release.await.unwrap();
+                Ok(persistent_catalog())
+            }));
+            assert!(matches!(std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(pending.as_mut(), cx))).await, std::task::Poll::Pending));
+            assert!(s.operation.try_lock().is_ok(), "account control held by network I/O");
+            if switch {
+                s.switch_account(&ChatGptSession::key(&tokens("bob"))).await.unwrap();
+            }
+            s.discover_with(|_| async { Ok(json!({"models":[{"slug":"current"}]})) }).await.unwrap();
+            hold.send(()).unwrap();
+            assert_eq!(pending.await, Err(AuthError::DiscoverySuperseded));
+            assert_eq!(s.models(), ["current"]);
+            assert!(s.persistent_policy_for(&s.active().unwrap()).is_none());
+        }
+    }
+
+    fn sample_usage(account: &Account, used: u64, now: i64) {
+        account.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{
+            "used_percent": used, "limit_window_seconds": 18000, "reset_at": now/1000 + 3600
+        }}}), now);
+    }
+
+    #[tokio::test]
+    async fn auto_rotation_prefers_fresh_headroom_and_invalidates_previous_catalog() {
+        let (s, http) = fixture(vec!["alice"]).await;
+        for id in ["full", "busy", "fresh", "tie", "old"] {
+            s.install(tokens(id), true).await.unwrap();
+        }
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        let now = quota_now_ms();
+        for (a, used) in entries[2..].iter().zip([100, 84, 21, 21, 1]) {
+            sample_usage(a, used, if used == 1 { now - 301_000 } else { now });
+        }
+        let rotations = s.subscribe_rotations();
+        s.discover_with(|_| async { Ok(persistent_catalog()) }).await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "fresh"]);
+        assert!(rotations.has_changed().unwrap());
+        assert!(s.models().is_empty());
+        assert!(s.persistent_policy_for(&entries[0]).is_none());
+    }
+
+    #[tokio::test]
+    async fn full_accounts_do_not_count_as_usable_or_trigger_another_send() {
+        let (s, http) = fixture(vec![]).await;
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        for account in &entries { sample_usage(account, 100, quota_now_ms()); }
+        assert!(!s.has_available_account() && !s.can_rotate_to_another_account());
+        assert!(matches!(start(&s).await, Err(ProviderError::RateLimited { .. })));
+        assert!(http.sent.lock().unwrap().is_empty());
+        sample_usage(&entries[1], 15, quota_now_ms());
+        assert!(s.has_available_account() && s.can_rotate_to_another_account());
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
     }
 
     #[tokio::test]

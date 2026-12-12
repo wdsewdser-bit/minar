@@ -279,7 +279,7 @@ impl KeeperBash {
             ));
         }
         let cwd = resolve_workspace_cwd(root, opts.cwd.as_deref())?;
-        let command = build_shell_command(cmd, &cwd, opts.shell)?;
+        let command = shell_command(cmd, &cwd, opts.shell, opts.pipefail)?;
         let timeout = opts
             .timeout_ms
             .map(Duration::from_millis)

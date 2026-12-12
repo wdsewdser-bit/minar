@@ -89,7 +89,7 @@ function Evidence(props: { record: LedgerRecord }) {
 }
 
 function PinButton(props: { record: LedgerRecord; pin?: PinControl }) {
-  return <Show when={props.pin && props.record.noteId}>
+  return <Show when={props.pin && !props.pin.disabled && props.record.noteId}>
     <button type="button" class="btn-ghost btn-sm lg-pin" disabled={props.pin!.disabled} onClick={() => props.pin!.toggle(props.record.noteId!, !props.record.pinned)}>
       {props.record.pinned ? "取消钉住" : "钉住"}
     </button>
@@ -288,7 +288,7 @@ export function LedgerPanel(props: {
             <li class="ledger-item">
               <span class="tag">{KIND_LABELS[item.target_kind] ?? item.target_kind}</span>
               <span class="lg-pin-text" classList={{ mono: item.target_kind === "file_slice" }} title={item.target_id}>{pinnedText(item)}</span>
-              <button type="button" class="btn-ghost btn-sm" disabled={props.pinUnsupported} onClick={() => props.onTogglePin(item.target_kind, item.target_id, false)}>取消钉住</button>
+              <Show when={!props.pinUnsupported}><button type="button" class="btn-ghost btn-sm" onClick={() => props.onTogglePin(item.target_kind, item.target_id, false)}>取消钉住</button></Show>
             </li>
           }</For></ul>
         </section>
@@ -299,7 +299,7 @@ export function LedgerPanel(props: {
         <LedgerTasks model={model()} foldPrefix={prefix()} pin={pin} emptyText="暂无笔记" />
       </EvidenceReader.Provider>
 
-      <Show when={props.session && !props.session.pinnedItems.length}><p class="empty-hint lg-pin-hint">还没有钉住的内容。可在消息的操作菜单里“钉住”。</p></Show>
+      <Show when={!props.pinUnsupported && props.session && !props.session.pinnedItems.length}><p class="empty-hint lg-pin-hint">还没有钉住的内容。可在消息的操作菜单里“钉住”。</p></Show>
 
       <details class="lg-tech" open={isFoldOpen(prefix() + ":tech")} onToggle={(event) => setFoldOpen(prefix() + ":tech", event.currentTarget.open)}>
         <summary><span class="chev" aria-hidden="true" />记忆塔 · 技术信息</summary>

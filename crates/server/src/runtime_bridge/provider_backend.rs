@@ -304,6 +304,13 @@ impl RuntimeBackend for SessionBackend {
         }
         Ok(())
     }
+    fn quota_pause_confirmed(&self, session: &SessionId, run: &RunId, target: &harness_runtime::ResolvedModelTarget,
+        wrap: Option<&Value>) -> bool {
+        self.api_child.is_none() && quota_automation::quota_pause_confirmed(
+            &self.registry, session.as_str(), run.as_str(), target, wrap,
+        ).unwrap_or(false)
+    }
+
     fn schedule_quota_recovery(&self, session: &SessionId, run: &RunId, error: &ProviderError) -> bool {
         if self.api_child.is_some()
             && !self.registry.store().is_some_and(|store|
@@ -508,6 +515,13 @@ impl ProviderRegistry {
                 biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 _ = checked.changed() => {}
+                // Only restored, ordinary subscription routes can use local
+                // readiness. Persistent requires an explicit live policy.
+                true = registry.chatgpt.local_account_ready(),
+                    if request.provider_id.as_str() == "chatgpt"
+                        && request.thinking != ThinkingLevel::Persistent
+                        && registry.get_provider("chatgpt")
+                            .is_some_and(|entry| entry.models.contains(&request.model_id)) => {}
             }
             registry.run_step_with_origin(request, cancel, child, dispatch, input_control, stable_prefix).await
         })
@@ -1126,7 +1140,7 @@ impl ProviderRegistry {
                     backend_kind: entry.kind.clone(),
                 });
                 let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
-                    inner: stream,
+                    inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
                     run_id: run_id_ev.clone(),
@@ -1241,7 +1255,7 @@ impl ProviderRegistry {
                 // AGY explicitly disallows cache keepalive, including on this gateway.
                 // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
                 if let Some(dispatch) = &dispatch { dispatch.begin()?; }
-                let inner = provider.start(wire, cancel).await?;
+                let inner = ready_deltas::model(provider.start(wire, cancel).await?);
                 let mut gw_identity = cache_identity;
                 gw_identity["route"] = json!("agy_gateway");
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
@@ -1466,7 +1480,7 @@ impl ProviderRegistry {
                     backend_kind: entry.kind.clone(),
                 });
                 let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
-                    inner: stream,
+                    inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
                     run_id: run_id_ev.clone(),
@@ -1605,7 +1619,7 @@ impl ProviderRegistry {
                 }
             }
             let inner: ModelStream = Box::pin(crate::provider_catalog::HealthStream {
-                inner,
+                inner: ready_deltas::model(inner),
                 catalog,
                 provider_id: entry.id,
                 fingerprint,

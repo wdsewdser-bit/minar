@@ -622,6 +622,16 @@ async fn settings_are_enabled_by_default_and_patch_persisted() {
     f.shutdown().await;
 }
 
+#[test]
+fn keeper_ignores_old_or_unknown_windows_without_changing_quota_automation() {
+    let now = 1_000_000;
+    assert!(QuotaUse::Keeper.accepts(Some(now - 300_000), now));
+    for old in [None, Some(now - 300_001), Some(now + 60_000)] {
+        assert!(!QuotaUse::Keeper.accepts(old, now));
+        assert!(QuotaUse::Automation.accepts(old, now));
+    }
+}
+
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_cache_keeper_stops_at_reported_five_hour_limit() {
     let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
@@ -925,4 +935,293 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         assert!(inbox.contains("提醒生成时的读数"), "{inbox}");
         assert!(inbox.contains(&crate::runtime_bridge::turns::format_utc_iso_ms(reset)), "{inbox}");
     }
+}
+
+fn pause_target(provider: &str, model: &str, thinking: ThinkingLevel) -> harness_runtime::ResolvedModelTarget {
+    harness_runtime::ResolvedModelTarget {
+        provider_id: provider.into(), model_id: model.into(), thinking,
+        tier: harness_types::Tier::Low, alias: None,
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_confirmed_five_hour_wrap_reports_the_scheduled_pause() {
+    let (f, sid, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    send(&f, rt, &sid, "cross").await;
+    finished(&f, &sid, 1).await;
+    rt.quota_tick(auth::now_ms()).unwrap();
+    let runs = finished(&f, &sid, 3).await;
+    assert_eq!(notices(&f, &sid, "quota.wrap").len(), 1);
+    assert_eq!(notices(&f, &sid, "quota.handoff").len(), 1);
+    assert_eq!(runs.iter().filter(|r| r["reason"]=="quota_paused").count(), 1, "{runs:?}");
+    assert!(runs.iter().all(|r| r["status"]=="succeeded"));
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
+    // The old wait does not turn a subsequent real user turn into a pause.
+    send(&f, rt, &sid, "check").await;
+    assert_ne!(finished(&f, &sid, 4).await[3]["reason"], "quota_paused");
+    rt.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    assert_ne!(finished(&f, &sid, 5).await[4]["reason"], "quota_paused");
+    assert_eq!(notices(&f, &sid, "quota.resume").len(), 1);
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn persistent_wrap_needs_a_real_handoff_not_just_an_available_alternate() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let registry = &rt.registry;
+    let model = harness_providers::chatgpt::persistent::MODEL;
+    registry.register(ProviderEntry { id:"chatgpt".into(), kind:"chatgpt".into(), base_url:"".into(),
+        models:vec![model.into()], has_key:true, provider:Some(f.model.clone()) });
+    registry.chatgpt.set_test_account("active");
+    let account = current_account(registry, "chatgpt", model).unwrap();
+    let sid = f.create();
+    let now = auth::now_ms();
+    let reset = now + 600_000;
+    let target = Target { sid:sid.clone(), account:account.clone(), provider:"chatgpt".into(), model:model.into() };
+    record_notice(&rt.dispatcher, &target, Window { period:Period::FiveHour, used:90.0, reset }, now, false).unwrap();
+    let wrap = json!({"kind":"quota.wrap","provider_id":"chatgpt","model_id":model,"quota_account":account,"reset_at_ms":reset});
+    let paused = |thinking| quota_pause_confirmed(registry, &sid, "run",
+        &pause_target("chatgpt",model,thinking), Some(&wrap)).unwrap();
+    assert!(paused(ThinkingLevel::Max));
+    registry.chatgpt.set_test_quota_alternate(true);
+    assert!(!paused(ThinkingLevel::Max));
+    assert!(paused(ThinkingLevel::Persistent));
+    registry.chatgpt.set_test_account("switched");
+    assert!(!paused(ThinkingLevel::Persistent));
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn ultra_wrap_requires_own_acknowledged_inbox_item_and_same_run() {
+    let (f, sid, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    let owner = sid.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+            VALUES ('fixture-active',?1,1,'low',?2,?3,'low','running','{}','{}',0)", (owner,PROVIDER,MODEL))?;
+        Ok(())
+    }).unwrap();
+    let t = Target { sid:sid.clone(), account, provider:PROVIDER.into(), model:MODEL.into() };
+    let target = pause_target(PROVIDER, MODEL, ThinkingLevel::Low);
+    let paused = |run| quota_pause_confirmed(&rt.registry, &sid, run, &target, None).unwrap();
+    team::root_notice(rt, &t, Window {period:Period::FiveHour, used:90.0, reset}, auth::now_ms()).unwrap();
+    assert!(!paused("fixture-active"));
+    let owner = sid.clone();
+    let through = rt.store.read_with(|db| harness_store::team::offer_window(db, &sid)).unwrap().unwrap().through;
+    rt.store.write_with(move |tx,_| harness_store::team::advance(tx, &owner, through)).unwrap();
+    assert!(paused("fixture-active"));
+    assert!(!paused("other"));
+    f.shutdown().await;
+}
+fn persistent_session(f: &Fixture, id: &str) -> String {
+    let model = harness_providers::chatgpt::persistent::MODEL;
+    f.service.registry.register(ProviderEntry {
+        id:"chatgpt".into(), kind:"chatgpt".into(), base_url:"".into(),
+        models:vec![model.into()], has_key:true, provider:Some(f.model.clone()),
+    });
+    f.service.session_create(&f.admin, command(id, json!({
+        "workspace_id":"isolated", "explicit_model":format!("chatgpt/{model}"), "thinking":"persistent",
+        "features_override":{"enable_prefetch":false,"enable_turn_quota":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned()
+}
+
+async fn start_pinned(f: &Fixture, sid: &str, name: &str) -> (String, Arc<tokio::sync::Notify>) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text:"checkpoint".into() }]);
+    send(f, &f.service, sid, name).await;
+    let run = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(request) = f.model.requests.lock().unwrap().iter().find(|r| r.session_id.as_str() == sid) {
+                assert_eq!(request.thinking, ThinkingLevel::Persistent);
+                break request.run_id.as_str().to_owned();
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    f.service.registry.chatgpt.pin_test_persistent_run(&run);
+    (run, gate)
+}
+
+#[harness_fixture_test::test]
+async fn persistent_quota_handoff_rejection_reserves_once_then_wakes_fresh_native_turn_after_restart() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let reg = rt.registry.clone();
+    reg.chatgpt.set_test_account("source");
+    reg.chatgpt.set_test_quota_alternate(true);
+    let sid = persistent_session(&f, "native-root");
+    let now = auth::now_ms();
+    let reset = now + 500_000;
+    *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::RateLimited {
+        message:format!("HTTP 429 {}",json!({"quota_exhausted":true,"reset_at_ms":reset})),
+        retry_after_ms:Some(500_000),
+    });
+    let (old, gate) = start_pinned(&f, &sid, "continue-work").await;
+    assert!(rt.persistent_boundary(now).unwrap().is_none());
+    gate.notify_one();
+    assert_eq!(finished(&f, &sid, 1).await[0]["status"],"failed");
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
+    let boundary = rt.persistent_boundary(now).unwrap().expect("confirmed terminal wait");
+    let key = blake3::hash(b"other").to_hex().to_string();
+    assert!(!rt.commit_persistent_handoff(boundary.clone(), key.clone(), || false).unwrap());
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
+    assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    assert!(rt.commit_persistent_handoff(boundary.clone(), key.clone(), move || {
+        reg.chatgpt.set_test_account("other");
+        true
+    }).unwrap());
+    assert!(!rt.commit_persistent_handoff(boundary, key, || panic!("duplicate rotation")).unwrap());
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset), "wait survives until durable input admission");
+    assert_eq!(f.model.started_requests.lock().unwrap().len(),1);
+    rt.shutdown().await;
+    let rt2 = f.restart();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text:"continued".into() }]);
+    rt2.quota_tick(auth::now_ms()).unwrap();
+    assert_eq!(finished(&f, &sid, 2).await[1]["status"],"succeeded");
+    rt2.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(wait_reset(&rt2.store, &sid),None);
+    let cards = notices(&f, &sid,"quota.resume");
+    assert_eq!(cards.len(),1);
+    assert!(cards[0]["notification"]["summary"].as_str().unwrap().contains("新的 GPT-6.3 Astra 持久"));
+    {
+        let reqs = f.model.requests.lock().unwrap();
+        assert_eq!(reqs.len(),2);
+        assert_eq!(reqs[1].session_id.as_str(),sid);
+        assert_ne!(reqs[1].run_id.as_str(),old);
+        assert_eq!(reqs[1].thinking,ThinkingLevel::Persistent);
+        assert_eq!(reqs[1].model_id,harness_providers::chatgpt::persistent::MODEL);
+        let prompt = serde_json::to_string(&reqs[1].messages).unwrap();
+        assert!(prompt.contains("不要重放"));
+        assert!(prompt.contains("continue-work"));
+    }
+    assert!(f.events(&sid,"cache.keepalive").is_empty());
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn persistent_quota_tick_does_not_transfer_another_sessions_reading_after_a_manual_switch() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let chat = &rt.registry.chatgpt;
+    chat.set_test_account("source");
+    let sid = persistent_session(&f, "first");
+    let (old, gate) = start_pinned(&f, &sid, "compute").await;
+    let owner = chat.current_account_key().unwrap();
+    chat.set_test_account("other");
+    let other_sid = persistent_session(&f, "second");
+    let (_, other_gate) = start_pinned(&f, &other_sid, "other-compute").await;
+    let now = auth::now_ms();
+    let reset = (now / 1000 + 600) * 1000;
+    chat.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{
+        "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":reset/1000}
+    }}),now);
+    rt.quota_tick(now).unwrap();
+    assert!(f.events(&sid,"provider.warning").is_empty());
+    assert_eq!(wait_reset(&rt.store,&sid),None);
+    assert_eq!(f.events(&other_sid,"provider.warning").len(),1);
+    assert_eq!(wait_reset(&rt.store,&other_sid),Some(reset));
+    assert!(schedule_rejection(&rt.registry,&sid,&old,&ProviderError::RateLimited {
+        message:format!("HTTP 429 {}",json!({"quota_exhausted":true,"reset_at_ms":reset})),
+        retry_after_ms:Some(600_000),
+    }).unwrap());
+    assert_eq!(rt.store.read_with(|db| Ok(db.query_row("SELECT account FROM quota_wait WHERE session_id=?1", [&sid],
+        |r|r.get::<_,String>(0))?)).unwrap(),format!("gpt:{owner}"));
+    assert!(rt.persistent_boundary(now).unwrap().is_none());
+    gate.notify_one();
+    other_gate.notify_one();
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn persistent_quota_wrap_then_daemon_receipt_preserves_the_same_pause_boundary() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let reg = rt.registry.clone();
+    reg.chatgpt.set_test_account("source");
+    reg.chatgpt.set_test_quota_alternate(true);
+    let sid = persistent_session(&f, "native-wrap");
+    let (_,gate) = start_pinned(&f, &sid, "continue-long-work").await;
+    let now = auth::now_ms();
+    let reset = (now / 1000 + 600) * 1000;
+    reg.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{
+        "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":reset/1000}
+    }}),now);
+    *f.model.pause_after_first.lock().unwrap() = None;
+    f.model.scripts.lock().unwrap().extend(["saved-pause", "ack-receipt", "ack-result", "continuation"].map(|s|
+        vec![ModelEvent::TextDelta{text:s.to_owned()}]));
+    rt.quota_tick(now).unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async {
+        while notices(&f,&sid,"quota.wrap").is_empty() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    gate.notify_one();
+    let runs = finished(&f, &sid, 2).await;
+    assert_eq!(runs[1]["status"], "succeeded");
+    let wrap_run = f.model.requests.lock().unwrap()[1].run_id.as_str().to_string();
+    reg.chatgpt.pin_test_persistent_run(&wrap_run);
+    assert_eq!(wait_reset(&rt.store, &sid),Some(reset));
+    let row = json!({"job_id":"finished-daemon","job_kind":"daemon","summary":"daemon complete","status":"succeeded"});
+    rt.store.enqueue_job_notification("receipt", &sid, "daemon", &row.to_string(),auth::now_ms()).unwrap();
+    rt.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.jobs.wake_notifications();
+    assert_eq!(finished(&f,&sid,3).await[2]["status"], "succeeded");
+    let row = json!({"job_id":"finished-job","job_kind":"job.bridge","summary":"result ready","status":"succeeded"});
+    rt.store.enqueue_job_notification("receipt-2", &sid, "job.bridge", &row.to_string(),auth::now_ms()).unwrap();
+    rt.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.jobs.wake_notifications();
+    assert_eq!(finished(&f,&sid,4).await[3]["status"], "succeeded");
+    let boundary = rt.persistent_boundary(now).unwrap().expect("receipt-only turn must not replace pause");
+    let key = blake3::hash(b"other").to_hex().to_string();
+    assert!(rt.commit_persistent_handoff(boundary,key,move || {
+        reg.chatgpt.set_test_account("other");
+        true
+    }).unwrap());
+    rt.quota_deliver_due(now).unwrap();
+    assert_eq!(finished(&f,&sid,5).await[4]["status"], "succeeded");
+    assert_eq!(wait_reset(&rt.store,&sid),None);
+    assert_eq!(notices(&f,&sid,"quota.resume")[0]["notification"]["persistent_handoff"]["source_run"], wrap_run);
+    assert_eq!(notices(&f,&sid,"quota.resume").len(),1);
+    assert!(f.model.requests.lock().unwrap().iter().all(|r| r.thinking == ThinkingLevel::Persistent));
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn persistent_quota_only_an_acknowledged_ultra_root_wrap_allows_the_boundary() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let reg = rt.registry.clone();
+    reg.chatgpt.set_test_account("source");
+    reg.chatgpt.set_test_quota_alternate(true);
+    let sid = persistent_session(&f, "native-ultra");
+    let owner = sid.clone();
+    rt.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json('true')) WHERE id=?1", [&owner])?;
+        Ok(())
+    }).unwrap();
+    let (_,gate) = start_pinned(&f, &sid, "ultra-work").await;
+    let now = auth::now_ms();
+    let reset = (now / 1000 + 600) * 1000;
+    reg.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{
+        "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":reset/1000}
+    }}),now);
+    rt.quota_tick(now).unwrap();
+    let owner = sid.clone();
+    let through = rt.store.read_with(|db| harness_store::team::offer_window(db, &sid)).unwrap().unwrap().through;
+    assert!(rt.persistent_boundary(now).unwrap().is_none());
+    rt.store.write_with(move |tx,_| harness_store::team::advance(tx, &owner, through)).unwrap();
+    gate.notify_one();
+    let turns = finished(&f,&sid,1).await;
+    assert_eq!(turns[0]["reason"],"quota_paused","{turns:?}");
+    assert!(notices(&f,&sid,"quota.wrap").is_empty());
+    let boundary = rt.persistent_boundary(now).unwrap().expect("acknowledged Ultra pause");
+    let owner = sid.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET current_thinking='max' WHERE id=?1", [&owner])?;
+        Ok(())
+    }).unwrap();
+    assert!(!rt.commit_persistent_handoff(boundary, "other".into(), || panic!("changed choice")).unwrap());
+    assert_eq!(wait_reset(&rt.store,&sid),Some(reset));
+    assert_eq!(f.model.requests.lock().unwrap().len(),1);
+    f.shutdown().await;
 }

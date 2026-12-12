@@ -309,11 +309,28 @@ fn reject_root_revoke(id: &str) -> Result<()> {
     }
 }
 
+// Bound short-code checks without keeping credentials or an unbounded client
+// map in memory. Separate local and remote budgets; normal device traffic,
+// explicit admin login and existing device-token lifetimes are not affected.
+#[derive(Default)]
+struct PairAttempts(std::collections::VecDeque<i64>);
+impl PairAttempts {
+    fn admit(&mut self, at: i64) -> bool {
+        while self.0.front().is_some_and(|t| at.saturating_sub(*t) >= 60_000) {
+            self.0.pop_front();
+        }
+        if self.0.len() >= 12 { return false; }
+        self.0.push_back(at);
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct Auth {
     pub store: Store,
     connections: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     local_login: Arc<Mutex<Option<(String, i64)>>>,
+    pair_attempts: Arc<Mutex<[PairAttempts; 2]>>,
 }
 impl Auth {
     /// A paired device can request a label and scopes but cannot mint the
@@ -328,6 +345,7 @@ impl Auth {
             store,
             connections: Arc::default(),
             local_login: Arc::default(),
+            pair_attempts: Arc::default(),
         }
     }
     /// 根身份只用于服务端生成配对码 / Root identity only for server-generated pairing grants.
@@ -666,6 +684,14 @@ impl Auth {
         let created=self.store.write_with(move |tx,_| {
             let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&actor.id,actor.auth_revision,at),|r|r.get(0))?;
             if !valid {return Ok(false);}
+            // Purge in small batches on infrequent pairing, not on every RPC.
+            // Active devices keep their idempotency receipts indefinitely.
+            tx.execute("DELETE FROM pair_code WHERE rowid IN (
+                SELECT rowid FROM pair_code WHERE expires_at_ms<=?1 OR consumed_at_ms IS NOT NULL LIMIT 128)", [at])?;
+            tx.execute("DELETE FROM command_dedupe WHERE rowid IN (
+                SELECT c.rowid FROM device d CROSS JOIN command_dedupe c
+                WHERE d.revoked_at_ms IS NOT NULL AND d.revoked_at_ms<?1 AND c.device_id=d.id LIMIT 128)",
+                [at.saturating_sub(30 * 86_400_000)])?;
             tx.execute("INSERT INTO pair_code(code_hash,created_by_device_id,scopes_json,expires_at_ms) VALUES (?1,?2,?3,?4)",(hash,actor.id,serde_json::to_string(&scopes)?,expires))?;
             let gseq:i64=tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event",[],|r|r.get(0))?;
             record_command!(tx,command,"{\"secret_result_expired\":true}",gseq);Ok(true)
@@ -691,6 +717,9 @@ impl Auth {
             || !matches!(kind, "web" | "native")
         {
             return Err(Error::invalid());
+        }
+        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[usize::from(loopback)].admit(at) {
+            return Err(Error::rpc(-32001, "PAIR_CODE_RATE_LIMITED"));
         }
         if !loopback && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {
             return Err(Error::rpc(-32001, "MASTER_KEY_LOOPBACK_ONLY"));
@@ -855,4 +884,15 @@ fn secure_path(path: &Path, directory: bool) -> Result<()> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn pairing_window_is_bounded_and_reopens_without_timers() {
+    let mut attempts = PairAttempts::default();
+    for now in 0..12 { assert!(attempts.admit(now)); }
+    assert!(!attempts.admit(59_999));
+    assert!(attempts.admit(60_000));
+    assert!(!attempts.admit(60_000));
+    assert!(attempts.admit(60_001));
+    assert_eq!(attempts.0.len(), 12);
 }

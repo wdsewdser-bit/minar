@@ -104,7 +104,7 @@ impl ProviderRegistry {
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
         let initial = self.catalog.initial_checks.lock().unwrap();
-        let items: Vec<_> = specs.values().filter(|p|p.id!="chatgpt")
+        let mut items: Vec<_> = specs.values().filter(|p|p.id!="chatgpt")
             .chain(specs.values().filter(|p|p.id=="chatgpt"))
             .map(|p| states.get(&p.id).cloned().unwrap_or_else(|| {
                 // Keep older clients' Boolean field, but never publish a false
@@ -126,6 +126,16 @@ impl ProviderRegistry {
                 })
             }))
             .collect();
+        // The catalog can be reachable before SDK startup finishes. Publish
+        // only a tri-state verdict, never raw diagnostic strings from the SDK.
+        for item in &mut items {
+            if item["kind"].as_str().is_some_and(|k| k.starts_with("claude")) {
+                item["claude_self_check"] = json!(match self.claude_bridge() {
+                    Some(bridge) => bridge.cached_self_check().map(|report| report.available),
+                    None => Some(false),
+                });
+            }
+        }
         json!({"items": items})
     }
 
@@ -138,6 +148,7 @@ impl ProviderRegistry {
             return;
         }
         self.prime_chatgpt_route();
+        self.watch_chatgpt_rotations();
         let claude_done = specs.values().any(|p| p.kind.starts_with("claude"))
             .then(|| self.claude_bridge())
             .flatten()
@@ -292,6 +303,7 @@ impl Catalog {
     pub(crate) fn set_test_state(&self,id:&str,state:Value){self.states.lock().unwrap().insert(id.into(),state);}
     pub(crate) fn set_chatgpt_state(&self,state:Value){self.states.lock().unwrap().insert("chatgpt".into(),state); }
     pub(crate) fn fingerprint(&self,id:&str)->String {
+        if id == "chatgpt" { return String::new(); }
         let env=self.specs.lock().unwrap().get(id).map(|p|p.api_key_env.clone()).unwrap_or_default();
         harness_providers::catalog::user_key(&env).map(|key|blake3::hash(key.as_bytes()).to_hex().to_string()).unwrap_or_default()
     }
@@ -300,11 +312,19 @@ impl Catalog {
         if let Err(harness_types::ProviderError::AuthRequired{message})=result {
             if self.fingerprint(id)!=fingerprint{return;}
             let p=self.specs.lock().unwrap().get(id).cloned();let Some(p)=p else{return;};
+            // A subscription request is bound to one account, which may no
+            // longer even be selected. Its failure must not disable the pool
+            // or create a sticky API-key failure with an empty fingerprint.
+            if p.kind == "chatgpt" {
+                crate::runtime_bridge::append_observed_event(dispatcher, session, "provider.warning", None,
+                    json!({"code":"PROVIDER_AUTH_INVALID","provider_id":id,
+                        "message":"本次请求使用的 ChatGPT 账号需要重新登录，请在账号列表中检查。未切换账号重试。"}),
+                    None, crate::auth::now_ms());
+                return;
+            }
             let key=harness_providers::catalog::user_key(&p.api_key_env).unwrap_or_default();
             let detail:String=if key.is_empty(){message.clone()}else{message.replace(&key,"[REDACTED]")}.chars().take(600).collect();
-            let reason=if p.kind=="chatgpt" {
-                "ChatGPT 订阅登录已失效，请重新登录；也可手动选择 CPA 或 API key 供应商 / ChatGPT sign-in expired; sign in again or explicitly select CPA / API key".into()
-            }else if p.base_url.contains("commandcode.ai"){
+            let reason=if p.base_url.contains("commandcode.ai"){
                 format!("不可用：{} 密钥已过期，请到 commandcode 控制台重新生成密钥，更新导入源并运行 node scripts/import-w16d-keys.mjs --only command 后点重新检测 / Invalid or expired key: regenerate in commandcode, update import source, run the importer, then recheck",p.id)
             }else{format!("不可用：{} 密钥无效或过期，请到供应商控制台重新生成密钥，更新用户级环境变量后点重新检测 / Invalid or expired key: regenerate it, update the user environment variable and recheck",p.id)};
             let failure=json!({"fingerprint":fingerprint,"reason":reason,"detail":detail});self.auth_failures.lock().unwrap().insert(id.into(),failure.clone());
@@ -339,6 +359,26 @@ impl futures_util::Stream for HealthStream {
 mod tests {
     use super::*;
     use harness_providers::catalog::{merge_agy_models, parse_agy_models_output};
+
+    #[tokio::test]
+    async fn account_bound_auth_failure_never_invalidates_entire_subscription_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let dispatcher = crate::replay::Dispatcher::new(store.clone()).unwrap();
+        let registry = ProviderRegistry::new(dispatcher.clone());
+        registry.configure_catalog(dir.path().join("fixture.json"), vec![]);
+        let catalog = &registry.catalog;
+        let state = json!({"provider_id":"chatgpt","available":true,"models":["current"]});
+        catalog.set_chatgpt_state(state.clone());
+        catalog.observe("chatgpt", "", &Err(harness_types::ProviderError::AuthRequired {
+            message: "a previously bound account expired".into(),
+        }), Some(&store), &dispatcher, "fixture");
+        assert_eq!(catalog.state_of("chatgpt"), Some(state));
+        assert!(catalog.auth_failures.lock().unwrap().is_empty());
+        assert_eq!(store.read_with(|db| Ok(db.query_row(
+            "SELECT COUNT(*) FROM meta WHERE key='provider_auth:chatgpt'", [], |row| row.get::<_, i64>(0)
+        )?)).unwrap(), 0);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn late_detection_cannot_publish_a_previous_provider_generation() {

@@ -74,6 +74,19 @@ impl LiveBase {
         }
     }
 }
+// A single bounded sequential read. Offsets on the wire remain Unicode
+// scalar counts, while the next page starts at an already known byte boundary.
+struct ContentCursor {
+    sid: String,
+    id: String,
+    field: String,
+    event_id: String,
+    last_seq: u64,
+    offset: u64,
+    byte: usize,
+    text: String,
+}
+
 struct State {
     live: BTreeMap<String, Arc<LiveBlock>>,
 }
@@ -81,6 +94,7 @@ struct State {
 pub struct Dispatcher {
     store: Store,
     state: Arc<Mutex<State>>,
+    content_cursor: Arc<Mutex<Option<ContentCursor>>>,
     pub log_epoch: String,
     baseline_signing_key: [u8; 32],
     changes: tokio::sync::watch::Sender<u64>,
@@ -271,6 +285,7 @@ impl Dispatcher {
         let (changes, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             store,
+            content_cursor: Arc::default(),
             state: Arc::new(Mutex::new(State {
                 live: BTreeMap::new(),
             })),
@@ -367,6 +382,7 @@ impl Dispatcher {
         let mut state = self.state.lock().expect("dispatcher");
         state.live.retain(|_, b| b.session_id != session_id);
         drop(state);
+        self.content_cursor.lock().expect("content cursor").take_if(|c| c.sid == session_id);
         self.notify_change();
     }
     pub fn publish_session_listed(&self, session_id: &str, title: &str, at_ms: i64) -> Result<()> {
@@ -581,7 +597,24 @@ impl Dispatcher {
         let id = params["message_id"].as_str().ok_or_else(Error::invalid)?;
         let offset = params.get("offset").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(0);
         let limit = params.get("limit").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(32768).clamp(1, 32768);
-        let raw: Option<(String,u64)> = self.store.read_with(|c| {
+        let field = match params.get("field") {
+            None => "text",
+            Some(value) => value.as_str().filter(|f| matches!(*f, "text" | "reasoning")).ok_or_else(Error::invalid)?,
+        };
+        let cached = self.content_cursor.lock().expect("content cursor").take_if(|c| {
+            c.sid == sid && c.id == id && c.field == field && c.offset == offset
+        });
+        if let Some(cursor) = cached {
+            // Never serve after removal/replacement. Any new event on this
+            // stream also invalidates display metadata (e.g. accepted input).
+            let current: bool = self.store.read_with(|c| Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event e JOIN stream s ON s.id=e.stream_id
+                 WHERE e.event_id=?1 AND e.stream_id=?2 AND s.last_seq=?3)",
+                (&cursor.event_id, sid, cursor.last_seq), |r| r.get(0),
+            )?))?;
+            if current { return Ok(self.content_page(cursor, limit as usize)); }
+        }
+        let raw: Option<(String,u64,String,u64)> = self.store.read_with(|c| {
             // 去重清理把重复消息的事件改写成了规范 id；客户端旧缓存里可能还拿着重复 id / Cleanup rewrote duplicates to the canonical id; stale client caches may still hold the duplicate.
             let canonical: Option<String> = {
                 let mut q = c.prepare("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1 AND session_id=?2")?;
@@ -589,25 +622,40 @@ impl Dispatcher {
                 if let Some(row) = rows.next()? { Some(row.get(0)?) } else { None }
             };
             let id = canonical.as_deref().unwrap_or(id);
-            let mut q = c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type IN ('message.finalized','input.enqueued') AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
+            let mut q = c.prepare("SELECT payload_json,seq,event_id,(SELECT last_seq FROM stream WHERE id=?1) FROM event WHERE stream_id=?1 AND type IN ('message.finalized','input.enqueued') AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
             let mut rows = q.query((sid,id))?;
-            Ok(if let Some(row) = rows.next()? { Some((row.get(0)?,row.get(1)?)) } else { None })
+            Ok(if let Some(row) = rows.next()? { Some((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)) } else { None })
         })?;
-        let (raw,seq) = raw.ok_or_else(Error::not_found)?;
+        let (raw,seq,event_id,last_seq) = raw.ok_or_else(Error::not_found)?;
         let mut data: Value = serde_json::from_str(&raw)?;
         if data.get("input_id").is_some() && !data["role"].is_string() {data["role"]=json!("user");}
         let mut event = json!({"type":"message.finalized","stream_id":sid,"seq":seq.to_string(),"data":data});
         self.project_event(&mut event)?;
-        let field = match params.get("field") {
-            None => "text",
-            Some(value) => value.as_str().filter(|f| matches!(*f, "text" | "reasoning")).ok_or_else(Error::invalid)?,
+        let Value::String(text) = event["data"].get_mut(field).map(Value::take).unwrap_or_default() else {
+            return Err(Error::not_found());
         };
-        let text = event["data"][field].as_str().ok_or_else(Error::not_found)?;
-        let total = text.chars().count() as u64;
-        if offset > total { return Err(Error::invalid()); }
-        let chunk: String = text.chars().skip(offset as usize).take(limit as usize).collect();
-        let end = offset + chunk.chars().count() as u64;
-        Ok(json!({"text":chunk,"next_offset":if end<total {Some(end)} else {None}}))
+        let byte = if offset == 0 { 0 } else {
+            let previous = usize::try_from(offset-1).map_err(|_| Error::invalid())?;
+            text.char_indices().nth(previous).map(|(i,c)| i + c.len_utf8()).ok_or_else(Error::invalid)?
+        };
+        Ok(self.content_page(ContentCursor {
+            sid: sid.to_owned(), id: id.to_owned(), field: field.to_owned(),
+            event_id, last_seq, offset, byte, text,
+        }, limit as usize))
+    }
+
+    fn content_page(&self, mut cursor: ContentCursor, limit: usize) -> Value {
+        let tail = &cursor.text[cursor.byte..];
+        let Some((n, _)) = tail.char_indices().nth(limit) else {
+            return json!({"text":tail,"next_offset":null});
+        };
+        let page = json!({"text":&tail[..n],"next_offset":cursor.offset+limit as u64});
+        if cursor.text.capacity() <= 16 * 1024 * 1024 && cursor.sid.len() + cursor.id.len() <= 1024 {
+            cursor.byte += n;
+            cursor.offset += limit as u64;
+            *self.content_cursor.lock().expect("content cursor") = Some(cursor);
+        }
+        page
     }
 
     /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.

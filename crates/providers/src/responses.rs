@@ -86,6 +86,16 @@ pub(crate) fn is_official_responses_endpoint(base_url: &str) -> bool {
 }
 
 impl ResponsesConfig {
+    pub(crate) fn capabilities(&self) -> RequestCapabilities {
+        let mut caps = RequestCapabilities::native_api(self.cache_ttl_secs);
+        caps.can_strip_thinking_in_window = self.strip_historical_thinking;
+        caps.can_strip_thinking_mid_tool_loop = self.strip_historical_thinking;
+        caps.supports_explicit_cache_breakpoints = false;
+        caps.reports_cache_write = false;
+        caps.lossless_thinking_switch = false;
+        caps
+    }
+
     fn stable_prefix_enabled(&self) -> bool {
         self.stable_developer_prefix && is_official_responses_endpoint(&self.base_url)
     }
@@ -176,13 +186,7 @@ impl ResponsesProvider {
 
 impl RequestProvider for ResponsesProvider {
     fn capabilities(&self) -> RequestCapabilities {
-        let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
-        caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
-        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking;
-        caps.supports_explicit_cache_breakpoints = false;
-        caps.reports_cache_write = false;
-        caps.lossless_thinking_switch = false;
-        caps
+        self.config.capabilities()
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
@@ -547,6 +551,7 @@ struct ActiveFunctionCall {
 
 /// OpenAI Responses SSE 流解码器 / Stateful decoder for OpenAI `/v1/responses` SSE streams.
 pub struct ResponsesStreamDecoder {
+    observed_id: Option<String>,
     quota_bucket_id: QuotaBucketId,
     active_calls: BTreeMap<String, ActiveFunctionCall>,
     refusals: BTreeMap<(u64, u64), String>,
@@ -561,6 +566,7 @@ impl ResponsesStreamDecoder {
     pub fn new(quota_bucket_id: QuotaBucketId) -> Self {
         Self {
             quota_bucket_id,
+            observed_id: None,
             active_calls: BTreeMap::new(),
             refusals: BTreeMap::new(),
             saw_any_event: false,
@@ -755,6 +761,9 @@ impl SseEventDecoder for ResponsesStreamDecoder {
 
         let mut out = Vec::new();
         if matches!(event_type, "response.created" | "response.completed" | "response.incomplete") {
+            if let Some(id) = val["response"]["id"].as_str().filter(|id| !id.is_empty()) {
+                self.observed_id = Some(id.to_owned());
+            }
             let tier = val.pointer("/response/service_tier").and_then(Value::as_str);
             if tier.is_some() || (event_type != "response.created" && self.requested_service_tier.is_some()) {
                 out.push(ModelEvent::NativeItemCaptured { item: NativeItem {
@@ -951,6 +960,15 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     out.push(ModelEvent::Usage {
                         usage: self.parse_usage(usage),
                     });
+                }
+                if let Some(id) = self.observed_id.as_deref() {
+                    let usage = &val["response"]["usage"];
+                    let read = usage["input_tokens_details"]["cached_tokens"].as_u64();
+                    let input = usage["input_tokens"].as_u64();
+                    out.push(crate::response_observation::direct(
+                        "responses", id, Some(&self.parse_usage(usage)), input.is_some(),
+                        usage["output_tokens"].is_u64(), read.zip(input).is_some_and(|(a,b)|a<=b), true,
+                    ));
                 }
                 let native_status = val
                     .pointer("/response/status")

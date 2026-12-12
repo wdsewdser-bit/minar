@@ -359,3 +359,30 @@ fn cannot_delete_session_with_active_run() {
 
     store.shutdown().unwrap();
 }
+
+#[test]
+fn hard_delete_removes_only_owned_cache_records_and_backend_anchors() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+    store.create_workspace(WorkspaceId::new("w"), "w", "w", 0).unwrap();
+    store.write_with(|tx, root| {
+        tx.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('s_a','session',1)", [])?;
+        tx.execute("INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+            VALUES ('s_a','w','A','mock','m','{}','{}','{}','idle',0,0)", [])?;
+        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+            VALUES ('e','s_a',1,'run.finished',1,0,'r','{}')", [])?;
+        for sid in ["s_a", "sxa", "s_a:child"] {
+            for key in [format!("backend_anchor:{sid}:r"), format!("cache_activity:{sid}"),
+                format!("cache_keepalive_baseline_v1:{sid}"), format!("provider_resume:claude-bridge:{sid}")] {
+                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,'{}')", [key])?;
+            }
+        }
+        let _ = delete_session_in_tx(tx, root, "s_a", Some(1))?;
+        for sid in ["s_a", "sxa", "s_a:child"] {
+            let n: i64 = tx.query_row("SELECT COUNT(*) FROM meta WHERE key IN ('backend_anchor:'||?1||':r',
+                'cache_activity:'||?1,'cache_keepalive_baseline_v1:'||?1,'provider_resume:claude-bridge:'||?1)", [sid], |r|r.get(0))?;
+            assert_eq!(n, if sid == "s_a" { 0 } else { 4 });
+        }
+        Ok(())
+    }).unwrap();
+}

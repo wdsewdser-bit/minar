@@ -64,7 +64,12 @@ pub(super) const PENDING_INPUTS_SQL: &str = "SELECT e.stream_id,e.payload_json
 
 impl RuntimeService {
     pub(super) fn resume_cache_keepers(&self) -> Result<()> {
+        // A hot adopter can already own live sessions. Their restored
+        // actors, not idle timers, own the provider baseline.
+        let attached: std::collections::HashSet<_> = self.hot_sessions()
+            .into_iter().map(|(sid, _, _)| sid).collect();
         for (sid, parent) in self.registry.durable_keeper_ids()? {
+            if attached.contains(&sid) { continue; }
             if let Some(parent) = parent {
                 self.registry.resume_child_keeper(&sid, parent);
             } else if let Err(error) = self.ensure_session(&sid) {

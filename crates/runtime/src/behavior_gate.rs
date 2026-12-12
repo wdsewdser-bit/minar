@@ -228,6 +228,24 @@ pub enum PreExecDecision {
     BehaviorSoftReject(BehaviorSoftReject),
 }
 
+/// One model decision can fan out into many concurrent tool calls. Capture the
+/// preceding streak at admission so completion order cannot trigger a mid-batch hint.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ResponseProgress {
+    context_window: Option<u64>,
+    sdk_batch: Option<(String, String)>,
+    preceding_steps: u32,
+    counted: bool,
+    advised: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct WindowProgress {
+    epoch: u64,
+    sdk_native: Option<String>,
+    stall_advised: bool,
+}
+
 /// D4 动态软闸门状态机 / D4 Dynamic Soft Gate state machine.
 #[derive(Clone, Debug, Default)]
 pub struct BehaviorGate {
@@ -236,6 +254,8 @@ pub struct BehaviorGate {
     next_grant_id: u64,
     no_write_streak: HashMap<String, u32>,
     seen_since_write: HashMap<String, HashSet<String>>,
+    responses: HashMap<String, ResponseProgress>,
+    windows: HashMap<String, WindowProgress>,
 }
 
 // JSON keys cannot represent (session, rule) tuples or custom-rule variants.
@@ -246,18 +266,25 @@ pub(crate) struct HotGateState {
     next_grant_id: u64,
     no_write_streak: HashMap<String, u32>,
     seen_since_write: HashMap<String, HashSet<String>>,
+    #[serde(default)]
+    responses: HashMap<String, ResponseProgress>,
+    #[serde(default)]
+    windows: HashMap<String, WindowProgress>,
 }
 
 impl BehaviorGate {
     pub(crate) fn hot_state(&self) -> HotGateState {
         HotGateState { states: self.states.clone().into_iter().collect(),
             policies: self.policies.clone().into_iter().collect(), next_grant_id: self.next_grant_id,
-            no_write_streak: self.no_write_streak.clone(), seen_since_write: self.seen_since_write.clone() }
+            no_write_streak: self.no_write_streak.clone(), seen_since_write: self.seen_since_write.clone(),
+            responses: self.responses.clone(), windows: self.windows.clone() }
     }
     pub(crate) fn restore_hot(&mut self, s: HotGateState) {
         self.states = s.states.into_iter().collect(); self.policies = s.policies.into_iter().collect();
         self.next_grant_id = s.next_grant_id; self.no_write_streak = s.no_write_streak;
         self.seen_since_write = s.seen_since_write;
+        self.responses = s.responses;
+        self.windows = s.windows;
     }
 }
 impl BehaviorGate {
@@ -505,9 +532,99 @@ impl BehaviorGate {
         }
     }
 
-    /// 记录一次未产生有效文件修改的顶层工具执行，返回当前连续无写入步数。
+    pub fn begin_model_response(&mut self, session: &str, context_window: Option<u64>, epoch: u64) {
+        if context_window.is_some_and(|w| w > 0) {
+            let window = self.windows.entry(session.to_owned()).or_default();
+            if window.epoch != epoch {
+                *window = WindowProgress { epoch, ..Default::default() };
+            }
+        } else {
+            self.windows.remove(session);
+        }
+        self.open_response(session, context_window);
+    }
+
+    fn open_response(&mut self, session: &str, context_window: Option<u64>) {
+        self.responses.insert(session.to_owned(), ResponseProgress {
+            context_window: context_window.filter(|w| *w > 0),
+            preceding_steps: self.no_write_streak(session),
+            ..Default::default()
+        });
+    }
+
+    /// A single SDK step may contain multiple model messages. Use the identity
+    /// observed by the bridge, not tool call IDs or changes in token counts.
+    pub fn observe_sdk_batch(&mut self, session: &str, batch: &(String, String)) {
+        let Some(progress) = self.responses.get(session) else { return };
+        if progress.sdk_batch.as_ref() == Some(batch) { return; }
+        let window = progress.context_window;
+        let state = self.windows.entry(session.to_owned()).or_default();
+        if state.sdk_native.as_ref() != Some(&batch.0) {
+            state.sdk_native = Some(batch.0.clone());
+            state.stall_advised = false;
+        }
+        self.open_response(session, window);
+        self.responses.get_mut(session).unwrap().sdk_batch = Some(batch.clone());
+    }
+
+    pub fn finish_model_turn(&mut self, session: &str) {
+        self.responses.remove(session);
+    }
+
+    /// Known windows scale with their actual capacity. Keep the legacy absolute
+    /// thresholds only for adapters that cannot report a window.
+    pub fn stalled(&self, session: &str, context: u64, rule: &RuleId) -> bool {
+        let (steps, percent, fallback) = match rule {
+            RuleId::HighContextStall => (6, 70u128, 90_000),
+            RuleId::SubagentDelegation => (8, 50, 60_000),
+            _ => return false,
+        };
+        let response = self.responses.get(session);
+        let previous = response.map_or_else(|| self.no_write_streak(session), |r| r.preceding_steps);
+        previous >= steps && response.and_then(|r| r.context_window).map_or(
+            context >= fallback, |limit| u128::from(context) * 100 >= u128::from(limit) * percent,
+        )
+    }
+
+    /// Permit at most one macro reminder per decision, not one per parallel
+    /// tool. A consumed grant already delivered its grace hint.
+    pub fn claim_advisory(&mut self, session: &str, rule: &RuleId, now_ms: u64) -> bool {
+        if self.state(session, rule).is_some_and(|state| {
+            state.phase == GatePhase::Grace && state.grace_until_ms.is_some_and(|until| now_ms < until)
+        }) { return false; }
+        let Some(response) = self.responses.get_mut(session) else { return true };
+        if response.advised { return false; }
+        if *rule == RuleId::HighContextStall && self.windows.get_mut(session)
+            .is_some_and(|w| std::mem::replace(&mut w.stall_advised, true))
+        {
+            return false;
+        }
+        response.advised = true;
+        true
+    }
+
+    /// A newly observed file revision/range or search result is progress.
+    /// Use a separate key namespace so observation cannot grant tool retries.
+    pub fn record_read_progress(&mut self, session: &str, fingerprint: &str) {
+        let Some(response) = self.responses.get_mut(session) else { return };
+        if self.seen_since_write.entry(session.to_owned()).or_default()
+            .insert(format!("observed:{fingerprint}"))
+        {
+            response.preceding_steps = 0;
+            let streak = self.no_write_streak.entry(session.to_owned()).or_default();
+            *streak = (*streak).min(u32::from(response.counted));
+            self.record_positive_adoption(session, &RuleId::HighContextStall);
+            self.record_positive_adoption(session, &RuleId::SubagentDelegation);
+        }
+    }
+
+    /// One increment per response; legacy callers without a boundary continue
+    /// to count single calls. Never undo a sibling write in the same response.
     pub fn record_no_write_step(&mut self, session_id: &str) -> u32 {
         let entry = self.no_write_streak.entry(session_id.to_owned()).or_insert(0);
+        if self.responses.get_mut(session_id).is_some_and(|r| std::mem::replace(&mut r.counted, true)) {
+            return *entry;
+        }
         *entry = entry.saturating_add(1);
         *entry
     }
@@ -519,6 +636,10 @@ impl BehaviorGate {
 
     /// 记录一次有效文件修改：清零无写入计数与重复操作集合，并重置滞留/重复规则 streak。
     pub fn record_effective_write(&mut self, session_id: &str) {
+        if let Some(response) = self.responses.get_mut(session_id) {
+            response.counted = true;
+            response.preceding_steps = 0;
+        }
         self.no_write_streak.insert(session_id.to_owned(), 0);
         self.seen_since_write.remove(session_id);
         self.record_positive_adoption(session_id, &RuleId::HighContextStall);

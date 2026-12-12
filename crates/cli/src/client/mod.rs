@@ -95,7 +95,7 @@ Local serve starts automatically when absent; --no-autostart disables this.
 Home: HARNESS_HOME or ~/.harness; default port: HARNESS_PORT or 8787
 Approval: /approve once | always | reject (or /approve 1 | 2 | 3). EOF rejects.
 Ctrl+C: stop current turn; again exits. /help and /settings in chat; /exit leaves chat.
-Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 130 interrupted.";
+Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 4 quota paused (resume scheduled), 130 interrupted.";
 #[derive(Debug)]
 struct Options {
     command: String,
@@ -767,8 +767,13 @@ async fn turn(
                             output.last_reply = read_full_message(rpc, sid, data, Some(&endpoint)).await?;
                         }
                         "run.finished" => {
-                            output.terminal = Some(if output.stopped || data["status"] == "cancelled" {130} else if output.denied {3} else if data["status"] == "succeeded" {0} else {1});
-                            if data["status"] != "succeeded" { eprintln!("Run {}: {}", one_line(&string(data,"status")), one_line(&string(data,"reason"))); }
+                            let code = run_exit_code(data, output.stopped, output.denied);
+                            output.terminal = Some(code);
+                            if code == 4 {
+                                eprintln!("Run paused for quota recovery; a resume is scheduled. Do not resubmit the task.");
+                            } else if data["status"] != "succeeded" {
+                                eprintln!("Run {}: {}", one_line(&string(data,"status")), one_line(&string(data,"reason")));
+                            }
                             break;
                         }
                         "error" if data["terminal"] == true => return Err(Error::client("Terminal server error")),
@@ -797,6 +802,28 @@ async fn turn(
     }
     Ok(output.terminal.unwrap_or(1))
 }
+fn run_exit_code(data: &Value, stopped: bool, denied: bool) -> i32 {
+    if stopped { return 130; }
+    if !denied && matches!(data["status"].as_str(), Some("succeeded" | "cancelled"))
+        && data["reason"] == harness_runtime::actor::RUN_FINISHED_REASON_QUOTA_PAUSED { return 4; }
+    if data["status"] == "cancelled" { return 130; }
+    if denied { return 3; }
+    if data["status"] == "succeeded" { 0 } else { 1 }
+}
+
+#[test]
+fn run_exit_code_differentiates_scheduled_wrap_from_a_completed_task() {
+    let wrap = json!({"status":"succeeded", "reason":"quota_paused"});
+    assert_eq!(run_exit_code(&wrap, false, false), 4);
+    assert_eq!(run_exit_code(&wrap, false, true), 3);
+    assert_eq!(run_exit_code(&wrap, true, false), 130);
+    assert_eq!(run_exit_code(&json!({"status":"cancelled","reason":"quota_paused"}), false, false), 4);
+    assert_eq!(run_exit_code(&json!({"status":"cancelled","reason":"user_steered"}), false, false), 130);
+    assert_eq!(run_exit_code(&json!({"status":"failed","reason":"quota_paused"}), false, false), 1);
+    assert_eq!(run_exit_code(&json!({"status":"succeeded","reason":"succeeded"}), false, false), 0);
+    assert_eq!(run_exit_code(&json!({"status":"succeeded","reason":"batch_boundary"}), false, false), 0);
+}
+
 // Some(None) reserves malformed /approve commands; they must never become prompts.
 fn approval_command(line: &str) -> Option<Option<&'static str>> {
     let mut words = line.split_whitespace();

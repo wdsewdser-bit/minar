@@ -5,7 +5,13 @@ use crate::windows_process::kill_background_group;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+#[path = "linux_daemon.rs"]
+mod linux_daemon;
+
+use linux_daemon::DaemonReceipt;
 
 const REGISTRY: &str = "jobs-linux.json";
 
@@ -63,6 +69,8 @@ struct Record {
     boot_id: String,
     session: String,
     expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daemon: Option<DaemonReceipt>,
 }
 
 impl Record {
@@ -118,7 +126,10 @@ impl Registry {
 
     fn save(&self) -> io::Result<()> {
         let temp = self.dir.join("jobs-linux.tmp");
-        let mut file = File::create(&temp)?;
+        let mut file = OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&temp)?;
+        // A stale pre-upgrade temporary file might have been created with a broader umask.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         serde_json::to_writer(&mut file, &self.records)?;
         file.flush()?;
         file.sync_all()?;
@@ -128,9 +139,11 @@ impl Registry {
     fn prune(&mut self, now: i64, include_dead: bool) -> io::Result<()> {
         let mut first_error = None;
         let before = self.records.len();
+        let mut remove_logs = Vec::new();
         self.records.retain(|record| {
             let expired = record.expires <= now;
-            if !expired && !include_dead {
+            // Stopped daemons still provide logs and status until expiry or same-id replacement.
+            if !expired && (!include_dead || record.daemon.is_some()) {
                 return true;
             }
             let result = match record.is_live(&self.boot_id) {
@@ -138,6 +151,9 @@ impl Registry {
                 Ok(true) if expired => kill_background_group(record.group.pid).map(|()| false),
                 other => other,
             };
+            if let (Ok(false), Some(receipt)) = (&result, &record.daemon) {
+                remove_logs.push(receipt.log_path(&self.dir));
+            }
             result.unwrap_or_else(|error| {
                 first_error.get_or_insert(error);
                 true
@@ -145,6 +161,7 @@ impl Registry {
         });
         if self.records.len() != before {
             self.save()?;
+            for path in remove_logs { let _ = fs::remove_file(path); }
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -180,6 +197,7 @@ impl BackgroundOwner {
             boot_id: registry.boot_id.clone(),
             session: self.session.clone(),
             expires: now.saturating_add(TTL_MS),
+            daemon: None,
         };
         if record.is_live(&registry.boot_id)? {
             registry.records.push(record);
@@ -199,7 +217,7 @@ impl BackgroundOwner {
             BackgroundOnSessionEnd::StopAfterTtl => CLOSE_TTL_MS,
             BackgroundOnSessionEnd::Keep => unreachable!(),
         });
-        for record in registry.records.iter_mut().filter(|r| r.session == self.session) {
+        for record in registry.records.iter_mut().filter(|r| r.session == self.session && r.daemon.is_none()) {
             record.expires = record.expires.min(expires);
         }
         registry.save()?;

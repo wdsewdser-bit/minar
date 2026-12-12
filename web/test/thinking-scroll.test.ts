@@ -76,12 +76,17 @@ test("streamed thinking retains its open fold and scroll through replay and comp
   try {
     await server.listen();
     const url = server.resolvedUrls!.local[0] + "thinking-scroll";
-    child = spawn(exe, ["--headless=new", "--disable-extensions", "--disable-sync", "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"], { stdio: "ignore" });
+    child = spawn(exe, ["--headless=new", "--disable-extensions", "--disable-sync", "--disable-background-networking", "--disable-component-update", "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", "--user-data-dir=" + profile, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-1024); });
     let spawnError: Error | undefined;
     child.on("error", (error) => { spawnError = error; });
     exited = new Promise((resolve) => child!.once("close", resolve));
     const port = await until(async () => {
       if (spawnError) throw spawnError;
+      if (child!.exitCode != null || child!.signalCode != null) {
+        throw new Error("Browser exited before startup (" + (child!.signalCode ?? child!.exitCode) + "): " + stderr);
+      }
       return (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split(/\r?\n/)[0];
     }, "browser debugging port");
     const targets = await fetch("http://127.0.0.1:" + port + "/json/list", { signal: AbortSignal.timeout(5000) }).then(r => r.json());

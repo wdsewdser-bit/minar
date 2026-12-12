@@ -56,6 +56,9 @@ pub(super) struct ReadSummary {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct HSummary {
+    // Host-private progress data, never included in model output or tool.state.
+    #[serde(skip)]
+    pub read_fingerprints: Vec<String>,
     pub total_calls: usize,
     pub by_tool: BTreeMap<String, usize>,
     pub error_count: usize,
@@ -129,7 +132,35 @@ mod ranges {
     }
 }
 
+/// Fingerprint returned evidence, not the JS wrapper/rationale. Avoid re-encoding
+/// full file bodies: the content hash already covers them.
+pub(super) fn read_fingerprint(tool: &str, value: &Value) -> Option<String> {
+    let mut digest = blake3::Hasher::new();
+    digest.update(tool.as_bytes());
+    match tool {
+        "read" => {
+            let (path, rev) = extract_read_hot_file(value)?;
+            if rev.is_empty() { return None; }
+            serde_json::to_writer(&mut digest, &(path, rev, &value["start_line"], &value["end_line"])).ok()?;
+        }
+        "grep" | "glob" => {
+            let hits = value[if tool == "grep" { "matches" } else { "files" }].as_array()?;
+            if hits.is_empty() { return None; }
+            serde_json::to_writer(&mut digest, hits).ok()?;
+        }
+        _ => return None,
+    }
+    Some(digest.finalize().to_hex().to_string())
+}
+
+pub(super) fn command_fingerprint(args: &Value) -> String {
+    let mut digest = blake3::Hasher::new();
+    let _ = serde_json::to_writer(&mut digest, &("bash", &args["cmd"], &args["cwd"], &args["shell"]));
+    digest.finalize().to_hex().to_string()
+}
+
 struct CallMeta {
+    command_fingerprint: Option<String>,
     fallback_path: String,
     read_outline_only: bool,
     read_has_range: bool,
@@ -148,6 +179,7 @@ impl HSummaryTracker {
 
     fn extract_meta(canonical: &str, args: &Value) -> CallMeta {
         CallMeta {
+            command_fingerprint: (canonical == "bash").then(|| command_fingerprint(args)),
             fallback_path: args
                 .get("path")
                 .and_then(Value::as_str)
@@ -197,6 +229,13 @@ impl HSummaryTracker {
         meta: &CallMeta,
         res: std::result::Result<&Value, &ToolsError>,
     ) {
+        if let Ok(value) = res {
+            if let Some(key) = read_fingerprint(canonical, value).or_else(||
+                meta.command_fingerprint.clone().filter(|_| value["status"] == "succeeded")
+            ) {
+                self.summary.read_fingerprints.push(key);
+            }
+        }
         self.summary.total_calls += 1;
         *self.summary.by_tool.entry(canonical.to_owned()).or_insert(0) += 1;
 
@@ -349,6 +388,23 @@ impl SessionRunCodeHost {
         if let Some(obj) = args.as_object_mut() {
             obj.remove("_object_overload");
         }
+        if tool == "h.read_many" {
+            let batch = self.call_tool_inner(tool, args.clone(), cancel, bash);
+            if let Ok(Value::Array(items)) = batch {
+                // Keep observations, hot files, dedup and progress on the serial host, in order.
+                // No read is credited when the whole callback failed or was cancelled.
+                let mut results = Vec::with_capacity(items.len());
+                for (i, value) in items.into_iter().enumerate() {
+                    let input = &args["reads"][i];
+                    let value = self.observe_callback("h.read", input, Ok(value))?;
+                    self.h_summary.record_call("read", &HSummaryTracker::extract_meta("read", input), Ok(&value));
+                    results.push(value);
+                }
+                return Ok(Value::Array(results));
+            }
+            self.h_summary.record_call(canonical, &meta, batch.as_ref());
+            return batch;
+        }
         let res = self.call_tool_inner(tool, args, cancel, bash);
         self.h_summary.record_call(canonical, &meta, res.as_ref());
         res
@@ -371,13 +427,25 @@ impl SessionRunCodeHost {
             ));
         }
 
-        let name = tool.strip_prefix("h.").unwrap_or(tool);
+        // read_many is private to run_code and can only issue ordinary checked reads.
+        let name = if tool == "h.read_many" { "read" } else { tool.strip_prefix("h.").unwrap_or(tool) };
         if let Some(allow_session_logs) = self.readonly_tool_access {
             if !harness_types::features::readonly_tool_allowed(name, allow_session_logs) {
                 return Err(ToolsError::PermissionDenied(format!(
                     "PERMISSION_DENIED: '{tool}' is not available in a readonly session"
                 )));
             }
+        }
+        if tool == "h.read_many" {
+            if !is_supported_gateway_tool("h.read") || is_mutating_tool("h.read") {
+                return Err(ToolsError::PermissionDenied("read_many requires read-only file access".into()));
+            }
+            let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
+            let values = harness_tools::read_many(&root, &args, cancel.as_ref())?;
+            if self.async_cancel.is_cancelled() {
+                return Err(ToolsError::Cancelled("CANCELLED: read_many".into()));
+            }
+            return Ok(values);
         }
         if name == "session_logs" {
             if self.readonly_tool_access != Some(true) {
@@ -554,15 +622,19 @@ impl SessionRunCodeHost {
                     Ok((serde_json::to_value(output)?, Vec::new()))
                 });
                 (feat, root, result)
+            } else if matches!(tool, "verify_targets" | "h.verify_targets") {
+                let (feat, root) = {
+                    let gw = self.gateway.lock().expect("gateway");
+                    (gw.features().clone(), gw.workspace_root().to_owned())
+                };
+                let result = team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, || {
+                    let res = ToolGateway::verify_targets_shared(&self.gateway, &args, cancel)?;
+                    Ok((serde_json::to_value(res)?, Vec::new()))
+                });
+                (feat, root, result)
             } else {
                 let mut gw = self.gateway.lock().expect("gateway");
-                let result = if matches!(tool, "verify_targets" | "h.verify_targets") {
-                    let root = gw.workspace_root().to_owned();
-                    team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args,
-                        || gw.call_tool_with_images(tool, args, cancel))
-                } else {
-                    gw.call_tool_with_images(tool, args, cancel)
-                };
+                let result = gw.call_tool_with_images(tool, args, cancel);
                 // Record the successful inner edit before allowing the next h.* call.
                 // run_code's JS value and end-of-batch report lose this ordering.
                 if let (Some(job), Ok((value, _))) = (&self.h_summary.receipt_job, &result) {
@@ -779,6 +851,7 @@ pub(super) fn format_run_code_failure_json(
             }
         }
     }
+    dedup_preflight_diagnostics(&mut out_obj);
     serde_json::to_string(&Value::Object(out_obj)).unwrap_or_else(|_| {
         json!({
             "ok": false,
@@ -786,6 +859,18 @@ pub(super) fn format_run_code_failure_json(
         })
         .to_string()
     })
+}
+
+/// Preserve the top-level diagnostics consumed by clients. Keep distinct
+/// preflight diagnostics and every other field (including squash status).
+pub(super) fn dedup_preflight_diagnostics(obj: &mut serde_json::Map<String, Value>) {
+    if obj.get("diagnostics").is_some_and(|d| {
+        d.is_array() && obj.get("preflight").and_then(|p| p.get("diagnostics")) == Some(d)
+    }) {
+        if let Some(pf) = obj.get_mut("preflight").and_then(Value::as_object_mut) {
+            pf.remove("diagnostics");
+        }
+    }
 }
 
 const DEFAULT_OUTPUT_CHARS: usize = 8_000;
@@ -998,6 +1083,38 @@ mod tests {
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_many_records_ordered_reads_in_a_readonly_session() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        std::fs::write(root.join("a"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("b"), "other\n").unwrap();
+        let mut runner = SessionToolRunner::new(
+            sid.clone(), "isolated".into(), root.clone(), f.service.store.clone(),
+            Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
+            Arc::new(Mutex::new("deny_unapproved".into())),
+            f.service.dispatcher.clone(), f.service.permissions.clone(),
+        );
+        runner.readonly_tool_access = Some(false);
+        let code = r#"
+            const rows = await h.read_many(['b',{path:'a',start:2,end:2}]);
+            return rows.map(r=>r.content);
+        "#;
+        let res = runner.execute(CallId::new("rc-many"), "run_code".into(), json!({
+            "code": code, "rationale": "Read two independent excerpts without changing files."
+        }), CancellationToken::new()).await;
+        assert!(!res.is_error, "{}", res.output);
+        let result: Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(result["value"], json!(["other\n", "two\n"]));
+        let events = f.events(&sid, "tool.state");
+        let event = events.iter().find(|e| e["call_id"]=="rc-many" && e["state"]=="completed").unwrap();
+        assert_eq!(event["h_summary"]["by_tool"]["read"], 2);
+        assert_eq!(event["h_summary"]["read"]["ranged_calls"], 1);
+        assert_eq!(res.applied_file_changes, 0);
+        assert_eq!(res.hot_files.len(), 2);
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
     async fn h_summary_e2e_ipc_attaches_to_tool_state_without_changing_model_output() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1144,6 +1261,16 @@ mod tests {
 #[cfg(test)]
 mod model_view_changes_tests {
     use super::*;
+    #[test]
+    fn removes_only_exact_duplicate_preflight_diagnostics() {
+        let mut output = json!({"diagnostics":["a"], "preflight":{"diagnostics":["a"],"allow_squash":false}});
+        dedup_preflight_diagnostics(output.as_object_mut().unwrap());
+        assert_eq!(output, json!({"diagnostics":["a"], "preflight":{"allow_squash":false}}));
+        output["preflight"]["diagnostics"] = json!(["b"]);
+        dedup_preflight_diagnostics(output.as_object_mut().unwrap());
+        assert_eq!(output["preflight"]["diagnostics"], json!(["b"]));
+    }
+
     #[test]
     fn object_hint_appends_only_to_model_logs_when_enabled() {
         let raw = vec!["[object Object]\n[object Object]\n[object Object]".to_owned()];

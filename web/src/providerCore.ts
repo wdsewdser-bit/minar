@@ -190,6 +190,9 @@ export function explainError(raw: string): string {
     }
     return `交互式 Claude CLI：${pty[2].trim() || pty[1]}`;
   }
+  if (/^(?:error|unknown error|failed|backend request failed|internal_error)$/i.test(raw.trim()))
+    return "服务端未提供具体原因，请检查供应商状态并先核对工具执行记录。";
+  if (/capability unsupported: provider:/i.test(raw)) return "此模型通道当前不可用，请重新检测供应商或选择其他模型";
   if (/NOTHING_TO_REVERT/.test(raw)) return "没有可回退的内容";
   if (/NOTHING_TO_UNDO/.test(raw)) return "没有可撤销的回退（发出新消息后不能再撤销）";
   if (/reasoning_extraction|safeguards flagged/i.test(raw)) return "所选模型拒绝了后续请求（安全策略），不是发送或网络超时；可在新会话重述请求";

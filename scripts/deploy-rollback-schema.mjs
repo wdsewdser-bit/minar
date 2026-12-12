@@ -17,7 +17,9 @@ try {
   const oldRows = ledger(before), currentRows = ledger(live);
   if (JSON.stringify(oldRows) !== JSON.stringify(currentRows)) {
     const version = rows => rows === null ? 'no database' : 'version ' + (rows.at(-1)?.version ?? 0);
-    throw new Error(`migration ledger changed (pre-stop: ${version(oldRows)}, current: ${version(currentRows)})`);
+    console.log(`migration ledger changed (pre-stop: ${version(oldRows)}, current: ${version(currentRows)})`);
+    // Only two successfully read ledgers can supersede a verified recovery point.
+    process.exitCode = oldRows !== null && currentRows !== null ? 2 : 1;
   }
 } catch (error) {
   // stdout becomes the recorded deployment-history reason on a non-zero exit.

@@ -298,6 +298,11 @@ impl ToolRunner for SessionToolRunner {
         self.behavior_gate_subagent_exposed
             .store(subagent_exposed, std::sync::atomic::Ordering::Relaxed);
     }
+    fn on_behavior_gate_sdk_batch(&self, batch: &(String, String)) {
+        if let Some(gate) = self.behavior_gate.lock().expect("behavior_gate").as_ref() {
+            gate.lock().expect("behavior_gate lock").observe_sdk_batch(&self.session_id, batch);
+        }
+    }
     fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         Some(Arc::clone(&self.behavior_gate_context_tokens))
     }
@@ -1226,6 +1231,18 @@ impl SessionToolRunner {
                     gateway.lock().expect("gateway").finish_bash(&mut result);
                     return Ok((serde_json::to_value(result)?, (0usize, 0usize), None, Vec::new(), Vec::new()));
                 }
+                if matches!(exec_name.as_str(), "verify_targets" | "h.verify_targets") {
+                    let root = {
+                        let mut gw = gateway.lock().expect("gateway");
+                        gw.set_features(worker_features);
+                        gw.workspace_root().to_owned()
+                    };
+                    let (value, ()) = team_receipts::exact_verify(receipt_job.as_ref(), &root, &exec_input, || {
+                        let res = ToolGateway::verify_targets_shared(&gateway, &exec_input, Some(worker_cancel))?;
+                        Ok((serde_json::to_value(res)?, ()))
+                    })?;
+                    return Ok((value, (0, 0), None, Vec::new(), Vec::new()));
+                }
                 let is_write = is_file_write_tool(&exec_name);
                 // A direct file mutation must own the same batch boundary as run_code.
                 let _batch_guard = is_write.then(|| run_code_runner.lock().expect("run_code_runner"));
@@ -1266,14 +1283,7 @@ impl SessionToolRunner {
                         }
                     }
                 } else {
-                    let (val, images) = if matches!(exec_name.as_str(), "verify_targets" | "h.verify_targets") {
-                        let root = gw.workspace_root().to_owned();
-                        let args = exec_input.clone();
-                        team_receipts::exact_verify(receipt_job.as_ref(), &root, &args,
-                            || gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel)))?
-                    } else {
-                        gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?
-                    };
+                    let (val, images) = gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
                     let mut hot_files = Vec::new();
                     if matches!(exec_name.as_str(), "read" | "h.read") {
                         if let Some((path, rev_short)) = super::run_code_host::extract_read_hot_file(&val) {
@@ -1364,7 +1374,11 @@ impl SessionToolRunner {
                     // The raw value/string above feeds display and audit. New model text is
                     // stored in the tool message as sent, so replay never reprojects history.
                     if let Some(job) = &running_job { *job.full_output.lock().unwrap() = Some(out_str.clone()); }
-                    let projected_val = harness_tools::project_tool_result_with_context(&name, &val, &features, Some(&self_subagent.workspace_root));
+                    let projected_val = harness_tools::classic_read_preview(&name, &input, &val)
+                        .map(std::borrow::Cow::Owned)
+                        .unwrap_or_else(|| harness_tools::project_tool_result_with_context(
+                            &name, &val, &features, Some(&self_subagent.workspace_root),
+                        ));
                     let output = match projected_val {
                         std::borrow::Cow::Borrowed(_) => out_str,
                         std::borrow::Cow::Owned(projected) => {
@@ -1832,11 +1846,15 @@ impl SessionToolRunner {
                             outcome.dropped_error_calls,
                         );
                         let need_model_view = !report.changes.is_empty()
+                            || !report.diagnostics.is_empty()
                             || matches!(model_logs, std::borrow::Cow::Owned(_));
                         let out_str = if !need_model_view {
                             out_str
                         } else {
                             let mut model_val = out_val.clone();
+                            if let Some(obj) = model_val.as_object_mut() {
+                                super::run_code_host::dedup_preflight_diagnostics(obj);
+                            }
                             if !report.changes.is_empty() {
                                 model_val["applied_changes"] =
                                     super::run_code_host::model_view_applied_changes(&report.changes, features.compact_edit_ack);
@@ -2229,7 +2247,9 @@ impl SessionToolRunner {
 
         // 1) NoStateChangeRepeat
         if let Some(ref key) = repeat_key {
-            if gate.check_repeat_since_write(&self.session_id, key) {
+            if gate.check_repeat_since_write(&self.session_id, key)
+                && gate.claim_advisory(&self.session_id, &harness_runtime::RuleId::NoStateChangeRepeat, now_ms)
+            {
                 match gate.evaluate_pre_exec(
                     features,
                     &self.session_id,
@@ -2254,8 +2274,10 @@ impl SessionToolRunner {
         }
 
         // 2) HighContextStall
-        let streak = gate.no_write_streak(&self.session_id);
-        if context_tokens >= 90_000 && streak >= 6 {
+        if !ctx.user_readonly_intent && hint.is_none()
+            && gate.stalled(&self.session_id, context_tokens, &harness_runtime::RuleId::HighContextStall)
+            && gate.claim_advisory(&self.session_id, &harness_runtime::RuleId::HighContextStall, now_ms)
+        {
             // 不硬塞 h.edit：分析型任务会被诱导去改本不该改的文件
             let suggested = subagent_exposed.then(|| "subagent".to_owned());
             match gate.evaluate_pre_exec(
@@ -2285,8 +2307,9 @@ impl SessionToolRunner {
             && !forbids_delegation
             && !is_mutating_tool(name)
             && name != "subagent"
-            && context_tokens >= 60_000
-            && streak >= 8
+            && hint.is_none()
+            && gate.stalled(&self.session_id, context_tokens, &harness_runtime::RuleId::SubagentDelegation)
+            && gate.claim_advisory(&self.session_id, &harness_runtime::RuleId::SubagentDelegation, now_ms)
         {
             match gate.evaluate_pre_exec(
                 features,
@@ -2404,6 +2427,11 @@ impl SessionToolRunner {
         if applied_changes > 0 {
             gate.record_effective_write(&self.session_id);
         } else {
+            if let Some(summary) = h_summary {
+                for fingerprint in &summary.read_fingerprints {
+                    gate.record_read_progress(&self.session_id, fingerprint);
+                }
+            }
             gate.record_no_write_step(&self.session_id);
         }
         let micro_hint = if let Some(summary) = h_summary {
@@ -2468,6 +2496,16 @@ impl SessionToolRunner {
             if applied_changes > 0 {
                 gate.record_effective_write(&self.session_id);
             } else {
+                if let Some((name, args, result)) = read_check {
+                    let action = canonical_permission_action(name);
+                    let observed = super::run_code_host::read_fingerprint(action, result).or_else(||
+                        (action == "bash" && result["status"] == "succeeded")
+                            .then(|| super::run_code_host::command_fingerprint(args))
+                    );
+                    if let Some(key) = observed {
+                        gate.record_read_progress(&self.session_id, &key);
+                    }
+                }
                 gate.record_no_write_step(&self.session_id);
             }
             if pending_hint.is_none() {

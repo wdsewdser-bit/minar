@@ -4,6 +4,8 @@ use super::*;
 use harness_store::metering::EffectiveUsageRoute;
 use std::collections::BTreeMap;
 
+mod diagnostics;
+
 const DISPLAY_LIMIT: usize = 100;
 
 // Tally these columns independently: neither an unknown write nor an unknown
@@ -58,7 +60,7 @@ impl Receipt {
         reported: bool,
         partial: bool,
         tokens_by_field: [Option<u64>; TOKEN_FIELDS.len()],
-        detail: Option<(i64, String)>,
+        detail: Option<(i64, &Value)>,
     ) {
         self.coverage.total += 1;
         let status = if !reported {
@@ -82,8 +84,7 @@ impl Receipt {
                 tokens.insert(key, count);
             }
         }
-        if let Some((at, raw)) = detail {
-            let data = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+        if let Some((at, data)) = detail {
             // Project only these fields. Do not return native_json, account refs,
             // policy blobs, prompt text, headers or even unknown provenance fields.
             let requested = &data["requested_route"];
@@ -137,10 +138,11 @@ impl RuntimeService {
             .filter(|s| !s.is_empty() && s.len() <= 512)
             .ok_or_else(Error::invalid)?;
         self.store.read_with(|c| {
-            // Single statement for a consistent state and usage read while the
-            // writer can commit another partial/final snapshot. Exclude mirrored
+            // Pin state, usage and markers to one snapshot while the writer
+            // commits new partial/final counters. Exclude mirrored
             // child/prefetch/keeper accounting instead of guessing lineage.
-            let mut q = c.prepare(
+            let tx = c.unchecked_transaction()?;
+            let mut q = tx.prepare(
                 "SELECT r.state,r.started_at_ms,r.ended_at_ms,u.request_key,u.source,
                         COALESCE(json_extract(u.native_json,'$.partial')=1,0),u.finalized_at_ms,u.native_json,
                         u.input_uncached,u.cache_read,u.cache_write_total,u.cache_write_5m,u.cache_write_1h,
@@ -154,13 +156,16 @@ impl RuntimeService {
             let first = rows.next()?.ok_or_else(|| harness_store::StoreError::NotFound { entity: "run", id: run.into() })?;
             let (state, started_at_ms, ended_at_ms): (String, i64, Option<i64>) = (first.get(0)?,first.get(1)?,first.get(2)?);
             let mut receipt = Receipt::new();
+            let mut health = diagnostics::Diagnostics::default();
             let mut next = Some(first);
             while let Some(row) = next {
                 if let Some(key) = row.get::<_, Option<String>>(3)? {
                     let reported = row.get::<_, String>(4)? == "reported";
                     let partial = row.get::<_, bool>(5)?;
+                    let raw: String = row.get(7)?;
+                    let data = serde_json::from_str::<Value>(&raw).unwrap_or_default();
                     let detail = if receipt.attempts.len() < DISPLAY_LIMIT {
-                        Some((row.get(6)?, row.get(7)?))
+                        Some((row.get(6)?, &data))
                     } else { None };
                     let mut counts = [None; TOKEN_FIELDS.len()];
                     if reported {
@@ -168,6 +173,7 @@ impl RuntimeService {
                             *count = row.get::<_, Option<i64>>(8 + i)?.and_then(|v| u64::try_from(v).ok());
                         }
                     }
+                    health.add(run,&data,reported && !partial,&counts);
                     receipt.add_attempt(key, reported, partial, counts, detail);
                 }
                 next = rows.next()?;
@@ -177,6 +183,7 @@ impl RuntimeService {
                 "started_at_ms":started_at_ms, "ended_at_ms":ended_at_ms,
                 "scope":"main_requests_only", "excluded_purposes":["subagent","prefetch","cache_keepalive"],
                 "coverage":receipt.coverage, "totals":receipt.totals,
+                "diagnostics":health.finish(&tx,sid,run)?,
                 "attempts_truncated":receipt.coverage.total > DISPLAY_LIMIT as u64,
                 "attempts":receipt.attempts,
                 // Provider route and credits are independent of actual cash.
@@ -212,6 +219,44 @@ mod tests {
             tools_schema: json!([]),
             max_output_tokens: 10,
         }
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn receipt_deduplicates_sdk_frames_preserves_fence_and_never_echoes_native_ids() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let store = Some(Arc::new(f.service.store.clone()));
+        let req = request(&sid, "one-sdk-step");
+        let mut meter = RequestMeter::new(store.clone(), &req, 0);
+        meter.observe_effective_route(&json!({"provider_id":"claude-bridge","model_id":"claude-sonnet-5-5",
+            "kind":"claude-bridge","route":"sdk","billing_profile":"claude_subscription"}));
+        let marker = json!({"id_hash":"a".repeat(64),"phase":"assistant","tools":[
+            {"id_hash":"c".repeat(64),"name":"read_file","input":"never-export"}],
+            "counters":{"input":100,"output":2,"read":10,"write":0}});
+        meter.observe_response(&marker, std::iter::empty());
+        meter.pause_at_fence().unwrap();
+        drop(meter);
+        let mut resumed = RequestMeter::attach_existing(store, req, None, false, None);
+        resumed.observe_response(&marker, std::iter::empty());
+        resumed.observe_response(&json!({"id_hash":"b".repeat(64),"phase":"assistant","tools":[],
+            "counters":{"input":200,"output":5,"read":20,"write":0}}), std::iter::empty());
+        resumed.usage = Some(TokenUsage{input_tokens:300,output_tokens:7,cache_read_tokens:30,cache_write_known:true,..Default::default()});
+        resumed.checkpoint();
+        drop(resumed);
+        let receipt = f.service.usage_receipt(json!({"session_id":sid,"run_id":"receipt-fixture"})).unwrap();
+        assert_eq!(receipt["coverage"]["total"],1);
+        let d = &receipt["diagnostics"];
+        assert_eq!(d["rows_with_ids"],1);
+        assert_eq!(d["balanced_rows"],1);
+        assert_eq!(d["samples"].as_array().unwrap().len(),2);
+        assert_eq!(d["samples"][0]["class"],"read");
+        assert_eq!(d["samples"][0]["batch"],1);
+        assert!(d["samples"][0]["duration_ms"].is_null());
+        assert!(d["samples"][0]["estimated_usd"].is_number());
+        assert_eq!(d["samples"][1]["class"],"no_tool");
+        assert!(receipt["charges"]["billed_usd"].is_null());
+        assert!(!receipt.to_string().contains("never-export"));
+        assert!(!receipt.to_string().contains(&"a".repeat(64)));
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

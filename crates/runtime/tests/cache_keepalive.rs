@@ -107,6 +107,7 @@ struct Mock {
     limit: u32,
     persisted: Arc<Mutex<Option<(PreparedRequest, String)>>>,
     status: Mutex<serde_json::Value>,
+    status_updates: AtomicUsize,
     probe_errors: Arc<Mutex<VecDeque<ProviderError>>>,
 }
 impl Mock {
@@ -120,6 +121,7 @@ impl Mock {
             limit,
             persisted: Default::default(),
             status: Default::default(),
+            status_updates: AtomicUsize::new(0),
             probe_errors: Default::default(),
         }
     }
@@ -152,6 +154,7 @@ impl RuntimeBackend for Mock {
     }
     fn cache_keepalive_status(&self, _: &SessionId, status: serde_json::Value) {
         *self.status.lock().unwrap() = status;
+        self.status_updates.fetch_add(1, Ordering::SeqCst);
     }
     fn cache_keepalive(
         &self,
@@ -422,4 +425,40 @@ async fn zero_never_sends() {
     advance(&a, 245).await;
     assert_eq!(b.probes.load(Ordering::SeqCst), 0);
     a.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cache_idle_coalesces_early_checks_without_moving_probe_or_expiry() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let b = Arc::new(Mock::new(3));
+    b.fake.push_scripts([FakeStepScript::text_with_cache_read("ok", 8000)]);
+    let actor = spawn_with_clock(b.clone(), clock.clone());
+    actor.submit_turn(TurnRequest::new("real")).await.unwrap();
+    tokio::task::yield_now().await;
+    let before = b.status_updates.load(Ordering::SeqCst);
+    for _ in 0..244 {
+        clock.advance_ms(1_000);
+        tokio::task::yield_now().await;
+        actor.snapshot().await.unwrap();
+    }
+    assert_eq!(b.probes.load(Ordering::SeqCst), 0);
+    let refreshes = b.status_updates.load(Ordering::SeqCst) - before;
+    assert!((1..=17).contains(&refreshes), "unexpected refreshes: {refreshes}");
+    clock.advance_ms(1_000);
+    b.started.notified().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(b.probes.load(Ordering::SeqCst), 1);
+    clock.advance_ms(300_000);
+    tokio::task::yield_now().await;
+    actor.snapshot().await.unwrap();
+    assert_eq!(b.status.lock().unwrap()["reason"], "ttl_expired");
+    let expired = b.status_updates.load(Ordering::SeqCst);
+    for _ in 0..4 {
+        clock.advance_ms(60_000);
+        tokio::task::yield_now().await;
+        actor.snapshot().await.unwrap();
+    }
+    assert_eq!(b.status_updates.load(Ordering::SeqCst), expired);
+    assert_eq!(b.probes.load(Ordering::SeqCst), 1);
+    actor.shutdown().await.unwrap();
 }

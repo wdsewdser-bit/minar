@@ -36,15 +36,18 @@ pub(super) fn bash(
     execute: impl FnOnce() -> Result<BashResult, ToolsError>,
 ) -> Result<BashResult, ToolsError> {
     let Some(job) = job else { return execute(); };
-    let Some((cmd, cwd)) = job.store.read_with(|db| team::named_check(db, &job.child, &job.job))?
-        else { return execute(); };
-    let matches = args["cmd"].as_str() == Some(cmd.as_str())
-        && same_cwd(root, args["cwd"].as_str().unwrap_or("."), &cwd);
-    let ticket = if matches {
+    let named = job.store.read_with(|db| team::named_check(db, &job.child, &job.job))?;
+    let ticket = if let Some((cmd, cwd)) = named.filter(|(cmd, cwd)| {
+        args["cmd"].as_str() == Some(cmd.as_str())
+            && same_cwd(root, args["cwd"].as_str().unwrap_or("."), cwd)
+    }) {
         let (child, id) = (job.child.clone(), job.job.clone());
         job.store.write_with(move |tx, _| team::begin_check(tx, &child, &id, &cmd, &cwd))?
     } else { None };
-    if ticket.is_none() && !job.store.read_with(|db| team::has_green_check(db, &job.child, &job.job))? {
+    if ticket.is_none() && !job.store.read_with(|db| {
+        Ok(team::has_green_check(db, &job.child, &job.job)?
+            || team::exact_candidate(db, &job.child, &job.job)?.is_some())
+    })? {
         return execute();
     }
     let before = source_digest(root);
@@ -207,6 +210,7 @@ mod tests {
         std::fs::write(root.join("impl.py"), "value = 1\n").unwrap();
         let original_test = "def test_value(): assert True\n";
         std::fs::write(root.join("test_owner.py"), original_test).unwrap();
+        std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
         let profile = crate::agy_mcp::team::card_spec("fixture", &json!({"acceptance":{
             "kind":"named_test","cwd":".","exact_pytest":{
                 "targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]
@@ -235,13 +239,10 @@ fi
         features.targeted_verify = true;
         let mut gw = harness_tools::ToolGateway::new(&root, store.clone(), features);
         gw.attach_session(harness_types::WorkspaceId::new("isolated"), harness_types::SessionId::new(child));
+        gw.set_pytest_bin(Some("./strict-pytest-fixture".into()));
         let frozen = json!({"require_exact":true,"cwd":".","targets":["test_owner.py::test_value"],"proof_paths":["impl.py"]});
         let mut run = |claim: &Value| exact_verify(Some(&receipt_job), &root, claim, || {
-            // The fixture supplies a stand-in for the host's configured pytest.
-            // Production passes the matched options without this override.
-            let mut actual = frozen.clone();
-            actual["pytest_bin"] = json!("./strict-pytest-fixture");
-            gw.call_tool("verify_targets", actual).map(|result| (result, ()))
+            gw.call_tool("verify_targets", frozen.clone()).map(|result| (result, ()))
         });
         let current = || current_exact_ticket(&store, &root, child, id);
         let green = || store.read_with(|db| team::has_green_check(db, child, id)).unwrap();
@@ -260,6 +261,18 @@ fi
 
         assert_eq!(run(&frozen).unwrap().0["status"], "passed");
         assert!(current().is_some() && !green(), "passing is provisional until settlement");
+        std::fs::write(root.join("pytest.ini"), "[pytest]\naddopts=-q\n").unwrap();
+        assert!(current().is_none());
+        assert!(run(&frozen).unwrap_err().to_string().contains("Frozen pytest fixture changed"));
+        std::fs::write(root.join("pytest.ini"), "[pytest]\n").unwrap();
+        assert_eq!(run(&frozen).unwrap().0["status"], "passed");
+        let shell = harness_tools::ToolGateway::new(&root, store.clone(), HarnessFeatures::vanilla_classic());
+        for (cmd, still_current) in [("echo hello", true), ("echo note > more.txt", false)] {
+            let execute = shell.prepare_bash_call(json!({"cmd":cmd}), None).unwrap();
+            bash(Some(&receipt_job), &root, &json!({"cmd":cmd}), execute).unwrap();
+            assert_eq!(current().is_some(), still_current);
+        }
+        assert_eq!(run(&frozen).unwrap().0["status"], "passed");
         std::fs::write(root.join("skip_test"), "fixture switch").unwrap();
         assert_eq!(run(&frozen).unwrap().0["status"], "incomplete");
         assert!(current().is_none(), "a later skipped check supersedes the previous pass");

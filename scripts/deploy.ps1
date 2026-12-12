@@ -18,7 +18,8 @@ param(
     [string]$ReleaseRoot = 'D:\harness-releases',
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [ValidateRange(1,10000)][int]$Keep = 1,
-    [ValidateRange(10,600)][int]$SmokeTimeoutSeconds = 90,
+    [ValidateRange(10,3600)][int]$SmokeTimeoutSeconds = 90,
+    [switch]$RequireClaudeReady,
     [string[]]$LanAddress = @()
 )
 Set-StrictMode -Version Latest
@@ -403,6 +404,33 @@ function CheckRollbackTarget($Desc) {
     try { Native $Desc.exe @('keeper','preflight',$Desc.release,$data,$config) }
     catch { throw "Rollback target refused read-only preflight; no process stopped or data restored. $_" }
 }
+# Pin before the candidate can touch data. Leave unresolved failures pinned
+# until an operator has reconciled any newer writes (docs/deploy-recovery.md).
+function PrepareRecoveryPoint([string]$Snapshot, [int]$Seconds, [bool]$Explicit) {
+    $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
+    if (!(Test-Path -LiteralPath $before)) { return $Seconds }
+    $info = & node (Join-Path $Repo 'scripts/deploy-db-check.mjs') $before
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect pre-stop database; no process stopped' }
+    $db = $info | ConvertFrom-Json
+    if ($db.pendingRebuild -and !$Explicit) { $Seconds = [Math]::Max($Seconds,600) }
+    Log "Snapshot: $($db.bytes) bytes, schema $($db.version); pre-0032=$($db.pendingRebuild); cold health deadline = $Seconds s"
+    [IO.File]::WriteAllText((Join-Path $Snapshot 'RECOVERY_REQUIRED'), 'See docs/deploy-recovery.md before removing this marker.')
+    return $Seconds
+}
+function CompleteRecoveryPoint([string]$Snapshot) {
+    $pin = Join-Path $Snapshot 'RECOVERY_REQUIRED'
+    if (!(Test-Path -LiteralPath $pin)) { return }
+    $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
+    $live = Join-Path $HarnessHome 'data/database.sqlite'
+    $null = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
+    if ($LASTEXITCODE -eq 0) { [IO.File]::Delete($pin) }
+    elseif ($LASTEXITCODE -eq 2) {
+        # Preserve the most recent pre-migration snapshot beyond -Keep.
+        [IO.File]::Move($pin, (Join-Path $Snapshot 'PRE_MIGRATION'))
+    } else {
+        Log 'Could not verify both ledgers. Keeping this snapshot and any earlier pre-migration snapshot protected.'
+    }
+}
 function AssertAutoRollbackSchema([string]$Snapshot) {
     $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
     $live = Join-Path $HarnessHome 'data/database.sqlite'
@@ -410,7 +438,7 @@ function AssertAutoRollbackSchema([string]$Snapshot) {
         $reason = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
         if ($LASTEXITCODE -eq 0) { return }
     } catch { $reason = $_.Exception.Message }
-    throw "Manual recovery required: cannot verify that the prior release can use the current schema ($reason). Current data left intact; do NOT restore the pre-stop snapshot over later writes. Use a compatible release, or rehearse recovery in a separate copy. Backup: $Snapshot"
+    throw "Manual recovery required: cannot verify that the prior release can use the current schema ($reason). Current data left intact; do NOT restore the pre-stop snapshot over later writes. See docs/deploy-recovery.md. Use a compatible release, or rehearse recovery in a separate copy. Backup: $Snapshot"
 }
 function Read-DeployBusy([int]$TimeoutMs) {
     $program = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -699,6 +727,7 @@ function WaitHotResult($Keeper, $Id) {
             'switched' { return $status }
             'not_switched' { return $status }
             'recovery_failed' { return $status }
+            'committed_unconfirmed' { return $status }
             default { throw "Hot deploy $Id returned an unexpected status; no cold fallback" }
         }
     } while ($clock.Elapsed.TotalSeconds -lt 360)
@@ -712,7 +741,7 @@ function Smoke($Running, [string]$ExpectedCommit) {
             if ($bad) { throw "Smoke log failure: $($bad.Line) [$file]" }
         }
     }
-    Invoke-HarnessSmoke $Port $HarnessHome $ExpectedCommit
+    Invoke-HarnessSmoke $Port $HarnessHome $ExpectedCommit -RequireClaudeReady:$RequireClaudeReady
     Assert-HarnessListener $Running $Port
     Log "Smoke passed: correct PID and clean startup logs"
 }
@@ -744,7 +773,13 @@ function Retention {
     foreach ($dirPath in $dirsToPrune) {
         if (!(Test-Path -LiteralPath $dirPath)) { continue }
         $backups = @(Get-ChildItem -LiteralPath $dirPath -Directory -Filter 'backup-pre-*' | Where-Object Name -match $pattern | Sort-Object Name -Descending)
+        $lastMigration = $backups | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'PRE_MIGRATION') } | Select-Object -First 1
         foreach ($old in @($backups | Select-Object -Skip $Keep)) {
+            if (($lastMigration -and $old.FullName -eq $lastMigration.FullName) -or
+                (Test-Path -LiteralPath (Join-Path $old.FullName 'RECOVERY_REQUIRED'))) {
+                Log "  protected recovery snapshot: $($old.FullName)"
+                continue
+            }
             try {
                 # .NET recursive delete removes junctions themselves without following them.
                 [IO.Directory]::Delete($old.FullName, $true)
@@ -901,6 +936,7 @@ try {
         $Backup = $null
         throw
     }
+    $SmokeTimeoutSeconds = PrepareRecoveryPoint $Backup $SmokeTimeoutSeconds ($PSBoundParameters.ContainsKey('SmokeTimeoutSeconds'))
     # A new run may have started during the backup; do not enter rollback on refusal.
     Wait-DeployIdle $owner 0
     if ($managedOwner) {
@@ -926,7 +962,7 @@ try {
     InstallCli $Target
     SaveDeployment $Target $NextPrevious $NewProcess
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
-    try { PruneDeploymentCopies; Retention } catch { Log "Retention failed (service is healthy): $_" }
+    try { CompleteRecoveryPoint $Backup; PruneDeploymentCopies; Retention } catch { Log "Retention failed (service is healthy): $_" }
 } catch {
     $reason = $_.Exception.Message
     Log "FAILED: $reason"
@@ -943,6 +979,7 @@ try {
                 $restored = StartRelease $Previous -AsManaged:$restoreManaged
                 try {
                     $restored = WaitReleaseHealth $restored $Previous
+                    $RequireClaudeReady = $false # Fallback can predate the strict smoke contract.
                     Smoke $restored $Previous.commit
                 } catch {
                     StopOwned $restored
@@ -952,7 +989,7 @@ try {
                 # Preserve the old previous slot; failed target never becomes a valid rollback target.
                 SaveDeployment $Previous $RecoveryPrevious $restored
                 WriteHistory 'auto-rollback-ok' $reason
-                try { PruneDeploymentCopies } catch { Log "Retention failed (rollback is healthy): $_" }
+                try { CompleteRecoveryPoint $Backup; PruneDeploymentCopies } catch { Log "Retention failed (rollback is healthy): $_" }
             } else { WriteHistory 'no-previous-release' 'First deployment failed; no prior executable to restart' }
         } catch {
             Log "AUTOMATIC ROLLBACK FAILED: $_"
@@ -961,6 +998,10 @@ try {
     }
     exit 1
 } finally {
+    if (!$Stopped -and $Backup) {
+        # Refused after snapshot but before any stop: no migration was possible.
+        try { [IO.File]::Delete((Join-Path $Backup 'RECOVERY_REQUIRED')) } catch { Log "Snapshot remains protected: $_" }
+    }
     ReleaseCliStartLease $CliStartLease
     foreach ($handle in $Locks) { $handle.Dispose() }
 }

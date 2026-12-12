@@ -1,0 +1,164 @@
+//! A catalog-only reservation for a *new* root run. No prompt, run budget,
+//! encrypted state, prepared wire or bearer is copied between accounts.
+use super::*;
+
+pub struct PersistentHandoff {
+    source: String,
+    target: Account,
+    epoch: u64,
+    catalog: Vec<Value>,
+    threshold: u8,
+}
+
+impl PersistentHandoff {
+    pub fn target_key(&self) -> &str {
+        &self.target.record.key
+    }
+}
+
+fn below_threshold(account: &Account, now: i64, threshold: u8) -> bool {
+    account.eligible(now)
+        && account
+            .usage_pressure(now)
+            .is_some_and(|used| used < f64::from(threshold))
+}
+
+impl ChatGptSession {
+    pub fn persistent_account_key(&self, run: &str) -> Option<String> {
+        self.persistent_runs
+            .lock()
+            .unwrap()
+            .get(run)
+            .map(|(key, _)| key.clone())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn pin_test_persistent_run(&self, run: &str) {
+        let key = self.current_account_key().expect("set test account first");
+        self.persistent_runs
+            .lock()
+            .unwrap()
+            .insert(run.to_owned(), (key, chrono::Utc::now()));
+    }
+
+    pub fn persistent_target_ready(&self, key: &str) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.test_account.lock().unwrap().is_some() {
+            return self.current_account_key().as_deref() == Some(key)
+                && self.test_quota_alternate.load(Ordering::Acquire);
+        }
+        let accounts = self.accounts.lock().unwrap();
+        accounts.auto_rotate
+            && accounts.active().is_some_and(|account| {
+                account.record.key == key
+                    && account.eligible(quota_now_ms())
+                    && self.persistent_policy_for(account).is_some()
+            })
+    }
+
+    /// Consult alternate accounts' own catalogs without activating an account.
+    /// A missing reading is not proof that a new long-running turn can start.
+    pub async fn reserve_persistent_handoff(
+        &self,
+        source: &str,
+        threshold: u8,
+        blocked: &std::collections::BTreeSet<String>,
+    ) -> Option<PersistentHandoff> {
+        self.reserve_with(source, threshold, blocked, Self::fetch_models)
+            .await
+    }
+
+    pub(super) async fn reserve_with<F, Fut>(
+        &self,
+        source: &str,
+        threshold: u8,
+        blocked: &std::collections::BTreeSet<String>,
+        mut fetch: F,
+    ) -> Option<PersistentHandoff>
+    where
+        F: FnMut(Account) -> Fut,
+        Fut: std::future::Future<Output = Result<Value, AuthError>>,
+    {
+        let (mut candidates, epoch) = {
+            let accounts = self.accounts.lock().unwrap();
+            if !accounts.auto_rotate || accounts.active.as_deref() != Some(source) {
+                return None;
+            }
+            let now = quota_now_ms();
+            let candidates: Vec<_> = accounts
+                .entries
+                .iter()
+                .filter(|a| {
+                    a.record.key != source
+                        && !blocked.contains(&a.record.key)
+                        && below_threshold(a, now, threshold)
+                })
+                .map(|a| (a.usage_pressure(now).unwrap_or(100.0), a.clone()))
+                .collect();
+            (candidates, self.discovery_epoch.load(Ordering::Acquire))
+        };
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Bound the whole catalog pass as well as each account. No inference probes.
+        let end = tokio::time::Instant::now() + Duration::from_secs(12);
+        for (_, account) in candidates {
+            let deadline = end.min(tokio::time::Instant::now() + Duration::from_secs(4));
+            if tokio::time::Instant::now() >= end {
+                break;
+            }
+            let Ok(Ok(result)) = tokio::time::timeout_at(deadline, fetch(account.clone())).await
+            else {
+                continue;
+            };
+            let Some(catalog) = result["models"].as_array() else {
+                continue;
+            };
+            if catalog
+                .iter()
+                .any(|m| super::super::persistent::Policy::from_model(m).is_some())
+            {
+                return Some(PersistentHandoff {
+                    source: source.into(),
+                    target: account,
+                    epoch,
+                    catalog: catalog.clone(),
+                    threshold,
+                });
+            }
+        }
+        None
+    }
+
+    /// Called at an idle boundary, after rechecking the durable wait and session.
+    /// No await or network here. Reject even a switch away and back during discovery.
+    pub fn activate_persistent_handoff(
+        &self,
+        reservation: PersistentHandoff,
+    ) -> Result<bool, AuthError> {
+        let Ok(_op) = self.operation.try_lock() else {
+            return Ok(false);
+        };
+        let mut accounts = self.accounts.lock().unwrap();
+        if !accounts.auto_rotate
+            || accounts.active.as_deref() != Some(&reservation.source)
+            || self.discovery_epoch.load(Ordering::Acquire) != reservation.epoch
+        {
+            return Ok(false);
+        }
+        let Some(target) = accounts
+            .entries
+            .iter()
+            .find(|a| Arc::ptr_eq(&a.auth, &reservation.target.auth))
+            .filter(|t| below_threshold(t, quota_now_ms(), reservation.threshold))
+        else {
+            return Ok(false);
+        };
+        let mut index = accounts.index();
+        index.active = Some(target.record.key.clone());
+        self.storage.store_index(&index)?;
+        self.discovery_epoch.fetch_add(1, Ordering::AcqRel);
+        self.apply_catalog(target, &reservation.catalog)?;
+        accounts.active = index.active;
+        self.rotations.send_replace(());
+        Ok(true)
+    }
+}

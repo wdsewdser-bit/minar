@@ -1,0 +1,2162 @@
+[
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.09,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0658,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "cc-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.1077,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "cc-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.1111,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.1567,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0438,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.055,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0534,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0661,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0623,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0591,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.459,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.067,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0611,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.1112,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.044,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "cc-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.1609,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0222,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "cc-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.0521,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0614,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.1744,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0528,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0365,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0402,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.058,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0332,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0567,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "cc-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.0772,
+    "result": "failed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0496,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "cc-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.2729,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.1048,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0482,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "cc-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.0609,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "cc-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.1012,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.338,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0714,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0637,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.063,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0624,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0678,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0739,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.2018,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.1442,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.073,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.1509,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0446,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "cc-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.1393,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0216,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "cc-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.0736,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.086,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.2198,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0628,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0393,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0452,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0601,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0355,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0749,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0687,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0643,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "cc-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.1484,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0443103,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0208067,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.1168575,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "freehand",
+    "score": 0,
+    "estimated_cost_usd": 0.0275476,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.179002,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0141587,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0158268,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.016489,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0166866,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0354982,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.012579,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.5384597,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0672191,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0342258,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0502162,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0157176,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "freehand",
+    "score": 0,
+    "estimated_cost_usd": 0.0920154,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0085611,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "freehand",
+    "score": 0,
+    "estimated_cost_usd": 0.029657,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "freehand",
+    "score": 0,
+    "estimated_cost_usd": 0.0271538,
+    "result": "failed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.129899,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0402242,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0250097,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0319151,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0545622,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0243354,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0536053,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.0540597,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.049921,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "freehand",
+    "score": 1,
+    "estimated_cost_usd": 0.1926693,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0857042,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0414786,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "minar-edit-local",
+    "score": 0,
+    "estimated_cost_usd": 0.0472072,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "minar-edit-local",
+    "score": 0,
+    "estimated_cost_usd": 0.0482403,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.2293696,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0163511,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0305614,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0300175,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0205349,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0481865,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0176387,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.3307992,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0468478,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "minar-edit-local",
+    "score": null,
+    "estimated_cost_usd": null,
+    "result": "incomplete"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "minar-edit-local",
+    "score": null,
+    "estimated_cost_usd": null,
+    "result": "incomplete"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0208707,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "minar-edit-local",
+    "score": 0,
+    "estimated_cost_usd": 0.1531491,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0095117,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "minar-edit-local",
+    "score": 0,
+    "estimated_cost_usd": 0.0372625,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0243949,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.1732893,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0538945,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "minar-edit-local",
+    "score": 0,
+    "estimated_cost_usd": 0.0278178,
+    "result": "failed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0270852,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.049045,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0302843,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "minar-edit-local",
+    "score": 0,
+    "estimated_cost_usd": 0.0491966,
+    "result": "failed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.0677108,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.055737,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "minar-edit-local",
+    "score": 1,
+    "estimated_cost_usd": 0.3641371,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0473465,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0326832,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0977795,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "minar-main-regression",
+    "score": 0,
+    "estimated_cost_usd": 0.0784533,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0611168,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0131972,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.030827,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0360048,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0270011,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0640554,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0227383,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "minar-main-regression",
+    "score": 0,
+    "estimated_cost_usd": 0.250075,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0744027,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0529927,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0981315,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.021565,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.1957725,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0162635,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "minar-main-regression",
+    "score": 0,
+    "estimated_cost_usd": 0.0569454,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0278538,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.1533805,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0536447,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0447171,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.041102,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0676783,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0494947,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0387458,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0737829,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 0.0511657,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "minar-main-regression",
+    "score": 1,
+    "estimated_cost_usd": 1.0478023,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.065,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.033,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "minar-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.1144,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "minar-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.0748,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.1442,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0271,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0315,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0255,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0191,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0688,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0196,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.3467,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0682,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.063,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.1444,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0219,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "minar-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.091,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0173,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "minar-no-subagents",
+    "score": 0,
+    "estimated_cost_usd": 0.0546,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0309,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.1732,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0597,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0327,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0365,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0582,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0441,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.0407,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.072,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.055,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "minar-no-subagents",
+    "score": 1,
+    "estimated_cost_usd": 0.2217,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0446,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.028,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.16,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "minar-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.0638,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.3748,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0187,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0371,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0402,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0209,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0753,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0227,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.5722,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0844,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0474,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0966,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0218,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "minar-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.1757,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0163,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "minar-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.0469,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0253,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.1785,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0562,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "minar-subagents-enabled",
+    "score": 0,
+    "estimated_cost_usd": 0.0445,
+    "result": "failed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.026,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0702,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0413,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0649,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0703,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.0589,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "minar-subagents-enabled",
+    "score": 1,
+    "estimated_cost_usd": 0.5939,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0667381,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0507579,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "minar-verify-receipt",
+    "score": 0,
+    "estimated_cost_usd": 0.0493235,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "minar-verify-receipt",
+    "score": 0,
+    "estimated_cost_usd": 0.0774254,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.1015312,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0185753,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0184209,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0303262,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.014141,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0365282,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0291195,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.8146581,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0812614,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0501587,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.090537,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0199435,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "minar-verify-receipt",
+    "score": 0,
+    "estimated_cost_usd": 0.1903866,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0144001,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "minar-verify-receipt",
+    "score": 0,
+    "estimated_cost_usd": 0.0431192,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0287145,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.184611,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0509823,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0340292,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0408777,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0644257,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0360383,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0341711,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.070078,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.0527205,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "minar-verify-receipt",
+    "score": 1,
+    "estimated_cost_usd": 0.1726631,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-14369",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.046581,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "astropy__astropy-7671",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0323512,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-13344",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.1010333,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-14170",
+    "variant": "pi",
+    "score": 0,
+    "estimated_cost_usd": 0.0893487,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15280",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.2087069,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15368",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0147313,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-15499",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0327763,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16485",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.038098,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16662",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0418702,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-16877",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0489038,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "django__django-9296",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0142799,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-20826",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.5419053,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "matplotlib__matplotlib-25332",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.1125692,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pydata__xarray-7393",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.061565,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "pylint-dev__pylint-8898",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0483303,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "scikit-learn__scikit-learn-13328",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0210751,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sphinx-doc__sphinx-7590",
+    "variant": "pi",
+    "score": 0,
+    "estimated_cost_usd": 0.0869711,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-16886",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0072332,
+    "result": "passed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-17630",
+    "variant": "pi",
+    "score": 0,
+    "estimated_cost_usd": 0.0449289,
+    "result": "failed"
+  },
+  {
+    "suite": "swe-bench-verified",
+    "task": "sympy__sympy-21847",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.033082,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "build-cython-ext",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.133512,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "headless-terminal",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0407173,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "hf-model-inference",
+    "variant": "pi",
+    "score": 0,
+    "estimated_cost_usd": 0.0521336,
+    "result": "failed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "log-summary-date-ranges",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0240346,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "merge-diff-arc-agi-task",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.049214,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "nginx-request-logging",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0215895,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "query-optimize",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0471699,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "sparql-university",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0616371,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "torch-pipeline-parallelism",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.0481722,
+    "result": "passed"
+  },
+  {
+    "suite": "terminal-bench-2.0",
+    "task": "winning-avg-corewars",
+    "variant": "pi",
+    "score": 1,
+    "estimated_cost_usd": 0.3496464,
+    "result": "passed"
+  }
+]

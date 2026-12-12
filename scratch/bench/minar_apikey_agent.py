@@ -6,6 +6,8 @@ from minarbench.minar_agent import HERE, MinarAgent, REMOTE_RUN
 
 
 class MinarApiKeyAgent(MinarAgent):
+    _runner = "minar_run_apikey.sh"
+
     def _token(self):
         return ""
 
@@ -23,4 +25,9 @@ class MinarApiKeyAgent(MinarAgent):
     async def configure(self, environment):
         await super().configure(environment)
         await environment.upload_file(HERE / "minar_run.sh", "/tmp/minar_run_base.sh")
-        await environment.upload_file(Path(__file__).with_name("minar_run_apikey.sh"), REMOTE_RUN)
+        await environment.upload_file(Path(__file__).with_name(self._runner), REMOTE_RUN)
+
+
+class MinarOAuthFileAgent(MinarApiKeyAgent):
+    """No bearer value in Harbor's environment, CLI, or generated command."""
+    _runner = "minar_run_oauth.sh"

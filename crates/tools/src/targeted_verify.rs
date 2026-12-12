@@ -52,7 +52,8 @@ pub struct VerifyTargetsOptions {
     pub baseline_failures: Option<Vec<String>>,
     #[serde(skip)]
     pub cancel: Option<CancelToken>,
-    #[serde(default)]
+    /// Configured only by the host; never supplied by a tool invocation.
+    #[serde(skip)]
     pub pytest_bin: Option<String>,
 }
 
@@ -353,15 +354,11 @@ pub(crate) fn parse_verify_targets_args(
         }
     };
 
-    let pytest_bin = match obj.get("pytest_bin") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => {
-            return Err(ToolsError::InvalidArgument(
-                "verify_targets 'pytest_bin' must be a string".to_owned(),
-            ))
-        }
-    };
+    if obj.contains_key("pytest_bin") {
+        return Err(ToolsError::InvalidArgument(
+            "verify_targets uses the host's pytest executable; omit pytest_bin".to_owned(),
+        ));
+    }
 
     Ok(VerifyTargetsOptions {
         targets,
@@ -372,7 +369,7 @@ pub(crate) fn parse_verify_targets_args(
         max_capture_bytes: None,
         baseline_failures,
         cancel,
-        pytest_bin,
+        pytest_bin: None,
     })
 }
 
@@ -468,6 +465,7 @@ pub fn execute_verify_targets(
             cwd: opts.cwd,
             timeout_ms: Some(timeout_ms),
             shell: BashShell::Auto,
+            pipefail: false,
             cancel: opts.cancel,
             compress_override: Some(false),
             compress_config: None,

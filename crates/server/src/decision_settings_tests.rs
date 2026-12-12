@@ -69,6 +69,74 @@ async fn shared_backend_yes_no_choice_score_and_single_batched_turn() {
     task.abort();let _=task.await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_attempt_persistence_does_not_expire_a_received_decision_body() {
+    let (url, hits, _, task) = mock(200, 0, 0.9).await;
+    let backend = DecisionBackend::default();
+    let cfg = config(url);
+    let budget = Duration::from_millis(cfg.timeout_ms);
+    backend.configure(cfg);
+    let audits = Arc::new(Mutex::new(Vec::new()));
+    let sink = audits.clone();
+    backend.set_audit_sink(Arc::new(move |audit| {
+        if audit.phase == "attempt" {
+            // Deliberately simulate a synchronous database commit slower than
+            // the HTTP budget, not a wait for any background task to finish.
+            std::thread::sleep(budget + Duration::from_millis(150));
+        }
+        sink.lock().unwrap().push(audit);
+    }));
+    let result = backend.yes_no("inspect".into(), "need files?".into()).await;
+    task.abort();
+    let _ = task.await;
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(result, DecisionResult::Available(0.9));
+    let audits = audits.lock().unwrap();
+    assert_eq!(audits.iter().map(|a| a.phase).collect::<Vec<_>>(), ["attempt", "completed"]);
+    assert_eq!(audits[0].result["http_status"], 200);
+    assert!(!audits[1].fallback);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decision_body_errors_keep_one_sanitized_http_attempt_and_one_completion() {
+    use axum::{body::Body, http::StatusCode, routing::post};
+    use futures_util::{stream, StreamExt};
+    const PRIVATE_BODY: &str = "synthetic-private-body";
+    for (status, partial, expected) in [
+        (StatusCode::FORBIDDEN, false, "403"),
+        (StatusCode::OK, false, "决策响应格式无效"),
+        (StatusCode::OK, true, "调用超时"),
+    ] {
+        let app = axum::Router::new().route("/v1beta/decisions", post(move |_: axum::Json<Value>| async move {
+            let body = if partial {
+                // Send headers and a first chunk, then hold the remaining body.
+                let first = stream::iter([Ok::<_, std::convert::Infallible>(PRIVATE_BODY)]);
+                Body::from_stream(first.chain(stream::pending()))
+            } else {
+                Body::from(PRIVATE_BODY)
+            };
+            (status, body)
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1beta/decisions", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let backend = DecisionBackend::default();
+        backend.configure(config(url));
+        let audits = Arc::new(Mutex::new(Vec::new()));
+        let sink = audits.clone();
+        backend.set_audit_sink(Arc::new(move |audit| sink.lock().unwrap().push(audit)));
+        let result = backend.yes_no("inspect".into(), "need files?".into()).await;
+        task.abort();
+        let _ = task.await;
+        assert!(matches!(result, DecisionResult::Unavailable(ref reason) if reason.contains(expected)), "{result:?}");
+        let audits = audits.lock().unwrap();
+        assert_eq!(audits.iter().map(|a| a.phase).collect::<Vec<_>>(), ["attempt", "completed"]);
+        assert_eq!(audits[0].result["http_status"], status.as_u16());
+        assert!(audits[1].fallback);
+        assert!(!serde_json::to_string(&*audits).unwrap().contains(PRIVATE_BODY));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
     let backend=DecisionBackend::default();backend.configure(DecisionConfig{api_key_env:"HARNESS_DECISION_MISSING_KEY_UNSET".into(),..Default::default()});
     assert!(matches!(backend.yes_no("hello".into(),"need?".into()).await,DecisionResult::Unavailable(reason) if reason.contains("未配置")));

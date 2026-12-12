@@ -1033,7 +1033,7 @@ impl<'x> Holder<'x> {
         assert!(out.allow_squash);
     }
     let no_tool_lang = run_preflight_gate(
-        &default_checker,
+        &fallback_checker,
         &fx.workspace_root,
         &[tf("src/script.py")],
         false,
@@ -2018,10 +2018,11 @@ fn round3_preflight_rust_2024_gen_syntax_not_failed() {
 #[test]
 fn unsupported_python_is_skipped_with_reason_not_tier2_success() {
     let fx = TestFixture::new();
-    let mut gw = ToolGateway::new(
+    let mut gw = ToolGateway::with_checker(
         &fx.workspace_root,
         fx.open_store(),
         HarnessFeatures::ultra_saver(),
+        Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(UnavailableSyntaxToolRunner))),
     );
     gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
     gw.write("broken.py", "def f()\n    pass\n", WriteOptions::default())
@@ -2790,5 +2791,56 @@ fn path_escape_message_has_workspace_root_and_hint() {
         assert!(msg.contains("workspace root:"), "{msg}");
         assert!(msg.contains("./.tmp/"), "{msg}");
         assert!(msg.contains("h.bash"), "{msg}");
+    }
+}
+
+#[test]
+fn mixed_preflight_persists_independent_results_without_weakening_the_gate() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::ultra_saver());
+    gw.bootstrap_session().unwrap();
+    gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
+    for (path, text) in [("ok.json", "{}"), ("notes.md", "# notes"), ("bad.json", "{")] {
+        gw.write(path, text, WriteOptions::default()).unwrap();
+    }
+    let report = gw.commit_batch().unwrap();
+    assert!(!report.squash_allowed);
+    assert_eq!(report.preflight.unwrap().status, PreflightStatus::Failed);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(report.diagnostics[0].path.as_deref(), Some("bad.json"));
+    let entries = gw.journal().entries();
+    assert_eq!(entries.len(), 3);
+    let store = fx.open_store();
+    for (entry, status) in entries.iter().zip([
+        PreflightStatus::Passed, PreflightStatus::Skipped, PreflightStatus::Failed
+    ]) {
+        assert_eq!(entry.preflight_status, status);
+        assert_eq!(store.get_file_change_status(&entry.change_id).unwrap(),
+            Some(("applied".to_owned(), status.as_str().to_owned())));
+    }
+}
+
+#[test]
+fn native_python_and_typescript_syntax_checks_parse_without_running_files() {
+    let fx = TestFixture::new();
+    for (ext, good, bad) in [
+        ("py", "raise RuntimeError('not executed')\n", "def broken(:\n"),
+        ("ts", "enum T { One, Two }; const x: T = T.One; throw new Error('not run');", "const x: number = ;"),
+    ] {
+        let check = |text: &str| {
+            let rel = format!("src/fixture.{ext}");
+            fx.seed_file(&rel, text.as_bytes());
+            let file = TouchedFile { abs_path: fx.workspace_root.join(&rel), path_display: rel, operation: ChangeOperation::Replace };
+            run_preflight_gate(&DefaultPreflightChecker, &fx.workspace_root, &[file], false, Duration::from_secs(5))
+        };
+        let valid = check(good);
+        let invalid = check(bad);
+        assert_ne!(valid.status, PreflightStatus::Failed);
+        if valid.status == PreflightStatus::Passed {
+            assert_eq!(invalid.status, PreflightStatus::Failed, "{ext}: {invalid:?}");
+            assert!(!invalid.allow_squash);
+        } else {
+            assert_eq!(invalid.status, PreflightStatus::Skipped);
+        }
     }
 }

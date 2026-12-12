@@ -430,6 +430,7 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .msg-user { display: flex; flex-direction: column; align-items: flex-end; }
 .job-notification { padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r2); overflow-wrap: anywhere; }
 .job-notification .msg-meta { margin-bottom: 4px; }
+.job-notification .raw pre { overflow: auto; }
 .bubble {
   max-width: min(85%, 640px); background: var(--sunken); border: 1px solid transparent;
   border-radius: var(--r3) var(--r3) var(--s1) var(--r3); padding: 9px 16px; font-size: var(--fs-body); line-height: var(--lh-body); min-width: 0;
@@ -1278,7 +1279,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   padding: 6px 10px; border-radius: var(--r1); background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow);
   color: var(--text); font-size: var(--fs-xs); line-height: 1.5; white-space: normal; pointer-events: none; opacity: 0; transform: translateY(4px); transition: opacity 0.12s, transform 0.12s; z-index: 30;
 }
-.ctx-ring:hover::after, .ctx-ring:focus-visible::after { opacity: 1; transform: none; }
+.ctx-ring:hover::after, .ctx-ring:focus::after { opacity: 1; transform: none; }
 
 /* 细横幅（断线） */
 .banner.thin { align-items: center; padding: 3px var(--s5); min-height: 26px; font-size: var(--fs-xs); color: var(--sub); background: var(--panel); }

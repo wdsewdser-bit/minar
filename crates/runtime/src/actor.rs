@@ -76,6 +76,8 @@ use crate::tower::{
 
 /// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
 pub const RUN_FINISHED_REASON_SUCCEEDED: &str = "succeeded";
+/// The wrap-up succeeded, but the original task is waiting for quota recovery.
+pub const RUN_FINISHED_REASON_QUOTA_PAUSED: &str = "quota_paused";
 /// `run.finished.reason` 常量：模型返回空响应（无有效文本且无工具调用）/ `run.finished.reason` for empty model response.
 pub const RUN_FINISHED_REASON_EMPTY_RESPONSE: &str = "empty_model_response";
 /// `run.finished.reason` 常量：回合被取消 / `run.finished.reason` for cancelled turn.
@@ -124,6 +126,10 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 
     /// Persist routing changes before the next complete turn starts executing.
     fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent], _user_turn: bool) -> Result<(), RuntimeError> { Ok(()) }
+
+    /// Confirm a host-issued wrap against its still-live route and recovery receipt.
+    fn quota_pause_confirmed(&self, _session: &SessionId, _run: &RunId, _target: &ResolvedModelTarget,
+        _wrap: Option<&Value>) -> bool { false }
 
     /// Return true only after the host durably schedules recovery from a known quota reset.
     fn schedule_quota_recovery(&self, _session: &SessionId, _run: &RunId, _error: &ProviderError) -> bool { false }
@@ -309,6 +315,8 @@ pub trait ToolRunner: Send + Sync + 'static {
     }
     /// 同步 Actor 计算的上下文 token 估算及子代理工具面暴露状态。
     fn on_behavior_gate_context(&self, _context_tokens: u64, _subagent_exposed: bool) {}
+    /// Associate bridge tools with one native model response, when observed.
+    fn on_behavior_gate_sdk_batch(&self, _batch: &(String, String)) {}
     /// 返回用于流式用量实时回写的原子槽（仅 soft_gate 开启时使用）。
     fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         None
@@ -1875,8 +1883,14 @@ where
 {
     async fn run_loop(mut self, mut rx: mpsc::Receiver<ActorCommand>) {
         let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
+        let mut last_cache_tick = crate::clock_util::now(self.clock.as_ref());
 
         loop {
+            // A snapshot or other control message must not postpone the next
+            // probe by restarting a relative sleep from scratch.
+            let cache_deadline = if self.active_turn.is_none() && self.preparing.is_none() && self.cache_probe.is_none() {
+                self.idle_cache_deadline(last_cache_tick)
+            } else { None };
             match self.active_turn.take() {
                 None => match tokio::select! {
                     biased;
@@ -1908,7 +1922,8 @@ where
                         }
                         continue;
                     }
-                    _ = crate::clock_util::sleep_for(self.clock.as_ref(), Duration::from_secs(1)), if self.cache_request.is_some() && self.preparing.is_none() && self.cache_probe.is_none() => {
+                    _ = crate::clock_util::sleep_until(self.clock.as_ref(), cache_deadline.unwrap_or(last_cache_tick)), if cache_deadline.is_some() => {
+                        last_cache_tick = crate::clock_util::now(self.clock.as_ref());
                         self.tick_cache_keepalive();
                         continue;
                     }
@@ -2033,20 +2048,43 @@ where
             .map(|ms| self.clock.now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)));
         self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"failures":self.cache_keeper.failures,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"quota_wake_in_secs":self.cache_keeper.quota_wake_in_secs,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
     }
+    /// The actor still receives user input, job notifications, control commands and
+    /// in-flight probe completions directly. Only the idle keeper timer is coalesced.
+    fn idle_cache_deadline(&self, last_tick: tokio::time::Instant) -> Option<tokio::time::Instant> {
+        self.cache_request.as_ref()?;
+        let keeper = &self.cache_keeper;
+        let start = keeper.started?;
+        if keeper.paused.is_some() { return None; }
+        let checked = last_tick.max(start);
+        // No current policy can also mean a transient hot-deploy fence.
+        let Some(p) = &self.cache_policy else { return Some(checked + Duration::from_secs(1)); };
+        let elapsed = |at| checked.saturating_duration_since(at);
+        let ttl = Duration::from_secs(p.ttl_secs).saturating_sub(elapsed(start));
+        // Expiry was already observed; only fresh user/model work can establish
+        // another baseline. Do not burn a database read per idle session/sec.
+        if ttl.is_zero() { return None; }
+        // Refresh dynamic quota/idle counters promptly while waiting or running a
+        // background job, and at the existing 1s cadence once a probe is due.
+        let cap = if keeper.background_active || keeper.quota_wake_in_secs.is_some() { 1_000 } else { 15_000 };
+        let delay = keeper.next_probe_in_ms(p, elapsed).unwrap_or(cap).clamp(1_000, cap);
+        Some(checked + ttl.min(Duration::from_millis(delay)))
+    }
+
     fn tick_cache_keepalive(&mut self) {
         self.cache_keeper.background(self.tools.has_background_work());
-        let Some((req,_))=self.cache_request.clone() else{return;};
-        let Some(p)=self.backend.cache_keepalive_policy(&req) else{return;};
+        let Some((req,_))=&self.cache_request else{return;};
+        let Some(p)=self.backend.cache_keepalive_policy(req) else{return;};
         if self.cache_policy.as_ref().is_some_and(|old|old.ttl_secs!=p.ttl_secs || old.enabled!=p.enabled) {self.invalidate_cache("ttl_configuration_changed");}
         self.cache_policy=Some(p.clone());
-        self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(&req));
-        if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(&req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
+        let Some((req,_))=&self.cache_request else{return;};
+        self.cache_keeper.set_quota_wake(self.backend.cache_keepalive_quota_wake(req));
+        if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
             let cancel = CancellationToken::new();
             self.cache_probe = Some(CacheProbe {
                 started: crate::clock_util::now(self.clock.as_ref()),
                 claude: self.backend.tier_cache_provider_kind(&req.provider_id).starts_with("claude"),
                 invalidated: false,
-                result: self.backend.cache_keepalive(req, cancel.clone()),
+                result: self.backend.cache_keepalive(req.clone(), cancel.clone()),
                 cancel,
             });
         } else {
@@ -3199,6 +3237,9 @@ where
                 });
             self.tools
                 .on_behavior_gate_context(context_tokens, subagent_exposed);
+            if let Some(gate) = &self.behavior_gate {
+                gate.lock().expect("behavior gate").begin_model_response(self.session_id.as_str(), window, self.current_epoch_no());
+            }
             self.tools.behavior_gate_context_sink()
         } else {
             None
@@ -4284,6 +4325,9 @@ where
     }
 
     fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
+        if let Some(gate) = &self.behavior_gate {
+            gate.lock().expect("behavior gate").finish_model_turn(self.session_id.as_str());
+        }
         turn.input_control.hard_stop(); // Retire this native lease even if the next run changes providers.
         if std::mem::take(&mut self.job_wake_deferred) { self.job_wake.notify_one(); }
         // A job notice that directly follows this run continues its work, so it keeps the tier or
@@ -4356,7 +4400,22 @@ where
         let is_empty_response = status == RunStatus::Succeeded
             && turn.assistant_text.trim().is_empty()
             && turn.tool_outputs.is_empty();
-        let finish_reason = turn.end_reason.map(str::to_owned).unwrap_or_else(|| match status {
+        let wrap = |request: &TurnRequest| !request.job_notification_ids.is_empty()
+            && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.wrap");
+        // A wrap can finish as a notification run, or close the original CLI
+        // run at its next native boundary. Do not infer it from model prose,
+        // a percentage warning, a weekly reminder, or an unrelated old wait.
+        let boundary_wrap = matches!(turn.end_reason, Some("batch_boundary" | "user_steered"))
+            .then(|| self.pending_turns.front()).flatten()
+            .filter(|pending| wrap(&pending.request))
+            .and_then(|pending| pending.request.job_notification_meta.as_ref());
+        let own_wrap = turn.request.job_notification_meta.as_ref().filter(|_| wrap(&turn.request));
+        let paused = (status == RunStatus::Succeeded ||
+            (status == RunStatus::Cancelled && boundary_wrap.is_some() && turn.end_reason == Some("user_steered")))
+            && self.backend.quota_pause_confirmed(&self.session_id, &turn.run_id,
+                &effective_target, boundary_wrap.or(own_wrap));
+        let finish_reason = if paused { Some(RUN_FINISHED_REASON_QUOTA_PAUSED) } else { turn.end_reason };
+        let finish_reason = finish_reason.map(str::to_owned).unwrap_or_else(|| match status {
             RunStatus::Succeeded if is_empty_response => {
                 RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
             }
@@ -4663,10 +4722,20 @@ where
                     Ok(())
                 };
                 if let Err(error) = validation {
-                    turn.events.push(PersistentEvent::ProviderWarning {
-                        code: "REWIND_SQUASH_SKIPPED".into(),
-                        message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),
-                    });
+                    // A newly committed native window cannot rewind to the
+                    // old UUID. The first automatic squash has no safe cut
+                    // until a new native turn is sealed; this is expected.
+                    if !turn.explicit_squash_requested && tx_anchor.is_none()
+                        && tx_cp.as_ref().is_some_and(|cp| cp.checkpoint_id.as_str().starts_with("ckpt-handoff-"))
+                    {
+                        tracing::info!(session_id = %self.session_id.0,
+                            "Automatic squash skipped: the fresh window has no native rewind anchor yet");
+                    } else {
+                        turn.events.push(PersistentEvent::ProviderWarning {
+                            code: "REWIND_SQUASH_SKIPPED".into(),
+                            message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),
+                        });
+                    }
                     self.tx_start_checkpoint = None;
                     self.exploration_basis_checkpoint = None;
                     self.cumulative_tx_exploration_tokens = 0;
@@ -4881,6 +4950,19 @@ where
                 self.apply_context_sample(sample);
             }
             self.last_cache_activity_ms = Some(self.clock.now_ms());
+        }
+        // A rejected Persistent step has no valid provider continuation. Seal
+        // the local user input and completed exchanges, not a partially streamed
+        // reply. Notification turns already have an atomic checkpoint above.
+        if status == RunStatus::Failed && turn.quota_recovery_scheduled && !notification_turn
+            && effective_target.thinking == ThinkingLevel::Persistent
+            && self.in_turn_rollover_limit.is_none() && self.tower_engine.is_some()
+        {
+            if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None) {
+                turn.warnings.push(EphemeralNotification::ServerWarning {
+                    code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
+                });
+            }
         }
         if status == RunStatus::Cancelled && !turn.closed_for_steer && !notification_turn && self.in_turn_rollover_limit.is_none() {
             if let Err(error) = self.keep_cancelled_input(&mut turn) {
@@ -5891,6 +5973,10 @@ async fn collect_step(
                     }
                     meter.resume_after_fence(store.clone());
                     continue;
+                }
+                if item.kind == "response_observation" {
+                    meter.observe_response(&item.payload, tool_calls.iter().map(|call|(call.call_id.as_str(),call.name.as_str())));
+                    continue; // Measurement metadata never enters the model history.
                 }
                 if item.kind == "request_backend" {
                     meter.observe_effective_route(&item.payload);

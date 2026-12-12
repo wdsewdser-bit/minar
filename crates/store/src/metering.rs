@@ -165,6 +165,8 @@ pub struct EffectiveUsageRoute {
 
 /// An unknown row is inserted before launch; Drop finalizes the latest observed counters.
 pub struct RequestMeter {
+    dispatch_ms: i64,
+    responses: crate::response_observations::Observations,
     shadow_started_at: Option<i64>,
     write_failed: std::cell::Cell<bool>,
     store: Option<std::sync::Arc<Store>>,
@@ -184,6 +186,8 @@ impl RequestMeter {
         epoch: u64,
     ) -> Self {
         let meter = Self {
+            dispatch_ms: now_ms(),
+            responses: Default::default(),
             shadow_started_at: None,
             write_failed: false.into(),
             store,
@@ -248,6 +252,8 @@ impl RequestMeter {
             ).optional()?)).ok().flatten()
         }).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_default();
         Self {
+            dispatch_ms: saved["dispatch_ms"].as_i64().unwrap_or_else(now_ms),
+            responses: serde_json::from_value(saved["response_samples"].clone()).unwrap_or_default(),
             shadow_started_at: None, write_failed: false.into(), store, request, usage,
             usage_is_partial, actual_model,
             effective_route: serde_json::from_value(saved["effective_route"].clone()).ok(),
@@ -255,6 +261,10 @@ impl RequestMeter {
             service_tier: saved["service_tier"].as_str().map(str::to_owned),
             requested_service_tier: saved["requested_service_tier"].as_str().map(str::to_owned),
         }
+    }
+
+    pub fn observe_response<'a>(&mut self, marker: &Value, tools: impl Iterator<Item=(&'a str,&'a str)>) {
+        self.responses.observe(marker, tools, self.dispatch_ms, now_ms());
     }
 
     /// Called on the host-produced request_backend event, before any usage.
@@ -299,6 +309,10 @@ impl RequestMeter {
     fn persist(&self, publish: bool) -> Result<(), StoreError> {
         if let Some(store) = &self.store {
             let shadow_started_at = self.shadow_started_at;
+            // Linear in the number of distinct responses, once at settlement
+            // or a hot-handoff fence. No per-frame writes or new usage rows.
+            let response_facts = (!publish && !self.responses.samples.is_empty()).then(||
+                (self.dispatch_ms,json!(&self.responses).to_string()));
             let req = self.request.clone();
             let mut usage = self.usage.clone();
             let partial = self.usage_is_partial;
@@ -353,6 +367,10 @@ impl RequestMeter {
                     "UPDATE usage SET native_json=json_set(native_json,'$.requested_route',json(?3),'$.effective_route',json(?4),'$.effective_account_ref',?5) WHERE run_id=?1 AND request_key=?2",
                     params![req.run_id.as_str(), req.step_id.as_str(), requested_route.to_string(), json!(effective_route).to_string(), effective_account_ref],
                 )?;
+                if let Some((dispatch_ms, samples)) = response_facts {
+                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.dispatch_ms',?3,'$.response_samples',json(?4)) WHERE run_id=?1 AND request_key=?2",
+                        params![req.run_id.as_str(), req.step_id.as_str(), dispatch_ms, samples])?;
+                }
                 if partial {
                     tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2",
                         params![req.run_id.as_str(), req.step_id.as_str()])?;

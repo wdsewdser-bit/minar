@@ -33,6 +33,52 @@ pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a,
     ))
 }
 
+/// Limit only text sent to the model for a direct read. The full gateway
+/// result, audit and JS helper stay lossless. A caller may explicitly request
+/// one overlong line, so even classic clients without evidence_slice can finish.
+pub fn classic_read_preview(tool: &str, input: &Value, raw: &Value) -> Option<Value> {
+    const MAX_BYTES: usize = 32 * 1024;
+    if !matches!(tool, "read" | "h.read") {
+        return None;
+    }
+    let numbered = raw.get("numbered_content")?.as_str()?;
+    if numbered.len() <= MAX_BYTES {
+        return None;
+    }
+    let map = raw.as_object()?;
+    let is_outline = input.get("outline_only").and_then(Value::as_bool) == Some(true);
+    if is_outline {
+        raw.get("outline")?.as_array()?;
+    } else {
+        if input.get("start").and_then(Value::as_u64).is_some() && input.get("start") == input.get("end") {
+            return None;
+        }
+        read_body_matches(map)?;
+    }
+    let line_number = |s: &str| s.split_once(": ")?.0.parse::<u64>().ok();
+    let mut cut = MAX_BYTES;
+    while !numbered.is_char_boundary(cut) { cut -= 1; }
+    let (excerpt, next, partial) = match numbered[..cut].rfind('\n') {
+        Some(i) => (&numbered[..i], line_number(&numbered[i + 1..])?, false),
+        None => (&numbered[..cut], line_number(numbered)?, true),
+    };
+    let end = line_number(excerpt.rsplit('\n').next()?)?;
+    let mut view = Value::Object(map.iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "content" | "numbered_content" | "outline"))
+        .map(|(k, v)| (k.clone(), v.clone())).collect());
+    view["numbered_content"] = json!(excerpt);
+    view["end_line"] = json!(end);
+    view["output_truncated"] = json!(true);
+    view["next_start"] = json!(next);
+    if partial {
+        view["partial_line"] = json!(true);
+        view["hint"] = json!("Read that line with start=end=next_start for the full text (omit outline_only).");
+    } else {
+        view["hint"] = json!("Continue with start=next_start (omit outline_only); check rev_short is unchanged.");
+    }
+    Some(view)
+}
+
 /// Apply feature-aware projection without workspace context.
 pub fn project_tool_result_with_features<'a>(
     tool_name: &str,
@@ -316,6 +362,31 @@ mod tests {
         let error = json!({"code":"STALE_REVISION", "detail":{"actual_rev_short":"latest"}});
         assert!(matches!(project_file_mutation_ack("h.edit", &error), Cow::Borrowed(_)));
         assert_eq!(compact_file_mutation_ack("zero", None, ""), json!({"path":"zero", "ok":true}));
+    }
+
+    #[test]
+    fn classic_read_preview_bounds_only_model_view_with_real_line_continuations() {
+        let long = "中".repeat(14_000);
+        let raw = json!({"path":"a", "rev_short":"abcd", "start_line":3, "end_line":4,
+            "content":format!("short\n{long}"), "numbered_content":format!("3: short\n4: {long}")});
+        let view = classic_read_preview("read", &json!({}), &raw).unwrap();
+        assert_eq!(view["numbered_content"], "3: short");
+        assert_eq!(view["end_line"], 3);
+        assert_eq!(view["next_start"], 4);
+        assert_eq!(view["rev_short"], "abcd");
+        assert!(view.get("content").is_none());
+        assert!(raw["content"].as_str().unwrap().ends_with(&long));
+        let single = json!({"start_line":4, "end_line":4, "content":long, "numbered_content":format!("4: {long}")});
+        let partial = classic_read_preview("read", &json!({"start":4}), &single).unwrap();
+        assert_eq!(partial["partial_line"], true);
+        assert_eq!(partial["next_start"], 4);
+        assert!(partial["numbered_content"].as_str().unwrap().ends_with('中'));
+        assert!(classic_read_preview("read", &json!({"start":4,"end":4}), &single).is_none());
+        assert!(classic_read_preview("other", &json!({}), &raw).is_none());
+        let outline = json!({"outline":[{},{}],"numbered_content":format!("3: x\n52: {long}")});
+        let outline = classic_read_preview("read", &json!({"outline_only":true}), &outline).unwrap();
+        assert_eq!(outline["next_start"], 52);
+        assert!(outline.get("outline").is_none());
     }
 
     fn read_fixture() -> Value {

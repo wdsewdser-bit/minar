@@ -2,7 +2,7 @@ import { For, Show, createEffect, onCleanup, type JSX } from "solid-js";
 import { pasteHandling } from "./attachmentsCore.ts";
 import { formatQuotaResetClock, type ExpiringQuotaWindow } from "./usageCore.ts";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
-import { contextRingInfo } from "./turnCore.ts";
+import { contextRingInfo, windowLabel, type SessionWindow } from "./turnCore.ts";
 import type { DecisionSettings } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
 import type { AutoTierSelection, ContextUsage, ModelPoolItem, PendingPermission, PermissionDecision, TierBindingInfo, TierBindingTarget } from "./types.ts";
@@ -198,14 +198,17 @@ export function QuotaExpiry(props: { expiring: ExpiringQuotaWindow; nowMs?: numb
 }
 
 /** 状态行最左的上下文用量圆环，悬停/点按显示具体用量 / Context usage ring with an on-hover detail. */
-export function ContextRing(props: { usage?: ContextUsage | null }) {
+export function ContextRing(props: { usage?: ContextUsage | null; window?: SessionWindow }) {
   const info = () => contextRingInfo(props.usage);
+  const label = () => (props.window ? windowLabel(props.window) + "。 " : "") + (info()?.label ?? "");
   const R = 7;
   const C = 2 * Math.PI * R;
   return (
     <Show when={info()}>
       {(i) => (
-        <span class={`ctx-ring tone-${i().tone}`} tabindex="0" role="img" aria-label={i().label} data-tip={i().label}>
+        <span class={`ctx-ring tone-${i().tone}`} tabindex="0" role="img" aria-label={label()} data-tip={label()}
+          onClick={e => e.currentTarget.focus()} onKeyDown={e => { if (e.key === "Escape") e.currentTarget.blur(); }}>
+          <Show when={props.window}>{win => <span class="ctx-pct">窗 {win().number}{win().fromStart ? "" : "+"}</span>}</Show>
           <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
             <circle cx="9" cy="9" r={R} class="ctx-track" />
             <Show when={i().percent !== null} fallback={<circle cx="9" cy="9" r={R} class="ctx-unknown" stroke-dasharray="2 3" />}>

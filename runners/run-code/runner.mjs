@@ -274,6 +274,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
           } else {
             try {
               const parsed = _JSON_parse(resJson);
+              if (tool === "h.read_many" && _Array_isArray(parsed)) {
+                for (const item of parsed) bridge("registerToolResult", "h.read", item);
+              }
               if ((tool === "h.read" || tool === "h.bash" || tool === "h.grep") && parsed !== null && typeof parsed === "object" && !_Array_isArray(parsed)) {
                 bridge("registerToolResult", tool, parsed);
               }
@@ -371,6 +374,14 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.outline_only !== undefined) payload.outline_only = _Boolean(opts.outline_only);
       }
       return invokeHost("h.read", payload);
+    },
+    read_many: function read_many(files) {
+      if (!_Array_isArray(files) || !files.length || files.length > 64) {
+        return _Promise.reject(makeCodedError("INVALID_ARGUMENT", "read_many expects 1..64 files"));
+      }
+      const reads = [];
+      for (const file of files) reads.push(typeof file === "string" ? { path: file } : file);
+      return invokeHost("h.read_many", { reads });
     },
     grep: function grep(pattern, opts = {}) {
       const payload = { pattern };
@@ -478,8 +489,21 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.cwd !== undefined) payload.cwd = opts.cwd;
         if (opts.timeout_ms !== undefined) payload.timeout_ms = opts.timeout_ms;
         if (opts.shell !== undefined) payload.shell = opts.shell;
+        if (opts.pipefail !== undefined) payload.pipefail = opts.pipefail;
       }
       return invokeHost("h.bash", payload);
+    },
+    // The short form is a projection, not an alternative execution path.
+    sh: async function sh(cmd, opts) {
+      const r = await h.bash(cmd, opts);
+      const result = { status: r.status, exit_code: r.exit_code ?? null, stdout: r.stdout, stderr: r.stderr };
+      if (r.warnings) result.warnings = r.warnings;
+      if (r.stdout_truncated || r.stderr_truncated) {
+        result.stdout_truncated = r.stdout_truncated;
+        result.stderr_truncated = r.stderr_truncated;
+        if (r.evidence_handle) result.evidence_handle = r.evidence_handle;
+      }
+      return result;
     },
     daemon_start: function daemon_start(id, cmd, opts = {}) {
       const payload = { id, cmd };

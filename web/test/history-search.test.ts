@@ -66,3 +66,29 @@ test("a human queue input can serve as a read-only history anchor", async () => 
     { text: "用户正文", next_offset: null });
   assert.equal(calls.length, 1);
 });
+
+import { searchHistoryBatch } from "../src/historySearchCore.ts";
+test("bounded sparse-page continuation never mixes session cursors and labels read-only targets", async () => {
+  const page = {hits:[], next_cursor:"more",through_seq:hit.seq, skipped_messages:1};
+  const {client,calls}=recordingClient([page,{...page,hits:[hit],next_cursor:null},{...page,next_cursor:null}]);
+  const a = {session_id:"a",title:"A"}, b={session_id:"b",title:"B"};
+  const result = await searchHistoryBatch(client,"热部署",[a,b],()=>true);
+  assert.equal(result?.hits[0].target.session_id,"b");
+  assert.equal(result?.skipped,3);
+  assert.deepEqual(result?.remaining,[]);
+  assert.deepEqual(calls.map(([,p])=>[(p as any).session_id,(p as any).cursor]),[["a",undefined],["b",undefined],["a","more"]]);
+  const sparse = recordingClient(Array.from({length:10},(_,i)=>({...page,next_cursor:String(i)})));
+  const first = await searchHistoryBatch(sparse.client,"热部署",[a],()=>true);
+  assert.equal(sparse.calls.length,6);
+  assert.deepEqual(first?.remaining,[{...a,cursor:"5"}]);
+  assert.equal(await searchHistoryBatch(sparse.client,"热部署",[a],()=>false),undefined);
+  assert.equal(sparse.calls.length,6);
+});
+test("non-advancing search cursor and a stale in-flight search stop immediately", async () => {
+  const a={session_id:"a",title:"a",cursor:"same"};
+  const {client,calls}=recordingClient([{hits:[],next_cursor:"same"}, {hits:[hit],next_cursor:"more"}]);
+  await assert.rejects(searchHistoryBatch(client,"热部署",[a],()=>true),/游标/);
+  const pending=searchHistoryBatch(client,"热部署",[a],()=>calls.length<2);
+  assert.equal(await pending,undefined);
+  assert.equal(calls.length,2);
+});

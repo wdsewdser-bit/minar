@@ -356,3 +356,48 @@ test("discards late decompression results from stale connections", async () => {
   assert.equal(notes.length, 0, "stale connection frame must not leak into new connection");
   client.disconnect();
 });
+
+test("broken compact baseline on text and gzip frames retries whole bodies, then pauses until explicit reconnect", async () => {
+  MockWs.instances = [];
+  let paused = 0;
+  const notes: RpcNotification[] = [];
+  const client = new HarnessRpcClient({
+    url: "ws://test.invalid/rpc", WebSocketImpl: MockWs as any,
+    reconnectDelayMs: 50_000, onRecoveryPaused: () => paused++, onNotification: n => notes.push(n),
+  });
+  try {
+    for (let i = 0; i < 4; ++i) {
+      const opening = client.connect();
+      const ws = MockWs.instances.at(-1)!;
+      ws.open();
+      const init = JSON.parse(ws.sent[0]);
+      assert.equal(init.params.features.includes("baseline_compact_v1"), i === 0);
+      ws.receiveText(makeInitReply(init.id));
+      await opening;
+      const sub = client.setTimelineSession("s");
+      const rejected = i < 3 ? assert.rejects(sub, /closed during subscription/) : undefined;
+      await Promise.resolve();
+      const request = JSON.parse(ws.sent[1]);
+      assert.equal(request.params.mode, "baseline");
+      assert.equal(request.params.baseline_checkpoint, undefined);
+      ws.receiveText({id:request.id,result:{}});
+      const snapshot = {method:"subscription.snapshot",params:{
+        chunk_index:"0", complete:true, subscription_key:"sub", cut_gseq:"2",
+        baseline_checkpoint:"discard-me",
+        timeline:i < 3 ? [{type:"message.finalized",data:{message_id:"m",baseline_from_parts:{text:"1"}}}] : [],
+      }};
+      const sync = {method:"subscription.synced", params:{subscription_key:"sub", gseq:"2"}};
+      if (i === 1) { ws.receiveText(sync); ws.receiveGzipArrayBuffer(snapshot); }
+      else { ws.receiveText(snapshot); ws.receiveText(sync); }
+      if (rejected) {
+        await rejected;
+        assert.equal(ws.closedWith[0]?.code, 4002);
+        assert.equal(paused, i === 2 ? 1 : 0);
+        assert.equal(notes.length, 0);
+      } else {
+        await sub;
+        assert.equal(notes[0].type, "baseline.commit");
+      }
+    }
+  } finally { client.disconnect(); }
+});

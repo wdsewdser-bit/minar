@@ -1578,28 +1578,35 @@ async fn w12_review_failure_preserves_batch_report_preflight_and_structured_erro
     assert_eq!(v_broken["preflight"]["status"], "failed");
     assert!(!v_broken["diagnostics"].as_array().unwrap().is_empty());
 
-    // 3. Runner crash after writing kept.mjs -> RUNNER_CRASHED still reports applied_file_changes=1 and preflight Passed
-    let res_crash = runner
-        .execute(
-            CallId::new("rc-crash-after-write"),
-            "run_code".into(),
-            json!({
-                "code": "await h.write('kept.mjs', 'export const n = 1;'); queueMicrotask(() => { throw new Error('crash'); }); await new Promise(() => {});",
-                "rationale": "Verify runner crash preserves BatchReport applied_file_changes and preflight"
-            }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(res_crash.is_error);
-    assert_eq!(res_crash.applied_file_changes, 1);
-    assert_eq!(res_crash.preflight_status, Some(PreflightCompileStatus::Skipped));
-    assert!(root.join("kept.mjs").exists());
-    let v_crash: Value = serde_json::from_str(&res_crash.output).unwrap();
-    assert_eq!(v_crash["ok"], false);
-    assert_eq!(v_crash["error"]["code"], "RUNNER_CRASHED");
-    assert_eq!(v_crash["applied_writes_retained"], true);
-    assert_eq!(v_crash["applied_changes"].as_array().unwrap().len(), 1);
-    assert_eq!(v_crash["preflight"]["status"], "skipped");
+    // 3. Preserve the actual preflight verdict on a runner crash. JSON is
+    // checked in process, while plain text has no checker. A valid .mjs
+    // file was a poor skipped-check fixture: node --check can pass it.
+    for (path, expected, status) in [
+        ("kept.json", PreflightCompileStatus::Passed, "passed"),
+        ("kept.txt", PreflightCompileStatus::Skipped, "skipped"),
+    ] {
+        let res_crash = runner
+            .execute(
+                CallId::new(format!("rc-crash-after-write-{status}")),
+                "run_code".into(),
+                json!({
+                    "code": format!("await h.write('{path}', '{{}}'); queueMicrotask(() => {{ throw new Error('crash'); }}); await new Promise(() => {{}});"),
+                    "rationale": "Verify runner crash preserves BatchReport applied_file_changes and preflight"
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(res_crash.is_error);
+        assert_eq!(res_crash.applied_file_changes, 1);
+        assert_eq!(res_crash.preflight_status, Some(expected));
+        assert_eq!(std::fs::read_to_string(root.join(path)).unwrap().trim(), "{}");
+        let v_crash: Value = serde_json::from_str(&res_crash.output).unwrap();
+        assert_eq!(v_crash["ok"], false);
+        assert_eq!(v_crash["error"]["code"], "RUNNER_CRASHED");
+        assert_eq!(v_crash["applied_writes_retained"], true);
+        assert_eq!(v_crash["applied_changes"].as_array().unwrap().len(), 1);
+        assert_eq!(v_crash["preflight"]["status"], status);
+    }
 }
 
 // ── W14 r1 回归：重启续接 / 取消归档 / 旧 run 停止（P1/P2） ──
@@ -3302,6 +3309,12 @@ node mock_pytest.js %*
         .unwrap();
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("pytest"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     // 1. Flag off: schema byte-identical & verify_targets rejected
     let off_a = serde_json::to_string(&tool_surface_for_features(&HarnessFeatures::vanilla_classic())).unwrap();
     let mut off_b_feat = HarnessFeatures::vanilla_classic();
@@ -3337,8 +3350,9 @@ node mock_pytest.js %*
     assert!(res_off.is_error);
     assert!(res_off.output.contains("CAPABILITY_UNSUPPORTED"));
 
-    let bin = if cfg!(windows) { ".\\\\pytest.cmd" } else { "./pytest" };
+    let bin = if cfg!(windows) { ".\\pytest.cmd" } else { "./pytest" };
 
+    runner.gateway.lock().unwrap().set_pytest_bin(Some(bin.into()));
     // 2. Flag on: run_code h.verify_targets + h.evidence_slice recovery
     feat.lock().unwrap().targeted_verify = true;
     let res_on = runner
@@ -3346,15 +3360,14 @@ node mock_pytest.js %*
             CallId::new("p3-srv-on"),
             "run_code".into(),
             json!({
-                "code": format!(r#"
-                    const v = await h.verify_targets({{
+                "code": r#"
+                    const v = await h.verify_targets({
                         targets: ["tests/pkg/test_tv.py::test_fixed", "tests/pkg/test_tv.py::test_regressed"],
-                        baseline_failures: ["tests/pkg/test_tv.py::test_fixed"],
-                        pytest_bin: "{bin}"
-                    }});
-                    const s = await h.evidence_slice({{ ref: v.evidence_ref, offset: 0, limit: 8192 }});
-                    return {{ v, sliceText: s.text }};
-                "#),
+                        baseline_failures: ["tests/pkg/test_tv.py::test_fixed"]
+                    });
+                    const s = await h.evidence_slice({ ref: v.evidence_ref, offset: 0, limit: 8192 });
+                    return { v, sliceText: s.text };
+                "#,
                 "timeout_ms": 15000
             }),
             CancellationToken::new(),
@@ -3404,7 +3417,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             "@echo off\r\nnode mock_pytest_w11.js %*\r\n",
         )
         .unwrap();
-        ".\\\\pytest_w11.cmd"
+        ".\\pytest_w11.cmd"
     } else {
         std::fs::write(
             root.join("pytest_w11.sh"),
@@ -3466,6 +3479,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
     let bash_off_json: Value = serde_json::from_str(&bash_off.output).unwrap();
     assert!(bash_off_json.get("trace_bundle").is_none());
 
+    runner.gateway.lock().unwrap().set_pytest_bin(Some(bin.into()));
     // 2. Flags on: bash failure includes trace_bundle; run_code verify_targets + patch_proof + invalidation
     {
         let mut guard = feat.lock().unwrap();
@@ -3492,13 +3506,13 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             CallId::new("p3-pp-on"),
             "run_code".into(),
             json!({
-                "code": format!(r#"
-                    const v = await h.verify_targets({{ targets: ["tests/test_calc.py::test_ok"], pytest_bin: "{bin}",
-                        require_exact: true, proof_paths: ["src/calc.py"] }});
-                    const p = await h.patch_proof({{ action: "create", paths: ["src/calc.py"] }});
-                    const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
-                    return {{ p, c1, revision: v.revision }};
-                "#)
+                "code": r#"
+                    const v = await h.verify_targets({ targets: ["tests/test_calc.py::test_ok"],
+                        require_exact: true, proof_paths: ["src/calc.py"] });
+                    const p = await h.patch_proof({ action: "create", paths: ["src/calc.py"] });
+                    const c1 = await h.patch_proof({ action: "verify", patch_id: p.patch_id });
+                    return { p, c1, revision: v.revision };
+                "#
             }),
             CancellationToken::new(),
         )

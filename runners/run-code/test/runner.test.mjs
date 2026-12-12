@@ -1388,3 +1388,33 @@ test("B1: no dropped logs omits truncation fields from exec_result", async () =>
     await runner.close();
   }
 });
+
+test("h.sh delegates to h.bash once, keeps failure and both streams, rejects nested detach", async (t) => {
+  const runner = new RunnerHarness(async () => ({
+    status: "failed", exit_code: 7, stdout: "out\n", stderr: "err\n", output: "out\nerr",
+  }));
+  t.after(() => runner.close());
+  await runner.ready();
+  const r = await runner.exec("sh-short", "return h.sh('check | tail', {cwd:'src', timeout_ms:750, pipefail:true});");
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.value, { status: "failed", exit_code: 7, stdout: "out\n", stderr: "err\n" });
+  const rejected = await runner.exec("sh-detach", "return h.sh('check', {background:true});");
+  assert.equal(rejected.error.code, "INVALID_ARGUMENT");
+  assert.deepEqual(runner.rpcCalls.map(({ tool, args }) => [tool, args]), [
+    ["h.bash", { cmd: "check | tail", cwd: "src", timeout_ms: 750, pipefail: true }],
+  ]);
+});
+
+test("h.read_many sends one ordered workspace-read RPC with a shared result", async (t) => {
+  const runner = new RunnerHarness(async () => [{content:"a"}, {content:"b"}]);
+  t.after(() => runner.close());
+  await runner.ready();
+  const r = await runner.exec("grouped", "return (await h.read_many(['a',{path:'b',start:2,end:3}])).map(x=>x.content);");
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.value, ["a", "b"]);
+  const empty = await runner.exec("empty", "return h.read_many([]);");
+  assert.equal(empty.error.code, "INVALID_ARGUMENT");
+  assert.deepEqual(runner.rpcCalls.map(({tool, args})=>[tool,args]), [
+    ["h.read_many", { reads:[{path:"a"},{path:"b",start:2,end:3}] }],
+  ]);
+});

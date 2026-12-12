@@ -113,7 +113,7 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 
 
 const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, withImage = false, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
   const calls = [], ops = [], events = [];
   const teamOps = [], candidatePrompts = [];
   let sentThrough = 0, executionCount = 0;
@@ -144,6 +144,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       return;
     }
     const data = ledgerRejected && args.op === 'prepare' ? { switch: false, ledger_rejected: ledgerRejected }
+      : switchRejected && args.op === 'prepare' ? { switch: false, switch_rejected: switchRejected }
       : exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
       : args.op === 'prepare' || args.op === 'prepare_auto' || args.op === 'prepare_resume' ? {
       switch: args.op === 'prepare_auto' || args.native === 'old-native', token: 'proposal-1', old: 'old-native',
@@ -189,8 +190,8 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       executionCount++;
       yield { type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: 'old-tool-' + idx, content: 'action complete' }] } };
       const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: id });
-      if (ledgerRejected) {
-        assert.deepEqual(decision, { hookSpecificOutput: { hookEventName: 'PostToolBatch', additionalContext: ledgerRejected } });
+      if (ledgerRejected || switchRejected) {
+        assert.deepEqual(decision, { hookSpecificOutput: { hookEventName: 'PostToolBatch', additionalContext: ledgerRejected || switchRejected } });
       } else if (enabled) {
         assert.equal(decision.continue, false);
         yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
@@ -475,4 +476,12 @@ test('startup failure re-offers the update on the next candidate, not on the old
 test('rejected activation does not consume an offer even when the model answered', async () => {
   const run = await exercise({ rejectCommit: true, teamText: '[Team updates]\nSynthetic decision' });
   assert.deepEqual(run.teamOps, [{op:'offer_window'}]);
+});
+
+test('a boundary veto tells the model why its requested context switch was cancelled', async () => {
+  const { calls, ops, events } = await exercise({ switchRejected: 'Context switch cancelled: new work pending' });
+  assert.equal(calls.length, 1);
+  assert.ok(ops.some(op => op.op === 'prepare'));
+  assert.ok(!ops.some(op => op.op === 'commit'));
+  assert.ok(!events.some(e => e.event === 'window_handoff'));
 });
