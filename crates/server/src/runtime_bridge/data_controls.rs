@@ -184,7 +184,9 @@ impl RuntimeService {
             Ok(out)
         })?;
         if !refs.is_empty() && params["force"].as_bool()!=Some(true) {return Ok(json!({"deleted":false,"confirmation_required":true,"references":refs}));}
-        self.registry.delete_catalog_provider(&id)?;
+        // Key deletion may start a process and holds std mutexes; keep it off the async worker.
+        let registry=Arc::clone(&self.registry);let delete_id=id.clone();
+        crate::blocking(move||registry.delete_catalog_provider(&delete_id)).await?;
         // Do not refresh/re-resolve actors here: their dangling selection must remain visible.
         Ok(json!({"deleted":true,"confirmation_required":false,"references":refs,"selection_status":"provider_deleted"}))
     }

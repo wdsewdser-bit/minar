@@ -1587,7 +1587,12 @@ impl ProviderRegistry {
                     keeper.remember_native(session_id.clone(), cache_registration.clone(), exact);
                 }
             }
-            let fingerprint = catalog.fingerprint(&entry.id);
+            // Reading the user key may start a process on Windows; keep it off the async worker.
+            let fingerprint = {
+                let catalog = Arc::clone(&catalog);
+                let id = entry.id.clone();
+                tokio::task::spawn_blocking(move || catalog.fingerprint(&id)).await.unwrap_or_default()
+            };
             if let Some(dispatch) = &dispatch { dispatch.begin()?; }
             let inner = match provider.start(wire, cancel).await {
                 Ok(stream) => stream,
