@@ -61,7 +61,11 @@ impl ProviderRegistry {
         let tmp=path.with_extension("json.provider-delete-tmp");
         std::fs::write(&tmp,serde_json::to_vec_pretty(&value)?).map_err(|_|Error::internal())?;
         // Remove stored user credentials, not any upstream OAuth account/subscription login.
-        if !p.api_key_env.is_empty() && !specs.values().any(|other|other.id!=id && other.api_key_env==p.api_key_env) {
+        // A key still read by another provider or by the decision backend stays.
+        let decision_prefix=self.decision.stored_config().api_key_env;
+        let decision_prefix=if decision_prefix.is_empty() {"GEMINI_API_KEY".to_owned()} else {decision_prefix};
+        let used_by_decision=p.api_key_env==decision_prefix || (1..=32).any(|i|p.api_key_env==format!("{decision_prefix}_{i}"));
+        if !p.api_key_env.is_empty() && !used_by_decision && !specs.values().any(|other|other.id!=id && other.api_key_env==p.api_key_env) {
             harness_providers::catalog::delete_user_key(&p.api_key_env).map_err(|_|Error::rpc(-32000,"KEY_DELETE_FAILED"))?;
         }
         let key=format!("provider_deleted:{id}");let auth_key=format!("provider_auth:{id}");
