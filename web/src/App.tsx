@@ -1982,7 +1982,8 @@ export function App() {
     onThinking: (level: ThinkingLevel) => {
       const raw = currentTarget();
       const t = displayTarget(raw, providers().find(p => p.provider_id === raw.provider_id));
-      const explicit = t.model_id !== raw.model_id ? { explicit_model: t.provider_id + "/" + t.model_id } : {};
+      const explicit = level === "persistent" || t.model_id !== raw.model_id
+        ? { explicit_model: t.provider_id + "/" + t.model_id } : {};
       void changeSession({ ...explicit, thinking: level, ...(selection().effort_auto ? { auto_tier_selection: { ...selection(), effort_auto: false } } : {}) }, { ...t, default_thinking: level });
     },
     onAutoThinking: controlsProps().onAutoThinking,

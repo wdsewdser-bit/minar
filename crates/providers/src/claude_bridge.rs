@@ -378,6 +378,7 @@ fn bridge_effort_params(thinking: ThinkingLevel) -> (Option<&'static str>, Optio
         ThinkingLevel::High => (Some("high"), Some(8192)),
         ThinkingLevel::XHigh => (Some("xhigh"), Some(16384)),
         ThinkingLevel::Max => (Some("max"), Some(16384)),
+        ThinkingLevel::Persistent => (None, None),
     }
 }
 

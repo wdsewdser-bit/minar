@@ -283,6 +283,7 @@ pub fn thinking_level_suffix(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::XHigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 
@@ -1649,6 +1650,7 @@ pub fn resolve_openai_reasoning_effort(
             ThinkingLevel::Low => Ok(Some("low")),
             ThinkingLevel::Medium => Ok(Some("medium")),
             ThinkingLevel::High => Ok(Some("high")),
+            ThinkingLevel::Persistent => Err(ProviderError::CapabilityUnsupported { capability: "native ChatGPT 6.3 Persistent is not a standard effort".into() }),
             ThinkingLevel::Max => Ok(Some(if allow_max { "max" } else if allow_xhigh { "xhigh" } else { "high" })),
             ThinkingLevel::XHigh => {
                 if allow_xhigh {

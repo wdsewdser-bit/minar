@@ -6,6 +6,7 @@ pub mod auth;
 pub mod keyring;
 pub mod native;
 pub mod oauth;
+pub mod persistent;
 pub mod quota;
 pub mod session;
 pub use adapter::{ChatGptConfig, ChatGptProvider};

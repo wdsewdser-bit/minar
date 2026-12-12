@@ -313,6 +313,7 @@ pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
         ThinkingLevel::Low => "LOW",
         ThinkingLevel::Medium => "MEDIUM",
         ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => "HIGH",
+        ThinkingLevel::Persistent => "MINIMAL",
     }
 }
 

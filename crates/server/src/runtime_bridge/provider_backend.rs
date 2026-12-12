@@ -65,7 +65,7 @@ impl RuntimeBackend for SessionBackend {
         &self,
         r: &PreparedRequest,
     ) -> Option<harness_runtime::cache_keepalive::Policy> {
-        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire) && self.api_child.is_none()).then(|| self.registry.keeper_policy(r))
+        (!self.registry.cache_keepalive.hot_probes.closed.load(Ordering::Acquire) && self.api_child.is_none() && r.thinking != ThinkingLevel::Persistent).then(|| self.registry.keeper_policy(r))
     }
     fn cache_keepalive_quota(&self, r: &PreparedRequest) -> Option<f64> {
         self.registry.keeper_quota(r)
@@ -514,6 +514,11 @@ impl ProviderRegistry {
     }
 
     fn run_isolated_consult(&self, mut request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        if request.thinking == ThinkingLevel::Persistent {
+            return Box::pin(async { Err(ProviderError::CapabilityUnsupported {
+                capability: "Persistent is not an isolated consultation effort".into(),
+            }) });
+        }
         let provider = self.get_provider(request.provider_id.as_str()).and_then(|entry| {
             // These routes can resume a native transcript or execute tools.
             if matches!(entry.kind.as_str(), "agy" | "claude" | "claude-bridge") { return None; }
@@ -543,6 +548,13 @@ impl ProviderRegistry {
         stable_prefix: Option<StableDeveloperPrefix>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let api_child = child.is_some();
+        let persistent = request.thinking == ThinkingLevel::Persistent;
+        if persistent && (api_child || request.provider_id.as_str() != "chatgpt"
+            || request.model_id != harness_providers::chatgpt::persistent::MODEL) {
+            return Box::pin(async { Err(ProviderError::CapabilityUnsupported {
+                capability: "Persistent requires a root GPT-6.3 Astra ChatGPT subscription session".into(),
+            }) });
+        }
         if self.provider_deleted(request.provider_id.as_str()) {
             return Box::pin(async {
                 Err(ProviderError::Transport {
@@ -583,7 +595,7 @@ impl ProviderRegistry {
             }
         } else { None };
         let mut fallback_reason = None;
-        if !api_child && quota_notice.is_none() && auto_handoff.is_none() && self.catalog_available(request.provider_id.as_str()) == Some(false) {
+        if !persistent && !api_child && quota_notice.is_none() && auto_handoff.is_none() && self.catalog_available(request.provider_id.as_str()) == Some(false) {
             if let Some(store) = self.store() {
                 let route:Option<(String,String,String,String,String)>=store.read_with(|c|{
                     let mut q=c.prepare("SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1")?;
@@ -1542,7 +1554,11 @@ impl ProviderRegistry {
                 wire.payload["store"] = json!(false);
             }
             // Confirmed rules are sent only on real requests, never via idle wire replay.
-            let mut exact_wire = (!has_constraint).then(|| wire.clone());
+            // A dormant cache probe must never replay a real Persistent inference request.
+            if persistent {
+                keeper.native.lock().expect("cache native").remove(&session_id);
+            }
+            let mut exact_wire = (!has_constraint && !persistent).then(|| wire.clone());
             if !child.as_ref().is_some_and(|c| c.resident) {
                 if let Some(exact) = exact_wire.take() {
                     keeper.remember_native(session_id.clone(), cache_registration.clone(), exact);
