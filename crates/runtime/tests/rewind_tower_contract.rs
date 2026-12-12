@@ -3111,6 +3111,85 @@ async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state
     );
 }
 
+#[tokio::test]
+async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-revert-comp-noop".to_string());
+    let workspace_id = WorkspaceId("ws-revert-comp-noop".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    fs::write(ws_root.join("a.txt"), b"v1-original").unwrap();
+
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![],
+    ));
+    let tools = Arc::new(ScriptedToolRunner::new(vec![]));
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
+    handle.submit_turn(TurnRequest::new("Baseline turn")).await.unwrap();
+    let cp0 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+
+    // a.txt 被改写；d.txt 由 agent 新建后又删除，回退前后磁盘上都不存在。
+    record_disk_and_store_write(
+        &store, &workspace_id, &session_id, &ws_root,
+        "a.txt", "replace", Some(b"v1-original"), Some(b"v2-agent-edit"), 1, true,
+    );
+    record_disk_and_store_write(
+        &store, &workspace_id, &session_id, &ws_root,
+        "d.txt", "create", None, Some(b"agent-created-d"), 2, true,
+    );
+    record_disk_and_store_write(
+        &store, &workspace_id, &session_id, &ws_root,
+        "d.txt", "delete", Some(b"agent-created-d"), None, 3, true,
+    );
+    handle.submit_turn(TurnRequest::new("Mutate files")).await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    struct FailOnCommit;
+    impl RestoreApplyHook for FailOnCommit {
+        fn before_apply(&self, _abs_path: &Path) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+        fn before_store_commit(&self) -> Result<(), StoreError> {
+            Err(StoreError::InvalidArgument("forced final tx commit failure".to_string()))
+        }
+    }
+    let req = RevertRequest {
+        session_id: session_id.clone(),
+        target: RevertTarget::Checkpoint(cp0),
+        mode: RevertMode::Both,
+        workspace_root: Some(ws_root.clone()),
+        context_revert_mode: ContextRevertMode::Truncate,
+        expected_seq: None,
+        operation_id: None,
+    };
+    let cfg = test_context_config(200_000, ContextLimits::default());
+    let err = execute_store_revert_with_hook(
+        &store,
+        &req,
+        &cfg,
+        &HarnessFeatures::default(),
+        Some(Arc::new(FailOnCommit)),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("forced final tx commit failure"), "{err}");
+    assert!(!err.contains("disk compensation failed"), "{err}");
+    assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"v2-agent-edit");
+    assert!(!ws_root.join("d.txt").exists());
+
+    // 补偿成功后挂起的回退意图已清除，后续文件回退不会被“仍需恢复”拒绝。
+    execute_store_revert_with_hook(&store, &req, &cfg, &HarnessFeatures::default(), None)
+        .expect("follow-up revert must not be blocked by a stale rewind intent");
+    assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"v1-original");
+    assert!(!ws_root.join("d.txt").exists());
+}
+
 #[test]
 fn rewind_crash_recovery_respects_the_commit_boundary() {
     use harness_runtime::rewind::recover_interrupted_reverts;

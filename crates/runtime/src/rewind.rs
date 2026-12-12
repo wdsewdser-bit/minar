@@ -1603,11 +1603,14 @@ fn compensate_restored_files(
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        failures.push((
-                            item.path_display.clone(),
-                            "restored file disappeared externally before compensation delete"
-                                .to_string(),
-                        ));
+                        // 回退本身也让该路径保持缺失（agent 新建后又删除）时，缺失即回退前状态。
+                        if item.restored_disk_blake3.is_some() {
+                            failures.push((
+                                item.path_display.clone(),
+                                "restored file disappeared externally before compensation delete"
+                                    .to_string(),
+                            ));
+                        }
                     }
                     Err(err) => {
                         failures.push((item.path_display.clone(), err.to_string()));
