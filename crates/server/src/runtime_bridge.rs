@@ -103,7 +103,7 @@ mod permissions;
 mod permission_inbox;
 mod tool_dispatch;
 
-pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "高上下文（>=90k tokens）下连续多步未产生文件修改；若是编码任务，请收敛目标、合并写入并验证；若是只读分析或审查，忽略本提示。";
+pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "上下文占用较高，连续多轮没有新增读取得到的证据或文件修改。若在重复探索，请收敛范围或验证已有结论；不要为了提示而改文件。";
 use tool_dispatch::canonical_permission_action;
 use tool_dispatch::gateway_slump_signal;
 use tool_dispatch::is_file_write_tool;

@@ -56,6 +56,9 @@ pub(super) struct ReadSummary {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct HSummary {
+    // Host-private progress data, never included in model output or tool.state.
+    #[serde(skip)]
+    pub read_fingerprints: Vec<String>,
     pub total_calls: usize,
     pub by_tool: BTreeMap<String, usize>,
     pub error_count: usize,
@@ -129,7 +132,35 @@ mod ranges {
     }
 }
 
+/// Fingerprint returned evidence, not the JS wrapper/rationale. Avoid re-encoding
+/// full file bodies: the content hash already covers them.
+pub(super) fn read_fingerprint(tool: &str, value: &Value) -> Option<String> {
+    let mut digest = blake3::Hasher::new();
+    digest.update(tool.as_bytes());
+    match tool {
+        "read" => {
+            let (path, rev) = extract_read_hot_file(value)?;
+            if rev.is_empty() { return None; }
+            serde_json::to_writer(&mut digest, &(path, rev, &value["start_line"], &value["end_line"])).ok()?;
+        }
+        "grep" | "glob" => {
+            let hits = value[if tool == "grep" { "matches" } else { "files" }].as_array()?;
+            if hits.is_empty() { return None; }
+            serde_json::to_writer(&mut digest, hits).ok()?;
+        }
+        _ => return None,
+    }
+    Some(digest.finalize().to_hex().to_string())
+}
+
+pub(super) fn command_fingerprint(args: &Value) -> String {
+    let mut digest = blake3::Hasher::new();
+    let _ = serde_json::to_writer(&mut digest, &("bash", &args["cmd"], &args["cwd"], &args["shell"]));
+    digest.finalize().to_hex().to_string()
+}
+
 struct CallMeta {
+    command_fingerprint: Option<String>,
     fallback_path: String,
     read_outline_only: bool,
     read_has_range: bool,
@@ -148,6 +179,7 @@ impl HSummaryTracker {
 
     fn extract_meta(canonical: &str, args: &Value) -> CallMeta {
         CallMeta {
+            command_fingerprint: (canonical == "bash").then(|| command_fingerprint(args)),
             fallback_path: args
                 .get("path")
                 .and_then(Value::as_str)
@@ -197,6 +229,13 @@ impl HSummaryTracker {
         meta: &CallMeta,
         res: std::result::Result<&Value, &ToolsError>,
     ) {
+        if let Ok(value) = res {
+            if let Some(key) = read_fingerprint(canonical, value).or_else(||
+                meta.command_fingerprint.clone().filter(|_| value["status"] == "succeeded")
+            ) {
+                self.summary.read_fingerprints.push(key);
+            }
+        }
         self.summary.total_calls += 1;
         *self.summary.by_tool.entry(canonical.to_owned()).or_insert(0) += 1;
 

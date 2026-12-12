@@ -298,6 +298,11 @@ impl ToolRunner for SessionToolRunner {
         self.behavior_gate_subagent_exposed
             .store(subagent_exposed, std::sync::atomic::Ordering::Relaxed);
     }
+    fn on_behavior_gate_sdk_batch(&self, batch: &(String, String)) {
+        if let Some(gate) = self.behavior_gate.lock().expect("behavior_gate").as_ref() {
+            gate.lock().expect("behavior_gate lock").observe_sdk_batch(&self.session_id, batch);
+        }
+    }
     fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         Some(Arc::clone(&self.behavior_gate_context_tokens))
     }
@@ -2229,7 +2234,9 @@ impl SessionToolRunner {
 
         // 1) NoStateChangeRepeat
         if let Some(ref key) = repeat_key {
-            if gate.check_repeat_since_write(&self.session_id, key) {
+            if gate.check_repeat_since_write(&self.session_id, key)
+                && gate.claim_advisory(&self.session_id, &harness_runtime::RuleId::NoStateChangeRepeat, now_ms)
+            {
                 match gate.evaluate_pre_exec(
                     features,
                     &self.session_id,
@@ -2254,8 +2261,10 @@ impl SessionToolRunner {
         }
 
         // 2) HighContextStall
-        let streak = gate.no_write_streak(&self.session_id);
-        if context_tokens >= 90_000 && streak >= 6 {
+        if !ctx.user_readonly_intent && hint.is_none()
+            && gate.stalled(&self.session_id, context_tokens, &harness_runtime::RuleId::HighContextStall)
+            && gate.claim_advisory(&self.session_id, &harness_runtime::RuleId::HighContextStall, now_ms)
+        {
             // 不硬塞 h.edit：分析型任务会被诱导去改本不该改的文件
             let suggested = subagent_exposed.then(|| "subagent".to_owned());
             match gate.evaluate_pre_exec(
@@ -2285,8 +2294,9 @@ impl SessionToolRunner {
             && !forbids_delegation
             && !is_mutating_tool(name)
             && name != "subagent"
-            && context_tokens >= 60_000
-            && streak >= 8
+            && hint.is_none()
+            && gate.stalled(&self.session_id, context_tokens, &harness_runtime::RuleId::SubagentDelegation)
+            && gate.claim_advisory(&self.session_id, &harness_runtime::RuleId::SubagentDelegation, now_ms)
         {
             match gate.evaluate_pre_exec(
                 features,
@@ -2404,6 +2414,11 @@ impl SessionToolRunner {
         if applied_changes > 0 {
             gate.record_effective_write(&self.session_id);
         } else {
+            if let Some(summary) = h_summary {
+                for fingerprint in &summary.read_fingerprints {
+                    gate.record_read_progress(&self.session_id, fingerprint);
+                }
+            }
             gate.record_no_write_step(&self.session_id);
         }
         let micro_hint = if let Some(summary) = h_summary {
@@ -2468,6 +2483,16 @@ impl SessionToolRunner {
             if applied_changes > 0 {
                 gate.record_effective_write(&self.session_id);
             } else {
+                if let Some((name, args, result)) = read_check {
+                    let action = canonical_permission_action(name);
+                    let observed = super::run_code_host::read_fingerprint(action, result).or_else(||
+                        (action == "bash" && result["status"] == "succeeded")
+                            .then(|| super::run_code_host::command_fingerprint(args))
+                    );
+                    if let Some(key) = observed {
+                        gate.record_read_progress(&self.session_id, &key);
+                    }
+                }
                 gate.record_no_write_step(&self.session_id);
             }
             if pending_hint.is_none() {

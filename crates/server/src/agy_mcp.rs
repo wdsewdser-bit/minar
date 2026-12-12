@@ -719,6 +719,9 @@ async fn execute_mcp_tool(
     }
     let history_input = window.map(|_| args.clone());
     let hint_batch = match window { Some(w) => w.hint_batch().await, None => None };
+    if let Some(batch) = &hint_batch {
+        reg.tool_runner.on_behavior_gate_sdk_batch(batch);
+    }
     let special = if let Some(deploy) = deploy {
         Some((hot::enqueue_deploy(deploy, &reg.session_id, &args).await, true))
     } else if team_tool {

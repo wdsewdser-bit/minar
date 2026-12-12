@@ -309,6 +309,8 @@ pub trait ToolRunner: Send + Sync + 'static {
     }
     /// 同步 Actor 计算的上下文 token 估算及子代理工具面暴露状态。
     fn on_behavior_gate_context(&self, _context_tokens: u64, _subagent_exposed: bool) {}
+    /// Associate bridge tools with one native model response, when observed.
+    fn on_behavior_gate_sdk_batch(&self, _batch: &(String, String)) {}
     /// 返回用于流式用量实时回写的原子槽（仅 soft_gate 开启时使用）。
     fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
         None
@@ -3199,6 +3201,9 @@ where
                 });
             self.tools
                 .on_behavior_gate_context(context_tokens, subagent_exposed);
+            if let Some(gate) = &self.behavior_gate {
+                gate.lock().expect("behavior gate").begin_model_response(self.session_id.as_str(), window, self.current_epoch_no());
+            }
             self.tools.behavior_gate_context_sink()
         } else {
             None
@@ -4284,6 +4289,9 @@ where
     }
 
     fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
+        if let Some(gate) = &self.behavior_gate {
+            gate.lock().expect("behavior gate").finish_model_turn(self.session_id.as_str());
+        }
         turn.input_control.hard_stop(); // Retire this native lease even if the next run changes providers.
         if std::mem::take(&mut self.job_wake_deferred) { self.job_wake.notify_one(); }
         // A job notice that directly follows this run continues its work, so it keeps the tier or
