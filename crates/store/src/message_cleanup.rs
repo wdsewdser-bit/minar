@@ -32,6 +32,13 @@ fn protect_backup(path: &Path) -> std::io::Result<()> {
 fn snapshot(conn: &Connection, root: &Path) -> Result<(), StoreError> {
     let backup = root.join("before-w16d-r2-message-cleanup.sqlite");
     let staging = backup.with_extension("sqlite.partial");
+    // A leftover staging file (killed during VACUUM INTO) is never a finished
+    // recovery point; keeping it would fail every later start.
+    match std::fs::remove_file(&staging) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -46,9 +53,20 @@ fn snapshot(conn: &Connection, root: &Path) -> Result<(), StoreError> {
         let path = staging.to_str().ok_or_else(|| StoreError::InvalidArgument("non-UTF8 cleanup staging path".into()))?;
         conn.execute("VACUUM INTO ?1", [path])?;
         std::fs::OpenOptions::new().write(true).open(&staging)?.sync_all()?;
-        // Never overwrite a previous recovery point or a manual replacement.
-        std::fs::hard_link(&staging, &backup)?;
-        Ok(())
+        // Never overwrite a previous recovery point or a manual replacement:
+        // the marker is still missing, so add a numbered copy beside it.
+        let mut attempt = 0u32;
+        loop {
+            let target = if attempt == 0 {
+                backup.clone()
+            } else {
+                root.join(format!("before-w16d-r2-message-cleanup-{attempt}.sqlite"))
+            };
+            match std::fs::hard_link(&staging, &target) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
+                result => return Ok(result?),
+            }
+        }
     })();
     let _ = std::fs::remove_file(&staging);
     result
@@ -141,7 +159,21 @@ fn snapshot_is_restricted_and_never_replaces_an_existing_copy() {
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
     }
     db.execute("INSERT INTO demo VALUES (2)", []).unwrap();
-    assert!(snapshot(&db, dir.path()).is_err());
+    snapshot(&db, dir.path()).unwrap();
+    let count = |path: &Path| Connection::open(path).unwrap().query_row("SELECT count(*) FROM demo", [], |r|r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count(&file), 1);
+    assert_eq!(count(&dir.path().join("before-w16d-r2-message-cleanup-1.sqlite")), 2);
+    assert!(!file.with_extension("sqlite.partial").exists());
+}
+
+#[test]
+fn snapshot_replaces_a_stale_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE demo(id INTEGER); INSERT INTO demo VALUES (1);").unwrap();
+    let file = dir.path().join("before-w16d-r2-message-cleanup.sqlite");
+    std::fs::write(file.with_extension("sqlite.partial"), b"interrupted").unwrap();
+    snapshot(&db, dir.path()).unwrap();
     assert_eq!(Connection::open(&file).unwrap().query_row("SELECT count(*) FROM demo", [], |r|r.get::<_, i64>(0)).unwrap(), 1);
     assert!(!file.with_extension("sqlite.partial").exists());
 }
