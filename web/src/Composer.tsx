@@ -240,7 +240,8 @@ export function Composer(props: {
   sending?: boolean;
   retrySend?: boolean;
   disconnected?: boolean;
-  onBlockedSend?: (reason: "sending" | "disconnected" | "unsupported") => void;
+  onBlockedSend?: (reason: "sending" | "disconnected" | "unsupported" | "route") => void;
+  routeChecking?: boolean;
   sendUnsupported: boolean;
   running: boolean;
   delivery: "queue" | "steer";
@@ -278,6 +279,10 @@ export function Composer(props: {
     }
     if (props.sendUnsupported) {
       props.onBlockedSend?.(props.disconnected ? "disconnected" : "unsupported");
+      return;
+    }
+    if (props.routeChecking) {
+      props.onBlockedSend?.("route");
       return;
     }
     form?.requestSubmit();
@@ -337,8 +342,8 @@ export function Composer(props: {
               type="submit"
               class={`send-btn${props.sending ? " is-sending" : ""}`}
               aria-label={sendLabel()}
-              title={props.disconnected ? "连接已断开，等待重新连接" : props.sendUnsupported ? "当前服务不支持发送" : sendLabel()}
-              disabled={props.sending || props.sendUnsupported || (!props.retrySend && ((!props.text.trim() && !props.hasAttachments) || props.attachmentsReady === false))}
+              title={props.disconnected ? "连接已断开，等待重新连接" : props.sendUnsupported ? "当前服务不支持发送" : props.routeChecking ? "正在检查当前模型" : sendLabel()}
+              disabled={props.sending || props.sendUnsupported || props.routeChecking || (!props.retrySend && ((!props.text.trim() && !props.hasAttachments) || props.attachmentsReady === false))}
             >
               <Show when={props.sending} fallback={props.retrySend ? <span class="send-text">重试确认</span> : <Icon name="send" size={16} />}>
                 <span class="spinner sm" aria-hidden="true" />

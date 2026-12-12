@@ -306,6 +306,199 @@ fn base_prepared_request(provider: &str, model: &str) -> PreparedRequest {
 }
 
 #[tokio::test]
+async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
+    use harness_types::features::{tool_surface_for_features, HarnessFeatures};
+
+    fn frame(sse: &mut String, kind: &str, mut payload: Value) {
+        payload["type"] = json!(kind);
+        sse.push_str(&format!("event: {kind}\ndata: {payload}\n\n"));
+    }
+
+    fn reply(id: &str, tool_cases: &[Value], stop_reason: &str) -> MockOutcome {
+        let mut sse = String::new();
+        frame(
+            &mut sse,
+            "message_start",
+            json!({
+                "message": {"id": id, "type": "message", "role": "assistant",
+                    "usage": {"input_tokens": 11, "output_tokens": 0}}
+            }),
+        );
+        for (index, case) in tool_cases.iter().enumerate() {
+            frame(
+                &mut sse,
+                "content_block_start",
+                json!({
+                    "index": index,
+                    "content_block": {"type":"tool_use", "id":case["id"], "name":"run_code", "input":{}}
+                }),
+            );
+            frame(
+                &mut sse,
+                "content_block_delta",
+                json!({
+                    "index": index,
+                    "delta": {"type":"input_json_delta", "partial_json":case["input"].to_string()}
+                }),
+            );
+            frame(&mut sse, "content_block_stop", json!({"index": index}));
+        }
+        frame(
+            &mut sse,
+            "message_delta",
+            json!({
+                "delta": {"stop_reason":stop_reason, "stop_sequence":null},
+                "usage": {"output_tokens":4}
+            }),
+        );
+        frame(&mut sse, "message_stop", json!({}));
+        MockOutcome::StreamChunks {
+            bytes: sse.into_bytes(),
+            chunk_size: 17,
+        }
+    }
+
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../bridge/mcp/fixtures/verification-wire.json"
+    ))
+    .unwrap();
+    let transport = MockTransport::with_outcomes(vec![
+        reply("msg_offline_actions", &cases, "tool_use"),
+        reply("msg_offline_done", &[], "end_turn"),
+    ]);
+    let provider = AnthropicProvider::with_transport(anthropic_test_config(), transport.clone());
+    let mut request = base_prepared_request("anthropic", "claude-opus-5-5");
+    let mut features = HarnessFeatures::ultra_saver();
+    features.targeted_verify = true;
+    features.proof_carrying_patch = true;
+    request.tools_schema = tool_surface_for_features(&features);
+    request.messages.truncate(1);
+    let stream = provider
+        .start(
+            provider.prepare(request.clone()).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let events = collect_model_events(stream)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(matches!(
+        events.last(), Some(ModelEvent::Finished { finish_reason, .. }) if finish_reason == "tool_calls"
+    ));
+    let calls: Vec<_> = events
+        .into_iter()
+        .filter_map(|event| match event {
+            ModelEvent::ToolCall {
+                call_id,
+                name,
+                input,
+            } => Some(Block::ToolUse {
+                call_id,
+                name,
+                input,
+                rationale: None,
+            }),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), cases.len());
+    let mut results = Vec::new();
+    for (call, case) in calls.iter().zip(&cases) {
+        let Block::ToolUse {
+            call_id,
+            name,
+            input,
+            ..
+        } = call
+        else {
+            unreachable!()
+        };
+        assert_eq!(call_id.as_str(), case["id"].as_str().unwrap());
+        assert_eq!(name, "run_code");
+        assert_eq!(input, &case["input"]);
+        results.push(Block::ToolResult {
+            call_id: call_id.clone(),
+            content: case["result"].to_string(),
+            is_error: case["is_error"].as_bool().unwrap(),
+            artifact_ref: None,
+            images: Vec::new(),
+        });
+    }
+    // Inject tool outputs directly. Never evaluate the supplied run_code.
+    request.messages.extend([
+        sample_message("offline_calls", 2, Role::Assistant, calls, true, false),
+        sample_message("offline_results", 3, Role::Tool, results, true, false),
+    ]);
+    request.step_id = StepId::new("step_02");
+    let stream = provider
+        .start(provider.prepare(request).unwrap(), CancellationToken::new())
+        .await
+        .unwrap();
+    let events = collect_model_events(stream)
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(matches!(
+        events.last(), Some(ModelEvent::Finished { native_finish_reason: Some(reason), .. }) if reason == "end_turn"
+    ));
+
+    let seen = transport.seen_requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let before = &seen[0].body;
+    let after = &seen[1].body;
+    assert_eq!(before["system"], after["system"]);
+    assert_eq!(before["tools"], after["tools"]);
+    let description = before["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "run_code")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("require_exact") && description.contains("proof_paths"));
+    let wire_results = |payload: &Value| -> Vec<(Value, Value, Value, Value)> {
+        payload["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|msg| {
+                msg["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|block| block["type"] == "tool_result")
+                    .map(|block| {
+                        (
+                            msg["role"].clone(),
+                            block["tool_use_id"].clone(),
+                            block["is_error"].clone(),
+                            block["content"].clone(),
+                        )
+                    })
+            })
+            .collect()
+    };
+    assert!(wire_results(before).is_empty());
+    assert_eq!(
+        wire_results(after),
+        cases
+            .iter()
+            .map(|case| (
+                json!("user"),
+                case["id"].clone(),
+                case["is_error"].clone(),
+                json!(case["result"].to_string())
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
 async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() {
     let raw = fixture_bytes("anthropic_stream.sse");
     let transport = MockTransport::single_stream(raw, 5);
@@ -1983,4 +2176,116 @@ fn p5_long_line_in_small_pieces_parses_like_one_push() {
         assert_eq!(pieces, whole, "chunk size {size}");
         assert!(!parser.has_pending_data());
     }
+}
+
+#[tokio::test]
+async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
+    use harness_types::backend::StableDeveloperPrefix;
+
+    let mut config = responses_test_config();
+    config.stable_developer_prefix = true;
+    let bytes = fixture_bytes("responses_stream.sse");
+    let transport = MockTransport::with_outcomes(vec![
+        MockOutcome::StreamChunks { bytes: bytes.clone(), chunk_size: 64 },
+        MockOutcome::StreamChunks { bytes, chunk_size: 64 },
+    ]);
+    let provider = ResponsesProvider::with_transport(config, transport.clone());
+    let table = CapabilityTable::default();
+    let mut req = base_prepared_request("openai", "gpt-6.3-astra");
+    req.thinking = ThinkingLevel::Max;
+    req.system_layers = vec!["保留原文\r\n".into(), "".into(), "Check evidence.".into()];
+    let stable = StableDeveloperPrefix::capture(&req.system_layers).unwrap();
+    req.system_layers.push("Run A: keep short.".into());
+    req.messages.push(sample_message("call", 4, Role::Assistant, vec![Block::ToolUse {
+        call_id: CallId::new("call-stable"), name: "read".into(), input: json!({"path":"fixture"}),
+        rationale: None,
+    }], true, false));
+    req.messages.push(sample_message("result", 5, Role::Tool, vec![Block::ToolResult {
+        call_id: CallId::new("call-stable"), content: "fixture output".into(),
+        is_error: false, images: vec![], artifact_ref: None,
+    }], true, false));
+    req.messages.push(sample_message("system", 6, Role::System, vec![
+        Block::Text { text: "Late system annotation.".into() },
+        Block::SystemSquash { summary: "Squash summary.".into(), squashed_through_seq: 3 },
+    ], true, false));
+
+    let legacy = provider.prepare(req.clone()).unwrap();
+    let first = provider.prepare_with_stable_developer_prefix(req.clone(), &table, &stable).unwrap();
+    req.system_layers[3] = "Run B: show work.".into();
+    req.messages.push(sample_message("new-user", 7, Role::User,
+        vec![Block::Text { text: "New user content.".into() }], false, false));
+    let second = provider.prepare_with_stable_developer_prefix(req.clone(), &table, &stable).unwrap();
+    assert_eq!(provider.prepare_with_stable_developer_prefix(req, &table, &stable).unwrap(), second);
+
+    for request in [first.clone(), second.clone()] {
+        let stream = provider.start(request, CancellationToken::new()).await.unwrap();
+        let events = collect_model_events(stream).await;
+        assert!(events.iter().any(|event| matches!(event, Ok(ModelEvent::Finished { .. }))));
+    }
+    let captured = transport.seen_requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    let expected_prefix = r#"{"content":[{"text":"保留原文\r\n\n\nCheck evidence.","type":"input_text"}],"role":"developer","type":"message"}"#;
+    for (captured, wire) in captured.iter().zip([&first, &second]) {
+        assert_eq!(captured.url, "https://api.openai.com/v1/responses");
+        assert_eq!(captured.body, wire.payload);
+        assert_eq!(serde_json::to_vec(&captured.body["input"][0]).unwrap(), expected_prefix.as_bytes());
+        assert!(captured.body.get("prompt_cache_options").is_none());
+        assert!(captured.body.get("prompt_cache_key").is_none());
+        assert_eq!(captured.body["reasoning"]["effort"], "max");
+        assert_eq!(captured.body["reasoning"], legacy.payload["reasoning"]);
+        assert_eq!(captured.body["tools"], legacy.payload["tools"]);
+    }
+    assert_eq!(
+        &first.payload["input"].as_array().unwrap()[1..],
+        legacy.payload["input"].as_array().unwrap(),
+    );
+    assert_eq!(second.payload["input"].as_array().unwrap().last().unwrap()["role"], "user");
+    assert_eq!(first.payload["instructions"], "Run A: keep short.\n\nLate system annotation.\n\nSquash summary.");
+    assert_eq!(second.payload["instructions"], "Run B: show work.\n\nLate system annotation.\n\nSquash summary.");
+    let restored = format!("{}\n\n{}",
+        first.payload["input"][0]["content"][0]["text"].as_str().unwrap(),
+        first.payload["instructions"].as_str().unwrap());
+    assert_eq!(legacy.payload["instructions"], restored);
+    assert_ne!(legacy.wire_hash, first.wire_hash);
+}
+
+#[test]
+fn stable_developer_prefix_is_gated_by_opt_in_endpoint_wire_model_and_verified_bytes() {
+    use harness_types::backend::StableDeveloperPrefix;
+
+    let table = CapabilityTable::default();
+    for (flag, base, id, model, mutate, eligible) in [
+        (true, "https://api.openai.com", "direct-custom-id", "gpt-6.3-astra", false, true),
+        (true, "https://api.openai.com/v1/", "openai", "gpt-6.2-astra", false, true),
+        (true, "https://api.openai.com/v1/responses", "openai", "gpt-6.2-sol", false, true),
+        (false, "https://api.openai.com", "openai", "gpt-6.3-astra", false, false),
+        (true, "https://relay.example/v1", "openai", "gpt-6.3-astra", false, false),
+        (true, "https://api.openai.com.relay.example/v1", "openai", "gpt-6.3-astra", false, false),
+        (true, "https://api.openai.com/proxy/v1", "openai", "gpt-6.3-astra", false, false),
+        (true, "https://api.openai.com:444/v1", "openai", "gpt-6.3-astra", false, false),
+        (true, "http://api.openai.com/v1", "openai", "gpt-6.3-astra", false, false),
+        (true, "https://api.openai.com", "chatgpt", "gpt-6.3-astra", false, false),
+        (true, "https://api.openai.com", "openai", "gpt-6.1-sol", false, false),
+        (true, "https://api.openai.com", "openai", "gpt-6.3-astra-relay", false, false),
+        (true, "https://api.openai.com", "openai", "gpt-6.3-astra", true, false),
+    ] {
+        let provider = ResponsesProvider::with_transport(ResponsesConfig {
+            base_url: base.into(), stable_developer_prefix: flag, ..responses_test_config()
+        }, MockTransport::with_outcomes(vec![]));
+        let mut req = base_prepared_request(id, model);
+        let hint = StableDeveloperPrefix::capture(&req.system_layers).unwrap();
+        if mutate {
+            req.system_layers.remove(0);
+            req.system_layers.push("turn-scoped: never make this standing".into());
+        }
+        let legacy = provider.prepare_with_capability_table(req.clone(), &table).unwrap();
+        let candidate = provider.prepare_with_stable_developer_prefix(req, &table, &hint).unwrap();
+        if eligible {
+            assert_eq!(candidate.payload["input"][0]["role"], "developer");
+            assert!(candidate.payload.get("instructions").is_none());
+        } else {
+            assert_eq!(candidate, legacy, "{flag} {base} {id} {model} {mutate}");
+        }
+    }
+    assert!(!ResponsesConfig::default().stable_developer_prefix);
 }

@@ -1,9 +1,15 @@
 //! Cost ledger helpers. Call inside the owning write transaction; errors must propagate.
 use crate::{Store, StoreError};
-use harness_types::{PreparedRequest, TokenUsage};
+use harness_types::{PreparedRequest, TokenUsage, UsageBillingProfile};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use rusqlite::{params, Transaction};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+fn opaque_account_ref(value: Option<&str>) -> Option<String> {
+    value.filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(str::to_owned)
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -29,14 +35,16 @@ pub fn record_usage_in_tx(
 ) -> Result<(), StoreError> {
     let integer = |n: u64| n.min(i64::MAX as u64) as i64;
     tx.execute(
-        "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,input_uncached,cache_write_5m,cache_write_1h,cache_read,output_total,reasoning_output_subset,native_json,cost_policy_json,finalized_at_ms,purpose,provider_id,model_id,cache_write_total)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'{}',?13,?14,?15,?16,?17)
-         ON CONFLICT(run_id,request_key) DO UPDATE SET source=excluded.source,input_uncached=excluded.input_uncached,cache_write_5m=excluded.cache_write_5m,cache_write_1h=excluded.cache_write_1h,cache_read=excluded.cache_read,output_total=excluded.output_total,reasoning_output_subset=excluded.reasoning_output_subset,native_json=excluded.native_json,finalized_at_ms=excluded.finalized_at_ms,model_id=excluded.model_id,cache_write_total=excluded.cache_write_total,quota_bucket_id=excluded.quota_bucket_id",
+        "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,input_uncached,cache_write_5m,cache_write_1h,cache_read,output_total,reasoning_output_subset,native_json,cost_policy_json,finalized_at_ms,purpose,provider_id,model_id,cache_write_total,cache_write_30m,cache_write_12h)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'{}',?13,?14,?15,?16,?17,?18,?19)
+         ON CONFLICT(run_id,request_key) DO UPDATE SET source=excluded.source,input_uncached=excluded.input_uncached,cache_write_5m=excluded.cache_write_5m,cache_write_1h=excluded.cache_write_1h,cache_write_30m=excluded.cache_write_30m,cache_write_12h=excluded.cache_write_12h,cache_read=excluded.cache_read,output_total=excluded.output_total,reasoning_output_subset=excluded.reasoning_output_subset,native_json=excluded.native_json,finalized_at_ms=excluded.finalized_at_ms,provider_id=CASE WHEN excluded.purpose='main' THEN excluded.provider_id ELSE usage.provider_id END,model_id=excluded.model_id,cache_write_total=excluded.cache_write_total,quota_bucket_id=excluded.quota_bucket_id",
         params![format!("usage:{run}:{key}"),run,key,usage.and_then(|u|u.quota_bucket_id.as_ref()).map(|q|q.as_str()).unwrap_or(quota),if usage.is_some(){"reported"}else{"unknown"},
             usage.map(|u|integer(u.input_tokens)),usage.and_then(|u|u.cache_write_5m_tokens).map(integer),usage.and_then(|u|u.cache_write_1h_tokens).map(integer),
             usage.map(|u|integer(u.cache_read_tokens)),usage.map(|u|integer(u.output_tokens)),usage.and_then(|u|u.reasoning_tokens).map(integer),
             json!({"usage":usage,"provider":provider,"model":model,"purpose":purpose}).to_string(),at,purpose,provider,model,
-            usage.filter(|u|u.cache_write_known).map(|u|integer(u.cache_write_tokens))],
+            usage.filter(|u|u.cache_write_known).map(|u|integer(u.cache_write_tokens)),
+            usage.filter(|u|u.cache_write_known).and_then(|u|u.cache_write_30m_tokens).map(integer),
+            usage.filter(|u|u.cache_write_known).and_then(|u|u.cache_write_12h_tokens).map(integer)],
     )?;
     Ok(())
 }
@@ -142,6 +150,19 @@ pub fn project_subagent_usage_in_tx(
 }
 
 /// Owns the request snapshot even if the stream errors, is cancelled, or its future is dropped.
+/// Effective route metadata is captured at dispatch, not inferred from a historical
+/// provider name or current connection settings. An absent route is not billable evidence.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct EffectiveUsageRoute {
+    pub provider_id: String,
+    pub model_id: String,
+    pub kind: String,
+    pub route: String,
+    pub billing_profile: UsageBillingProfile,
+    #[serde(default)]
+    pub quota_bucket_id: Option<String>,
+}
+
 /// An unknown row is inserted before launch; Drop finalizes the latest observed counters.
 pub struct RequestMeter {
     shadow_started_at: Option<i64>,
@@ -151,6 +172,8 @@ pub struct RequestMeter {
     pub usage: Option<TokenUsage>,
     pub usage_is_partial: bool,
     pub actual_model: Option<String>,
+    effective_route: Option<EffectiveUsageRoute>,
+    effective_account_ref: Option<String>,
     pub service_tier: Option<String>,
     pub requested_service_tier: Option<String>,
 }
@@ -168,6 +191,8 @@ impl RequestMeter {
             usage: None,
             usage_is_partial: false,
             actual_model: None,
+            effective_route: None,
+            effective_account_ref: None,
             service_tier: None,
             requested_service_tier: None,
         };
@@ -213,7 +238,50 @@ impl RequestMeter {
     /// Rebind an existing metered request without recording another request start.
     pub fn attach_existing(store: Option<std::sync::Arc<Store>>, request: PreparedRequest,
         usage: Option<TokenUsage>, usage_is_partial: bool, actual_model: Option<String>) -> Self {
-        Self { shadow_started_at: None, write_failed: false.into(), store, request, usage, usage_is_partial, actual_model, service_tier: None, requested_service_tier: None }
+        // The retiring meter checkpointed this exact row before handing off.
+        // Use the stored provenance so an older manifest also remains readable.
+        let saved = store.as_ref().and_then(|store| {
+            store.read_with(|c| Ok(c.query_row(
+                "SELECT native_json FROM usage WHERE run_id=?1 AND request_key=?2",
+                (request.run_id.as_str(), request.step_id.as_str()),
+                |row| row.get::<_, String>(0),
+            ).optional()?)).ok().flatten()
+        }).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_default();
+        Self {
+            shadow_started_at: None, write_failed: false.into(), store, request, usage,
+            usage_is_partial, actual_model,
+            effective_route: serde_json::from_value(saved["effective_route"].clone()).ok(),
+            effective_account_ref: opaque_account_ref(saved["effective_account_ref"].as_str()),
+            service_tier: saved["service_tier"].as_str().map(str::to_owned),
+            requested_service_tier: saved["requested_service_tier"].as_str().map(str::to_owned),
+        }
+    }
+
+    /// Called on the host-produced request_backend event, before any usage.
+    pub fn observe_effective_route(&mut self, identity: &Value) {
+        let Some(provider) = identity["provider_id"].as_str().filter(|s| !s.is_empty()) else { return; };
+        let Some(model) = identity["effective_model_id"].as_str().or_else(|| identity["model_id"].as_str()).filter(|s| !s.is_empty()) else { return; };
+        let Some(kind) = identity["kind"].as_str() else { return; };
+        self.effective_route = Some(EffectiveUsageRoute {
+            provider_id: provider.into(), model_id: model.into(), kind: kind.into(),
+            route: identity["route"].as_str().unwrap_or("unknown").into(),
+            billing_profile: serde_json::from_value(identity["billing_profile"].clone()).unwrap_or_default(),
+            quota_bucket_id: identity["quota_bucket_id"].as_str().map(str::to_owned),
+        });
+        if kind != "chatgpt" {
+            self.effective_account_ref = None;
+        }
+    }
+
+    pub fn effective_provider(&self) -> &str {
+        self.effective_route.as_ref().map_or(self.request.provider_id.as_str(), |route| &route.provider_id)
+    }
+
+    /// The account marker is local-only and bound to the successful adapter, not the current active menu selection.
+    pub fn observe_effective_account(&mut self, account_ref: Option<&str>) {
+        if self.effective_route.as_ref().is_some_and(|route| route.kind == "chatgpt") {
+            self.effective_account_ref = opaque_account_ref(account_ref);
+        }
     }
 
     /// Fence acknowledgment requires success. While parked, dropping this meter must not write.
@@ -232,14 +300,19 @@ impl RequestMeter {
         if let Some(store) = &self.store {
             let shadow_started_at = self.shadow_started_at;
             let req = self.request.clone();
-            let usage = self.usage.clone();
+            let mut usage = self.usage.clone();
             let partial = self.usage_is_partial;
             let service_tier = self.service_tier.clone();
             let requested_service_tier = self.requested_service_tier.clone();
-            let model = self
-                .actual_model
-                .clone()
+            let effective_provider = self.effective_provider().to_owned();
+            let mut effective_route = self.effective_route.clone();
+            let effective_account_ref = self.effective_account_ref.clone();
+            let model = self.actual_model.clone()
+                .or_else(|| effective_route.as_ref().map(|route| route.model_id.clone()))
                 .unwrap_or_else(|| req.model_id.clone());
+            if let Some(route) = effective_route.as_mut() {
+                route.model_id = model.clone();
+            }
             store.write_with(move |tx, _| {
                 let at = now_ms();
                 if let Some(started_at) = shadow_started_at {
@@ -255,16 +328,30 @@ impl RequestMeter {
                         params![private_run, key, model, if partial { "true" } else { "false" }])?;
                     return Ok(());
                 }
+                let effective_bucket = effective_route.as_ref().and_then(|r| r.quota_bucket_id.as_deref())
+                    .unwrap_or(req.quota_bucket_id.as_str());
+                // Adapters can echo the original logical bucket. A genuinely
+                // distinct reported bucket remains more informative.
+                if effective_provider != req.provider_id.as_str() {
+                    if let Some(observed) = usage.as_mut().filter(|u| u.quota_bucket_id.as_ref() == Some(&req.quota_bucket_id)) {
+                        observed.quota_bucket_id = Some(harness_types::QuotaBucketId::new(effective_bucket));
+                    }
+                }
                 record_usage_in_tx(
                     tx,
                     req.run_id.as_str(),
                     req.step_id.as_str(),
                     "main",
-                    req.provider_id.as_str(),
+                    &effective_provider,
                     &model,
-                    req.quota_bucket_id.as_str(),
+                    effective_bucket,
                     usage.as_ref(),
                     at,
+                )?;
+                let requested_route = json!({"provider_id": req.provider_id, "model_id": req.model_id});
+                tx.execute(
+                    "UPDATE usage SET native_json=json_set(native_json,'$.requested_route',json(?3),'$.effective_route',json(?4),'$.effective_account_ref',?5) WHERE run_id=?1 AND request_key=?2",
+                    params![req.run_id.as_str(), req.step_id.as_str(), requested_route.to_string(), json!(effective_route).to_string(), effective_account_ref],
                 )?;
                 if partial {
                     tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2",
@@ -278,10 +365,11 @@ impl RequestMeter {
                     let sid = req.session_id.as_str();
                     let run = req.run_id.as_str();
                     let key = req.step_id.as_str();
-                    let quota = usage.quota_bucket_id.as_ref().unwrap_or(&req.quota_bucket_id);
+                    let quota = usage.quota_bucket_id.as_ref().map_or(effective_bucket, |q| q.as_str());
                     let payload = json!({
                         "usage_id": format!("usage:{run}:{key}"), "run_id": run,
-                        "provider_id": req.provider_id, "service_tier": service_tier, "requested_service_tier": requested_service_tier,
+                        "provider_id": effective_provider, "service_tier": service_tier, "requested_service_tier": requested_service_tier,
+                        "requested_route": requested_route, "effective_route": effective_route,
                         "request_key": key, "quota_bucket_id": quota, "source": "reported",
                         "normalized": {
                             "quota_bucket_id": quota, "source": "reported",
@@ -291,6 +379,8 @@ impl RequestMeter {
                             "cache_write_known": usage.cache_write_known,
                             "cache_write_5m": usage.cache_write_5m_tokens,
                             "cache_write_1h": usage.cache_write_1h_tokens,
+                            "cache_write_30m": usage.cache_write_30m_tokens,
+                            "cache_write_12h": usage.cache_write_12h_tokens,
                             "reasoning_tokens": usage.reasoning_tokens,
                             // Every event replaces the prior snapshot with this request key.
                             "cumulative": true, "partial": partial,

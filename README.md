@@ -14,8 +14,17 @@ Minar 在本机运行；Web、TUI 和 CLI 共用会话、工作区工具与配�
 - **Claude 与 AGY**：Claude 可走默认 Agent SDK，也有功能较少的 Windows 交互 CLI 通道；AGY 支持官方 CLI 单次或常驻交互模式，也可使用本机 Gemini 网关 sidecar。
 - **路由与协作**：模型池有 `low`、`med`、`high`、`xhigh` 四档。可选决策 API 自动调档，或仅记录建议而不改手选。Ultra 提供团队协作与看板；会话可用 `enable_subagents` 关闭子代理与团队能力。
 - **工作区与长会话**：`run_code` 可组合宿主工具，支持后台作业与 MCP 扩展。文件修改留有快照供回退；账本、章节塔和换窗保留关键上下文，断线可重放持久事件。
+- **会话任务约束**：从 Web 输入框下方打开「任务约束」。具有管理和发送权限的设备可以在会话空闲时确认一条最多 1,200 UTF-8 字节的约束，查看确认来源，或替换、停用。约束随会话换窗保留，只用于实际的原生 API 主模型请求，不用于订阅、桥接、子代理或后台保活，且不授予任何工具权限。
 
 详见 [系统架构](./ARCHITECTURE.md) 和 [Claude 桥接协议](./bridge/claude/PROTOCOL.md)。
+
+Ultra 卡片可选择严格 pytest 验收。普通 `named_test` 的 Bash 验收及判断型卡片保持不变；需要严格验收时，负责人可为允许执行的非组长后台卡片指定：
+
+```json
+{"kind":"named_test","cwd":".","exact_pytest":{"targets":["tests/test_example.py::test_expected"],"proof_paths":["src/example.py"]}}
+```
+
+宿主冻结指定测试文件，要求全部精确用例通过，并在结算前重新校验源码、指定配置和测试文件回执。跳过、找不到用例、超时、文件变更或过程失败不算通过，不接受命令退出码或模型文字代替。使用受信的工作区与默认 `pytest`；范围仅限指定文件及测试，不等于完整回归或对测试环境的安全隔离。
 
 ## 环境要求
 
@@ -89,6 +98,8 @@ cd web
 npm run dev
 ```
 
+仅官方 OpenAI Responses API 可手动开启[稳定开发者前缀实验](./docs/responses-stable-prefix.md)，默认关闭；不影响 ChatGPT OAuth 和兼容中转。
+
 ### Windows 部署
 
 `scripts/deploy.ps1` 按提交准备发行版；`-DryRun` 预览计划，`-StageOnly` 只准备发布。普通冷部署会重启服务；`scripts/deploy-busy.mjs` 在同一只读 SQLite 快照里检查父/子回合、运行中的后台作业和待处理的已接纳输入，等待超时则推迟部署。`-Force` 可绕过冷部署的空闲检查。
@@ -131,6 +142,22 @@ harness session set <SESSION_ID> --tier med --effort medium
 harness chatgpt login
 harness chatgpt status
 ```
+
+### 3. 离线核验单会话备份
+
+只对**已经生成且不再写入的独立快照**运行，数据库旁边保留快照自己的 `blobs/`。不要传运行中的数据库，也不要复制认证密钥或配置。核验不会连接服务、启动模型、迁移数据库、执行工具或恢复文件。
+
+```powershell
+harness backup verify --snapshot-db "<快照目录>/data/database.sqlite" --session-id "<SESSION_ID>"
+```
+
+命令只输出汇总 JSON。它检查所选会话的逻辑事件连续性、关联 Blob 的长度和 BLAKE3，并用启动恢复逻辑重建上下文、核对检查点与当前窗口。结果不包含消息、路径、哈希或会话标识。
+
+- `verified`（退出码 0）：上述检查通过，不代表其他会话、原生 SDK 状态或工作区文件可恢复。
+- `partial`（退出码 1）：缺件、内容已清理、校验失败、缺少检查点、结构版本不匹配或超过预算。不要据此覆盖现有数据。
+- `unreadable`（退出码 1）：无法安全打开快照或读取会话，例如存在 WAL、SHM 或日志边文件。参数错误退出码为 2。
+
+单次上限：25 万个逻辑事件、4,096 个检查点、131,072 个引用；事件合计 256 MiB（单条 2 MiB，上下文事件 64 MiB），Blob 合计 512 MiB（单个 16 MiB，按重放次数计算的消息与上下文 128 MiB）。超限只报告 `partial`，不绕过校验。
 
 ## 仓库目录
 

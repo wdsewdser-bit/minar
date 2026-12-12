@@ -316,6 +316,13 @@ pub struct Auth {
     local_login: Arc<Mutex<Option<(String, i64)>>>,
 }
 impl Auth {
+    /// A paired device can request a label and scopes but cannot mint the
+    /// domain-separated ID tied to a loopback local-browser cookie.
+    pub(crate) fn matches_local_browser(headers: &HeaderMap, device: &Device) -> Result<bool> {
+        Ok(browser_cookie(headers)?.filter(|cookie| valid_secret(cookie))
+            .is_some_and(|cookie| device.id == digest(b"harness.local-browser.v1\0", &cookie)))
+    }
+
     pub fn new(store: Store) -> Self {
         Self {
             store,

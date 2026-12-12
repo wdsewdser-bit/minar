@@ -2,20 +2,28 @@ import { backgroundJobsFromEvents } from "./stateCore.ts";
 import { ComposerDrafts, type SubmittedDraft } from "./composerDraftCore.ts";
 import { randomUuid } from "./uuid.ts";
 import { selectContextUsage } from "./turnCore.ts";
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
+import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
-import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, singleFlight, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
+import { PersistentCompanion } from "./PersistentCompanion.tsx";
+import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie, confirmedRevert, undoableRevert, towerAutoLoad, revertOutcome, type RevertReply } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
-import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
+import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, providerAvailability, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
+import { ApprovalInbox } from "./ApprovalInbox.tsx";
+import { approvalInboxAvailable, type InboxSession } from "./approvalInboxCore.ts";
 import { hasActiveModal } from "./modalStack.ts";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
+import { canWithdrawInput, withdrawInput, type InputWithdrawal } from "./inputCancelCore.ts";
 import { SubagentButtons } from "./SubagentButton.tsx";
 import { formatElapsed, idleBackgroundNote, runActivity } from "./runStatusCore.ts";
 import { latestChatGptFast, lastRealRequestAtMs, runCacheRemainingMs, selectExpiringQuotaWindow } from "./usageCore.ts";
+import { RunReceiptDialog } from "./RunReceipt.tsx";
+import { receiptAvailable } from "./runReceiptCore.ts";
 import { MessageList } from "./Messages.tsx";
+import { HistorySearchDialog } from "./HistorySearch.tsx";
+import type { HistorySearchHit } from "./historySearchCore.ts";
 import { ChildSessionOpener, SubagentLive, ToolContentReader, type SubagentLiveInfo } from "./ToolActivity.tsx";
 import { SubagentDetail, SubagentList, SubagentListStatus, TeamCards, childNearBottom, childScroller, followChildSessionEvents, type ChildTab, type ListMemory } from "./SubagentPanel.tsx";
 import { SidePanel, createDocked } from "./SidePanel.tsx";
@@ -24,13 +32,17 @@ import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, QuotaExpiry, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
+import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
+import { constraintPatch } from "./sessionConstraintCore.ts";
+import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
+import { readRevertPreview, revertReviewedParams, type ReviewedRevert } from "./revertPreviewCore.ts";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
 import { applyTheme, notifyPref, setSidebarCollapsed, sidebarCollapsed, themePref, zhOnly, zhReason } from "./prefs.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
 import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
-import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
+import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TimelineMessage, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
 import {
   buildChildSessionView,
   mergeChildEvents,
@@ -203,10 +215,6 @@ export function App() {
   const draftSession = createMemo(() => state().activeSessionId ?? undefined);
   const composerText = () => composerDrafts.get(draftSession());
   const setComposerText = (text: string) => composerDrafts.set(draftSession(), text);
-  createEffect(() => {
-    const sid = draftSession();
-    if (sid) untrack(() => composerDrafts.moveUnassigned(sid));
-  });
   const [autoConfig,setAutoConfig]=createSignal<DecisionSettings>();
   createEffect(()=>{if(ready())void client.call<DecisionSettings>("decision.get",{}).then(setAutoConfig).catch(()=>{});});
   const selection=()=>activeSession()?.auto_tier_selection??{tier_auto:false,effort_auto:false,baseline_tier:activeSession()?.baseline_tier??"med",baseline_effort:activeSession()?.thinking??"medium"};
@@ -273,7 +281,7 @@ export function App() {
     onCleanup(() => { window.removeEventListener("popstate", onPopState); panelNav.dispose(); });
   });
   const [sessionFilter, setSessionFilter] = createSignal<SessionFilter>("active");
-  const [revertTarget, setRevertTarget] = createSignal<{ messageId: string; turn: number; text: string } | null>(null);
+  const [revertTarget, setRevertTarget] = createSignal<{ sessionId: string; messageId: string; turn: number; text: string } | null>(null);
   const [revertMode, setRevertMode] = createSignal<RevertMode>("context_only");
   const [reverting, setReverting] = createSignal(false);
   const [renameTarget, setRenameTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
@@ -282,6 +290,9 @@ export function App() {
   const [tower, setTower] = createSignal<TowerSnapshot | null>(null);
   const [towerBusy, setTowerBusy] = createSignal(false);
   const [revertProblem, setRevertProblem] = createSignal("");
+  const [revertReview, setRevertReview] = createSignal<ReviewedRevert>();
+  const [readingRevertPreview, setReadingRevertPreview] = createSignal(false);
+  let revertPreviewGeneration = 0;
   const [submittingPermissions, setSubmittingPermissions] = createSignal<Record<string, boolean>>({});
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
@@ -298,23 +309,50 @@ export function App() {
   const [deletingSession, setDeletingSession] = createSignal(false);
   const [sendingSessions, setSendingSessions] = createSignal<Record<string, number>>({});
   const isSessionSending = (sid = draftSession()) => isSendSlotActive(sendingSessions(), sid);
-  const sending = () => isSessionSending(draftSession());
+  const sending = () => isSessionSending("") || isSessionSending();
+  createEffect(() => {
+    const sid = draftSession();
+    // During first-send creation only its acknowledgement may assign the home draft.
+    if (sid) untrack(() => {
+      if (!isSessionSending("")) composerDrafts.moveUnassigned(sid);
+    });
+  });
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,SessionChoiceOverride>>({});
-  const providerReady=(id:string)=>providers().some(p=>p.provider_id===id && p.available);
-  const tierReady=(tier:Tier)=>{const t=state().tiers.find(t=>t.tier===tier);return !!t && (providerReady(t.primary.provider_id)||!!t.fallback&&providerReady(t.fallback.provider_id));};
+  const [catalogState, setCatalogState] = createSignal<"pending" | "loaded" | "unknown">("pending");
+  const providerStatus = (id: string) => providers().find(p => p.provider_id === id);
+  const providerReady = (id: string) => providerAvailability(providerStatus(id)) === "ready";
+  const providerUnavailable = (id: string) => {
+    const provider = providerStatus(id);
+    return provider ? providerAvailability(provider) === "unavailable" : catalogState() === "loaded";
+  };
+  const tierReady = (tier: Tier) => {
+    const t = state().tiers.find(t => t.tier === tier);
+    return !!t && (providerReady(t.primary.provider_id) ||
+      providerUnavailable(t.primary.provider_id) && !!t.fallback && providerReady(t.fallback.provider_id));
+  };
   const catalogTargets: Parameters<typeof refreshProviderCatalog>[1] = {
     onProviders: setProviders,
     onTiers: (tiers, availableModels) => dispatch({ type: "tiers.updated", tiers, availableModels }),
+    onCatalogSettled: loaded => setCatalogState(previous => loaded ? "loaded" : previous === "pending" ? "unknown" : previous),
   };
   const refreshProviders = () => refreshProviderCatalog(client, catalogTargets);
   // A hot-switched server answers before its provider check finishes; reload until every entry is checked.
   // Bounded, so a server that never checks (an older backend under a newer page) is not polled forever.
-  const providersUnchecked = () => providers().some((p) => p.checked_at_ms === null);
+  const providersUnchecked = createMemo(() => providers().some(p => providerAvailability(p) === "checking"));
+  const [checkWaitExpired, setCheckWaitExpired] = createSignal(false);
+  createEffect(() => {
+    setCheckWaitExpired(false);
+    if (!ready() || !providersUnchecked()) return;
+    // Older servers can stay unchecked, or a recheck reply can be lost. Once the
+    // local wait budget is spent, let the server validate an explicit send.
+    const timer = setTimeout(() => setCheckWaitExpired(true), 30_000);
+    onCleanup(() => clearTimeout(timer));
+  });
   let providerRechecks = 0;
   createEffect(() => {
-    if (!ready() || !providersUnchecked()) { providerRechecks = 0; return; }
+    if (!ready() || !providers().some(p => providerAvailability(p) === "checking")) { providerRechecks = 0; return; }
     if (providerRechecks++ >= 20) return;
     const timer = setTimeout(() => void safeRpc(refreshProviders), 1500);
     onCleanup(() => clearTimeout(timer));
@@ -352,6 +390,7 @@ export function App() {
         buildVersion.cancel();
         setBuildReloadTarget(undefined);
         setTimelineEnabled(false);
+        setCatalogState("pending");
         clearTimeout(directoryTimer);
         directoryTimer = undefined;
       }
@@ -602,12 +641,13 @@ export function App() {
           });
         }
       }) : undefined;
-      await Promise.all([boot, features]);
+      await boot;
+      if (connection !== client.initResult) return;
+      setTimelineEnabled(true);
+      if (!firstBootstrap) return;
+      await features;
       if (connection !== client.initResult) return;
       bootstrapped = true;
-      setTimelineEnabled(true);
-      // 没有会话时停在首页，等用户选好工作目录发第一条消息再建 / With no sessions we stay on the home screen; the first message creates one.
-      if (!firstBootstrap) return;
       await safeRpc(async () => {
         const usageSession = state().activeSessionId;
         const usageRes = await client.call<{
@@ -719,7 +759,27 @@ export function App() {
   const activeSessionId = createMemo(() => activeSession()?.session_id ?? null);
   const activeEvents = createMemo(() => activeSession()?.events ?? []);
   const activeRunId = createMemo(() => activeSession()?.activeRunId ?? null);
+  const [shownReceipt, setShownReceipt] = createSignal<{ sessionId: string; runId: string }>();
+  const canReadReceipt = createMemo(() => {
+    const { advertisedMethods, unsupportedMethods } = state().connection;
+    return ready() && receiptAvailable(advertisedMethods, unsupportedMethods);
+  });
+  createEffect(() => {
+    const shown = shownReceipt();
+    if (shown && (!canReadReceipt() || shown.sessionId !== activeSessionId() || view() !== "chat")) setShownReceipt(undefined);
+  });
+  const openReceipt = (sessionId: string, runId: string) => {
+    if (canReadReceipt() && sessionId === activeSessionId()) setShownReceipt({ sessionId, runId });
+  };
   const activeArchived = createMemo(() => Boolean(activeSession()?.archived));
+  const queueWithdrawalEnabled = createMemo(() => {
+    const { advertisedMethods, unsupportedMethods, device } = state().connection;
+    return ready() && !activeArchived() && canWithdrawInput(advertisedMethods, unsupportedMethods,
+      device?.scopes ?? authSession()?.scopes ?? []);
+  });
+  const cancelQueuedInput = async (sessionId: string, inputId: string): Promise<InputWithdrawal> =>
+    queueWithdrawalEnabled() && sessionId === activeSessionId()
+      ? withdrawInput(client, sessionId, inputId) : "unconfirmed";
 
   const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
   const backgroundJobs = createMemo(() => backgroundJobsFromEvents(activeEvents()));
@@ -817,8 +877,19 @@ export function App() {
   };
 
   const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
+  const restoreWithdrawnDraft = (message: TimelineMessage) => {
+    const sid = message.session_id;
+    if (sid !== activeSessionId() || view() !== "chat" || activeArchived() || message.contentDeferred || message.attachments?.length) return;
+    if (composerComposing() || isSessionSending(sid) || attachmentDrafts.items().length || !composerDrafts.restoreEmpty(sid, message.text)) {
+      setActionFeedback("当前有草稿或发送操作，未覆盖。可以复制原文。");
+      return;
+    }
+    setActionFeedback("已恢复到草稿，未发送");
+  };
   const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
-  const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported"): string => {
+  const ROUTE_CHECKING_HINT = "正在检查当前模型，草稿会保留";
+  const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported" | "route"): string => {
+    if (reason === "route") return ROUTE_CHECKING_HINT;
     if (reason === "sending") return "上一条消息仍在发送中，请等待服务端确认后再发";
     if (reason === "disconnected") {
       return state().connection.status === "connecting"
@@ -833,6 +904,12 @@ export function App() {
   const currentUnconfirmedSend = createMemo(() => {
     const pending = unconfirmedSends().get(draftSession() ?? "");
     return pending?.deviceId === state().connection.device?.id ? pending : undefined;
+  });
+  const routeChecking = createMemo(() => ready() && !activeSession()?.archived && !currentUnconfirmedSend()
+    && (catalogState() === "pending" || (catalogState() === "loaded" && !checkWaitExpired()
+      && providerAvailability(providerStatus(currentTarget().provider_id)) === "checking")));
+  createEffect(() => {
+    if (!routeChecking()) setActionFeedback(prev => prev === ROUTE_CHECKING_HINT ? "" : prev);
   });
   const unconfirmedHint = "送达未确认；连接恢复后可重试确认上一条，当前草稿会保留";
   const reconcileUnconfirmedSends = (events: readonly DurableEvent[]) => {
@@ -867,6 +944,10 @@ export function App() {
     const retry = currentUnconfirmedSend();
     const attachments = attachmentDrafts.items();
     if (!retry) {
+      if (routeChecking()) {
+        setActionFeedback(ROUTE_CHECKING_HINT);
+        return;
+      }
       if (s?.archived) {
         setActionFeedback(ARCHIVED_SEND_HINT);
         return;
@@ -880,7 +961,13 @@ export function App() {
         setActionFeedback(imageNotice()!); return;
       }
     }
-    const sendSessionKey = s?.session_id ?? "";
+    const connection = client.initResult;
+    if (!connection?.device.id || (!s && creating())) return;
+    // Capture at submission, not once the newly created session happens to be visible.
+    let draft = retry?.draft ?? composerDrafts.capture(s?.session_id, attachments.map(a => a.key));
+    const attachmentIds = attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []);
+    const submittedDelivery = delivery();
+    let sendSessionKey = s?.session_id ?? "";
     setSendingSessions((v) => acquireSendSlot(v, sendSessionKey));
     const SLOW_SEND_HINT = "正在等待服务端确认发送（若正在同步历史会稍候），请勿重复提交…";
     const slowTimer = setTimeout(() => {
@@ -890,27 +977,33 @@ export function App() {
     }, 3000);
     try {
       if (!s) {
-        await createDefaultSession();
-        if (composerText().trim() || attachmentDrafts.items().length) {
-          // 首页直接说要做的事：会话建好后把这条消息发出去，只试一次 / Send the first message once the session exists; one attempt only.
-          if (activeSession() && !homeSendInFlight) {
-            homeSendInFlight = true;
-            try { await handleSendTurn(e); } finally { homeSendInFlight = false; }
-            return;
-          }
-          setActionFeedback("已创建新会话，消息尚未发出，请再次点击发送");
+        const created = await createDefaultSession();
+        if (!created) return;
+        if (connection !== client.initResult || !ready()) {
+          setActionFeedback("已创建新会话，消息尚未发出，请连接恢复后重试");
+          return;
         }
-        return;
+        const sid = created.sessionId;
+        sessionRevisions.acknowledge(sid, created.seq);
+        batch(() => {
+          if (composerDrafts.moveUnassigned(sid)) draft = { ...draft, session: sid };
+          setSendingSessions(v => acquireSendSlot(releaseSendSlot(v, sendSessionKey), sid));
+          sendSessionKey = sid;
+          setSessionFilter("active");
+          dispatch({ type: "session.select", sessionId: sid, title: created.title });
+          setView("chat");
+          setSheet(null);
+        });
+        // Creation supplied the id and revision already; a slow directory read must not delay the send.
+        void refreshSessionDirectory();
       }
-      const sid = s.session_id;
-      const deviceId = client.initResult?.device.id;
-      if (!deviceId) return;
-      const draft = retry?.draft ?? composerDrafts.capture(sid, attachments.map(a => a.key));
+      const sid = sendSessionKey;
+      const expectedSeq = s?.lastSeq ?? sessionRevisions.next(sid, state().sessions[sid]?.lastSeq ?? "0");
       // Retry the same request body: expected_seq is part of the server's dedupe hash.
       const attempt: PendingSend = retry ?? {
-        draft, deviceId, commandId: randomUuid(),
-        params: { session_id: sid, expected_seq: s.lastSeq, text: draft.text,
-          attachments: attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []), delivery: delivery() },
+        draft, deviceId: connection.device.id, commandId: randomUuid(),
+        params: { session_id: sid, expected_seq: expectedSeq, text: draft.text,
+          attachments: attachmentIds, delivery: submittedDelivery },
       };
       const remember = (pending: boolean) => setUnconfirmedSends(old => {
         const next = new Map(old);
@@ -1301,6 +1394,42 @@ export function App() {
   };
 
   const canRestoreFiles=()=> (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("exec");
+  const hasRevertPreview = () => !isUnsupported("session.revert.preview");
+  const resetRevertReview = () => {
+    revertPreviewGeneration++;
+    setReadingRevertPreview(false);
+    setRevertReview(undefined);
+  };
+  const closeRevert = () => { resetRevertReview(); setRevertTarget(null); };
+  const previewRevert = async () => {
+    const target = revertTarget();
+    const mode = revertMode();
+    if (!target || target.sessionId !== activeSessionId() || !hasRevertPreview()
+      || !ready() || running() || readingRevertPreview() || (mode !== "context_only" && !canRestoreFiles())) return;
+    resetRevertReview();
+    const generation = revertPreviewGeneration;
+    const connection = client.initResult;
+    setReadingRevertPreview(true);
+    setRevertProblem("");
+    try {
+      const raw = await client.call("session.revert.preview", {
+        session_id: target.sessionId, before_message_id: target.messageId, mode,
+      });
+      if (generation !== revertPreviewGeneration || connection !== client.initResult) return;
+      const plan = readRevertPreview(raw, mode);
+      if (plan) setRevertReview({ sessionId: target.sessionId, messageId: target.messageId, plan });
+      else setRevertProblem("回退预览不完整，请重新预览。");
+    } catch (err) {
+      if (generation === revertPreviewGeneration) setRevertProblem(explainError(err instanceof Error ? err.message : String(err)));
+    } finally {
+      if (generation === revertPreviewGeneration) setReadingRevertPreview(false);
+    }
+  };
+  const confirmRevertParams = () => {
+    const target = revertTarget(), sess = activeSession();
+    if (!target || !sess || sess.session_id !== target.sessionId) return;
+    return revertReviewedParams(revertReview(), sess.session_id, target.messageId, revertMode(), sess.lastSeq, hasRevertPreview());
+  };
   /**
    * 回退到某条用户消息之前；对话框本身就是二次确认 / Revert to before a user message; the dialog is the confirmation.
    * 权限仍由服务端校验，界面只做提前说明 / The server still enforces permissions.
@@ -1309,19 +1438,32 @@ export function App() {
     const s=activeSession();if(!s)return;
     if(mode!=="context_only"&&!canRestoreFiles()){dispatch({type:"notice.push",message:"FILE_REVERT_EXEC_REQUIRED"});return;}
     if(!messageId){setActionFeedback("没有可回退的内容");return;}
+    const params = confirmRevertParams();
+    if (!params || params.mode !== mode || params.before_message_id !== messageId) return;
     setReverting(true);
     try {
       await confirmedRevert(mode,"所选轮之前",()=>true,async()=>{
         // 回退后原消息会折叠，先取全文用于回填 / Read the full text before the message is folded away.
         const original=mode==="files_only"?undefined:await fullMessageText(s.session_id,messageId);
-        const res=await safeRpc(()=>client.mutate<RevertReply>("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,before_message_id:messageId,mode}));
+        const res=await safeRpc(async () => {
+          try {
+            return await client.mutate<RevertReply>("session.revert", params);
+          } catch (err) {
+            if (err instanceof RpcError && hasRevertPreview() &&
+              /REVISION_CONFLICT|REVERT_PREVIEW_(STALE|BLOCKED)/.test(err.message + " " + err.codeName)) {
+              resetRevertReview();
+              setRevertProblem("回退范围已变化，请重新预览。");
+            }
+            throw err;
+          }
+        });
         if(res.ok){
           const outcome=revertOutcome(mode,res.value);
-          if(outcome.complete){setActionFeedback(outcome.message);setRevertProblem("");setRevertTarget(null);}
+          if(outcome.complete){setActionFeedback(outcome.message);setRevertProblem("");closeRevert();}
           else if(outcome.contextReverted){
             // 上下文已回退，目标消息不在了，弹窗留着没用；原因用不会自动消失的提示说明。
             // The context is reverted and the target is gone, so the dialog closes; a notice that stays explains.
-            setActionFeedback("");setRevertProblem("");setRevertTarget(null);dispatch({type:"notice.push",message:outcome.message});
+            setActionFeedback("");setRevertProblem("");closeRevert();dispatch({type:"notice.push",message:outcome.message});
           }else{setActionFeedback("");setRevertProblem(outcome.message);}
           // 不覆盖已有草稿 / Never overwrite a draft.
           if(outcome.contextReverted&&original&&state().activeSessionId===s.session_id&&!composerText().trim()){setComposerText(original);refilled={sessionId:s.session_id,text:original};}
@@ -1374,14 +1516,13 @@ export function App() {
     const has = (id: string) => known.some((w) => w.workspace_id === id);
     return has(homeWorkspacePick()) ? homeWorkspacePick() : has("default") ? "default" : known[0]?.workspace_id ?? "default";
   };
-  let homeSendInFlight = false;
-  const createDefaultSession = singleFlight(async () => {
+  const createDefaultSession = async () => {
     setCreating(true);
     setActionFeedback("正在新建会话…");
     try {
       const defaultTitle = `会话 ${Object.keys(state().sessions).length + 1}`;
       const res = await safeRpc(() =>
-        client.mutate<{ session_id?: string }>("session.create", {
+        client.mutate<{ session_id?: string; seq?: string }>("session.create", {
           workspace_id: homeWorkspace(),
           title: defaultTitle,
           baseline_tier: defaultBaselineTier(),
@@ -1390,20 +1531,13 @@ export function App() {
         }),
       );
       if (res.ok && res.value?.session_id) {
-        const sid = res.value.session_id;
-        setSessionFilter("active");
-        dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
-        setView("chat");
-        setSheet(null);
-        await refreshSessionDirectory();
-        setActionFeedback("已创建并进入新会话");
-      } else {
-        setActionFeedback("新建失败，请查看错误提示并重试");
+        return { sessionId: res.value.session_id, title: defaultTitle, seq: res.value.seq ?? "1" };
       }
+      setActionFeedback("新建失败，请查看错误提示并重试");
     } finally {
       setCreating(false);
     }
-  });
+  };
 
   const openCreateModal = () => {
     setCreateUltra(false);
@@ -1541,8 +1675,8 @@ export function App() {
     const s=activeSession();const override=sessionChoices()[s?.session_id??""];
     if(isChoiceOverrideActive(override,s?.lastSeq))return override.target;
     if(s?.explicit_model){const slash=s.explicit_model.indexOf("/");return {provider_id:s.explicit_model.slice(0,slash),model_id:s.explicit_model.slice(slash+1),default_thinking:s.thinking??"off"};}
-    const binding=state().tiers.find(t=>t.tier===s?.baseline_tier)??state().tiers[0];
-    if(binding?.fallback && !providerReady(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return {...binding.fallback,default_thinking:s?.thinking??binding.fallback.default_thinking};
+    const binding=state().tiers.find(t=>t.tier===(s?.baseline_tier??defaultBaselineTier()))??state().tiers[0];
+    if(binding?.fallback && providerUnavailable(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return {...binding.fallback,default_thinking:s?.thinking??binding.fallback.default_thinking};
     const target=binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off" as const};
     return {...target,default_thinking:s?.thinking??target.default_thinking};
   };
@@ -1586,6 +1720,30 @@ export function App() {
       state().connection.unsupportedMethods,
       method,
     );
+
+  const [historySearchSession, setHistorySearchSession] = createSignal<string | null>(null);
+  const historySearchAvailable = () => !!activeSessionId() && !isUnsupported("history.search");
+  const openHistorySearch = () => {
+    if (ready() && historySearchAvailable()) setHistorySearchSession(activeSessionId());
+  };
+  createEffect(() => {
+    if (historySearchSession() && (!ready() || !historySearchAvailable()
+      || historySearchSession() !== activeSessionId() || view() !== "chat")) setHistorySearchSession(null);
+  });
+  const jumpToHistoryHit = (sessionId: string, hit: HistorySearchHit): boolean => {
+    if (activeSessionId() !== sessionId || hit.archived) return false;
+    const root = timelineContent();
+    const node = root?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(hit.message_id)}"]`);
+    if (!node || !node.getClientRects().length) return false;
+    setHistorySearchSession(null);
+    requestAnimationFrame(() => {
+      if (activeSessionId() !== sessionId || !node.isConnected) return;
+      node.scrollIntoView({ block: "center" });
+      node.classList.add("history-jump-focus");
+      setTimeout(() => node.classList.remove("history-jump-focus"), 1600);
+    });
+    return true;
+  };
 
   const pendingPermissions = () => activeSession()?.pendingPermissions ?? [];
   const running = () => !!activeSession()?.activeRunId;
@@ -1632,6 +1790,27 @@ export function App() {
     dispatch({ type: "session.select", sessionId: sess.session_id });
     setSheet(null);
   };
+
+  const [approvalInboxOpen, setApprovalInboxOpen] = createSignal(false);
+  const approvalInboxSupported = createMemo(() => {
+    const { advertisedMethods, unsupportedMethods, device } = state().connection;
+    return approvalInboxAvailable(advertisedMethods, unsupportedMethods, device?.scopes ?? authSession()?.scopes ?? []);
+  });
+  const openInboxSession = (item: InboxSession) => {
+    if (!ready() || !approvalInboxSupported() || (view() === "settings" && !leaveSettings())) return;
+    if (!state().sessions[item.session_id]) {
+      // An active gate may belong to a session outside the bounded sidebar directory.
+      dispatch({ type: "session.directory_synced", items: [{ session_id: item.session_id, title: item.title }] });
+    }
+    const session = state().sessions[item.session_id];
+    if (!session || session.archived) return;
+    selectSession(session);
+    if (panelView()) panelNav.close();
+    setApprovalInboxOpen(false);
+  };
+  createEffect(() => {
+    if (!authSession() || (ready() && !approvalInboxSupported())) setApprovalInboxOpen(false);
+  });
 
   // 账本读失败的会话记在这里（连同当时的连接）；不用 signal，免得被下面的 effect 追踪。
   // The session whose ledger read failed, with its connection; a plain variable so the effect below does not track it.
@@ -1724,7 +1903,7 @@ export function App() {
         : "连接已断开，正在自动重连，重连前无法发送";
     }
     if (pendingPermissions().length > 0) return `等你批准 ${pendingPermissions().length} 项`;
-    if (!running()) return activeSession() ? "空闲" : "";
+    if (!running()) return routeChecking() ? ROUTE_CHECKING_HINT : activeSession() ? "空闲" : "";
     const w = waiting();
     return `运行中${w ? ` ${formatElapsed(w.seconds)}` : ""}${w?.activity ? ` · ${w.activity}` : ""}`;
   };
@@ -1918,6 +2097,9 @@ export function App() {
       tower={tower()}
       towerBusy={towerBusy()}
       pinUnsupported={pinUnsupported()}
+      readEvidence={ready() && state().connection.advertisedMethods.includes("ledger.evidence")
+        && !isUnsupported("ledger.evidence") && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("read")
+        ? address => client.call("ledger.evidence", address) : undefined}
       onRefreshTower={() => void refreshTower()}
       onTogglePin={(kind, id, pinned) => void handleTogglePin(kind, id, pinned)}
     />;
@@ -2010,6 +2192,13 @@ export function App() {
               <span class="top-ws mono desktop-only" title={activeSession()?.workspacePath ?? activeSession()?.workspaceId}>{activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? ""}</span>
             </Show>
             <span class="spacer" />
+            <Show when={ready() && approvalInboxSupported()}>
+              <button type="button" class="icon-btn touch" aria-label="跨会话待审批" title="跨会话待审批"
+                onClick={() => { setSheet(null); setApprovalInboxOpen(true); }}><Icon name="shield" size={18} /></button>
+            </Show>
+            <Show when={!isLanEntry(window.location.hostname) && authSession()?.scopes.includes("manage") && authSession()?.csrf_token} keyed>
+              {csrf => <PersistentCompanion csrf={csrf} />}
+            </Show>
             {/* 人在设置页时，运行和待审批在顶栏提示，点一下回到对话处理 / While in Settings, runs and approvals surface here. */}
             <Show when={view() === "settings" && (running() || pendingPermissions().length > 0)}>
               <button type="button" class={`top-alert${pendingPermissions().length > 0 ? " attn" : ""}`} onClick={() => void leaveSettings()}>
@@ -2020,6 +2209,10 @@ export function App() {
               <Show when={running()}><span class="desktop-only">{stopButton("compact")}</span></Show>
             </Show>
             <Show when={view() === "chat"}>
+              <Show when={historySearchAvailable()}>
+                <button type="button" class="icon-btn touch" aria-label="搜索会话历史" title="搜索会话历史"
+                  disabled={!ready()} onClick={openHistorySearch}><Icon name="search" size={17} /></button>
+              </Show>
               <Show when={subagentCount() > 0}>
                 <SubagentButtons running={runningSubagents()} total={subagentCount()} active={subagentListOpen() || panelView()?.kind === "agent"} onOpen={toggleSubagentList} />
               </Show>
@@ -2156,16 +2349,21 @@ export function App() {
                       showTurnQuota={state().features.enable_turn_quota !== false && activeSession()?.turnQuotaEnabled !== false}
                       live={liveBlockList()}
                       loading={historyLoading()}
-                      noProvider={ready() && !providersUnchecked() && !state().tiers.some((t) => tierReady(t.tier))}
+                      noProvider={ready() && catalogState() === "loaded" &&
+                        !providers().some(p => ["checking", "unknown"].includes(providerAvailability(p))) &&
+                        !state().tiers.some(t => tierReady(t.tier))}
                       waiting={waiting()}
                       idleNote={idleBackgroundNote(running(), runningSubagents())}
                       unsupported={isUnsupported}
                       onConfigure={() => openSettings("providers")}
                       onPin={(id, pinned) => void handleTogglePin("message", id, pinned)}
-                      onRevert={(msg, turn) => { setRevertMode("context_only"); setRevertProblem(""); setRevertTarget({ messageId: msg.message_id, turn, text: msg.text }); }}
+                      onRevert={(msg, turn) => { resetRevertReview(); setRevertMode("context_only"); setRevertProblem(""); setRevertTarget({ sessionId: msg.session_id, messageId: msg.message_id, turn, text: msg.text }); }}
                       onLoadFull={(msg) => loadMessageContent(msg.session_id, msg.message_id)}
                       onLoadReasoning={(msg) => loadMessageContent(msg.session_id, msg.message_id, "reasoning")}
+                      onShowReceipt={canReadReceipt() ? openReceipt : undefined}
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
+                      onCancelInput={queueWithdrawalEnabled() ? cancelQueuedInput : undefined}
+                      onRestoreWithdrawn={restoreWithdrawnDraft}
                       onFeedback={setActionFeedback}
                     />
                     </SubagentLive.Provider>
@@ -2197,6 +2395,7 @@ export function App() {
                     disconnected={!ready()}
                     onBlockedSend={(reason) => setActionFeedback(blockedSendMessage(reason))}
                     sendUnsupported={!ready() || isUnsupported("turn.send")}
+                    routeChecking={routeChecking()}
                     running={running()}
                     delivery={delivery()}
                     onDelivery={setDelivery}
@@ -2217,6 +2416,19 @@ export function App() {
                       <ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
                     </Show>
                     <span class={`status-live${statusTone()}`} role="status">{statusLine()}</span>
+                    <Show when={ready() && !isUnsupported("session.get") ? activeSessionId() : null} keyed>{sid =>
+                      <SessionConstraintCard
+                        canManage={canManage() && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send")}
+                        canEdit={canManage() && !activeArchived() && !running() && !sending() && !isUnsupported("session.update")}
+                        load={() => client.call("session.get", { session_id: sid })}
+                        save={async (expected_seq, text) => {
+                          const out = await client.mutate<{ seq: string }>("session.update", {
+                            session_id: sid, expected_seq, patch: constraintPatch(text),
+                          });
+                          sessionRevisions.acknowledge(sid, out.seq);
+                        }}
+                      />
+                    }</Show>
                     <Show when={subagentCount() > 0}>
                       <button type="button" class="status-link" aria-pressed={subagentListOpen()} title="打开子代理面板（Ctrl+J）" onClick={toggleSubagentList}>
                         {runningSubagents() > 0 ? `${runningSubagents()} 个子代理运行中` : `${subagentCount()} 个子代理`}
@@ -2340,6 +2552,14 @@ export function App() {
           </Show>
         </fieldset>
 
+        <Show when={shownReceipt()} keyed>{shown =>
+          <RunReceiptDialog sessionId={shown.sessionId} runId={shown.runId} client={client}
+            onClose={() => setShownReceipt(undefined)} />
+        }</Show>
+        <Show when={approvalInboxOpen()}>
+          <ApprovalInbox client={client} ready={ready()} onOpen={openInboxSession} onClose={() => setApprovalInboxOpen(false)} />
+        </Show>
+
         {/* Stop uses HTTP and must not inherit the timeline's offline fieldset. */}
         <Show when={authSession() && !ready() && running()}>
           <div class="reconnect-stop" role="group" aria-label="断线停止">
@@ -2347,6 +2567,11 @@ export function App() {
             {stopButton("", true)}
           </div>
         </Show>
+
+        <Show when={historySearchSession()} keyed>{sid =>
+          <HistorySearchDialog sessionId={sid} client={client} onClose={() => setHistorySearchSession(null)}
+            onJump={hit => jumpToHistoryHit(sid, hit)} />
+        }</Show>
 
         <Show when={createModalOpen()}>
           <Dialog
@@ -2430,16 +2655,25 @@ export function App() {
               title={`回退到第 ${target().turn} 轮之前`}
               wide
               busy={reverting()}
-              onClose={() => setRevertTarget(null)}
+              onClose={closeRevert}
               footer={<>
-                <button type="button" class="btn-secondary" disabled={reverting()} onClick={() => setRevertTarget(null)}>取消</button>
-                <button type="button" class="btn-danger" disabled={reverting() || running() || isUnsupported("session.revert") || (revertMode() !== "context_only" && !canRestoreFiles())} onClick={() => void handleRevert(revertMode(), target().messageId)}>
+                <button type="button" class="btn-secondary" disabled={reverting()} onClick={closeRevert}>取消</button>
+                <Show when={hasRevertPreview()}>
+                  <button type="button" class="btn-secondary" disabled={!ready() || reverting() || running() || readingRevertPreview() || target().sessionId !== activeSessionId() || (revertMode() !== "context_only" && !canRestoreFiles())}
+                    onClick={() => void previewRevert()}>
+                    {readingRevertPreview() ? "预览中…" : revertReview() ? "重新预览" : "预览影响"}
+                  </button>
+                </Show>
+                <button type="button" class="btn-danger" disabled={!ready() || reverting() || running() || readingRevertPreview() || isUnsupported("session.revert") || !confirmRevertParams() || (revertMode() !== "context_only" && !canRestoreFiles())} onClick={() => void handleRevert(revertMode(), target().messageId)}>
                   {reverting() ? "回退中…" : "确认回退"}
                 </button>
               </>}
             >
               <p class="row-d">目标：撤销这条消息及之后的回合。</p>
               <blockquote class="quote">{target().text.length > 160 ? target().text.slice(0, 160) + "…" : target().text}</blockquote>
+              <Show when={revertReview()} keyed>{review =>
+                <RevertPreviewPanel plan={review.plan} stale={target().sessionId !== activeSessionId() || BigInt(activeSession()?.lastSeq ?? "0") > BigInt(review.plan.expected_seq)} />
+              }</Show>
               <Show when={revertProblem()}><p class="inline-alert" role="alert">{revertProblem()}</p></Show>
               <Show when={running()}><p class="inline-alert">回合运行中，请先停止再回退。</p></Show>
               <Show when={isUnsupported("session.revert")}><p class="inline-alert">当前服务不支持回退。</p></Show>
@@ -2454,7 +2688,7 @@ export function App() {
                     const blocked = () => mode !== "context_only" && !canRestoreFiles();
                     return (
                       <label class={`choice${revertMode() === mode ? " on" : ""}${blocked() ? " disabled" : ""}`}>
-                        <input type="radio" name="revert-mode" value={mode} checked={revertMode() === mode} disabled={blocked()} onChange={() => setRevertMode(mode)} />
+                        <input type="radio" name="revert-mode" value={mode} checked={revertMode() === mode} disabled={blocked()} onChange={() => { resetRevertReview(); setRevertProblem(""); setRevertMode(mode); }} />
                         <span><b>{label}</b><small>{blocked() ? "需要文件恢复权限" : desc}</small></span>
                       </label>
                     );

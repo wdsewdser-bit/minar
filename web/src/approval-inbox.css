@@ -1,0 +1,7 @@
+.approval-inbox-row {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--s2);
+  min-height: 52px; width: 100%; padding: var(--s2) 0; border-bottom: 1px solid var(--line); text-align: left;
+}
+.approval-inbox-row > span { min-width: 0; display: grid; overflow-wrap: anywhere; }
+.approval-inbox-row:hover { background: var(--hover); }
+.approval-inbox-row .icon { flex: none; }

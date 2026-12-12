@@ -100,6 +100,7 @@ use prefetch_context::query_session_logs;
 use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
 mod permissions;
+mod permission_inbox;
 mod tool_dispatch;
 
 pub(crate) const HIGH_CONTEXT_STALL_MESSAGE: &str = "高上下文（>=90k tokens）下连续多步未产生文件修改；若是编码任务，请收敛目标、合并写入并验证；若是只读分析或审查，忽略本提示。";
@@ -119,13 +120,16 @@ mod sessions;
 use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
 mod session_settings;
+mod session_constraint;
 use session_settings::parse_session_selector;
 use session_settings::parse_thinking;
 use session_settings::parse_tier;
 use session_settings::thinking_to_str;
 use session_settings::tier_to_str;
 mod metering;
+mod usage_receipt;
 mod turns;
+mod pending_input;
 pub(crate) mod turn_quota;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
@@ -669,7 +673,13 @@ mod recovery_tests;
 #[cfg(test)]
 mod input_delivery_tests;
 #[cfg(test)]
+mod history_search_tests;
+#[cfg(test)]
+mod ledger_evidence_tests;
+#[cfg(test)]
 mod revert_target_tests;
+#[cfg(test)]
+mod revert_preview_tests;
 #[cfg(test)]
 mod session_list_tests;
 #[path = "runtime_bridge/subagent.rs"]

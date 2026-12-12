@@ -446,7 +446,6 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 let phase = InFlightPhase::RunningStep(tokio::spawn(collect_step(
                     stream,
                     cancel.child_token(),
-                    step.identity.provider_id.as_str().to_owned(),
                     StepMeter {
                         meter,
                         native_fence: None,

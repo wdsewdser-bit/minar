@@ -32,6 +32,7 @@ use harness_tools::ToolsError;
 use harness_types::events::{
     PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus,
 };
+use harness_types::backend::StableDeveloperPrefix;
 use harness_types::features::tool_surface_for_features;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
@@ -103,6 +104,10 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// 路由后按目标供应商查询能力 / Resolve capabilities for the routed provider.
     fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities { self.capabilities() }
 
+    /// A host may publish new local catalog entries after actor construction.
+    /// This is a local lookup, not an invitation to probe the provider.
+    fn discovered_models_for_explicit_lookup(&self) -> Option<Vec<harness_types::ModelPoolItem>> { None }
+
     /// 提交前验证原生锚点；纯数组后端无需外部预检 / Validate native anchors before commit; array backends need none.
     fn validate_rewind_target(&self, _session: &SessionId, _provider: &ProviderId, _anchor: &str) -> Result<(), RuntimeError> { Ok(()) }
 
@@ -155,7 +160,7 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Whether the actor or the native backend owns the tool loop for this route.
     fn input_boundary(&self, _session: &SessionId, _provider: &ProviderId, _run: &RunId) -> InputBoundary { InputBoundary::Api }
 
-    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, _input_control: Arc<crate::TurnInputControl>) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, _input_control: Arc<crate::TurnInputControl>, _stable_prefix: Option<StableDeveloperPrefix>) -> BoxFuture<Result<ModelStream, ProviderError>> {
         if let Some(dispatch) = dispatch {
             if let Err(error) = dispatch.begin() { return Box::pin(async { Err(error) }); }
         }
@@ -832,6 +837,7 @@ pub enum InputBoundary { Api, ClaudeSdk, NextTurn }
 pub enum InputDisposition { Prepare, Injected, Uncertain }
 
 type TurnReply = oneshot::Receiver<Result<TurnOutcome, RuntimeError>>;
+type PendingInputFence = Box<dyn FnOnce(&MessageId) -> Result<bool, RuntimeError> + Send>;
 pub type AcceptedInputChannels = (oneshot::Receiver<InputDisposition>, oneshot::Sender<TurnRequest>, TurnReply);
 
 struct DeferredInput {
@@ -864,6 +870,11 @@ enum ActorCommand {
     UpdateFeatures {
         features: HarnessFeatures,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    WithdrawQueuedInput {
+        input_id: InputId,
+        commit: PendingInputFence,
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
     },
     CancelActiveTurn {
         reply: oneshot::Sender<Result<bool, RuntimeError>>,
@@ -1209,6 +1220,20 @@ impl SessionActorHandle {
             mpsc::error::TrySendError::Full(_) => RuntimeError::QueueFull { capacity: self.tx.max_capacity() },
         })?;
         Ok(channels)
+    }
+
+    /// Withdraw an input still in this actor's FIFO. The durable fence runs before
+    /// removal, while this actor alone owns it; prepared or step-selected inputs
+    /// cannot be withdrawn through this boundary.
+    pub async fn withdraw_queued_input(
+        &self,
+        input_id: InputId,
+        commit: impl FnOnce(&MessageId) -> Result<bool, RuntimeError> + Send + 'static,
+    ) -> Result<bool, RuntimeError> {
+        let (reply, received) = oneshot::channel();
+        self.tx.send(ActorCommand::WithdrawQueuedInput { input_id, commit: Box::new(commit), reply })
+            .await.map_err(|_| RuntimeError::ActorClosed)?;
+        received.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     fn accepted_command(request: TurnRequest, policy: InputPolicy, device_id: DeviceId) -> (ActorCommand, AcceptedInputChannels) {
@@ -1713,6 +1738,12 @@ macro_rules! active_turn {
             fn progress(&self) -> ActiveProgress {
                 ActiveProgress { $( $field: self.$field.clone(), )* }
             }
+
+            fn estimated_prepared_input_tokens(&self) -> Option<u64> {
+                self.prepared_input_estimate.or_else(|| {
+                    self.last_assembled.as_ref().map(|ctx| ctx.budget.total_tokens)
+                })
+            }
         }
         impl ActiveProgress {
             fn attach(self, phase: InFlightPhase, fence: FenceSlot, input_control: Arc<crate::TurnInputControl>,
@@ -1744,6 +1775,8 @@ active_turn! {
     window_start_notes: u64,
     note_only_without_rollover: bool,
     last_assembled: Option<AssembledContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_input_estimate: Option<u64>,
     pre_request_handoff_decision: Option<HandoffDecision>,
     steps_executed: usize,
     applied_file_changes: usize,
@@ -2145,6 +2178,7 @@ where
             self.tier_router.notify_all_context_compacted();
             turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
             turn.last_assembled = None;
+            turn.prepared_input_estimate = None;
             self.last_assembled = None;
             return Ok(serde_json::json!({"epoch_id": out.handoff.new_epoch_id}));
         }
@@ -2193,7 +2227,31 @@ where
                 if !busy { self.start_next_queued_turn(); }
                 None
             }
+            ActorCommand::WithdrawQueuedInput { input_id, commit, reply } => {
+                let index = self.pending_turns.iter().position(|turn| {
+                    turn.input_id == input_id
+                        && turn.deferred.as_ref().is_some_and(|input| input.policy != InputPolicy::Steer)
+                        && turn.request.override_selector.is_none() && turn.request.job_notification_meta.is_none()
+                        && turn.request.accepted_message_id.is_some()
+                });
+                let result = index.map_or(Ok(false), |i| {
+                    let message_id = self.pending_turns[i].request.accepted_message_id.as_ref().expect("queued user message");
+                    if !commit(message_id)? { return Ok(false); }
+                    // Drop the admission channels: their waiter treats this as closed
+                    // and leaves the cancellation already committed by the fence alone.
+                    self.pending_turns.remove(i);
+                    if self.pending_turns.is_empty() {
+                        if let Some(turn) = &self.active_turn {
+                            if turn.dispatching.is_none() { turn.input_control.clear_queue_waiting(); }
+                        }
+                    }
+                    Ok(true)
+                });
+                let _ = reply.send(result);
+                None
+            }
             ActorCommand::SetEffort { selector, reply } => {
+                self.include_discovered_model(&selector);
                 self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
@@ -2257,6 +2315,7 @@ where
                 None
             }
             ActorCommand::UpdateBaseline { selector, reply } => {
+                self.include_discovered_model(&selector);
                 self.invalidate_cache("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 let res = self
@@ -2540,6 +2599,15 @@ where
             && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent")
     }
 
+    fn include_discovered_model(&mut self, selector: &ModelSelector) {
+        if let Some(requested) = selector.explicit_model.as_deref() {
+            let backend = &self.backend;
+            self.tier_router.include_discovered_model(requested, || {
+                backend.discovered_models_for_explicit_lookup()
+            });
+        }
+    }
+
     fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
         if let Some(store) = self.store.as_ref().filter(|_| !queued.request.job_notification_ids.is_empty()) {
             let request = &queued.request;
@@ -2649,6 +2717,9 @@ where
             }
         }
         if let Some(selector) = effective_selector {
+            if user_explicit {
+                self.include_discovered_model(&selector);
+            }
             let result=if let Some(d)=tier_decision.as_ref().filter(|d|!d.advice.shadow&&d.reason!="explicit_selection") {
                 self.tier_router.apply_auto_selection(selector,&caps,self.estimated_window_tokens,d.switch_breaks_cache)
             } else {self.tier_router.apply_override(selector,&caps,self.estimated_window_tokens)};
@@ -2803,6 +2874,7 @@ where
             window_start_notes: self.distinct_note_count(),
             note_only_without_rollover: false,
             last_assembled: None,
+            prepared_input_estimate: None,
             pre_request_handoff_decision: None,
             steps_executed: 0,
             applied_file_changes: notified_changes,
@@ -3047,11 +3119,12 @@ where
         }
 
         let mcp_tools = self.tools.mcp_tools_schema();
-        let native_chatgpt = self.backend.tier_cache_provider_kind(&active.provider_id) == "chatgpt"
+        let route_kind = self.backend.tier_cache_provider_kind(&active.provider_id);
+        let native_chatgpt = route_kind == "chatgpt"
             && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api;
         let deploy_schema = native_chatgpt.then(|| self.tools.hot_deploy_tool_schema()).flatten();
         let measure_native_finalization = deploy_schema.is_some();
-        let (system_layers, mut req_messages, tools_schema) =
+        let (system_layers, mut req_messages, tools_schema, stable_prefix) =
             if let Some(engine) = self.tower_engine.as_mut() {
                 if engine.state().legacy_prompt_prefix.is_none() {
                     if let (Some(store),Some(hash))=(&self.store,&engine.state().last_canonical_blake3) {
@@ -3080,6 +3153,11 @@ where
                     engine.state_mut().last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
                     engine.state_mut().last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
                 }
+                // Only freshly assembled standing layers are classified. A retained
+                // handoff can carry a flattened legacy prompt of unknown provenance.
+                let stable_prefix = (engine.state().legacy_prompt_prefix.is_none()
+                    && route_kind == "responses" && self.in_turn_rollover_limit.is_none())
+                    .then(|| StableDeveloperPrefix::capture(&assembled.system_layers)).flatten();
                 let mut layers = assembled.system_layers.clone();
                 if !turn.request.system_layers.is_empty() {
                     layers.extend(turn.request.system_layers.clone());
@@ -3088,7 +3166,7 @@ where
                 let schema = assembled.tools_schema.clone();
                 turn.last_assembled = Some(assembled.clone());
                 self.last_assembled = Some(assembled);
-                (layers, msgs, schema)
+                (layers, msgs, schema, stable_prefix)
             } else {
                 let mut schema = tool_surface_for_features(&self.features);
                 harness_context::sandwich::append_sorted_extra_tools(
@@ -3100,6 +3178,7 @@ where
                     turn.request.system_layers.clone(),
                     turn.messages.clone(),
                     schema,
+                    None,
                 )
             };
 
@@ -3123,9 +3202,21 @@ where
             None
         };
         let step_id = StepId(format!("{}-step-{}", turn.run_id.0, step_num));
+        // These layers are appended outside of the canonical cache envelope. Budget
+        // their actual contents before admitting any queued user inputs.
+        let base_estimate = turn.last_assembled.as_ref().map(|assembled| {
+            assembled.budget.total_tokens
+                + turn.request.system_layers.iter().map(|text| estimate_tokens(text)).sum::<u64>()
+        });
+        let message_count = req_messages.len();
         let dispatch = if injection_allowed {
-            self.plan_step_input(turn, &mut req_messages, &active, &step_id, window)
+            self.plan_step_input(turn, &mut req_messages, &active, &step_id, window, base_estimate.unwrap_or(0))
         } else { None };
+        // This is a host estimate; the adapter may add/remove context. Do not
+        // change cached fingerprints or present these estimates as provider usage.
+        turn.prepared_input_estimate = base_estimate.map(|base| {
+            base + req_messages[message_count..].iter().map(harness_context::estimate_message_tokens).sum::<u64>()
+        });
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
             run_id: turn.run_id.clone(),
@@ -3167,7 +3258,7 @@ where
         turn.cache_observations = Some(receiver);
         let handle = tokio::spawn(execute_backend_step(
             backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink,
-            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(), measure_native_finalization, cache_rebuild,
+            context_sample, dispatch, turn.input_control.clone(), self.clock.clone(), observations, turn.fence.clone(), measure_native_finalization, cache_rebuild, stable_prefix,
         ));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
@@ -3214,14 +3305,21 @@ where
         }
     }
 
-    fn plan_step_input(&mut self, turn: &mut ActiveTurn, wire_messages: &mut Vec<Message>, target: &ResolvedModelTarget, step: &StepId, window: Option<u64>) -> Option<Arc<crate::StepDispatch>> {
+    fn plan_step_input(
+        &mut self,
+        turn: &mut ActiveTurn,
+        wire_messages: &mut Vec<Message>,
+        target: &ResolvedModelTarget,
+        step: &StepId,
+        window: Option<u64>,
+        base_estimate: u64,
+    ) -> Option<Arc<crate::StepDispatch>> {
         const MAX_STEP_INPUTS: usize = 8;
         const MAX_STEP_INPUT_BYTES: usize = 16 * 1024;
         if self.pending_turns.is_empty() { return None; }
         let usage = turn.last_usage.as_ref().map(compute_handoff_input_usage).map_or(0, |u| u.total_input_tokens);
         let budget = window.map_or(MAX_STEP_INPUT_BYTES, |limit| {
-            let estimated = turn.last_assembled.as_ref().map_or(0, |a| a.budget.total_tokens);
-            limit.saturating_sub(estimated.max(usage)).saturating_sub(turn.request.max_output_tokens)
+            limit.saturating_sub(base_estimate.max(usage)).saturating_sub(turn.request.max_output_tokens)
                 .min(MAX_STEP_INPUT_BYTES as u64) as usize
         });
         let mut selected = Vec::new();
@@ -3770,7 +3868,7 @@ where
         let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
         let input = if sample > 0 { sample } else {
             turn.last_usage.as_ref().map(|u| compute_handoff_input_usage(u).total_input_tokens)
-                .or_else(|| turn.last_assembled.as_ref().map(|a| a.budget.total_tokens)).unwrap_or(0)
+                .or_else(|| turn.estimated_prepared_input_tokens()).unwrap_or(0)
         };
         let decision = engine.evaluate_handoff(input, &self.features, &caps, None);
         let reason = match decision.action {
@@ -3793,8 +3891,8 @@ where
         turn.window_start_notes = notes;
         let store = self.store.as_ref().expect("delegation store");
         let engine = self.tower_engine.as_mut().expect("delegation context tower");
-        let outcome = execute_store_skeletal_handoff(store, &self.session_id, engine,
-            &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
+        let outcome = crate::rewind::execute_store_api_delegation_handoff(store, &self.session_id,
+            engine, &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
         turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
@@ -4142,6 +4240,7 @@ where
     fn apply_effort_tool_call(&mut self, turn: &mut ActiveTurn, input: &Value) -> (String, bool) {
         match parse_effort_selector(input) {
             Ok(selector) => {
+                self.include_discovered_model(&selector);
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 match self
                     .tier_router
@@ -4360,10 +4459,8 @@ where
                 }
             } else if status == RunStatus::Succeeded || self.last_canonical_input_usage.is_none() {
                 self.last_canonical_input_usage = None;
-                self.estimated_window_tokens = turn.last_assembled.as_ref().map_or_else(
-                    || estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages),
-                    |assembled| assembled.budget.total_tokens,
-                );
+                self.estimated_window_tokens = turn.estimated_prepared_input_tokens()
+                    .unwrap_or_else(|| estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages));
                 self.window_usage_source = WindowUsageSource::LocalEstimated;
             }
 
@@ -5338,9 +5435,16 @@ where
                 squash_outcome = Some(out);
             }
             CompactMode::SkeletalHandoff => {
+                let api_delegation = self.in_turn_rollover_limit.is_some()
+                    && !self.is_claude_window(&self.tier_router.active().provider_id);
                 let handoff = if let Some(store) = self.store.clone() {
                     let engine = self.tower_engine.as_mut().expect("checked");
-                    let out = execute_store_skeletal_handoff(
+                    let execute = if api_delegation {
+                        crate::rewind::execute_store_api_delegation_handoff
+                    } else {
+                        execute_store_skeletal_handoff
+                    };
+                    let out = execute(
                         &store,
                         &self.session_id,
                         engine,
@@ -5359,7 +5463,13 @@ where
                     out.handoff
                 } else {
                     let engine = self.tower_engine.as_mut().expect("checked");
-                    engine.execute_handoff(
+                    let execute = if api_delegation {
+                        TowerEngine::execute_api_delegation_handoff
+                    } else {
+                        TowerEngine::execute_handoff
+                    };
+                    execute(
+                        engine,
                         &self.features,
                         &self.window_messages,
                         HandoffReason::UrgeThreshold,
@@ -5589,7 +5699,8 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         | ActorCommand::UpdateFeatures { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::CancelActiveTurn { reply } | ActorCommand::CancelRun { reply, .. } => {
+        ActorCommand::CancelActiveTurn { reply } | ActorCommand::CancelRun { reply, .. }
+        | ActorCommand::WithdrawQueuedInput { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::RefreshTierBindings { reply, .. } => {
@@ -5667,7 +5778,7 @@ async fn execute_shadow_consult<B: RuntimeBackend>(
         };
         // Reuse stream metering without passing cache observations or native items to the actor.
         let (ignored_observations, _) = mpsc::channel(1);
-        let output = collect_step(stream, cancel.clone(), request.provider_id.0, meter,
+        let output = collect_step(stream, cancel.clone(), meter,
             None, None, Default::default(), clock, ignored_observations, FenceSlot::default(),
             StepModelOutput::default(), false).await?;
         let text = consult_prefix(output.text.trim(), 8192);
@@ -5700,6 +5811,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     fence: FenceSlot,
     measure_native_finalization: bool,
     cache_rebuild: bool,
+    stable_prefix: Option<StableDeveloperPrefix>,
 ) -> Result<StepModelOutput, ProviderError> {
     let meter = hot::StepMeter {
         meter: harness_store::metering::RequestMeter::new(store.clone(), &req, epoch),
@@ -5716,20 +5828,19 @@ async fn execute_backend_step<B: RuntimeBackend>(
             _ = backend.at_cache_rebuild(&req.provider_id) => {},
         }
     }
-    let usage_backend = req.provider_id.as_str().to_owned();
     let stream = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        res = backend.run_step_with_dispatch(req, cancel.clone(), dispatch.clone(), input_control) => res?,
+        res = backend.run_step_with_dispatch(req, cancel.clone(), dispatch.clone(), input_control, stable_prefix) => res?,
     };
     if let Some(dispatch) = dispatch { dispatch.confirm()?; }
 
-    collect_step(stream, cancel, usage_backend, meter, store, bg_context_sink, context_sample, clock,
+    collect_step(stream, cancel, meter, store, bg_context_sink, context_sample, clock,
         cache_observations, fence, StepModelOutput::default(), false).await
 }
 
 async fn collect_step(
-    mut stream: ModelStream, cancel: CancellationToken, usage_backend: String,
+    mut stream: ModelStream, cancel: CancellationToken,
     mut meter: hot::StepMeter, store: Option<Arc<Store>>,
     bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>, context_sample: Arc<std::sync::atomic::AtomicU64>,
     clock: Arc<dyn Clock>, cache_observations: mpsc::Sender<CacheRequestObservation>, fence: FenceSlot,
@@ -5775,6 +5886,13 @@ async fn collect_step(
                     meter.resume_after_fence(store.clone());
                     continue;
                 }
+                if item.kind == "request_backend" {
+                    meter.observe_effective_route(&item.payload);
+                }
+                if item.backend == "chatgpt" && item.kind == "metering_account" {
+                    meter.observe_effective_account(item.payload["account_ref"].as_str());
+                    continue; // Do not attach account metadata to conversation history.
+                }
                 if item.kind == "actual_model" { meter.actual_model = item.payload["model"].as_str().map(str::to_owned); }
                 if item.backend == "responses" && item.kind == "service_tier" {
                     if let Some(tier) = item.payload["service_tier"].as_str() { meter.service_tier = Some(tier.to_owned()); }
@@ -5810,6 +5928,8 @@ async fn collect_step(
                         cache_write_1h_tokens: usage
                             .cache_write_1h_tokens
                             .or(prev.cache_write_1h_tokens),
+                        cache_write_30m_tokens: usage.cache_write_30m_tokens.or(prev.cache_write_30m_tokens),
+                        cache_write_12h_tokens: usage.cache_write_12h_tokens.or(prev.cache_write_12h_tokens),
                         quota_bucket_id: usage.quota_bucket_id.or(prev.quota_bucket_id),
                     },
                 });
@@ -5885,7 +6005,7 @@ async fn collect_step(
     }
 
     if let Some(usage) = &last_usage {
-        native_items.push(harness_types::NativeItem { backend:usage_backend, kind:"token_usage".into(), payload:serde_json::json!(usage) });
+        native_items.push(harness_types::NativeItem { backend:meter.effective_provider().to_owned(), kind:"token_usage".into(), payload:serde_json::json!(usage) });
     }
     Ok(StepModelOutput {
         native_items,
@@ -5967,13 +6087,9 @@ fn estimate_local_window_tokens(
     engine: Option<&TowerEngine>,
     window_messages: &[Message],
 ) -> u64 {
-    let msg_tokens: u64 = window_messages
-        .iter()
-        .map(|m| {
-            let s = serde_json::to_string(m).unwrap_or_default();
-            (s.len() as u64).div_ceil(4)
-        })
-        .sum();
+    // A restart may not know the final provider prefix, but known message
+    // blocks must have the same weights as assembly (including image refs).
+    let msg_tokens: u64 = window_messages.iter().map(harness_context::estimate_message_tokens).sum();
     let layer3_tokens = engine
         .and_then(|e| e.state().sealed_layer3_text.as_deref())
         .map(estimate_tokens)

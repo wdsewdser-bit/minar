@@ -45,6 +45,20 @@ test("slow receipts only confirm the submitted draft version and attachment keys
   assert.equal(drafts.get("A"), "same wording");
 });
 
+test("a first-send receipt clears only the captured version after the home draft gets a session", async () => {
+  const { ComposerDrafts } = await import("../src/composerDraftCore.ts");
+  for (const edited of [false, true]) {
+    const drafts = new ComposerDrafts();
+    drafts.set(undefined, "submitted");
+    const submitted = drafts.capture(undefined, []);
+    if (edited) drafts.set(undefined, "new draft");
+    assert.equal(drafts.moveUnassigned("new-session"), true);
+    assert.equal(drafts.get(undefined), "");
+    drafts.confirm({ ...submitted, session: "new-session" }, () => {});
+    assert.equal(drafts.get("new-session"), edited ? "new draft" : "");
+  }
+});
+
 test("Composer shows 发送中 and disables duplicate submit while sending=true", () => {
   const htmlSending = renderToString(() => Composer({
     text: "hello",

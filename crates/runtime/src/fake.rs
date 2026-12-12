@@ -217,7 +217,7 @@ impl RuntimeBackend for FakeBackend {
         self.input_boundary
     }
 
-    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, input_control: Arc<crate::TurnInputControl>) -> BoxFuture<Result<ModelStream, ProviderError>> {
+    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, input_control: Arc<crate::TurnInputControl>, _stable_prefix: Option<harness_types::backend::StableDeveloperPrefix>) -> BoxFuture<Result<ModelStream, ProviderError>> {
         self.input_controls.lock().expect("controls lock").push(input_control);
         if let Some(dispatch) = dispatch {
             if let Err(error) = dispatch.begin() { return Box::pin(async { Err(error) }); }

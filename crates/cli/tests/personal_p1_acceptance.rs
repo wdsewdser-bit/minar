@@ -100,6 +100,8 @@ impl FakeRecordedProvider {
                 cache_write_known: false,
                 cache_write_5m_tokens: None,
                 cache_write_1h_tokens: None,
+                cache_write_30m_tokens: None,
+                cache_write_12h_tokens: None,
                 quota_bucket_id: None,
             },
         }

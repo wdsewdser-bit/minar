@@ -74,6 +74,7 @@ impl From<std::io::Error> for Error {
 const USAGE: &str = "Harness CLI
   harness [tui] [--session ID | --new [--cwd DIR]] [--url URL]
   harness serve [server options]
+  harness backup verify --snapshot-db FILE --session-id ID  (offline; no restore)
   harness chat [--session ID | --new [--cwd DIR]] [--url URL]
   harness run \"prompt\" [--session ID] [--json [--no-stream]] [--url URL]
   harness sessions [--url URL]

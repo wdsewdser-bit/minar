@@ -660,53 +660,18 @@ impl TierRouter {
         base_for_thinking_only: &ResolvedModelTarget,
     ) -> Result<ResolvedModelTarget, RejectionError> {
         if let Some(requested_model) = selector.explicit_model.as_deref() {
-            fn split_variant(s: &str) -> Option<(&str, ThinkingLevel)> {
-                let (base, suffix) = s.rsplit_once('-')?;
-                if base.is_empty() {
-                    return None;
-                }
-                let lvl = match suffix {
-                    "off" => ThinkingLevel::Off,
-                    "low" => ThinkingLevel::Low,
-                    "medium" => ThinkingLevel::Medium,
-                    "high" => ThinkingLevel::High,
-                    "xhigh" => ThinkingLevel::XHigh,
-                    "max" => ThinkingLevel::Max,
-                    _ => return None,
-                };
-                Some((base, lvl))
-            }
-            let mut inferred_variant_thinking: Option<ThinkingLevel> = None;
-            let pool_item = self
-                .enabled_pool
-                .iter()
-                .find(|item| {
-                    item.alias == requested_model
-                        || item.model_id == requested_model
-                        || format!("{}/{}", item.provider_id.0, item.model_id) == requested_model
-                })
-                .or_else(|| {
-                    let (folded, lvl) = split_variant(requested_model)?;
-                    let found = self.enabled_pool.iter().find(|item| {
-                        item.alias == folded
-                            || item.model_id == folded
-                            || format!("{}/{}", item.provider_id.0, item.model_id) == folded
-                    });
-                    if found.is_some() {
-                        inferred_variant_thinking = Some(lvl);
-                    }
-                    found
-                })
-                .ok_or_else(|| {
-                    RejectionError::new(
-                        RejectionCode::UnavailableModelOverride,
-                        format!("请求的模型 '{requested_model}' 不在已启用/已认证的模型池中"),
-                    )
-                    .with_detail(json!({
-                        "requested_model": requested_model,
-                        "available_aliases": self.enabled_aliases(),
-                    }))
-                })?;
+            let (pool_item, inferred_variant_thinking) =
+                Self::find_enabled_model(&self.enabled_pool, requested_model)
+                    .ok_or_else(|| {
+                        RejectionError::new(
+                            RejectionCode::UnavailableModelOverride,
+                            format!("请求的模型 '{requested_model}' 不在已启用/已认证的模型池中"),
+                        )
+                        .with_detail(json!({
+                            "requested_model": requested_model,
+                            "available_aliases": self.enabled_aliases(),
+                        }))
+                    })?;
 
             let tier = selector
                 .tier
@@ -756,6 +721,50 @@ impl TierRouter {
             target.thinking = thinking;
         }
         Ok(target)
+    }
+
+    fn find_enabled_model<'a>(
+        pool: &'a [ModelPoolItem],
+        requested: &str,
+    ) -> Option<(&'a ModelPoolItem, Option<ThinkingLevel>)> {
+        let find = |name: &str| pool.iter().find(|item| {
+            item.alias == name || item.model_id == name
+                || format!("{}/{}", item.provider_id.0, item.model_id) == name
+        });
+        if let Some(item) = find(requested) {
+            return Some((item, None));
+        }
+        let (base, suffix) = requested.rsplit_once('-')?;
+        if base.is_empty() {
+            return None;
+        }
+        let thinking = match suffix {
+            "off" => ThinkingLevel::Off,
+            "low" => ThinkingLevel::Low,
+            "medium" => ThinkingLevel::Medium,
+            "high" => ThinkingLevel::High,
+            "xhigh" => ThinkingLevel::XHigh,
+            "max" => ThinkingLevel::Max,
+            _ => return None,
+        };
+        find(base).map(|item| (item, Some(thinking)))
+    }
+
+    /// Consult discovery on an explicit miss. Do not rebind tiers or reset any
+    /// active/temporary selection or cache state when the catalog changes.
+    pub(crate) fn include_discovered_model(
+        &mut self,
+        requested: &str,
+        discover: impl FnOnce() -> Option<Vec<ModelPoolItem>>,
+    ) {
+        if Self::find_enabled_model(&self.enabled_pool, requested).is_some() {
+            return;
+        }
+        if let Some(pool) = discover() {
+            if let Some((item, _)) = Self::find_enabled_model(&pool, requested) {
+                self.enabled_pool.push(item.clone());
+            }
+        }
     }
 
     fn infer_tier(&self, provider_id: &ProviderId, model_id: &str) -> Option<Tier> {

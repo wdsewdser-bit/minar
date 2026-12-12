@@ -216,6 +216,144 @@ line3
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_run_code_edit_preserves_executable_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let path = ws.join("script.sh");
+    write_executable_script(&path, "#!/bin/sh\nprintf 'before'\n");
+
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let out = runner
+        .exec(
+            "unix-mode-edit",
+            r#"
+                const script = await h.read("script.sh");
+                return await h.edit("script.sh", [
+                    { start: 2, end: 2, old_anchor: "before", new_text: "after" }
+                ], { expected_rev: script.rev_short });
+            "#,
+            None,
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    let report = gw.commit_batch().unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert!(!report.changes[0].is_unchanged());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    let output = std::process::Command::new(&path).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"after");
+
+    assert!(
+        gw.rollback_committed_batch(report.batch_id).unwrap().all_restored
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "#!/bin/sh\nprintf 'before'\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_run_code_write_keeps_private_mode_and_new_file_defaults() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let path = ws.join("private.txt");
+    fs::write(&path, "before").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let default = ws.join("default.txt");
+    fs::write(&default, "control").unwrap();
+
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let out = runner
+        .exec(
+            "unix-mode-write",
+            r#"
+                const file = await h.read("private.txt");
+                await h.write("private.txt", "after", { expected_rev: file.rev_short });
+                await h.write("new.txt", "new");
+            "#,
+            None,
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(gw.commit_batch().unwrap().changes.len(), 2);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "after");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(ws.join("new.txt")).unwrap().permissions(),
+        fs::metadata(default).unwrap().permissions()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_run_code_unchanged_edit_does_not_replace_or_chmod_the_file() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let path = ws.join("script.sh");
+    write_executable_script(&path, "#!/bin/sh\nprintf 'same'\n");
+    let stamp = |path: &std::path::Path| {
+        let meta = fs::metadata(path).unwrap();
+        (
+            meta.ino(),
+            meta.mode(),
+            meta.modified().unwrap(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    };
+    let before = stamp(&path);
+
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    gw.begin_batch(BatchOptions::default()).unwrap();
+    let out = runner
+        .exec(
+            "unix-mode-noop",
+            r#"
+                const script = await h.read("script.sh");
+                return await h.edit("script.sh", [
+                    { start: 2, end: 2, old_anchor: "same", new_text: "same" }
+                ], { expected_rev: script.rev_short });
+            "#,
+            None,
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    let report = gw.commit_batch().unwrap();
+    assert_eq!(report.changes.len(), 1);
+    assert!(report.changes[0].is_unchanged());
+    assert_eq!(stamp(&path), before);
+
+    assert!(
+        gw.rollback_committed_batch(report.batch_id).unwrap().all_restored
+    );
+    assert_eq!(stamp(&path), before);
+}
+
 #[test]
 fn late_timers_and_promises_are_revoked_after_return() {
     let (_dir, ws, mut gw) = new_gateway_harness();
@@ -934,6 +1072,96 @@ node mock_pytest.js %*
 }
 
 #[test]
+fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut features = HarnessFeatures::ultra_saver();
+    features.targeted_verify = true;
+    gw.set_features(features);
+    fs::write(ws.join("strict-pytest.cjs"), r#"
+        const scenario = require('node:fs').readFileSync('scenario.txt', 'utf8');
+        const first = 'tests/test_a.py::test_one';
+        const second = 'tests/test_a.py::TestCases::test_two[p1]';
+        if (scenario === 'timeout') { setTimeout(() => {}, 30000); return; }
+        if (scenario === 'no_match') { console.log('collected 0 items'); process.exitCode = 5; return; }
+        const report = scenario === 'stderr_only' ? console.error : console.log;
+        report('============================= test session starts =============================');
+        report('rootdir: ' + process.cwd());
+        report('collected 2 items');
+        if (scenario !== 'footer_only') {
+            report(first + ' PASSED [ 50%]');
+            const id = scenario === 'different_case' ? second.replace('[p1]', '[p2]') : second;
+            const status = {skipped:'SKIPPED',failed:'FAILED',xfailed:'XFAIL',xpassed:'XPASS'}[scenario] || 'PASSED';
+            report(id + ' ' + status + ' [100%]');
+            if (scenario === 'conflicting') report(first + ' SKIPPED [100%]');
+        }
+        if (scenario === 'truncated') {
+            report('========================= 2 passed in 0.01s =========================');
+            report('x'.repeat(550000));
+        } else if (scenario !== 'no_footer') {
+            const footer = {skipped:'1 passed, 1 skipped', failed:'1 passed, 1 failed',
+                            xfailed:'1 passed, 1 xfailed', xpassed:'1 passed, 1 xpassed'};
+            report('========================= ' + (footer[scenario] || '2 passed') + ' in 0.01s =========================');
+        }
+        if (scenario === 'failed') process.exitCode = 1;
+    "#).unwrap();
+    let bin = if cfg!(windows) {
+        fs::write(ws.join("strict_pytest.cmd"), "@echo off\r\nnode strict-pytest.cjs %*\r\n").unwrap();
+        ".\\strict_pytest.cmd"
+    } else {
+        #[cfg(unix)]
+        write_executable_script(&ws.join("strict_pytest"), "#!/bin/sh\nexec node strict-pytest.cjs \"$@\"\n");
+        "./strict_pytest"
+    };
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    for (scenario, status, reason) in [
+        ("good", "passed", None),
+        ("skipped", "incomplete", Some("not_all_passed")),
+        ("xfailed", "incomplete", Some("not_all_passed")),
+        ("xpassed", "incomplete", Some("not_all_passed")),
+        ("different_case", "incomplete", Some("missing_targets")),
+        ("conflicting", "incomplete", Some("not_all_passed")),
+        ("footer_only", "incomplete", Some("missing_targets")),
+        ("no_footer", "incomplete", Some("output_incomplete")),
+        ("truncated", "incomplete", Some("output_incomplete")),
+        ("stderr_only", "incomplete", Some("output_incomplete")),
+        ("failed", "failed", Some("not_all_passed")),
+        ("no_match", "no_match", Some("output_incomplete")),
+        ("timeout", "timed_out", Some("output_incomplete")),
+    ] {
+        fs::write(ws.join("scenario.txt"), scenario).unwrap();
+        let options = serde_json::json!({
+            "require_exact": true, "pytest_bin": bin,
+            "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"],
+            "timeout_ms": if scenario == "timeout" { 400 } else { 5000 },
+        });
+        let out = runner.exec(scenario, &format!("return await h.verify_targets({options});"),
+            Some(10000), None, &mut gw).unwrap();
+        assert!(out.ok, "{scenario}: {:?}", out.error);
+        assert_eq!(out.value["status"], status, "{scenario}: {}", out.value);
+        assert_eq!(out.value["exact"]["incomplete_reason"].as_str(), reason,
+            "{scenario}: {}", out.value);
+        assert_eq!(out.value["is_full_suite"], false);
+    }
+
+    fs::write(ws.join("scenario.txt"), "skipped").unwrap();
+    let opts = serde_json::json!({ "pytest_bin": bin,
+        "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"] });
+    let legacy = runner.exec("legacy", &format!("return await h.verify_targets({opts});"),
+        Some(10000), None, &mut gw).unwrap();
+    assert!(legacy.ok);
+    assert_eq!(legacy.value["status"], "passed");
+    assert!(legacy.value.get("exact").is_none());
+
+    for targets in [vec!["tests/test_a.py"], vec!["tests/test_a.py::test_one", "./tests/test_a.py::test_one"]] {
+        let opts = serde_json::json!({ "require_exact": true, "targets": targets, "pytest_bin": bin });
+        let out = runner.exec("invalid-target", &format!("return await h.verify_targets({opts});"),
+            Some(10000), None, &mut gw).unwrap();
+        assert!(!out.ok, "unexpected success: {}", out.value);
+        assert!(out.error.unwrap().message.contains("require_exact"));
+    }
+}
+
+#[test]
 fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outside() {
     use harness_types::features::tool_surface_for_features;
     let dir = tempfile::tempdir().unwrap();
@@ -1051,7 +1279,9 @@ fn p3_73_proof_carrying_patch_off_byte_identical_on_binds_and_invalidates_on_cha
     // Fake pytest script
     fs::write(
         root.join("mock_pytest_pp.js"),
-        "console.log('============================= test session starts =============================');
+        "const fs = require('node:fs');
+if (fs.existsSync('mutate_during.txt')) fs.appendFileSync('src/mod.py', '# changed while checking');
+console.log('============================= test session starts =============================');
 console.log('collected 1 item');
 console.log('tests/test_mod.py::test_add PASSED                                       [100%]');
 console.log('============================== 1 passed in 0.01s ==============================');
@@ -1121,13 +1351,14 @@ process.exit(0);
     );
 
     // 3. Run verify_targets + create proof + verify proof + invalidate on file change
-    gw.set_features(on);
+    gw.set_features(on.clone());
     let res = runner
         .exec(
             "pp-on",
             &format!(
                 r#"
-                const v = await h.verify_targets({{ targets: ["tests/test_mod.py::test_add"], pytest_bin: "{bin}" }});
+                const v = await h.verify_targets({{ targets: ["tests/test_mod.py::test_add"], pytest_bin: "{bin}",
+                    require_exact: true, proof_paths: ["src/mod.py"] }});
                 const p = await h.patch_proof({{ action: "create", paths: ["src/mod.py"], diff_summary: "add impl" }});
                 const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
                 return {{ v, p, c1 }};
@@ -1140,6 +1371,8 @@ process.exit(0);
         .unwrap();
     assert!(res.ok, "pp-on failed: {:?}", res.error);
     let proof = &res.value["p"];
+    assert_eq!(res.value["v"]["revision"]["state"], "bound");
+    assert_eq!(res.value["v"]["revision"]["receipt_id"], proof["receipt_id"]);
     assert_eq!(proof["valid"], true, "v={} proof={}", res.value["v"], proof);
     assert_eq!(proof["verify"]["scope"], "targeted");
     assert_eq!(proof["verify"]["is_full_suite"], false);
@@ -1150,6 +1383,7 @@ process.exit(0);
         .iter()
         .any(|x| x == "full_suite_regression_not_run"));
     assert_eq!(proof["file_versions"][0]["path"], "src/mod.py");
+    assert_eq!(proof["file_versions"][1]["path"], "tests/test_mod.py");
     assert!(proof["proof_ref"]["blake3"].as_str().is_some());
 
     let c1 = &res.value["c1"];
@@ -1157,6 +1391,31 @@ process.exit(0);
     assert_eq!(c1["version_matches"], true);
     assert_eq!(c1["is_full_suite"], false);
     assert_eq!(c1["full_suite_verified"], false);
+
+    // A new gateway and reopened store must resolve the same session's IDs.
+    let (workspace_id, session_id): (String, String) = gw.journal().store().read_with(|db| {
+        Ok(db.query_row("SELECT workspace_id,id FROM session LIMIT 1", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?)
+    }).unwrap();
+    drop(gw);
+    let mut cfg = StoreConfig::new(_dir.path().join("data"));
+    cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
+    let store = Store::open(cfg).unwrap();
+    let mut gw = ToolGateway::new(root, store, on);
+    gw.attach_session(harness_types::WorkspaceId::new(workspace_id.clone()), harness_types::SessionId::new(session_id.clone()));
+    let verify = serde_json::json!({ "action": "verify", "patch_id": proof["patch_id"] });
+    assert_eq!(gw.call_tool("patch_proof", verify.clone()).unwrap()["valid"], true);
+
+    fs::write(root.join("tests/test_mod.py"), "def test_add(): assert False\n").unwrap();
+    let stale_test = gw.call_tool("patch_proof", verify.clone()).unwrap();
+    assert_eq!(stale_test["valid"], false);
+    assert_eq!(stale_test["stale_files"][0]["path"], "tests/test_mod.py");
+    fs::remove_file(root.join("tests/test_mod.py")).unwrap();
+    let missing_test = gw.call_tool("patch_proof", verify.clone()).unwrap();
+    assert_eq!(missing_test["valid"], false);
+    assert_eq!(missing_test["stale_files"][0]["reason"], "missing");
+    fs::write(root.join("tests/test_mod.py"), "def test_add(): assert True\n").unwrap();
 
     // Modify file -> proof must become invalid
     fs::write(root.join("src/mod.py"), "def add(a, b):\n    return a + b + 1\n").unwrap();
@@ -1176,13 +1435,49 @@ process.exit(0);
         .unwrap()
         .contains("file_version_changed"));
 
+    // Creating a new proof after editing cannot put the old pass on new bytes.
+    let stale_create = gw.call_tool("patch_proof", serde_json::json!({
+        "action": "create", "paths": ["src/mod.py"], "receipt_id": proof["receipt_id"]
+    })).unwrap();
+    assert_eq!(stale_create["valid"], false);
+    assert_eq!(stale_create["file_versions"][0], proof["file_versions"][0]);
+
+    for args in [
+        serde_json::json!({ "action": "create", "paths": ["src/mod.py"], "verify_result": res.value["v"] }),
+        serde_json::json!({ "action": "verify", "proof": proof }),
+        serde_json::json!({ "action": "create", "paths": ["mock_pytest_pp.js"], "receipt_id": proof["receipt_id"] }),
+        serde_json::json!({ "action": "verify", "patch_id": "evh_missing" }),
+        serde_json::json!({ "action": "create", "paths": ["src/mod.py"], "receipt_id": "evh_missing" }),
+    ] {
+        assert!(gw.call_tool("patch_proof", args).is_err());
+    }
+
+    gw.attach_session(harness_types::WorkspaceId::new(workspace_id.clone()), harness_types::SessionId::new("other-session"));
+    assert!(gw.call_tool("patch_proof", verify).is_err());
+    gw.attach_session(harness_types::WorkspaceId::new(workspace_id), harness_types::SessionId::new(session_id));
+
+    fs::write(root.join("mutate_during.txt"), "fixture switch").unwrap();
+    let changed = runner.exec("proof-changed-during-test", &format!(r#"
+        return await h.verify_targets({{targets:["tests/test_mod.py::test_add"], pytest_bin:"{bin}",
+            require_exact:true, proof_paths:["src/mod.py"]}});
+    "#), Some(10000), None, &mut gw).unwrap();
+    assert!(changed.ok, "{:?}", changed.error);
+    assert_eq!(changed.value["status"], "incomplete");
+    assert_eq!(changed.value["revision"]["state"], "changed");
+    assert!(changed.value["revision"].get("receipt_id").is_none());
+    assert_eq!(changed.value["revision"]["stale_paths"][0], "src/mod.py");
+    assert!(gw.call_tool("patch_proof", serde_json::json!({
+        "action": "create", "paths": ["src/mod.py"]
+    })).is_err());
+
     // Outside workspace path must be rejected
     let esc_err = gw
         .call_tool(
             "patch_proof",
             serde_json::json!({
                 "action": "create",
-                "paths": [outside_file.to_string_lossy().to_string()]
+                "paths": [outside_file.to_string_lossy().to_string()],
+                "receipt_id": proof["receipt_id"]
             }),
         )
         .unwrap_err();

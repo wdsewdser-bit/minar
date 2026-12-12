@@ -46,7 +46,7 @@ pub fn normalize_summary_path(raw: &str, rootdir: Option<&str>) -> String {
         }
         if !r.is_empty()
             && s.len() > r.len()
-            && s[..r.len()].eq_ignore_ascii_case(&r)
+            && s.get(..r.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(&r))
             && s.as_bytes().get(r.len()) == Some(&b'/')
         {
             s = s[(r.len() + 1)..].to_owned();
@@ -170,12 +170,31 @@ pub(crate) struct PytestDetailedParse {
     pub skipped_tests: Vec<String>,
     pub collected_items: Option<usize>,
     pub no_tests_ran: bool,
+    pub exact: Option<PytestExactEvidence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PytestExactEvidence {
+    pub rootdir: Option<String>,
+    pub has_clean_footer: bool,
+    /// Keep real `PASSED` separate from XPASS and report every observation,
+    /// including conflicting outcomes for the same node.
+    pub observed_cases: Vec<(String, bool)>,
 }
 
 pub(crate) fn parse_pytest_detailed(
     text: &str,
     exit_code: Option<i32>,
     allow_empty_collection: bool,
+) -> Option<PytestDetailedParse> {
+    parse_pytest_with_exact_evidence(text, exit_code, allow_empty_collection, false)
+}
+
+pub(crate) fn parse_pytest_with_exact_evidence(
+    text: &str,
+    exit_code: Option<i32>,
+    allow_empty_collection: bool,
+    collect_exact: bool,
 ) -> Option<PytestDetailedParse> {
     static VERBOSE_TEST_RE: OnceLock<Regex> = OnceLock::new();
     static VERBOSE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
@@ -213,6 +232,7 @@ pub(crate) fn parse_pytest_detailed(
     let mut verbose_total = 0usize;
     let mut passed_tests: Vec<String> = Vec::new();
     let mut skipped_tests: Vec<String> = Vec::new();
+    let mut observed_cases = collect_exact.then(Vec::new);
     let mut failed_tests: Vec<String> = Vec::new();
     let mut short_summary_reasons: Vec<(String, Option<String>, bool)> = Vec::new();
     let mut section = PytestSection::HeaderOrProgress;
@@ -315,6 +335,9 @@ pub(crate) fn parse_pytest_detailed(
                 if let Some(caps) = verbose_re.captures(trimmed) {
                     let raw_id = caps.get(1).unwrap().as_str();
                     let status = caps.get(2).unwrap().as_str();
+                    if let Some(cases) = observed_cases.as_mut() {
+                        cases.push((raw_id.to_owned(), status == "PASSED"));
+                    }
                     let norm_id = normalize_summary_path(raw_id, rootdir.as_deref());
                     verbose_total += 1;
                     match status {
@@ -600,6 +623,11 @@ pub(crate) fn parse_pytest_detailed(
         skipped_tests,
         collected_items,
         no_tests_ran,
+        exact: observed_cases.map(|observed_cases| PytestExactEvidence {
+            rootdir,
+            has_clean_footer: has_footer && !has_internal_error && collected_errors == 0,
+            observed_cases,
+        }),
     })
 }
 

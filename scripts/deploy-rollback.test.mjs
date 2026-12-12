@@ -45,10 +45,11 @@ for (const change of ['none', 'new migration', 'same version, changed checksum']
       const { status, out } = shell(`
         $HarnessHome=${q(home)}; $Backup=${q(snapshot)}; $Stopped=$true; $wasManaged=$false
         $DryRun=$false; $WebOnly=$false; $NewProcess='candidate'
-        $Previous=[pscustomobject]@{release='old'}; $RecoveryPrevious=$null
+        $Previous=[pscustomobject]@{release='old';commit=('a'*40)}; $RecoveryPrevious=$null
         function StopOwned($p){Write-Host "stop:$p"}
         function StartRelease($d,[switch]$AsManaged) { Write-Host "start:$($d.release)"; 'old' }
-        function WaitReleaseHealth($p,$d){$p}; function Smoke($p){Write-Host "smoke:$p"}
+        function WaitReleaseHealth($p,$d){$p}
+        function Smoke($p,$hash){if ($hash -cne $Previous.commit) {throw 'missing recovery build check'}; Write-Host "smoke:$p"}
         function InstallCli($p){}; function SaveDeployment($a,$b,$c){}; function PruneDeploymentCopies(){}
         function WriteHistory($result,$reason){Write-Host "history:$result|$reason"}
         $handler=$ast.EndBlock.Statements[-1].CatchClauses[0].Extent.Text
@@ -91,7 +92,7 @@ test('an explicit rollback target that rejects read-only preflight never reaches
       }
       $branch=$ast.EndBlock.Statements[-1].Body.Statements | Where-Object { $_ -is [Management.Automation.Language.IfStatementAst] -and $_.Clauses[0].Item1.Extent.Text -eq '$Rollback' }
       try {Invoke-Expression $branch.Extent.Text; Write-Host 'continued to cold deploy'} catch {Write-Host $_.Exception.Message}
-    `,['CheckRollbackTarget']);
+    `,['CheckRollbackTarget','AssertReleaseBuild']);
     assert.equal(status,0,out); assert.match(out,/checked prior executable/);
     assert.match(out,/Rollback target refused read-only preflight/); assert.doesNotMatch(out,/continued to cold deploy/);
   } finally { rmSync(home,{recursive:true,force:true}); }

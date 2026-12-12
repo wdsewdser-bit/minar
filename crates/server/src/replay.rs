@@ -282,7 +282,7 @@ impl Dispatcher {
     pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.changes.subscribe()
     }
-    fn notify_change(&self) {
+    pub(crate) fn notify_change(&self) {
         self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
     /// 活块和持久完成提交使用同一闸门 / Live updates and durable finalization use the same gate.

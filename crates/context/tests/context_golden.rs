@@ -526,6 +526,41 @@ fn golden_skeletal_tower_handoff_and_budget_scaling() {
 }
 
 #[test]
+fn retained_prefix_refreshes_the_budget_for_final_system_and_selected_tools() {
+    use harness_context::sandwich::{estimate_tool_schema_tokens, retain_epoch_prefix};
+    let mut caps = RequestCapabilities::claude_subscription();
+    caps.min_cacheable_prefix_tokens = Some(1024);
+    let input: SandwichInput = serde_json::from_value(json!({
+        "epoch_no": 1, "features": HarnessFeatures::default(), "capabilities": caps,
+        "model_window": 200_000, "max_output_reserve": 4096,
+        "core_discipline": "keep evidence", "project_instructions": "", "directory_tree": "",
+        "window_messages": [make_user_msg(1, vec![Block::Text { text: "ask".into() }])],
+    })).unwrap();
+    let mut assembled = assemble_sandwich(&input);
+    let layer4 = assembled.budget.layer4_tokens;
+    let layers = vec!["字".repeat(9_000), "rules".into(), "tower".into(), "extra".into()];
+    let schema = json!({"mode":"retained","tools":[{"name":"lookup","description":"工".repeat(1100)}]});
+    let system: u64 = layers.iter().map(|s| harness_context::estimate_tokens(s)).sum();
+    retain_epoch_prefix(&mut assembled, layers.clone(), schema.clone());
+    let overhead = assembled.budget.bridge_overhead.counted_overhead_tokens;
+    assert_eq!(assembled.budget.layer1_tokens, 9_000 + overhead);
+    assert_eq!(assembled.budget.additional_system_tokens, 2);
+    assert!(assembled.budget.bridge_overhead.meets_min_cacheable_prefix);
+    assert!(!assembled.budget.layer1_within_cap);
+    assert_eq!(assembled.budget.tool_schema_tokens, estimate_tool_schema_tokens(&schema));
+    assert_eq!(assembled.budget.total_tokens, system + overhead + layer4 + estimate_tool_schema_tokens(&schema));
+    let envelope: serde_json::Value = serde_json::from_slice(&assembled.canonical_bytes).unwrap();
+    assert_eq!(envelope["system_layers"], json!(layers));
+    assert_eq!(envelope["tools_schema"], schema);
+
+    retain_epoch_prefix(&mut assembled, vec!["OK".into()], json!({"tools":[]}));
+    assert!(!assembled.budget.bridge_overhead.meets_min_cacheable_prefix);
+    assert!(assembled.budget.layer1_within_cap);
+    assert_eq!(assembled.budget.tool_schema_tokens, 0);
+    assert_eq!(assembled.budget.total_tokens, 1 + overhead + layer4);
+}
+
+#[test]
 fn golden_skeletal_tower_pins_dehydration_and_determinism() {
     let long_code = (1..=18)
         .map(|i| format!("let x{} = {};", i, i))
@@ -1057,9 +1092,10 @@ fn regression_skeletal_tower_contiguous_suffix_last_user_pin_notes_and_budget_ga
         image_ttl_turns: 3,
     };
     let t_b = build_skeletal_tower(&input_b, &HarnessFeatures::ultra_saver());
-    assert!(t_b.tier3_text.contains("📌 保留图像"), "Pin 消息图片不得被 TTL 折叠");
-    assert!(t_b.tier3_text.contains("let v20 = 20;"), "Pin 消息代码块不得脱水");
-    assert!(t_b.tier3_text.contains("已剥离正文后的结构化笔记"), "skeletonize_message 应补回 extracted_notes");
+    assert!(t_b.tier1_text.contains("📌 保留图像"), "Pin 消息图片不得被 TTL 折叠");
+    assert!(t_b.tier1_text.contains("let v20 = 20;"), "Pin 消息代码块不得脱水");
+    assert!(t_b.tier1_text.contains("已剥离正文后的结构化笔记"), "补回 extracted_notes");
+    assert_eq!(t_b.rendered_text.matches("let v20 = 20;").count(), 1);
     assert!(t_b.chapter_compression_candidate_seqs.contains(&6), "同 seq 被淘汰消息不得从候选集丢失");
 
     // 3. 审查 #2 示例 C & 审查 #5：Tier 1 未闭合任务优先 + evidence_seq 降序 + 摘要上限 + 总闸门 15k
@@ -1675,6 +1711,8 @@ fn handoff_input_usage_includes_cache_read_and_known_write_excludes_output() {
         cache_write_known: false,
         cache_write_5m_tokens: None,
         cache_write_1h_tokens: None,
+        cache_write_30m_tokens: None,
+        cache_write_12h_tokens: None,
         quota_bucket_id: None,
     };
     let h1 = compute_handoff_input_usage(&u1);
@@ -1698,6 +1736,8 @@ fn handoff_input_usage_includes_cache_read_and_known_write_excludes_output() {
         cache_write_known: true,
         cache_write_5m_tokens: None,
         cache_write_1h_tokens: None,
+        cache_write_30m_tokens: None,
+        cache_write_12h_tokens: None,
         quota_bucket_id: None,
     };
     let h2 = compute_handoff_input_usage(&u2);

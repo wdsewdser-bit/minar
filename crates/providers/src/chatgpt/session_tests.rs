@@ -91,11 +91,21 @@ mod rotation {
     #[tokio::test]
     async fn rotates_and_retries_once_on_quota_exhaustion() {
         let (s, http) = fixture(vec!["alice"]).await;
-        assert!(start(&s).await.is_ok());
-        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+        let mut stream = start(&s).await.unwrap();
         let index = s.storage.load_index().unwrap().unwrap();
         assert_eq!(index.active, Some(ChatGptSession::key(&tokens("bob"))));
         assert!(index.accounts[0].cooldown.unwrap().estimated);
+        // A later menu change cannot relabel a response that already started on Bob.
+        s.switch_account(&ChatGptSession::key(&tokens("alice"))).await.unwrap();
+        let Some(Ok(harness_types::ModelEvent::NativeItemCaptured { item })) =
+            std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await else {
+                panic!("missing local account marker");
+            };
+        assert_eq!(item.kind, "metering_account");
+        let account_ref = metering_account_ref(&ChatGptSession::key(&tokens("bob")));
+        assert_eq!(item.payload, json!({"account_ref": account_ref}));
+        assert_ne!(account_ref, ChatGptSession::key(&tokens("bob")));
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 import { For, Show, createSignal } from "solid-js";
 import type { ModelPoolItem, ThinkingLevel, TierBindingInfo, TierBindingTarget } from "./types.ts";
-import { autoThinkingReason, displayTarget, modelChoices, modelLabel, modelOptionLabel, normalizeTarget, thinkingChoices, type ProviderStatus } from "./providerCore.ts";
+import { autoThinkingReason, displayTarget, modelChoices, modelLabel, modelOptionLabel, normalizeTarget, thinkingChoices, unavailableProviderLabel, type ProviderStatus } from "./providerCore.ts";
 import { Icon, Popover, Select, type SelectOption } from "./ui.tsx";
 import { listHighlight } from "./uiCore.ts";
 import { zhReason as zhOnly } from "./prefs.ts";
@@ -217,7 +217,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
               <>
                 <div class="select-group">
                   <span>{g.p.provider_id}</span>
-                  <Show when={!g.p.available}><span class="warn-text" title={zhOnly(g.p.reason)}>不可用</span></Show>
+                  <Show when={!g.p.available}><span class="warn-text" title={zhOnly(g.p.reason)}>{unavailableProviderLabel(g.p)}</span></Show>
                   <button type="button" class="icon-btn mt-recheck" aria-label={`重新检测 ${g.p.provider_id}`} title={`重新检测（当前：${zhOnly(g.p.reason)}）`} onClick={() => void props.onRecheck(g.p.provider_id)}><Icon name="refresh" size={12} /></button>
                 </div>
                 <For each={g.list}>

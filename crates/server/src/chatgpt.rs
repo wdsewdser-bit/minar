@@ -8,6 +8,28 @@ use harness_providers::chatgpt::native;
 use serde_json::{json, Value};
 use std::sync::Arc;
 impl ProviderRegistry {
+    // Populate the local route before asynchronous discovery. Saved explicit
+    // models must not disappear from a restored session's router at startup.
+    pub(crate) fn prime_chatgpt_route(&self) {
+        let models = self.runtime_model_ids("chatgpt", "chatgpt", &[], &[]);
+        self.register_chatgpt_route(false, models);
+    }
+
+    fn register_chatgpt_route(&self, logged_in: bool, models: Vec<String>) {
+        let resolver = self.store().map(|s| {
+            Arc::new(crate::image_resolver::StoreImageResolver(s))
+                as Arc<dyn harness_providers::ImageResolver>
+        });
+        self.register(ProviderEntry {
+            id: "chatgpt".into(),
+            kind: "chatgpt".into(),
+            base_url: native::BASE_URL.into(),
+            models,
+            has_key: logged_in,
+            provider: Some(self.chatgpt.provider(resolver)),
+        });
+    }
+
     pub async fn check_chatgpt(&self) -> Value {
         let status = self.chatgpt.status().await;
         let logged_in = status.as_ref().is_ok_and(|s| s["logged_in"] == true);
@@ -30,18 +52,7 @@ impl ProviderRegistry {
                 .or_else(|| status.as_ref().err().map(|e| e.to_string()))
                 .unwrap_or_else(|| "ChatGPT login required".into())
         };
-        let resolver = self.store().map(|s| {
-            Arc::new(crate::image_resolver::StoreImageResolver(s))
-                as Arc<dyn harness_providers::ImageResolver>
-        });
-        self.register(ProviderEntry {
-            id: "chatgpt".into(),
-            kind: "chatgpt".into(),
-            base_url: native::BASE_URL.into(),
-            models: models.clone(),
-            has_key: logged_in,
-            provider: Some(self.chatgpt.provider(resolver)),
-        });
+        self.register_chatgpt_route(logged_in, models.clone());
         let state = json!({"provider_id":"chatgpt","kind":"chatgpt","base_url":native::BASE_URL,"api_key_env":"","key_set":logged_in,"models":models,"available":available,"reason":reason,"models_source":"chatgpt:/codex/models","checked_at_ms":self.clock.now_ms(),"subscription":true,"thinking_capabilities":self.chatgpt.thinking_capabilities()});
         self.catalog.set_chatgpt_state(state.clone());
         state

@@ -1266,8 +1266,14 @@ impl SessionToolRunner {
                         }
                     }
                 } else {
-                    let (val, images) =
-                        gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
+                    let (val, images) = if matches!(exec_name.as_str(), "verify_targets" | "h.verify_targets") {
+                        let root = gw.workspace_root().to_owned();
+                        let args = exec_input.clone();
+                        team_receipts::exact_verify(receipt_job.as_ref(), &root, &args,
+                            || gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel)))?
+                    } else {
+                        gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?
+                    };
                     let mut hot_files = Vec::new();
                     if matches!(exec_name.as_str(), "read" | "h.read") {
                         if let Some((path, rev_short)) = super::run_code_host::extract_read_hot_file(&val) {

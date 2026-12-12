@@ -162,6 +162,20 @@ pub enum ControlLevel {
     Turn,
 }
 
+/// Trust boundary for pricing, not a claim that a request was charged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageBillingProfile {
+    #[default]
+    Unknown,
+    #[serde(rename = "openai_api")]
+    OpenAiApi,
+    AnthropicApi,
+    #[serde(rename = "chatgpt_subscription")]
+    ChatGptSubscription,
+    ClaudeSubscription,
+}
+
 /// 规范化 Token 用量统计 / Normalized token usage report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
@@ -183,6 +197,12 @@ pub struct TokenUsage {
     /// 1-hour TTL cache write token breakdown (e.g. Anthropic ephemeral_1h_input_tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<u64>,
+    /// OpenAI Responses 30-minute writes; distinct from Anthropic 5m/1h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m_tokens: Option<u64>,
+    /// OpenAI Responses 12-hour writes; distinct from Anthropic 5m/1h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h_tokens: Option<u64>,
     /// 本次请求解析出的归属配额桶 ID / Resolved quota bucket ID for this request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_bucket_id: Option<QuotaBucketId>,
@@ -212,6 +232,37 @@ pub struct PreparedRequest {
     pub messages: Vec<Message>,
     pub tools_schema: Value,
     pub max_output_tokens: u64,
+}
+
+/// Ephemeral provenance for the leading, host-assembled standing instructions.
+/// No extra text, digest or layout marker is sent to the provider or persisted.
+#[derive(Clone, Copy, Debug)]
+pub struct StableDeveloperPrefix {
+    layer_count: usize,
+    revision: blake3::Hash,
+}
+
+impl StableDeveloperPrefix {
+    pub fn capture(standing_layers: &[String]) -> Option<Self> {
+        standing_layers.iter().any(|layer| !layer.is_empty()).then(|| Self {
+            layer_count: standing_layers.len(),
+            revision: Self::revision(standing_layers),
+        })
+    }
+
+    pub fn split_verified<'a>(&self, layers: &'a [String]) -> Option<(&'a [String], &'a [String])> {
+        let (standing, dynamic) = layers.split_at_checked(self.layer_count)?;
+        (Self::revision(standing) == self.revision).then_some((standing, dynamic))
+    }
+
+    fn revision(layers: &[String]) -> blake3::Hash {
+        let mut digest = blake3::Hasher::new_derive_key("minar/standing-developer-prefix/v1");
+        for layer in layers {
+            digest.update(&(layer.len() as u64).to_le_bytes());
+            digest.update(layer.as_bytes());
+        }
+        digest.finalize()
+    }
 }
 
 /// 准备发往网络/子进程边界的线格式请求 / Wire-ready request payload.

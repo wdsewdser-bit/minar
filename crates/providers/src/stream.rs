@@ -569,6 +569,15 @@ impl ReqwestTransport {
         Self::with_client(client)
     }
 
+    pub(crate) fn without_redirects(timeouts: HttpTimeoutConfig) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(timeouts.connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("reqwest rustls client builder should succeed");
+        Self::with_client(client)
+    }
+
     /// 使用自定义 `reqwest::Client` 构建传输实例 / Construct with a preconfigured `reqwest::Client`.
     pub fn with_client(client: reqwest::Client) -> Self {
         Self {
