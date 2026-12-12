@@ -318,7 +318,9 @@ fn responses_cache_write_migration_preserves_old_lifetimes_and_unknowns() {
         VALUES ('known','r','known','fixture','reported',10,20,30,'{}','{}',1),
                ('unknown','r','unknown','fixture','unknown',NULL,NULL,NULL,'{}','{}',1);"
     ).unwrap();
-    apply_migrations(&mut db).unwrap();
+    // This fixture deliberately has no run foreign key. Scope it to the migration under test.
+    let through_31: Vec<_> = MIGRATIONS.iter().copied().filter(|m| m.version <= 31).collect();
+    apply_migrations_with(&mut db, &through_31).unwrap();
     for (id, expected) in [
         ("known", (Some(10),Some(20),Some(30),None,None)),
         ("unknown", (None,None,None,None,None)),
