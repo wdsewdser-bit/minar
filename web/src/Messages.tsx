@@ -9,7 +9,7 @@ import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, cleanRationale, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
-import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
+import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isQuotaWrapFinish, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { blockerSummary, createTurnAuxScanner } from "./stateCore.ts";
@@ -92,7 +92,7 @@ const NOTABLE_STATUS = new Set(["failed", "uncertain", "partial", "interrupted",
  * Tool-call-only steps with no text are not rendered as empty blocks; the turn's tool rows cover them.
  */
 export function hasVisibleContent(m: TimelineMessage): boolean {
-  return isTurnInput(m) || !!m.text.trim() || !!m.reasoning || !!m.reasoningDeferred || (m.rawThinkingTokens ?? 0) > 0 || !!m.contentDeferred || NOTABLE_STATUS.has(m.status ?? "") || modelMismatch(m.selectedModel, m.actualModel);
+  return isTurnInput(m) || !!m.text.trim() || !!m.reasoning || !!m.reasoningDeferred || (m.rawThinkingTokens ?? 0) > 0 || !!m.contentDeferred || (m.failureReason !== "quota_paused" && NOTABLE_STATUS.has(m.status ?? "")) || modelMismatch(m.selectedModel, m.actualModel);
 }
 
 /** 消息时间线：按 message_id 渲染，流式更新不重建已有节点 / Timeline keyed by message_id. */
@@ -556,7 +556,9 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
     equals: (a, b) => a.length === b.length && a.every((id, i) => id === b[i]),
   });
   const rest = createMemo(() => events().filter((e) => !PRE_TYPES(e.type)));
-  const blocker = createMemo(() => blockerSummary(events().find(e => e.type === "run.finished")?.data.reason));
+  const blocker = createMemo(() => blockerSummary(events().find(e => e.type === "run.finished" && e.data.status === "failed")?.data.reason));
+  const quotaPausedRuns = createMemo(() => [...new Set(events().filter(isQuotaWrapFinish)
+    .map(e => e.run_id ?? String(e.data.run_id ?? "")))].filter(Boolean));
   return (
     <>
       <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
@@ -615,6 +617,9 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
           </For>
         </article>
       </Show>
+      <For each={quotaPausedRuns()}>
+        {() => <div class="inline-note" role="status">旧回合已因额度收尾</div>}
+      </For>
       <Show when={blocker()}>{(summary) => <div class="inline-note" role="status">需要人工介入：{summary()}</div>}</Show>
       <Show when={props.fallbackUsage || props.fallbackQuota || props.onShowReceipt}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} onShowReceipt={props.onShowReceipt} /></Show>
     </>
@@ -695,7 +700,7 @@ function MessageItem(props: {
       <Show when={m().status === "partial"}>
         <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>已收到回复，但后续步骤失败：{zhOnly(explainError(m().failureReason ?? ""))}<details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></div></div>
       </Show>
-      <Show when={m().status === "interrupted" || m().status === "cancelled"}><div class="inline-note">已中断</div></Show>
+      <Show when={m().failureReason !== "quota_paused" && (m().status === "interrupted" || m().status === "cancelled")}><div class="inline-note">已中断</div></Show>
       <Show when={isUser() && deliveryText()}>
         <div class="inline-note queue-cancel-row">
           <span role="status">{deliveryText()}</span>

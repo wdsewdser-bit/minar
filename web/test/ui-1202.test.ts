@@ -271,6 +271,34 @@ test("a tool left running by an interrupted run stops spinning once another run 
   assert.ok(/tool-card[^"]*is-running/.test(html.slice(next)), "the running run's tool still shows a running dot");
 });
 
+test("quota wrap shows one turn-level note without cancelling background output", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "original" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("message.finalized", { message_id: "m1", role: "assistant", text: "first fragment" }, "r1"),
+    ev("message.finalized", { message_id: "m2", role: "assistant", text: "second fragment" }, "r1"),
+    ev("tool.state", { call_id: "long", name: "run_code", state: "running" }),
+    ev("job.changed", { job_id: "j1", kind: "run_code", state: "running", background: true, call_id: "long", origin_run_id: "r1" }),
+    ev("run.finished", { status: "cancelled", reason: "quota_paused" }, "r1"),
+    ev("input.enqueued", { message_id: "u2", input_id: "i2", text: "second turn" }),
+    ev("run.started", { input_ids: ["i2"] }, "r2"),
+    ev("message.finalized", { message_id: "m3", role: "assistant", text: "normal stop" }, "r2"),
+    ev("run.finished", { status: "cancelled", reason: "user_cancelled" }, "r2"),
+    ev("input.enqueued", { role: "system_notification", message_id: "receipt", input_id: "i3", text: "daemon failed, exit code 1",
+      notification: { kind: "daemon", status: "failed", exit_code: 1 } }),
+  ];
+  const html = renderSession(events, null);
+  assert.equal(html.match(/旧回合已因额度收尾/g)?.length, 1);
+  assert.equal(html.match(/已中断/g)?.length, 1, "only the manual stop retains its interruption badge");
+  assert.match(html, /后台运行中/);
+  assert.match(html, /daemon failed, exit code 1/);
+  assert.match(html, /first fragment/);
+  assert.match(html, /second fragment/);
+  const pausedWithoutOutput = renderSession(events.slice(0,2).concat(events[6]!), null);
+  assert.match(pausedWithoutOutput, /旧回合已因额度收尾/);
+});
+
 test("a tool handed to the background by a steer shows as running in the background, not interrupted", () => {
   n = 0;
   const events = [
