@@ -355,11 +355,18 @@ pub fn project_trace_bundle<'a>(
             let mut snippet_text = String::new();
             if let Some(arr) = raw.get("failure_snippets").and_then(Value::as_array) {
                 for item in arr {
-                    if let Some(file) = item.get("file").and_then(Value::as_str) {
-                        let line = item.get("line").and_then(Value::as_u64).unwrap_or(1);
+                    // FailureSnippet 序列化为 {id, path, line, snippet}。
+                    // FailureSnippet serializes as {id, path, line, snippet}.
+                    let file = item
+                        .get("path")
+                        .or_else(|| item.get("file"))
+                        .and_then(Value::as_str);
+                    let line = item.get("line").and_then(Value::as_u64);
+                    if let (Some(file), Some(line)) = (file, line) {
                         snippet_text.push_str(&format!("{file}:{line}:\n"));
                     }
-                    if let Some(msg) = item.get("message").and_then(Value::as_str) {
+                    let msg = item.get("snippet").or_else(|| item.get("message"));
+                    if let Some(msg) = msg.and_then(Value::as_str) {
                         snippet_text.push_str(msg);
                         snippet_text.push('\n');
                     }

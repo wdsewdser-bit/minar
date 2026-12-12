@@ -1265,6 +1265,43 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
 }
 
 #[test]
+fn p3_72_trace_bundling_reads_verify_targets_failure_snippet_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    let src = (1..=14)
+        .map(|i| if i == 12 { "    assert 1 == 2".to_owned() } else { format!("x_{i} = {i}") })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("tests/test_calc.py"), src).unwrap();
+
+    let raw = serde_json::json!({
+        "status": "failed",
+        "failure_snippets": [{
+            "id": "tests/test_calc.py::test_x",
+            "path": "tests/test_calc.py",
+            "line": 12,
+            "snippet": "assert 1 == 2"
+        }, {
+            "id": "tests/test_calc.py::test_no_line",
+            "path": "tests/test_calc.py",
+            "snippet": "test failed"
+        }]
+    });
+    let projected = harness_tools::project_trace_bundle(
+        "verify_targets",
+        &raw,
+        std::borrow::Cow::Borrowed(&raw),
+        Some(root),
+    );
+    let frames = projected["trace_bundle"]["frames"].as_array().expect("trace_bundle frames");
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["path"], "tests/test_calc.py");
+    assert_eq!(frames[0]["line"], 12);
+    assert!(serde_json::to_string(&frames[0]["lines"]).unwrap().contains("assert 1 == 2"));
+}
+
+#[test]
 fn p3_73_proof_carrying_patch_off_byte_identical_on_binds_and_invalidates_on_change() {
     use harness_types::features::tool_surface_for_features;
     let (_dir, root_buf, mut gw) = new_gateway_harness();
