@@ -190,6 +190,8 @@ harness backup verify --snapshot-db "<快照目录>/data/database.sqlite" --sess
   cd web && npm test
   ```
 
+  `npm test` 也会运行需要真实服务端的 `test/e2e.serve.test.ts`：它读取调试构建产物 `$CARGO_TARGET_DIR/debug/harness`（未设置时为 `D:/harness-target/debug/harness`），找不到即失败。请先执行 `cargo build -p harness-cli`（不加 `--release`），或用 `HARNESS_TEST_BIN` 指向已构建的 `harness`；只跑离线测试时可像 `.github/workflows/ci.yml` 一样排除该文件。
+
 - **Node.js 桥接 / 沙箱 / Sidecar 测试**：
 
   ```bash
