@@ -10,6 +10,7 @@ import { plan } from "./eval-manifest.mjs";
 const groups = ["minar", "cc", "pi", "fh", "fh-fixed"];
 const sha = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 const valid = (v, re) => typeof v === "string" && re.test(v);
+const optionalReading = raw => raw == null || String(raw).trim() === "" ? null : Number(raw);
 export function readLaunch(row) {
   const integer = (n) => Number.isSafeInteger(n) && n >= 0;
   if (row?.version !== 1 || !groups.includes(row.group) ||
@@ -43,8 +44,8 @@ export function startLaunch({ out, group, model, effort, window, task, binary },
   const slot = env.TLG_ACCOUNT_SLOT ?? null;
   const row = readLaunch({
     version: 1, group, model, effort, context_window: Number(window), auth, account_slot: slot,
-    quota_remaining_pct: env.TLG_QUOTA_PCT == null ? null : Number(env.TLG_QUOTA_PCT),
-    cache_ttl_secs: minar && env.MINAR_CACHE_TTL_SECS != null ? Number(env.MINAR_CACHE_TTL_SECS) : null,
+    quota_remaining_pct: optionalReading(env.TLG_QUOTA_PCT),
+    cache_ttl_secs: minar ? optionalReading(env.MINAR_CACHE_TTL_SECS) : null,
     stage_commit: minar ? env.MINAR_STAGE_COMMIT ?? null : null, binary_sha256: minar ? sha(binary) : null,
     started_at_ms: now, elapsed_ms: null, exit_code: null, reward: null, stop: null,
   });
@@ -69,11 +70,18 @@ export function finishLaunch({ out, jobs, status }, now=Date.now()) {
   let reward = null;
   // A single freshly-created Harbor job/task only. Never cherry-pick a score
   // from retries or assume exit zero is a successful grading decision.
-  const files = fs.existsSync(jobs) ? fs.globSync("*/*/verifier/reward.txt", { cwd: jobs }) : [];
-  if (files.length === 1) {
-    const file = path.join(jobs,files[0]);
-    const st = fs.lstatSync(file);
-    const raw = st.isFile() && st.size <= 64 ? fs.readFileSync(file,"utf8").trim() : "";
+  const soleDir = parent => {
+    if (!parent || !fs.lstatSync(parent,{throwIfNoEntry:false})?.isDirectory()) return null;
+    const dirs = fs.readdirSync(parent,{withFileTypes:true}).filter(d=>d.isDirectory());
+    return dirs.length === 1 ? path.join(parent,dirs[0].name) : null;
+  };
+  // A failed retry can leave an extra trial *without* reward.txt.
+  const trial = soleDir(soleDir(jobs));
+  const verifier = trial && path.join(trial,"verifier");
+  if (verifier && fs.lstatSync(verifier,{throwIfNoEntry:false})?.isDirectory()) {
+    const file = path.join(verifier,"reward.txt");
+    const st = fs.lstatSync(file,{throwIfNoEntry:false});
+    const raw = st?.isFile() && st.size <= 64 ? fs.readFileSync(file,"utf8").trim() : "";
     if (/^(?:0(?:\.\d+)?|1(?:\.0+)?)$/.test(raw)) reward = Number(raw);
   }
   const exit_code = Number(status);

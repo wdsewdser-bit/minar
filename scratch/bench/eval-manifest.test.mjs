@@ -254,3 +254,19 @@ test("runner dry run never invokes a provider; both transports use mounted files
     assert.equal(spawnSync("bash",[sh,"fake","deny","--agent-env=bad"],{env}).status,2);
   }
 });
+
+test("blank readings stay unknown; an ungraded retry invalidates even one successful reward", async t => {
+  const {startLaunch, finishLaunch} = await import("./eval-launch.mjs");
+  const f = fixture(t), out = path.join(f.task,"blank"), jobs=path.join(out,"jobs");
+  const row=startLaunch({out,group:"minar",model:f.spec.model,effort:"high",window:256000,binary:f.binary},
+    {MINAR_CACHE_TTL_SECS:"", TLG_QUOTA_PCT:"  "},1);
+  assert.equal(row.quota_remaining_pct,null);
+  assert.equal(row.cache_ttl_secs,null);
+  fs.mkdirSync(path.join(jobs,"job","aborted"),{recursive:true});
+  const verifier = path.join(jobs,"job","graded","verifier");
+  fs.mkdirSync(verifier,{recursive:true});
+  fs.writeFileSync(path.join(verifier,"reward.txt"),"1");
+  const done = finishLaunch({out,jobs,status:0},100);
+  assert.equal(done.stop,"grader_missing");
+  assert.equal(done.reward,null);
+});
