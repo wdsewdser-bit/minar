@@ -3950,7 +3950,14 @@ async fn hot_native_deployer_continues_one_run_after_writer_handoff() {
     let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher,
         registry, old.default_bindings.lock().unwrap().clone()));
     f.restarts.lock().unwrap().push(new.clone());
+    assert!(new.registry.get_provider("chatgpt").is_none(), "the successor skipped cold initialization");
     new.hot_bind_manifest(&manifest).await.unwrap();
+    let builtin = new.registry.get_provider("chatgpt")
+        .expect("the ChatGPT route must exist before GO, not after discovery");
+    assert_eq!(builtin.kind, "chatgpt");
+    assert!(builtin.provider.is_some());
+    assert!(new.registry.initial_provider_check("chatgpt").is_none(),
+        "adopted native turns must not wait for network discovery");
     new.hot_attach_after_go(&manifest).await.unwrap();
     assert_eq!(f.model.requests.lock().unwrap().len(), 1, "request before serving acknowledgment");
     let verdict = "synthetic switched to new brain";
