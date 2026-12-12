@@ -229,14 +229,51 @@ impl ProviderRegistry {
 
     pub fn register(&self, entry: ProviderEntry) {
         let mut map = self.providers.lock().expect("providers");
-        map.insert(entry.id.clone(), entry);
+        let id = entry.id.clone();
+        if let Some(previous) = map.get_mut(&id) {
+            let same_adapter = match (&previous.entry.provider, &entry.provider) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if same_adapter
+                && previous.entry.kind == entry.kind
+                && previous.entry.base_url == entry.base_url
+                && previous.entry.has_key == entry.has_key
+                && !previous.keeper.is_revoked()
+            {
+                previous.entry = entry;
+                return;
+            }
+            previous.keeper.revoke();
+            self.cache_keepalive.evict_native_provider(&id);
+        }
+        map.insert(id, RegisteredProvider { entry, keeper: Default::default() });
     }
 
-    pub fn get_provider(&self, id: &str) -> Option<ProviderEntry> {
+    // Revoke before an asynchronous catalog check can republish the new adapter.
+    // Existing legitimate real requests are not cancelled.
+    pub(crate) fn revoke_provider_keeper(&self, id: &str) {
+        let map = self.providers.lock().expect("providers");
+        if let Some(current) = map.get(id) {
+            current.keeper.revoke();
+        }
+        self.cache_keepalive.evict_native_provider(id);
+    }
+
+    pub(crate) fn provider_registration(
+        &self,
+        id: &str,
+    ) -> Option<(ProviderEntry, Arc<crate::cache_keepalive::ProviderRegistration>)> {
         if self.provider_deleted(id) {
             return None;
         }
-        self.providers.lock().expect("providers").get(id).cloned()
+        self.providers.lock().expect("providers").get(id)
+            .map(|p| (p.entry.clone(), Arc::clone(&p.keeper)))
+    }
+
+    pub fn get_provider(&self, id: &str) -> Option<ProviderEntry> {
+        self.provider_registration(id).map(|(entry, _)| entry)
     }
 
     pub fn list_entries(&self) -> Vec<ProviderEntry> {
@@ -244,6 +281,7 @@ impl ProviderRegistry {
             .lock()
             .expect("providers")
             .values()
+            .map(|p| &p.entry)
             .filter(|entry| !self.provider_deleted(&entry.id))
             .cloned()
             .collect()

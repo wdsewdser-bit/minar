@@ -218,12 +218,17 @@ struct AgyModelStreamAdapter {
     pending_context_ack: Option<u64>,
 }
 
+struct RegisteredProvider {
+    entry: ProviderEntry,
+    keeper: Arc<crate::cache_keepalive::ProviderRegistration>,
+}
+
 pub struct ProviderRegistry {
     pub(crate) chatgpt: Arc<harness_providers::chatgpt::session::ChatGptSession>,
     pub(crate) catalog: Arc<crate::provider_catalog::Catalog>,
     pub(crate) decision: Arc<harness_providers::decision::DecisionBackend>,
     pub(crate) cache_keepalive: Arc<crate::cache_keepalive::State>,
-    providers: Mutex<BTreeMap<String, ProviderEntry>>,
+    providers: Mutex<BTreeMap<String, RegisteredProvider>>,
     pub(crate) dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
