@@ -55,7 +55,15 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
     let (clock, zone) = tail.split_once('(')?;
     let zone: chrono_tz::Tz = zone.split_once(')')?.0.trim().parse().ok()?;
     let clock = clock.trim().to_ascii_lowercase().replace(' ', "");
-    let time = ["%I:%M%P", "%I%P", "%H:%M"]
+    // chrono cannot parse a time without minutes, so "4am" becomes "4:00am".
+    let clock = match clock
+        .strip_suffix("am")
+        .or_else(|| clock.strip_suffix("pm"))
+    {
+        Some(hour) if !hour.contains(':') => format!("{hour}:00{}", &clock[hour.len()..]),
+        _ => clock,
+    };
+    let time = ["%I:%M%P", "%H:%M"]
         .iter()
         .find_map(|fmt| NaiveTime::parse_from_str(&clock, fmt).ok())?;
     let today = Utc
@@ -98,6 +106,20 @@ mod tests {
                 t("2026-11-16T16:00:00Z")
             ),
             Some(t("2026-11-16T20:20:00Z"))
+        );
+        assert_eq!(
+            quota_reset_from_message(
+                "rejected: resets 4am (Asia/Singapore)",
+                t("2026-11-16T16:00:00Z")
+            ),
+            Some(t("2026-11-16T20:00:00Z"))
+        );
+        assert_eq!(
+            quota_reset_from_message(
+                "You've hit your 5-hour limit · resets 5pm (America/New_York)",
+                t("2026-11-16T16:00:00Z")
+            ),
+            Some(t("2026-11-16T22:00:00Z"))
         );
         assert_eq!(quota_reset_from_message("429 resets 4:20am", 0), None);
     }

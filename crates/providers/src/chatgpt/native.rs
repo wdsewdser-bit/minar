@@ -1,4 +1,4 @@
-//! Direct Codex/OpenCode-compatible OAuth. See docs/chatgpt-login.md for pinned sources.
+//! Direct Codex/OpenCode-compatible OAuth. Pinned endpoints, client id and catalog version follow.
 use super::{auth::unix_now, AuthError, CodeExchange, OAuthConfig, OAuthTransport, TokenSet};
 use crate::BoxFuture;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -40,8 +40,9 @@ impl NativeOAuth {
             .form(&form)
             .send()
             .await
-            .map_err(|_| {
-                if previous.is_some() {
+            .map_err(|e| {
+                // Connect/builder failures never sent the refresh token, so rotation cannot have occurred.
+                if previous.is_some() && !e.is_connect() && !e.is_builder() {
                     AuthError::RefreshUncertain
                 } else {
                     AuthError::Temporary

@@ -819,6 +819,34 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_owned()
 }
 
+fn tail_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn stderr_tail_respects_utf8_boundaries() {
+        // 9000 bytes; the naive cut at len - 8192 lands inside a character.
+        let cjk = "中".repeat(3000);
+        let tail = tail_utf8_bytes(&cjk, 8192);
+        assert!(tail.len() <= 8192 && tail.ends_with('中'));
+        let lossy = String::from_utf8_lossy(&[0xFF; 9000]).into_owned();
+        let tail = tail_utf8_bytes(&lossy, 8192);
+        assert!(tail.len() <= 8192 && tail.chars().all(|c| c == '\u{FFFD}'));
+        assert_eq!(tail_utf8_bytes("short", 8192), "short");
+    }
+}
+
 /// 无状态/流式 `agy` `stream-json` 解析器 / Stateful parser for `agy` stream-json output lines.
 pub struct AgyStreamParser {
     model_id: String,
@@ -1555,12 +1583,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
             if let Some(mut err) = stderr {
                 let _ = err.read_to_end(&mut buf);
             }
-            let s = String::from_utf8_lossy(&buf).into_owned();
-            if s.len() > 8192 {
-                s[s.len() - 8192..].to_owned()
-            } else {
-                s
-            }
+            tail_utf8_bytes(&String::from_utf8_lossy(&buf), 8192).to_owned()
         });
 
         let wait_handle = std::thread::spawn(move || child.wait().ok().and_then(|st| st.code()));
