@@ -22,75 +22,16 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      # Only include tests that run without a harness binary or browser.
-      - run: >-
-          node --test
-          test/agy-timeout.test.ts
-          test/attachments.test.ts
-          test/auto-capability.test.ts
-          test/away-notify.test.ts
-          test/build-version.test.ts
-          test/cache-keepalive.test.ts
-          test/chatgpt.test.ts
-          test/child-ledger.test.ts
-          test/claude-auto-handoff-notice.test.ts
-          test/coalesced-parts.test.ts
-          test/contract.test.ts
-          test/csp-inline-script.test.ts
-          test/decision-settings.test.ts
-          test/defects-1202.test.ts
-          test/external-review-1203.test.ts
-          test/gzip-frames.test.ts
-          test/highlight.test.ts
-          test/ledger-view.test.ts
-          test/markdown-render.test.ts
-          test/mcp-settings.test.ts
-          test/messageTime.test.ts
-          test/model-caps.test.ts
-          test/model-thinking-popover.test.ts
-          test/pairing.test.ts
-          test/panel-nav.test.ts
-          test/perf-incremental.test.ts
-          test/policy.test.ts
-          test/pty-errors.test.ts
-          test/r3-render.test.ts
-          test/r3-run-status.test.ts
-          test/reconnect-providers.test.ts
-          test/recovery.test.ts
-          test/replay-fixtures.test.ts
-          test/report-images.test.ts
-          test/review-web.test.ts
-          test/send-button.test.ts
-          test/session-create-dialog.test.ts
-          test/session-list.test.ts
-          test/session-status.test.ts
-          test/session-title.test.ts
-          test/squash-summary.test.ts
-          test/subagent-view.test.ts
-          test/team-board.test.ts
-          test/thinking-core.test.ts
-          test/thinking-render.test.ts
-          test/tool-activity.test.ts
-          test/tool-images.test.ts
-          test/tool-output-format.test.ts
-          test/tool-timeline.test.ts
-          test/turn-group-report.test.ts
-          test/turn-usage.test.ts
-          test/ui-1202.test.ts
-          test/ui-polish.test.ts
-          test/ui-revamp-1118.test.ts
-          test/ui-revamp.test.ts
-          test/ui2-backend.test.ts
-          test/ultra-quota.test.ts
-          test/ultra-role-tiers.test.ts
-          test/undo-revert.test.ts
-          test/w16b.test.ts
-          test/w16c.test.ts
-          test/w16d-agy-notices.test.ts
-          test/w16d-e.test.ts
-          test/w16d-r2.test.ts
-          test/w16d.test.ts
-          test/web-fixes-1203.test.ts
+      - name: All offline web tests (the serve suite needs a built harness)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          tests=()
+          for file in test/*.test.ts; do
+            [[ "$file" == test/e2e.serve.test.ts ]] || tests+=("$file")
+          done
+          (( ${#tests[@]} > 0 ))
+          node --test "${tests[@]}"
 
   rust:
     runs-on: windows-latest
@@ -106,6 +47,13 @@ jobs:
       - run: cargo check --locked --workspace --all-targets
       - name: Protocol, context and storage tests
         run: cargo test --locked -p harness-types -p harness-context -p harness-store
+      - name: Install locked SDK for server loopback fixtures
+        run: npm ci --prefix bridge/claude --no-audit --no-fund
+      - name: Tools and server unit tests (isolated fixtures, no live providers)
+        run: cargo test --locked -p harness-tools -p harness-server --lib
+        env:
+          HARNESS_LIVE_SMOKE: '0'
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
       - name: Runtime handoff and rewind contracts (scripted providers)
         run: cargo test --locked -p harness-runtime --test model_managed_window --test rewind_tower_contract
       - name: Native verification wire contract (scripted Anthropic, no network)
@@ -123,8 +71,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Offline cold-cache route worksheet
-        run: node --test ../scratch/bench/route-break-even.test.mjs
+      - name: Offline benchmark fixtures and route worksheet
+        run: node --test ../scratch/bench/*.test.mjs
       - run: npm ci --prefix claude --no-audit --no-fund
       # The Linux bridge resolves "claude" on PATH. Use the CLI from the SDK
       # lockfile, not a runner-global installation; real SDK tests use loopback.
