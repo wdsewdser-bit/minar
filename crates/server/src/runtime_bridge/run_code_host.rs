@@ -593,15 +593,19 @@ impl SessionRunCodeHost {
                     Ok((serde_json::to_value(output)?, Vec::new()))
                 });
                 (feat, root, result)
+            } else if matches!(tool, "verify_targets" | "h.verify_targets") {
+                let (feat, root) = {
+                    let gw = self.gateway.lock().expect("gateway");
+                    (gw.features().clone(), gw.workspace_root().to_owned())
+                };
+                let result = team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, || {
+                    let res = ToolGateway::verify_targets_shared(&self.gateway, &args, cancel)?;
+                    Ok((serde_json::to_value(res)?, Vec::new()))
+                });
+                (feat, root, result)
             } else {
                 let mut gw = self.gateway.lock().expect("gateway");
-                let result = if matches!(tool, "verify_targets" | "h.verify_targets") {
-                    let root = gw.workspace_root().to_owned();
-                    team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args,
-                        || gw.call_tool_with_images(tool, args, cancel))
-                } else {
-                    gw.call_tool_with_images(tool, args, cancel)
-                };
+                let result = gw.call_tool_with_images(tool, args, cancel);
                 // Record the successful inner edit before allowing the next h.* call.
                 // run_code's JS value and end-of-batch report lose this ordering.
                 if let (Some(job), Ok((value, _))) = (&self.h_summary.receipt_job, &result) {
@@ -818,6 +822,7 @@ pub(super) fn format_run_code_failure_json(
             }
         }
     }
+    dedup_preflight_diagnostics(&mut out_obj);
     serde_json::to_string(&Value::Object(out_obj)).unwrap_or_else(|_| {
         json!({
             "ok": false,
@@ -825,6 +830,18 @@ pub(super) fn format_run_code_failure_json(
         })
         .to_string()
     })
+}
+
+/// Preserve the top-level diagnostics consumed by clients. Keep distinct
+/// preflight diagnostics and every other field (including squash status).
+pub(super) fn dedup_preflight_diagnostics(obj: &mut serde_json::Map<String, Value>) {
+    if obj.get("diagnostics").is_some_and(|d| {
+        d.is_array() && obj.get("preflight").and_then(|p| p.get("diagnostics")) == Some(d)
+    }) {
+        if let Some(pf) = obj.get_mut("preflight").and_then(Value::as_object_mut) {
+            pf.remove("diagnostics");
+        }
+    }
 }
 
 const DEFAULT_OUTPUT_CHARS: usize = 8_000;
@@ -1183,6 +1200,16 @@ mod tests {
 #[cfg(test)]
 mod model_view_changes_tests {
     use super::*;
+    #[test]
+    fn removes_only_exact_duplicate_preflight_diagnostics() {
+        let mut output = json!({"diagnostics":["a"], "preflight":{"diagnostics":["a"],"allow_squash":false}});
+        dedup_preflight_diagnostics(output.as_object_mut().unwrap());
+        assert_eq!(output, json!({"diagnostics":["a"], "preflight":{"allow_squash":false}}));
+        output["preflight"]["diagnostics"] = json!(["b"]);
+        dedup_preflight_diagnostics(output.as_object_mut().unwrap());
+        assert_eq!(output["preflight"]["diagnostics"], json!(["b"]));
+    }
+
     #[test]
     fn object_hint_appends_only_to_model_logs_when_enabled() {
         let raw = vec!["[object Object]\n[object Object]\n[object Object]".to_owned()];

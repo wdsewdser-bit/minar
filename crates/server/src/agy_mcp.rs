@@ -1266,7 +1266,10 @@ mod tests {
             headers
         };
         let Json(unpinned) = handle_mcp_catalog(State(srv.inner.clone()), auth(&token)).await.unwrap();
-        let fixture: Value = serde_json::from_str(include_str!("../../../bridge/mcp/fixtures/tools-list-no-catalog.json")).unwrap();
+        let fixture: Value = serde_json::from_str(
+            &include_str!("../../../bridge/mcp/fixtures/tools-list-no-catalog.json")
+                .replace("<<HOST_COMMANDS>>", harness_types::features::RUN_CODE_HOST_NOTE)
+        ).unwrap();
         assert_eq!(unpinned, fixture["result"]);
 
         srv.set_browser_enabled("writable", false);

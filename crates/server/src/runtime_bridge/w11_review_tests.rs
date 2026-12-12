@@ -3302,6 +3302,12 @@ node mock_pytest.js %*
         .unwrap();
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("pytest"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     // 1. Flag off: schema byte-identical & verify_targets rejected
     let off_a = serde_json::to_string(&tool_surface_for_features(&HarnessFeatures::vanilla_classic())).unwrap();
     let mut off_b_feat = HarnessFeatures::vanilla_classic();
@@ -3337,8 +3343,9 @@ node mock_pytest.js %*
     assert!(res_off.is_error);
     assert!(res_off.output.contains("CAPABILITY_UNSUPPORTED"));
 
-    let bin = if cfg!(windows) { ".\\\\pytest.cmd" } else { "./pytest" };
+    let bin = if cfg!(windows) { ".\\pytest.cmd" } else { "./pytest" };
 
+    runner.gateway.lock().unwrap().set_pytest_bin(Some(bin.into()));
     // 2. Flag on: run_code h.verify_targets + h.evidence_slice recovery
     feat.lock().unwrap().targeted_verify = true;
     let res_on = runner
@@ -3346,15 +3353,14 @@ node mock_pytest.js %*
             CallId::new("p3-srv-on"),
             "run_code".into(),
             json!({
-                "code": format!(r#"
-                    const v = await h.verify_targets({{
+                "code": r#"
+                    const v = await h.verify_targets({
                         targets: ["tests/pkg/test_tv.py::test_fixed", "tests/pkg/test_tv.py::test_regressed"],
-                        baseline_failures: ["tests/pkg/test_tv.py::test_fixed"],
-                        pytest_bin: "{bin}"
-                    }});
-                    const s = await h.evidence_slice({{ ref: v.evidence_ref, offset: 0, limit: 8192 }});
-                    return {{ v, sliceText: s.text }};
-                "#),
+                        baseline_failures: ["tests/pkg/test_tv.py::test_fixed"]
+                    });
+                    const s = await h.evidence_slice({ ref: v.evidence_ref, offset: 0, limit: 8192 });
+                    return { v, sliceText: s.text };
+                "#,
                 "timeout_ms": 15000
             }),
             CancellationToken::new(),
@@ -3404,7 +3410,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             "@echo off\r\nnode mock_pytest_w11.js %*\r\n",
         )
         .unwrap();
-        ".\\\\pytest_w11.cmd"
+        ".\\pytest_w11.cmd"
     } else {
         std::fs::write(
             root.join("pytest_w11.sh"),
@@ -3466,6 +3472,7 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
     let bash_off_json: Value = serde_json::from_str(&bash_off.output).unwrap();
     assert!(bash_off_json.get("trace_bundle").is_none());
 
+    runner.gateway.lock().unwrap().set_pytest_bin(Some(bin.into()));
     // 2. Flags on: bash failure includes trace_bundle; run_code verify_targets + patch_proof + invalidation
     {
         let mut guard = feat.lock().unwrap();
@@ -3492,13 +3499,13 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             CallId::new("p3-pp-on"),
             "run_code".into(),
             json!({
-                "code": format!(r#"
-                    const v = await h.verify_targets({{ targets: ["tests/test_calc.py::test_ok"], pytest_bin: "{bin}",
-                        require_exact: true, proof_paths: ["src/calc.py"] }});
-                    const p = await h.patch_proof({{ action: "create", paths: ["src/calc.py"] }});
-                    const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
-                    return {{ p, c1, revision: v.revision }};
-                "#)
+                "code": r#"
+                    const v = await h.verify_targets({ targets: ["tests/test_calc.py::test_ok"],
+                        require_exact: true, proof_paths: ["src/calc.py"] });
+                    const p = await h.patch_proof({ action: "create", paths: ["src/calc.py"] });
+                    const c1 = await h.patch_proof({ action: "verify", patch_id: p.patch_id });
+                    return { p, c1, revision: v.revision };
+                "#
             }),
             CancellationToken::new(),
         )

@@ -173,7 +173,7 @@ pub struct JournalEntry {
     pub after_blob: Option<BlobRef>,
     pub unified_diff: String,
     pub phase: ChangePhase,
-    /// Outcome of the batch's checks, not an independent check of this revision.
+    /// Outcome for this file's final batch state (aggregate for cross-file checkers).
     pub preflight_status: PreflightStatus,
 }
 
@@ -527,17 +527,27 @@ impl ChangeJournal {
         indices: &[usize],
         outcome: &PreflightOutcome,
     ) {
-        let mut change_ids = Vec::with_capacity(indices.len());
+        self.set_preflight_results(batch_id, indices, outcome, None);
+    }
+
+    pub(crate) fn set_preflight_results(
+        &mut self,
+        batch_id: u64,
+        indices: &[usize],
+        outcome: &PreflightOutcome,
+        files: Option<&HashMap<String, PreflightStatus>>,
+    ) {
+        let mut updates = Vec::with_capacity(indices.len());
         for &idx in indices {
             if let Some(entry) = self.entries.get_mut(idx) {
-                entry.preflight_status = outcome.status;
-                change_ids.push(entry.change_id.clone());
+                entry.preflight_status = files.map_or(outcome.status, |map| {
+                    map.get(&entry.path_display).copied().unwrap_or(PreflightStatus::Skipped)
+                });
+                updates.push((entry.change_id.clone(), entry.preflight_status.as_str().to_owned()));
             }
         }
         if let Some(ctx) = &self.session_ctx {
-            let _ = self
-                .store
-                .update_file_change_preflight_status(&change_ids, outcome.status.as_str());
+            let _ = self.store.update_file_change_preflight_results(updates);
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let now_ms = now_unix_ms();
             let Ok(device_id) = audit_device(&self.store, ctx.device_id.as_ref(), &ctx.session_id, now_ms) else {

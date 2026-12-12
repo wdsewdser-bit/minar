@@ -152,9 +152,76 @@ pub struct ToolGateway {
     pub(crate) fallback_attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
     baseline_failures: Option<Vec<String>>,
+    pytest_bin: Option<String>,
     last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
     evidence_max_handle_bytes: Option<usize>,
     evidence_max_session_bytes: Option<usize>,
+}
+
+/// An immutable per-check snapshot. Slow filesystem and process work must
+/// not borrow ToolGateway (reads, logs and cancellation share its mutex).
+struct VerificationContext {
+    workspace_root: PathBuf,
+    store: Store,
+    features: HarnessFeatures,
+    jobs: JobRegistry,
+    attachment_session: Option<String>,
+}
+
+impl VerificationContext {
+    fn execute(
+        &self,
+        opts: crate::targeted_verify::VerifyTargetsOptions,
+    ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        use crate::proof_carrying_patch::{prepare_revision_scope, record_verification_receipt, stale_inputs};
+        use crate::targeted_verify::{VerificationRevision, VerificationRevisionState};
+        let revision_scope = prepare_revision_scope(&self.workspace_root, &opts)?;
+        let mut res = crate::targeted_verify::execute_verify_targets(
+            &self.workspace_root,
+            opts,
+            &self.features,
+            &self.jobs,
+            Some(&self.store),
+        )?;
+        if let (Some(sid), Some(ref blob)) = (self.attachment_session.as_deref(), &res.output_ref) {
+            let captured_bytes = usize::try_from(blob.bytes).unwrap_or(0);
+            if let Ok(handle) = self.store.issue_evidence_handle(
+                sid,
+                &blob.blake3,
+                EvidenceHandleMeta {
+                    captured_bytes,
+                    stdout_truncated: res.output_truncated,
+                    stderr_truncated: false,
+                    stdout_lossy: false,
+                    stderr_lossy: false,
+                    streams_merged_not_interleaved: false,
+                    source_tool: "verify_targets".to_owned(),
+                },
+            ) {
+                res.evidence_handle = Some(handle);
+            }
+        }
+        if let Some(inputs) = revision_scope {
+            let file_count = inputs.len();
+            let stale_paths: Vec<_> = stale_inputs(&self.workspace_root, &inputs)
+                .into_iter().map(|stale| stale.path).collect();
+            let (state, receipt_id) = if !stale_paths.is_empty() {
+                (VerificationRevisionState::Changed, None)
+            } else if let Some(id) = self.attachment_session.as_deref() {
+                match record_verification_receipt(&self.store, id, inputs, &res) {
+                    Ok(receipt_id) => (VerificationRevisionState::Bound, Some(receipt_id)),
+                    Err(_) => (VerificationRevisionState::Unavailable, None),
+                }
+            } else {
+                (VerificationRevisionState::Unavailable, None)
+            };
+            if state != VerificationRevisionState::Bound && res.status == "passed" {
+                res.status = "incomplete".to_owned();
+            }
+            res.revision = Some(VerificationRevision { state, file_count, receipt_id, stale_paths });
+        }
+        Ok(res)
+    }
 }
 
 impl ToolGateway {
@@ -197,6 +264,7 @@ impl ToolGateway {
             attachment_session: None,
             fallback_attachment_session: None,
             baseline_failures: None,
+            pytest_bin: None,
             last_verify_result: None,
             evidence_max_handle_bytes: None,
             evidence_max_session_bytes: None,
@@ -331,6 +399,12 @@ impl ToolGateway {
         }
     }
 
+    /// Select the trusted host runner, e.g. a configured project environment.
+    /// This is deliberately not configurable via model arguments.
+    pub fn set_pytest_bin(&mut self, executable: Option<String>) {
+        self.pytest_bin = executable;
+    }
+
     pub fn set_baseline_failures(&mut self, failures: Option<Vec<String>>) {
         self.baseline_failures = failures;
     }
@@ -346,15 +420,24 @@ impl ToolGateway {
         &mut self,
         mut opts: crate::targeted_verify::VerifyTargetsOptions,
     ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
-        use crate::proof_carrying_patch::{prepare_revision_scope, record_verification_receipt, stale_inputs};
-        use crate::targeted_verify::{VerificationRevision, VerificationRevisionState};
+        let lock = self.write_lock();
+        let (_lease, context) = self.begin_verification(&lock, &mut opts)?;
+        let res = context.execute(opts)?;
+        self.last_verify_result = Some(res.clone());
+        Ok(res)
+    }
+
+    fn begin_verification<'a>(
+        &mut self,
+        lock: &'a Mutex<()>,
+        opts: &mut crate::targeted_verify::VerifyTargetsOptions,
+    ) -> Result<(MutexGuard<'a, ()>, VerificationContext), ToolsError> {
         if !self.features.targeted_verify {
             return Err(ToolsError::CapabilityUnsupported(
                 "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
             ));
         }
-        let lock = Arc::clone(&self.write_lock);
-        let _guard = lock.try_lock().map_err(|_| {
+        let guard = lock.try_lock().map_err(|_| {
             ToolsError::rejected(
                 RejectionCode::WorkspaceLocked,
                 "workspace write lease is held; cannot execute h.verify_targets",
@@ -364,55 +447,35 @@ impl ToolGateway {
         // Do not fall back implicitly to an older green attempt after a new
         // check fails before it can return a receipt.
         self.last_verify_result = None;
-        let revision_scope = prepare_revision_scope(&self.workspace_root, &opts)?;
         if opts.baseline_failures.is_none() {
             opts.baseline_failures = self.baseline_failures.clone();
         }
-        let mut res = crate::targeted_verify::execute_verify_targets(
-            &self.workspace_root,
-            opts,
-            &self.features,
-            &self.jobs,
-            Some(&self.store),
-        )?;
-        if let (Some(sid), Some(ref blob)) = (self.attachment_session.as_deref(), &res.output_ref) {
-            let captured_bytes = usize::try_from(blob.bytes).unwrap_or(0);
-            if let Ok(handle) = self.store.issue_evidence_handle(
-                sid,
-                &blob.blake3,
-                EvidenceHandleMeta {
-                    captured_bytes,
-                    stdout_truncated: res.output_truncated,
-                    stderr_truncated: false,
-                    stdout_lossy: false,
-                    stderr_lossy: false,
-                    streams_merged_not_interleaved: false,
-                    source_tool: "verify_targets".to_owned(),
-                },
-            ) {
-                res.evidence_handle = Some(handle);
-            }
+        Ok((guard, VerificationContext {
+            workspace_root: self.workspace_root.clone(),
+            store: self.store.clone(),
+            features: self.features.clone(),
+            jobs: self.jobs.clone(),
+            attachment_session: self.attachment_session.clone(),
+        }))
+    }
+
+    /// Keep the same exclusive write lease through receipt publication,
+    /// but release the gateway mutex for the entire process lifetime.
+    pub fn verify_targets_shared(
+        gateway: &Mutex<Self>,
+        args: &Value,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        let mut gw = gateway.lock().expect("gateway");
+        let mut opts = gw.verify_options(args, cancel)?;
+        let lock = gw.write_lock();
+        let (_lease, context) = gw.begin_verification(&lock, &mut opts)?;
+        drop(gw);
+        let res = context.execute(opts)?;
+        let mut gw = gateway.lock().expect("gateway");
+        if gw.attachment_session == context.attachment_session {
+            gw.last_verify_result = Some(res.clone());
         }
-        if let Some(inputs) = revision_scope {
-            let file_count = inputs.len();
-            let stale_paths: Vec<_> = stale_inputs(&self.workspace_root, &inputs)
-                .into_iter().map(|stale| stale.path).collect();
-            let (state, receipt_id) = if !stale_paths.is_empty() {
-                (VerificationRevisionState::Changed, None)
-            } else if let Some(id) = self.attachment_session.as_deref() {
-                match record_verification_receipt(&self.store, id, inputs, &res) {
-                    Ok(receipt_id) => (VerificationRevisionState::Bound, Some(receipt_id)),
-                    Err(_) => (VerificationRevisionState::Unavailable, None),
-                }
-            } else {
-                (VerificationRevisionState::Unavailable, None)
-            };
-            if state != VerificationRevisionState::Bound && res.status == "passed" {
-                res.status = "incomplete".to_owned();
-            }
-            res.revision = Some(VerificationRevision { state, file_count, receipt_id, stale_paths });
-        }
-        self.last_verify_result = Some(res.clone());
         Ok(res)
     }
 
@@ -460,13 +523,26 @@ impl ToolGateway {
         args: &Value,
         cancel: Option<crate::jobs::CancelToken>,
     ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        let opts = self.verify_options(args, cancel)?;
+        self.verify_targets(opts)
+    }
+
+    fn verify_options(
+        &self,
+        args: &Value,
+        cancel: Option<crate::CancelToken>,
+    ) -> Result<crate::targeted_verify::VerifyTargetsOptions, ToolsError> {
+        if cancel.as_ref().is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(ToolsError::Cancelled("verify_targets cancelled".into()));
+        }
         if !self.features.targeted_verify {
             return Err(ToolsError::CapabilityUnsupported(
                 "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
             ));
         }
-        let opts = crate::targeted_verify::parse_verify_targets_args(args, cancel)?;
-        self.verify_targets(opts)
+        let mut opts = crate::targeted_verify::parse_verify_targets_args(args, cancel)?;
+        opts.pytest_bin = self.pytest_bin.clone();
+        Ok(opts)
     }
 
     pub fn bash(&mut self, cmd: &str, opts: BashOptions) -> Result<BashResult, ToolsError> {
@@ -1140,16 +1216,21 @@ impl ToolGateway {
             .options
             .run_tier2
             .unwrap_or(batch.options.squash_transaction);
+        let file_results = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let reporting = self.checker.reporting_files(Arc::clone(&file_results));
+        let tracked = reporting.is_some();
         let outcome = run_preflight_gate_arc(
-            Arc::clone(&self.checker),
+            reporting.unwrap_or_else(|| Arc::clone(&self.checker)),
             &self.workspace_root,
             &batch.touched_files,
             batch.options.tier1_timeout,
             run_tier2,
             batch.options.tier2_timeout,
         );
-        self.journal
-            .set_preflight_status(batch.batch_id, &batch.entry_indices, &outcome);
+        let results = tracked.then(|| file_results.lock().expect("preflight files").clone());
+        self.journal.set_preflight_results(
+            batch.batch_id, &batch.entry_indices, &outcome, results.as_ref(),
+        );
 
         if outcome.status == PreflightStatus::Failed {
             let diagnostics = outcome.diagnostics.clone();

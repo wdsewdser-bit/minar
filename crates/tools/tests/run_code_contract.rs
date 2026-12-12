@@ -938,20 +938,25 @@ node mock_pytest.js %*
     feat.targeted_verify = true;
     gw.set_features(feat);
 
-    let bin = if cfg!(windows) { ".\\\\pytest.cmd" } else { "./pytest" };
+    let bin = if cfg!(windows) { ".\\pytest.cmd" } else { "./pytest" };
+
+    gw.set_pytest_bin(Some(bin.into()));
+    let invalid = gw.call_tool("verify_targets", serde_json::json!({
+        "targets":["tests/test_suite.py::test_a"],"pytest_bin":bin
+    })).unwrap_err();
+    assert!(invalid.to_string().contains("host's pytest executable"));
 
     // 3. All passed + unknown baseline + evidence_slice + scope="targeted"
     let pass_res = runner
         .exec(
             "p3-pass",
-            &format!(r#"
-                const res = await h.verify_targets({{
-                    targets: ["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"],
-                    pytest_bin: "{bin}"
-                }});
-                const slice = await h.evidence_slice({{ ref: res.evidence_ref, offset: 0, limit: 8192 }});
-                return {{ res, sliceText: slice.text }};
-            "#),
+            r#"
+                const res = await h.verify_targets({
+                    targets: ["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"]
+                });
+                const slice = await h.evidence_slice({ ref: res.evidence_ref, offset: 0, limit: 8192 });
+                return { res, sliceText: slice.text };
+            "#,
             Some(10000),
             None,
             &mut gw,
@@ -984,10 +989,9 @@ node mock_pytest.js %*
     let new_fail_res = runner
         .exec(
             "p3-new-fail",
-            &format!(r#"return await h.verify_targets({{
-                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_old_fail", "tests/test_suite.py::test_new_fail"],
-                pytest_bin: "{bin}"
-            }});"#),
+            r#"return await h.verify_targets({
+                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_old_fail", "tests/test_suite.py::test_new_fail"]
+            });"#,
             Some(10000),
             None,
             &mut gw,
@@ -1017,11 +1021,10 @@ node mock_pytest.js %*
     let green_res = runner
         .exec(
             "p3-green",
-            &format!(r#"return await h.verify_targets({{
+            r#"return await h.verify_targets({
                 targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_turned_green"],
-                baseline_failures: ["tests/test_suite.py::test_turned_green"],
-                pytest_bin: "{bin}"
-            }});"#),
+                baseline_failures: ["tests/test_suite.py::test_turned_green"]
+            });"#,
             Some(10000),
             None,
             &mut gw,
@@ -1043,7 +1046,7 @@ node mock_pytest.js %*
     let nomatch_res = runner
         .exec(
             "p3-nomatch",
-            &format!(r#"return await h.verify_targets({{ targets: ["tests/test_nomatch.py::test_missing"], pytest_bin: "{bin}" }});"#),
+            r#"return await h.verify_targets({ targets: ["tests/test_nomatch.py::test_missing"] });"#,
             Some(10000),
             None,
             &mut gw,
@@ -1058,7 +1061,7 @@ node mock_pytest.js %*
     let timeout_res = runner
         .exec(
             "p3-timeout",
-            &format!(r#"return await h.verify_targets({{ targets: ["tests/test_sleep.py::test_slow"], timeout_ms: 150, pytest_bin: "{bin}" }});"#),
+            r#"return await h.verify_targets({ targets: ["tests/test_sleep.py::test_slow"], timeout_ms: 150 });"#,
             Some(10000),
             None,
             &mut gw,
@@ -1112,6 +1115,7 @@ fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
         write_executable_script(&ws.join("strict_pytest"), "#!/bin/sh\nexec node strict-pytest.cjs \"$@\"\n");
         "./strict_pytest"
     };
+    gw.set_pytest_bin(Some(bin.into()));
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());
     for (scenario, status, reason) in [
         ("good", "passed", None),
@@ -1130,7 +1134,7 @@ fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
     ] {
         fs::write(ws.join("scenario.txt"), scenario).unwrap();
         let options = serde_json::json!({
-            "require_exact": true, "pytest_bin": bin,
+            "require_exact": true,
             "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"],
             "timeout_ms": if scenario == "timeout" { 400 } else { 5000 },
         });
@@ -1144,7 +1148,7 @@ fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
     }
 
     fs::write(ws.join("scenario.txt"), "skipped").unwrap();
-    let opts = serde_json::json!({ "pytest_bin": bin,
+    let opts = serde_json::json!({
         "targets": ["tests/test_a.py::test_one", "tests/test_a.py::TestCases::test_two[p1]"] });
     let legacy = runner.exec("legacy", &format!("return await h.verify_targets({opts});"),
         Some(10000), None, &mut gw).unwrap();
@@ -1153,7 +1157,7 @@ fn strict_targeted_verify_requires_each_exact_pytest_node_to_pass() {
     assert!(legacy.value.get("exact").is_none());
 
     for targets in [vec!["tests/test_a.py"], vec!["tests/test_a.py::test_one", "./tests/test_a.py::test_one"]] {
-        let opts = serde_json::json!({ "require_exact": true, "targets": targets, "pytest_bin": bin });
+        let opts = serde_json::json!({ "require_exact": true, "targets": targets });
         let out = runner.exec("invalid-target", &format!("return await h.verify_targets({opts});"),
             Some(10000), None, &mut gw).unwrap();
         assert!(!out.ok, "unexpected success: {}", out.value);
@@ -1291,13 +1295,14 @@ process.exit(0);
     .unwrap();
     let bin = if cfg!(windows) {
         fs::write(root.join("pytest_pp.cmd"), "@echo off\r\nnode mock_pytest_pp.js %*\r\n").unwrap();
-        ".\\\\pytest_pp.cmd"
+        ".\\pytest_pp.cmd"
     } else {
         #[cfg(unix)]
         write_executable_script(&root.join("pytest_pp.sh"), "#!/bin/sh\nexec node mock_pytest_pp.js \"$@\"\n");
         "./pytest_pp.sh"
     };
 
+    gw.set_pytest_bin(Some(bin.into()));
     // 1. Flag off: schema byte-identical and h.patch_proof rejected
     let off = HarnessFeatures::vanilla_classic();
     assert!(!off.proof_carrying_patch);
@@ -1355,15 +1360,13 @@ process.exit(0);
     let res = runner
         .exec(
             "pp-on",
-            &format!(
-                r#"
-                const v = await h.verify_targets({{ targets: ["tests/test_mod.py::test_add"], pytest_bin: "{bin}",
-                    require_exact: true, proof_paths: ["src/mod.py"] }});
-                const p = await h.patch_proof({{ action: "create", paths: ["src/mod.py"], diff_summary: "add impl" }});
-                const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
-                return {{ v, p, c1 }};
-                "#
-            ),
+            r#"
+                const v = await h.verify_targets({ targets: ["tests/test_mod.py::test_add"],
+                    require_exact: true, proof_paths: ["src/mod.py"] });
+                const p = await h.patch_proof({ action: "create", paths: ["src/mod.py"], diff_summary: "add impl" });
+                const c1 = await h.patch_proof({ action: "verify", patch_id: p.patch_id });
+                return { v, p, c1 };
+                "#,
             Some(10000),
             None,
             &mut gw,
@@ -1403,9 +1406,17 @@ process.exit(0);
     cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
     let store = Store::open(cfg).unwrap();
     let mut gw = ToolGateway::new(root, store, on);
+    gw.set_pytest_bin(Some(bin.into()));
     gw.attach_session(harness_types::WorkspaceId::new(workspace_id.clone()), harness_types::SessionId::new(session_id.clone()));
     let verify = serde_json::json!({ "action": "verify", "patch_id": proof["patch_id"] });
     assert_eq!(gw.call_tool("patch_proof", verify.clone()).unwrap()["valid"], true);
+
+    // First-time additions count too: no config was present during the check.
+    fs::write(root.join("tests/conftest.py"), "# local fixtures").unwrap();
+    let added = gw.call_tool("patch_proof", verify.clone()).unwrap();
+    assert_eq!(added["valid"], false);
+    assert_eq!(added["stale_files"][0]["path"], "tests/conftest.py");
+    fs::remove_file(root.join("tests/conftest.py")).unwrap();
 
     fs::write(root.join("tests/test_mod.py"), "def test_add(): assert False\n").unwrap();
     let stale_test = gw.call_tool("patch_proof", verify.clone()).unwrap();
@@ -1457,10 +1468,10 @@ process.exit(0);
     gw.attach_session(harness_types::WorkspaceId::new(workspace_id), harness_types::SessionId::new(session_id));
 
     fs::write(root.join("mutate_during.txt"), "fixture switch").unwrap();
-    let changed = runner.exec("proof-changed-during-test", &format!(r#"
-        return await h.verify_targets({{targets:["tests/test_mod.py::test_add"], pytest_bin:"{bin}",
-            require_exact:true, proof_paths:["src/mod.py"]}});
-    "#), Some(10000), None, &mut gw).unwrap();
+    let changed = runner.exec("proof-changed-during-test", r#"
+        return await h.verify_targets({targets:["tests/test_mod.py::test_add"],
+            require_exact:true, proof_paths:["src/mod.py"]});
+    "#, Some(10000), None, &mut gw).unwrap();
     assert!(changed.ok, "{:?}", changed.error);
     assert_eq!(changed.value["status"], "incomplete");
     assert_eq!(changed.value["revision"]["state"], "changed");
@@ -2124,4 +2135,52 @@ fn short_shell_reports_real_pipeline_status_without_changing_defaults() {
     assert_eq!(out.value["early"], "succeeded");
     assert_eq!(out.value["warning"]["status"], "succeeded");
     assert_eq!(out.value["unsupported"], "INVALID_ARGUMENT");
+}
+
+#[test]
+fn targeted_verify_keeps_write_exclusion_but_allows_concurrent_gateway_reads() {
+    let (_dir, root, mut gw) = new_gateway_harness();
+    let mut features = gw.features().clone();
+    features.targeted_verify = true;
+    gw.set_features(features);
+    fs::write(root.join("fixture.cjs"), r#"
+        const fs = require("node:fs");
+        fs.writeFileSync("ready.txt","ready");
+        const t = setInterval(() => {
+            if (fs.existsSync("release.txt")) {
+                clearInterval(t);
+                console.log("========== 1 passed in 0.10s ==========");
+            }
+        }, 10);
+    "#).unwrap();
+    let bin = if cfg!(windows) {
+        fs::write(root.join("check.cmd"), "@echo off\r\nnode fixture.cjs\r\n").unwrap();
+        ".\\check.cmd"
+    } else {
+        #[cfg(unix)]
+        write_executable_script(&root.join("check"), "#!/bin/sh\nexec node fixture.cjs\n");
+        "./check"
+    };
+    gw.set_pytest_bin(Some(bin.into()));
+    let write_lock = gw.write_lock();
+    let gateway = Arc::new(Mutex::new(gw));
+    let shared = Arc::clone(&gateway);
+    let job = thread::spawn(move || ToolGateway::verify_targets_shared(&shared,
+        &serde_json::json!({"targets":["test_fixture.py::test_ok"],"timeout_ms":10000}), None));
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !root.join("ready.txt").is_file() && !job.is_finished() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let in_progress = root.join("ready.txt").is_file();
+    let exclusive = write_lock.try_lock().is_err();
+    let read = gateway.try_lock().ok().map(|mut gw| {
+        gw.call_tool("read", serde_json::json!({"path":"ready.txt"})).is_ok()
+    });
+    fs::write(root.join("release.txt"), "ok").unwrap();
+    let result = job.join().unwrap().unwrap();
+    assert!(in_progress && exclusive);
+    assert_eq!(read, Some(true));
+    assert_eq!(result.exit_code, Some(0));
+    assert_eq!(gateway.lock().unwrap().last_verify_result().unwrap().exit_code, Some(0));
+    assert!(write_lock.try_lock().is_ok());
 }

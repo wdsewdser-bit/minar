@@ -1700,18 +1700,25 @@ impl Store {
                 "invalid preflight_status: {preflight_status}"
             )));
         }
-        if change_ids.is_empty() {
-            return Ok(0);
-        }
-        let ids: Vec<String> = change_ids.iter().map(|id| id.as_str().to_owned()).collect();
-        let status = preflight_status.to_owned();
+        self.update_file_change_preflight_results(
+            change_ids.iter().map(|id| (id.clone(), preflight_status.to_owned())).collect(),
+        )
+    }
+
+    /// Commit mixed syntax outcomes in one transaction, not one per file.
+    pub fn update_file_change_preflight_results(
+        &self,
+        updates: Vec<(ChangeId, String)>,
+    ) -> Result<usize, StoreError> {
+        if updates.is_empty() { return Ok(0); }
         self.write_with(move |tx, _| {
             let mut updated = 0usize;
-            for id in &ids {
-                updated += tx.execute(
-                    "UPDATE file_change SET preflight_status = ?1 WHERE id = ?2",
-                    params![status, id],
-                )?;
+            let mut stmt = tx.prepare("UPDATE file_change SET preflight_status = ?1 WHERE id = ?2")?;
+            for (id, status) in &updates {
+                if !matches!(status.as_str(), "passed" | "failed" | "skipped" | "not_run") {
+                    return Err(StoreError::InvalidArgument(format!("invalid preflight_status: {status}")));
+                }
+                updated += stmt.execute(params![status, id.as_str()])?;
             }
             Ok(updated)
         })

@@ -63,7 +63,7 @@ pub use exec::{
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use model_view::{
-    compact_file_mutation_ack,
+    classic_read_preview, compact_file_mutation_ack,
     logs_truncated_hint, object_object_log_hint, project_file_mutation_ack,
     project_run_code_logs_for_model, project_tool_result,
     project_tool_result_js_additive, project_tool_result_with_context,

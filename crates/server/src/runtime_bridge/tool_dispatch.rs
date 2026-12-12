@@ -1231,6 +1231,18 @@ impl SessionToolRunner {
                     gateway.lock().expect("gateway").finish_bash(&mut result);
                     return Ok((serde_json::to_value(result)?, (0usize, 0usize), None, Vec::new(), Vec::new()));
                 }
+                if matches!(exec_name.as_str(), "verify_targets" | "h.verify_targets") {
+                    let root = {
+                        let mut gw = gateway.lock().expect("gateway");
+                        gw.set_features(worker_features);
+                        gw.workspace_root().to_owned()
+                    };
+                    let (value, ()) = team_receipts::exact_verify(receipt_job.as_ref(), &root, &exec_input, || {
+                        let res = ToolGateway::verify_targets_shared(&gateway, &exec_input, Some(worker_cancel))?;
+                        Ok((serde_json::to_value(res)?, ()))
+                    })?;
+                    return Ok((value, (0, 0), None, Vec::new(), Vec::new()));
+                }
                 let is_write = is_file_write_tool(&exec_name);
                 // A direct file mutation must own the same batch boundary as run_code.
                 let _batch_guard = is_write.then(|| run_code_runner.lock().expect("run_code_runner"));
@@ -1271,14 +1283,7 @@ impl SessionToolRunner {
                         }
                     }
                 } else {
-                    let (val, images) = if matches!(exec_name.as_str(), "verify_targets" | "h.verify_targets") {
-                        let root = gw.workspace_root().to_owned();
-                        let args = exec_input.clone();
-                        team_receipts::exact_verify(receipt_job.as_ref(), &root, &args,
-                            || gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel)))?
-                    } else {
-                        gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?
-                    };
+                    let (val, images) = gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
                     let mut hot_files = Vec::new();
                     if matches!(exec_name.as_str(), "read" | "h.read") {
                         if let Some((path, rev_short)) = super::run_code_host::extract_read_hot_file(&val) {
@@ -1369,7 +1374,11 @@ impl SessionToolRunner {
                     // The raw value/string above feeds display and audit. New model text is
                     // stored in the tool message as sent, so replay never reprojects history.
                     if let Some(job) = &running_job { *job.full_output.lock().unwrap() = Some(out_str.clone()); }
-                    let projected_val = harness_tools::project_tool_result_with_context(&name, &val, &features, Some(&self_subagent.workspace_root));
+                    let projected_val = harness_tools::classic_read_preview(&name, &input, &val)
+                        .map(std::borrow::Cow::Owned)
+                        .unwrap_or_else(|| harness_tools::project_tool_result_with_context(
+                            &name, &val, &features, Some(&self_subagent.workspace_root),
+                        ));
                     let output = match projected_val {
                         std::borrow::Cow::Borrowed(_) => out_str,
                         std::borrow::Cow::Owned(projected) => {
@@ -1837,11 +1846,15 @@ impl SessionToolRunner {
                             outcome.dropped_error_calls,
                         );
                         let need_model_view = !report.changes.is_empty()
+                            || !report.diagnostics.is_empty()
                             || matches!(model_logs, std::borrow::Cow::Owned(_));
                         let out_str = if !need_model_view {
                             out_str
                         } else {
                             let mut model_val = out_val.clone();
+                            if let Some(obj) = model_val.as_object_mut() {
+                                super::run_code_host::dedup_preflight_diagnostics(obj);
+                            }
                             if !report.changes.is_empty() {
                                 model_val["applied_changes"] =
                                     super::run_code_host::model_view_applied_changes(&report.changes, features.compact_edit_ack);

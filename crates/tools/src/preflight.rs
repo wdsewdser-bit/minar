@@ -6,6 +6,7 @@
 //! - 找不到工具时退化为保守词法检查，无可靠手段语言直接标 skipped。
 //! Batch two-tier silent preflight gate (SPEC 4.4 / W04).
 
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -403,6 +404,8 @@ impl SyntaxToolRunner for SystemSyntaxToolRunner {
         let outcome = match ext_lower {
             "js" | "mjs" | "cjs" => run_node_check_deadline(file_path, deadline),
             "rs" => run_rustfmt_syntax_check_deadline(workspace_root, file_path, deadline),
+            "py" | "pyi" => run_source_parser(file_path, true, deadline),
+            "ts" | "mts" | "cts" => run_source_parser(file_path, false, deadline),
             _ => SyntaxToolOutcome::Unavailable,
         };
         if Instant::now() >= deadline {
@@ -459,6 +462,53 @@ fn run_with_deadline<T: Send + 'static>(
     match rx.recv_timeout(wait_for) {
         Ok(res) if Instant::now() < deadline => Some(res),
         _ => None,
+    }
+}
+
+// Parse source bytes only. No imports of the target, project plugins, emitted
+// files or type checking. An absent/older parser must never report a pass.
+fn run_source_parser(file: &Path, python: bool, deadline: Instant) -> SyntaxToolOutcome {
+    const PY: &str = r#"
+import sys
+try:
+    compile(sys.stdin.buffer.read(), '<input>', 'exec', dont_inherit=True)
+except SyntaxError as e:
+    print('parse:%d:%s' % (e.lineno or 0, e.msg), file=sys.stderr)
+    sys.exit(1)
+"#;
+    // Node --check parses .ts as JavaScript on some hosts. Use the built-in
+    // TypeScript parser directly; transform mode also accepts enums.
+    const TS: &str = r#"
+const {stripTypeScriptTypes} = require('node:module');
+if (typeof stripTypeScriptTypes !== 'function') process.exit(2);
+try {
+    stripTypeScriptTypes(require('node:fs').readFileSync(0, 'utf8'), {mode:'transform'});
+} catch (e) {
+    if (e.code === 'ERR_INVALID_TYPESCRIPT_SYNTAX') console.error('parse:0:' + e.message);
+    process.exitCode = 1;
+}
+"#;
+    let Ok(source) = std::fs::read(file) else { return SyntaxToolOutcome::Skipped; };
+    if !python && std::str::from_utf8(&source).is_err() { return SyntaxToolOutcome::Skipped; }
+    let command = if python { if cfg!(windows) { "python" } else { "python3" } } else { "node" };
+    let mut cmd = harness_process::command(command);
+    if python {
+        cmd.args(["-I", "-S", "-c", PY]);
+    } else {
+        cmd.args(["--no-warnings", "-e", TS]);
+    }
+    match run_command_with_deadline(cmd, Some(&source), deadline) {
+        CommandExecOutcome::Completed { status, stderr } => {
+            if status.success() { return SyntaxToolOutcome::Passed; }
+            let Some((line, message)) = stderr.lines()
+                .find_map(|s| s.strip_prefix("parse:")?.split_once(':'))
+            else { return SyntaxToolOutcome::Skipped };
+            SyntaxToolOutcome::Failed {
+                line: line.parse::<usize>().ok().filter(|n| *n > 0),
+                message: message.chars().take(512).collect(),
+            }
+        }
+        _ => SyntaxToolOutcome::Skipped,
     }
 }
 
@@ -545,6 +595,15 @@ fn parse_rustfmt_error_line(stderr: &str) -> Option<usize> {
 /// 可注入的双层预检检查器 Trait（测试中可替换假检查器，避免真跑 cargo）。
 /// Injectable two-tier preflight checker trait (mockable in tests without invoking cargo).
 pub trait PreflightChecker: Send + Sync + 'static {
+    /// Only independent syntax checks can attribute results to individual
+    /// files. A custom cross-file/compiler gate keeps its aggregate contract.
+    fn reporting_files(
+        &self,
+        _files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
+    ) -> Option<Arc<dyn PreflightChecker>> {
+        None
+    }
+
     /// Tier 1（快速语法检查，遵循“拿不准就放行”原则）/ Tier 1 fast conservative syntax check.
     fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult;
 
@@ -635,6 +694,7 @@ pub struct SyntaxPreflightChecker {
     tool_runner: Arc<dyn SyntaxToolRunner>,
     total_timeout: Duration,
     manual_clock: Option<Arc<ManualClock>>,
+    file_results: Option<Arc<Mutex<HashMap<String, PreflightStatus>>>>,
 }
 
 impl SyntaxPreflightChecker {
@@ -650,6 +710,7 @@ impl SyntaxPreflightChecker {
             tool_runner,
             total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
             manual_clock: None,
+            file_results: None,
         }
     }
 
@@ -659,6 +720,7 @@ impl SyntaxPreflightChecker {
             tool_runner,
             total_timeout,
             manual_clock: None,
+            file_results: None,
         }
     }
 }
@@ -669,6 +731,7 @@ impl Default for SyntaxPreflightChecker {
             tool_runner: Arc::new(SystemSyntaxToolRunner::default()),
             total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
             manual_clock: None,
+            file_results: None,
         }
     }
 }
@@ -746,18 +809,21 @@ impl PreflightChecker for SyntaxPreflightChecker {
         let owned_root = workspace_root.to_path_buf();
         let owned_files = touched_files.to_vec();
         let sink = Arc::clone(partial_diagnostics);
+        let file_results = self.file_results.clone();
 
         let (tx, rx) = mpsc::sync_channel(1);
         if std::thread::Builder::new()
             .name("preflight-tier1".to_owned())
             .spawn(move || {
-                let res = run_tier1_files_until_deadline(
-                    runner.as_ref(),
-                    &owned_root,
-                    &owned_files,
-                    || effective_deadline.saturating_duration_since(Instant::now()),
-                    &sink,
+                let remaining = || effective_deadline.saturating_duration_since(Instant::now());
+                let check = |files: &[TouchedFile]| run_tier1_files_until_deadline(
+                    runner.as_ref(), &owned_root, files, remaining, &sink,
                 );
+                let res = if let Some(results) = file_results {
+                    check_independent_files(&owned_files, check, &results)
+                } else {
+                    check(&owned_files)
+                };
                 let _ = tx.send(res);
             })
             .is_err()
@@ -824,6 +890,16 @@ impl PreflightChecker for SyntaxPreflightChecker {
 pub struct DefaultPreflightChecker;
 
 impl PreflightChecker for DefaultPreflightChecker {
+    fn reporting_files(
+        &self,
+        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
+    ) -> Option<Arc<dyn PreflightChecker>> {
+        Some(Arc::new(SyntaxPreflightChecker {
+            file_results: Some(files),
+            ..Default::default()
+        }))
+    }
+
     fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
         SyntaxPreflightChecker::default().check_tier1(workspace_root, touched_files)
     }
@@ -899,6 +975,44 @@ fn record_tier1_diagnostic(
         guard.push(diag.clone());
     }
     diagnostics.push(diag);
+}
+
+// One worker, one deadline, one check of each file's final on-disk state.
+// Publish completed checks as we go: a later timeout cannot erase earlier
+// findings, and unvisited files remain skipped rather than inheriting a pass.
+fn check_independent_files(
+    files: &[TouchedFile],
+    check: impl Fn(&[TouchedFile]) -> TierCheckResult,
+    results: &Mutex<HashMap<String, PreflightStatus>>,
+) -> TierCheckResult {
+    let mut skipped = false;
+    let mut diagnostics = Vec::new();
+    let mut last = HashMap::new();
+    for (index, file) in files.iter().enumerate() {
+        last.insert(file.path_display.as_str(), index);
+    }
+    for (index, file) in files.iter().enumerate() {
+        if last[file.path_display.as_str()] != index { continue; }
+        let status = match check(std::slice::from_ref(file)) {
+            TierCheckResult::Failed { diagnostics: details } => {
+                diagnostics.extend(details);
+                PreflightStatus::Failed
+            }
+            TierCheckResult::Passed => PreflightStatus::Passed,
+            TierCheckResult::Skipped => {
+                skipped = true;
+                PreflightStatus::Skipped
+            }
+            TierCheckResult::TimedOut => {
+                skipped = true;
+                break;
+            }
+        };
+        results.lock().expect("preflight files").insert(file.path_display.clone(), status);
+    }
+    if !diagnostics.is_empty() { TierCheckResult::Failed { diagnostics } }
+    else if skipped { TierCheckResult::Skipped }
+    else { TierCheckResult::Passed }
 }
 
 fn run_tier1_files_until_deadline(
