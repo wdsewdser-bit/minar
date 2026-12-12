@@ -76,6 +76,8 @@ use crate::tower::{
 
 /// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
 pub const RUN_FINISHED_REASON_SUCCEEDED: &str = "succeeded";
+/// The wrap-up succeeded, but the original task is waiting for quota recovery.
+pub const RUN_FINISHED_REASON_QUOTA_PAUSED: &str = "quota_paused";
 /// `run.finished.reason` 常量：模型返回空响应（无有效文本且无工具调用）/ `run.finished.reason` for empty model response.
 pub const RUN_FINISHED_REASON_EMPTY_RESPONSE: &str = "empty_model_response";
 /// `run.finished.reason` 常量：回合被取消 / `run.finished.reason` for cancelled turn.
@@ -124,6 +126,10 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 
     /// Persist routing changes before the next complete turn starts executing.
     fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent], _user_turn: bool) -> Result<(), RuntimeError> { Ok(()) }
+
+    /// Confirm a host-issued wrap against its still-live route and recovery receipt.
+    fn quota_pause_confirmed(&self, _session: &SessionId, _run: &RunId, _target: &ResolvedModelTarget,
+        _wrap: Option<&Value>) -> bool { false }
 
     /// Return true only after the host durably schedules recovery from a known quota reset.
     fn schedule_quota_recovery(&self, _session: &SessionId, _run: &RunId, _error: &ProviderError) -> bool { false }
@@ -4356,7 +4362,22 @@ where
         let is_empty_response = status == RunStatus::Succeeded
             && turn.assistant_text.trim().is_empty()
             && turn.tool_outputs.is_empty();
-        let finish_reason = turn.end_reason.map(str::to_owned).unwrap_or_else(|| match status {
+        let wrap = |request: &TurnRequest| !request.job_notification_ids.is_empty()
+            && request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.wrap");
+        // A wrap can finish as a notification run, or close the original CLI
+        // run at its next native boundary. Do not infer it from model prose,
+        // a percentage warning, a weekly reminder, or an unrelated old wait.
+        let boundary_wrap = matches!(turn.end_reason, Some("batch_boundary" | "user_steered"))
+            .then(|| self.pending_turns.front()).flatten()
+            .filter(|pending| wrap(&pending.request))
+            .and_then(|pending| pending.request.job_notification_meta.as_ref());
+        let own_wrap = turn.request.job_notification_meta.as_ref().filter(|_| wrap(&turn.request));
+        let paused = (status == RunStatus::Succeeded ||
+            (status == RunStatus::Cancelled && boundary_wrap.is_some() && turn.end_reason == Some("user_steered")))
+            && self.backend.quota_pause_confirmed(&self.session_id, &turn.run_id,
+                &effective_target, boundary_wrap.or(own_wrap));
+        let finish_reason = if paused { Some(RUN_FINISHED_REASON_QUOTA_PAUSED) } else { turn.end_reason };
+        let finish_reason = finish_reason.map(str::to_owned).unwrap_or_else(|| match status {
             RunStatus::Succeeded if is_empty_response => {
                 RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
             }
@@ -4663,10 +4684,20 @@ where
                     Ok(())
                 };
                 if let Err(error) = validation {
-                    turn.events.push(PersistentEvent::ProviderWarning {
-                        code: "REWIND_SQUASH_SKIPPED".into(),
-                        message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),
-                    });
+                    // A newly committed native window cannot rewind to the
+                    // old UUID. The first automatic squash has no safe cut
+                    // until a new native turn is sealed; this is expected.
+                    if !turn.explicit_squash_requested && tx_anchor.is_none()
+                        && tx_cp.as_ref().is_some_and(|cp| cp.checkpoint_id.as_str().starts_with("ckpt-handoff-"))
+                    {
+                        tracing::info!(session_id = %self.session_id.0,
+                            "Automatic squash skipped: the fresh window has no native rewind anchor yet");
+                    } else {
+                        turn.events.push(PersistentEvent::ProviderWarning {
+                            code: "REWIND_SQUASH_SKIPPED".into(),
+                            message: format!("自动挤压未执行 / Automatic squash skipped: {error}"),
+                        });
+                    }
                     self.tx_start_checkpoint = None;
                     self.exploration_basis_checkpoint = None;
                     self.cumulative_tx_exploration_tokens = 0;

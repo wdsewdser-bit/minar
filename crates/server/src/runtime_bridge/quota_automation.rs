@@ -299,6 +299,44 @@ fn notification(target: &Target, kind: &str, reset: i64, summary: &str) -> (Stri
     (id, payload.to_string())
 }
 
+/// A quota warning is not proof that work was paused. Match the original
+/// account, provider, model and live wait before accepting a wrap receipt.
+pub(super) fn quota_pause_confirmed(registry: &ProviderRegistry, sid: &str, run: &str,
+    target: &harness_runtime::ResolvedModelTarget, wrap: Option<&Value>) -> Result<bool> {
+    let Some(store) = registry.store() else { return Ok(false) };
+    let (provider, model) = (target.provider_id.as_str(), target.model_id.as_str());
+    let Some(account) = current_account(registry, provider, model) else { return Ok(false) };
+    // An in-flight Persistent run is pinned. Pool eligibility alone is not
+    // evidence that a new account has successfully taken over its boundary.
+    let persistent = target.thinking == ThinkingLevel::Persistent && provider == "chatgpt"
+        && model == harness_providers::chatgpt::persistent::MODEL;
+    if !persistent && chatgpt_has_quota_alternate(registry, provider, &account) { return Ok(false); }
+    let now = registry.clock.now_ms();
+    Ok(store.read_with(|db| {
+        let reset: Option<i64> = db.query_row(
+            "SELECT MAX(reset_at_ms) FROM quota_wait WHERE session_id=?1 AND account=?2
+                AND provider_id=?3 AND model_id=?4 AND rejected=0 AND reset_at_ms>?5",
+            (sid, &account, provider, model, now), |row| row.get(0))?;
+        let Some(reset) = reset else { return Ok(false) };
+        if !db.query_row(ENABLED, [], |row| row.get::<_,bool>(0))? { return Ok(false); }
+        if let Some(notice) = wrap {
+            return Ok(notice_kind(notice) == Some("quota.wrap") && notice["reset_at_ms"] == reset
+                && notice["quota_account"] == account && notice["provider_id"] == provider && notice["model_id"] == model);
+        }
+        // Ultra delivers an inbox fact in the current run, not a new wrap
+        // turn. Only the owner's own five-hour receipt, acknowledged by this
+        // run, counts. Never treat a descendant's notice as a root pause.
+        let target = Target { sid: sid.into(), account, provider: provider.into(), model: model.into() };
+        let (id, _) = notification(&target, "quota.wrap", reset, "");
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event e JOIN team_owner_cursor c ON c.owner=e.stream_id
+                WHERE e.event_id=?1 AND e.stream_id=?2 AND e.type='provider.warning'
+                AND json_extract(e.payload_json,'$.wrap_run')=?3
+                AND json_extract(e.payload_json,'$.wrap_fact')<=c.through_seq)",
+            (format!("evt_{id}"), sid, run), |row| row.get(0))?)
+    })?)
+}
+
 fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: i64, warn_only: bool) -> Result<()> {
     let Window {
         period,

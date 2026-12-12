@@ -69,6 +69,7 @@ pub(super) fn definitions() -> Vec<Value> {
                     "text": byte_string(ANCHOR_TEXT_MAX_BYTES),
                     "rev": {"type":"string","description":"Optional BLAKE3 or rev_short from read. If the file changed, the anchor asks for a fresh read instead of reusing the excerpt.","pattern":"^(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{64})$"}
                 },"required":["path","text"],"additionalProperties":false}},
+                "progress_seq": {"type":"integer","minimum":1,"description":"Optional [#N] of a successful read-only progress check in this run. A handoff can carry its recorded output excerpt as historical data; it never reruns the command."},
                 "evidence": {"type":"array","items":{"type":"integer","minimum":1}}
             }),
             json!(["task_id", "title", "status", "text"]),
@@ -252,6 +253,8 @@ struct Entry {
     work_style: String,
     #[serde(default)]
     anchors: Vec<Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress_seq: Option<u64>,
     #[serde(default)]
     evidence: Vec<u64>,
 }
@@ -1039,6 +1042,11 @@ impl WindowTurn {
                         return Err("continue_after_turn requires a main-session in_progress entry".into());
                     }
                     entry.validate()?;
+                    if let Some(seq) = entry.progress_seq {
+                        if entry.status != "in_progress" || self.progress_snapshot(&self.run, seq)?.is_none() {
+                            return Err("progress_seq must refer to a current, successful, non-mutating progress check in this run for an in_progress task".into());
+                        }
+                    }
                     for seq in &entry.evidence {
                         if !self.successful_evidence(*seq)? {
                             return Err(format!(
@@ -1344,7 +1352,12 @@ impl WindowTurn {
         let snippets = tokio::task::spawn_blocking(move || snippets(&workspace, &snapshot))
             .await
             .map_err(|e| e.to_string())?;
-        let actions = self.recent_actions(self.after_turn.as_ref().filter(|_| automatic).map_or(&self.run, |wake| &wake.origin_run))?;
+        let run = self.after_turn.as_ref().filter(|_| automatic).map_or(&self.run, |wake| &wake.origin_run);
+        // One opt-in excerpt at most, from the newest active task. A
+        // reference is never a command and must not cause work at handoff.
+        let progress_seq = entries.first().filter(|entry| entry["status"] == "in_progress")
+            .and_then(|entry| entry["progress_seq"].as_u64());
+        let actions = self.recent_actions(run, progress_seq)?;
         let token = auth::random_secret().map_err(|e| e.to_string())?;
         let epoch = required(&preview, "epoch_id", 120)?.to_owned();
         let request = if automatic { AUTO_WAKE_PROMPT } else { preview["user_request"].as_str().unwrap_or("") };
@@ -1380,12 +1393,46 @@ impl WindowTurn {
         Ok(json!({"switch":true,"token":token,"prompt":prompt,"limit_tokens":self.limit,"old":old}))
     }
 
-    fn recent_actions(&self, run: &str) -> Result<Value, String> {
+    fn progress_snapshot(&self, run: &str, seq: u64) -> Result<Option<Value>, String> {
+        if seq == 0 || seq > i64::MAX as u64 { return Ok(None); }
+        // Use the actor's own history envelope, not an output supplied to
+        // ledger_append. Do not copy inputs, blobs, arbitrary shell text or
+        // results invalidated by a later tracked write/detached action.
+        self.store.read_with(|db| {
+            let mut q = db.prepare(
+                "SELECT substr(json_extract(payload_json,'$.output'),1,640) FROM event
+                 WHERE stream_id=?1 AND run_id=?2 AND seq=?3 AND type=?4
+                   AND json_extract(payload_json,'$.is_error')=0
+                   AND json_extract(payload_json,'$.mutated')=0
+                   AND json_type(payload_json,'$.output')='text'
+                   AND NOT EXISTS(SELECT 1 FROM event newer WHERE newer.stream_id=?1
+                     AND newer.seq>?3 AND newer.type=?4 AND json_extract(newer.payload_json,'$.mutated')=1)")?;
+            let mut rows = q.query((&self.session,run,seq,ACTION))?;
+            let Some(row) = rows.next()? else { return Ok(None); };
+            let result = row.get::<_, String>(0)?;
+            if result.trim().is_empty() { return Ok(None); }
+            Ok(Some(json!({"seq":seq, "recorded_progress_excerpt":true,"result":result})))
+        }).map_err(|e|e.to_string())
+    }
+
+    fn recent_actions(&self, run: &str, progress_seq: Option<u64>) -> Result<Value, String> {
         let records=self.store.read_with(|c| {
             let mut q=c.prepare("SELECT seq,json_extract(payload_json,'$.name'),substr(json_extract(payload_json,'$.input'),1,460),substr(json_extract(payload_json,'$.output'),1,640),json_extract(payload_json,'$.is_error') FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3 ORDER BY seq DESC LIMIT 8")?;
             let rows=q.query_map((&self.session,run,ACTION),|r|Ok(json!({"seq":r.get::<_,u64>(0)?,"name":r.get::<_,String>(1)?,"input":r.get::<_,Option<String>>(2)?,"result":r.get::<_,Option<String>>(3)?,"error":r.get::<_,bool>(4)?})))?;
             Ok(rows.collect::<Result<Vec<_>,_>>()?)
         }).map_err(|e|e.to_string())?;
+        let mut records = records;
+        if let Some(seq) = progress_seq {
+            // Recheck at delivery. Retain the normal action list if this
+            // optional excerpt is no longer available.
+            if let Ok(Some(snapshot)) = self.progress_snapshot(run, seq) {
+                if let Some(existing) = records.iter_mut().find(|r| r["seq"] == seq) {
+                    existing["recorded_progress_excerpt"] = json!(true);
+                } else {
+                    records.push(snapshot);
+                }
+            }
+        }
         Ok(json!(records.into_iter().rev().collect::<Vec<_>>()))
     }
 

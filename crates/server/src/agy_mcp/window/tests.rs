@@ -378,6 +378,7 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
         text: "Read source".into(),
         next_step: next_step.into(),
         work_style: String::new(),
+        progress_seq: None,
         anchors: vec![],
         evidence,
     };
@@ -1074,4 +1075,34 @@ async fn explicit_checkpoint_never_overrides_a_decision_pause_or_no_progress() {
     assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().is_none());
     turn.after_turn.as_mut().unwrap().depth = AUTO_WAKE_MAX_DEPTH;
     assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn opt_in_progress_excerpt_is_bounded_deduplicated_and_never_replayed() {
+    let (_dir, turn) = fixture();
+    let status = "已通过".repeat(500);
+    let seq = turn.event(ACTION,json!({"name":"run_code","input":{"code":"ignored input"},"output":status,
+        "is_error":false,"mutated":false})).unwrap();
+    let recent = turn.recent_actions(&turn.run, Some(seq)).unwrap();
+    assert_eq!(recent.as_array().unwrap().len(), 1);
+    assert_eq!(recent[0]["recorded_progress_excerpt"], true);
+    assert!(turn.progress_snapshot("another-run", seq).unwrap().is_none());
+    assert!(turn.progress_snapshot(&turn.run, u64::MAX).unwrap().is_none());
+    for n in 1..=8 {
+        turn.event(ACTION,json!({"name":"read","input":{},"output":format!("read {n}"),"is_error":false,"mutated":false})).unwrap();
+    }
+    let ordinary = turn.recent_actions(&turn.run, None).unwrap();
+    assert_eq!(ordinary.as_array().unwrap().len(), 8);
+    assert!(!ordinary.to_string().contains("已通过"));
+    let expanded = turn.recent_actions(&turn.run, Some(seq)).unwrap();
+    assert_eq!(expanded.as_array().unwrap().len(), 9);
+    assert_eq!(expanded[0]["seq"], seq);
+    assert_eq!(expanded[0]["result"].as_str().unwrap().chars().count(),640);
+    assert!(!expanded.to_string().contains("ignored input"));
+    let failed = turn.event(ACTION,json!({"name":"read","output":"error","is_error":true,"mutated":false})).unwrap();
+    assert!(turn.progress_snapshot(&turn.run, failed).unwrap().is_none());
+    let write = turn.event(ACTION,json!({"name":"run_code","output":"saved","is_error":false,"mutated":true})).unwrap();
+    assert!(turn.progress_snapshot(&turn.run, write).unwrap().is_none());
+    assert!(turn.progress_snapshot(&turn.run, seq).unwrap().is_none());
+    assert_eq!(turn.recent_actions(&turn.run, Some(seq)).unwrap().as_array().unwrap().len(), 8);
 }

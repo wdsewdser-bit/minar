@@ -926,3 +926,83 @@ async fn quota_team_warning_keeps_model_details_out_of_the_banner() {
         assert!(inbox.contains(&crate::runtime_bridge::turns::format_utc_iso_ms(reset)), "{inbox}");
     }
 }
+
+fn pause_target(provider: &str, model: &str, thinking: ThinkingLevel) -> harness_runtime::ResolvedModelTarget {
+    harness_runtime::ResolvedModelTarget {
+        provider_id: provider.into(), model_id: model.into(), thinking,
+        tier: harness_types::Tier::Low, alias: None,
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_confirmed_five_hour_wrap_reports_the_scheduled_pause() {
+    let (f, sid, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    send(&f, rt, &sid, "cross").await;
+    finished(&f, &sid, 1).await;
+    rt.quota_tick(auth::now_ms()).unwrap();
+    let runs = finished(&f, &sid, 3).await;
+    assert_eq!(notices(&f, &sid, "quota.wrap").len(), 1);
+    assert_eq!(notices(&f, &sid, "quota.handoff").len(), 1);
+    assert_eq!(runs.iter().filter(|r| r["reason"]=="quota_paused").count(), 1, "{runs:?}");
+    assert!(runs.iter().all(|r| r["status"]=="succeeded"));
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
+    // The old wait does not turn a subsequent real user turn into a pause.
+    send(&f, rt, &sid, "check").await;
+    assert_ne!(finished(&f, &sid, 4).await[3]["reason"], "quota_paused");
+    rt.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    assert_ne!(finished(&f, &sid, 5).await[4]["reason"], "quota_paused");
+    assert_eq!(notices(&f, &sid, "quota.resume").len(), 1);
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn persistent_wrap_needs_a_real_handoff_not_just_an_available_alternate() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let registry = &rt.registry;
+    let model = harness_providers::chatgpt::persistent::MODEL;
+    registry.register(ProviderEntry { id:"chatgpt".into(), kind:"chatgpt".into(), base_url:"".into(),
+        models:vec![model.into()], has_key:true, provider:Some(f.model.clone()) });
+    registry.chatgpt.set_test_account("active");
+    let account = current_account(registry, "chatgpt", model).unwrap();
+    let sid = f.create();
+    let now = auth::now_ms();
+    let reset = now + 600_000;
+    let target = Target { sid:sid.clone(), account:account.clone(), provider:"chatgpt".into(), model:model.into() };
+    record_notice(&rt.dispatcher, &target, Window { period:Period::FiveHour, used:90.0, reset }, now, false).unwrap();
+    let wrap = json!({"kind":"quota.wrap","provider_id":"chatgpt","model_id":model,"quota_account":account,"reset_at_ms":reset});
+    let paused = |thinking| quota_pause_confirmed(registry, &sid, "run",
+        &pause_target("chatgpt",model,thinking), Some(&wrap)).unwrap();
+    assert!(paused(ThinkingLevel::Max));
+    registry.chatgpt.set_test_quota_alternate(true);
+    assert!(!paused(ThinkingLevel::Max));
+    assert!(paused(ThinkingLevel::Persistent));
+    registry.chatgpt.set_test_account("switched");
+    assert!(!paused(ThinkingLevel::Persistent));
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn ultra_wrap_requires_own_acknowledged_inbox_item_and_same_run() {
+    let (f, sid, _, reset, _) = fixture().await;
+    let rt = &f.service;
+    let account = current_account(&rt.registry, PROVIDER, MODEL).unwrap();
+    let owner = sid.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+            VALUES ('fixture-active',?1,1,'low',?2,?3,'low','running','{}','{}',0)", (owner,PROVIDER,MODEL))?;
+        Ok(())
+    }).unwrap();
+    let t = Target { sid:sid.clone(), account, provider:PROVIDER.into(), model:MODEL.into() };
+    let target = pause_target(PROVIDER, MODEL, ThinkingLevel::Low);
+    let paused = |run| quota_pause_confirmed(&rt.registry, &sid, run, &target, None).unwrap();
+    team::root_notice(rt, &t, Window {period:Period::FiveHour, used:90.0, reset}, auth::now_ms()).unwrap();
+    assert!(!paused("fixture-active"));
+    let owner = sid.clone();
+    let through = rt.store.read_with(|db| harness_store::team::offer_window(db, &sid)).unwrap().unwrap().through;
+    rt.store.write_with(move |tx,_| harness_store::team::advance(tx, &owner, through)).unwrap();
+    assert!(paused("fixture-active"));
+    assert!(!paused("other"));
+    f.shutdown().await;
+}

@@ -304,6 +304,13 @@ impl RuntimeBackend for SessionBackend {
         }
         Ok(())
     }
+    fn quota_pause_confirmed(&self, session: &SessionId, run: &RunId, target: &harness_runtime::ResolvedModelTarget,
+        wrap: Option<&Value>) -> bool {
+        self.api_child.is_none() && quota_automation::quota_pause_confirmed(
+            &self.registry, session.as_str(), run.as_str(), target, wrap,
+        ).unwrap_or(false)
+    }
+
     fn schedule_quota_recovery(&self, session: &SessionId, run: &RunId, error: &ProviderError) -> bool {
         if self.api_child.is_some()
             && !self.registry.store().is_some_and(|store|
