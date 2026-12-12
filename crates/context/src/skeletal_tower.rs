@@ -4,7 +4,7 @@ use harness_types::backend::{RequestCapabilities, SquashStrategy, TokenUsage};
 use harness_types::events::{Block, Message, NoteTag, Role};
 use harness_types::features::{ContextLimits, HarnessFeatures};
 use harness_types::MessageId;
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -415,10 +415,32 @@ pub fn dehydrate_long_code_blocks(raw_text: &str, seq: u64) -> String {
         return String::new();
     }
 
-    let mut fenced_ranges: Vec<(usize, usize)> = Vec::new();
+    // 正文行数取自解析器给出的代码文本（已剥离容器前缀与闭合围栏），
+    // 避免引用块/深缩进列表内的闭合行被误计为正文。
+    // Body lines come from the parser's code text, which already excludes container
+    // prefixes and the closing fence.
+    let mut fenced_ranges: Vec<(usize, usize, usize)> = Vec::new();
+    // (start, end, 已见换行数, 末段是否以换行结尾, 是否见过文本)
+    let mut current: Option<(usize, usize, usize, bool, bool)> = None;
     for (event, range) in Parser::new_ext(&text, Options::empty()).into_offset_iter() {
-        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event {
-            fenced_ranges.push((range.start, range.end));
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                current = Some((range.start, range.end, 0, true, false));
+            }
+            Event::Text(t) => {
+                if let Some((_, _, newlines, ends_nl, saw_text)) = current.as_mut() {
+                    *newlines += t.matches('\n').count();
+                    *ends_nl = t.ends_with('\n');
+                    *saw_text = true;
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((start, end, newlines, ends_nl, saw_text)) = current.take() {
+                    let body_lines = newlines + usize::from(saw_text && !ends_nl);
+                    fenced_ranges.push((start, end, body_lines));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -432,13 +454,13 @@ pub fn dehydrate_long_code_blocks(raw_text: &str, seq: u64) -> String {
 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
-    for (start, end) in fenced_ranges {
+    for (start, end, body_lines) in fenced_ranges {
         if start < cursor {
             continue;
         }
         out.push_str(&text[cursor..start]);
         let block_slice = &text[start..end];
-        if fenced_block_body_lines(block_slice) > CODE_BLOCK_DEHYDRATE_LINE_LIMIT {
+        if body_lines > CODE_BLOCK_DEHYDRATE_LINE_LIMIT {
             if block_slice.ends_with('\n') {
                 out.push_str(&format!("[代码片段已归档 -> #{}]\n", seq));
             } else {
@@ -454,43 +476,6 @@ pub fn dehydrate_long_code_blocks(raw_text: &str, seq: u64) -> String {
     }
 
     out.trim_end().to_string()
-}
-
-fn fenced_block_body_lines(block_slice: &str) -> usize {
-    let trimmed_nl = block_slice.strip_suffix('\n').unwrap_or(block_slice);
-    let lines: Vec<&str> = trimmed_nl.split('\n').collect();
-    if lines.len() <= 1 {
-        return 0;
-    }
-    let opener_trimmed = lines[0].trim_start_matches(' ');
-    let Some(&fence_ch) = opener_trimmed.as_bytes().first() else {
-        return lines.len().saturating_sub(1);
-    };
-    let open_len = opener_trimmed
-        .as_bytes()
-        .iter()
-        .take_while(|&&b| b == fence_ch)
-        .count();
-
-    let last_line = lines[lines.len() - 1];
-    let leading_spaces = last_line.bytes().take_while(|&b| b == b' ').count();
-    let last_trimmed = &last_line[leading_spaces..];
-    let close_len = last_trimmed
-        .as_bytes()
-        .iter()
-        .take_while(|&&b| b == fence_ch)
-        .count();
-    let is_valid_closer = leading_spaces <= 3
-        && close_len >= open_len
-        && last_trimmed[close_len..]
-            .bytes()
-            .all(|b| b == b' ' || b == b'\t');
-
-    if is_valid_closer {
-        lines.len().saturating_sub(2)
-    } else {
-        lines.len().saturating_sub(1)
-    }
 }
 
 /// 行拼接精确预算追踪器（将行间 `\n` 纳入计算，与 `estimate_tokens(&lines.join("\n"))` 100% 吻合）。

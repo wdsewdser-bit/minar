@@ -1172,6 +1172,32 @@ fn regression_dehydrate_8_space_pseudo_closing_fence() {
 }
 
 #[test]
+fn regression_dehydrate_container_fences_count_body_lines_only() {
+    // 引用块与 `10.` 列表项内的围栏：闭合行带容器前缀，不得被计为正文行。
+    let fenced = |opener: &str, prefix: &str, body: usize| {
+        let mut lines = vec![format!("{}```rust", opener)];
+        for i in 1..=body {
+            lines.push(format!("{}let line_{} = {};", prefix, i, i));
+        }
+        lines.push(format!("{}```", prefix));
+        lines.push(String::new());
+        lines.push("正文结尾。".to_string());
+        lines.join("\n")
+    };
+
+    for (opener, prefix) in [("> ", "> "), ("10. ", "    ")] {
+        let kept = dehydrate_long_code_blocks(&fenced(opener, prefix, 15), 7);
+        assert!(!kept.contains("[代码片段已归档"), "opener={:?} out={}", opener, kept);
+        assert!(kept.contains("let line_15 = 15;"), "opener={:?}", opener);
+
+        let archived = dehydrate_long_code_blocks(&fenced(opener, prefix, 16), 7);
+        assert!(archived.contains("[代码片段已归档 -> #7]"), "opener={:?} out={}", opener, archived);
+        assert!(!archived.contains("let line_16 = 16;"), "opener={:?}", opener);
+        assert!(archived.contains("正文结尾。"), "opener={:?}", opener);
+    }
+}
+
+#[test]
 fn regression_handoff_float_precision_and_small_window() {
     // 示例 A：40_000 / 100_000 精确等于 0.40_f32 不得因 f32->f64 精度漂移漏判
     let limits_a = ContextLimits {
