@@ -170,15 +170,19 @@ async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
         for event in parser.feed_line(&line) {
             match event.unwrap() {
                 // This API fixture gates observable events and appends its own Finished.
-                // The native cache signal has no context or metering event to release the gate.
+                // Native cache and response identity signals have no context or metering
+                // event to release this fixture's gate.
                 harness_types::BackendEvent::Model(
                     ModelEvent::Finished { .. } | ModelEvent::RequestCacheUsage { .. },
                 ) => (),
+                harness_types::BackendEvent::Model(ModelEvent::NativeItemCaptured { item })
+                    if item.backend == "claude-bridge" && item.kind == "response_observation" => (),
                 harness_types::BackendEvent::Model(event) => script.push(event),
                 event => panic!("unexpected bridge event: {event:?}"),
             }
         }
     }
+    assert!(matches!(script.first(), Some(ModelEvent::ContextSnapshot { input_tokens: 60 })));
     assert_eq!(script.iter().filter(|event| matches!(event, ModelEvent::Usage { .. })).count(), 1);
     f.model.scripts.lock().unwrap().push_back(script);
     f.service.turn_send(&f.admin, command("claude-context", json!({
