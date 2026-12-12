@@ -2,6 +2,7 @@
 // Tail-strip regression & negative tests (strictly uses os.tmpdir(), never reads/writes ~/.claude).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -474,13 +475,27 @@ test('jsonl_strip_concurrent_lockfile_blocks_parallel_strip', (t) => {
   const file = path.join(dir, 'locked.jsonl');
   writeJsonl(file, makeTwoTurnTranscript());
   const lockFile = path.join(dir, '.locked.jsonl.strip.lock');
-  fs.writeFileSync(lockFile, '{"pid":999}', 'utf8');
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
 
   assert.throws(
     () => stripTailFile(file),
     (err) => err instanceof StripConcurrentWriteError && err.code === 'CONCURRENT_TRANSCRIPT_MODIFICATION'
   );
   fs.unlinkSync(lockFile);
+});
+
+test('jsonl_strip_stale_lockfile_from_dead_or_expired_holder_is_recovered', (t) => {
+  const dir = makeTempDir(t);
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  for (const holder of [{ pid: deadPid, ts: Date.now() }, { pid: process.pid, ts: Date.now() - 10 * 60 * 1000 }]) {
+    const file = path.join(dir, 'stale.jsonl');
+    writeJsonl(file, makeTwoTurnTranscript());
+    const lockFile = path.join(dir, '.stale.jsonl.strip.lock');
+    fs.writeFileSync(lockFile, JSON.stringify(holder), 'utf8');
+
+    assert.equal(stripTailFile(file).changed, true);
+    assert.equal(fs.existsSync(lockFile), false);
+  }
 });
 
 test('jsonl_strip_concurrent_append_during_verify_skips_restore_and_preserves_backup', async (t) => {

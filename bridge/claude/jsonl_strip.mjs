@@ -345,6 +345,37 @@ function isUnmodifiedOnDisk(filePath, expectedStat, expectedRaw, fsOps) {
   }
 }
 
+// 剥离为同步操作，正常远低于此时限；超过即视为持有者已被强杀
+// A strip is synchronous and normally finishes far below this bound.
+const STALE_STRIP_LOCK_MS = 5 * 60 * 1000;
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code !== 'ESRCH';
+  }
+}
+
+// 仅当持有进程已退出或锁超时才删除；内容不可解析时按 mtime 判断（持有者可能尚未写完）
+function removeStaleStripLock(lockPath, fsOps) {
+  try {
+    let holder = null;
+    try {
+      holder = JSON.parse(fsOps.readFileSync(lockPath, 'utf8'));
+    } catch { /* empty or partial lock */ }
+    const pid = Number.isInteger(holder?.pid) && holder.pid > 0 ? holder.pid : null;
+    const ts = Number.isFinite(holder?.ts) ? holder.ts : fsOps.statSync(lockPath).mtimeMs;
+    const stale = (pid !== null && !isProcessAlive(pid)) || Date.now() - ts > STALE_STRIP_LOCK_MS;
+    if (!stale) return false;
+    fsOps.unlinkSync(lockPath);
+    return true;
+  } catch (err) {
+    return err.code === 'ENOENT';
+  }
+}
+
 export function stripTailFile(filePath, options = {}) {
   const {
     guard = null,
@@ -375,21 +406,26 @@ export function stripTailFile(filePath, options = {}) {
   const baseName = path.basename(filePath);
   const lockPath = path.join(targetDir, `.${baseName}.strip.lock`);
 
-  // 持有同目录排他锁文件（O_CREAT | O_EXCL），防止多个剥离动作并发交错
+  // 持有同目录排他锁文件（O_CREAT | O_EXCL），防止多个剥离动作并发交错；被杀进程遗留的陈旧锁清理后重试一次
   let lockAcquired = false;
-  try {
-    const fd = fsOps.openSync(lockPath, 'wx');
+  for (let attempt = 0; !lockAcquired; attempt++) {
     try {
-      fsOps.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
-    } finally {
-      fsOps.closeSync(fd);
+      const fd = fsOps.openSync(lockPath, 'wx');
+      try {
+        fsOps.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+      } finally {
+        fsOps.closeSync(fd);
+      }
+      lockAcquired = true;
+    } catch (lockErr) {
+      if (attempt === 0 && lockErr.code === 'EEXIST' && removeStaleStripLock(lockPath, fsOps)) {
+        continue;
+      }
+      throw new StripConcurrentWriteError(
+        `Failed to acquire transcript strip lock (${lockPath}): ${lockErr.message}`,
+        { lockPath }
+      );
     }
-    lockAcquired = true;
-  } catch (lockErr) {
-    throw new StripConcurrentWriteError(
-      `Failed to acquire transcript strip lock (${lockPath}): ${lockErr.message}`,
-      { lockPath }
-    );
   }
 
   try {
