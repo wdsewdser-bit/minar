@@ -28,6 +28,24 @@ static REFERENCE_SEQ: AtomicU64 = AtomicU64::new(1);
 static GLOBAL: OnceLock<BrowserService> = OnceLock::new();
 const BATCH_BUDGET: Duration = Duration::from_secs(24);
 
+/// Each instance owns its profile: HARNESS_BROWSER_PROFILE, else `<HARNESS_HOME or ~/.harness>/browser-profile`.
+pub fn default_profile() -> Option<PathBuf> {
+    profile_from(|key| std::env::var_os(key))
+}
+fn profile_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(profile) = var("HARNESS_BROWSER_PROFILE") {
+        return Some(profile.into());
+    }
+    var("HARNESS_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            var("USERPROFILE")
+                .or_else(|| var("HOME"))
+                .map(|home| PathBuf::from(home).join(".harness"))
+        })
+        .map(|home| home.join("browser-profile"))
+}
+
 pub fn valid_url(url: &str) -> Result<()> {
     valid_url_in(url, None)
 }
@@ -300,12 +318,8 @@ impl BrowserService {
     pub fn global() -> Self {
         GLOBAL
             .get_or_init(|| {
-                let home = std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .map(PathBuf::from)
-                    .expect("home directory");
                 Self::new(
-                    std::env::var_os("HARNESS_BROWSER_PROFILE").map(PathBuf::from).unwrap_or_else(||home.join(".harness/browser-profile")),
+                    default_profile().expect("home directory"),
                     Duration::from_secs(300),
                 )
             })
@@ -517,5 +531,35 @@ impl Browser {
             }
         });
         mine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_profile_follows_instance_home() {
+        fn env<'a>(pairs: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
+            move |key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        }
+        let user = [("USERPROFILE", "u"), ("HOME", "u")];
+        assert_eq!(
+            profile_from(env(&user)),
+            Some(PathBuf::from("u").join(".harness").join("browser-profile"))
+        );
+        let moved = [("HARNESS_HOME", "h2"), ("USERPROFILE", "u"), ("HOME", "u")];
+        assert_eq!(
+            profile_from(env(&moved)),
+            Some(PathBuf::from("h2").join("browser-profile"))
+        );
+        let explicit = [("HARNESS_BROWSER_PROFILE", "p"), ("HARNESS_HOME", "h2")];
+        assert_eq!(profile_from(env(&explicit)), Some(PathBuf::from("p")));
+        assert_eq!(profile_from(env(&[])), None);
     }
 }

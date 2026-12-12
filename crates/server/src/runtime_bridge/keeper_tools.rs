@@ -25,13 +25,7 @@ pub struct KeeperToolHandoff {
 impl ProviderRegistry {
     /// Must be configured before either cold runtime recovery or hot adopter assembly.
     pub fn set_keeper_processes(&self, process: Arc<dyn KeeperProcesses>) -> std::io::Result<()> {
-        let profile = std::env::var_os("HARNESS_BROWSER_PROFILE")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .or_else(|| std::env::var_os("HOME"))
-                    .map(|home| PathBuf::from(home).join(".harness/browser-profile"))
-            })
+        let profile = harness_tools::browser::default_profile()
             .ok_or_else(|| std::io::Error::other("no browser profile directory"))?;
         let browser = BrowserService::new_with_keeper(
             profile,

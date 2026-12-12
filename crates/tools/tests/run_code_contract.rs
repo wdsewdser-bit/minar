@@ -1265,6 +1265,93 @@ fn p3_72_trace_bundling_off_byte_identical_on_extracts_clamps_and_rejects_outsid
 }
 
 #[test]
+fn p3_72_trace_bundling_reads_verify_targets_failure_snippet_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    let src = (1..=14)
+        .map(|i| if i == 12 { "    assert 1 == 2".to_owned() } else { format!("x_{i} = {i}") })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("tests/test_calc.py"), src).unwrap();
+
+    let raw = serde_json::json!({
+        "status": "failed",
+        "failure_snippets": [{
+            "id": "tests/test_calc.py::test_x",
+            "path": "tests/test_calc.py",
+            "line": 12,
+            "snippet": "assert 1 == 2"
+        }, {
+            "id": "tests/test_calc.py::test_no_line",
+            "path": "tests/test_calc.py",
+            "snippet": "tests/test_calc.py:1: an assertion string, not a frame"
+        }]
+    });
+    let projected = harness_tools::project_trace_bundle(
+        "verify_targets",
+        &raw,
+        std::borrow::Cow::Borrowed(&raw),
+        Some(root),
+    );
+    let frames = projected["trace_bundle"]["frames"].as_array().expect("trace_bundle frames");
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert_eq!(frames[0]["path"], "tests/test_calc.py");
+    assert_eq!(frames[0]["line"], 12);
+    assert!(serde_json::to_string(&frames[0]["lines"]).unwrap().contains("assert 1 == 2"));
+}
+
+#[test]
+fn verify_targets_trace_uses_pytest_cwd_without_rebinding_absolute_locations() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut features = HarnessFeatures::ultra_saver();
+    features.targeted_verify = true;
+    features.trace_bundling = true;
+    gw.set_features(features);
+    fs::create_dir_all(ws.join("pkg/tests")).unwrap();
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::write(ws.join("pkg/tests/test_calc.py"), "assert False  # correct source\n").unwrap();
+    fs::write(ws.join("tests/test_calc.py"), "assert True  # unrelated\n").unwrap();
+    fs::write(ws.join("pkg/report.cjs"), r#"
+        const path = require('node:path');
+        const mode = require('node:fs').readFileSync('mode.txt', 'utf8');
+        const here = process.cwd(), file = 'tests/test_calc.py';
+        if (mode !== 'missing') console.log('rootdir: ' + (mode === 'parent' ? path.dirname(here) : here));
+        console.log('collected 1 item');
+        console.log(file + '::test_x FAILED [100%]');
+        console.log('========================= FAILURES =========================');
+        console.log('_________________________ test_x __________________________');
+        console.log('E       assert False');
+        console.log((mode === 'absolute' ? path.join(here, file) : file) + ':1: AssertionError');
+        console.log('========================= 1 failed in 0.01s =========================');
+        process.exitCode = 1;
+    "#).unwrap();
+    let bin = if cfg!(windows) {
+        fs::write(ws.join("pkg/report.cmd"), "@echo off\r\nnode report.cjs %*\r\n").unwrap();
+        ".\\report.cmd"
+    } else {
+        #[cfg(unix)]
+        write_executable_script(&ws.join("pkg/report"), "#!/bin/sh\nexec node report.cjs \"$@\"\n");
+        "./report"
+    };
+    gw.set_pytest_bin(Some(bin.into()));
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    for mode in ["nested", "parent", "missing", "absolute"] {
+        fs::write(ws.join("pkg/mode.txt"), mode).unwrap();
+        let out = runner.exec(
+            mode,
+            r#"return await h.verify_targets({cwd:"pkg", targets:["tests/test_calc.py::test_x"]});"#,
+            Some(10000), None, &mut gw,
+        ).unwrap();
+        assert!(out.ok, "{mode}: {:?}", out.error);
+        assert_eq!(out.value["status"], "failed", "{mode}: {}", out.value);
+        let frame = &out.value["trace_bundle"]["frames"][0];
+        assert_eq!(frame["path"], "pkg/tests/test_calc.py", "{mode}: {}", out.value);
+        assert!(frame["lines"].to_string().contains("correct source"), "{mode}: {frame}");
+    }
+}
+
+#[test]
 fn p3_73_proof_carrying_patch_off_byte_identical_on_binds_and_invalidates_on_change() {
     use harness_types::features::tool_surface_for_features;
     let (_dir, root_buf, mut gw) = new_gateway_harness();

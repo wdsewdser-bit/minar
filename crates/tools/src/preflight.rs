@@ -977,6 +977,74 @@ fn record_tier1_diagnostic(
     diagnostics.push(diag);
 }
 
+// A relaxed parse must not turn a broken strict-JSON file (e.g. package.json)
+// into Skipped + allow_squash. Limit this fallback to known JSONC consumers.
+fn jsonc_config(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    let name = name.to_ascii_lowercase();
+    name.starts_with("tsconfig.")
+        || name.starts_with("jsconfig.")
+        || (path.parent().and_then(Path::file_name).is_some_and(|s| s == ".vscode")
+            && matches!(name.as_str(), "settings.json" | "launch.json" | "tasks.json" | "extensions.json"))
+}
+
+/// Blank comments and trailing commas without joining adjacent tokens,
+/// modifying quoted text, or moving diagnostic byte offsets/line numbers.
+fn strip_jsonc(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    let mut trailing_comma = None;
+    let mut previous = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                    out[i] = b' ';
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                let Some(length) = text[i + 2..].find("*/") else {
+                    // Leave the unclosed comment in place for serde's diagnostic.
+                    break;
+                };
+                let end = i + 2 + length + 2;
+                for byte in &mut out[i..end] {
+                    if !matches!(*byte, b'\n' | b'\r') {
+                        *byte = b' ';
+                    }
+                }
+                i = end;
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'}' | b']' => {
+                if let Some(index) = trailing_comma {
+                    out[index] = b' ';
+                }
+            }
+            _ => {}
+        }
+        trailing_comma = (b == b',' && !matches!(previous, None | Some(b'{' | b'[' | b',')))
+            .then_some(i);
+        previous = Some(b);
+        i += 1;
+    }
+    out
+}
+
 // One worker, one deadline, one check of each file's final on-disk state.
 // Publish completed checks as we go: a later timeout cannot erase earlier
 // findings, and unvisited files remain skipped rather than inheriting a pass.
@@ -1062,17 +1130,28 @@ fn run_tier1_files_until_deadline(
                     TierCheckResult::Failed { diagnostics }
                 };
             }
-            if let Err(err) = serde_json::from_str::<serde_json::Value>(&text) {
-                record_tier1_diagnostic(
-                    &mut diagnostics,
-                    partial_diagnostics,
-                    PreflightDiagnostic {
-                        tier: 1,
-                        path: Some(file.path_display.clone()),
-                        line: Some(err.line()),
-                        message: format!("invalid JSON: {err}"),
-                    },
-                );
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            if let Err(strict_error) = serde_json::from_str::<serde_json::Value>(text) {
+                let error = if jsonc_config(&file.abs_path) {
+                    serde_json::from_slice::<serde_json::Value>(&strip_jsonc(text)).err()
+                } else {
+                    Some(strict_error)
+                };
+                if let Some(err) = error {
+                    record_tier1_diagnostic(
+                        &mut diagnostics,
+                        partial_diagnostics,
+                        PreflightDiagnostic {
+                            tier: 1,
+                            path: Some(file.path_display.clone()),
+                            line: Some(err.line()),
+                            message: format!("invalid JSON: {err}"),
+                        },
+                    );
+                } else {
+                    // A valid relaxed config is not a verified strict-JSON pass.
+                    any_skipped = true;
+                }
             }
             if time_left().is_zero() {
                 return if diagnostics.is_empty() {

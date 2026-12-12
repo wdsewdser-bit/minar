@@ -44,6 +44,30 @@ fn r2_cleanup_only_adjacent_accepted_finalized_copies_and_is_idempotent() {
 }
 
 #[test]
+fn r2_cleanup_survives_leftover_snapshot_files_from_an_interrupted_start() {
+    let dir=tempfile::tempdir().unwrap();
+    let mut c=Connection::open(dir.path().join("database.sqlite")).unwrap();
+    apply_migrations(&mut c).unwrap();
+    c.execute("INSERT INTO workspace VALUES ('w','w','w',0)",[]).unwrap();
+    c.execute("INSERT INTO stream VALUES ('s','session',10)",[]).unwrap();
+    c.execute("INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES ('s','w','test','p','m','{}','{}','{}','idle',0,0)",[]).unwrap();
+    seed(&c,"accepted",1,"user","input.enqueued","say hi");
+    c.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES ('run-start','s',2,'run.started',1,0,'r','{}')",[]).unwrap();
+    seed(&c,"copy",3,"user","message.finalized","say hi");
+    c.execute("UPDATE event SET run_id='r' WHERE event_id='ev-copy'",[]).unwrap();
+    // A crash after the snapshot left a backup; a kill during VACUUM INTO left a staging file.
+    let backup=dir.path().join("before-w16d-r2-message-cleanup.sqlite");
+    std::fs::write(&backup,b"earlier recovery point").unwrap();
+    std::fs::write(backup.with_extension("sqlite.partial"),b"interrupted").unwrap();
+    assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),1);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM meta WHERE key='w16d_r2_duplicate_user_cleanup'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(std::fs::read(&backup).unwrap(),b"earlier recovery point");
+    assert_eq!(std::fs::read(backup.with_extension("sqlite.partial")).unwrap(),b"interrupted");
+    let fresh=Connection::open(dir.path().join("before-w16d-r2-message-cleanup-1.sqlite")).unwrap();
+    assert_eq!(fresh.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+}
+
+#[test]
 fn r2_cleanup_evidence_copy_twice() {
     let Ok(root)=std::env::var("HARNESS_CLEANUP_EVIDENCE_COPY") else {return;};
     assert!(root.replace('\\',"/").starts_with("D:/harness-tmp/w16d-r2-cleanup-"),"only explicit evidence copies may be repaired");

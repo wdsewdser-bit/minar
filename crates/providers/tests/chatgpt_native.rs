@@ -189,6 +189,42 @@ async fn permanent_refresh_errors_are_sanitized_and_not_replayed() {
     assert!(!error.to_string().contains("PRIVATE"));
     assert_eq!(requests.join().unwrap().len(), 1);
 }
+#[tokio::test]
+async fn refresh_connect_failure_is_temporary_and_does_not_lock_the_account() {
+    // A closed loopback port: the refresh token never leaves the machine.
+    let base = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let keyring = Arc::new(Memory::default());
+    keyring
+        .store(&TokenSet {
+            issuer: base.clone(),
+            account_id: "alice".into(),
+            chatgpt_account_user_id: None,
+            email: None,
+            display_name: None,
+            plan_type: None,
+            workspace_id: None,
+            workspace_name: None,
+            access_token: "access-a".into(),
+            refresh_token: "refresh-a".into(),
+            expires_at_secs: 0,
+        })
+        .unwrap();
+    let auth = AuthManager::new(
+        true,
+        base.clone(),
+        "alice".into(),
+        keyring,
+        Arc::new(NativeOAuth::new(&base)),
+    )
+    .unwrap();
+    assert_eq!(auth.access_token(1).await.unwrap_err(), AuthError::Temporary);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // Retried rather than stuck on a terminal RefreshUncertain.
+    assert_eq!(auth.access_token(1).await.unwrap_err(), AuthError::Temporary);
+}
 struct Rewrite {
     base: String,
     inner: ReqwestTransport,

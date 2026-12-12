@@ -1,8 +1,8 @@
 /**
  * 配对相关的纯函数：短码规范化、链接片段解析、倒计时。
  * Pure pairing helpers: short-code normalization, link fragment parsing, countdowns.
- * 与 Rust 侧 auth.rs 的 PAIR_CODE_ALPHABET / format_pair_code 保持一致。
- * Mirrors PAIR_CODE_ALPHABET / format_pair_code in crates/server/src/auth.rs.
+ * 与 Rust 侧 auth.rs 的 PAIR_CODE_ALPHABET / canonical_pair_code / format_pair_code 保持一致。
+ * Mirrors PAIR_CODE_ALPHABET / canonical_pair_code / format_pair_code in crates/server/src/auth.rs.
  */
 
 export const PAIR_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -17,7 +17,10 @@ export function normalizePairCode(input: string): string | null {
   let out = "";
   for (const ch of input) {
     if (ch === "-" || ch === " ") continue;
-    const up = ch.toUpperCase();
+    if (ch.charCodeAt(0) > 0x7f) return null; // Match the ASCII-only server alphabet.
+    const upper = ch.toUpperCase();
+    // Crockford：O 视作 0，I/L 视作 1 / Crockford: O reads as 0, I/L as 1.
+    const up = upper === "O" ? "0" : upper === "I" || upper === "L" ? "1" : upper;
     if (!PAIR_CODE_ALPHABET.includes(up)) return null;
     out += up;
   }

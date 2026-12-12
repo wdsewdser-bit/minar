@@ -395,13 +395,13 @@ pub fn execute_verify_targets(
         .map(|t| normalize_summary_path(t, None))
         .collect();
 
+    let cwd = resolve_workspace_cwd(workspace_root, opts.cwd.as_deref())?;
     let exact_expected = if opts.require_exact {
         if validated_targets.len() > MAX_EXACT_TARGETS {
             return Err(ToolsError::InvalidArgument(format!(
                 "require_exact accepts at most {MAX_EXACT_TARGETS} node IDs"
             )));
         }
-        let cwd = resolve_workspace_cwd(workspace_root, opts.cwd.as_deref())?;
         let mut unique = HashSet::new();
         let mut expected = Vec::new();
         for target in &validated_targets {
@@ -413,7 +413,7 @@ pub fn execute_verify_targets(
             }
             expected.push((target.clone(), key));
         }
-        Some((cwd, expected))
+        Some(expected)
     } else {
         None
     };
@@ -485,9 +485,10 @@ pub fn execute_verify_targets(
     let stdout_only = opts.require_exact.then(|| strip_ansi(&bash_res.stdout));
     let detailed = parse_pytest_with_exact_evidence(
         stdout_only.as_deref().unwrap_or(&clean_text), bash_res.exit_code, true, opts.require_exact,
+        features.trace_bundling.then_some(cwd.as_path()),
     );
-    let exact = exact_expected.as_ref().map(|(cwd, expected)| {
-        check_exact_evidence(workspace_root, cwd, expected, detailed.as_ref(), &bash_res)
+    let exact = exact_expected.as_ref().map(|expected| {
+        check_exact_evidence(workspace_root, &cwd, expected, detailed.as_ref(), &bash_res)
     });
 
     let (
@@ -520,6 +521,18 @@ pub fn execute_verify_targets(
     };
     if failure_snippets.len() > MAX_FAILURE_ITEMS {
         failure_snippets.truncate(MAX_FAILURE_ITEMS);
+    }
+
+    if features.trace_bundling {
+        // Limit path resolution to the bounded set that is actually emitted.
+        // An unresolvable location must not fall back to a root-level namesake.
+        for item in &mut failure_snippets {
+            if item.line.is_some() {
+                item.path = item.path.as_deref()
+                    .and_then(|path| resolve_workspace_path(workspace_root, path).ok())
+                    .map(|file| file.display);
+            }
+        }
     }
 
     let text_lower = clean_text.to_ascii_lowercase();
