@@ -68,3 +68,11 @@ test("loose numbered lists stay one list and interrupted lists keep their start 
  assert.deepEqual(parseBlocks("1. a\n\n   - x\n\n2. b")[0].depths,[0,1,0]);
  assert.deepEqual(parseBlocks("1. a\n\ntext").map((b:{kind:string})=>b.kind),["ol","paragraph"]);
 });
+test("a line opening with inline triple-backtick code is not a fence",async()=>{
+ const {parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");const F="\x60\x60\x60";
+ const src=F+"bash"+F+"\nrest of message";const parsed=parseBlocks(src);
+ assert(!parsed.some((b:{kind:string})=>b.kind==="code"));
+ const html=renderToString(()=>Markdown({text:src}));assert(!html.includes("<pre"));assert.match(html,/rest of message/);
+ assert.equal(parseBlocks("run\n"+F+"npm install"+F+" then\nmore").length,1);
+ const fenced=parseBlocks(F+"js\nx\n"+F);assert.equal(fenced.length,1);assert.equal(fenced[0].kind,"code");assert.equal(fenced[0].lang,"js");
+});

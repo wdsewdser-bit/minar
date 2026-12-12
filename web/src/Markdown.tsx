@@ -18,7 +18,7 @@ function inline(text:string,depth=0):JSX.Element {
  }pieces.push(text.slice(at));return pieces;
 }
 type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;lang?:string;items?:string[];depths?:number[];orders?:boolean[];start?:number;level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
-const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/,QUOTE=/^ {0,3}>\s?/,FENCE=/^\s*(\x60{3,})(.*)$/,LIST=/^(\s*)(?:([-+*])|([0-9]+)[.)])\s+(.+)$/;
+const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/,QUOTE=/^ {0,3}>\s?/,FENCE=/^\s*(\x60{3,})([^\x60]*)$/,LIST=/^(\s*)(?:([-+*])|([0-9]+)[.)])\s+(.+)$/;
 // 行内代码里的竖线和转义竖线不分列 / Pipes inside code spans or escaped pipes do not split cells.
 const cells=(line:string)=>{const parts=line.trim().match(/(?:\\\||\x60[^\x60]*\x60|[^|])+|\|/g)??[];const out:string[]=[""];for(const p of parts){if(p==="|")out.push("");else out[out.length-1]+=p;}const t=line.trim();if(t.startsWith("|"))out.shift();if(t.endsWith("|")&&!t.endsWith("\\|"))out.pop();return out.map(c=>c.trim().replace(/\\\|/g,"|"));};
 const isRule=(line:string)=>line.includes("|")&&cells(line).length>0&&cells(line).every(c=>/^:?-+:?$/.test(c));
@@ -28,6 +28,7 @@ function blocks(source:string):Block[]{
  while(n<lines.length){
   if(!lines[n].trim()){n++;continue;}
   const fence=lines[n].match(FENCE);
+  // 信息串里有反引号的行是行内代码而非围栏 / A line whose info string contains a backtick is inline code, not a fence.
   // 闭围栏只含反引号，且不短于开围栏：四个反引号里可以放三个反引号的示例 / A closing fence is bare and at least as long as its opener.
   if(fence){const size=fence[1].length,lang=fenceLanguage(fence[2]);n++;const code:string[]=[];while(n<lines.length){const close=lines[n].match(/^\s*(\x60{3,})\s*$/);if(close&&close[1].length>=size)break;code.push(lines[n++]);}if(n<lines.length)n++;out.push({kind:"code",text:code.join("\n"),lang});continue;}
   const heading=lines[n].match(HEADING);if(heading){out.push({kind:"heading",level:heading[1].length,text:heading[2]});n++;continue;}
@@ -52,7 +53,7 @@ function blocks(source:string):Block[]{
    }
    const block:Block=depths.some(d=>d>0)?{kind:ordered?"ol":"ul",items,depths,orders}:{kind:ordered?"ol":"ul",items};if(start!==undefined&&start!==1)block.start=start;out.push(block);continue;
   }
-  const paragraph:string[]=[lines[n++]];while(n<lines.length&&lines[n].trim()&&!/^\s*(\x60{3}|[-+*]\s|[0-9]+[.)]\s)/.test(lines[n])&&!HEADING.test(lines[n])&&!RULE.test(lines[n])&&!QUOTE.test(lines[n])&&!isTable(lines,n))paragraph.push(lines[n++]);out.push({kind:"paragraph",text:paragraph.join("\n")});
+  const paragraph:string[]=[lines[n++]];while(n<lines.length&&lines[n].trim()&&!/^\s*(\x60{3,}[^\x60]*$|[-+*]\s|[0-9]+[.)]\s)/.test(lines[n])&&!HEADING.test(lines[n])&&!RULE.test(lines[n])&&!QUOTE.test(lines[n])&&!isTable(lines,n))paragraph.push(lines[n++]);out.push({kind:"paragraph",text:paragraph.join("\n")});
  }return out;
 }
 function Table(props:{block:Block}){
