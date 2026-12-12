@@ -350,6 +350,7 @@ impl Manager {
                 destination,
                 released: false,
                 old_known_serving: true,
+                fence_reply_pending: false,
             };
             let result = hot_switch::switch(&manager.book, id, &mut p).await;
             if let DeployStatus::RecoveryFailed { reason } = &result {
@@ -443,6 +444,8 @@ struct Deployment {
     replacement: Option<Peer>,
     released: bool,
     old_known_serving: bool,
+    /// The fence was sent but its reply, ok or not, has not been read yet.
+    fence_reply_pending: bool,
 }
 impl Deployment {
     fn peer(&mut self, target: Brain) -> &mut Option<Peer> {
@@ -496,7 +499,9 @@ impl Participants for Deployment {
         timeout_at(deadline, old.send(json!({"op":"fence","deploy_id":self.id})))
             .await.map_err(|_| "old fence send deadline")??;
         self.old_known_serving = true;
+        self.fence_reply_pending = true;
         let fenced = timeout_at(deadline, old.ack()).await.map_err(|_| "old fence acknowledgement deadline")?;
+        self.fence_reply_pending = false;
         let manifest = match fenced {
             Ok(v) => v["manifest"]
                 .as_str()
@@ -546,12 +551,17 @@ impl Participants for Deployment {
             self.id, reason, self.old_commit
         );
         let old = self.active.as_mut().unwrap();
-        let ack = old.request(json!({"op":"abort","deploy_id":self.id,"deployer":self.deployer,"line":line})).await?;
-        // A slow fence can finish after the keeper sent abort. Drain the
-        // manifest and wait for the actual abort before allowing reuse.
-        if ack.get("manifest").is_some() {
-            old.ack().await?;
+        old.send(json!({"op":"abort","deploy_id":self.id,"deployer":self.deployer,"line":line})).await?;
+        // A slow fence can finish, or fail, after the keeper sent abort. Drain
+        // its reply and wait for the actual abort before allowing reuse.
+        if std::mem::take(&mut self.fence_reply_pending) {
+            let first = old.read().await?;
+            if first.get("manifest").is_none() && first["ok"] == true {
+                // The fence never answered; this already is the abort reply.
+                return Ok(());
+            }
         }
+        old.ack().await?;
         Ok(())
     }
     async fn attach(&mut self, target: Brain, manifest: &[u8]) -> Phase {

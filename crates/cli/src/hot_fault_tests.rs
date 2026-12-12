@@ -55,8 +55,9 @@ const activeWriter = () => {
       case 'fence':
         log('fence');
         if (scenario === 'fence_timeout') break;
-        if (scenario === 'late_fence') await new Promise(resolve => setTimeout(resolve, 400));
+        if (scenario === 'late_fence' || scenario === 'late_fence_error') await new Promise(resolve => setTimeout(resolve, 400));
         if (scenario === 'fence_refused') await send({ok:false,error:'synthetic native turn still generating'});
+        else if (scenario === 'late_fence_error') await send({ok:false,error:'synthetic pre-drain deadline'});
         else await send({ok:true,manifest:stamp});
         break;
       case 'abort': log('abort'); await yes('serving'); break;
@@ -191,7 +192,7 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         .unwrap();
     let deadlines = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
     match scenario {
-        "late_fence" | "fence_timeout" => deadlines.fence = Duration::from_millis(150),
+        "late_fence" | "late_fence_error" | "fence_timeout" => deadlines.fence = Duration::from_millis(150),
         "late_serving" | "late_resume" | "missing_resume" => {
             deadlines.confirmation = Duration::from_millis(150);
             deadlines.grace = if scenario == "missing_resume" { Duration::from_millis(500) } else { Duration::from_secs(5) };
@@ -246,7 +247,7 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         assert!(status["previous_brain_commit"].is_null(), "{status}");
     } else {
         assert!(kept.unwrap().running, "a settled hot switch keeps keeper processes");
-        if matches!(scenario, "validate_timeout" | "fence_timeout" | "late_fence") {
+        if matches!(scenario, "validate_timeout" | "fence_timeout" | "late_fence" | "late_fence_error") {
             assert_eq!(manager.status()["brain_pid"], original_pid);
         }
     }
@@ -391,7 +392,7 @@ async fn hot_managed_keeper_records_both_model_and_external_switches() {
 
 #[tokio::test]
 async fn hot_managed_missing_or_late_fence_still_waits_for_abort() {
-    for scenario in ["fence_timeout", "late_fence"] {
+    for scenario in ["fence_timeout", "late_fence", "late_fence_error"] {
         let (status, phases, writes) = exercise(scenario, None).await;
         assert_eq!(status, DeployStatus::NotSwitched { reason: "old fence acknowledgement deadline".into() });
         assert_eq!(phases, ["old:boot", "new:prepared", "old:fence", "old:abort"]);
