@@ -155,7 +155,8 @@ pub fn evaluate_handoff(
         HandoffAction::ForceHandoff {
             reason: HandoffReason::ForceThreshold,
         }
-    } else if idle_secs > capabilities.cache_ttl_secs
+    } else if capabilities.cache_ttl_secs > 0
+        && idle_secs > capabilities.cache_ttl_secs
         && meets_ratio_threshold(
             current_usage_tokens,
             effective_limit,

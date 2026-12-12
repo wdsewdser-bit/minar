@@ -2875,6 +2875,75 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
 }
 
 #[tokio::test]
+async fn pre_request_cache_expiry_only_uses_known_positive_ttl() {
+    for (ttl_secs, input_tokens, idle_ms, expect_expiry) in [
+        (0, 64_000, 999, false),
+        (0, 64_000, 1_000, false),
+        (0, 64_000, 301_000, false),
+        (300, 63_999, 301_000, false),
+        (300, 64_000, 300_000, false),
+        (300, 64_000, 301_000, true),
+    ] {
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let sid = SessionId::new("cache-ttl-boundary");
+        // Native response adapter without in-window stripping, like OAuth.
+        let mut caps = RequestCapabilities::native_api(ttl_secs);
+        caps.can_strip_thinking_in_window = false;
+        caps.rewind_available = false;
+        let backend = Arc::new(RecordingBackend::new(caps, vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta { text: "Cached reply".into() },
+                ModelEvent::Usage { usage: TokenUsage { input_tokens, ..Default::default() } },
+                ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+            ],
+        }]));
+        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_context_config(test_context_config(500_000, ContextLimits::default()).with_auto_handoff_on_force(true))
+            .with_clock(clock.clone());
+        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+
+        let first = handle.submit_turn(TurnRequest::new("Before idle")).await.unwrap();
+        let snap = handle.context_snapshot().await.unwrap();
+        assert_eq!(snap.effective_window_tokens, input_tokens);
+        assert_eq!(first.handoff_decision.unwrap().effective_limit, 256_000);
+
+        clock.advance_ms(idle_ms);
+        let next = handle.submit_turn(TurnRequest::new("After idle")).await.unwrap();
+        let expected = if expect_expiry {
+            HandoffAction::ForceHandoff { reason: HandoffReason::CacheExpired }
+        } else {
+            HandoffAction::None
+        };
+        let case = (ttl_secs, input_tokens, idle_ms);
+        assert_eq!(next.handoff_decision.map(|d| d.action), Some(expected), "case {case:?}");
+        assert_eq!(next.epoch_no, first.epoch_no + u64::from(expect_expiry), "case {case:?}");
+        let reqs = backend.requests();
+        assert_eq!(reqs.len(), 2);
+        if !expect_expiry {
+            assert!(reqs[1].messages.iter().any(|m| m.blocks.iter().any(
+                |b| matches!(b, Block::Text { text } if text == "Cached reply")
+            )), "ordinary continuation must retain the prior assistant message, case {case:?}");
+        }
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn unknown_cache_ttl_does_not_disable_token_or_byte_handoff() {
+    let mut engine = TowerEngine::new(test_context_config(500_000, ContextLimits::default()));
+    let features = HarnessFeatures::default();
+    let caps = RequestCapabilities::native_api(0);
+    let forced = HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold };
+    assert_eq!(engine.evaluate_handoff(230_400, &features, &caps, Some(1)).action, forced);
+
+    let byte_cap = 20 * 1024 * 1024;
+    engine.update_model_context(Some(500_000), byte_cap - 1);
+    assert_eq!(engine.evaluate_handoff(0, &features, &caps, Some(1)).action, HandoffAction::None);
+    engine.update_model_context(Some(500_000), byte_cap);
+    assert_eq!(engine.evaluate_handoff(0, &features, &caps, Some(1)).action, forced);
+}
+
+#[tokio::test]
 async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state() {
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
