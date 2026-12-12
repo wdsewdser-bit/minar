@@ -74,6 +74,8 @@ test("a line opening with inline triple-backtick code is not a fence",async()=>{
  assert(!parsed.some((b:{kind:string})=>b.kind==="code"));
  const html=renderToString(()=>Markdown({text:src}));assert(!html.includes("<pre"));assert.match(html,/rest of message/);
  assert.equal(parseBlocks("run\n"+F+"npm install"+F+" then\nmore").length,1);
+ const span=renderToString(()=>Markdown({text:F+"npm install"+F+" then run it, or \x60ls\x60"}));
+ assert.match(span,/<code[^>]*>(<!--[^>]*-->)*npm install(<!--[^>]*-->)*<\/code>/);assert(!span.includes("\x60"));assert.match(span,/<code[^>]*>(<!--[^>]*-->)*ls(<!--[^>]*-->)*<\/code>/);
  const fenced=parseBlocks(F+"js\nx\n"+F);assert.equal(fenced.length,1);assert.equal(fenced[0].kind,"code");assert.equal(fenced[0].lang,"js");
 });
 test("link URLs keep balanced parentheses",()=>{

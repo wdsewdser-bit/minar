@@ -9,10 +9,11 @@ function safeLink(href:string):string|undefined {
 function inline(text:string,depth=0):JSX.Element {
  if(depth>8)return text;
  // 链接地址允许一层成对括号（如维基百科词条）/ Link URLs may hold one level of balanced parentheses (e.g. Wikipedia titles).
- const pieces:JSX.Element[]=[];const pattern=/(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:[^\s()]|\([^\s()]*\))+\))/g;let at=0;
+ // 行内代码两端反引号个数相同，"```npm i```" 也是行内代码 / A code span closes with a backtick run as long as its opener, so "```npm i```" is inline code too.
+ const pieces:JSX.Element[]=[];const pattern=/((\x60+)[^\x60\n]+\2(?!\x60)|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:[^\s()]|\([^\s()]*\))+\))/g;let at=0;
  for(const match of text.matchAll(pattern)){
   const n=match.index??0;pieces.push(text.slice(at,n));const token=match[0];
-  if(token.startsWith("\x60"))pieces.push(<code>{token.slice(1,-1)}</code>);
+  if(match[2])pieces.push(<code>{token.slice(match[2].length,-match[2].length)}</code>);
   else if(token.startsWith("**"))pieces.push(<strong>{inline(token.slice(2,-2),depth+1)}</strong>);
   else {const split=token.indexOf("](");const label=token.slice(1,split),url=safeLink(token.slice(split+2,-1));pieces.push(url?<a href={url} target="_blank" rel="noopener noreferrer">{inline(label,depth+1)}</a>:token);}
   at=n+token.length;
