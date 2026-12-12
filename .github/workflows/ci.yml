@@ -28,10 +28,12 @@ jobs:
           shopt -s nullglob
           tests=()
           for file in test/*.test.ts; do
-            [[ "$file" == test/e2e.serve.test.ts ]] || tests+=("$file")
+            [[ "$file" == test/e2e.serve.test.ts || "$file" == test/thinking-scroll.test.ts ]] || tests+=("$file")
           done
           (( ${#tests[@]} > 0 ))
           node --test "${tests[@]}"
+          # Keep the real browser away from concurrent Vite cache rebuilds.
+          node --test test/thinking-scroll.test.ts
 
   rust:
     runs-on: windows-latest
