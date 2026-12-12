@@ -4,3 +4,27 @@
 .receipt-content dd { margin: 0; overflow-wrap: anywhere; }
 .receipt-content small { display: inline-block; }
 .receipt-attempt dl { padding: var(--s2); }
+.run-diag-head, .diag-timeline { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); }
+.run-diag-head h4 { margin-right: auto; }
+.run-diagnostics { min-width: 0; }
+.run-diagnostics table { width: 100%; border-collapse: collapse; font-size: .9em; }
+.run-diagnostics td, .run-diagnostics th { padding: var(--s1); text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.run-diagnostics th:first-child { text-align: left; }
+.run-diagnostics tr:nth-child(even), .diag-focus { background: color-mix(in srgb, currentColor 5%, transparent); }
+.diag-timeline { padding: .4rem; max-height: 12rem; overflow: auto; gap: 3px; }
+.diag-cell, .diag-key { background: var(--diag-color, #888); padding: 0; border: none; border-radius: 3px; }
+.diag-timeline button.diag-cell { background: var(--diag-color, #888); min-width: 0; min-height: 0; width: 1.05rem; height: 1.25rem; cursor: pointer; }
+.diag-key { display: inline-block; width: .65rem; height: .65rem; margin-right: .35em; }
+.diag-cell.streak { box-shadow: inset 0 -3px #ffaf48; }
+.diag-cell[aria-pressed=true], .diag-cell:focus-visible { outline: 2px solid currentColor; outline-offset: 1px; }
+.cell-read { --diag-color: #36a09c; }
+.cell-edit { --diag-color: #8f74cc; }
+.cell-execute { --diag-color: #4486cc; }
+.cell-verify { --diag-color: #4a9a52; }
+.cell-ledger { --diag-color: #d8a443; }
+.cell-handoff { --diag-color: #be6689; }
+.cell-other { --diag-color: #88909f; }
+.cell-mixed { --diag-color: #5c7583; }
+.cell-no_tool { --diag-color: #b2b3ad; }
+.diag-mark { font-size: .75em; border-left: 2px solid currentColor; padding-left: .2rem; }
+.diag-focus { margin: .4rem 0; padding: .45rem; font-size: .9em; }

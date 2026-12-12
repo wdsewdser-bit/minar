@@ -2,6 +2,7 @@
 # usage: launch_tl_mainminar.sh RUNTAG [v2|v3|v4|v5|v6|v6s] [native|strict] [256k|128k] [MODEL] [EFFORT]
 # TLG selects groups; fh-fixed is a separate v4/v5/v6 group. TLG_DRY_RUN=1 only prints the plan.
 set -euo pipefail
+umask 077
 export PATH=/usr/local/bin:/usr/bin:/bin:/root/.local/bin:/root/.cargo/bin
 unset LD_LIBRARY_PATH
 S=/mnt/d/minar/scratch/bench
@@ -55,6 +56,7 @@ if [[ ${MINAR_AUTH:-oauth} == apikey && $seen != ' minar ' ]]; then
 fi
 printf 'task=%s window=%s model=%s effort=%s groups=%s
 ' "$T" "$CW" "$MODEL" "$EFFORT" "${groups[*]}"
+echo 'schedule=serial (one shared benchmark lock, no overlapping groups)'
 if [[ ${TLG_DRY_RUN:-0} == 1 ]]; then
   if [[ $seen == *" minar "* ]]; then bash "$MAIN_RUNNER" --dry-run; fi
   exit 0
@@ -62,6 +64,19 @@ fi
 [[ -f "$T/task.toml" ]] || { echo "task not synced: $T" >&2; exit 2; }
 export TLG_MODEL=$MODEL TLG_EFFORT=$EFFORT CC_WINDOW=$CW
 mkdir -p /root/bench-state/tl
+# Detach the queue, not each job. Keep one process holding the lock from
+# route validation through final grading, including separately-launched groups.
+if [[ ${TLG_SERIAL_WORKER:-0} != 1 ]]; then
+  worker=$(realpath -- "${BASH_SOURCE[0]}")
+  TLG_SERIAL_WORKER=1 setsid -f nohup bash "$worker" "$@" >> "/root/bench-state/tl/queue-$RUN.log" 2>&1 < /dev/null
+  exit 0
+fi
+exec 9>/root/bench-state/tl/serial.lock
+flock 9
+CAPTURE=$(dirname -- "$MAIN_RUNNER")/eval-launch.mjs
+STAGE=/root/minar-pack-batch-main/stage/opt/minar
+# Node 24 is the host-side offline collector; never execute staged Linux binaries on the host.
+node -e 'process.exit(Number(process.versions.node.split(".")[0])>=24?0:1)' || { echo 'Node 24 required for benchmark capture' >&2; exit 2; }
 cd "$S"
 fh_port=${FHGW_PORT:-18900}; pi_port=${PIGW_PORT:-18902}; fixed_port=${TLG_FH_FIXED_PORT:-18907}
 fh_log=${TLG_FH_LOG:-}; pi_log=${TLG_PI_LOG:-}; fixed_log=${TLG_FH_FIXED_LOG:-}
@@ -107,5 +122,13 @@ for g in "${groups[@]}"; do
       [[ -z $pi_log ]] || opts+=(--ak "gateway_log=$pi_log")
       export PIGW_PORT=$pi_port ;;
   esac
-  JOBS_DIR=/root/tl-jobs/$g/$RUN setsid -f nohup bash "$script" "$T" deny "${opts[@]}" > "/root/bench-state/tl/$g-$RUN.log" 2>&1 < /dev/null
- done
+  jobs=/root/tl-jobs/$g/$RUN
+  record=/root/bench-state/tl/$g-$RUN.manifest
+  [[ ! -e $jobs && ! -e $record ]] || { echo 'Use a fresh run tag' >&2; exit 2; }
+  node "$CAPTURE" start --out "$record" --group "$g" --model "$MODEL" --effort "$EFFORT" \
+    --window "$CW" --task "$T" --binary "$STAGE/bin/harness"
+  rc=0
+  JOBS_DIR="$jobs" bash "$script" "$T" deny "${opts[@]}" > "/root/bench-state/tl/$g-$RUN.log" 2>&1 < /dev/null 9>&- || rc=$?
+  node "$CAPTURE" finish --out "$record" --jobs "$jobs" --status "$rc"
+  if (( rc != 0 )); then echo "$g failed; remaining groups not started" >&2; exit "$rc"; fi
+done

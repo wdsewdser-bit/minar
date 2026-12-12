@@ -1,43 +1,45 @@
 #!/bin/bash
-# usage: run_minar_main.sh <task_dir> <allow|deny> [extra harbor args...]   (single task path; add -n for concurrency)
-unset LD_LIBRARY_PATH; export PATH=/usr/local/bin:/usr/bin:/bin:/root/.local/bin:/root/.cargo/bin
+# Usage: run_minar_main.sh <task_dir> <allow|deny> [extra harbor args...]
+set +x
+set -euo pipefail
+umask 077
+unset LD_LIBRARY_PATH
+export PATH=/usr/local/bin:/usr/bin:/bin:/root/.local/bin:/root/.cargo/bin
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 STAGE=/root/minar-pack-batch-main/stage/opt/minar
 AUTH=${MINAR_AUTH:-oauth}
-KEY_FILE=/root/.secrets/minar_test_api_key
-KEY_TARGET=/run/secrets/minar_test_api_key
 case "$AUTH" in
-  oauth|apikey) ;;
+  oauth)
+    FILE=${MINAR_AUTH_FILE:-/root/.secrets/minar_oauth}
+    TARGET=/run/secrets/minar_oauth
+    AGENT=MinarOAuthFileAgent ;;
+  apikey)
+    FILE=${MINAR_AUTH_FILE:-/root/.secrets/minar_test_api_key}
+    TARGET=/run/secrets/minar_test_api_key
+    AGENT=MinarApiKeyAgent ;;
   *) echo 'MINAR_AUTH must be oauth or apikey' >&2; exit 2 ;;
 esac
-if [[ $AUTH == apikey ]]; then
-  [[ ! -L "$KEY_FILE" && -f "$KEY_FILE" && -s "$KEY_FILE" && -r "$KEY_FILE" && $(stat -c '%a:%u' "$KEY_FILE") == 600:0 ]] || {
-    echo 'API mode requires the nonempty root-owned key file with mode 600' >&2; exit 2;
-  }
-fi
 if [[ ${1:-} == --dry-run ]]; then
-  printf 'runner=%s stage=%s auth=%s\n' "$0" "$STAGE" "$AUTH"
-  if [[ $AUTH == apikey ]]; then
-    printf 'mount=%s(read-only) key=[REDACTED] oauth=off cache_ttl=300 subscription_quota=off\n' "$KEY_TARGET"
-  fi
+  printf 'auth=%s mount=%s(read-only) credential=[REDACTED]\n' "$AUTH" "$TARGET"
   exit 0
 fi
-[[ -x "$STAGE/bin/harness" && -x "$STAGE/node/bin/node" ]] || { echo "main stage not ready: $STAGE" >&2; exit 2; }
-export PYTHONPATH=/mnt/d/minar/scratch/bench${PYTHONPATH:+:$PYTHONPATH}
+[[ $# -ge 2 && ( $2 == allow || $2 == deny ) ]] || exit 2
 TASK=$1; SUB=$2; shift 2
-if [[ $AUTH == apikey ]]; then
-  for arg in "$@"; do
-    case "$arg" in
-      --ae|--ae=*|--agent-env*|--env*|--mounts*) echo 'Do not override API-mode environment or mounts' >&2; exit 2 ;;
-    esac
-  done
-  unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY
-  export PYTHONPATH="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd):$PYTHONPATH"
-  exec harbor run -p "$TASK" -o "${JOBS_DIR:-/root/minar-jobs}" \
-    --agent-import-path minar_apikey_agent:MinarApiKeyAgent --ak subagents="$SUB" \
-    --mounts-json "[{\"type\":\"bind\",\"source\":\"$STAGE\",\"target\":\"/opt/minar\",\"read_only\":true},{\"type\":\"bind\",\"source\":\"$KEY_FILE\",\"target\":\"$KEY_TARGET\",\"read_only\":true}]" "$@"
-fi
-TOKEN=$(cat /mnt/d/minar/scratch/bench/.oauth-token | tr -d '\r\n')
-exec harbor run -p "$TASK" -o ${JOBS_DIR:-/root/minar-jobs} \
-  --agent-import-path minarbench.minar_agent:MinarAgent --ak subagents=$SUB \
-  --ae CLAUDE_CODE_OAUTH_TOKEN="$TOKEN" \
-  --mounts-json "[{\"type\":\"bind\",\"source\":\"$STAGE\",\"target\":\"/opt/minar\",\"read_only\":true}]" "$@"
+for arg in "$@"; do
+  case "$arg" in
+    --ae|--ae=*|--agent-env*|--env*|--mounts*|--agent-import-path*|*TOKEN=*|*KEY=*)
+      echo 'Do not override benchmark credentials, agent or mounts' >&2; exit 2 ;;
+  esac
+done
+[[ -x "$STAGE/bin/harness" && -x "$STAGE/node/bin/node" ]] || { echo 'Minar stage not ready' >&2; exit 2; }
+# One protected file convention for OAuth and API. Do not pass its contents to
+# Harbor: options and environment metadata can be stored in job artifacts.
+[[ $FILE == /* && ! -L "$FILE" && -f "$FILE" && -s "$FILE" && -r "$FILE" && $(stat -c '%a:%u' "$FILE") == 600:0 ]] || {
+  echo 'A nonempty, root-owned credential file with mode 600 is required' >&2; exit 2;
+}
+unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY
+export PYTHONPATH="$HERE:/mnt/d/minar/scratch/bench${PYTHONPATH:+:$PYTHONPATH}"
+MOUNTS=$(python3 -I -c 'import json,sys; print(json.dumps([dict(type="bind",source=sys.argv[i],target=sys.argv[i+1],read_only=True) for i in (1,3)]))' "$STAGE" /opt/minar "$FILE" "$TARGET")
+exec harbor run -p "$TASK" -o "${JOBS_DIR:-/root/minar-jobs}" \
+  --agent-import-path "minar_apikey_agent:$AGENT" --ak "subagents=$SUB" \
+  --mounts-json "$MOUNTS" "$@"

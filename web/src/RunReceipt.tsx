@@ -6,6 +6,7 @@ import {
   RECEIPT_TOKEN_FIELDS, readRunReceipt, receiptBillingProfile, receiptTokens, runElapsedMs,
   type ReceiptAttempt, type RunReceipt,
 } from "./runReceiptCore.ts";
+import { RunDiagnostics } from "./RunDiagnostics.tsx";
 import "./run-receipt.css";
 
 const STATUS = { complete: "完整记录", partial: "部分记录", unknown: "未知" } as const;
@@ -80,6 +81,7 @@ export function RunReceiptDialog(props: {
             <Show when={elapsed() != null}> · 回合共 {(elapsed()! / 1000).toLocaleString("zh-CN", { maximumFractionDigits: 2 })} 秒</Show>
           </p>
           <p>共 {snapshot().coverage.total} 条计量记录 · 完整记录 {snapshot().coverage.complete} · 部分记录 {snapshot().coverage.partial} · 未知 {snapshot().coverage.unknown}</p>
+          <RunDiagnostics receipt={snapshot()} client={props.client} />
           <h4>已记录的 token</h4>
           <dl class="receipt-totals">
             <For each={RECEIPT_TOKEN_FIELDS}>{([key, label]) => {

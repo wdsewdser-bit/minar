@@ -777,6 +777,11 @@ impl WindowTurn {
         }
         if std::mem::replace(&mut state.high_context_hint_sent, true) {
             block["text"] = json!(stripped + suffix);
+        } else {
+            // Count only the copy actually retained in the model view. The raw
+            // action log also contains suppressed copies; never count those.
+            drop(state);
+            let _ = self.event("diagnostic.hint", json!({"rule":"high_context_stall"}));
         }
     }
 

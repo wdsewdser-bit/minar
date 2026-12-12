@@ -5892,6 +5892,10 @@ async fn collect_step(
                     meter.resume_after_fence(store.clone());
                     continue;
                 }
+                if item.kind == "response_observation" {
+                    meter.observe_response(&item.payload, tool_calls.iter().map(|call|(call.call_id.as_str(),call.name.as_str())));
+                    continue; // Measurement metadata never enters the model history.
+                }
                 if item.kind == "request_backend" {
                     meter.observe_effective_route(&item.payload);
                 }

@@ -806,6 +806,8 @@ enum ActiveAnthropicBlock {
 
 /// Anthropic SSE 流解码器 / Stateful decoder for Anthropic `/v1/messages` SSE streams.
 pub struct AnthropicStreamDecoder {
+    observed_id: Option<String>,
+    counters_seen: [bool;4],
     quota_bucket_id: QuotaBucketId,
     blocks: BTreeMap<usize, ActiveAnthropicBlock>,
     input_tokens: u64,
@@ -825,6 +827,8 @@ impl AnthropicStreamDecoder {
     pub fn new(quota_bucket_id: QuotaBucketId) -> Self {
         Self {
             quota_bucket_id,
+            observed_id: None,
+            counters_seen: [false;4],
             blocks: BTreeMap::new(),
             input_tokens: 0,
             output_tokens: 0,
@@ -842,6 +846,9 @@ impl AnthropicStreamDecoder {
 
     fn update_usage(&mut self, usage: &Value) {
         self.saw_usage = true;
+        for (i, key) in ["input_tokens","output_tokens","cache_read_input_tokens","cache_creation_input_tokens"].iter().enumerate() {
+            self.counters_seen[i] |= usage[*key].is_u64();
+        }
         if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
             self.input_tokens = v;
         }
@@ -920,6 +927,7 @@ impl SseEventDecoder for AnthropicStreamDecoder {
 
         match event_type {
             "message_start" => {
+                self.observed_id = val["message"]["id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
                 if let Some(usage) = val.pointer("/message/usage") {
                     self.update_usage(usage);
                     if usage["input_tokens"].is_u64() {
@@ -1085,6 +1093,12 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             }
             "message_stop" => {
                 self.saw_message_stop = true;
+                if let Some(id) = self.observed_id.as_deref() {
+                    let [input,output,read,write] = self.counters_seen;
+                    out.push(crate::response_observation::direct(
+                        "anthropic", id, self.saw_usage.then(||self.build_token_usage()).as_ref(), input, output, read, write,
+                    ));
+                }
                 if self.saw_usage {
                     out.push(ModelEvent::Usage {
                         usage: self.build_token_usage(),
