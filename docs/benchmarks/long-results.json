@@ -5,7 +5,15 @@
     "variant": "cc-r1",
     "score": 0.992,
     "estimated_cost_usd": 23.2302988,
-    "result": "scored"
+    "result": "scored",
+    "model_responses": 386,
+    "response_count_basis": "unique_upstream_request",
+    "output_tokens_k": 281.049,
+    "cache_read_tokens_k": 45315.004,
+    "cache_write_tokens_k": 1708.646,
+    "evidence_read_responses": 97,
+    "verified_evidence_packets": 384,
+    "estimated_cost_basis": "reported_usage"
   },
   {
     "suite": "tinyledger",
@@ -13,7 +21,15 @@
     "variant": "cc-r2",
     "score": 0.9918,
     "estimated_cost_usd": 18.4221638,
-    "result": "scored"
+    "result": "scored",
+    "model_responses": 297,
+    "response_count_basis": "unique_upstream_request",
+    "output_tokens_k": 221.8,
+    "cache_read_tokens_k": null,
+    "cache_write_tokens_k": null,
+    "evidence_read_responses": 56,
+    "verified_evidence_packets": 384,
+    "estimated_cost_basis": "visible_responses"
   },
   {
     "suite": "tinyledger",
@@ -21,7 +37,15 @@
     "variant": "minar-baseline-r1",
     "score": 0.9918,
     "estimated_cost_usd": 24.7720048,
-    "result": "scored"
+    "result": "scored",
+    "model_responses": 550,
+    "response_count_basis": "minar_sdk_response",
+    "output_tokens_k": 278.618,
+    "cache_read_tokens_k": 49434.974,
+    "cache_write_tokens_k": 1861.65,
+    "evidence_read_responses": 315,
+    "verified_evidence_packets": 384,
+    "estimated_cost_basis": "reported_usage"
   },
   {
     "suite": "tinyledger",
@@ -29,7 +53,15 @@
     "variant": "minar-batch-r2",
     "score": 1,
     "estimated_cost_usd": 22.5957798,
-    "result": "scored"
+    "result": "scored",
+    "model_responses": 384,
+    "response_count_basis": "minar_sdk_response",
+    "output_tokens_k": 292.19,
+    "cache_read_tokens_k": 36130.314,
+    "cache_write_tokens_k": 1904.569,
+    "evidence_read_responses": 128,
+    "verified_evidence_packets": 384,
+    "estimated_cost_basis": "reported_usage"
   },
   {
     "suite": "tinyledger",
@@ -37,7 +69,15 @@
     "variant": "minar-main-r1",
     "score": 1,
     "estimated_cost_usd": 22.1387378,
-    "result": "scored"
+    "result": "scored",
+    "model_responses": 378,
+    "response_count_basis": "minar_sdk_response",
+    "output_tokens_k": null,
+    "cache_read_tokens_k": null,
+    "cache_write_tokens_k": null,
+    "evidence_read_responses": 160,
+    "verified_evidence_packets": 384,
+    "estimated_cost_basis": "reported_usage"
   },
   {
     "suite": "tinyledger",
@@ -45,7 +85,15 @@
     "variant": "minar-workstyle-r1",
     "score": 1,
     "estimated_cost_usd": 19.561069,
-    "result": "scored"
+    "result": "scored",
+    "model_responses": 267,
+    "response_count_basis": "minar_sdk_response",
+    "output_tokens_k": 260.2,
+    "cache_read_tokens_k": 27430,
+    "cache_write_tokens_k": 1770,
+    "evidence_read_responses": 97,
+    "verified_evidence_packets": 384,
+    "estimated_cost_basis": "visible_responses"
   },
   {
     "suite": "tinyledger",
@@ -53,6 +101,14 @@
     "variant": "pi-r1",
     "score": 1,
     "estimated_cost_usd": 38.1529466,
-    "result": "scored"
+    "result": "scored",
+    "model_responses": 644,
+    "response_count_basis": "unique_sdk_assistant_id",
+    "output_tokens_k": 336.189,
+    "cache_read_tokens_k": 83633.743,
+    "cache_write_tokens_k": 2939.41,
+    "evidence_read_responses": 350,
+    "verified_evidence_packets": 384,
+    "estimated_cost_basis": "gateway_usage"
   }
 ]

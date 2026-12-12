@@ -29,7 +29,15 @@ const shortVariants = [
 const longVariants = [
   "minar-baseline-r1", "minar-batch-r2", "minar-main-r1", "minar-workstyle-r1", "cc-r1", "cc-r2", "pi-r1",
 ];
-const fields = ["suite", "task", "variant", "score", "estimated_cost_usd", "result"];
+const fields = ["suite", "task", "variant", "score", "estimated_cost_usd", "result", "model_responses", "response_count_basis"];
+const tokenFields = ["output_tokens_k", "cache_read_tokens_k", "cache_write_tokens_k"];
+const longFields = [...fields, ...tokenFields, "evidence_read_responses", "verified_evidence_packets", "estimated_cost_basis"];
+const shortBasis = ["cc_assistant_response", "minar_sdk_response", "cc_assistant_response",
+  "minar_sdk_response", "provider_completed_usage", "pi_client_assistant_turn", "minar_sdk_response", null, null];
+const longBasis = ["minar_sdk_response", "minar_sdk_response", "minar_sdk_response", "minar_sdk_response",
+  "unique_upstream_request", "unique_upstream_request", "unique_sdk_assistant_id"];
+const countOk = n => Number.isSafeInteger(n) && n > 0;
+const edge = row => [row.model_responses, row.response_count_basis];
 const allowed = (suite, task, variant) => JSON.stringify([suite, task, variant]);
 
 function validate(raw, long) {
@@ -44,11 +52,23 @@ function validate(raw, long) {
       remaining.add(allowed(suite, task, variant));
     }
   }
+  const expectedFields = long ? longFields : fields;
   for (const row of rows) {
-    assert.ok(row && typeof row === "object" && Object.keys(row).length === fields.length &&
-      fields.every(field => Object.hasOwn(row, field)), "unexpected public fields");
+    assert.ok(row && typeof row === "object" && Object.keys(row).length === expectedFields.length &&
+      expectedFields.every(field => Object.hasOwn(row, field)), "unexpected public fields");
     const {suite, task, variant, score, estimated_cost_usd: cost, result} = row;
     assert.ok(remaining.delete(allowed(suite, task, variant)), "unknown or duplicate trial");
+    const [n, basis] = edge(row);
+    const expectedBasis = long ? longBasis[longVariants.indexOf(variant)] : shortBasis[shortVariants.indexOf(variant)];
+    assert.ok(basis === expectedBasis && (basis === null ? n === null : countOk(n)), "invalid response count or basis");
+    if (long) {
+      assert.ok(tokenFields.every(field => row[field] === null || (Number.isFinite(row[field]) && row[field] >= 0)), "invalid token total");
+      assert.ok(countOk(row.evidence_read_responses) && row.evidence_read_responses <= n &&
+        row.verified_evidence_packets === 384, "invalid evidence coverage");
+      const costBasis = variant === "pi-r1" ? "gateway_usage" :
+        ["cc-r2", "minar-workstyle-r1"].includes(variant) ? "visible_responses" : "reported_usage";
+      assert.ok(row.estimated_cost_basis === costBasis, "unexpected cost coverage");
+    }
     if (!long && variant === "minar-edit-local" && ["pydata__xarray-7393", "pylint-dev__pylint-8898"].includes(task)) {
       assert.ok(result === "incomplete" && score === null && cost === null, "missing trial must remain unscored");
       continue;
@@ -74,7 +94,7 @@ test("reject extra fields, paths, hidden duplicate keys, invalid scores and acci
   const rows = validate(raw, false);
   const row = rows[0];
   for (const patch of [
-    { notes: "" }, { variant: "../private" }, { task: "X:\\private" }, { result: ["passed"] },
+    { notes: "" }, { model_responses: "raw" }, { model_responses: 0 }, { response_count_basis: "../private" }, { variant: "../private" }, { task: "X:\\private" }, { result: ["passed"] },
     { score: 0.5 }, { estimated_cost_usd: "/private" }, rows[1],
   ]) {
     assert.throws(() => validate(JSON.stringify([{...row, ...patch}, ...rows.slice(1)], null, 2) + "\n", false));
@@ -92,11 +112,25 @@ test("the published tables reconcile against scored trials without imputing miss
     const group = short.filter(r => r.variant === id);
     const scored = group.filter(r => r.result !== "incomplete");
     return table(id, [rate(scored.filter(r => r.suite === terminal)), rate(scored.filter(r => r.suite === swe)),
-      rate(scored), group.length - scored.length, scored.reduce((n, row) => n + row.estimated_cost_usd, 0).toFixed(4)]);
+      rate(scored), group.length - scored.length, scored.reduce((n, row) => n + row.estimated_cost_usd, 0).toFixed(4),
+      group.every(row => row.model_responses !== null) ? group.reduce((n, row) => n + row.model_responses, 0) : "—"]);
   });
   for (const id of longVariants) {
     const row = long.find(r => r.variant === id);
-    expected.push(table(id, [row.score, row.estimated_cost_usd.toFixed(4)]));
+    const fmtTokens = v => v === null ? "—" : v.toFixed(1);
+    expected.push(table(id, [row.score, row.estimated_cost_usd.toFixed(4), row.model_responses,
+      ...tokenFields.map(field => fmtTokens(row[field])), row.evidence_read_responses]));
   }
   assert.ok(index.length === expected.length && expected.every(row => index.includes(row)), "summary tables out of date");
+});
+
+test("published call totals match the independently reconciled cohorts", () => {
+  const short = validate(read("short-results.json"), false);
+  const long = validate(read("long-results.json"), true);
+  const observedTotals = shortVariants.map(variant => {
+    const rows = short.filter(r => r.variant === variant);
+    return rows.every(r => r.model_responses !== null) ? rows.reduce((n, r) => n + r.model_responses, 0) : null;
+  });
+  assert.deepEqual(observedTotals, [320, 250, 311, 282, 242, 332, 271, null, null]);
+  assert.deepEqual(longVariants.map(v => long.find(r => r.variant === v).model_responses), [550, 384, 378, 267, 386, 297, 644]);
 });
