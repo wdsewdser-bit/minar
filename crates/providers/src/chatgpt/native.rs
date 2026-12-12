@@ -40,8 +40,9 @@ impl NativeOAuth {
             .form(&form)
             .send()
             .await
-            .map_err(|_| {
-                if previous.is_some() {
+            .map_err(|e| {
+                // Connect/builder failures never sent the refresh token, so rotation cannot have occurred.
+                if previous.is_some() && !e.is_connect() && !e.is_builder() {
                     AuthError::RefreshUncertain
                 } else {
                     AuthError::Temporary
