@@ -21,7 +21,8 @@ test("short codes normalize like the Rust side and render as XXXX-XXXX", () => {
   assert.equal(normalizePairCode(" ABCD EFGH "), "ABCDEFGH");
   assert.equal(formatPairCode("abcdefgh"), "ABCD-EFGH");
   assert.equal(normalizePairCode("ABCD-EFG"), null);
-  assert.equal(normalizePairCode("ABCD-EFGI"), null); // I 不在字母表里 / I is not in the alphabet
+  assert.equal(normalizePairCode("ABCD-EFGU"), null); // U 不在字母表里 / U is not in the alphabet
+  assert.equal(normalizePairCode("ioao-blco"), "10A0B1C0"); // O→0, I/L→1 like the Rust side
   assert.equal(normalizePairCode(""), null);
   assert.equal(formatPairCode("master-key-raw"), "master-key-raw");
 });

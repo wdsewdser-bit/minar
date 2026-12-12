@@ -595,7 +595,7 @@ async fn lan_pair_code_is_short_one_shot_expiring_and_cookie_is_http_only() {
         Some(-32001)
     );
     // 畸形码是 INVALID_PARAMS，不进入查表
-    for bad in ["", "abc", "123456789", "IIIIIIII", "abcdefgh-1234"] {
+    for bad in ["", "abc", "123456789", "UUUUUUUU", "abcdefgh-1234"] {
         assert_eq!(
             f.server
                 .auth

@@ -70,7 +70,7 @@ fn valid_secret(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-/// 短配对码字母表：去掉 0/1/I/L/O/U 等易混字符，32 个符号 / Easily confused glyphs removed.
+/// 短配对码字母表：Crockford base32，去掉易混的 I/L/O/U，32 个符号 / Crockford base32 without the confusable I/L/O/U.
 pub const PAIR_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// 手输短码：8 位、40 bit 熵、一次性、短期 / Typed short code: 8 chars, 40 bits, one-shot, short-lived.
 pub fn random_pair_code() -> Result<String> {
@@ -81,7 +81,7 @@ pub fn random_pair_code() -> Result<String> {
         .map(|b| PAIR_CODE_ALPHABET[(b & 31) as usize] as char)
         .collect())
 }
-/// 规范化手输短码：忽略分隔符与大小写 / Normalize a typed short code, ignoring dashes and case.
+/// 规范化手输短码：忽略分隔符与大小写，O 视作 0、I/L 视作 1 / Normalize a typed short code, ignoring dashes and case; O reads as 0, I/L as 1.
 pub fn canonical_pair_code(input: &str) -> Option<String> {
     let mut out = String::with_capacity(8);
     for ch in input.chars() {
@@ -91,7 +91,11 @@ pub fn canonical_pair_code(input: &str) -> Option<String> {
         if !ch.is_ascii() {
             return None;
         }
-        let up = ch.to_ascii_uppercase();
+        let up = match ch.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            up => up,
+        };
         if !PAIR_CODE_ALPHABET.contains(&(up as u8)) {
             return None;
         }
@@ -907,4 +911,11 @@ fn pairing_window_is_bounded_and_reopens_without_timers() {
     assert!(!attempts.admit(60_000));
     assert!(attempts.admit(60_001));
     assert_eq!(attempts.0.len(), 12);
+}
+
+#[test]
+fn typed_pair_codes_map_confusable_letters_to_digits() {
+    assert_eq!(canonical_pair_code("IOAO-BLCO").as_deref(), Some("10A0B1C0"));
+    assert_eq!(canonical_pair_code("ioao blco").as_deref(), Some("10A0B1C0"));
+    assert_eq!(canonical_pair_code("UUUU-UUUU"), None);
 }
