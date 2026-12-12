@@ -31,14 +31,11 @@ fn protect_backup(path: &Path) -> std::io::Result<()> {
 
 fn snapshot(conn: &Connection, root: &Path) -> Result<(), StoreError> {
     let backup = root.join("before-w16d-r2-message-cleanup.sqlite");
-    let staging = backup.with_extension("sqlite.partial");
-    // A leftover staging file (killed during VACUUM INTO) is never a finished
-    // recovery point; keeping it would fail every later start.
-    match std::fs::remove_file(&staging) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
+    // VACUUM runs outside the write transaction, so another cold opener can
+    // own any existing partial (including the legacy fixed name). Only ever
+    // publish or unlink a file we created exclusively for this invocation.
+    let nonce: String = conn.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))?;
+    let staging = backup.with_extension(format!("{nonce}.sqlite.partial"));
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -167,13 +164,44 @@ fn snapshot_is_restricted_and_never_replaces_an_existing_copy() {
 }
 
 #[test]
-fn snapshot_replaces_a_stale_staging_file() {
+fn snapshot_leaves_another_openers_staging_file_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE demo(id INTEGER); INSERT INTO demo VALUES (1);").unwrap();
     let file = dir.path().join("before-w16d-r2-message-cleanup.sqlite");
-    std::fs::write(file.with_extension("sqlite.partial"), b"interrupted").unwrap();
+    let legacy = file.with_extension("sqlite.partial");
+    std::fs::write(&legacy, b"in flight").unwrap();
     snapshot(&db, dir.path()).unwrap();
     assert_eq!(Connection::open(&file).unwrap().query_row("SELECT count(*) FROM demo", [], |r|r.get::<_, i64>(0)).unwrap(), 1);
-    assert!(!file.with_extension("sqlite.partial").exists());
+    assert_eq!(std::fs::read(legacy).unwrap(), b"in flight");
+}
+
+#[test]
+fn concurrent_snapshots_publish_both_complete_recovery_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for id in [1, 2] {
+            let ready = &ready;
+            let root = dir.path();
+            scope.spawn(move || {
+                let db = Connection::open_in_memory().unwrap();
+                db.execute("CREATE TABLE demo(id INTEGER)", []).unwrap();
+                db.execute("INSERT INTO demo VALUES (?1)", [id]).unwrap();
+                ready.wait();
+                snapshot(&db, root).unwrap();
+            });
+        }
+    });
+
+    let mut ids = ["before-w16d-r2-message-cleanup.sqlite", "before-w16d-r2-message-cleanup-1.sqlite"]
+        .map(|name| {
+            Connection::open_with_flags(dir.path().join(name), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap()
+                .query_row("SELECT id FROM demo", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        });
+    ids.sort();
+    assert_eq!(ids, [1, 2]);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }

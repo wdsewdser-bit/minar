@@ -62,7 +62,7 @@ fn r2_cleanup_survives_leftover_snapshot_files_from_an_interrupted_start() {
     assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),1);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM meta WHERE key='w16d_r2_duplicate_user_cleanup'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     assert_eq!(std::fs::read(&backup).unwrap(),b"earlier recovery point");
-    assert!(!backup.with_extension("sqlite.partial").exists());
+    assert_eq!(std::fs::read(backup.with_extension("sqlite.partial")).unwrap(),b"interrupted");
     let fresh=Connection::open(dir.path().join("before-w16d-r2-message-cleanup-1.sqlite")).unwrap();
     assert_eq!(fresh.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),2);
 }
