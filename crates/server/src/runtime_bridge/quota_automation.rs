@@ -5,6 +5,9 @@ use super::*;
 #[path = "quota_automation_tests.rs"]
 mod tests;
 
+#[path = "quota_persistent.rs"]
+pub(super) mod persistent;
+
 #[path = "quota_team.rs"]
 pub(super) mod team;
 
@@ -134,6 +137,22 @@ pub(super) fn notification_session_route(store: &Store, sid: &str) -> Result<Opt
 }
 
 fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<Window> {
+    cached_windows_for(registry, account, now, QuotaUse::Automation)
+}
+
+#[derive(Clone, Copy)]
+enum QuotaUse { Automation, Keeper }
+
+impl QuotaUse {
+    // A stale notice must not permanently retire a keeper. Use each window's own
+    // sample, not the last report time: weekly updates can retain an older 5h row.
+    fn accepts(self, observed: Option<i64>, now: i64) -> bool {
+        matches!(self, Self::Automation)
+            || observed.is_some_and(|at| (-5_000..=300_000).contains(&now.saturating_sub(at)))
+    }
+}
+
+fn cached_windows_for(registry: &ProviderRegistry, account: &str, now: i64, usage: QuotaUse) -> Vec<Window> {
     let mut windows = Vec::new();
     // Inspect weekly first, so a handoff can be written before the 5h stop request.
     for period in [Period::Week, Period::FiveHour] {
@@ -147,6 +166,9 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
                     .as_array()?
                     .iter()
                     .find(|w| w["id"] == period.id())?;
+                if !usage.accepts(w["observed_at_ms"].as_i64(), now) {
+                    return None;
+                }
                 Some((w["used_percent"].as_f64()?, w["reset_at_ms"].as_i64()?))
             })
         } else if let Some(key) = account.strip_prefix("gpt:") {
@@ -163,12 +185,13 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
                     w.limit_id == "codex"
                         && w.window_minutes == length
                         && now.saturating_sub(w.observed_at_ms) <= 300_000
+                        && usage.accepts(Some(w.observed_at_ms), now)
                 })
                 .and_then(|w| Some((w.used_percent, w.reset_at_ms?)))
         } else if account.starts_with("agy:") {
             registry.agy_bridge().and_then(|b| {
                 let cache = b.cached_usage();
-                if cache.stale {
+                if cache.stale || !usage.accepts(cache.observed_at_ms, now) {
                     return None;
                 }
                 let snap = cache.snapshot?;
@@ -204,6 +227,15 @@ fn cached_windows(registry: &ProviderRegistry, account: &str, now: i64) -> Vec<W
 }
 
 impl ProviderRegistry {
+    /// Do not run usage.get (which requests fresh GPT usage for *every* provider).
+    /// Bridge samples and quota resets use Unix wall time, independent of the
+    /// scheduler's monotonic TTL clock. Never substitute a weekly limit.
+    pub(crate) fn keeper_quota(&self, req: &harness_types::PreparedRequest) -> Option<f64> {
+        let account = current_account(self, req.provider_id.as_str(), &req.model_id)?;
+        cached_windows_for(self, &account, crate::auth::now_ms(), QuotaUse::Keeper)
+            .into_iter().find(|w| w.period == Period::FiveHour).map(|w| w.used)
+    }
+
     /// Read-only hint for an already rejected keeper probe, never schedules a wake.
     /// A proactive wrap (not yet rejected) or a sibling route's wait is not a hard limit.
     pub(crate) fn keeper_reported_reset_at_ms(
@@ -219,7 +251,7 @@ impl ProviderRegistry {
                 |r| r.get::<_, Option<i64>>(0),
             )?)
         }).ok().flatten());
-        cached_windows(self, &account, now).into_iter()
+        cached_windows_for(self, &account, now, QuotaUse::Keeper).into_iter()
             .filter(|w| w.used >= 100.0)
             .map(|w| w.reset)
             .chain(rejected_wait)
@@ -297,6 +329,44 @@ fn notification(target: &Target, kind: &str, reset: i64, summary: &str) -> (Stri
     let payload = json!({"job_id":id,"job_kind":kind,"status":"ready","summary":summary,
         "quota_account":target.account,"provider_id":target.provider,"model_id":target.model,"reset_at_ms":reset});
     (id, payload.to_string())
+}
+
+/// A quota warning is not proof that work was paused. Match the original
+/// account, provider, model and live wait before accepting a wrap receipt.
+pub(super) fn quota_pause_confirmed(registry: &ProviderRegistry, sid: &str, run: &str,
+    target: &harness_runtime::ResolvedModelTarget, wrap: Option<&Value>) -> Result<bool> {
+    let Some(store) = registry.store() else { return Ok(false) };
+    let (provider, model) = (target.provider_id.as_str(), target.model_id.as_str());
+    let Some(account) = current_account(registry, provider, model) else { return Ok(false) };
+    // An in-flight Persistent run is pinned. Pool eligibility alone is not
+    // evidence that a new account has successfully taken over its boundary.
+    let persistent = target.thinking == ThinkingLevel::Persistent && provider == "chatgpt"
+        && model == harness_providers::chatgpt::persistent::MODEL;
+    if !persistent && chatgpt_has_quota_alternate(registry, provider, &account) { return Ok(false); }
+    let now = registry.clock.now_ms();
+    Ok(store.read_with(|db| {
+        let reset: Option<i64> = db.query_row(
+            "SELECT MAX(reset_at_ms) FROM quota_wait WHERE session_id=?1 AND account=?2
+                AND provider_id=?3 AND model_id=?4 AND rejected=0 AND reset_at_ms>?5",
+            (sid, &account, provider, model, now), |row| row.get(0))?;
+        let Some(reset) = reset else { return Ok(false) };
+        if !db.query_row(ENABLED, [], |row| row.get::<_,bool>(0))? { return Ok(false); }
+        if let Some(notice) = wrap {
+            return Ok(notice_kind(notice) == Some("quota.wrap") && notice["reset_at_ms"] == reset
+                && notice["quota_account"] == account && notice["provider_id"] == provider && notice["model_id"] == model);
+        }
+        // Ultra delivers an inbox fact in the current run, not a new wrap
+        // turn. Only the owner's own five-hour receipt, acknowledged by this
+        // run, counts. Never treat a descendant's notice as a root pause.
+        let target = Target { sid: sid.into(), account, provider: provider.into(), model: model.into() };
+        let (id, _) = notification(&target, "quota.wrap", reset, "");
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event e JOIN team_owner_cursor c ON c.owner=e.stream_id
+                WHERE e.event_id=?1 AND e.stream_id=?2 AND e.type='provider.warning'
+                AND json_extract(e.payload_json,'$.wrap_run')=?3
+                AND json_extract(e.payload_json,'$.wrap_fact')<=c.through_seq)",
+            (format!("evt_{id}"), sid, run), |row| row.get(0))?)
+    })?)
 }
 
 fn record_notice(dispatcher: &Dispatcher, target: &Target, window: Window, now: i64, warn_only: bool) -> Result<()> {
@@ -397,7 +467,8 @@ pub(super) fn recover_after_success(registry: &ProviderRegistry, store: &Store, 
         Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?, r.get(2)?)) } else { None })
     })?;
     let Some((provider, model, started)) = found else { return Ok(()); };
-    let Some(account) = current_account(registry, &provider, &model) else { return Ok(()); };
+    let Some(account) = persistent::run_account(registry, run)
+        .or_else(|| current_account(registry, &provider, &model)) else { return Ok(()); };
     let (sid, now) = (sid.to_owned(), auth::now_ms());
     Ok(store.write_with(move |tx, _| {
         let stale: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1 AND CAST(value_json AS INTEGER)>=?2)",
@@ -443,7 +514,10 @@ pub(super) fn schedule_rejection(
     let Some((provider, model)) = route else {
         return Ok(false);
     };
-    let Some(account) = current_account(registry, &provider, &model) else {
+    let pinned = persistent::run_account(registry, run);
+    let confirmed = pinned.is_some() && message.find('{').and_then(|at| serde_json::from_str::<Value>(&message[at..]).ok())
+        .is_some_and(|body| body["quota_exhausted"] == true);
+    let Some(account) = pinned.or_else(|| current_account(registry, &provider, &model)) else {
         return Ok(false);
     };
     let now = auth::now_ms();
@@ -456,14 +530,22 @@ pub(super) fn schedule_rejection(
                 .max()
         })
         .or_else(|| now.checked_add(i64::try_from((*retry_after_ms)?).ok()?))
-        .filter(|reset| *reset > now);
+        .filter(|reset| *reset > now)
+        .or_else(|| confirmed.then(|| now.saturating_add(300_000)));
     let Some(reset) = reset else {
         return Ok(false);
     };
     let sid = sid.to_owned();
+    let run = run.to_owned();
     Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(false); }
         tx.execute(WAIT, (&sid,&account,&provider,&model,reset,true))?;
+        if confirmed {
+            tx.execute("INSERT INTO meta(key,value_json)
+                SELECT ?1,json_object('run',?2,'account',?3,'reset',reset_at_ms) FROM quota_wait
+                WHERE session_id=?4 AND account=?3 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                (persistent::rejection_key(&sid), run, &account, &sid))?;
+        }
         tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
             (rejected_at_key(&account, &provider, &model), now.to_string()))?;
         // Team recovery already consumed the members' waits. Keep their
@@ -555,6 +637,13 @@ pub(super) fn stale_chatgpt_wrap(registry: &ProviderRegistry, payload: &Value) -
 }
 
 pub(super) fn route_matches(registry: &ProviderRegistry, payload: &Value) -> bool {
+    if payload["persistent_handoff"].is_object() {
+        return notice_kind(payload) == Some("quota.resume")
+            && payload["provider_id"] == "chatgpt"
+            && payload["model_id"] == harness_providers::chatgpt::persistent::MODEL
+            && payload["quota_account"] == payload["persistent_handoff"]["to"]
+            && persistent::target_ready(registry, payload);
+    }
     match (
         payload["provider_id"].as_str(),
         payload["model_id"].as_str(),
@@ -640,19 +729,25 @@ impl RuntimeService {
         }
         let candidates = self.store.read_with(|c| {
             let mut q = c.prepare("SELECT s.id,COALESCE(r.backend_id,s.backend_id),COALESCE(r.model_id,s.model_id),
-                COALESCE(r.thinking_level,s.current_thinking)
+                COALESCE(r.thinking_level,s.current_thinking),r.id
                 FROM session s LEFT JOIN run r ON r.session_id=s.id AND r.state IN ('starting','running','gated','stopping')
                 WHERE s.parent_session_id IS NULL AND s.state IN ('idle','running') AND (r.id IS NOT NULL OR s.state='running'
                     OR EXISTS(SELECT 1 FROM job j WHERE j.session_id=s.id AND j.state='running')
                     OR EXISTS(SELECT 1 FROM event e WHERE e.stream_id=s.id AND e.at_ms>=?1 AND e.type='input.enqueued'
                     AND COALESCE(json_extract(e.payload_json,'$.role'),'user')='user'))")?;
-            let rows = q.query_map([now.saturating_sub(ACTIVE_MS)], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
+            let rows = q.query_map([now.saturating_sub(ACTIVE_MS)], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
         })?;
-        for (sid, provider, model, thinking) in candidates {
+        for (sid, provider, model, thinking, run) in candidates {
             let Some(account) = current_account(&self.registry, &provider, &model) else {
                 continue;
             };
+            // A different session may have switched the pool. Never charge its
+            // high reading to an unbound or differently pinned Persistent run.
+            if thinking == "persistent" && provider == "chatgpt"
+                && run.as_deref().and_then(|id| persistent::run_account(&self.registry, id)).as_ref() != Some(&account) {
+                continue;
+            }
             let Some(windows) = cache.get(&account) else {
                 continue;
             };
@@ -726,6 +821,14 @@ impl RuntimeService {
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })?;
+        // An unadmitted handoff may have lost its target on restart or a
+        // manual switch. At the original reset, retire that reservation and
+        // release the intact wait through the ordinary resume path exactly once.
+        for (target, reset) in &due {
+            if target.provider == "chatgpt" && target.model == harness_providers::chatgpt::persistent::MODEL {
+                persistent::expire_reservation(&self.store, target, *reset, now)?;
+            }
+        }
         // Keep the original wait key for receipts, but a due ChatGPT wake can use the pool.
         let due = due.into_iter().filter(|(target, _)| {
             if is_chatgpt_route(&self.registry, &target.provider, &target.account) {
@@ -773,6 +876,8 @@ impl RuntimeService {
 
     pub(crate) async fn run_quota_automation(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
         let mut timer = tokio::time::interval(POLL);
+        let mut handoff = tokio::task::JoinSet::new();
+        let mut last_attempt = None::<(persistent::Boundary, i64)>;
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! { biased;
@@ -785,7 +890,22 @@ impl RuntimeService {
                     }
                 } => {
                     let Ok(_permit) = self.registry.cache_keepalive.hot_probes.enter().await else { continue; };
-                    if let Err(error) = self.quota_tick(auth::now_ms()) { eprintln!("quota automation: {error}"); }
+                    let now = auth::now_ms();
+                    if let Err(error) = self.quota_tick(now) { eprintln!("quota automation: {error}"); }
+                    while handoff.try_join_next().is_some() {}
+                    if handoff.is_empty() {
+                        if let Ok(Some(boundary)) = self.persistent_boundary(now) {
+                            if !last_attempt.as_ref().is_some_and(|(old, at)| *old == boundary && now.saturating_sub(*at) < 60_000) {
+                                last_attempt = Some((boundary.clone(), now));
+                                let svc = self.clone();
+                                handoff.spawn(async move {
+                                    if let Err(error) = svc.try_persistent_handoff(boundary).await {
+                                        eprintln!("persistent quota handoff: {error}");
+                                    }
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }

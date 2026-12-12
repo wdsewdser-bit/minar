@@ -122,6 +122,10 @@ async fn w17_r1_consecutive_implicit_claude_squash_reuses_sealed_basis() {
 // A real native handoff is committed while the actor is running. Only the provider stream
 // is faked: the fixture writes the same per-run anchor observation as the Claude adapter.
 async fn run_post_handoff_squash(fresh_anchor: bool) {
+    run_post_handoff_squash_at_boundary(fresh_anchor, !fresh_anchor).await;
+}
+
+async fn run_post_handoff_squash_at_boundary(fresh_anchor: bool, explicit: bool) {
     use harness_runtime::{FakeBackend, FakeStepScript};
     use harness_runtime::rewind::{sealed_checkpoint_native_ref, NativeHandoffCommit};
     use tokio::sync::Notify;
@@ -169,7 +173,13 @@ async fn run_post_handoff_squash(fresh_anchor: bool) {
 
     let run = "post-handoff-run-2";
     let listener = started.notified();
-    let turn = handle.submit_turn_channel(TurnRequest::new("switch windows").with_explicit_squash(!fresh_anchor)).await.unwrap();
+    let mut request = TurnRequest::new("switch windows").with_explicit_squash(explicit);
+    if !fresh_anchor && !explicit {
+        // A completed background job with applied writes qualifies for
+        // automatic squash even without an explicit model request.
+        request.job_notification_meta = Some(json!({"kind":"job.bridge", "applied_file_changes":1}));
+    }
+    let turn = handle.submit_turn_channel(request).await.unwrap();
     listener.await;
     record_anchor(run, "old-last-uuid");
     let preview = handle.bridge_handoff(run.into(), None, None).await.unwrap();
@@ -187,7 +197,12 @@ async fn run_post_handoff_squash(fresh_anchor: bool) {
     release.notify_one();
     let switched = turn.await.unwrap().unwrap();
     assert_eq!(switched.status, RunStatus::Succeeded);
-    if !fresh_anchor {
+    if !fresh_anchor && !explicit {
+        assert!(switched.squash_triggered);
+        assert!(matches!(switched.squash_outcome, Some(SquashOutcome::NoActiveTransaction)));
+        assert!(!switched.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning {
+            code, .. } if code == "REWIND_SQUASH_SKIPPED")));
+    } else if !fresh_anchor {
         assert!(switched.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning {
             code, .. } if code == "REWIND_SQUASH_SKIPPED")), "no safe cut in the first post-switch turn");
     }
@@ -216,6 +231,11 @@ async fn run_post_handoff_squash(fresh_anchor: bool) {
     }
     handle.shutdown().await.unwrap();
     store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn automatic_squash_after_native_handoff_does_not_warn_about_expected_missing_anchor() {
+    run_post_handoff_squash_at_boundary(false, false).await;
 }
 
 #[tokio::test]

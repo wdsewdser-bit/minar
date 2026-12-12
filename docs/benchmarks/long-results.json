@@ -1,0 +1,58 @@
+[
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
+    "variant": "cc-r1",
+    "score": 0.992,
+    "estimated_cost_usd": 23.2302988,
+    "result": "scored"
+  },
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
+    "variant": "cc-r2",
+    "score": 0.9918,
+    "estimated_cost_usd": 18.4221638,
+    "result": "scored"
+  },
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
+    "variant": "minar-baseline-r1",
+    "score": 0.9918,
+    "estimated_cost_usd": 24.7720048,
+    "result": "scored"
+  },
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
+    "variant": "minar-batch-r2",
+    "score": 1,
+    "estimated_cost_usd": 22.5957798,
+    "result": "scored"
+  },
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
+    "variant": "minar-main-r1",
+    "score": 1,
+    "estimated_cost_usd": 22.1387378,
+    "result": "scored"
+  },
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
+    "variant": "minar-workstyle-r1",
+    "score": 1,
+    "estimated_cost_usd": 19.561069,
+    "result": "scored"
+  },
+  {
+    "suite": "tinyledger",
+    "task": "tinyledger-v6s",
+    "variant": "pi-r1",
+    "score": 1,
+    "estimated_cost_usd": 38.1529466,
+    "result": "scored"
+  }
+]

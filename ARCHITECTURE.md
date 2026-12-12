@@ -208,7 +208,9 @@ flowchart TB
 
 ---
 
-## 11. 权限、配对与安全隔离
+## 11. 权限、配对与信任边界
+
+这里描述应用实际执行的设备认证、网络入口和操作审批，不等于在宿主上隔离恶意模型或不可信工具。Minar 假设一位可信操作者和由其控制的设备、工作区与运行环境。边界、非目标和部署建议见 [SECURITY.md](./SECURITY.md)。
 
 - **工具审批（`crates/server/src/runtime_bridge/permissions.rs`）**：敏感操作触发 `permission.requested` 事件等待用户批复（`once` / `always` / `reject`），默认 300 秒超时自动拒绝；`always` 规则在当前会话内缓存。
 - **设备模型与作用域（`DeviceScope`）**：`Read`、`Send`、`Approve`、`Manage`、`Exec` 五种作用域。

@@ -63,6 +63,26 @@ impl PermissionManager {
         *self.always_rules.lock().expect("always_rules") = rules;
     }
 
+    // The authoritative receipt lives in permission.resolved and command_dedupe.
+    // Keep a grace window for a second device's late reply. Never prune a
+    // detached caller before it consumes the approval restored at hot GO.
+    fn prune_resolved(&self, entries: &mut HashMap<String, PendingPermission>, now: i64) {
+        let resends = self.hot_resends.lock().expect("hot resends");
+        let cutoff = now.saturating_sub(DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64);
+        entries.retain(|id, e| {
+            e.resolved_decision.is_none()
+                || e.expires_at_ms > cutoff
+                || resends.get(&e.call_id) == Some(id)
+        });
+    }
+
+    pub(super) fn forget_deleted_session(&self, session: &str) {
+        let mut entries = self.entries.lock().expect("permissions");
+        entries.retain(|_, e| e.session_id != session && e.background_child.as_deref() != Some(session));
+        self.hot_resends.lock().expect("hot resends").retain(|_, id| entries.contains_key(id));
+        self.always_rules.lock().expect("always_rules").retain(|(sid, _)| sid != session);
+    }
+
     pub fn request_permission(
         &self,
         session_id: &str,
@@ -108,6 +128,7 @@ impl PermissionManager {
             "expires_at_ms": expires_at_ms,
         });
         let mut guard = self.entries.lock().expect("permissions");
+        self.prune_resolved(&mut guard, now);
         let seq = append_internal_event(
             &self.dispatcher,
             session_id,
@@ -212,13 +233,14 @@ impl PermissionManager {
         if !matches!(action, "write" | "edit") {
             return None;
         }
+        // Same order as restore/prune: no gap between unpinning and reading.
+        let mut guard = self.entries.lock().expect("permissions");
         let id = self
             .hot_resends
             .lock()
             .expect("hot resends")
             .remove(call.as_str())?;
-        let mut guard = self.entries.lock().expect("permissions");
-        let e = guard.get_mut(&id).expect("installed approval");
+        let e = guard.get_mut(&id)?;
         debug_assert_eq!(e.session_id, session);
         debug_assert_eq!(e.action, action);
         let (tx, rx) = oneshot::channel();
@@ -450,5 +472,35 @@ mod hot_tests {
         assert!(next.take_hot_wait(&sid, &call, "write").is_none());
         assert_eq!(f.events(&sid, "permission.requested").len(), 1);
         assert_eq!(f.events(&sid, "permission.resolved").len(), 1);
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prune_old_receipts_but_not_unresolved_or_detached_approvals() {
+        let clock = Arc::new(harness_types::ManualClock::new(auth::now_ms()));
+        let f = Fixture::with_clock(clock.clone());
+        let sid = f.create();
+        let manager = PermissionManager::with_clock(f.service.dispatcher.clone(), clock.clone());
+        let request = |call: &str| manager.request_permission(&sid, call, "write", json!([])).unwrap();
+        let (old, _old_rx, _) = request("old");
+        manager.reply(&f.admin, &old, PermissionDecisionKind::Always).unwrap();
+        let (pending, mut pending_rx, _) = request("pending");
+        let call = CallId::new("detached");
+        let (detached, rx, _) = request(call.as_str());
+        drop(rx);
+        let wait = manager.hot_wait_ref(&sid, &call).unwrap();
+        manager.restore_hot_wait(&sid, &call, &wait).unwrap();
+        manager.reply(&f.admin, &detached, PermissionDecisionKind::Once).unwrap();
+        assert_eq!(manager.reply(&f.admin, &old, PermissionDecisionKind::Reject).unwrap()["status"], "already_resolved");
+        clock.advance_ms(601_000);
+        let (_new, _rx, _) = request("more");
+        assert!(!manager.entries.lock().unwrap().contains_key(&old));
+        assert!(manager.entries.lock().unwrap().contains_key(&pending));
+        assert!(matches!(pending_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        assert!(manager.has_always_rule(&sid, "write"));
+        assert_eq!(manager.take_hot_wait(&sid, &call, "write").unwrap().1.await.unwrap(), PermissionDecisionKind::Once);
+        assert_eq!(f.events(&sid, "permission.resolved").len(), 2);
+        manager.forget_deleted_session(&sid);
+        assert!(!manager.has_always_rule(&sid, "write"));
+        assert!(manager.entries.lock().unwrap().is_empty());
     }
 }

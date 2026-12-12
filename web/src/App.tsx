@@ -1,7 +1,7 @@
 import { backgroundJobsFromEvents } from "./stateCore.ts";
 import { ComposerDrafts, type SubmittedDraft } from "./composerDraftCore.ts";
 import { randomUuid } from "./uuid.ts";
-import { selectContextUsage } from "./turnCore.ts";
+import { getSessionTimelineProjection, selectContextUsage } from "./turnCore.ts";
 import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
@@ -12,7 +12,7 @@ import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCom
 import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, providerAvailability, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
 import { ApprovalInbox } from "./ApprovalInbox.tsx";
-import { approvalInboxAvailable, type InboxSession } from "./approvalInboxCore.ts";
+import { approvalBadge, approvalInboxAvailable, readApprovalInbox, type InboxSession } from "./approvalInboxCore.ts";
 import { hasActiveModal } from "./modalStack.ts";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { canWithdrawInput, withdrawInput, type InputWithdrawal } from "./inputCancelCore.ts";
@@ -33,6 +33,7 @@ import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, QuotaExpiry, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
+import { FirstSession } from "./firstSessionCore.ts";
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { RevertPreviewPanel } from "./RevertPreviewPanel.tsx";
 import { readRevertPreview, revertReviewedParams, type ReviewedRevert } from "./revertPreviewCore.ts";
@@ -163,6 +164,12 @@ export function App() {
   });
   onCleanup(buildVersion.cancel);
   const [actionFeedback,setActionFeedback]=createSignal("");
+  createEffect(() => {
+    const message = actionFeedback();
+    if (!message) return;
+    const timer = setTimeout(() => setActionFeedback(prev => prev === message ? "" : prev), 8000);
+    onCleanup(() => clearTimeout(timer));
+  });
   const [timelineContainer, setTimelineContainer] = createSignal<HTMLDivElement>();
   const [timelineContent, setTimelineContent] = createSignal<HTMLDivElement>();
   let lastTimelineScrollTop = 0;
@@ -214,6 +221,24 @@ export function App() {
   const [composerComposing, setComposerComposing] = createSignal(false);
   const draftSession = createMemo(() => state().activeSessionId ?? undefined);
   const composerText = () => composerDrafts.get(draftSession());
+  let draftOwner: string | undefined;
+  const clearDraftOwner = () => {
+    firstSession.reset();
+    setUnconfirmedSends(new Map());
+    setSendingSince({});
+    attachmentDrafts.clearAll();
+    composerDrafts.clearOwner();
+    draftOwner = undefined;
+  };
+  createEffect(() => {
+    if (!authSession() && draftOwner) untrack(clearDraftOwner);
+  });
+  createEffect(() => {
+    const sid = draftSession();
+    if (ready() && sid && composerDrafts.localEnabled() && untrack(() => composerDrafts.recoverLocal(sid))) {
+      setActionFeedback("已恢复本机文字草稿，未发送。");
+    }
+  });
   const setComposerText = (text: string) => composerDrafts.set(draftSession(), text);
   const [autoConfig,setAutoConfig]=createSignal<DecisionSettings>();
   createEffect(()=>{if(ready())void client.call<DecisionSettings>("decision.get",{}).then(setAutoConfig).catch(()=>{});});
@@ -261,8 +286,14 @@ export function App() {
     const onShortcut = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing) return;
       const key = e.key.toLowerCase();
-      if (e.shiftKey ? key !== "o" : !["k", "b", "j"].includes(key)) return;
+      if (e.shiftKey ? !["o", "f"].includes(key) : !["k", "b", "j"].includes(key)) return;
       if (showLogin() || hasActiveModal() || createModalOpen()) return;
+      if (key === "f") {
+        if (view() === "chat" && ready() && historySearchAvailable()) {
+          e.preventDefault(); openHistorySearch();
+        }
+        return;
+      }
       e.preventDefault();
       if (key === "o") { if (view() === "chat" && ready()) openCreateModal(); return; }
       if (key === "b") { setSidebarCollapsed(!sidebarCollapsed()); return; }
@@ -310,13 +341,8 @@ export function App() {
   const [sendingSessions, setSendingSessions] = createSignal<Record<string, number>>({});
   const isSessionSending = (sid = draftSession()) => isSendSlotActive(sendingSessions(), sid);
   const sending = () => isSessionSending("") || isSessionSending();
-  createEffect(() => {
-    const sid = draftSession();
-    // During first-send creation only its acknowledgement may assign the home draft.
-    if (sid) untrack(() => {
-      if (!isSessionSending("")) composerDrafts.moveUnassigned(sid);
-    });
-  });
+  const firstSession = new FirstSession();
+  const keepHome = () => !draftSession() && (!!composerDrafts.get(undefined) || isSessionSending(""));
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,SessionChoiceOverride>>({});
@@ -381,9 +407,11 @@ export function App() {
   let directoryTimer: ReturnType<typeof setTimeout> | undefined;
   let directoryInFlight = false;
 
+  const [recoveryPaused, setRecoveryPaused] = createSignal(false);
   const client = new HarnessRpcClient({
     url: typeof window !== "undefined" ? wsUrl() : "ws://127.0.0.1:8787/rpc",
     onStatusChange: (status, detail) => {
+      if (status === "connecting") setRecoveryPaused(false);
       dispatch({ type: "connection.status", status, error: detail ?? null });
       if (status === "connected") void buildVersion.check();
       else {
@@ -396,7 +424,14 @@ export function App() {
       }
     },
     onReconnect: connectAndBootstrap,
+    onRecoveryPaused: () => setRecoveryPaused(true),
     onInitialized: (init) => {
+      const scope = JSON.stringify([init.log_epoch, init.device.id]);
+      if (draftOwner && draftOwner !== scope) clearDraftOwner();
+      draftOwner = scope;
+      let storage: Storage | undefined;
+      try { storage = globalThis.localStorage; } catch { /* Disabled by the browser. */ }
+      composerDrafts.bind(storage, init.log_epoch, init.device.id, setActionFeedback);
       directoryGseq = undefined;
       directoryWanted = 0n;
       dispatch({
@@ -410,8 +445,11 @@ export function App() {
     onNotification: (note) => {
       switch (note.type) {
         case "baseline.commit":
+          for (const evt of note.baseline.timeline) {
+            if (evt.type === "session.deleted" && typeof evt.data.session_id === "string") composerDrafts.forget(evt.data.session_id);
+          }
           reconcileUnconfirmedSends(note.baseline.timeline);
-          dispatch({ type: "baseline.commit", baseline: note.baseline, logEpoch: note.logEpoch });
+          dispatch({ type: "baseline.commit", baseline: note.baseline, logEpoch: note.logEpoch, keepHome: keepHome() });
           scheduleDirectoryRefresh(note.baseline.cutGseq);
           break;
         case "event": {
@@ -440,10 +478,11 @@ export function App() {
               };
             } catch { /* 忽略通知创建异常 / Ignore notification constructor error. */ }
           }
+          if (note.event.type === "session.deleted" && typeof note.event.data.session_id === "string") composerDrafts.forget(note.event.data.session_id);
           reconcileUnconfirmedSends([note.event]);
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
-          dispatch({ type: "event.received", event: note.event });
+          dispatch({ type: "event.received", event: note.event, keepHome: keepHome() });
           if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && boardPanelOpen()) {
             void refreshSubagents(note.event.stream_id, true);
           }
@@ -507,7 +546,7 @@ export function App() {
     const items = Array.isArray(directory?.items) ? directory.items : [];
     // 晚到的旧快照只合并会话条目（逐项判新旧），不覆盖工作区列表 / A late, older snapshot merges items only; it never replaces workspaces.
     const current = directoryReplyIsCurrent(directory?.directory_gseq, directoryGseq);
-    dispatch({ type: "session.directory_synced", items, workspaces: current ? directory?.workspaces : undefined, openedArchive: openedArchive() });
+    dispatch({ type: "session.directory_synced", items, workspaces: current ? directory?.workspaces : undefined, openedArchive: openedArchive(), keepHome: keepHome() });
     if (directory?.directory_gseq !== undefined && current) {
       directoryGseq = directory.directory_gseq;
     }
@@ -547,9 +586,16 @@ export function App() {
   createEffect(() => {
     if (!timelineEnabled()) return;
     const target = timelineTarget();
-    void safeRpc(() => client.setTimelineSession(target)).then(() => setLoadedTimeline(target));
+    setTimelineFailed(false);
+    const connection = client.initResult;
+    void safeRpc(() => client.setTimelineSession(target)).then(result => {
+      if (connection !== client.initResult || target !== timelineTarget()) return;
+      setLoadedTimeline(target);
+      if (!result.ok) setTimelineFailed(true);
+    });
   });
   // 订阅补齐前显示加载中，成败都结束，不会卡住 / Show loading until the replay barrier settles, either way.
+  const [timelineFailed, setTimelineFailed] = createSignal(false);
   const [loadedTimeline, setLoadedTimeline] = createSignal<string | null>(null);
   const historyLoading = () => {
     const id = state().activeSessionId;
@@ -643,6 +689,7 @@ export function App() {
       }) : undefined;
       await boot;
       if (connection !== client.initResult) return;
+      setTimelineFailed(false);
       setTimelineEnabled(true);
       if (!firstBootstrap) return;
       await features;
@@ -670,6 +717,7 @@ export function App() {
         }
       });
     } catch (err) {
+      if (client.isConnected) setTimelineFailed(true);
       dispatch({
         type: "notice.push",
         message: `连接失败：${err instanceof Error ? err.message : String(err)}`,
@@ -879,15 +927,18 @@ export function App() {
   const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
   const restoreWithdrawnDraft = (message: TimelineMessage) => {
     const sid = message.session_id;
-    if (sid !== activeSessionId() || view() !== "chat" || activeArchived() || message.contentDeferred || message.attachments?.length) return;
-    if (composerComposing() || isSessionSending(sid) || attachmentDrafts.items().length || !composerDrafts.restoreEmpty(sid, message.text)) {
+    if (sid !== activeSessionId() || view() !== "chat" || activeArchived() || message.contentDeferred || message.attachments?.length) {
+      setActionFeedback("当前无法恢复这条消息，请切回原会话并检查正文或附件。");
+      return;
+    }
+    if (currentUnconfirmedSend() || composerComposing() || isSessionSending(sid) || attachmentDrafts.items().length || !composerDrafts.restoreEmpty(sid, message.text)) {
       setActionFeedback("当前有草稿或发送操作，未覆盖。可以复制原文。");
       return;
     }
     setActionFeedback("已恢复到草稿，未发送");
   };
   const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
-  const ROUTE_CHECKING_HINT = "正在检查当前模型，草稿会保留";
+  const ROUTE_CHECKING_HINT = "正在检查当前模型的登录状态，草稿会保留";
   const blockedSendMessage = (reason: "sending" | "disconnected" | "unsupported" | "route"): string => {
     if (reason === "route") return ROUTE_CHECKING_HINT;
     if (reason === "sending") return "上一条消息仍在发送中，请等待服务端确认后再发";
@@ -962,7 +1013,15 @@ export function App() {
       }
     }
     const connection = client.initResult;
-    if (!connection?.device.id || (!s && creating())) return;
+    if (!connection?.device.id || connection.device.id !== authSession()?.device_id) {
+      setActionFeedback("登录状态已变化，消息未发出。请重新连接。");
+      return;
+    }
+    if (!s && creating()) {
+      setActionFeedback("正在创建会话，请等待完成后再发送。");
+      return;
+    }
+    const sendOwner = draftOwner;
     // Capture at submission, not once the newly created session happens to be visible.
     let draft = retry?.draft ?? composerDrafts.capture(s?.session_id, attachments.map(a => a.key));
     const attachmentIds = attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []);
@@ -977,23 +1036,33 @@ export function App() {
     }, 3000);
     try {
       if (!s) {
-        const created = await createDefaultSession();
+        const workspace = homeWorkspace();
+        const created = await createDefaultSession(connection.device.id);
         if (!created) return;
-        if (connection !== client.initResult || !ready()) {
-          setActionFeedback("已创建新会话，消息尚未发出，请连接恢复后重试");
+        if (sendOwner !== draftOwner || connection.device.id !== authSession()?.device_id) {
+          setActionFeedback("登录设备已变化，未继续发送。");
           return;
         }
         const sid = created.sessionId;
+        // Bind an acknowledged session even across a disconnect. Never redirect
+        // the draft to a newly selected conversation or send on a stale route.
+        const switched = !!draftSession() && draftSession() !== sid;
+        const canContinue = !switched && workspace === homeWorkspace() && view() === "chat";
         sessionRevisions.acknowledge(sid, created.seq);
         batch(() => {
           if (composerDrafts.moveUnassigned(sid)) draft = { ...draft, session: sid };
           setSendingSessions(v => acquireSendSlot(releaseSendSlot(v, sendSessionKey), sid));
           sendSessionKey = sid;
+          if (switched) return;
           setSessionFilter("active");
           dispatch({ type: "session.select", sessionId: sid, title: created.title });
-          setView("chat");
-          setSheet(null);
+          if (canContinue) setSheet(null);
         });
+        if (!canContinue || connection !== client.initResult || !ready()) {
+          setActionFeedback(`已创建「${created.title}」，消息未发出，请回到该会话核对草稿后发送。`);
+          if (ready()) void refreshSessionDirectory();
+          return;
+        }
         // Creation supplied the id and revision already; a slow directory read must not delay the send.
         void refreshSessionDirectory();
       }
@@ -1013,17 +1082,26 @@ export function App() {
       });
       setActionFeedback("");
       setSendingSince(v => ({ ...v, [sid]: Date.now() }));
+      composerDrafts.submitting(draft);
       try {
-        await sendComposerDraft(client, attempt.params, () => composerDrafts.confirm(draft, attachmentDrafts.remove), attempt.commandId);
+        await sendComposerDraft(client, attempt.params, () => {
+          if (sendOwner === draftOwner) composerDrafts.confirm(draft, attachmentDrafts.remove);
+        }, attempt.commandId);
+        if (sendOwner !== draftOwner) return;
         remember(false);
         setActionFeedback(prev => prev === SLOW_SEND_HINT || prev === blockedSendMessage("sending") ? "" : prev);
       } catch (err) {
+        if (sendOwner !== draftOwner) return;
         setSendingSince(v => { const n = { ...v }; delete n[sid]; return n; });
         if (err instanceof RpcUnconfirmedError || (retry && !(err instanceof RpcError))) {
           remember(true);
-          setActionFeedback(unconfirmedHint);
+          // The durable enqueue can arrive before the response packet is lost.
+          // Resolve that race now instead of offering an unnecessary retry.
+          reconcileUnconfirmedSends(state().sessions[sid]?.events ?? []);
+          if (unconfirmedSends().has(sid)) setActionFeedback(unconfirmedHint);
         } else {
           remember(false);
+          composerDrafts.notSent(draft);
           if (!(err instanceof RpcError && err.isCapabilityUnsupported)) {
             dispatch({ type: "notice.push", message: err instanceof RpcError ? `${err.method}: ${err.message}` : String(err) });
           }
@@ -1516,24 +1594,21 @@ export function App() {
     const has = (id: string) => known.some((w) => w.workspace_id === id);
     return has(homeWorkspacePick()) ? homeWorkspacePick() : has("default") ? "default" : known[0]?.workspace_id ?? "default";
   };
-  const createDefaultSession = async () => {
+  const createDefaultSession = async (deviceId: string) => {
     setCreating(true);
     setActionFeedback("正在新建会话…");
     try {
-      const defaultTitle = `会话 ${Object.keys(state().sessions).length + 1}`;
-      const res = await safeRpc(() =>
-        client.mutate<{ session_id?: string; seq?: string }>("session.create", {
-          workspace_id: homeWorkspace(),
-          title: defaultTitle,
-          baseline_tier: defaultBaselineTier(),
-          inherit_auto_selection:true,
-          policy_id: "default",
-        }),
-      );
-      if (res.ok && res.value?.session_id) {
-        return { sessionId: res.value.session_id, title: defaultTitle, seq: res.value.seq ?? "1" };
-      }
-      setActionFeedback("新建失败，请查看错误提示并重试");
+      return await firstSession.create(client, deviceId, {
+        workspace_id: homeWorkspace(),
+        title: `会话 ${Object.keys(state().sessions).length + 1}`,
+        baseline_tier: defaultBaselineTier(),
+        inherit_auto_selection: true,
+        policy_id: "default",
+      });
+    } catch (err) {
+      setActionFeedback(err instanceof RpcUnconfirmedError
+        ? "新建会话未确认，消息未发出；连接恢复后点发送可确认原请求。"
+        : "新建失败：" + explainError(err instanceof Error ? err.message : String(err)));
     } finally {
       setCreating(false);
     }
@@ -1582,6 +1657,7 @@ export function App() {
         return;
       }
       const createdTitle = String(built.params.title ?? "");
+      if (!draftSession()) composerDrafts.moveUnassigned(sid);
       setCreateModalOpen(false);
       setSessionFilter("active");
       dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
@@ -1659,6 +1735,7 @@ export function App() {
         }),
       );
       if (res.ok) {
+        composerDrafts.forget(target.session_id);
         client.removeSessions([target.session_id]);
         dispatch({ type: "session.deleted", sessionId: target.session_id });
         setDeleteTarget(null);
@@ -1796,6 +1873,45 @@ export function App() {
     const { advertisedMethods, unsupportedMethods, device } = state().connection;
     return approvalInboxAvailable(advertisedMethods, unsupportedMethods, device?.scopes ?? authSession()?.scopes ?? []);
   });
+  const [pendingBadge, setPendingBadge] = createSignal("");
+  const currentApprovalCount = createMemo(() => pendingPermissions().length);
+  // Other sessions are not subscribed. Reread the authoritative inbox only on
+  // visible pages, not on every token; skip while the inbox has its own reader.
+  createEffect(() => {
+    setPendingBadge("");
+    if (!ready() || !approvalInboxSupported() || approvalInboxOpen()) return;
+    currentApprovalCount();
+    let disposed = false, busy = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = async () => {
+      if (disposed || busy || document.hidden) return;
+      busy = true;
+      let delay = 30_000;
+      try {
+        const snapshot = await readApprovalInbox(client);
+        if (disposed || document.hidden) return;
+        delay = Math.max(1000, Math.min(delay, ...snapshot.items.map(i => i.next_expires_at_ms - snapshot.as_of_ms)));
+        setPendingBadge(approvalBadge(snapshot));
+      } catch {
+        if (!disposed) setPendingBadge("");
+      } finally {
+        busy = false;
+        if (!disposed && !document.hidden) timer = setTimeout(refresh, delay);
+      }
+    };
+    const visible = () => {
+      clearTimeout(timer);
+      setPendingBadge("");
+      if (!document.hidden) void refresh();
+    };
+    timer = setTimeout(refresh, 250);
+    document.addEventListener("visibilitychange", visible);
+    onCleanup(() => {
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", visible);
+    });
+  });
   const openInboxSession = (item: InboxSession) => {
     if (!ready() || !approvalInboxSupported() || (view() === "settings" && !leaveSettings())) return;
     if (!state().sessions[item.session_id]) {
@@ -1897,13 +2013,20 @@ export function App() {
   const statusLine = () => {
     if (actionFeedback()) return zhOnly(actionFeedback());
     if (sending()) return "正在发送消息，等待服务端确认…";
+    if (currentUnconfirmedSend()) return unconfirmedHint;
     if (!ready()) {
+      if (recoveryPaused()) return "历史同步失败，自动重连已暂停";
       return state().connection.status === "connecting"
         ? "正在连接服务，连接就绪前无法发送"
         : "连接已断开，正在自动重连，重连前无法发送";
     }
     if (pendingPermissions().length > 0) return `等你批准 ${pendingPermissions().length} 项`;
-    if (!running()) return routeChecking() ? ROUTE_CHECKING_HINT : activeSession() ? "空闲" : "";
+    if (!running()) {
+      if (routeChecking()) return ROUTE_CHECKING_HINT;
+      if (checkWaitExpired() && providerAvailability(providerStatus(currentTarget().provider_id)) === "checking")
+        return "登录检查超时，发送时由服务端验证";
+      return activeSession() ? "空闲" : "";
+    }
     const w = waiting();
     return `运行中${w ? ` ${formatElapsed(w.seconds)}` : ""}${w?.activity ? ` · ${w.activity}` : ""}`;
   };
@@ -1962,6 +2085,7 @@ export function App() {
   const tierAutoMode = () => !!autoConfig()?.auto_tier && autoConfig()?.auto_tier_mode === "tier";
   const effortAutoMode = () => !!autoConfig()?.auto_tier && (autoConfig()?.auto_tier_mode ?? "effort") === "effort";
   const targetInvalid = () => currentProvider()?.selection_status === "provider_deleted" || currentTarget().selection_status === "provider_deleted";
+  const currentWindow = createMemo(() => getSessionTimelineProjection(activeEvents()).window);
   const contextUsage = () => selectContextUsage(activeSession()?.contextUsage, activeSession()?.contextUsageSeq, usageContext());
   const pillProps = () => ({
     target: currentTarget(),
@@ -2058,7 +2182,13 @@ export function App() {
   const banners = () => (
     <div class="banners">
       <Show when={buildMismatch()}><div class="banner warn" role="alert"><Icon name="alert" size={15} /><span>{zhOnly(buildMismatch())}</span><button type="button" onClick={() => window.location.reload()}>刷新网页</button></div></Show>
-      <Show when={authSession() && state().connection.status !== "connected"}>
+      <Show when={authSession() && (recoveryPaused() || (ready() && timelineFailed()))}>
+        <div class="banner warn" role="alert">
+          <span>{recoveryPaused() ? "多次读取历史失败，自动重连已暂停。" : "未能同步历史。"}重试只会重新连接，不会重发消息。</span>
+          <button type="button" onClick={() => { setTimelineFailed(false); void connectAndBootstrap(); }}>重新连接</button>
+        </div>
+      </Show>
+      <Show when={authSession() && !recoveryPaused() && state().connection.status !== "connected"}>
         <div class="banner thin conn" role="status"><span class={`status-dot status-${state().connection.status}`} aria-hidden="true" />
           <span>{state().connection.status === "connecting" ? "正在连接…" : "连接已断开，正在自动重连；恢复后自动补齐消息"}</span>
         </div>
@@ -2195,8 +2325,11 @@ export function App() {
             </Show>
             <span class="spacer" />
             <Show when={ready() && approvalInboxSupported()}>
-              <button type="button" class="icon-btn touch" aria-label="跨会话待审批" title="跨会话待审批"
-                onClick={() => { setSheet(null); setApprovalInboxOpen(true); }}><Icon name="shield" size={18} /></button>
+              <button type="button" class="icon-btn touch approval-inbox-trigger" aria-label={`跨会话待审批${pendingBadge() ? " " + pendingBadge() + " 项" : ""}`} title="跨会话待审批"
+                onClick={() => { setSheet(null); setApprovalInboxOpen(true); }}>
+                <Icon name="shield" size={18} />
+                <Show when={pendingBadge()}>{count => <span class="approval-badge" aria-hidden="true">{count()}</span>}</Show>
+              </button>
             </Show>
             <Show when={!isLanEntry(window.location.hostname) && authSession()?.scopes.includes("manage") && authSession()?.csrf_token} keyed>
               {csrf => <PersistentCompanion csrf={csrf} />}
@@ -2212,7 +2345,7 @@ export function App() {
             </Show>
             <Show when={view() === "chat"}>
               <Show when={historySearchAvailable()}>
-                <button type="button" class="icon-btn touch" aria-label="搜索会话历史" title="搜索会话历史"
+                <button type="button" class="icon-btn touch" aria-label="搜索会话历史" title="搜索会话历史（Ctrl+Shift+F）" aria-keyshortcuts="Control+Shift+F Meta+Shift+F"
                   disabled={!ready()} onClick={openHistorySearch}><Icon name="search" size={17} /></button>
               </Show>
               <Show when={subagentCount() > 0}>
@@ -2308,6 +2441,7 @@ export function App() {
                   deviceId: state().connection.device?.id,
                   scopes: state().connection.device?.scopes ?? authSession()?.scopes ?? [],
                 }}
+                localDrafts={ready() ? { enabled: composerDrafts.localEnabled(), set: enabled => composerDrafts.enableLocal(enabled) } : undefined}
                 logout={authSession() ? <LogoutButton ready={ready()} onLogout={logoutFromSettings} /> : undefined}
               />
               </fieldset>
@@ -2366,6 +2500,7 @@ export function App() {
                       onSkipPrefetch={(sessionId, callId) => safeRpc(() => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId }))}
                       onCancelInput={queueWithdrawalEnabled() ? cancelQueuedInput : undefined}
                       onRestoreWithdrawn={restoreWithdrawnDraft}
+                      onRestoreFailed={!activeArchived() && !running() && !currentUnconfirmedSend() ? restoreWithdrawnDraft : undefined}
                       onFeedback={setActionFeedback}
                     />
                     </SubagentLive.Provider>
@@ -2415,11 +2550,12 @@ export function App() {
                   {/* 状态行：上下文用量在最左，离停止键远；右侧是到期额度和手机上的额度入口 / Status line; context sits far from Stop. */}
                   <div class="composer-status">
                     <Show when={activeSession()}>
-                      <ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
+                      <ContextRing window={currentWindow()} usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
                     </Show>
                     <span class={`status-live${statusTone()}`} role="status">{statusLine()}</span>
                     <Show when={ready() && !isUnsupported("session.get") ? activeSessionId() : null} keyed>{sid =>
                       <SessionConstraintCard
+                        routeKind={catalogState() === "loaded" && !targetInvalid() ? providerStatus(currentTarget().provider_id)?.kind : undefined}
                         canManage={canManage() && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send")}
                         canEdit={canManage() && !activeArchived() && !running() && !sending() && !isUnsupported("session.update")}
                         load={() => client.call("session.get", { session_id: sid })}
@@ -2571,7 +2707,8 @@ export function App() {
         </Show>
 
         <Show when={historySearchSession()} keyed>{sid =>
-          <HistorySearchDialog sessionId={sid} client={client} onClose={() => setHistorySearchSession(null)}
+          <HistorySearchDialog sessionId={sid}
+            sessions={[...activeSessions(), ...archivedSessions()].map(({session_id,title}) => ({session_id,title}))} client={client} onClose={() => setHistorySearchSession(null)}
             onJump={hit => jumpToHistoryHit(sid, hit)} />
         }</Show>
 

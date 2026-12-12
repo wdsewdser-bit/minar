@@ -1453,8 +1453,9 @@ export class ClaudeBridgeSession {
               return { continue: false, stopReason: 'Harness context handoff at a completed tool batch' };
             }
             if (plan.switch) await window.call('failed', { message: 'A steer or cancellation arrived before the boundary', continuing_old_window: active() });
-            if (plan.ledger_rejected) return { hookSpecificOutput: { hookEventName: 'PostToolBatch',
-              additionalContext: plan.ledger_rejected } };
+            const rejected = plan.ledger_rejected || plan.switch_rejected;
+            if (rejected) return { hookSpecificOutput: { hookEventName: 'PostToolBatch',
+              additionalContext: rejected } };
             if (plan.need_ledger) return { hookSpecificOutput: { hookEventName: 'PostToolBatch',
               additionalContext: 'Ledger is stale. Call ledger_append with the latest progress, next_step and edit anchors, then immediately call context(action:new) yourself. Do not leave the switch for the user to confirm.' } };
           } catch (error) {

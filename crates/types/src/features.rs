@@ -548,7 +548,7 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
         lines.push("- h.verify_targets(['tests/test_x.py::test_y', ...], timeout_ms?) or h.verify_targets({targets, cwd?, timeout_ms?, baseline_failures?, require_exact?}) runs targeted pytest. Set require_exact:true for exact node IDs that must each explicitly pass; skipped/missing/incomplete results are not passes. A targeted pass is not a full-suite pass.");
     }
     if features.proof_carrying_patch {
-        lines.push("- Before creating a proof, run h.verify_targets({targets, require_exact:true, proof_paths:[changed source/config paths]}); the host also binds the test files. h.patch_proof({paths, receipt_id?, diff_summary?}) uses the bound receipt (default: latest in this gateway). h.patch_proof({action:'verify', patch_id}) rechecks all bound bytes. No inline proofs or full-suite claim.");
+        lines.push("- Before creating a proof, run h.verify_targets({targets, require_exact:true, proof_paths:[changed source/config paths]}); the host also binds test files and workspace ancestor pytest configuration. h.patch_proof({paths, receipt_id?, diff_summary?}) uses the bound receipt (default: latest in this gateway). h.patch_proof({action:'verify', patch_id}) rechecks all bound bytes. No inline proofs or full-suite claim.");
     }
     if features.edit_by_string {
         lines.push("- h.edit(path, [{old, new}]) also works: old must occur exactly once in the file and is replaced by new; no line numbers or expected_rev needed (the host reads the current revision). Line-number hunks still work and can be mixed in the same call.");
@@ -606,7 +606,7 @@ pub fn bridge_tool_definitions(
     if readonly {
         let logs = if allow_session_logs { ", and h.session_logs({limit?, only_errors?, keyword?})" } else { "" };
         run_code["description"] = json!(format!(
-            "Run an async JavaScript body in a readonly sandbox. Only h.read(path, {{start?, end?, outline_only?}}), h.grep(regex, {{path?, glob?, context_lines?, max_matches?}}), h.glob(pattern, {{path?, max_files?}}), h.evidence_slice({{ref?, handle?, anchor?, offset?, limit?}}){logs} are allowed. Always await h.* helpers. All other helpers are denied. Only console.log lines and the return value are returned."
+            "Run an async JavaScript body in a readonly sandbox. Only h.read(path, {{start?, end?, outline_only?}}), h.read_many(['file', {{path,start?,end?,outline_only?}}]) for ordered parallel workspace text reads (64 files, 8 MiB source and 1 MiB response total), h.grep(regex, {{path?, glob?, context_lines?, max_matches?}}), h.glob(pattern, {{path?, max_files?}}), h.evidence_slice({{ref?, handle?, anchor?, offset?, limit?}}){logs} are allowed. Always await h.* helpers. All other helpers are denied. Only console.log lines and the return value are returned."
         ));
         run_code["parameters"]["properties"].as_object_mut().unwrap().remove("squash_transaction");
     }
@@ -620,9 +620,21 @@ pub fn bridge_tool_definitions(
     tools
 }
 
-/// run_code 工具说明：接口、规则与示例（示例由服务端测试真跑）。
-/// run_code tool description: helpers, working rules and examples (examples are executed by a server test).
-pub const RUN_CODE_DESCRIPTION: &str = include_str!("run_code_desc.md");
+// Keep the shared examples executable and the host-specific suffix static:
+// no runtime string replacement or per-request platform probing.
+macro_rules! command_help {
+    ($host:literal) => {
+        pub const RUN_CODE_HOST_NOTE: &str = $host;
+        pub const RUN_CODE_DESCRIPTION: &str = concat!(include_str!("run_code_desc.md"), "\n", $host);
+    };
+}
+
+#[cfg(windows)]
+command_help!("Host: Windows. Default shell: cmd.exe; shell:'power_shell' for PowerShell. Do not assume Unix tools. With persistent storage, h.daemon_start accepts persist:true to survive shutdown until stopped or expired (1h).");
+#[cfg(target_os = "linux")]
+command_help!("Host: Linux. Default shell: Bash. For verification pipelines use {pipefail:true} with the default shell to retain failures before tail; leave it off for intentional early closes (head). Only for explicitly requested foreground services, persist:true with a stored session and GNU /usr/bin/timeout survives shutdown up to 1h; use h.daemon_stop(id).");
+#[cfg(not(any(windows, target_os = "linux")))]
+command_help!("Host: Unix. Default shell: Bash. For verification pipelines use {pipefail:true} with the default shell to retain failures before tail; leave it off for intentional early closes (head). Daemons are session-only: omit persist.");
 
 pub fn subagent_tool_schema() -> Value {
     json!({
@@ -1029,6 +1041,11 @@ mod patch_completeness_tests {
             .find(|t| t["name"] == "run_code").map(|t| t["description"].as_str().unwrap().to_owned());
         let off = desc(&base).expect("run_code present");
         assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
+        assert_eq!(off.contains("cmd.exe"), cfg!(windows));
+        assert_eq!(off.contains("persist:true"), cfg!(any(windows, target_os = "linux")));
+        assert_eq!(off.contains("GNU /usr/bin/timeout"), cfg!(target_os = "linux"));
+        assert_eq!(off.contains("pipefail:true"), !cfg!(windows));
+        assert!(off.contains("10% of the remaining context"));
         assert!(RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/"));
         let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
             (|f| f.edit_by_string = true, "h.edit(path, [{old, new}])"),

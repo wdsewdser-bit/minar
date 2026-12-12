@@ -1062,6 +1062,9 @@ impl ClaudeStreamParser {
                     if !self.emitted_usage_any && v["parent_tool_use_id"].is_null() {
                         self.active_usage_message = message["id"].as_str()
                             .filter(|id| !id.is_empty() && message["model"] != "<synthetic>").map(str::to_owned);
+                        if let Some(id) = self.active_usage_message.as_deref() {
+                            out.push(Ok(BackendEvent::Model(crate::response_observation::sdk(id, "start", raw, &Value::Null))));
+                        }
                         if let Some(id) = self.active_usage_message.clone().filter(|_| raw["input_tokens"].is_u64()) {
                             let usage = parse_claude_usage(raw, &self.quota_bucket_id);
                             if raw["output_tokens"].is_u64() {
@@ -1082,6 +1085,13 @@ impl ClaudeStreamParser {
                     {
                         let usage = parse_claude_usage(raw, &self.quota_bucket_id);
                         self.observe_cache_request(message, &usage, out);
+                    }
+                }
+                if matches!(event["type"].as_str(), Some("message_delta" | "message_stop"))
+                    && !self.emitted_usage_any && v["parent_tool_use_id"].is_null() {
+                    if let Some(id) = self.active_usage_message.as_deref() {
+                        let phase = if event["type"] == "message_stop" { "stop" } else { "delta" };
+                        out.push(Ok(BackendEvent::Model(crate::response_observation::sdk(id, phase, &event["usage"], &Value::Null))));
                     }
                 }
                 if event["type"] == "message_delta" && !self.emitted_usage_any && v["parent_tool_use_id"].is_null() {
@@ -1194,6 +1204,9 @@ impl ClaudeStreamParser {
                     && v["parent_tool_use_id"].is_null()
                     && message["model"] != "<synthetic>"
                 {
+                    if let Some(mid) = message["id"].as_str().filter(|id| !id.is_empty()) {
+                        out.push(Ok(BackendEvent::Model(crate::response_observation::sdk(mid, "assistant", &message["usage"], &message["content"]))));
+                    }
                     if let (Some(mid), Some(raw_usage)) = (
                         message["id"].as_str().filter(|id| !id.is_empty()),
                         message.get("usage").filter(|u| u["input_tokens"].is_u64()),
@@ -1592,8 +1605,14 @@ impl SystemClaudeBridgeRunner {
                 ),
             });
         }
-        let api_key = std::env::var_os("HARNESS_CLAUDE_API_KEY_FILE")
-            .map(|file| read_claude_api_key(Path::new(&file))).transpose()?;
+        let api_file = std::env::var_os("HARNESS_CLAUDE_API_KEY_FILE");
+        let oauth_file = std::env::var_os("HARNESS_CLAUDE_OAUTH_TOKEN_FILE");
+        if api_file.is_some() && oauth_file.is_some() {
+            return Err(ProviderError::Protocol { message: "choose only one mounted Claude credential".into() });
+        }
+        let api_key = api_file.map(|file| read_claude_api_key(Path::new(&file))).transpose()?;
+        let oauth_token = oauth_file.map(|file| read_claude_api_key(Path::new(&file)).map_err(|_|
+            ProviderError::Protocol {message:"Claude OAuth token file is unreadable or invalid".into()})).transpose()?;
         let cleaned_script = harness_process::path_for_node(script_path);
         let node_bin = harness_process::path_for_node(node_bin);
         // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
@@ -1610,6 +1629,15 @@ impl SystemClaudeBridgeRunner {
                 } else {
                     cmd.env(k, v);
                 }
+            }
+            if let Some(token) = &oauth_token {
+                // Resolve mounted benchmark credentials only at the bridge boundary.
+                // Never put them on a process command line or into provider logs.
+                for name in ["HARNESS_CLAUDE_OAUTH_TOKEN_FILE","CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+                    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY",
+                    "HARNESS_CLAUDE_API_KEY_MODE","CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_VERTEX",
+                    "CLAUDE_CODE_USE_FOUNDRY"] {cmd.env_remove(name);}
+                cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
             }
             if let Some(key) = &api_key {
                 for name in ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",

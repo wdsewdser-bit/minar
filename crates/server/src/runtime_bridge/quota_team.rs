@@ -86,14 +86,25 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
             // fact via the same next-request/SDK tool-batch inbox.
             tx.execute("INSERT INTO team_fact(producer,body,owner_fallback,kind,actor,recipient)
                 VALUES (?1,?2,0,'quota_notice','harness',?3)", (source.as_deref(),message,sid))?;
+            let mut warning = json!({"code":"QUOTA_HIGH","provider_id":target.provider,
+                "message":format!("订阅额度提醒：{reading}。"),"window":period.id(),
+                "used_percent":used,"reset_at_ms":reset});
+            if source.is_none() && sid == &target.sid && period == Period::FiveHour && running {
+                // Capture the actual recipient and cursor; a pending (unread)
+                // notice must not mark a completed task as quota-paused.
+                warning["wrap_fact"] = json!(tx.last_insert_rowid());
+                let run: Option<String> = tx.query_row(&format!(
+                    "SELECT (SELECT r.id FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN} LIMIT 1)"),
+                    [sid], |r| r.get(0))?;
+                warning["wrap_run"] = json!(run);
+            }
             let mut target = target.clone();
             target.sid = sid.clone();
             let (id, _) = notification(&target, period.notice(), reset, message);
             let seq: i64 = tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [sid], |r| r.get(0))?;
             tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
                 VALUES (?1,?2,?3,'provider.warning',1,?4,?5)", (format!("evt_{id}"),sid,seq,now,
-                json!({"code":"QUOTA_HIGH","provider_id":target.provider,"message":format!("订阅额度提醒：{reading}。"),"window":period.id(),
-                    "used_percent":used,"reset_at_ms":reset}).to_string()))?;
+                warning.to_string()))?;
         }
         Ok(())
     })?))

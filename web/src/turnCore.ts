@@ -58,7 +58,20 @@ function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEve
 
 type InputDelivery = { label: string; runId?: string; cancelInputId?: string };
 
+export interface SessionWindow {
+  number: number;
+  fromStart: boolean;
+  epoch?: string;
+  detail?: string;
+}
+
+export function windowLabel(window: SessionWindow): string {
+  const n = (window.fromStart ? "" : "至少") + "第 " + window.number + " 窗";
+  return window.number === 1 ? n : n + " · 上次换窗：" + (window.detail || "上下文交接（未记录触发原因）");
+}
+
 export interface SessionTimelineProjection {
+  window: SessionWindow;
   byOwner: Map<string, DurableEvent[]>;
   byAnchor: Map<string, DurableEvent[]>;
   runOwners: Map<string, string>;
@@ -99,6 +112,7 @@ interface ProjectionAcc extends SessionTimelineProjection {
 
 function createProjectionAcc(): ProjectionAcc {
   return {
+    window: {number:1, fromStart:false},
     byOwner: new Map(),
     byAnchor: new Map(),
     runOwners: new Map(),
@@ -139,6 +153,19 @@ function dismissedQuotaMessage(e: DurableEvent): string | undefined {
 
 function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   const d = (e.data ?? {}) as Record<string, unknown>;
+  // Count actual handoffs, not every epoch (revert/squash/pin). This runs in
+  // the append-only timeline pass rather than rescanning long sessions on deltas.
+  if (e.type === "session.created") st.window = {...st.window, fromStart:true};
+  if (isWindowSwitch(e)) {
+    st.window = {
+      number: st.window.number + 1, fromStart: st.window.fromStart,
+      epoch: typeof d.epoch_id === "string" ? d.epoch_id : undefined,
+    };
+  }
+  if (e.type === "context.bridge_handoff" && st.window.epoch && d.epoch_id === st.window.epoch
+    && (d.reason === "force" || d.reason === "requested")) {
+    st.window = {...st.window, detail: windowDetailFromHandoff(e)};
+  }
   const dismissed = dismissedQuotaMessage(e);
   if (dismissed && !st.dismissedQuotaMessages.has(dismissed)) {
     // A queued row may already anchor streaming pieces. Replay once without that
@@ -339,6 +366,7 @@ const sessionProjectionCache: AppendCacheEntry<ProjectionAcc>[] = [];
 
 function projectionView(st: ProjectionAcc): SessionTimelineProjection {
   return {
+    window: st.window,
     byOwner: st.byOwner,
     byAnchor: st.byAnchor,
     runOwners: st.runOwners,

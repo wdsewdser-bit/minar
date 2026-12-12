@@ -64,6 +64,8 @@ export interface AssembledBaseline {
   historyBeforeSeq?: string;
 }
 
+class IncompleteBaselineError extends Error {}
+
 /** Restore canonical final bodies without losing the original interleaved part layout. */
 function restoreBaselineBodies(events: DurableEvent[]): DurableEvent[] {
   if (!events.some(event => event.type === "message.finalized" && event.data.baseline_from_parts)) return events;
@@ -85,7 +87,7 @@ function restoreBaselineBodies(events: DurableEvent[]): DurableEvent[] {
         const first = (references as Record<string, unknown> | undefined)?.[field];
         if (typeof first !== "string") continue;
         const start = rows?.findIndex(row => row.gseq === first) ?? -1;
-        if (!rows || start < 0) throw new Error("Missing baseline message parts");
+        if (!rows || start < 0) throw new IncompleteBaselineError("Missing baseline message parts");
         rest[field] = rows.slice(start).map(row => row.text).join("");
       }
       if (references) return { ...event, data: rest };
@@ -300,6 +302,7 @@ export interface RpcClientOptions {
   onStatusChange?: (status: "disconnected" | "connecting" | "connected" | "error", detail?: string) => void;
   onInitialized?: (init: InitializeResult) => void;
   onReconnect?: () => Promise<void>;
+  onRecoveryPaused?: () => void;
   onNotification?: (note: RpcNotification) => void;
   onCapabilityUnsupported?: (method: string, err: RpcError) => void;
   /** 握手失败后的会话探测；默认请求 /auth/session / Session probe used when the handshake never opens. */
@@ -370,6 +373,9 @@ export class HarnessRpcClient {
 
   private manualClose = false;
   private reconnectAttempts = 0;
+  // A successful handshake does not prove a corrupt replay can be consumed.
+  private replayFailures = 0;
+  private compactBaseline = true;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private activeSubscribeMode: "baseline" | "resume" = "baseline";
   private subscribePhase: "idle" | "baseline_pending" | "resume_pending" | "live" = "idle";
@@ -409,6 +415,7 @@ export class HarnessRpcClient {
 
   private openConnection(): Promise<InitializeResult> {
     if(this.ws) this.disconnect();
+    if (this.manualClose) this.replayFailures = 0;
     this.manualClose = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -440,7 +447,7 @@ export class HarnessRpcClient {
           "live_block_delta_v1",
           "timeline_window_v1",
           "baseline_resume_v1",
-          "baseline_compact_v1",
+          ...(this.compactBaseline ? ["baseline_compact_v1"] : []),
           ...(supportsGzipDecompression() ? ["baseline_gzip_v1"] : []),
           "skeletal_tower_v1",
           "tier_matrix_v1",
@@ -480,7 +487,12 @@ export class HarnessRpcClient {
         if (this.ws !== ws || decodeFailed) return;
         const data = ev.data;
         if (typeof data === "string" && this.pendingFrames === 0) {
-          this.handleRawMessage(data);
+          try {
+            this.handleRawMessage(data);
+          } catch (err) {
+            decodeFailed = true;
+            this.handleFrameDecodeError(ws, err);
+          }
           return;
         }
         this.pendingFrames += 1;
@@ -535,6 +547,10 @@ export class HarnessRpcClient {
         // 4401 means revoked or expired: never reconnect, and tell the UI to return to pairing.
         if (ev?.code === 4401) {
           this.emitSessionRevoked();
+        } else if (!this.manualClose && this.replayFailures >= 3) {
+          this.manualClose = true;
+          this.discardPartialBaseline();
+          this.opts.onRecoveryPaused?.();
         } else if (!this.manualClose) {
           // 浏览器不暴露握手阶段的 HTTP 状态：没打开就失败时探一次 /auth/session
           // Browsers hide the upgrade status: probe /auth/session when the socket never opened.
@@ -858,6 +874,13 @@ export class HarnessRpcClient {
 
   private handleFrameDecodeError(ws: WsLike, err: unknown): void {
     if (this.ws !== ws) return;
+    if (err instanceof IncompleteBaselineError) {
+      // A checkpoint cannot repair missing earlier parts. Retry with whole bodies.
+      this.discardPartialBaseline();
+      this.appliedCursor = null;
+      this.compactBaseline = false;
+    }
+    this.replayFailures++;
     const detail = err instanceof Error ? err.message : String(err);
     this.opts.onStatusChange?.("error", detail);
     try {
@@ -944,6 +967,7 @@ export class HarnessRpcClient {
             log_epoch: logEpoch,
             gseq: baseline.cutGseq,
           };
+          this.replayFailures = 0;
           this.timelineSync?.resolve();
           this.opts.onNotification?.({ type: "baseline.commit", baseline, logEpoch });
         }
@@ -965,6 +989,7 @@ export class HarnessRpcClient {
               log_epoch: epoch,
               gseq: baseline.cutGseq,
             };
+            this.replayFailures = 0;
             this.timelineSync?.resolve();
             this.opts.onNotification?.({
               type: "baseline.commit",
@@ -975,6 +1000,7 @@ export class HarnessRpcClient {
         } else {
           this.subscribePhase = "live";
           this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
+          this.replayFailures = 0;
           this.timelineSync?.resolve();
           this.opts.onNotification?.({
             type: "resume.synced",

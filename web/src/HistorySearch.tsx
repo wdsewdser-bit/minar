@@ -1,9 +1,9 @@
-import { For, Show, createSignal, onCleanup } from "solid-js";
+import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import { Dialog, Icon } from "./ui.tsx";
 import { formatMessageTime } from "./messageTime.ts";
 import type { HarnessRpcClient } from "./rpcCore.ts";
 import {
-  historyHitText, historyQuery, readHistoryAnchor, readHistoryText, searchSessionHistory,
+  historyHitText, historyQuery, readHistoryAnchor, readHistoryText, searchHistoryBatch, type HistoryTarget, type ScopedHit,
   type HistorySearchHit, type HistoryTextPage,
 } from "./historySearchCore.ts";
 import "./history-search.css";
@@ -18,37 +18,47 @@ function HitSnippet(props: { hit: HistorySearchHit }) {
 
 export function HistorySearchDialog(props: {
   sessionId: string;
+  sessions?: HistoryTarget[];
   client: Pick<HarnessRpcClient, "call">;
   onJump: (hit: HistorySearchHit) => boolean;
   onClose: () => void;
 }) {
   const [input, setInput] = createSignal("");
   const [query, setQuery] = createSignal("");
-  const [hits, setHits] = createSignal<HistorySearchHit[]>([]);
-  const [cursor, setCursor] = createSignal<string | null>(null);
+  const [hits, setHits] = createSignal<ScopedHit[]>([]);
+  const [cross, setCross] = createSignal(false);
+  const [remaining, setRemaining] = createSignal<HistoryTarget[]>([]);
+  const [failed, setFailed] = createSignal<HistoryTarget[]>([]);
   const [skipped, setSkipped] = createSignal(0);
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal("");
-  const [anchor, setAnchor] = createSignal<HistorySearchHit>();
+  const [anchor, setAnchor] = createSignal<ScopedHit>();
   const [body, setBody] = createSignal<HistoryTextPage>();
   const [bodyBusy, setBodyBusy] = createSignal(false);
   const [bodyError, setBodyError] = createSignal("");
   let queryGeneration = 0, bodyGeneration = 0, composing = false;
   onCleanup(() => { queryGeneration++; bodyGeneration++; });
 
-  const search = async (text: string, more?: string) => {
+  const resetSearch = () => {
+    queryGeneration++;
+    setBusy(false); setQuery(""); setHits([]); setRemaining([]); setFailed([]); setSkipped(0); setErr("");
+  };
+  const search = async (text: string, more?: HistoryTarget[]) => {
     if (more && busy()) return;
+    if (!more) { resetSearch(); setQuery(text); }
     const generation = ++queryGeneration;
-    if (!more) { setQuery(text); setHits([]); setCursor(null); setSkipped(0); }
+    const sessions = props.sessions ?? [];
+    const here = sessions.find(s => s.session_id === props.sessionId) ?? {session_id:props.sessionId,title:"当前会话"};
+    const targets = more ?? (cross() ? [here,...sessions.filter(s => s.session_id !== here.session_id)] : [here]);
     setBusy(true);
     setErr("");
     try {
-      const page = await searchSessionHistory(props.client, props.sessionId, text, more);
-      if (generation !== queryGeneration) return;
-      if (more && page.next_cursor === more) throw new Error("搜索游标没有前进，请重新搜索。");
-      setHits(old => more ? [...old, ...page.hits] : page.hits);
-      setCursor(page.next_cursor);
-      setSkipped(old => old + page.skipped_messages);
+      const page = await searchHistoryBatch(props.client, text, targets, () => generation === queryGeneration);
+      if (!page || generation !== queryGeneration) return;
+      setHits(old => [...old, ...page.hits]);
+      setRemaining(page.remaining);
+      setFailed(old => [...old, ...page.failed]);
+      setSkipped(old => old + page.skipped);
     } catch (error) {
       if (generation === queryGeneration) setErr(errorLabel(error));
     } finally {
@@ -56,15 +66,15 @@ export function HistorySearchDialog(props: {
     }
   };
 
-  const read = async (hit: HistorySearchHit, nextOffset?: number) => {
+  const read = async (hit: ScopedHit, nextOffset?: number) => {
     const generation = ++bodyGeneration;
     if (nextOffset === undefined) { setAnchor(hit); setBody(undefined); }
     setBodyBusy(true);
     setBodyError("");
     try {
       const page = nextOffset === undefined
-        ? await readHistoryAnchor(props.client, props.sessionId, hit)
-        : await readHistoryText(props.client, props.sessionId, hit, nextOffset);
+        ? await readHistoryAnchor(props.client, hit.target.session_id, hit)
+        : await readHistoryText(props.client, hit.target.session_id, hit, nextOffset);
       if (generation !== bodyGeneration) return;
       setBody(old => nextOffset === undefined ? page : { ...page, text: (old?.text ?? "") + page.text });
     } catch (error) {
@@ -74,8 +84,8 @@ export function HistorySearchDialog(props: {
     }
   };
 
-  const viewHit = (hit: HistorySearchHit) => {
-    if (hit.archived || !props.onJump(hit)) void read(hit);
+  const viewHit = (hit: ScopedHit) => {
+    if (hit.target.session_id !== props.sessionId || hit.archived || !props.onJump(hit)) void read(hit);
   };
   const backToResults = () => {
     bodyGeneration++;
@@ -86,9 +96,10 @@ export function HistorySearchDialog(props: {
     queueMicrotask(() => searchInput?.focus({ preventScroll: true }));
   };
   let searchInput: HTMLInputElement | undefined;
+  onMount(() => queueMicrotask(() => searchInput?.focus({ preventScroll: true })));
 
   return (
-    <Dialog title={anchor() ? "历史消息 · 只读" : "搜索当前会话"} wide onClose={props.onClose}
+    <Dialog title={anchor() ? "历史消息 · 只读" : cross() ? "跨会话搜索" : "搜索当前会话"} wide onClose={props.onClose}
       footer={<button type="button" class="btn-secondary" onClick={props.onClose}>关闭</button>}>
       <Show when={anchor()} fallback={
         <div class="history-search">
@@ -99,35 +110,44 @@ export function HistorySearchDialog(props: {
             if (text && (!busy() || text !== query())) void search(text);
           }}>
             <input ref={searchInput} type="search" aria-label="搜索会话正文" placeholder="关键词，支持中文"
-              value={input()} onInput={e => setInput(e.currentTarget.value)}
+              value={input()} onInput={e => {
+                setInput(e.currentTarget.value);
+                if (query() && input().trim() !== query()) resetSearch();
+              }}
               onCompositionStart={() => { composing = true; }} onCompositionEnd={() => { composing = false; }} />
             <button type="submit" class="btn-primary" disabled={!historyQuery(input()) || (busy() && input().trim() === query())}>搜索</button>
           </form>
-          <p class="muted">搜索本会话保留的对话正文。输入 2–128 个字符，区分大小写。</p>
+          <Show when={(props.sessions?.length ?? 0) > 1}>
+            <label><input type="checkbox" checked={cross()} onChange={e => {
+              setCross(e.currentTarget.checked); resetSearch(); searchInput?.focus();
+            }} /> 跨会话（已加载目录中的 {props.sessions?.length} 个会话，含归档）</label>
+          </Show>
+          <p class="muted">输入 2–128 个字符，区分大小写。{cross() ? "按目录分批查找，其他会话的结果只读。" : "仅搜索本会话保留的对话正文。"}</p>
           <Show when={busy()}><p role="status">正在搜索…</p></Show>
           <Show when={err()}><p class="warn-text" role="alert">{err()}</p></Show>
-          <Show when={!busy() && !err() && query() && hits().length === 0 && !cursor()}><p role="status">没有找到匹配的消息。</p></Show>
+          <Show when={!busy() && !err() && query() && hits().length === 0 && !remaining().length && !failed().length}><p role="status">没有找到匹配的消息。</p></Show>
+          <Show when={failed().length}><p class="warn-text" role="status">{failed().length} 个会话搜索失败，结果不完整，请重新搜索。</p></Show>
           <Show when={skipped() > 0}><p class="muted">有 {skipped()} 条消息正文未能纳入搜索。</p></Show>
           <div class="history-search-results">
             <For each={hits()}>{hit =>
               <button class="btn-secondary history-hit" type="button" onClick={() => viewHit(hit)}>
-                <span class="history-hit-meta">{roleLabel(hit)} · {formatMessageTime(hit.at_ms)}
+                <span class="history-hit-meta">{cross() && (hit.target.title || "未命名会话") + " · "}{roleLabel(hit)} · {formatMessageTime(hit.at_ms)}
                   <Show when={hit.archived}> · 曾折叠或回退</Show>
                 </span>
                 <HitSnippet hit={hit} />
               </button>
             }</For>
-            <Show when={cursor()}>{more =>
+            <Show when={remaining().length}>
               <button class="btn-secondary" type="button" disabled={busy()}
-                onClick={() => void search(query(), more())}>
-                {hits().length ? "查看更早的结果" : "本页无匹配，继续搜索"}
+                onClick={() => void search(query(), remaining())}>
+                {cross() ? `继续查找（还有 ${remaining().length} 个会话未查完）` : hits().length ? "查看更早的结果" : "本批无匹配，继续搜索"}
               </button>
-            }</Show>
+            </Show>
           </div>
         </div>
       }>{(hit) => <>
         <button type="button" class="btn-link history-back" onClick={backToResults}><Icon name="back" size={14} />返回搜索结果</button>
-        <p class="muted">{roleLabel(hit())} · {formatMessageTime(hit().at_ms)} · #{hit().seq}
+        <p class="muted">{cross() && (hit().target.title || "未命名会话") + " · "}{roleLabel(hit())} · {formatMessageTime(hit().at_ms)} · #{hit().seq}
           <Show when={hit().archived}> · 曾折叠或回退，不会恢复到模型上下文</Show>
         </p>
         <HitSnippet hit={hit()} />

@@ -607,14 +607,19 @@ impl RuntimeService {
         self.registry.agy_mcp().hot_set_admission(true);
         self.registry.cache_keepalive.hot_probes.reopen();
         self.hot_drain.store(false, Ordering::Release);
+        // Restore only durable idle Claude baselines, never synthesize
+        // registration-bound API wire/cache state. A keeper failure must
+        // not turn a committed hot switch into a failed admission.
+        if let Err(error) = self.resume_cache_keepers() {
+            eprintln!("Could not restore idle cache keepers after GO: {error}");
+        }
         self.resume_pending_inputs().map_err(serr)?;
         self.resume_pending_job_notifications().map_err(serr)?;
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.wake_notifications();
         }
         // A hot start skips the boot-time provider check so the switch is not held up; run it now.
-        let registry = Arc::clone(&self.registry);
-        tokio::spawn(async move { registry.check_all().await });
+        self.registry.start_initial_provider_checks();
         Ok(())
     }
 
@@ -671,7 +676,7 @@ impl RuntimeService {
         let bridge_cb = bridge.clone();
         let sid_cb = sid.clone();
         let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
-            inner: stream,
+            inner: ready_deltas::backend(stream),
             dispatcher: self.dispatcher.clone(),
             session_id: sid.clone(),
             run_id: run.clone(),

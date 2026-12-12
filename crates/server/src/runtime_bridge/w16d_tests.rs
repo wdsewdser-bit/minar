@@ -688,3 +688,93 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     bridge.shutdown(Duration::from_secs(2)).await;
     f.shutdown().await;
 }
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_explicit_checkpoint_can_rearm_an_authorized_continuation() {
+    use super::w11_review_tests::{Fixture, command};
+    use crate::agy_mcp::window::AUTO_WAKE_KIND;
+    let f = Fixture::new();
+    let script = f._dir.path().join("auto-handoff-fixture.mjs");
+    std::fs::write(&script, r#"
+import assert from 'node:assert/strict';
+import readline from 'node:readline';
+const emit = x => console.log(JSON.stringify(x));
+let round = 0;
+readline.createInterface({input:process.stdin}).on('line', async line => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});
+return;
+  }
+  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
+  if (r.op !== 'send_turn') return;
+  const config = p.context_handoff;
+  const env = p.mcp_servers.harness.env;
+  const headers = {'content-type':'application/json','x-harness-mcp-token':env.HARNESS_MCP_TOKEN,
+'x-harness-window-nonce':config.nonce,'x-harness-mcp-catalog':config.catalog_id};
+  const post = async (url, data) => {
+const res = await fetch(url, {method:'POST',headers,body:JSON.stringify(data)});
+const reply = await res.json();
+assert.ok(res.ok, JSON.stringify(reply));
+return reply;
+  };
+  const control = (op, rest) => post(config.endpoint, {op,...rest});
+  await control('enabled');
+  const native = 'native-' + (++round);
+  assert.equal(config.after_turn, round > 1);
+  if (round > 1) {
+    const plan = await control('prepare_auto');
+    assert.equal(plan.switch, true, JSON.stringify(plan));
+    assert.equal(plan.old, 'native-' + (round - 1));
+    assert.ok(plan.prompt.includes('Verify phase ' + round));
+    await control('commit', {native,token:plan.token,system_prompt:p.system_prompt});
+    emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id:plan.old}});
+    await control('observe',{native,request:'start-'+round,tokens:8000});
+  }
+  await control('observe',{native,request:'end-'+round,tokens:180000});
+  const tool = async (tool, args) => {
+    const reply = await post(env.HARNESS_MCP_ENDPOINT,{tool,arguments:args});
+    assert.equal(reply.is_error,false,JSON.stringify(reply));
+  };
+  if (round === 2) await tool('run_code',{code:'return 1;'});
+  if (round < 3) await tool('ledger_append',{task_id:'task',title:'Verify project',status:'in_progress',
+    text:'Completed phase '+round,next_step:'Verify phase '+(round+1),continue_after_turn:true});
+  const text = 'Phase ' + round + ' verified.';
+  await control('complete', {normal:true});
+  emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:native,uuid:'anchor-'+round,message:{content:[{type:'text',text}]}}});
+  emit({type:'event',event:'stream_message',data:{type:'result',session_id:native,is_error:false,result:text}});
+  emit({type:'event',event:'turn_completed',data:{session_id:native,is_error:false}});
+  emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+});
+"#).unwrap();
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+    }));
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec!["one".into()], has_key: true, provider: None,
+    });
+    let sid = f.service.session_create(&f.admin, command("auto-handoff-session", json!({
+        "workspace_id":"isolated", "features_override":{"enable_claude_in_turn_handoff":true,"enable_skeletal_handoff":true}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.service.turn_send(&f.admin, command("auto-handoff-turn", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Verify all three phases."}]
+    }))).await.unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let runs = f.events(&sid, "run.finished");
+            if runs.len() == 3 || runs.iter().any(|run| run["status"] != "succeeded") { break runs; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("runs={:?} reminders={:?} handoff={:?}", f.events(&sid,"run.finished"),
+        f.events(&sid,"context.bridge_auto_handoff_planned"), f.events(&sid,"context.bridge_handoff_failed")));
+    assert_eq!(finished.len(), 3, "{finished:?}");
+    assert!(finished.iter().all(|run| run["status"] == "succeeded"), "{finished:?}");
+    assert_eq!(f.events(&sid, "context.bridge_handoff").len(), 2);
+    assert_eq!(f.events(&sid, "context.bridge_auto_handoff_planned").len(), 2);
+    assert_eq!(f.events(&sid, "input.enqueued").iter().filter(|e| e["notification"]["kind"] == AUTO_WAKE_KIND).count(), 2);
+    assert!(f.events(&sid, "message.finalized").iter().any(|e| e["text"] == "Phase 3 verified."));
+    bridge.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
+}

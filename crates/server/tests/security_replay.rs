@@ -4051,3 +4051,22 @@ fn lagging_subscription_reaches_terminal_after_thousands_of_message_parts() {
     assert_eq!(received, PARTS);
     assert!(saw_terminal);
 }
+
+#[test]
+fn content_cursor_observes_unicode_and_invalidation_on_newer_event() {
+    let f = Fixture::new();
+    let d = &f.server.dispatcher;
+    let append = |text: &str| {
+        let blob = f.server.auth.store.put_blob(text.as_bytes(), "text/plain").unwrap();
+        f.append("s-a", "message.finalized", json!({"message_id":"unicode","role":"assistant","content_ref":blob,"complete":true}));
+    };
+    let page = |offset: u64| d.message_content(json!({"session_id":"s-a","message_id":"unicode","offset":offset,"limit":2}));
+    append("简🦀z文😀");
+    assert_eq!(page(0).unwrap(), json!({"text":"简🦀","next_offset":2}));
+    assert_eq!(page(2).unwrap(), json!({"text":"z文","next_offset":4}));
+    append("新版本到改");
+    assert_eq!(page(4).unwrap(), json!({"text":"改","next_offset":null}));
+    assert_eq!(page(5).unwrap(), json!({"text":"","next_offset":null}));
+    assert!(page(6).is_err());
+    assert!(page(u64::MAX).is_err());
+}

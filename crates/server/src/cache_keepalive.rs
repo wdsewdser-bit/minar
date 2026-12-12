@@ -788,34 +788,6 @@ impl ProviderRegistry {
         if now > wake.saturating_add(grace_ms) { return None; }
         Some((wake.saturating_sub(self.clock.now_ms()).max(0) as u64).div_ceil(1000))
     }
-    pub(crate) fn keeper_quota(&self, req: &PreparedRequest) -> Option<f64> {
-        let kind = self.get_provider(req.provider_id.as_str())?.kind;
-        if !matches!(
-            kind.as_str(),
-            "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge" | "agy"
-        ) {
-            return None;
-        }
-        // Only an actually reported five-hour window participates, never infer weekly utilization.
-        let report = crate::usage::get(self);
-        report["quota_buckets"]
-            .as_array()?
-            .iter()
-            .filter(|b| {
-                b["provider_id"] == req.provider_id.as_str()
-                    || b["provider_class"] == crate::usage::provider_class(&kind)
-            })
-            .flat_map(|b| b["windows"].as_array().into_iter().flatten())
-            .filter(|w| {
-                (kind.starts_with("claude") && w["id"] == "five_hour")
-                    || w["kind"] == "five_hour"
-                    || w["window_seconds"] == 18000
-                    || w["window_minutes"] == 300
-                    || w["id"].as_str().is_some_and(|id| id.contains("5h"))
-            })
-            .filter_map(|w| w["used_percent"].as_f64())
-            .reduce(f64::max)
-    }
     pub(crate) fn keeper_probe(
         &self,
         req: PreparedRequest,

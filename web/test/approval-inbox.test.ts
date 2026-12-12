@@ -28,3 +28,13 @@ test("inbox lookup only reads the snapshot and does not confuse missing response
   await assert.rejects(readApprovalInbox(fetch({ ...empty, items: [null] })), /格式不匹配/);
   await assert.rejects(readApprovalInbox(fetch({ ...empty, items: [{ ...nonempty.items[0], pending_count: 0 }] })), /格式不匹配/);
 });
+
+import { approvalBadge } from "../src/approvalInboxCore.ts";
+test("badge counts pending decisions, not conversations, and exposes truncated lower bounds", () => {
+  const item = (n:number) => ({pending_count:n,session_id:String(n),title:"",next_expires_at_ms:200});
+  const snapshot = {items:[item(3), item(5)], truncated:false, as_of_ms:100};
+  assert.equal(approvalBadge(snapshot),"8");
+  assert.equal(approvalBadge({...snapshot,truncated:true}),"8+");
+  assert.equal(approvalBadge({...snapshot,items:[item(120)]}),"99+");
+  assert.equal(approvalBadge({...snapshot,items:[]}),"");
+});

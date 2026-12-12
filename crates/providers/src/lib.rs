@@ -17,6 +17,7 @@ pub mod chat_completions;
 pub mod chatgpt;
 pub mod gemini_native;
 pub mod responses;
+mod response_observation;
 pub mod stream;
 pub(crate) mod process_job;
 pub mod tool_activity;

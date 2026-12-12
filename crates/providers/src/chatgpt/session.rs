@@ -1,4 +1,7 @@
 //! Local accounts, cancellable browser/device attempts, vault-only persistence.
+#[path = "persistent_handoff.rs"]
+mod handoff;
+pub use handoff::PersistentHandoff;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
@@ -14,7 +17,7 @@ use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireReq
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -36,6 +39,7 @@ struct Account {
     auth: Arc<AuthManager>,
     quota: Arc<Mutex<QuotaSnapshot>>,
     usage_attempt: Arc<AtomicU64>,
+    needs_login: Arc<AtomicBool>,
 }
 
 impl Account {
@@ -49,12 +53,20 @@ impl Account {
     fn usage_pressure(&self, now: i64) -> Option<f64> {
         let quota = self.quota.lock().unwrap();
         quota.windows.iter().filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
-            .map(|w| if w.reset_at_ms.is_some_and(|at| at <= now) { 0.0 } else { w.used_percent })
+            .filter(|w| (0..=300_000).contains(&now.saturating_sub(w.observed_at_ms)))
+            .filter(|w| w.reset_at_ms.is_none_or(|at| at > now))
+            .map(|w| w.used_percent)
             .max_by(f64::total_cmp)
     }
+    fn eligible(&self, now: i64) -> bool {
+        !self.needs_login.load(Ordering::Acquire) && self.cooldown(now).is_none()
+            && self.usage_pressure(now).is_none_or(|used| used < 100.0)
+    }
+
     fn quota_reset(&self, now: i64) -> Option<i64> {
         let quota = self.quota.lock().unwrap();
         let windows = || quota.windows.iter().filter(|w| w.limit_id == "codex" && matches!(w.window_minutes, 300 | 10080))
+            .filter(|w| (0..=300_000).contains(&now.saturating_sub(w.observed_at_ms)))
             .filter_map(|w| Some((w.used_percent, w.reset_at_ms.filter(|at| *at > now)?)));
         windows().filter(|(used, _)| *used >= 100.0).map(|(_, at)| at).max()
             .or_else(|| windows().max_by(|a,b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
@@ -76,8 +88,24 @@ impl Accounts {
     fn active(&self) -> Option<&Account> {
         self.entries.iter().find(|a| Some(&a.record.key) == self.active.as_ref())
     }
+    /// Choose only from configured accounts. Prefer a fresh low reading over an
+    /// unknown one; ties retain the user's configured order.
+    fn alternate(&self, failed: &Account, now: i64) -> Option<&Account> {
+        self.entries.iter()
+            .filter(|candidate| candidate.record.key != failed.record.key && candidate.eligible(now))
+            .map(|candidate| (candidate, candidate.usage_pressure(now).unwrap_or(f64::INFINITY)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(candidate, _)| candidate)
+    }
+
     fn all_cooling(&self, now: i64) -> ProviderError {
-        let recovery = self.entries.iter().filter_map(|a| a.cooldown(now)).min_by_key(|c| c.until).expect("all accounts cooling");
+        let Some(recovery) = self.entries.iter().filter(|a| !a.needs_login.load(Ordering::Acquire))
+            .filter_map(|a| a.cooldown(now).or_else(|| {
+                a.usage_pressure(now).filter(|used| *used >= 100.0)?;
+                let reset = a.quota_reset(now);
+                Some(Cooldown { until: reset.unwrap_or(now + 300_000), estimated: reset.is_none() })
+            })).min_by_key(|c| c.until)
+        else { return provider_error(AuthError::LoginRequired); };
         let at = chrono::DateTime::from_timestamp_millis(recovery.until).map(|t| t.to_rfc3339()).unwrap_or_else(|| recovery.until.to_string());
         ProviderError::RateLimited {
             message: format!("All ChatGPT accounts are cooling down; earliest recovery {at}{}", if recovery.estimated { " (local estimate)" } else { "" }),
@@ -101,6 +129,8 @@ pub struct ChatGptSession {
     #[cfg(feature = "test-support")]
     test_quota_alternate: AtomicBool,
     loaded: AtomicBool,
+    discovery_epoch: AtomicU64,
+    rotations: tokio::sync::watch::Sender<()>,
     storage: Arc<dyn AccountVault>,
     operation: tokio::sync::Mutex<()>,
     pending: Mutex<Option<CancellationToken>>,
@@ -112,6 +142,7 @@ pub struct ChatGptSession {
     prepared: Arc<Mutex<PreparedAdapters>>,
     #[cfg(feature = "test-support")]
     test_quota: Arc<Mutex<QuotaSnapshot>>,
+    stream_client: OnceLock<reqwest::Client>,
     oauth: Arc<NativeOAuth>,
     #[cfg(test)]
     transport: Option<Arc<dyn crate::HttpTransport>>,
@@ -125,6 +156,8 @@ impl Default for ChatGptSession {
             #[cfg(feature = "test-support")]
             test_quota_alternate: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
+            discovery_epoch: AtomicU64::new(0),
+            rotations: tokio::sync::watch::channel(()).0,
             storage: Arc::new(OsAccountVault),
             operation: tokio::sync::Mutex::new(()),
             pending: Mutex::new(None),
@@ -136,6 +169,7 @@ impl Default for ChatGptSession {
             prepared: Default::default(),
             #[cfg(feature = "test-support")]
             test_quota: Default::default(),
+            stream_client: OnceLock::new(),
             oauth: Arc::new(NativeOAuth::default()),
             #[cfg(test)]
             transport: None,
@@ -164,6 +198,7 @@ impl ChatGptSession {
             auth,
             quota: Default::default(),
             usage_attempt: Default::default(),
+            needs_login: Default::default(),
         })
     }
 
@@ -324,6 +359,7 @@ impl ChatGptSession {
     pub fn models(&self) -> Vec<String> {
         self.models.lock().unwrap().clone()
     }
+    #[cfg(test)]
     fn auth(&self) -> Result<Arc<AuthManager>, AuthError> {
         self.active().map(|account| account.auth)
     }
@@ -342,11 +378,7 @@ impl ChatGptSession {
         }
         let accounts = self.accounts.lock().unwrap();
         let now = quota_now_ms();
-        accounts.auto_rotate && accounts.active.as_ref().is_some_and(|active| {
-            accounts.entries.iter().any(|other| &other.record.key != active
-                && other.cooldown(now).is_none()
-                && other.usage_pressure(now).is_none_or(|used| used < 100.0))
-        })
+        accounts.auto_rotate && accounts.active().is_some_and(|active| accounts.alternate(active, now).is_some())
     }
 
     #[cfg(feature = "test-support")]
@@ -360,9 +392,9 @@ impl ChatGptSession {
         let accounts = self.accounts.lock().unwrap();
         let now = quota_now_ms();
         if accounts.auto_rotate {
-            accounts.entries.iter().any(|account| account.cooldown(now).is_none())
+            accounts.entries.iter().any(|account| account.eligible(now))
         } else {
-            accounts.active().is_some()
+            accounts.active().is_some_and(|account| account.eligible(now))
         }
     }
 
@@ -380,6 +412,13 @@ impl ChatGptSession {
         *self.test_account.lock().unwrap() = Some(id.to_owned());
     }
 
+    /// For an existing saved route, local readiness does not require a
+    /// metadata round trip. The actual send still authenticates normally.
+    pub async fn local_account_ready(&self) -> bool {
+        let _op = self.operation.lock().await;
+        self.load().is_ok() && self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire))
+    }
+
     pub async fn status(&self) -> Result<Value, AuthError> {
         let _op = self.operation.lock().await;
         self.load()?;
@@ -389,6 +428,7 @@ impl ChatGptSession {
         let list: Vec<_> = accounts.entries.iter().map(|a| {
             let cooldown = a.cooldown(now);
             json!({
+            "needs_login": a.needs_login.load(Ordering::Acquire),
             "key": a.record.key, "email": a.record.email, "display_name": a.record.display_name,
             "added_at_ms": a.record.added_at_ms, "active": Some(&a.record.key) == accounts.active.as_ref(),
             "plan_type": a.record.plan_type, "workspace_id": a.record.workspace_id, "workspace_name": a.record.workspace_name,
@@ -399,14 +439,16 @@ impl ChatGptSession {
         })}).collect();
         Ok(json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list, "auto_rotate": accounts.auto_rotate, "fast_mode": accounts.fast_mode}))
     }
+    pub fn subscribe_rotations(&self) -> tokio::sync::watch::Receiver<()> {
+        self.rotations.subscribe()
+    }
+
     pub async fn discover(&self) -> Result<Vec<String>, AuthError> {
-        // Serialize with logout/account switches, but token refresh remains single-flight in AuthManager.
-        let _op = self.operation.lock().await;
-        self.load()?;
-        let account = self.active()?;
+        self.discover_with(Self::fetch_models).await
+    }
+
+    async fn fetch_models(account: Account) -> Result<Value, AuthError> {
         let auth = &account.auth;
-        // A failed refresh must not keep offering unverified Persistent support.
-        *self.persistent_policy.lock().unwrap() = None;
         let token = auth.access_token(auth::unix_now()).await?;
         let response = native::client()
             .get(format!("{}/models", native::BASE_URL))
@@ -424,13 +466,46 @@ impl ChatGptSession {
                 AuthError::Temporary
             });
         }
-        let value: Value = response
-            .json()
-            .await
-            .map_err(|_| AuthError::InvalidTokens)?;
-        let models = value["models"]
-            .as_array()
-            .ok_or(AuthError::InvalidTokens)?
+        response.json().await.map_err(|_| AuthError::Temporary)
+    }
+
+    async fn discover_with<F, Fut>(&self, fetch: F) -> Result<Vec<String>, AuthError>
+    where
+        F: FnOnce(Account) -> Fut,
+        Fut: std::future::Future<Output = Result<Value, AuthError>>,
+    {
+        // Capture identity under the operation lock, then release it for OAuth
+        // and catalog I/O. Never publish a late response after a switch/relogin.
+        let (account, epoch) = {
+            let _op = self.operation.lock().await;
+            self.load()?;
+            let account = self.active()?;
+            (account, self.discovery_epoch.fetch_add(1, Ordering::AcqRel) + 1)
+        };
+        let result = fetch(account.clone()).await;
+        let _op = self.operation.lock().await;
+        if self.discovery_epoch.load(Ordering::Acquire) != epoch
+            || !self.active().is_ok_and(|a| Arc::ptr_eq(&a.auth, &account.auth))
+        {
+            return Err(AuthError::DiscoverySuperseded);
+        }
+        let value = match result {
+            Ok(value) => value,
+            // A transport interruption is not a capability revocation. Preserve
+            // only this account's previously confirmed policy; never infer one.
+            Err(e @ (AuthError::Temporary | AuthError::KeyringUnavailable)) => return Err(e),
+            Err(error) => {
+                account.needs_login.store(true, Ordering::Release);
+                self.clear_models();
+                return Err(error);
+            }
+        };
+        let catalog = value["models"].as_array().ok_or(AuthError::Temporary)?;
+        self.apply_catalog(&account, catalog)
+    }
+
+    fn apply_catalog(&self, account: &Account, catalog: &[Value]) -> Result<Vec<String>, AuthError> {
+        let models = catalog
             .iter()
             .filter(|m| m["visibility"].as_str() != Some("hide"))
             .filter_map(|m| m["slug"].as_str())
@@ -438,12 +513,14 @@ impl ChatGptSession {
             .map(str::to_owned)
             .collect::<Vec<_>>();
         if models.is_empty() {
+            self.clear_models();
             return Err(AuthError::InvalidTokens);
         }
-        *self.persistent_policy.lock().unwrap() = value["models"].as_array().unwrap()
+        account.needs_login.store(false, Ordering::Release);
+        *self.persistent_policy.lock().unwrap() = catalog
             .iter().find_map(super::persistent::Policy::from_model)
-            .map(|policy| (account.record.key, policy));
-        let metadata=value["models"].as_array().unwrap().iter().filter_map(|model| {
+            .map(|policy| (account.record.key.clone(), policy));
+        let metadata=catalog.iter().filter_map(|model| {
             let id=model["slug"].as_str()?;
             let levels=model["supported_reasoning_levels"].as_array().into_iter().flatten().filter_map(|v|v["effort"].as_str()).filter(|s| *s != "persistent").map(|s|if s=="none" {"off"}else{s}).collect::<Vec<_>>();
             let supports_vision = model["input_modalities"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("image")));
@@ -471,7 +548,13 @@ impl ChatGptSession {
             c.cancel();
         }
     }
+    fn rotated(&self) {
+        self.clear_models();
+        self.rotations.send_replace(());
+    }
+
     fn clear_models(&self) {
+        self.discovery_epoch.fetch_add(1, Ordering::AcqRel);
         self.models.lock().unwrap().clear();
         self.model_capabilities.lock().unwrap().clear();
         *self.persistent_policy.lock().unwrap() = None;
@@ -594,29 +677,37 @@ impl ChatGptSession {
         let now = quota_now_ms();
         let Some(active) = accounts.active() else { return Ok(()); };
         let Some(used) = active.usage_pressure(now).filter(|used| *used >= 90.0) else { return Ok(()); };
-        let next = accounts.entries.iter().filter(|a| a.cooldown(now).is_none())
-            .filter_map(|a| Some((a.usage_pressure(now)?, &a.record.key)))
-            .filter(|(candidate, _)| *candidate < used)
-            .min_by(|a,b| a.0.total_cmp(&b.0));
-        if let Some((_, key)) = next {
+        if let Some(next) = accounts.alternate(active, now)
+            .filter(|a| a.usage_pressure(now).is_some_and(|pressure| pressure < used))
+        {
             let mut index = accounts.index();
-            index.active = Some(key.clone());
+            index.active = Some(next.record.key.clone());
             self.storage.store_index(&index)?;
             accounts.active = index.active;
+            self.rotated();
         }
         Ok(())
     }
 
-    async fn select_available(&self, next: &Account) -> Result<(), AuthError> {
+    async fn replacement_for(&self, bound: &Account) -> Result<Option<Account>, ProviderError> {
         let _op = self.operation.lock().await;
         let mut accounts = self.accounts.lock().unwrap();
-        if !accounts.auto_rotate || accounts.active.as_ref() == Some(&next.record.key) { return Ok(()); }
-        if !accounts.entries.iter().any(|a| Arc::ptr_eq(&a.auth, &next.auth) && a.cooldown(quota_now_ms()).is_none()) { return Err(AuthError::AccountNotFound); }
-        let mut index = accounts.index();
-        index.active = Some(next.record.key.clone());
-        self.storage.store_index(&index)?;
-        accounts.active = index.active;
-        Ok(())
+        let now = quota_now_ms();
+        if !accounts.auto_rotate { return Ok(None); }
+        let Some(current) = accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &bound.auth)) else {
+            return Err(provider_error(AuthError::LoginRequired));
+        };
+        // An authentication failure is not permission to retry with a different identity.
+        if current.needs_login.load(Ordering::Acquire) || current.eligible(now) { return Ok(None); }
+        let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
+        if accounts.active.as_ref() == Some(&bound.record.key) {
+            let mut index = accounts.index();
+            index.active = Some(next.record.key.clone());
+            self.storage.store_index(&index).map_err(provider_error)?;
+            accounts.active = index.active;
+            self.rotated();
+        }
+        Ok(Some(next))
     }
 
     async fn on_exhausted(&self, failed: &Account, error: &ProviderError, retry: bool) -> Result<Option<Account>, ProviderError> {
@@ -634,14 +725,16 @@ impl ChatGptSession {
         let cooldown = Cooldown { until: reset.unwrap_or(now + 300_000), estimated: reset.is_none() };
         let mut index = accounts.index();
         index.accounts[position].cooldown = Some(cooldown);
-        let next = (1..accounts.entries.len()).map(|offset| (position + offset) % accounts.entries.len())
-            .map(|i| &accounts.entries[i]).find(|a| a.cooldown(now).is_none()).cloned();
+        let next = accounts.alternate(failed, now).cloned();
         if accounts.active.as_deref() == Some(failed.record.key.as_str()) {
             if let Some(a) = &next { index.active = Some(a.record.key.clone()); }
         }
         self.storage.store_index(&index).map_err(provider_error)?;
         accounts.entries[position].record.cooldown = Some(cooldown);
-        accounts.active = index.active;
+        if accounts.active != index.active {
+            accounts.active = index.active;
+            self.rotated();
+        }
         if next.is_none() { return Err(accounts.all_cooling(now)); }
         Ok(next.filter(|_| retry))
     }
@@ -818,25 +911,24 @@ impl ChatGptSession {
             prepared: self.prepared.clone(),
         })
     }
-    fn adapter(
-        &self,
-        resolver: Option<Arc<dyn ImageResolver>>,
-    ) -> Result<ChatGptProvider, AuthError> {
-        self.adapter_for(&self.active()?, resolver)
-    }
-
     fn adapter_for(&self, account: &Account, resolver: Option<Arc<dyn ImageResolver>>) -> Result<ChatGptProvider, AuthError> {
         let quota = account.quota.clone();
-        let transport = crate::ReqwestTransport::with_client(
-            reqwest::Client::builder()
+        // Share sockets/TLS only. Observers, credentials and prepared replay
+        // bindings stay scoped to the account that actually sent the request.
+        let client = if let Some(client) = self.stream_client.get() {
+            client
+        } else {
+            let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))
                 .build()
-                .map_err(|_| AuthError::Temporary)?,
-        )
-        .with_header_observer(Arc::new(move |headers| {
-            quota.lock().unwrap().observe(headers, quota_now_ms());
-        }));
+                .map_err(|_| AuthError::Temporary)?;
+            self.stream_client.get_or_init(|| client)
+        };
+        let transport = crate::ReqwestTransport::with_client(client.clone())
+            .with_header_observer(Arc::new(move |headers| {
+                quota.lock().unwrap().observe(headers, quota_now_ms());
+            }));
         let transport: Arc<dyn crate::HttpTransport> = Arc::new(transport);
         #[cfg(test)]
         let transport = self.transport.clone().unwrap_or(transport);
@@ -863,21 +955,32 @@ struct SessionProvider {
 }
 impl RequestProvider for SessionProvider {
     fn capabilities(&self) -> RequestCapabilities {
-        self.session
-            .adapter(self.resolver.clone())
-            .map(|p| p.capabilities())
-            .unwrap_or_else(|_| {
-                let mut c = crate::ResponsesProvider::new(crate::ResponsesConfig {
-                    strip_historical_thinking: false,
-                    ..Default::default()
-                }).capabilities();
-                c.reports_cache_write = false;
-                c.rewind_available = false;
-                c
-            })
+        ChatGptProvider::subscription_capabilities()
     }
     fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
         let account = self.session.active().map_err(provider_error)?;
+        // The handoff is a local checkpoint, not permission to forward an old
+        // account's encrypted reasoning. Preserve public text and tool history.
+        if let Some(boundary) = r.messages.iter().rposition(|m| m.native_items.iter().any(|item|
+            item.backend == "harness" && item.kind == "job_notification"
+                && item.payload["kind"] == "quota.resume" && item.payload["persistent_handoff"].is_object()))
+        {
+            if !self.session.is_persistent_run(r.run_id.as_str())
+                && r.messages[boundary + 1..].iter().all(|m| m.role != harness_types::Role::User)
+            {
+                let target = r.messages[boundary].native_items.iter().find_map(|item|
+                    item.payload["persistent_handoff"]["to"].as_str().and_then(|to| to.strip_prefix("gpt:")));
+                if target != Some(account.record.key.as_str())
+                    || r.thinking != harness_types::ThinkingLevel::Persistent
+                    || !self.session.persistent_target_ready(&account.record.key)
+                {
+                    return Err(super::persistent::unavailable());
+                }
+            }
+            for message in &mut r.messages[..boundary] {
+                message.native_items.retain(|i| i.kind != "reasoning");
+            }
+        }
         let deadline = if r.thinking == harness_types::ThinkingLevel::Persistent {
             if r.model_id != super::persistent::MODEL || r.quota_bucket_id.0 == "prefetch" {
                 return Err(super::persistent::unavailable());
@@ -979,15 +1082,8 @@ impl RequestProvider for SessionProvider {
                     return Err(super::persistent::unavailable());
                 }
             }
-            let replacement = {
-                let accounts = session.accounts.lock().unwrap();
-                let now = quota_now_ms();
-                if !persistent && accounts.auto_rotate && accounts.entries.iter().any(|a| Arc::ptr_eq(&a.auth, &account.auth) && a.cooldown(now).is_some()) {
-                    Some(accounts.entries.iter().find(|a| a.cooldown(now).is_none()).cloned().ok_or_else(|| accounts.all_cooling(now))?)
-                } else { None }
-            };
+            let replacement = if persistent { None } else { session.replacement_for(&account).await? };
             if let Some(next) = replacement {
-                session.select_available(&next).await.map_err(provider_error)?;
                 provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
                 account = next;
                 session.apply_service_tier(&mut r, &account)?;
@@ -995,6 +1091,9 @@ impl RequestProvider for SessionProvider {
             let mut replay_wire = r.clone();
             let result = match provider.start(r.clone(), c.clone()).await {
                 Err(error) => {
+                    if matches!(error, ProviderError::AuthRequired { .. }) {
+                        account.needs_login.store(true, Ordering::Release);
+                    }
                     if persistent { return Err(error); }
                     let Some(next) = session.on_exhausted(&account, &error, true).await? else { return Err(error); };
                     provider = Arc::new(session.adapter_for(&next, resolver).map_err(provider_error)?);
@@ -1002,12 +1101,19 @@ impl RequestProvider for SessionProvider {
                     session.apply_service_tier(&mut r, &account)?;
                     replay_wire = r.clone();
                     match provider.start(r, c).await {
-                        Err(error) => { session.on_exhausted(&account, &error, false).await?; return Err(error); }
+                        Err(error) => {
+                            if matches!(error, ProviderError::AuthRequired { .. }) {
+                                account.needs_login.store(true, Ordering::Release);
+                            }
+                            session.on_exhausted(&account, &error, false).await?;
+                            return Err(error);
+                        }
                         ok => ok,
                     }
                 }
                 ok => ok,
             };
+            account.needs_login.store(false, Ordering::Release);
             let account_ref = metering_account_ref(&account.record.key);
             if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_,_)| k == &key) {
                 *binding = (key, account, provider, Some(replay_wire.payload));
@@ -1041,6 +1147,9 @@ impl futures_core::Stream for MeteredAccountStream {
 }
 
 fn provider_error(e: AuthError) -> ProviderError {
+    if matches!(e, AuthError::Temporary | AuthError::KeyringUnavailable) {
+        return ProviderError::Transport { message: e.to_string(), retryable: e == AuthError::Temporary };
+    }
     ProviderError::AuthRequired {
         message: format!("{e}; sign in again or explicitly select CPA / API key"),
     }

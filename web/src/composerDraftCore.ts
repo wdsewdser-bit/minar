@@ -1,4 +1,5 @@
 import { createSignal } from "solid-js";
+import { LocalDrafts } from "./localDrafts.ts";
 
 export interface SubmittedDraft {
   session: string | undefined;
@@ -12,6 +13,77 @@ export class ComposerDrafts {
   private version = 0;
   private rows = createSignal(new Map<string | undefined, { text: string; version: number }>());
 
+  private storage?: LocalDrafts;
+  private enabled = createSignal(false);
+  private onError?: (detail:string) => void;
+  private inFlight = new Set<number>();
+  localEnabled = () => this.enabled[0]();
+
+  private withStore(fn: (storage: LocalDrafts) => void) {
+    try {
+      if (this.storage) fn(this.storage);
+    } catch (e) {
+      this.onError?.(e instanceof Error && e.message.startsWith("草稿超过") ? e.message : "本机草稿存储不可用，请检查浏览器权限和空间。");
+    }
+  }
+
+  bind(storage: Storage | undefined, epoch: string, device: string, onError: (detail: string) => void) {
+    this.onError = onError;
+    this.storage = storage && epoch && device ? new LocalDrafts(storage, epoch, device) : undefined;
+    this.enabled[1](false);
+    this.withStore(db => this.enabled[1](db.enabled()));
+  }
+
+  clearOwner() {
+    this.withStore(db => db.setEnabled(false));
+    this.storage = undefined;
+    this.enabled[1](false);
+    this.rows[1](new Map());
+    this.inFlight.clear();
+  }
+
+  enableLocal(enabled: boolean) {
+    if (!this.storage) { this.onError?.("无法使用本机草稿存储。"); return; }
+    this.withStore(db => {
+      db.setEnabled(enabled);
+      this.enabled[1](enabled);
+      if (enabled) {
+        for (const [sid, row] of this.rows[0]()) {
+          if (sid && row.text && !this.inFlight.has(row.version)) db.write(sid, row.text);
+        }
+      }
+    });
+  }
+
+  recoverLocal(session: string): boolean {
+    if (!this.localEnabled() || this.rows[0]().has(session)) return false;
+    let restored = false;
+    this.withStore(db => {
+      const text = db.read(session);
+      if (!text) return;
+      this.rows[1](old => new Map(old).set(session, {text, version: ++this.version}));
+      restored = true;
+    });
+    return restored;
+  }
+
+  forget(session: string) {
+    this.rows[1](old => { const rows = new Map(old); rows.delete(session); return rows; });
+    if (this.localEnabled()) this.withStore(db => db.write(session, ""));
+  }
+
+  // Reload must not turn an unconfirmed send into an apparently unsent draft.
+  submitting(sent: SubmittedDraft) {
+    if (!sent.session || !sent.version) return;
+    this.inFlight.add(sent.version);
+    if (this.localEnabled()) this.withStore(db => db.write(sent.session!, "", sent.text));
+  }
+  notSent(sent: SubmittedDraft) {
+    this.inFlight.delete(sent.version);
+    if (sent.session && this.localEnabled() && this.rows[0]().get(sent.session)?.version === sent.version)
+      this.withStore(db => db.write(sent.session!, sent.text));
+  }
+
   get(session: string | undefined): string { return this.rows[0]().get(session)?.text ?? ""; }
 
   hasDraft(): boolean {
@@ -20,7 +92,9 @@ export class ComposerDrafts {
   }
 
   set(session: string | undefined, text: string): void {
+    const previous = this.get(session);
     const row = { text, version: ++this.version };
+    if (session && this.localEnabled()) this.withStore(db => db.write(session, text, previous));
     this.rows[1](old => new Map(old).set(session, row));
   }
 
@@ -38,6 +112,7 @@ export class ComposerDrafts {
     const next = new Map(rows);
     next.delete(undefined);
     next.set(session, row);
+    if (this.localEnabled()) this.withStore(db => db.write(session, row.text));
     this.rows[1](next);
     return true;
   }
@@ -48,6 +123,7 @@ export class ComposerDrafts {
   }
 
   confirm(sent: SubmittedDraft, remove: (key: string) => void): void {
+    this.inFlight.delete(sent.version);
     if (this.rows[0]().get(sent.session)?.version === sent.version) this.set(sent.session, "");
     for (const key of sent.attachmentKeys) remove(key);
   }

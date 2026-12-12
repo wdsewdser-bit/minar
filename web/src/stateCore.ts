@@ -22,6 +22,12 @@ import type {
   TimelineMessage,
 } from "./types.ts";
 
+// Only transient banners are bounded; never evict durable notification turns or approvals.
+export const NOTICE_LIMIT = 5;
+function pushNotice(notices: string[], message: string) {
+  return notices.includes(message) ? notices : [...notices.slice(1 - NOTICE_LIMIT), message];
+}
+
 function jobNotification(data: Record<string, unknown>): JobNotification | undefined {
   return data.role === "system_notification" && typeof data.notification === "object" && data.notification !== null
     ? data.notification as JobNotification : undefined;
@@ -530,8 +536,8 @@ export type StateAction =
       device: { id: string; scopes: DeviceScope[] };
       advertisedMethods: string[];
     }
-  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string }
-  | { type: "event.received"; event: DurableEvent }
+  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string; keepHome?: boolean }
+  | { type: "event.received"; event: DurableEvent; keepHome?: boolean }
   | { type: "session.history_prepended"; sessionId: string; before: string; events: DurableEvent[]; earlier?: string }
   | { type: "tool.content.loaded"; sessionId: string; seq: string; fields: Record<string, unknown> }
   | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string; field?: "text" | "reasoning" }
@@ -540,7 +546,7 @@ export type StateAction =
   | { type: "watermark.update"; cursor: Cursor }
   | { type: "session.select"; sessionId: string; title?: string }
   | { type: "session.history_loaded"; sessionId: string; events: DurableEvent[] }
-  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[]; openedArchive?: string | null }
+  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[]; openedArchive?: string | null; keepHome?: boolean }
   | { type: "session.deleted"; sessionId: string }
   | { type: "capability.unsupported"; method: string; message?: string }
   | {
@@ -577,6 +583,7 @@ function upsertMessage(messages: TimelineMessage[], msg: TimelineMessage): Timel
   if (idx === -1) return [...messages, msg];
   const next = [...messages];
   next[idx] = { ...next[idx], ...msg };
+  if (msg.role === "system_notification") next[idx].notification ??= messages[idx].notification;
   return next;
 }
 
@@ -1164,7 +1171,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ? state.activeSessionId
           : null;
       const activeSessionId =
-        keepExisting ?? sortedActive[0]?.session_id ?? sortedAll[0]?.session_id ?? null;
+        action.keepHome && !state.activeSessionId ? null : keepExisting ?? sortedActive[0]?.session_id ?? sortedAll[0]?.session_id ?? null;
 
       return {
         ...state,
@@ -1274,7 +1281,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ...nextState.sessions,
           [sid]: updatedSession,
         },
-        activeSessionId: nextState.activeSessionId ?? sid,
+        activeSessionId: nextState.activeSessionId ?? (action.keepHome ? null : sid),
         cursor: nextCursor,
       };
     }
@@ -1440,7 +1447,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ? state.activeSessionId
           : null;
       const activeSessionId =
-        keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
+        action.keepHome && !state.activeSessionId ? null : keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
       const nextWorkspaces =
         Array.isArray(action.workspaces) && action.workspaces.length > 0
           ? action.workspaces
@@ -1482,7 +1489,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
             [action.method]: true,
           },
         },
-        notices: action.method === "usage.get" || state.notices.includes(notice) ? state.notices : [...state.notices, notice],
+        notices: action.method === "usage.get" ? state.notices : pushNotice(state.notices, notice),
       };
     }
 
@@ -1527,16 +1534,13 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "permission.expired": {
       return { ...state, sessions: Object.fromEntries(Object.entries(state.sessions).map(([id,s]) =>
         [id,{...s,pendingPermissions:s.pendingPermissions.filter(p=>p.permission_id!==action.permissionId)}])),
-        notices: [...state.notices,"这个审批已失效"] };
+        notices: pushNotice(state.notices, "这个审批已失效") };
     }
     case "notice.push": {
       // 同一条提示只留一份：断线重连期间每次失败的调用都会再推一次，会刷出一整屏相同的提示。
       // One copy per message: while reconnecting every failed call pushes it again and floods the page.
-      if (state.notices.includes(action.message)) return state;
-      return {
-        ...state,
-        notices: [...state.notices, action.message],
-      };
+      const notices = pushNotice(state.notices, action.message);
+      return notices === state.notices ? state : { ...state, notices };
     }
 
     case "notice.clear": {

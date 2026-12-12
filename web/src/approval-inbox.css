@@ -5,3 +5,9 @@
 .approval-inbox-row > span { min-width: 0; display: grid; overflow-wrap: anywhere; }
 .approval-inbox-row:hover { background: var(--hover); }
 .approval-inbox-row .icon { flex: none; }
+.approval-inbox-trigger { position: relative; }
+.approval-badge {
+  position: absolute; top: 3px; right: 0; padding: 1px 4px; border-radius: 10px;
+  color: var(--text); background: var(--attn-soft); border: 1px solid var(--attn-line);
+  font: 600 10px/1.15 var(--sans, sans-serif); font-variant-numeric: tabular-nums;
+}

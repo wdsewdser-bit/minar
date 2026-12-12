@@ -212,3 +212,54 @@ test("read-rpc and prefetch-subagent: render per-turn usage lines and server-for
   assert.match(subHtml, /class="turn-usage is-cache-miss"/);
   assert.match(visible(subHtml), /输入 1\.8k · 缓存读 0% · 写 1\.6k · 输出 260/);
 });
+
+test("job.bridge: render a typed, collapsed result, without changing delivery or quota text", () => {
+  const {fixture} = get("job-notification");
+  for (const [kind, job_kind, status, label] of [
+    ["job.bridge", "run_code", "succeeded", "执行成功"],
+    ["job.bridge", "exec", "failed", "执行失败"],
+    ["job.bridge", "exec", "cancelled", "已取消"],
+    ["quota.wrap", "quota.wrap", "ready", ""],
+  ]) {
+    const raw = label ? '{"logs":["large raw output"],"ok":false}' : "额度提醒";
+    const copy = structuredClone(fixture);
+    for (const e of copy.events) {
+      if (e.data.role !== "system_notification") continue;
+      e.data.text = raw;
+      // A replay can have metadata only on enqueue, not on finalization.
+      if (e.type === "input.enqueued") Object.assign(e.data.notification, { kind, job_kind, status });
+      else delete e.data.notification;
+    }
+    const session = replaySession(copy);
+    const html = renderToString(() => ReplayTimeline({session})).replace(/<!--[\s\S]*?-->/g, "");
+    assert.equal(session.messages.filter(m => m.text === raw).length, 1);
+    assert.equal(html.match(/class="msg job-notification/g)?.length, 1);
+    assert.equal(html.match(/class="turn-usage/g)?.length, 1);
+    if (label) {
+      assert.match(html, /后台任务/);
+      assert.ok(html.includes(job_kind + " · " + label));
+      assert.match(html, /<details[^>]*class="raw"><summary[^>]*>查看原始输出/);
+      assert.doesNotMatch(html, /large raw output/);
+    } else {
+      assert.match(html, /系统通知[\s\S]*额度提醒/);
+      assert.doesNotMatch(html, /查看原始输出/);
+    }
+  }
+});
+
+test("failed plain input may be restored, not resent; uncertain, attached, partial or busy have no retry action", async () => {
+  const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const base = get("job-notification").session;
+  for (const variant of ["failed", "uncertain", "partial", "attachment", "busy", "deferred"]) {
+    const message = {...base.messages[0],status:variant === "uncertain" || variant === "partial" ? variant : "failed",failureReason:"error",
+      contentDeferred:variant === "deferred", attachments:variant === "attachment" ? [{name:"file",id:"a",session_id:"s",blob:{bytes:10,media_type:"text/plain",blake3:"x"}}] : []};
+    let restored=0;
+    const html=renderToString(() => MessageList({
+      session:{...base,messages:[message],activeRunId:variant === "busy"?"run":null,events:[]},live:[],waiting:null,noProvider:false,
+      unsupported:()=>true,onRestoreFailed:()=>restored++,
+    }));
+    assert.equal(html.includes("恢复到草稿后重试"),variant === "failed", variant);
+    assert.doesNotMatch(html,/钉住/);
+    assert.equal(restored,0);
+  }
+});

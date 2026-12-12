@@ -40,6 +40,7 @@ export interface RunReceipt {
     estimated_usd: null;
     subscription_units: null;
   };
+  diagnostics?: import("./runDiagnostics.ts").Diagnostics;
   attempts: ReceiptAttempt[];
   attempts_truncated: boolean;
 }

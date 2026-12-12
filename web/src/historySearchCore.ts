@@ -80,3 +80,37 @@ export async function readHistoryAnchor(client: HistoryClient, sessionId: string
   }
   return { text: found.data.text, next_offset: null };
 }
+
+export interface HistoryTarget { session_id: string; title: string; cursor?: string }
+export type ScopedHit = HistorySearchHit & { target: HistoryTarget };
+/**
+ * No global query on the server. A user-selected cross-session search walks
+ * the visible directory round-robin: one request at a time, bounded per click.
+ * A sparse page is not EOF. Cursors never leave their original session.
+ */
+export async function searchHistoryBatch(
+  client: HistoryClient, text: string, targets: readonly HistoryTarget[], current: () => boolean,
+) {
+  const remaining = [...targets];
+  const hits: ScopedHit[] = [];
+  let skipped = 0;
+  const failed: HistoryTarget[] = [];
+  for (let i = 0; i < 6 && remaining.length && hits.length < 20; ++i) {
+    if (!current()) return;
+    const target = remaining.shift()!;
+    try {
+      const page = await searchSessionHistory(client, target.session_id, text, target.cursor);
+      if (!current()) return;
+      if (target.cursor && page.next_cursor === target.cursor) throw new Error("搜索游标没有前进，请重新搜索。");
+      skipped += page.skipped_messages;
+      for (const hit of page.hits) hits.push({...hit, target});
+      if (page.next_cursor) remaining.push({...target, cursor:page.next_cursor});
+      if (targets.length === 1 && hits.length) break;
+    } catch (e) {
+      if (!current()) return;
+      if (targets.length === 1) throw e;
+      failed.push(target);
+    }
+  }
+  return {remaining, hits, skipped, failed};
+}

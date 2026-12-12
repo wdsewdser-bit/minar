@@ -3,7 +3,7 @@
 //! and explicit scope. Any file version change invalidates the proof, and
 //! targeted subset verification is never conflated with full-suite 0 regression.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path};
@@ -27,7 +27,7 @@ const MAX_DECLARED_FILES: usize = 64;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCOPE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
-const SCOPE_NOTE: &str = "Only the declared file contents and exact pytest nodes are bound; not the full suite or environment.";
+const SCOPE_NOTE: &str = "Bound: declared files, exact pytest nodes and workspace ancestor pytest configuration; not the full suite, dependencies or environment.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileVersionStamp {
@@ -149,6 +149,8 @@ pub struct VerifyPatchProofOptions {
 pub(crate) struct VersionedInput {
     input_path: String,
     version: FileVersionStamp,
+    #[serde(default)]
+    pytest_target: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,12 +219,47 @@ fn pytest_file_inputs(cwd: &str, targets: &[String]) -> Result<Vec<String>, Tool
     }).collect()
 }
 
-/// Freeze the explicit test files (not the implementation) at card admission.
+/// Stay within the workspace, and refuse unbounded directory walks. Track
+/// config files conservatively: selection can change when another file appears.
+fn pytest_config_paths<'a>(
+    root: &Path, tests: impl Iterator<Item = &'a str>,
+) -> Result<Vec<String>, ToolsError> {
+    const NAMES: [&str; 8] = [
+        "conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml",
+        "tox.ini", "setup.cfg", "pytest.toml", ".pytest.toml",
+    ];
+    let mut dirs = BTreeSet::new();
+    for test in tests {
+        let file = resolve_workspace_path(root, test)?;
+        for parent in Path::new(&file.display).ancestors().skip(1) {
+            dirs.insert(parent.to_owned());
+            if dirs.len() > 256 {
+                return Err(ToolsError::InvalidArgument("pytest config scope exceeds 256 directories".into()));
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    for dir in dirs {
+        for name in NAMES {
+            let path = dir.join(name);
+            match fs::symlink_metadata(root.join(&path)) {
+                Ok(_) => paths.push(path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Freeze tests and their local pytest configuration, not the implementation.
 pub fn exact_pytest_fixtures(root: &Path, cwd: &str, targets: &[String]) -> Result<Vec<(String, String)>, ToolsError> {
     let mut seen = HashSet::new();
     let mut budget = MAX_SCOPE_BYTES;
     let mut fixtures = Vec::new();
-    for path in pytest_file_inputs(cwd, targets)? {
+    let mut files = pytest_file_inputs(cwd, targets)?;
+    files.extend(pytest_config_paths(root, files.iter().map(String::as_str))?);
+    for path in files {
         if seen.insert(path.clone()) {
             let stamp = file_version(root, &path, &mut budget)?;
             fixtures.push((stamp.path, stamp.blake3));
@@ -250,14 +287,17 @@ pub(crate) fn prepare_revision_scope(
         relative_path(raw)?;
         declared.push(raw.clone());
     }
-    declared.extend(pytest_file_inputs(opts.cwd.as_deref().unwrap_or("."), &opts.targets)?);
+    let tests = pytest_file_inputs(opts.cwd.as_deref().unwrap_or("."), &opts.targets)?;
+    declared.extend(tests.iter().cloned());
+    declared.extend(pytest_config_paths(root, tests.iter().map(String::as_str))?);
     let mut seen = HashSet::new();
     let mut budget = MAX_SCOPE_BYTES;
     let mut frozen = Vec::new();
     for input_path in declared {
         if seen.insert(input_path.clone()) {
             let version = file_version(root, &input_path, &mut budget)?;
-            frozen.push(VersionedInput { input_path, version });
+            let pytest_target = tests.contains(&input_path);
+            frozen.push(VersionedInput { input_path, version, pytest_target });
         }
     }
     Ok(Some(frozen))
@@ -265,7 +305,7 @@ pub(crate) fn prepare_revision_scope(
 
 pub(crate) fn stale_inputs(root: &Path, inputs: &[VersionedInput]) -> Vec<StaleFileInfo> {
     let mut budget = MAX_SCOPE_BYTES;
-    inputs.iter().filter_map(|input| {
+    let mut stale: Vec<_> = inputs.iter().filter_map(|input| {
         let expected = &input.version;
         let (actual_blake3, reason) = match file_version(root, &input.input_path, &mut budget) {
             Ok(live) if live == *expected => return None,
@@ -281,7 +321,28 @@ pub(crate) fn stale_inputs(root: &Path, inputs: &[VersionedInput]) -> Vec<StaleF
             actual_blake3,
             reason: reason.to_owned(),
         })
-    }).collect()
+    }).collect();
+    if !stale.is_empty() { return stale; }
+    let tests = inputs.iter().filter(|i| i.pytest_target).map(|i| i.input_path.as_str());
+    match pytest_config_paths(root, tests) {
+        Ok(configs) if inputs.iter().any(|i| i.pytest_target) => {
+            for path in configs {
+                if !inputs.iter().any(|i| i.input_path == path) {
+                    stale.push(StaleFileInfo {
+                        path, expected_blake3: String::new(), actual_blake3: None,
+                        reason: "configuration_added".into(),
+                    });
+                }
+            }
+        }
+        // Older receipts didn't freeze configuration; don't promote them
+        // silently to the stronger guarantee.
+        _ => stale.push(StaleFileInfo {
+            path: "pytest configuration".into(), expected_blake3: String::new(), actual_blake3: None,
+            reason: "configuration_unverified".into(),
+        }),
+    }
+    stale
 }
 
 fn issue_artifact(

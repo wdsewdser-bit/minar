@@ -11,7 +11,14 @@ import { compare, observe, plan } from "./eval-manifest.mjs";
 const script = fileURLToPath(new URL("./eval-manifest.mjs", import.meta.url));
 const migrationDir = fileURLToPath(new URL("../../crates/store/migrations/", import.meta.url));
 const migrationSql = fs.readdirSync(migrationDir).filter((f) => f.endsWith(".sql")).sort()
-  .map((f) => fs.readFileSync(path.join(migrationDir, f), "utf8")).join("\n");
+  .map((f) => {
+    const sql = fs.readFileSync(path.join(migrationDir, f), "utf8");
+    // Match the session rebuild in crates/store/src/migrate.rs: keep views
+    // referencing session while its replacement has a temporary table name.
+    return f === "0032_thinking_persistent.sql"
+      ? "PRAGMA foreign_keys=OFF; PRAGMA legacy_alter_table=ON;\n" + sql +
+        "\nPRAGMA legacy_alter_table=OFF; PRAGMA foreign_keys=ON;" : sql;
+  }).join("\n");
 const ROOT_SESSION = "ses_local_should_not_appear";
 const spec = (on = false) => ({
   task_id: "tinyledger-v6s", image_digest: "sha256:" + "1".repeat(64),
@@ -33,6 +40,7 @@ function fixture(t, { on = false, route = "claude-sonnet-fixture", cache = "spli
   const dbFile = path.join(root, "private.sqlite");
   const db = new DatabaseSync(dbFile);
   db.exec(migrationSql);
+  assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(), []);
   db.exec("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','/secret/private/task','w',0)");
   db.prepare("INSERT INTO stream(id,kind) VALUES(?,'session')").run(ROOT_SESSION);
   db.prepare(`INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
@@ -154,4 +162,111 @@ test("an omitted feature or different commit label alone is not an observed chan
   assert.throws(() => compare(base, { ...candidate, evidence: {
     ...candidate.evidence, metrics: { usage_rows: 9001 },
   } }, "stage"), /evidence fingerprint mismatch/);
+});
+
+test("offline response evidence is separate from aggregate usage, raw IDs and HTTP attempts", async t => {
+  const f = fixture(t);
+  const db = new DatabaseSync(f.dbFile);
+  const sample = {
+    key:"a".repeat(64), has_content:true, calls:{"anonymous-1":"read","anonymous-2":"read"},
+    started_at_ms:4,observed_at_ms:40,input:90000,read:100000,write:100000,short:100000,output:25000,
+  };
+  db.prepare("UPDATE usage SET native_json=json_set(native_json,'$.response_samples',json(?))")
+    .run(JSON.stringify({samples:[sample,{...sample,key:"b".repeat(64),calls:{},
+      started_at_ms:60,observed_at_ms:90,input:10000,write:0,short:0}]}));
+  db.prepare("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES('w',?,2,'context.activated',1,50,'run',?)")
+    .run(ROOT_SESSION,JSON.stringify({reason:"skeletal_handoff", body:"private text"}));
+  db.close();
+  const manifest=await actual(f), m=manifest.evidence.metrics;
+  assert.equal(m.usage_rows,1);
+  assert.equal(m.session_elapsed_ms,100);
+  assert.equal(m.responses.reconciled_count,2);
+  assert.equal(m.responses.http_attempts,null);
+  assert.equal(m.responses.samples[0].batch,2);
+  assert.equal(m.responses.samples[0].duration_ms,36);
+  assert.equal(m.responses.samples[1].kind,"no_tool");
+  assert.deepEqual(m.responses.markers,[{kind:"window",at_ms:50}]);
+  assert.doesNotMatch(JSON.stringify(manifest),/anonymous-|private text|a{64}|b{64}/);
+  assert.equal((await actual(fixture(t))).evidence.metrics.responses.observed,null);
+});
+
+test("launch captures only allowlisted controls and a unique grader result; repeated pairs reject overlaps and duplicates", async t => {
+  const { startLaunch,finishLaunch } = await import("./eval-launch.mjs");
+  const { repeat } = await import("./eval-manifest.mjs");
+  const a = fixture(t), b=fixture(t,{on:true});
+  const trial = async (f,n,start,score) => {
+    const out = path.join(f.task,"run-"+n);
+    const jobs=path.join(out,"jobs");
+    const specFile=path.join(f.task,"local-spec.json");
+    fs.writeFileSync(specFile,JSON.stringify(f.spec));
+    const env = { MINAR_AUTH:"apikey",MINAR_CACHE_TTL_SECS:"300",MINAR_STAGE_COMMIT:f.spec.stage_commit,
+      MINAR_EVAL_SPEC:specFile,TLG_ACCOUNT_SLOT:"slot_02",TLG_QUOTA_PCT:"95",FAKE_API_KEY:"must-not-echo" };
+    const params={out,group:"minar",model:f.spec.model,effort:f.spec.effort,window:"256000",task:f.task,binary:f.binary};
+    const initial=startLaunch(params,env,start);
+    assert.equal(initial.quota_remaining_pct,95);
+    assert.throws(()=>startLaunch(params,env,start),/EEXIST/);
+    assert.throws(()=>startLaunch(params,{...env,TLG_ACCOUNT_SLOT:"real@example.com"},start),/invalid launch metadata/);
+    assert.throws(()=>startLaunch(params,{...env,MINAR_CACHE_TTL_SECS:"3600"},start),/launch and plan controls differ/);
+    for (const s of score) {
+      const folder=path.join(jobs,"job","trial-"+s,"verifier");
+      fs.mkdirSync(folder,{recursive:true});
+      fs.writeFileSync(path.join(folder,"reward.txt"),String(s));
+    }
+    const launch=finishLaunch({out,jobs,status:0},start+100);
+    const manifest=await actual({...f,launch});
+    assert.doesNotMatch(JSON.stringify(manifest),/must-not-echo|@|real\.sqlite/);
+    return manifest;
+  };
+  const base = [],candidate=[];
+  for (let i=0;i<3;i++) {
+    base.push(await trial(a,i,i*1000,[.5+i*.1]));
+    candidate.push(await trial(b,i,i*1000+200,[1]));
+  }
+  const change="feature:receipt_facts";
+  assert.throws(()=>repeat(base.slice(0,2),candidate.slice(0,2),change),/three complete pairs/);
+  const result=repeat(base,candidate,change);
+  assert.equal(result.comparable,true);
+  assert.deepEqual(result.metrics.baseline.reward,{min:.5,median:.6,max:.7});
+  assert.equal(result.metrics.baseline.responses,null);
+  assert.ok(repeat([base[0],base[0],base[2]],candidate,change).issues.includes("duplicate_launch"));
+  assert.ok(repeat(base,[await trial(b,3,10,[.8]),...candidate.slice(1)],change).issues.includes("overlapping_trials"));
+  const failed=await trial(b,4,5000,[.4,.9]);
+  assert.equal(failed.evidence.metrics.launch.reward,null);
+  assert.ok(compare(base[0],failed,change).issues.includes("unverified_grader"));
+});
+
+test("runner dry run never invokes a provider; both transports use mounted files, not token arguments", t => {
+  if (process.platform==="win32") return t.skip("WSL launcher");
+  const dir=path.dirname(script);
+  const sh=path.join(dir,"run_minar_main.sh");
+  const launch=path.join(dir,"longtask/launch_tl_mainminar.sh");
+  const runner=fs.readFileSync(sh,"utf8");
+  assert.doesNotMatch(runner,/--ae CLAUDE|TOKEN=\$\(|\bcat .*oauth/);
+  for (const file of [sh,launch,path.join(dir,"minar_run_oauth.sh"),path.join(dir,"minar_run_apikey.sh")])
+    execFileSync("bash",["-n",file]);
+  for (const auth of ["apikey","oauth"]) {
+    const env = {PATH:process.env.PATH, TLG_DRY_RUN:"1",TLG:auth==="oauth"?"cc minar":"minar",
+      MINAR_AUTH:auth, MINAR_AUTH_FILE:"/private/must-not-echo", CLAUDE_CODE_OAUTH_TOKEN:"must-not-echo"};
+    const text=execFileSync("bash",[launch,"offline","v6s"],{env,encoding:"utf8"});
+    assert.match(text,/schedule=serial/);
+    assert.match(text,/read-only/);
+    assert.doesNotMatch(text,/must-not-echo/);
+    assert.equal(spawnSync("bash",[sh,"fake","deny","--agent-env=bad"],{env}).status,2);
+  }
+});
+
+test("blank readings stay unknown; an ungraded retry invalidates even one successful reward", async t => {
+  const {startLaunch, finishLaunch} = await import("./eval-launch.mjs");
+  const f = fixture(t), out = path.join(f.task,"blank"), jobs=path.join(out,"jobs");
+  const row=startLaunch({out,group:"minar",model:f.spec.model,effort:"high",window:256000,binary:f.binary},
+    {MINAR_CACHE_TTL_SECS:"", TLG_QUOTA_PCT:"  "},1);
+  assert.equal(row.quota_remaining_pct,null);
+  assert.equal(row.cache_ttl_secs,null);
+  fs.mkdirSync(path.join(jobs,"job","aborted"),{recursive:true});
+  const verifier = path.join(jobs,"job","graded","verifier");
+  fs.mkdirSync(verifier,{recursive:true});
+  fs.writeFileSync(path.join(verifier,"reward.txt"),"1");
+  const done = finishLaunch({out,jobs,status:0},100);
+  assert.equal(done.stop,"grader_missing");
+  assert.equal(done.reward,null);
 });

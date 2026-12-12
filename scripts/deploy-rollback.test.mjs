@@ -97,3 +97,38 @@ test('an explicit rollback target that rejects read-only preflight never reaches
     assert.match(out,/Rollback target refused read-only preflight/); assert.doesNotMatch(out,/continued to cold deploy/);
   } finally { rmSync(home,{recursive:true,force:true}); }
 });
+
+test('cold deadline and retention preserve unresolved and last verified migration points across roll-forward', () => {
+  const root = mkdtempSync(join(tmpdir(), 'minar recovery retention '));
+  const name = n => 'backup-pre-2026120'+n+'T111111111-abcdef123456-2026120'+n+'T111111111-8787-12345678';
+  const make = (path, v) => {
+    mkdirSync(dirname(path), {recursive:true});
+    const db = new DatabaseSync(path);
+    try { db.exec("CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, checksum TEXT); INSERT INTO schema_migration VALUES ("+v+", 'fixture');"); }
+    finally { db.close(); }
+  };
+  try {
+    make(join(root,'data','database.sqlite'), 32);
+    for (const n of [1,2,3,4,5]) make(join(root,name(n),'pre-stop','data','database.sqlite'), n < 4 ? 31 : 32);
+    const result = shell(`
+      $HarnessHome=${q(root)}; $ReleaseRoot=$HarnessHome; $Port=8787; $Keep=1
+      $one=${q(join(root,name(1)))}; $two=${q(join(root,name(2)))}; $three=${q(join(root,name(3)))}
+      $four=${q(join(root,name(4)))}; $five=${q(join(root,name(5)))}
+      if ((PrepareRecoveryPoint $one 90 $false) -ne 600) { throw 'migration window not extended' }
+      if ((PrepareRecoveryPoint $two 110 $true) -ne 110) { throw 'overrode explicit timeout' }
+      CompleteRecoveryPoint $two
+      $null=PrepareRecoveryPoint $three 90 $false; CompleteRecoveryPoint $three
+      if ((PrepareRecoveryPoint $four 90 $false) -ne 90) { throw 'unexpected extension' }
+      CompleteRecoveryPoint $four
+      $null=PrepareRecoveryPoint $five 90 $false
+      $actualHome=$HarnessHome; $HarnessHome=(Join-Path $actualHome 'missing')
+      CompleteRecoveryPoint $five
+      $HarnessHome=$actualHome
+      if (!(Test-Path (Join-Path $five 'RECOVERY_REQUIRED'))) { throw 'unverifiable snapshot replaced a verified one' }
+      Retention
+      if (!(Test-Path (Join-Path $one 'RECOVERY_REQUIRED')) -or !(Test-Path (Join-Path $three 'PRE_MIGRATION')) -or !(Test-Path $five)) { throw 'lost protected recovery point' }
+      if ((Test-Path $two) -or (Test-Path $four)) { throw 'superseded snapshots retained' }
+    `, ['Log','PrepareRecoveryPoint','CompleteRecoveryPoint','Retention']);
+    assert.equal(result.status,0,result.out);
+  } finally { rmSync(root,{recursive:true,force:true}); }
+});

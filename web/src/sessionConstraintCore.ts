@@ -49,3 +49,10 @@ export function readConstraintView(value: unknown): ConstraintView | undefined {
 export function constraintPatch(text: string | null): { session_constraint: { text: string | null; confirmed: true } } {
   return { session_constraint: { text, confirmed: true } };
 }
+
+// Mirror runtime_bridge/session_constraint.rs::compatible_route, not the
+// provider's display name. Unknown/unchecked catalogs are not proof of support.
+const CONSTRAINT_ROUTES = new Set(["anthropic", "responses", "chat_completions", "deepseek", "gemini_native"]);
+export function constraintRoute(kind: string | undefined): "supported" | "unsupported" | "unknown" {
+  return kind ? CONSTRAINT_ROUTES.has(kind) ? "supported" : "unsupported" : "unknown";
+}

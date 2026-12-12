@@ -323,13 +323,18 @@ impl Keeper {
             }
         }
         let hit = !cold && result.as_ref().is_ok_and(|r| r.hit.unwrap_or(true));
-        self.probe_finished(started, hit);
         if let Err(harness_types::ProviderError::RateLimited { retry_after_ms, .. }) = result {
+            // A confirmed rejection is an attempt (backoff and failure cap), not an idle
+            // renewal. An ambiguous failure or a paid miss still spends the idle slot.
+            self.last_attempt = Some(started);
+            self.failures += 1;
             // Use the existing failure streak to bound fallback to 30/60/120s.
             // A provider-reported deadline may be longer; the original TTL still wins.
             let fallback = RATE_LIMIT_FALLBACK_MS << self.failures.saturating_sub(1).min(2);
             let delay = retry_after_ms.filter(|ms| *ms > 0).unwrap_or(fallback);
             self.rate_limit_backoff = Some((finished, delay));
+        } else {
+            self.probe_finished(started, hit);
         }
         if cold { self.paused = Some("cache_prefix_rewritten".into()); }
         hit
@@ -497,6 +502,41 @@ mod tests {
         tokio::time::advance(Duration::from_secs(50)).await;
         assert!(!k.due(&p, false, None));
     }
+    #[tokio::test(start_paused = true)]
+    async fn rejected_keepalive_keeps_the_default_slot_but_respects_backoff_and_failure_cap() {
+        use harness_types::ProviderError;
+
+        let policy = Settings::default().resolve("p", "m", "claude", None);
+        assert_eq!(policy.max_idle, 1);
+        let rejection = Err(ProviderError::RateLimited {
+            message: "HTTP 429".into(), retry_after_ms: Some(45_000),
+        });
+        let baseline = Instant::now();
+        let mut keeper = Keeper::default();
+        keeper.baseline(baseline, 8000, 0);
+        tokio::time::advance(Duration::from_secs(policy.effective_interval_secs())).await;
+        assert!(keeper.due(&policy, false, None));
+        for failure in 1..=policy.max_failures {
+            assert!(!keeper.apply_probe(Instant::now(), Instant::now(), &rejection, false));
+            assert_eq!((keeper.count, keeper.failures, keeper.started), (0, failure, Some(baseline)));
+            tokio::time::advance(Duration::from_millis(44_999)).await;
+            assert!(!keeper.due(&policy, false, None));
+            tokio::time::advance(Duration::from_millis(1)).await;
+            if failure < policy.max_failures {
+                assert!(keeper.due(&policy, false, None));
+            }
+        }
+        assert_eq!(keeper.reason(&policy, false, None).as_deref(), Some("failure_limit"));
+
+        keeper.baseline(baseline, 8000, 0);
+        keeper.apply_probe(Instant::now(), Instant::now(), &rejection, false);
+        tokio::time::advance(Duration::from_secs(45)).await;
+        assert!(keeper.due(&policy, false, None));
+        assert!(keeper.apply_probe(Instant::now(), Instant::now(), &Ok(Probe::default()), false));
+        assert_eq!((keeper.count, keeper.failures), (1, 0));
+        assert_eq!(keeper.reason(&policy, false, None).as_deref(), Some("idle_limit"));
+    }
+
     #[test]
     fn rate_limit_backoff_survives_restore_and_honors_reported_delay_from_failure() {
         use harness_types::{ManualClock, ProviderError};

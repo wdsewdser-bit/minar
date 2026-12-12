@@ -150,7 +150,12 @@ pub fn protect_key(value:&str, encrypt:bool) -> Result<String,String> {
         use std::{io::Write, process::Stdio};
         let script=if encrypt { "$v=[Console]::In.ReadToEnd();$s=ConvertTo-SecureString -String $v -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString $s))" }
         else { "$s=ConvertTo-SecureString ([Console]::In.ReadToEnd());$p=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($p))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p)}" };
-        let mut child=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"密钥加密存储不可用")?;
+        // A pwsh -> Cargo/app -> Windows PowerShell launch otherwise inherits
+        // PowerShell 7 modules incompatible with Windows PowerShell 5.1. Let
+        // this child reconstruct its own module path; keep DPAPI mandatory.
+        let mut child=harness_process::command("powershell.exe")
+            .env_remove("PSModulePath")
+            .args(["-NoProfile","-NonInteractive","-Command",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"密钥加密存储不可用")?;
         child.stdin.take().ok_or("密钥加密存储不可用")?.write_all(value.as_bytes()).map_err(|_|"密钥加密存储不可用")?;
         let out=child.wait_with_output().map_err(|_|"密钥加密存储不可用")?;
         if !out.status.success(){return Err("密钥加密存储不可用".into());}
@@ -373,10 +378,22 @@ impl DecisionBackend {
             let response=match request.send().await {Ok(r)=>r,Err(e)=>{let reason=if e.is_timeout(){"调用超时 / deadline exceeded"}else{"决策连接失败"};if let Some(sink)=&guard.sink{let mut attempt=guard.audit.clone();attempt.phase="attempt";attempt.duration_ms=attempt_start.elapsed().as_millis() as u64;attempt.reason=Some(reason.into());attempt.result=json!({"status":"unavailable"});sink(attempt);}return self.unavailable(reason);}};
             let code=response.status().as_u16();
             guard.audit.http_ms=guard.audit.http_ms.saturating_add(attempt_start.elapsed().as_millis() as u64);
-            if let Some(sink)=&guard.sink{let mut attempt=guard.audit.clone();attempt.phase="attempt";attempt.duration_ms=attempt_start.elapsed().as_millis() as u64;attempt.result=json!({"http_status":code});attempt.reason=None;attempt.fallback=code!=200;sink(attempt);}
+            // reqwest's deadline covers the body, not just the headers. The
+            // synchronous audit sink may block on a database commit. Defer
+            // it until after the bounded read, still exactly once on early
+            // return (size limit, timeout, read error) or cancellation.
+            let http_attempt = guard.sink.as_ref().map(|sink| {
+                let mut audit = guard.audit.clone();
+                audit.phase = "attempt";
+                audit.result = json!({"http_status": code});
+                audit.reason = None;
+                audit.fallback = code != 200;
+                AuditGuard { sink: Some(sink.clone()), start: attempt_start, audit }
+            });
             if response.content_length().is_some_and(|n|n>2*1024*1024){return self.unavailable("决策响应超出上限");}
             let mut response=response;let mut bytes=Vec::new();
             loop {match response.chunk().await {Ok(Some(chunk))=>{if bytes.len()+chunk.len()>2*1024*1024{return self.unavailable("决策响应超出上限");}bytes.extend_from_slice(&chunk);},Ok(None)=>break,Err(e)=>return self.unavailable(if e.is_timeout(){"调用超时 / deadline exceeded"}else{"决策响应读取失败"})}}
+            drop(http_attempt);
             if code==429 {
                 let details:Value=serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                 let mut daily=false;let mut delay_ms=60000;quota_fields(&details,&mut daily,&mut delay_ms);

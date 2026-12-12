@@ -982,3 +982,57 @@ fn matrix_14_micro_behavior_is_hint_only_and_positive_adoption_resets_streak() {
         0
     );
 }
+
+#[test]
+fn response_guard_groups_calls_scales_to_capacity_and_recognizes_progress() {
+    let mut gate = BehaviorGate::new();
+    let sid = "response-group";
+    let stall = RuleId::HighContextStall;
+    for _ in 0..6 {
+        gate.begin_model_response(sid, Some(1_000_000), 1);
+        for _ in 0..12 {
+            gate.record_read_progress(sid, "same-range");
+            gate.record_no_write_step(sid);
+            assert!(!gate.stalled(sid, 900_000, &stall), "no mid-batch escalation");
+        }
+    }
+    assert_eq!(gate.no_write_streak(sid), 6);
+    gate.begin_model_response(sid, Some(1_000_000), 1);
+    assert!(!gate.stalled(sid, 90_000, &stall));
+    assert!(gate.stalled(sid, 700_000, &stall));
+    assert!(gate.claim_advisory(sid, &stall, 100));
+    assert!(!gate.claim_advisory(sid, &stall, 100));
+    gate.begin_model_response(sid, Some(1_000_000), 1);
+    assert!(!gate.claim_advisory(sid, &stall, 101), "do not nag across the window");
+    gate.begin_model_response(sid, Some(1_000_000), 2);
+    assert!(gate.claim_advisory(sid, &stall, 102), "a new window may warn");
+    for i in 0..24 {
+        gate.begin_model_response(sid, Some(32_000), 1);
+        gate.record_read_progress(sid, &format!("range-{i}"));
+        gate.record_no_write_step(sid);
+        assert_eq!(gate.no_write_streak(sid), 1);
+        assert!(!gate.stalled(sid, 31_000, &stall));
+    }
+    gate.record_effective_write(sid);
+    assert_eq!(gate.record_no_write_step(sid), 0, "sibling cannot undo write");
+    gate.finish_model_turn(sid);
+    assert_eq!(gate.record_no_write_step(sid), 1, "legacy ungrouped call");
+}
+
+#[test]
+fn sdk_guard_uses_native_message_not_individual_tool_ids() {
+    let mut gate = BehaviorGate::new();
+    let sid = "sdk";
+    gate.begin_model_response(sid, Some(32_000), 1);
+    for i in 0..6 {
+        let batch = ("window-a".into(), format!("message-{i}"));
+        for _ in 0..9 {
+            gate.observe_sdk_batch(sid, &batch);
+            gate.record_no_write_step(sid);
+        }
+    }
+    gate.observe_sdk_batch(sid, &("window-b".into(), "message-0".into()));
+    assert_eq!(gate.no_write_streak(sid), 6);
+    assert!(gate.stalled(sid, 23_000, &RuleId::HighContextStall));
+    assert!(!gate.stalled(sid, 22_000, &RuleId::HighContextStall));
+}
