@@ -620,6 +620,65 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_api_child_run_code_approval_lands_on_parent() {
+    let (f, provider, sid) = setup_tiered_fixture("ask").await;
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    let child_permission_requests = || -> i64 {
+        f.service.store.read_with(|db| Ok(db.query_row(
+            "SELECT count(*) FROM event WHERE type='permission.requested' AND stream_id<>?1",
+            [&sid], |r| r.get(0))?)).unwrap()
+    };
+
+    // 第一次：h.write 的审批必须出现在父会话上；回“始终允许”记在父会话。
+    // First run: the h.write approval must appear on the parent session; "always" is recorded there.
+    provider.push_high(tool_call_events("rc-1", "run_code", json!({"code": "await h.write('rc1.txt', 'one')"})));
+    provider.push_high(vec![ModelEvent::TextDelta { text: "wrote rc1".into() }]);
+    provider.push_low(tool_call_events("sub-1", "subagent", json!({"background": false, "brief": "write rc1", "context": "fresh", "tier": "high", "allow_write": true})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent-1".into() }]);
+    f.service
+        .turn_send(&f.admin, command("t-rc-1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "go"}]})))
+        .await
+        .unwrap();
+    let perm_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(ev) = f.events(&sid, "permission.requested").into_iter().next() {
+                break ev["permission_id"].as_str().unwrap().to_owned();
+            }
+            assert_eq!(child_permission_requests(), 0, "a foreground API child's run_code approval must not land on the child stream");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.service
+        .permission_reply(&f.admin, command("perm-always", json!({"permission_id": perm_id, "decision": "always"})))
+        .unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "parent-1");
+    assert_eq!(std::fs::read_to_string(ws.join("rc1.txt")).unwrap(), "one");
+
+    // 第二次：父会话上的“始终允许”对新的前台 API 子代理生效，不再弹审批。
+    // Second run: the parent's always rule covers a new foreground API child, with no new prompt.
+    provider.push_high(tool_call_events("rc-2", "run_code", json!({"code": "await h.write('rc2.txt', 'two')"})));
+    provider.push_high(vec![ModelEvent::TextDelta { text: "wrote rc2".into() }]);
+    provider.push_low(tool_call_events("sub-2", "subagent", json!({"background": false, "brief": "write rc2", "context": "fresh", "tier": "high", "allow_write": true})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent-2".into() }]);
+    f.service
+        .turn_send(&f.admin, command("t-rc-2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "again"}]})))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(ws.join("rc2.txt")).unwrap(), "two");
+    assert_eq!(f.events(&sid, "permission.requested").len(), 1);
+    assert_eq!(child_permission_requests(), 0);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_subagent_path_works_end_to_end() {
     exercise_claude_bridge_subagent(false, false).await;
 }

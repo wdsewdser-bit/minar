@@ -402,6 +402,8 @@ struct SessionRunCodeHost {
     managed_timeout_ms: Option<u64>,
     images: Vec<harness_types::ToolImage>,
     session_id: String,
+    /// 审批挂靠的会话：API 子代理是父会话，其余同 session_id / Session approvals belong to: the parent for an API child, otherwise session_id.
+    permission_session: String,
     call_id: String,
     policy: Arc<Mutex<String>>,
     permissions: Arc<PermissionManager>,

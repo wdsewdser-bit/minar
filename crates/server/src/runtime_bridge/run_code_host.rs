@@ -508,8 +508,8 @@ impl SessionRunCodeHost {
         if is_mutating_tool(tool) {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
-            let always = !detached && (self.permissions.has_always_rule(&self.session_id, tool)
-                || self.permissions.has_always_rule(&self.session_id, action));
+            let always = !detached && (self.permissions.has_always_rule(&self.permission_session, tool)
+                || self.permissions.has_always_rule(&self.permission_session, action));
             let policy = if detached { self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into()) }
                 else { self.policy.lock().expect("policy").clone() };
             if policy != "auto_approve"
@@ -535,7 +535,7 @@ impl SessionRunCodeHost {
                 let (perm_id, rx, deadline) = self
                     .permissions
                     .request_permission_details(
-                        &self.session_id,
+                        &self.permission_session,
                         &self.call_id,
                         tool,
                         resources,
