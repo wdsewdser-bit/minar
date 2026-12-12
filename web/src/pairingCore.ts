@@ -17,6 +17,7 @@ export function normalizePairCode(input: string): string | null {
   let out = "";
   for (const ch of input) {
     if (ch === "-" || ch === " ") continue;
+    if (ch.charCodeAt(0) > 0x7f) return null; // Match the ASCII-only server alphabet.
     const upper = ch.toUpperCase();
     // Crockford：O 视作 0，I/L 视作 1 / Crockford: O reads as 0, I/L as 1.
     const up = upper === "O" ? "0" : upper === "I" || upper === "L" ? "1" : upper;

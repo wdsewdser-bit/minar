@@ -14,7 +14,12 @@ use harness_store::{
 use harness_types::{events::Block, DeviceScope};
 use serde_json::{json, Value};
 
-fn authenticate(server: &Server, headers: &HeaderMap, ingress: Ingress, write: bool) -> Result<()> {
+fn authenticate(
+    server: &Server,
+    headers: &HeaderMap,
+    ingress: Ingress,
+    write: bool,
+) -> Result<auth::Device> {
     let origin = server.allowlist.check(headers)?;
     let device = if !write && origin.is_none() && headers.get(header::AUTHORIZATION).is_none() {
         server.allowlist.check_session_get(headers)?;
@@ -35,7 +40,7 @@ fn authenticate(server: &Server, headers: &HeaderMap, ingress: Ingress, write: b
     {
         return Err(Error::forbidden());
     }
-    Ok(())
+    Ok(device)
 }
 pub async fn upload(
     State(server): State<Server>,
@@ -45,7 +50,7 @@ pub async fn upload(
     request: Request,
 ) -> Result<Response> {
     // 先鉴权再读取请求体，未认证请求不能让服务端缓冲大块上传 / Authenticate before buffering the body.
-    authenticate(&server, &headers, ingress, true)?;
+    let device = authenticate(&server, &headers, ingress, true)?;
     let body = match Bytes::from_request(request, &server).await {
         Ok(body) => body,
         Err(rejection) => return Ok(rejection.into_response()),
@@ -60,6 +65,8 @@ pub async fn upload(
         .unwrap()
         .trim();
     let id = format!("att_{}", auth::random_secret()?);
+    // A paired device may have been revoked while the request body was arriving.
+    server.auth.current(&device, auth::now_ms())?;
     let a = server
         .store
         .put_attachment(&session, &id, &name, mime, &body, auth::now_ms())?;
