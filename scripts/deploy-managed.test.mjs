@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, symlinkSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -148,6 +148,23 @@ test('exact external-hot verdict follows the queued id; no fallback on refusal o
     Write-Output 'VERDICT_OK'
   `, ['WaitHotResult']);
   assert.match(result,/VERDICT_OK/);
+});
+
+test('hot release identity matches the keeper canonical path through a junction', {skip: process.platform !== 'win32'}, () => {
+  const real = path.join(root, 'releases-real'), link = path.join(root, 'releases-link');
+  mkdirSync(path.join(real, 'aaaaaaaaaaaa'), {recursive:true});
+  mkdirSync(path.join(real, 'bbbbbbbbbbbb'), {recursive:true});
+  symlinkSync(real, link, 'junction');
+  const result = shell(`
+    $target=NewReleaseDescriptor ('a'*40) ${q(path.join(link, 'aaaaaaaaaaaa'))}
+    $served=NewReleaseDescriptor ('a'*40) ${q(path.join(real, 'aaaaaaaaaaaa'))}
+    $other=NewReleaseDescriptor ('a'*40) ${q(path.join(real, 'bbbbbbbbbbbb'))}
+    if (!(SameRelease $served ('a'*40) $target)) {throw 'junction release was not recognized'}
+    if (SameRelease $served ('b'*40) $target) {throw 'commit mismatch accepted'}
+    if (SameRelease $other ('a'*40) $target) {throw 'different release accepted'}
+    Write-Output 'CANONICAL_OK'
+  `, ['NewReleaseDescriptor','CanonicalPath','SameRelease']);
+  assert.match(result,/CANONICAL_OK/);
 });
 
 test('hot verdict polling outlasts the keeper worst-case rollback path', () => {
