@@ -150,6 +150,22 @@ test('exact external-hot verdict follows the queued id; no fallback on refusal o
   assert.match(result,/VERDICT_OK/);
 });
 
+test('hot verdict polling outlasts the keeper worst-case rollback path', () => {
+  const managed = readFileSync(path.join(repo, 'crates', 'cli', 'src', 'hot_managed.rs'), 'utf8');
+  const handoff = readFileSync(path.join(repo, 'crates', 'cli', 'src', 'hot_switch.rs'), 'utf8');
+  const secs = (source, pattern) => Number(source.match(pattern)[1]);
+  const cutover = name => secs(managed, new RegExp(`${name}: Duration::from_secs\\((\\d+)\\)`));
+  const prepare = secs(handoff, /until\((\d+), "prepare"/);
+  const attach = secs(handoff, /until\((\d+), phase, p\.attach/);
+  const reap = secs(managed, /BRAIN_REAP: Duration = Duration::from_secs\((\d+)\)/);
+  // prepare, fence, validate, detach, candidate attach + reap, previous attach,
+  // confirmation + grace after GO, then the 1 s confirmed-exit probe.
+  const worst = prepare + cutover('fence') + cutover('validate') + cutover('detach') + attach + reap + attach +
+    cutover('confirmation') + cutover('grace') + 1;
+  const bound = secs(readFileSync(deploy, 'utf8'), /function WaitHotResult[\s\S]*?TotalSeconds -lt (\d+)\)/);
+  assert.ok(bound > worst, `WaitHotResult polls ${bound}s; keeper may need ${worst}s`);
+});
+
 test('hot verification reads the keeper state and rejects a stale PID without rewriting it', () => {
   const file = path.join(root,'state-verification.json');
   const make = pid => JSON.stringify({

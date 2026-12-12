@@ -714,6 +714,8 @@ function AssertHotDeploymentState($Current, $Previous, $Running) {
 }
 function WaitHotResult($Keeper, $Id) {
     # Keeper's prepare/drain/ready/refusal budgets run independently of this command.
+    # Worst case before a verdict: prepare 60 + fence 150 + validate 10 + detach 30 +
+    # candidate attach 30 + reap 5 + previous attach 30 + confirmation 30 + grace 30 + exit 1 = 376 s.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         try { $status = InvokeKeeper $Keeper.exe @('keeper','status',$Keeper.endpoint,[string]$Id) }
@@ -730,7 +732,7 @@ function WaitHotResult($Keeper, $Id) {
             'committed_unconfirmed' { return $status }
             default { throw "Hot deploy $Id returned an unexpected status; no cold fallback" }
         }
-    } while ($clock.Elapsed.TotalSeconds -lt 360)
+    } while ($clock.Elapsed.TotalSeconds -lt 450)
     throw "Hot deploy $Id verdict still unavailable after polling; query keeper status with that ID; no cold fallback"
 }
 function Smoke($Running, [string]$ExpectedCommit) {
