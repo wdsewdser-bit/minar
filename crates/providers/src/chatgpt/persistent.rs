@@ -81,7 +81,7 @@ pub(super) fn encode(payload: &mut Value, deadline: DateTime<Utc>) -> Result<(),
             "role":"developer", "tools":tools,
         }));
     }
-    object.insert("reasoning".into(), json!({"effort":"disabled","context":"all_turns"}));
+    object.insert("reasoning".into(), json!({"effort":"disabled","context":"all_turns","summary":"auto"}));
     object.insert("tool_choice".into(), json!("auto"));
     object.insert("parallel_tool_calls".into(), json!(false));
     object.insert("include".into(), json!(["reasoning.encrypted_content"]));
