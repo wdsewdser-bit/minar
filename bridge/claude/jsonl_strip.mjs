@@ -345,34 +345,42 @@ function isUnmodifiedOnDisk(filePath, expectedStat, expectedRaw, fsOps) {
   }
 }
 
-// 剥离为同步操作，正常远低于此时限；超过即视为持有者已被强杀
-// A strip is synchronous and normally finishes far below this bound.
-const STALE_STRIP_LOCK_MS = 5 * 60 * 1000;
-
-function isProcessAlive(pid) {
+function isDeadStripOwner(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    return false;
   } catch (err) {
-    return err.code !== 'ESRCH';
+    // A suspended process, PID reuse or unknown permissions are not proof of death.
+    return err.code === 'ESRCH';
   }
 }
 
-// 仅当持有进程已退出或锁超时才删除；内容不可解析时按 mtime 判断（持有者可能尚未写完）
-function removeStaleStripLock(lockPath, fsOps) {
+function openStripLock(lockPath, fsOps) {
   try {
-    let holder = null;
+    return fsOps.openSync(lockPath, 'wx');
+  } catch (busy) {
+    if (busy.code !== 'EEXIST') throw busy;
+
+    // Only one reclaimer may inspect/remove a dead owner's lock. Read after
+    // taking the guard, never steal a live/partial lock on age alone, and
+    // always use exclusive create in case a normal opener wins the gap.
+    const guardPath = `${lockPath}.reclaim`;
+    fsOps.mkdirSync(guardPath);
     try {
-      holder = JSON.parse(fsOps.readFileSync(lockPath, 'utf8'));
-    } catch { /* empty or partial lock */ }
-    const pid = Number.isInteger(holder?.pid) && holder.pid > 0 ? holder.pid : null;
-    const ts = Number.isFinite(holder?.ts) ? holder.ts : fsOps.statSync(lockPath).mtimeMs;
-    const stale = (pid !== null && !isProcessAlive(pid)) || Date.now() - ts > STALE_STRIP_LOCK_MS;
-    if (!stale) return false;
-    fsOps.unlinkSync(lockPath);
-    return true;
-  } catch (err) {
-    return err.code === 'ENOENT';
+      const raw = fsOps.readFileSync(lockPath, 'utf8');
+      const holder = JSON.parse(raw);
+      if (!isDeadStripOwner(holder?.pid)) throw busy;
+      // The previous owner could have unlocked normally and exited during
+      // the PID check. Revalidate its unique claim *after* confirming death.
+      // A dead owner cannot release this claim and other reapers are fenced.
+      if (fsOps.readFileSync(lockPath, 'utf8') !== raw) throw busy;
+      fsOps.unlinkSync(lockPath);
+      return fsOps.openSync(lockPath, 'wx');
+    } finally {
+      // An abandoned guard disables recovery only; never recursively reap it.
+      try { fsOps.rmdirSync(guardPath); } catch { /* fail closed */ }
+    }
   }
 }
 
@@ -406,26 +414,23 @@ export function stripTailFile(filePath, options = {}) {
   const baseName = path.basename(filePath);
   const lockPath = path.join(targetDir, `.${baseName}.strip.lock`);
 
-  // 持有同目录排他锁文件（O_CREAT | O_EXCL），防止多个剥离动作并发交错；被杀进程遗留的陈旧锁清理后重试一次
-  let lockAcquired = false;
-  for (let attempt = 0; !lockAcquired; attempt++) {
+  // 持有同目录排他锁文件（O_CREAT | O_EXCL），防止多个剥离动作并发交错。
+  let fd;
+  try {
+    fd = openStripLock(lockPath, fsOps);
     try {
-      const fd = fsOps.openSync(lockPath, 'wx');
-      try {
-        fsOps.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
-      } finally {
-        fsOps.closeSync(fd);
-      }
-      lockAcquired = true;
-    } catch (lockErr) {
-      if (attempt === 0 && lockErr.code === 'EEXIST' && removeStaleStripLock(lockPath, fsOps)) {
-        continue;
-      }
-      throw new StripConcurrentWriteError(
-        `Failed to acquire transcript strip lock (${lockPath}): ${lockErr.message}`,
-        { lockPath }
-      );
+      fsOps.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now(), id: crypto.randomUUID() }));
+    } finally {
+      fsOps.closeSync(fd);
     }
+  } catch (lockErr) {
+    if (fd !== undefined) {
+      try { fsOps.unlinkSync(lockPath); } catch { /* best effort for our own incomplete lock */ }
+    }
+    throw new StripConcurrentWriteError(
+      `Failed to acquire transcript strip lock (${lockPath}): ${lockErr.message}`,
+      { lockPath }
+    );
   }
 
   try {
@@ -603,11 +608,7 @@ export function stripTailFile(filePath, options = {}) {
       restored: false,
     };
   } finally {
-    if (lockAcquired) {
-      try {
-        if (fsOps.existsSync(lockPath)) fsOps.unlinkSync(lockPath);
-      } catch { /* ignore unlock failure */ }
-    }
+    try { fsOps.unlinkSync(lockPath); } catch { /* ignore unlock failure */ }
   }
 }
 

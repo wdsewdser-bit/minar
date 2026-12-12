@@ -484,18 +484,80 @@ test('jsonl_strip_concurrent_lockfile_blocks_parallel_strip', (t) => {
   fs.unlinkSync(lockFile);
 });
 
-test('jsonl_strip_stale_lockfile_from_dead_or_expired_holder_is_recovered', (t) => {
+test('jsonl_strip_reclaims_only_a_confirmed_dead_holder_under_an_exclusive_guard', (t) => {
   const dir = makeTempDir(t);
-  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
-  for (const holder of [{ pid: deadPid, ts: Date.now() }, { pid: process.pid, ts: Date.now() - 10 * 60 * 1000 }]) {
-    const file = path.join(dir, 'stale.jsonl');
-    writeJsonl(file, makeTwoTurnTranscript());
-    const lockFile = path.join(dir, '.stale.jsonl.strip.lock');
-    fs.writeFileSync(lockFile, JSON.stringify(holder), 'utf8');
+  const child = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(child.status, 0);
+  const file = path.join(dir, 'stale.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const lockFile = path.join(dir, '.stale.jsonl.strip.lock');
+  const guard = `${lockFile}.reclaim`;
+  const stale = JSON.stringify({ pid: child.pid, ts: Date.now() });
+  fs.writeFileSync(lockFile, stale);
+  fs.mkdirSync(guard);
+  assert.throws(() => stripTailFile(file), StripConcurrentWriteError);
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), stale);
+  assert.ok(fs.existsSync(guard));
+  fs.rmdirSync(guard);
 
-    assert.equal(stripTailFile(file).changed, true);
-    assert.equal(fs.existsSync(lockFile), false);
+  // A stale observation must not authorize deleting a replacement claim.
+  const current = JSON.stringify({ pid: process.pid, ts: Date.now(), id: 'current' });
+  fs.writeFileSync(lockFile, current);
+  let reads = 0;
+  const staleView = {
+    ...fs,
+    readFileSync(p, ...args) {
+      if (p === lockFile && ++reads === 1) return stale;
+      return fs.readFileSync(p, ...args);
+    },
+  };
+  assert.throws(() => stripTailFile(file, { fsOps: staleView }), StripConcurrentWriteError);
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), current);
+  assert.equal(fs.existsSync(guard), false);
+
+  fs.writeFileSync(lockFile, stale);
+  let inspected = false;
+  const fsOps = {
+    ...fs,
+    readFileSync(p, ...args) {
+      if (p === lockFile) {
+        assert.ok(fs.existsSync(guard));
+        inspected = true;
+      }
+      return fs.readFileSync(p, ...args);
+    },
+  };
+  assert.equal(stripTailFile(file, { fsOps }).changed, true);
+  assert.ok(inspected);
+  assert.equal(fs.existsSync(lockFile), false);
+  assert.equal(fs.existsSync(guard), false);
+});
+
+test('jsonl_strip_age_never_authorizes_removing_a_live_or_partial_lock', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'old.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const before = fs.readFileSync(file, 'utf8');
+  const lockFile = path.join(dir, '.old.jsonl.strip.lock');
+  const old = new Date(Date.now() - 10 * 60 * 1000);
+  for (const raw of [JSON.stringify({ pid: process.pid, ts: old.getTime() }), '', '{"pid":', '{}']) {
+    fs.writeFileSync(lockFile, raw);
+    fs.utimesSync(lockFile, old, old);
+    assert.throws(() => stripTailFile(file), StripConcurrentWriteError);
+    assert.equal(fs.readFileSync(lockFile, 'utf8'), raw);
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.equal(fs.existsSync(`${lockFile}.reclaim`), false);
   }
+});
+
+test('jsonl_strip_abandons_only_its_own_lock_on_metadata_write_failure', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'metadata.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const fsOps = { ...fs, writeFileSync() { throw new Error('simulated metadata error'); } };
+  assert.throws(() => stripTailFile(file, { fsOps }), StripConcurrentWriteError);
+  assert.equal(fs.existsSync(path.join(dir, '.metadata.jsonl.strip.lock')), false);
+  assert.equal(stripTailFile(file).changed, true);
 });
 
 test('jsonl_strip_concurrent_append_during_verify_skips_restore_and_preserves_backup', async (t) => {
