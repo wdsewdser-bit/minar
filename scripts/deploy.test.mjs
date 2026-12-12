@@ -162,7 +162,7 @@ test('retention deletes only older deploy backups of the same port', { skip: pro
   rmSync(root, { recursive: true, force: true });
 });
 
-test('Keep defaults to 2 and honors HARNESS_DEPLOY_KEEP_BACKUPS', { skip: process.platform !== 'win32' }, () => {
+test('Keep defaults to 1 and honors HARNESS_DEPLOY_KEEP_BACKUPS', { skip: process.platform !== 'win32' }, () => {
   const runWithEnv = (name, envOverrides) => {
     const home = path.join(root, name, 'home');
     const releases = path.join(root, name, 'releases');
@@ -176,7 +176,7 @@ test('Keep defaults to 2 and honors HARNESS_DEPLOY_KEEP_BACKUPS', { skip: proces
   };
   const def = runWithEnv('keep-default', { HARNESS_DEPLOY_KEEP_BACKUPS: undefined });
   assert.equal(def.p.status, 0, def.output);
-  assert.match(def.output, /Keep=2;/);
+  assert.match(def.output, /Keep=1;/);
 
   const custom = runWithEnv('keep-custom', { HARNESS_DEPLOY_KEEP_BACKUPS: '3' });
   assert.equal(custom.p.status, 0, custom.output);

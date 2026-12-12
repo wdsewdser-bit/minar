@@ -17,7 +17,7 @@ param(
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
     [string]$ReleaseRoot = 'D:\harness-releases',
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
-    [ValidateRange(1,10000)][int]$Keep = 2,
+    [ValidateRange(1,10000)][int]$Keep = 1,
     [ValidateRange(10,600)][int]$SmokeTimeoutSeconds = 90,
     [string[]]$LanAddress = @()
 )
