@@ -80,7 +80,7 @@ Interactive mode emits the same JSONL events but has a text-only surface: no too
 状态集合 / States:
 1. `Closed` — 初始/已关闭态 / Initial or cleanly closed.
 2. `Starting` — 正在启动自检（CLI 版本、SDK 可用性、`resumeSessionAt` / `--resume-session-at`）/ Startup self-check in progress.
-3. `Idle` — 空闲边界，无活跃进程或流；**唯一允许执行 `.jsonl` 尾部剥离的状态（默认关闭，需显式开启）** / Idle boundary with exited process; **only state where opt-in `.jsonl` tail stripping is permitted (off by default per Architecture Decision 1)**.
+3. `Idle` — 空闲边界，无活跃进程或流；**唯一允许执行 `.jsonl` 尾部剥离的状态**。剥离由会话特性 `enable_thinking_tail_strip` 控制：默认的 `ultra_saver` 与 `balanced` 预设开启，`vanilla_classic` 关闭；宿主总会在 `initialize` 中显式传入该值并按回合再次判定，仅当参数缺省时桥接自身回退为关闭 / Idle boundary with exited process; **only state where `.jsonl` tail stripping is permitted**. Stripping follows the `enable_thinking_tail_strip` session feature: on in the default `ultra_saver` preset and in `balanced`, off in `vanilla_classic`. The host always sends it in `initialize` and re-checks it per turn; the bridge's own fallback is off only when the param is omitted.
 4. `Requesting` — 回合执行中（单泵读取事件流）/ Turn in flight (single pump reading stream).
 5. `Gated` — 回合内存在未闭合 `tool_use`，等待工具结果或审批 / Open `tool_use` awaiting `tool_result` or gate approval (**`.jsonl` 剥离严格禁止 / tail strip forbidden**).
 6. `Draining` — 已收到 `result` 或中断，排空剩余输出并等待子进程退出 / Result or interrupt received; draining tail frames and awaiting process exit.
