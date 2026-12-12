@@ -3600,11 +3600,25 @@ where
                 }
             }
             InFlightDone::ToolsPanicked(msg) => {
+                self.close_open_tool_calls(&mut turn, Vec::new(), "tool task panicked");
                 self.finish_turn(turn, RunStatus::Failed, Some(msg));
             }
             InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason }) => {
                 turn.tool_failure_streak = streak;
                 if turn.cancel.is_cancelled() {
+                    // 已执行的结果照实回填；未执行的调用补上取消结果，持久化的历史里不留孤立 tool_use。
+                    let results = executed
+                        .into_iter()
+                        .filter(|(_, res)| res.output != "__DEFER_EFFORT_TO_ACTOR__")
+                        .map(|(tc, res)| Block::ToolResult {
+                            call_id: tc.call_id,
+                            content: res.output,
+                            is_error: res.is_error,
+                            images: res.images,
+                            artifact_ref: None,
+                        })
+                        .collect();
+                    self.close_open_tool_calls(&mut turn, results, "tool batch stopped");
                     self.finish_turn(turn, RunStatus::Cancelled, None);
                     return;
                 }
@@ -4325,6 +4339,10 @@ where
     }
 
     fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
+        if status != RunStatus::Succeeded {
+            // 例如超出步数上限：助手的 tool_use 已入列但工具从未执行。
+            self.close_open_tool_calls(&mut turn, Vec::new(), "turn ended before tool results");
+        }
         if let Some(gate) = &self.behavior_gate {
             gate.lock().expect("behavior gate").finish_model_turn(self.session_id.as_str());
         }
@@ -5691,6 +5709,42 @@ where
         }
         self.last_assembled = None;
         Ok(self.build_context_snapshot())
+    }
+
+    /// 为最后一条助手消息中尚无结果的 tool_use 补上取消结果（连同 `results` 一并作为一条 Tool 消息），
+    /// 否则持久化的历史会带着孤立调用，下一次请求被提供方拒绝。
+    /// Pair every unanswered tool_use of the last assistant message before the turn is persisted.
+    fn close_open_tool_calls(&mut self, turn: &mut ActiveTurn, mut results: Vec<Block>, reason: &str) {
+        let Some(pos) = turn.messages.iter().rposition(|m| m.role == Role::Assistant) else { return; };
+        let answered: Vec<CallId> = turn.messages[pos + 1..]
+            .iter()
+            .flat_map(|m| m.blocks.iter())
+            .chain(results.iter())
+            .filter_map(|block| match block {
+                Block::ToolResult { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        let open: Vec<CallId> = turn.messages[pos]
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::ToolUse { call_id, .. } if !answered.contains(call_id) => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        results.extend(open.into_iter().map(|call_id| Block::ToolResult {
+            call_id,
+            content: format!("CANCELLED: {reason}"),
+            is_error: true,
+            images: Vec::new(),
+            artifact_ref: None,
+        }));
+        if results.is_empty() {
+            return;
+        }
+        let message = self.make_message(Role::Tool, results, Provenance::CoreSynthetic);
+        turn.messages.push(message);
     }
 
     fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {

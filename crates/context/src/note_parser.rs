@@ -372,7 +372,9 @@ fn build_note_tag(
     let mut diagnostic: Option<RejectionError> = None;
 
     if let Some(ev_raw) = raw_evidence {
-        match ev_raw.parse::<u64>() {
+        // 回填给模型的笔记与骨架引用都写作 `#seq`，模型照抄时容忍单个前导 `#`。
+        let ev_num = ev_raw.strip_prefix('#').unwrap_or(&ev_raw).trim();
+        match ev_num.parse::<u64>() {
             Ok(seq) => {
                 let is_valid = match valid_session_seqs {
                     Some(valid) => valid.contains(&seq),
