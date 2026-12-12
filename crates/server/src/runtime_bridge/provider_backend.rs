@@ -1538,9 +1538,9 @@ impl ProviderRegistry {
                 ("responses", Some(prefix)) => provider.prepare_with_stable_developer_prefix(request, &cap_table, &prefix)?,
                 _ => provider.prepare_with_capability_table(request, &cap_table)?,
             };
-            if matches!(keeper_policy.ttl_secs, 300 | 3600) {
-                crate::cache_keepalive::set_wire_ttl(&mut wire.payload, keeper_policy.ttl_secs);
-            }
+            crate::cache_keepalive::set_wire_ttl(
+                &entry.kind, &mut wire.payload, keeper_policy.ttl_secs,
+            );
             if wire.payload.get("max_output_tokens").is_some() {
                 wire.payload["store"] = json!(false);
             }
