@@ -607,3 +607,35 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
     assert!(r_haiku_model.clamped);
 }
 
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mistake_notes_setting_only_changes_the_selected_session() {
+    let f = Fixture::new();
+    let create = |key: &str| f.service.session_create(&f.admin, ui2_command(key, json!({"workspace_id":"isolated"})))
+        .unwrap()["session_id"].as_str().unwrap().to_owned();
+    let a = create("mistake-a");
+    let b = create("mistake-b");
+    assert_ne!(a, b);
+    let get = |sid: &str| f.service.features_get(json!({"scope":"session", "id":sid})).unwrap()["features"].clone();
+    assert_eq!(get(&a)["enable_mistake_notes"], false);
+    assert_eq!(get(&b)["enable_mistake_notes"], false);
+
+    f.service.features_set(&f.admin, ui2_command("mistake-machine", json!({
+        "scope":"machine", "patch":{"enable_mistake_notes":true},
+    }))).await.unwrap();
+    assert_eq!(f.service.features_get(json!({"scope":"machine"})).unwrap()["features"]["enable_mistake_notes"], false);
+    let c = create("mistake-c");
+    assert_eq!(get(&c)["enable_mistake_notes"], false);
+
+    let change = |key: &str, enabled: bool| ui2_command(key, json!({
+        "scope":"session", "id":a, "patch":{"enable_mistake_notes":enabled},
+    }));
+    f.service.features_set(&f.admin, change("mistake-on", true)).await.unwrap();
+    assert_eq!(get(&a)["enable_mistake_notes"], true);
+    assert_eq!(get(&a)["enable_subagents"], true, "no collateral reconfiguration");
+    assert_eq!(get(&b)["enable_mistake_notes"], false);
+    f.service.features_set(&f.admin, change("mistake-off", false)).await.unwrap();
+    assert_eq!(get(&a)["enable_mistake_notes"], false);
+    assert_eq!(get(&b)["enable_mistake_notes"], false);
+    f.shutdown().await;
+}

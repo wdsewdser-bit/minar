@@ -868,12 +868,14 @@ impl ProviderRegistry {
                     serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
                 }).transpose()?;
                 let mut window_catalog = None;
-                let window = if !interactive && features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && (agent_turn || auto_handoff.is_some()) {
-                    agy_mcp.pin_claude_window(&session_id, &catalog).map(|id| {
+                let window_features = features.as_ref().filter(|f| !interactive && f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff && (agent_turn || auto_handoff.is_some()));
+                let window = if let Some(features) = window_features {
+                    agy_mcp.pin_claude_window(&session_id, &catalog, features).map(|(id, mistake_trial)| {
                         window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
                             resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
                             .and_then(|turn| turn.with_route(request.provider_id.0.clone(), request.model_id.clone(), auto_handoff.clone())
+                                .with_mistake_trial(mistake_trial)
                                 .with_rollover_budget(claude_child.map(|child| child.max_rollovers)))
                             .map(Arc::new)
                             .map_err(|message| ProviderError::Protocol {message})

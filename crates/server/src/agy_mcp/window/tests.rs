@@ -1303,19 +1303,14 @@ async fn opt_in_progress_excerpt_is_bounded_deduplicated_and_never_replayed() {
 #[test]
 fn mistake_trial_is_exact_and_never_inherited_by_children_or_teams() {
     let mut reg = review_registration();
-    assert!(!mistake_session_selected("s", None));
-    assert!(!mistake_session_selected("s", Some("")));
-    assert!(!mistake_session_selected("s", Some("s-other")));
-    assert!(mistake_session_selected("s", Some("s")));
-    reg.mistake_trial_selected = true;
-    assert!(!reg.mistake_trial_enabled());
-    reg.subagents_off = true;
-    assert!(reg.mistake_trial_enabled());
+    assert!(!reg.mistake_trial_allowed(false, false));
+    assert!(!reg.mistake_trial_allowed(true, true));
+    assert!(reg.mistake_trial_allowed(true, false));
     reg.team_root = true;
-    assert!(!reg.mistake_trial_enabled());
+    assert!(!reg.mistake_trial_allowed(true, false));
     reg.team_root = false;
     reg.is_subagent = true;
-    assert!(!reg.mistake_trial_enabled());
+    assert!(!reg.mistake_trial_allowed(true, false));
     assert!(definitions().iter().all(|def| def["name"] != MISTAKE_TOOL));
     assert_eq!(mistake_definition()["name"], MISTAKE_TOOL);
 }
@@ -1327,8 +1322,7 @@ async fn mistake_trial_preserves_executor_words_and_checks_run_evidence() {
     let repair = turn.event(ACTION, json!({"is_error":false})).unwrap();
     let note = "遇到匹配语法错误时，先验证表达式再跑批处理。";
     let args = json!({"failure_seq":failure,"repair_seq":repair,"note":note});
-    let mut reg = review_registration();
-    reg.mistake_trial_selected = false;
+    let reg = review_registration();
     assert!(turn.execute_tool(&reg, MISTAKE_TOOL, args.clone()).await.is_err(),
         "a caller cannot enable the trial by sending a raw MCP request");
     assert!(turn.record_mistake(json!({"failure_seq":repair,"repair_seq":failure,"note":note})).is_err());
@@ -1369,9 +1363,8 @@ fn mistake_trial_keeps_note_volume_bounded() {
 
 #[tokio::test]
 async fn mistake_trial_enabled_tool_round_trips_through_real_native_handoff() {
-    let (_dir, turn, mut reg, finish) = active_window_fixture().await;
-    reg.mistake_trial_selected = true;
-    reg.subagents_off = true;
+    let (_dir, turn, reg, finish) = active_window_fixture().await;
+    let turn = turn.with_mistake_trial(true);
     turn.control(&reg, json!({"op":"observe","native":"old","request":"probe","tokens":50})).await.unwrap();
     let bad = ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("Invalid regex") };
     let good = ToolExecResult::ok_readonly("Expected result verified");

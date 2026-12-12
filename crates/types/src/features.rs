@@ -63,6 +63,9 @@ pub struct HarnessFeatures {
     /// In-turn SDK tool-boundary context handoff (independent of the legacy idle schedule).
     #[serde(default = "crate::browser::default_enabled")]
     pub enable_claude_in_turn_handoff: bool,
+    /// Opt-in executor-written corrections for the same Claude SDK run.
+    #[serde(default)]
+    pub enable_mistake_notes: bool,
     /// 正文 <note> 流式顺手记 / Code-fence-aware inline <note> extraction.
     pub enable_inline_notes: bool,
     /// low 档连续报错自动提档熔断 / Anti-slump auto-escalation from low to med.
@@ -119,6 +122,7 @@ impl HarnessFeatures {
             enable_thinking_tail_strip: true,
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
+            enable_mistake_notes: false,
             enable_claude_in_turn_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
@@ -151,6 +155,7 @@ impl HarnessFeatures {
             enable_thinking_tail_strip: true,
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
+            enable_mistake_notes: false,
             enable_claude_in_turn_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
@@ -183,6 +188,7 @@ impl HarnessFeatures {
             enable_thinking_tail_strip: false,
             enable_silent_preflight: false,
             enable_skeletal_handoff: false,
+            enable_mistake_notes: false,
             enable_claude_in_turn_handoff: true,
             enable_inline_notes: false,
             enable_anti_slump: false,
@@ -237,6 +243,7 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_subagents {
             self.enable_subagents = v;
         }
+        if let Some(v) = patch.enable_mistake_notes { self.enable_mistake_notes = v; }
         if let Some(v) = patch.enable_rationale {
             self.enable_rationale = v;
         }
@@ -332,6 +339,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_skeletal_handoff: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_claude_in_turn_handoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_mistake_notes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_inline_notes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

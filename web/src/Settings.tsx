@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import { For, Show, createEffect, createMemo, createResource, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
@@ -129,7 +129,17 @@ const DECISION_LABELS: Partial<Record<keyof ReturnType<typeof decisionPatch>, st
   prefetch_next: "省钱预取第二阶段（开发）", prefetch_cost_gate: "净成本门槛（开发）",
 };
 
+type SessionExperimentFlags = {
+  enable_mistake_notes?: boolean;
+  enable_subagents?: boolean;
+  enable_claude_in_turn_handoff?: boolean;
+  enable_skeletal_handoff?: boolean;
+};
+
 export interface SettingsProps {
+  sessionExperiment?: { id: string; title: string; editable: boolean };
+  loadSessionExperiment?: (id: string) => Promise<SessionExperimentFlags>;
+  saveSessionExperiment?: (id: string, patch: SessionExperimentFlags) => Promise<void>;
   loadClaudeChannel?: () => Promise<ClaudeChannel>;
   saveClaudeChannel?: (channel: ClaudeChannel) => Promise<ClaudeChannel>;
   loadCacheKeepalive?: () => Promise<CacheKeepaliveConfig>;
@@ -180,6 +190,39 @@ export interface SettingsProps {
  * Settings drafts survive section switches except for MCP, which has its own save flow.
  */
 export function Settings(props: SettingsProps) {
+  const [sessionFlags, { mutate: setSessionFlags, refetch: refreshSessionFlags }] = createResource(
+    () => props.section === "features" && props.loadSessionExperiment && props.sessionExperiment?.id,
+    async (id) => {
+      try { return { id, flags: await props.loadSessionExperiment!(id), error: false }; }
+      catch { return { id, flags: undefined, error: true }; }
+    },
+  );
+  const [sessionExperimentSaving, setSessionExperimentSaving] = createSignal(false);
+  const [sessionExperimentError, setSessionExperimentError] = createSignal("");
+  const currentSessionFlags = () => {
+    const value = sessionFlags();
+    return !sessionFlags.loading && value?.id === props.sessionExperiment?.id ? value?.flags : undefined;
+  };
+  const changeSessionExperiment = async (patch: SessionExperimentFlags) => {
+    const session = props.sessionExperiment;
+    const previous = currentSessionFlags();
+    if (!session?.editable || !previous || sessionExperimentSaving() || !props.saveSessionExperiment) return;
+    setSessionExperimentSaving(true);
+    setSessionExperimentError("");
+    setSessionFlags({ id: session.id, flags: { ...previous, ...patch }, error: false });
+    try {
+      await props.saveSessionExperiment(session.id, patch);
+    } catch {
+      if (props.sessionExperiment?.id === session.id) {
+        setSessionFlags({ id: session.id, flags: previous, error: false });
+        setSessionExperimentError("保存失败，设置没有更改。");
+        void refreshSessionFlags();
+      }
+    } finally {
+      setSessionExperimentSaving(false);
+    }
+  };
+  createEffect(() => { props.sessionExperiment?.id; setSessionExperimentError(""); });
   const [selectedScope, setScope] = createSignal<"machine" | "project">("machine");
   const scope = () => props.workspaceId ? selectedScope() : "machine";
   const [savedProjectTiers, setSavedProjectTiers] = createSignal<Record<string, Partial<Record<Tier, TierBindingInfo>>>>({});
@@ -554,6 +597,34 @@ export function Settings(props: SettingsProps) {
                     <Show when={globalWindowError()}><div class="inline-alert">{globalWindowError()}</div></Show>
                   </div>
                 </div>
+              </div>
+              <h3 class="group-h">当前会话 · 实验功能</h3>
+              <div class="settings-group">
+                <Show when={props.sessionExperiment} fallback={<p class="row-d">先选中一个会话，就可以单独设置自动记错。</p>}>{session =>
+                  <>
+                    <div class="row">
+                      <div class="row-l"><div>自动记错</div><div class="row-d">
+                        仅「{session().title}」。Claude SDK 执行模型验证修正后自行写笔记，只在同一次运行换窗时保留。需要开启 Claude 回合内换窗和长对话历史压缩，并关闭子代理。保存后下次运行生效。
+                      </div></div>
+                      <Toggle label="自动记错" checked={currentSessionFlags()?.enable_mistake_notes === true}
+                        disabled={featuresUnavailable() || !session().editable || sessionExperimentSaving() || !currentSessionFlags()
+                          || (currentSessionFlags()?.enable_subagents !== false && !currentSessionFlags()?.enable_mistake_notes)}
+                        onChange={v => void changeSessionExperiment({ enable_mistake_notes: v })} />
+                    </div>
+                    <div class="row">
+                      <div class="row-l"><div>允许子代理</div><div class="row-d">只影响这个会话。开启时，自动记错不生效。</div></div>
+                      <Toggle label="当前会话允许子代理" checked={Boolean(currentSessionFlags() && currentSessionFlags()?.enable_subagents !== false)}
+                        disabled={featuresUnavailable() || !session().editable || sessionExperimentSaving() || !currentSessionFlags()}
+                        onChange={v => void changeSessionExperiment({ enable_subagents: v })} />
+                    </div>
+                    <Show when={currentSessionFlags()?.enable_skeletal_handoff === false || currentSessionFlags()?.enable_claude_in_turn_handoff === false}>
+                      <p class="row-d">这个会话未启用所需的换窗设置，自动记错暂不会生效。</p>
+                    </Show>
+                    <Show when={sessionFlags.loading}><p class="row-d" role="status">正在读取会话设置…</p></Show>
+                    <Show when={sessionFlags()?.error}><p class="inline-alert">未能读取会话设置。<button type="button" onClick={() => void refreshSessionFlags()}>重试</button></p></Show>
+                    <Show when={sessionExperimentError()}><p class="inline-alert" role="alert">{sessionExperimentError()}</p></Show>
+                  </>
+                }</Show>
               </div>
               <h3 class="group-h">实验功能</h3>
               <div class="settings-group">

@@ -477,6 +477,9 @@ impl RuntimeService {
             let patch: HarnessFeaturesPatch = serde_json::from_value(patch_val.clone())?;
             features.apply_patch(&patch);
         }
+        if scope != "session" {
+            features.enable_mistake_notes = false;
+        }
         let mut next_global_window: Option<Option<u64>> = None;
         if scope == "machine" {
             if let Some(gw) = params.get("global_context_window") {
@@ -626,6 +629,7 @@ impl RuntimeService {
         }
         if scope == "session" {
             self.apply_agy_resident_setting(&owner_id, &features);
+            self.registry.agy_mcp().set_subagents_enabled(&owner_id, features.enable_subagents);
             let actor_opt = {
                 let map = self.sessions.lock().expect("sessions");
                 map.get(&owner_id).map(|st| {
@@ -982,6 +986,7 @@ impl RuntimeService {
         }
         if let Some(features) = &features_upd {
             self.apply_agy_resident_setting(&session_id, features);
+            self.registry.agy_mcp().set_subagents_enabled(&session_id, features.enable_subagents);
         }
 
         // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.

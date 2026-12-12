@@ -418,6 +418,7 @@ pub(crate) struct WindowTurn {
     backend: String,
     route: Option<(String, String)>,
     after_turn: Option<AutoHandoff>,
+    mistake_trial: bool,
     store: Store,
     dispatcher: Dispatcher,
     limit: u64,
@@ -440,6 +441,8 @@ pub(super) struct HotWindowTurn {
     backend: String,
     route: Option<(String, String)>,
     after_turn: Option<AutoHandoff>,
+    #[serde(default)]
+    mistake_trial: bool,
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
@@ -467,6 +470,7 @@ impl WindowTurn {
             catalog: self.catalog.clone(), nonce: self.nonce.clone(),
             session: self.session.clone(), run: self.run.clone(), backend: self.backend.clone(),
             route: self.route.clone(), after_turn: self.after_turn.clone(),
+            mistake_trial: self.mistake_trial,
             limit: self.limit, thresholds: self.thresholds.clone(), cooldown: self.cooldown,
             cooldown_tokens: self.cooldown_tokens, cost_hint_tokens: self.cost_hint_tokens,
             hourly: u64::MAX, rollover_budget: self.rollover_budget,
@@ -480,6 +484,7 @@ impl WindowTurn {
         Self {
             catalog: saved.catalog, nonce: saved.nonce, session: saved.session, run: saved.run,
             backend: saved.backend, route: saved.route, after_turn: saved.after_turn,
+            mistake_trial: saved.mistake_trial,
             store, dispatcher, limit: saved.limit, thresholds: saved.thresholds,
             cooldown: saved.cooldown, cooldown_tokens: saved.cooldown_tokens, cost_hint_tokens: saved.cost_hint_tokens,
             rollover_budget: saved.rollover_budget,
@@ -552,6 +557,7 @@ impl WindowTurn {
             backend,
             route: None,
             after_turn: None,
+            mistake_trial: false,
             store,
             dispatcher,
             limit,
@@ -569,6 +575,13 @@ impl WindowTurn {
             }),
         })
     }
+
+    pub(crate) fn with_mistake_trial(mut self, enabled: bool) -> Self {
+        self.mistake_trial = enabled;
+        self
+    }
+
+    pub(super) fn mistake_trial(&self) -> bool { self.mistake_trial }
 
     pub(crate) fn with_route(mut self, provider: String, model: String, after_turn: Option<AutoHandoff>) -> Self {
         self.route = Some((provider, model));
@@ -1168,7 +1181,7 @@ impl WindowTurn {
                 Ok(json!({"entries":self.entries(task)?}))
             }
             "history" => self.history(&input),
-            MISTAKE_TOOL if reg.mistake_trial_enabled() => self.record_mistake(input),
+            MISTAKE_TOOL if self.mistake_trial() => self.record_mistake(input),
             _ => Err("Unsupported context tool".into()),
         }
     }
@@ -1534,7 +1547,7 @@ impl WindowTurn {
         let epoch = required(&preview, "epoch_id", 120)?.to_owned();
         let request = if automatic { AUTO_WAKE_PROMPT } else { preview["user_request"].as_str().unwrap_or("") };
         let tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
-        let ledger = self.handoff_ledger(entries, reg.mistake_trial_enabled() && !automatic && !resume)?;
+        let ledger = self.handoff_ledger(entries, self.mistake_trial() && !automatic && !resume)?;
         let actions = actions.to_string();
         // The old window may have no ledger at all, so carry the public history too.
         let history = resume.then(|| crate::runtime_bridge::build_child_history_fallback_summary(&self.store, &self.session, &[]));
