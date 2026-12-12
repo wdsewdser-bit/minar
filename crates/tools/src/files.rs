@@ -2002,16 +2002,17 @@ fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
     for i in (0..m).rev() {
         match toks[i] {
             GlobTok::DoubleStarSlash => {
+                // in_seg[j]：位于某个目录段内部，必须吃到下一个 '/' 才能退出到后续 token，
+                // 保证 '**/' 只匹配完整目录段，不会在文件名中途停下。
+                let mut in_seg = vec![false; n + 1];
                 for j in (0..=n).rev() {
-                    let mut ok = dp[i + 1][j];
-                    if !ok && j < n {
-                        if text[j] == b'/' {
-                            ok = dp[i + 1][j + 1] || dp[i][j + 1];
+                    in_seg[j] = j < n
+                        && if text[j] == b'/' {
+                            dp[i + 1][j + 1] || dp[i][j + 1]
                         } else {
-                            ok = dp[i][j + 1];
-                        }
-                    }
-                    dp[i][j] = ok;
+                            in_seg[j + 1]
+                        };
+                    dp[i][j] = dp[i + 1][j] || in_seg[j];
                 }
             }
             GlobTok::DoubleStar => {
@@ -2091,6 +2092,30 @@ mod tests {
             "walk should stop early after cancellation, visited={}",
             visited.load(AtomicOrdering::SeqCst)
         );
+    }
+
+    #[test]
+    fn double_star_slash_matches_only_whole_directory_segments() {
+        let m = |pat: &str, path: &str| glob_matches(&[pat.to_owned()], path);
+        assert!(!m("**/test_*.py", "src/mytest_x.py"));
+        assert!(!m("**/index.ts", "src/reindex.ts"));
+        assert!(!m("**/Cargo.toml", "xCargo.toml"));
+        assert!(!m("src/**/b.rs", "src/a/xb.rs"));
+        assert!(m("**/test_*.py", "test_a.py"));
+        assert!(m("**/test_*.py", "a/b/test_a.py"));
+        assert!(m("src/**/b.rs", "src/b.rs"));
+        assert!(m("src/**/b.rs", "src/a/c/b.rs"));
+        assert!(m("**/*.rs", "a/b.rs"));
+        assert!(m("a/**/", "a/b/"));
+
+        let tmp = TempDir::new().expect("tempdir");
+        for rel in ["src/mytest_x.py", "tests/test_a.py"] {
+            let p = tmp.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"pass\n").unwrap();
+        }
+        let res = glob_workspace(tmp.path(), "**/test_*.py", GlobOptions::default()).unwrap();
+        assert_eq!(res.files, vec!["tests/test_a.py".to_owned()]);
     }
 
     #[test]
