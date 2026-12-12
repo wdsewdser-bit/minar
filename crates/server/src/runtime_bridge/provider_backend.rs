@@ -1126,7 +1126,7 @@ impl ProviderRegistry {
                     backend_kind: entry.kind.clone(),
                 });
                 let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
-                    inner: stream,
+                    inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
                     run_id: run_id_ev.clone(),
@@ -1241,7 +1241,7 @@ impl ProviderRegistry {
                 // AGY explicitly disallows cache keepalive, including on this gateway.
                 // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
                 if let Some(dispatch) = &dispatch { dispatch.begin()?; }
-                let inner = provider.start(wire, cancel).await?;
+                let inner = ready_deltas::model(provider.start(wire, cancel).await?);
                 let mut gw_identity = cache_identity;
                 gw_identity["route"] = json!("agy_gateway");
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
@@ -1466,7 +1466,7 @@ impl ProviderRegistry {
                     backend_kind: entry.kind.clone(),
                 });
                 let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
-                    inner: stream,
+                    inner: ready_deltas::backend(stream),
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
                     run_id: run_id_ev.clone(),
@@ -1605,7 +1605,7 @@ impl ProviderRegistry {
                 }
             }
             let inner: ModelStream = Box::pin(crate::provider_catalog::HealthStream {
-                inner,
+                inner: ready_deltas::model(inner),
                 catalog,
                 provider_id: entry.id,
                 fingerprint,

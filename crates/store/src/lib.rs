@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod blobs;
+mod event_contract;
 pub mod job_notifications;
 pub mod migrate;
 pub mod metering;

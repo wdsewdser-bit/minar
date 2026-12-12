@@ -774,6 +774,7 @@ impl RuntimeService {
         if let Some(claude) = self.registry.claude_bridge() {
             claude.close_session(&session_id);
         }
+        self.permissions.forget_deleted_session(&session_id);
         self.dispatcher.remove_session_live(&session_id);
         self.registry.clear_child_cache(&session_id);
         for child in deleted_children {
@@ -791,6 +792,7 @@ impl RuntimeService {
             if let Some(claude) = self.registry.claude_bridge() {
                 claude.close_session(&child);
             }
+            self.permissions.forget_deleted_session(&child);
             self.dispatcher.remove_session_live(&child);
         }
         self.store.cleanup_deleted_session_files(files_to_delete);

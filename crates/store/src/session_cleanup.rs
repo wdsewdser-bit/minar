@@ -375,6 +375,15 @@ pub fn delete_session_in_tx(
     )?;
 
     // 3. Delete dependent records from leaves up to session, event, and stream.
+    // Use exact run ownership, not LIKE (session ids may include _, % or :).
+    tx.execute(
+        "DELETE FROM meta WHERE key IN (
+            SELECT 'backend_anchor:'||?1||':'||id FROM run WHERE session_id=?1
+            UNION SELECT 'backend_anchor:'||?1||':'||run_id FROM event
+               WHERE stream_id=?1 AND run_id IS NOT NULL
+         )",
+        [session_id],
+    )?;
     tx.execute(
         "DELETE FROM permission
          WHERE session_id = ?1
@@ -472,7 +481,9 @@ pub fn delete_session_in_tx(
 
     tx.execute(
         "DELETE FROM meta WHERE key IN ('auto_selection:'||?1, 'auto_slump_protection:'||?1,
-                                        'pending_slump:'||?1,
+                                        'pending_slump:'||?1, 'cache_activity:'||?1,
+                                        'cache_keepalive_baseline_v1:'||?1,
+                                        'provider_resume:agy:'||?1, 'provider_resume:claude-bridge:'||?1,
                                         'job_wake_paused:'||?1,'job_stop_fence:'||?1)",
         [session_id],
     )?;

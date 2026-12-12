@@ -424,9 +424,11 @@ function CompleteRecoveryPoint([string]$Snapshot) {
     $live = Join-Path $HarnessHome 'data/database.sqlite'
     $null = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
     if ($LASTEXITCODE -eq 0) { [IO.File]::Delete($pin) }
-    else {
+    elseif ($LASTEXITCODE -eq 2) {
         # Preserve the most recent pre-migration snapshot beyond -Keep.
         [IO.File]::Move($pin, (Join-Path $Snapshot 'PRE_MIGRATION'))
+    } else {
+        Log 'Could not verify both ledgers. Keeping this snapshot and any earlier pre-migration snapshot protected.'
     }
 }
 function AssertAutoRollbackSchema([string]$Snapshot) {

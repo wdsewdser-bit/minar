@@ -65,6 +65,7 @@ use crate::{
 };
 
 mod backend_streams;
+mod ready_deltas;
 mod checkpoints;
 use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;

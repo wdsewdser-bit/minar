@@ -80,3 +80,12 @@ fn inputs_queued_before_the_previous_run_finished_are_ambiguous_even_after_it_fi
  seed(&c,"final-A",5,"user","message.finalized","same");c.execute("UPDATE event SET run_id='current' WHERE event_id='ev-final-A'",[]).unwrap();
  assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),0);assert_eq!(c.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),3);
 }
+
+#[test]
+fn fresh_store_does_not_leave_a_plaintext_cleanup_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+    assert!(!dir.path().join("before-w16d-r2-message-cleanup.sqlite").exists());
+    assert!(!dir.path().join("before-w16d-r2-message-cleanup.sqlite.partial").exists());
+    store.shutdown().unwrap();
+}

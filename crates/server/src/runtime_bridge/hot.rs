@@ -676,7 +676,7 @@ impl RuntimeService {
         let bridge_cb = bridge.clone();
         let sid_cb = sid.clone();
         let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
-            inner: stream,
+            inner: ready_deltas::backend(stream),
             dispatcher: self.dispatcher.clone(),
             session_id: sid.clone(),
             run_id: run.clone(),

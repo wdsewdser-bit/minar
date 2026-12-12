@@ -508,6 +508,7 @@ impl Store {
             crate::message_cleanup::cleanup_duplicate_user_messages(&mut write_conn, &config.root_dir)?;
         }
 
+        crate::event_contract::install(&write_conn)?;
         let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
         let (tx, rx) = sync_channel::<StoreCommand>(config.queue_capacity);
         let config_for_thread = config.clone();

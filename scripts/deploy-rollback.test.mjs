@@ -120,6 +120,11 @@ test('cold deadline and retention preserve unresolved and last verified migratio
       $null=PrepareRecoveryPoint $three 90 $false; CompleteRecoveryPoint $three
       if ((PrepareRecoveryPoint $four 90 $false) -ne 90) { throw 'unexpected extension' }
       CompleteRecoveryPoint $four
+      $null=PrepareRecoveryPoint $five 90 $false
+      $actualHome=$HarnessHome; $HarnessHome=(Join-Path $actualHome 'missing')
+      CompleteRecoveryPoint $five
+      $HarnessHome=$actualHome
+      if (!(Test-Path (Join-Path $five 'RECOVERY_REQUIRED'))) { throw 'unverifiable snapshot replaced a verified one' }
       Retention
       if (!(Test-Path (Join-Path $one 'RECOVERY_REQUIRED')) -or !(Test-Path (Join-Path $three 'PRE_MIGRATION')) -or !(Test-Path $five)) { throw 'lost protected recovery point' }
       if ((Test-Path $two) -or (Test-Path $four)) { throw 'superseded snapshots retained' }
