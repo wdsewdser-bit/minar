@@ -980,3 +980,98 @@ async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_c
     done.await.unwrap().unwrap();
     actor.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn growth_unlocks_a_batched_window_before_the_request_fallback_and_survives_hot_restore() {
+    let (_dir, mut turn) = fixture();
+    turn.limit = 256_000;
+    turn.cooldown_tokens = 60_000;
+    turn.event(SWITCH, json!({"new_native_session":"short"})).unwrap();
+    let reg = review_registration();
+    let sample = |id, tokens| json!({"native":"short","request":id,"tokens":tokens});
+    turn.observe(&sample("first", 14_000)).await.unwrap();
+    turn.observe(&sample("first", 90_000)).await.unwrap(); // duplicate ID, not growth
+    turn.observe(&sample("second", 73_999)).await.unwrap();
+    turn.event("context.bridge_ledger", json!({"native":"short"})).unwrap();
+    let status = turn.execute_tool(&reg, "context", json!({"action":"status"})).await.unwrap();
+    assert_eq!(status["cooldown_remaining_tokens"], 1);
+    assert_eq!(status["cooldown_remaining_requests"], 28);
+    let error = turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap_err();
+    assert!(error.contains("remaining growth: 1") && error.contains("28 more requests"), "{error}");
+    let rejected: String = turn.store.read_with(|c| Ok(c.query_row(
+        "SELECT payload_json FROM event WHERE stream_id='s' AND type='context.handoff_rejected'",
+        [], |row| row.get(0))?)).unwrap();
+    let rejected: Value = serde_json::from_str(&rejected).unwrap();
+    assert_eq!(rejected["remaining_tokens"], 1);
+    assert_eq!(rejected["reason"], "cooldown");
+    let saved = serde_json::to_vec(&turn.snapshot_hot().await.unwrap()).unwrap();
+    let turn = WindowTurn::restore_hot(serde_json::from_slice(&saved).unwrap(), turn.store, turn.dispatcher);
+    turn.observe(&sample("third", 74_000)).await.unwrap();
+    let status = turn.execute_tool(&reg, "context", json!({"action":"status"})).await.unwrap();
+    assert_eq!(status["cooldown_remaining_tokens"], 0);
+    assert_eq!(status["cooldown_remaining_requests"], 0);
+    assert_eq!(turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap()["requested"], true);
+}
+
+#[test]
+fn cooldown_counts_only_net_growth_and_falls_back_for_old_windows() {
+    let (_dir, mut turn) = fixture();
+    turn.limit = 256_000;
+    turn.cooldown_tokens = 60_000;
+    let mut window: Window = serde_json::from_value(json!({"native":"legacy","tokens":180_000,"requests":25})).unwrap();
+    assert_eq!(turn.cooldown_left(&window, true, true), (None, 5));
+    window.opening_tokens = Some(190_000);
+    assert_eq!(turn.cooldown_left(&window, true, true), (Some(60_000), 5));
+    assert_eq!(turn.cooldown_left(&window, false, true), (Some(0), 0));
+    window.opening_tokens = Some(1);
+    turn.cooldown_tokens = 0;
+    assert_eq!(turn.cooldown_left(&window, true, true), (None, 5));
+    window.requests = 30;
+    assert_eq!(turn.cooldown_left(&window, true, true), (Some(0), 0));
+}
+
+#[tokio::test]
+async fn experimental_cost_advice_is_once_at_an_eligible_checkpoint_never_a_switch() {
+    let (_dir, mut turn) = fixture();
+    turn.limit = 256_000;
+    turn.cooldown_tokens = 60_000;
+    turn.cost_hint_tokens = 0;
+    let mut state = State { window: Window { native: "new".into(), tokens: 120_000, opening_tokens: Some(65_000),
+        requests: 2, ..Window::default() }, ..State::default() };
+    assert!(turn.cost_advice(&mut state).is_none(), "disabled");
+    turn.cost_hint_tokens = 100_000;
+    turn.event(SWITCH, json!({"new_native_session":"new"})).unwrap();
+    assert!(turn.cost_advice(&mut state).is_none(), "in cooldown");
+    state.window.tokens = 240_000;
+    assert!(turn.cost_advice(&mut state).is_none(), "force has priority");
+    state.window.tokens = 130_000;
+    assert!(turn.cost_advice(&mut state).unwrap().contains("130000"));
+    assert!(turn.cost_advice(&mut state).is_none(), "already advised");
+    assert!(!state.requested && !state.model_requested);
+    let reopened = WindowTurn::new("catalog".into(), "s".into(), "later".into(),
+        "claude-bridge".into(), turn.store, turn.dispatcher, Some(256_000)).unwrap();
+    assert!(reopened.state.lock().await.window.cost_hint_sent);
+}
+
+#[tokio::test]
+async fn explicit_checkpoint_never_overrides_a_decision_pause_or_no_progress() {
+    use harness_types::events::RunStatus;
+    let (_dir, turn) = fixture();
+    let mut turn = turn.with_route("test".into(), "model".into(), None);
+    turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    turn.control(&review_registration(), json!({"op":"complete","normal":true})).await.unwrap();
+    record_auto_ledger(&turn, "next", "in_progress", "Run tests");
+    turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+    turn.state.lock().await.continue_after_turn = true;
+    for text in ["请确认后续计划。", "Waiting for approval.", "Done?", "", "不要继续。"] {
+        assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, text).await.unwrap().is_none());
+    }
+    let mut wake = turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().unwrap();
+    assert_eq!(wake.depth, 1);
+    wake.native = "earlier".into();
+    turn.after_turn = Some(wake);
+    assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().is_none());
+    turn.after_turn.as_mut().unwrap().depth = AUTO_WAKE_MAX_DEPTH;
+    assert!(turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "Tests prepared.").await.unwrap().is_none());
+}

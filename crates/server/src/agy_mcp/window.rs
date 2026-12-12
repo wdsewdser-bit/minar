@@ -21,10 +21,13 @@ const ANCHOR_PATH_MAX_BYTES: usize = 350;
 const ANCHOR_TEXT_MAX_BYTES: usize = 600;
 const LEDGER_BATCH_FAILED: &str = "A ledger_append failed in this tool batch. Fix the ledger error, record the update, then retry context(action:new).";
 const FALLBACK_LIMIT: u64 = 256_000;
+const DEFAULT_GROWTH_TOKENS: u64 = 60_000;
 
 pub(crate) const AUTO_WAKE_KIND: &str = "context.auto_handoff";
 pub(crate) const AUTO_WAKE_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) const AUTO_WAKE_PROMPT: &str = "已换窗。请读账本，只做最近一条进行中台账记录里的 next_step；如果没有 next_step，就停下并汇报。不要重做已完成的工作，也不要开始其他任务。";
+// An unattended chain must have a finite budget even if a model keeps inventing next steps.
+const AUTO_WAKE_MAX_DEPTH: u8 = 3;
 const AUTO_WAKE_SUMMARY: &str = "自动换窗：读账本，继续下一步";
 const CALL_NEW: &str = "Call context(action:new) yourself; do not leave the switch to the user for confirmation. Call it immediately after writing the ledger.";
 
@@ -59,6 +62,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "status": {"enum":["in_progress","done","blocked","superseded"]},
                 "text": byte_string(TEXT_MAX_BYTES),
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
+                "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
                 "work_style": {"type":"string","description":format!("Optional working method for the next window. Describe which operations can be batched or run in parallel, and which need ordered execution or their own result. Record what worked here, not a fixed batch size. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
                 "anchors": {"type":"array","items":{"type":"object","properties":{
                     "path": byte_string(ANCHOR_PATH_MAX_BYTES),
@@ -180,6 +184,10 @@ struct Window {
     native: String,
     request: String,
     tokens: u64,
+    // Net growth since the first measured request, not cumulative billed input.
+    // An old saved window has no trustworthy baseline; use its request count.
+    opening_tokens: Option<u64>,
+    cost_hint_sent: bool,
     requests: u64,
     notified: u8,
     force_asked: bool,
@@ -200,6 +208,8 @@ struct State {
     high_context_hint_sent: bool,
     rollovers: u64,
     model_requested: bool,
+    #[serde(default)]
+    continue_after_turn: bool,
     observed: bool,
     terminal_normal: bool,
     failed_requested_native: Option<String>,
@@ -257,6 +267,8 @@ pub(crate) fn ledger_evidence(content: &str) -> Option<Vec<u64>> {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct AutoHandoff {
     native: String,
+    #[serde(default)]
+    depth: u8,
     origin_run: String,
     input_seq: u64,
     finished_seq: u64,
@@ -278,7 +290,8 @@ pub(crate) const AUTO_WAKE_VALID: &str = "SELECT EXISTS(SELECT 1 FROM session WH
              AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?4 AND
                     (type='context.activated' OR (type='run.started' AND run_id IS NOT ?5)))
              AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='context.bridge_handoff'
-                    AND (run_id=?6 OR json_extract(payload_json,'$.old_native_session')=?2))";
+                    AND ((run_id=?6 AND seq>?4) OR json_extract(payload_json,'$.old_native_session')=?2))
+             AND NOT EXISTS(SELECT 1 FROM quota_wait WHERE session_id=?1)";
 
 impl AutoHandoff {
     fn id(&self, sid: &str) -> String {
@@ -313,9 +326,9 @@ impl AutoHandoff {
 // Require a recognizable, declarative close. A switch handoff statement is not a
 // request for a decision, but a question or confirmation request anywhere in the
 // close takes precedence. Ambiguous (including empty) responses stay idle.
-fn allows_automatic_handoff(text: &str) -> bool {
+fn automatic_handoff_blocked(text: &str) -> bool {
     let text = text.trim().to_lowercase();
-    if text.contains(['?', '？']) || [
+    text.is_empty() || text.contains(['?', '？']) || [
         "要不要", "是否", "能否", "可否", "能不能", "该不该", "请确认", "请回复", "请回答", "请告诉", "请指示", "请批准",
         "请选择", "你选", "您选", "你决定", "您决定", "等你", "等您", "等用户", "等待", "等候", "待确认",
         "告诉我", "让我知道", "回复我", "你更倾向", "你的偏好", "哪一个", "哪个方案", "选哪",
@@ -327,15 +340,19 @@ fn allows_automatic_handoff(text: &str) -> bool {
         "任务已完成", "任务做完", "全部完成", "已全部做完", "尚未确定", "待定", "未定", "不清楚", "不确定",
         "可能需要", "询问用户", "征求意见", "task is complete", "all done", "nothing remains", "unknown", "unclear",
         "not sure", "to be decided", "haven't decided", "maybe", "ask the user",
+        "暂停", "请决定", "需要批准", "无法继续", "不要继续", "已结束", "do not continue", "cannot continue",
+        "on hold", "blocked", "need approval", "stop here",
     ].iter().any(|phrase| text.contains(phrase)) ||
         text.split(['。', '！', '!', '\n']).flat_map(|line| line.split(". ")).any(|sentence| {
             let sentence = sentence.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '*' | '>'));
             ["what ", "which ", "how ", "when ", "why ", "can you ", "could you ", "will you ",
                 "are you ", "is it ", "do we ", "may i "].iter().any(|prefix| sentence.starts_with(prefix))
         })
-    {
-        return false;
-    }
+}
+
+fn allows_automatic_handoff(text: &str) -> bool {
+    if automatic_handoff_blocked(text) { return false; }
+    let text = text.trim().to_lowercase();
     let last = text.trim_end_matches(['.', '。', '！', '!', '\n', ' '])
         .rsplit(['。', '！', '!', '，', '\n']).next().unwrap_or_default();
     let last = last.rsplit(". ").next().unwrap_or_default().trim();
@@ -360,6 +377,8 @@ pub(crate) struct WindowTurn {
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
+    cooldown_tokens: u64,
+    cost_hint_tokens: u64,
     rollover_budget: Option<u64>,
     budget_exhausted: std::sync::atomic::AtomicBool,
     exhausted_rollovers: std::sync::atomic::AtomicU64,
@@ -378,6 +397,10 @@ pub(super) struct HotWindowTurn {
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
+    #[serde(default = "default_growth_tokens")]
+    cooldown_tokens: u64,
+    #[serde(default)]
+    cost_hint_tokens: u64,
     /// 已废弃，只为热切回滚到旧版时仍能反序列化；写 u64::MAX 让旧版不限次 / Deprecated; kept so an older build can still restore hot state, written as u64::MAX so it imposes no cap.
     #[serde(default)]
     hourly: u64,
@@ -399,6 +422,7 @@ impl WindowTurn {
             session: self.session.clone(), run: self.run.clone(), backend: self.backend.clone(),
             route: self.route.clone(), after_turn: self.after_turn.clone(),
             limit: self.limit, thresholds: self.thresholds.clone(), cooldown: self.cooldown,
+            cooldown_tokens: self.cooldown_tokens, cost_hint_tokens: self.cost_hint_tokens,
             hourly: u64::MAX, rollover_budget: self.rollover_budget,
             budget_exhausted: self.budget_exhausted.load(Relaxed),
             exhausted_rollovers: self.exhausted_rollovers.load(Relaxed),
@@ -411,13 +435,16 @@ impl WindowTurn {
             catalog: saved.catalog, nonce: saved.nonce, session: saved.session, run: saved.run,
             backend: saved.backend, route: saved.route, after_turn: saved.after_turn,
             store, dispatcher, limit: saved.limit, thresholds: saved.thresholds,
-            cooldown: saved.cooldown, rollover_budget: saved.rollover_budget,
+            cooldown: saved.cooldown, cooldown_tokens: saved.cooldown_tokens, cost_hint_tokens: saved.cost_hint_tokens,
+            rollover_budget: saved.rollover_budget,
             budget_exhausted: saved.budget_exhausted.into(),
             exhausted_rollovers: saved.exhausted_rollovers.into(),
             state: tokio::sync::Mutex::new(saved.state),
         }
     }
 }
+
+fn default_growth_tokens() -> u64 { DEFAULT_GROWTH_TOKENS }
 
 fn number(key: &str, default: u64) -> u64 {
     std::env::var(key)
@@ -484,6 +511,9 @@ impl WindowTurn {
             limit,
             thresholds: limits.thresholds,
             cooldown: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_REQUESTS", 30),
+            cooldown_tokens: number("HARNESS_CLAUDE_HANDOFF_COOLDOWN_TOKENS", DEFAULT_GROWTH_TOKENS),
+            // Opt-in experiment, independent of the mandatory context safety limits.
+            cost_hint_tokens: number("HARNESS_CLAUDE_HANDOFF_COST_HINT_TOKENS", 0),
             rollover_budget: None,
             budget_exhausted: false.into(),
             exhausted_rollovers: 0.into(),
@@ -584,16 +614,23 @@ impl WindowTurn {
         status: harness_types::events::RunStatus,
         final_text: &str,
     ) -> Result<Option<AutoHandoff>, String> {
-        if self.run != run || self.after_turn.is_some()
-            || status != harness_types::events::RunStatus::Succeeded
-            || !allows_automatic_handoff(final_text)
+        if self.run != run || status != harness_types::events::RunStatus::Succeeded
+            || self.after_turn.as_ref().is_some_and(|w| w.depth >= AUTO_WAKE_MAX_DEPTH)
         {
             return Ok(None);
         }
         let Some((provider, model)) = &self.route else { return Ok(None) };
         let state = self.state.lock().await;
         let window = &state.window;
-        if state.degraded || !state.observed || !state.terminal_normal || state.model_requested || state.pending.is_some()
+        // Legacy declarative closes may start one wake only. Further wakes
+        // require an explicit, current ledger request; a question always wins.
+        let allow_close = if state.continue_after_turn {
+            !automatic_handoff_blocked(final_text)
+        } else {
+            self.after_turn.is_none() && allows_automatic_handoff(final_text)
+        };
+        if !allow_close || state.degraded || !state.observed || !state.terminal_normal || state.model_requested
+            || state.pending.is_some() || state.batch_ledger_failed
             || self.level(window.tokens) == 0 || self.voluntary(window, false)?.is_some()
         {
             return Ok(None);
@@ -613,13 +650,38 @@ impl WindowTurn {
                     WHERE e.stream_id=?1 AND e.run_id=?2 AND e.type='context.bridge_ledger' ORDER BY e.seq DESC LIMIT 1)",
                 (&self.session, run, &window.native), |row| row.get(0),
             )?;
-            if !ledger.as_deref().and_then(|value| serde_json::from_str::<Entry>(value).ok())
-                .is_some_and(|entry| entry.status == "in_progress" && !entry.next_step.trim().is_empty())
-            {
-                return Ok(None);
+            let Some(entry) = ledger.as_deref().and_then(|value| serde_json::from_str::<Entry>(value).ok())
+                .filter(|entry| entry.status == "in_progress" && !entry.next_step.trim().is_empty())
+            else { return Ok(None) };
+            let mut depth = 1;
+            if let Some(previous) = &self.after_turn {
+                // Re-arming cannot bootstrap from the prompt or a rewritten
+                // ledger alone. Require a real switch and successful work before
+                // the new checkpoint, for the same task and a different step.
+                let prior: Option<String> = db.query_row(
+                    "SELECT (SELECT n.content FROM event e JOIN ledger_note n
+                       ON n.session_id=e.stream_id AND n.id=json_extract(e.payload_json,'$.note_id')
+                       WHERE e.stream_id=?1 AND e.run_id=?2 AND e.type='context.bridge_ledger'
+                       ORDER BY e.seq DESC LIMIT 1)",
+                    (&self.session, &previous.origin_run), |row| row.get(0),
+                )?;
+                let changed = prior.as_deref().and_then(|s| serde_json::from_str::<Entry>(s).ok())
+                    .is_some_and(|old| old.task_id == entry.task_id && old.next_step.trim() != entry.next_step.trim());
+                if !changed || previous.native == window.native { return Ok(None); }
+                let advanced: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM event a WHERE a.stream_id=?1 AND a.run_id=?2
+                     AND a.type='context.bridge_action' AND json_extract(a.payload_json,'$.is_error')=0
+                     AND a.seq>(SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2
+                           AND type='context.bridge_handoff' AND json_extract(payload_json,'$.new_native_session')=?3)
+                     AND a.seq<(SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2
+                           AND type='context.bridge_ledger'))",
+                    (&self.session, run, &window.native), |row| row.get(0),
+                )?;
+                if !advanced { return Ok(None); }
+                depth = previous.depth.max(1) + 1;
             }
             let wake = AutoHandoff { native: window.native.clone(), origin_run: run.into(), input_seq, finished_seq,
-                provider_id: provider.clone(), model_id: model.clone() };
+                provider_id: provider.clone(), model_id: model.clone(), depth };
             let attempted: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1)",
                 [wake.id(&self.session)], |row| row.get(0))?;
             let valid = db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, None), |row| row.get::<_, bool>(0))?;
@@ -698,6 +760,9 @@ impl WindowTurn {
             state.batch_ledger_failed = false;
             state.high_context_hint_sent = false;
             state.window.request = request.into();
+            if state.window.requests == 0 && tokens > 0 {
+                state.window.opening_tokens = Some(tokens);
+            }
             state.window.tokens = tokens;
             state.window.requests = state.window.requests.saturating_add(1);
             self.persist(&state.window)?;
@@ -722,13 +787,25 @@ impl WindowTurn {
         }).map_err(|e| e.to_string())
     }
 
-    fn voluntary(&self, window: &Window, model_requested: bool) -> Result<Option<&'static str>, String> {
+    /// Return the remaining growth (unknown for pre-upgrade windows) and request
+    /// fallback. Either threshold releases the cooldown. Zero growth restores
+    /// request-only behavior; zero requests retains the old "no cooldown" knob.
+    fn cooldown_left(&self, window: &Window, switched: bool, explicit: bool) -> (Option<u64>, u64) {
+        if !switched || (explicit && self.level(window.tokens) == 3) || window.requests >= self.cooldown {
+            return (Some(0), 0);
+        }
+        let remaining = window.opening_tokens.filter(|_| self.cooldown_tokens != 0)
+            .map(|opening| self.cooldown_tokens.saturating_sub(window.tokens.saturating_sub(opening)));
+        if remaining == Some(0) { (Some(0), 0) } else { (remaining, self.cooldown - window.requests) }
+    }
+
+    fn voluntary(&self, window: &Window, model_requested: bool) -> Result<Option<String>, String> {
         if window.native.is_empty() {
-            return Ok(Some("No native context usage received yet"));
+            return Ok(Some("No native context usage received yet".into()));
         }
         if !self.fresh(&window.native)? {
             return Ok(Some(
-                "Ledger is stale: record progress after the current request and recent edits",
+                "Ledger is stale: record progress after the current request and recent edits".into(),
             ));
         }
         // Never tell the model to switch now and then reject its request for cooldown.
@@ -737,10 +814,36 @@ impl WindowTurn {
             return Ok(None);
         }
         let (was_switched, _) = self.switch_counts(&window.native)?;
-        if was_switched && window.requests < self.cooldown {
-            return Ok(Some("Request cooldown has not elapsed"));
+        let (tokens, requests) = self.cooldown_left(window, was_switched, model_requested);
+        if requests != 0 {
+            if model_requested {
+                let _ = self.event("context.handoff_rejected", json!({"source":"claude_sdk","reason":"cooldown",
+                    "native":window.native,"current_usage_tokens":window.tokens,
+                    "remaining_tokens":tokens,"remaining_requests":requests}));
+            }
+            let growth = tokens.map_or_else(String::new, |n| format!("remaining growth: {n} tokens or "));
+            return Ok(Some(format!("Switch cooldown: {growth}{requests} more requests. Continue useful work; do not pad the context.")));
         }
         Ok(None)
+    }
+
+    /// A ledger checkpoint is a natural boundary. Avoid suggesting a switch the
+    /// controller would not accept. Never fail a completed ledger write for a hint.
+    fn cost_advice(&self, state: &mut State) -> Option<String> {
+        let window = &mut state.window;
+        if self.cost_hint_tokens == 0 || self.rollover_budget.is_some() || state.batch_ledger_failed
+            || state.requested || state.failed_requested_native.is_some() || state.failed_hard_native.is_some()
+            || window.cost_hint_sent || window.tokens < self.cost_hint_tokens || self.level(window.tokens) == 3
+            || window.native.is_empty()
+        { return None; }
+        let (switched, _) = self.switch_counts(&window.native).ok()?;
+        if self.cooldown_left(window, switched, true).1 != 0 { return None; }
+        let message = format!("Cost checkpoint: {} input tokens. If substantial work remains and this is a safe boundary, consider context(action:new) to reduce repeated input. Keep this window if close to done or exact context matters.", window.tokens);
+        self.event("context.handoff_advised", json!({"level":"cost","source":"claude_sdk","native":window.native,
+            "current_usage_tokens":window.tokens,"effective_limit":self.limit,"message":message})).ok()?;
+        window.cost_hint_sent = true;
+        let _ = self.persist(window);
+        Some(message)
     }
 
     // PreToolUse waits for the SDK to observe the native assistant message before tools run.
@@ -888,7 +991,7 @@ impl WindowTurn {
                         }.into());
                     }
                     if let Some(reason) = self.voluntary(&state.window, true)? {
-                        return Err(reason.into());
+                        return Err(reason);
                     }
                     // A rejected tool call must not veto a later after-turn handoff.
                     state.model_requested = true;
@@ -909,8 +1012,13 @@ impl WindowTurn {
                             status["warning"] = json!(warning);
                         }
                     } else {
-                        status["switches_last_hour"] = json!(self.switch_counts(&state.window.native)?.1);
+                        let (switched, count) = self.switch_counts(&state.window.native)?;
+                        let (tokens, requests) = self.cooldown_left(&state.window, switched, true);
+                        status["switches_last_hour"] = json!(count);
                         status["cooldown_requests"] = json!(self.cooldown);
+                        status["cooldown_tokens"] = json!(self.cooldown_tokens);
+                        status["cooldown_remaining_tokens"] = json!(tokens);
+                        status["cooldown_remaining_requests"] = json!(requests);
                     }
                     Ok(status)
                 } else {
@@ -919,7 +1027,17 @@ impl WindowTurn {
             }
             "ledger_append" => {
                 let result = async {
+                    // This is a one-turn control, not project memory and not a
+                    // durable instruction to every reader of this task ledger.
+                    let mut input = input;
+                    let armed = match input.as_object_mut().and_then(|m| m.remove("continue_after_turn")) {
+                        Some(value) => value.as_bool().ok_or("continue_after_turn must be a boolean")?,
+                        None => false,
+                    };
                     let entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
+                    if armed && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
+                        return Err("continue_after_turn requires a main-session in_progress entry".into());
+                    }
                     entry.validate()?;
                     for seq in &entry.evidence {
                         if !self.successful_evidence(*seq)? {
@@ -967,6 +1085,7 @@ impl WindowTurn {
                         "context.bridge_ledger",
                         json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
                     )?;
+                    state.continue_after_turn = armed;
                     // Only a durable, meaningful change can re-arm an explicit retry.
                     // A duplicate note or a failed write must not create a retry loop.
                     if advances && may_retry {
@@ -977,7 +1096,13 @@ impl WindowTurn {
                         state.window.progressed = true;
                         self.persist(&state.window)?;
                     }
-                    Ok(json!({"recorded":true,"seq":seq,"note_id":id}))
+                    let mut result = json!({"recorded":true,"seq":seq,"note_id":id});
+                    if armed {
+                        result["continue_after_turn_requested"] = json!(true);
+                    } else if entry.status == "in_progress" {
+                        if let Some(hint) = self.cost_advice(&mut state) { result["cost_hint"] = json!(hint); }
+                    }
+                    Ok(result)
                 }.await;
                 if result.is_err() { state.batch_ledger_failed = true; }
                 result
@@ -1130,6 +1255,7 @@ impl WindowTurn {
         // A request belongs to one tool batch. Don't silently switch on a later batch.
         let explicit = !automatic && !resume && std::mem::take(&mut state.requested);
         let ledger_rejected = explicit && state.batch_ledger_failed;
+        if explicit { state.model_requested = false; }
         if unsafe_boundary(reg) {
             if explicit && !ledger_rejected {
                 return self.reject_at_boundary(old, "tools or background jobs are still active, or the run was cancelled");
@@ -1179,14 +1305,16 @@ impl WindowTurn {
         let decision = force_plan(
             level == 3,
             hard || resume,
-            state.window.force_asked || self.fresh(old)?,
+            // Short-circuit the ledger queries on ordinary tool batches; an
+            // accepted request has already checked this exact boundary.
+            state.window.force_asked || (level == 3 && !hard && !resume && (requested || self.fresh(old)?)),
             under_budget,
         );
         if ledger_rejected && decision != ForcePlan::Switch {
             return Ok(json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}));
         }
         if let Some(reason) = rejected.filter(|_| decision != ForcePlan::Switch) {
-            return self.reject_at_boundary(old, reason);
+            return self.reject_at_boundary(old, &reason);
         }
         if !requested && decision == ForcePlan::AskLedger {
             state.window.force_asked = true;
@@ -1238,6 +1366,7 @@ impl WindowTurn {
                 WHERE json_extract(meta.value_json,'$.native_ref') IS NOT json_extract(excluded.value_json,'$.native_ref')",(key,value))?;
             Ok(())
         }).map_err(|e|e.to_string())?;
+        if explicit && requested { state.model_requested = true; }
         state.pending = Some(Pending {
             token: token.clone(),
             epoch,

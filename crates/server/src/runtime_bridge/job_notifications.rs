@@ -203,6 +203,7 @@ impl Drain {
             let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
             self.inflight.lock().unwrap().extend(ids.iter().cloned());
             let kind = rows[0].kind.clone();
+            let continuation = request.input_id.clone().filter(|_| kind == AUTO_WAKE_KIND);
             let submitted = submit_notification(&self.handle, request, &kind, gate).await;
             let settled = async {
                 let Some(mut outcome) = submitted? else { return Ok(()); };
@@ -211,7 +212,12 @@ impl Drain {
                 turns::finalize_turn_outcome(
                     &self.dispatcher, store, &self.registry, sid, &run_id, &features,
                     &mut outcome, pending, true, None,
-                )
+                )?;
+                if let Some(input) = continuation {
+                    turns::consider_auto_handoff(&self.registry, store, &self.dispatcher, &self.update_gate,
+                        &self.rewinding, sid, &run_id, &input, &outcome).await;
+                }
+                Ok::<_, Error>(())
             }.await;
             { let mut inflight = self.inflight.lock().unwrap(); for id in &ids { inflight.remove(id); } }
             settled?;

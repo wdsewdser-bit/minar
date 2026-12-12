@@ -863,37 +863,54 @@ impl RuntimeService {
         };
         if let Ok(Some(outcome)) = finalized {
             let quota_write = quota.map(|q| q.persist(store.clone(), sid.clone(), run_id_str.clone()));
-            if let Some(window) = registry.agy_mcp.idle_claude_window(&sid) {
-                use crate::agy_mcp::window::AUTO_WAKE_DELAY;
-                match window.plan_auto_handoff(&run_id_str, &inp_id, outcome.status, &outcome.assistant_text).await {
-                    Ok(Some(wake)) => {
-                        tokio::time::sleep(AUTO_WAKE_DELAY).await;
-                        // Serialize against user input acceptance and rewinds. The queue checks again at delivery.
-                        let _gate = self.update_gate.lock().await;
-                        let queued = if !self.rewinding.lock().expect("rewinding").contains(&sid)
-                            && registry.agy_mcp.idle_claude_window(&sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
-                        {
-                            wake.enqueue(&store, &sid).unwrap_or_else(|error| {
-                                eprintln!("automatic handoff enqueue for {sid}: {error}");
-                                false
-                            })
-                        } else { false };
-                        if queued {
-                            registry.agy_mcp.wake_jobs(&sid);
-                        } else {
-                            append_observed_event(&dispatcher, &sid, "context.bridge_auto_handoff_cancelled",
-                                Some(&run_id_str), json!({"source":"claude_sdk"}), None, auth::now_ms());
-                        }
-                    }
-                    Ok(None) => (),
-                    Err(error) => eprintln!("automatic handoff check for {sid}: {error}"),
-                }
-            }
+            consider_auto_handoff(&registry, &store, &dispatcher, &self.update_gate, &self.rewinding,
+                &sid, &run_id_str, &inp_id, &outcome).await;
             if guard.is_some() {
                 // Keep the managed drain barrier until the optional asynchronous write is done.
                 if let Some(write) = quota_write { let _ = write.await; }
             }
         }
+    }
+}
+
+/// User turns and explicit continuations share the same cancellable delay and
+/// delivery guards. Other background notifications never start a handoff chain.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn consider_auto_handoff(
+    registry: &ProviderRegistry,
+    store: &Store,
+    dispatcher: &Dispatcher,
+    update_gate: &tokio::sync::Mutex<()>,
+    rewinding: &Mutex<std::collections::HashSet<String>>,
+    sid: &str,
+    run: &str,
+    input: &str,
+    outcome: &harness_runtime::TurnOutcome,
+) {
+    use crate::agy_mcp::window::AUTO_WAKE_DELAY;
+    let Some(window) = registry.agy_mcp.idle_claude_window(sid) else { return };
+    let wake = match window.plan_auto_handoff(run, input, outcome.status, &outcome.assistant_text).await {
+        Ok(Some(wake)) => wake,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("automatic handoff check for {sid}: {error}");
+            return;
+        }
+    };
+    tokio::time::sleep(AUTO_WAKE_DELAY).await;
+    // Serialize against user input acceptance and rewinds. Check again at delivery.
+    let _gate = update_gate.lock().await;
+    let queued = !rewinding.lock().expect("rewinding").contains(sid)
+        && registry.agy_mcp.idle_claude_window(sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
+        && wake.enqueue(store, sid).unwrap_or_else(|error| {
+            eprintln!("automatic handoff enqueue for {sid}: {error}");
+            false
+        });
+    if queued {
+        registry.agy_mcp.wake_jobs(sid);
+    } else {
+        append_observed_event(dispatcher, sid, "context.bridge_auto_handoff_cancelled",
+            Some(run), json!({"source":"claude_sdk"}), None, auth::now_ms());
     }
 }
 
