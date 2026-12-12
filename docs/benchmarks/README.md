@@ -1,6 +1,6 @@
 # Minar 评测结果
 
-[短任务逐题数据](./short-results.json) · [长任务逐轮数据](./long-results.json) · [项目首页](../../README.md)
+[短任务逐题数据](./short-results.json) · [长任务逐轮数据](./long-results.json) · [项目首页](../../README.md) · [安全假设](../../SECURITY.md)
 
 > Each row represents one trial. Costs are normalized estimates, not charges. Incomplete trials are neither failures nor zero-cost completions.
 
