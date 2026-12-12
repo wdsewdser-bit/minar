@@ -35,7 +35,11 @@ pub(super) fn tick(runtime: &RuntimeService, cache: &HashMap<String, Vec<Window>
         for &window in windows {
             let target = Target { sid: sid.clone(), account: account.clone(), provider: provider.clone(), model: model.clone() };
             let recipients = [Some(owner.as_str()), root.as_deref()];
-            notice(&runtime.dispatcher, &target, Some(&sid), &recipients, window, now, running)?;
+            if chatgpt_has_quota_alternate(&runtime.registry, &target.provider, &target.account) {
+                record_notice(&runtime.dispatcher, &target, window, now, true)?;
+            } else {
+                notice(&runtime.dispatcher, &target, Some(&sid), &recipients, window, now, running)?;
+            }
         }
     }
     Ok(())

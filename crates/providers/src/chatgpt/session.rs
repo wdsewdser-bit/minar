@@ -98,6 +98,8 @@ pub struct ChatGptSession {
     accounts: Mutex<Accounts>,
     #[cfg(feature = "test-support")]
     test_account: Mutex<Option<String>>,
+    #[cfg(feature = "test-support")]
+    test_quota_alternate: AtomicBool,
     loaded: AtomicBool,
     storage: Arc<dyn AccountVault>,
     operation: tokio::sync::Mutex<()>,
@@ -120,6 +122,8 @@ impl Default for ChatGptSession {
             accounts: Default::default(),
             #[cfg(feature = "test-support")]
             test_account: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            test_quota_alternate: AtomicBool::new(false),
             loaded: AtomicBool::new(false),
             storage: Arc::new(OsAccountVault),
             operation: tokio::sync::Mutex::new(()),
@@ -328,6 +332,26 @@ impl ChatGptSession {
         #[cfg(feature = "test-support")]
         if let Some(id) = self.test_account.lock().unwrap().clone() { return Some(id); }
         self.active().ok().map(|account| account.user_id.unwrap_or(account.account_id))
+    }
+
+    /// A different selectable account, not the current account itself.
+    pub fn can_rotate_to_another_account(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.test_account.lock().unwrap().is_some() {
+            return self.test_quota_alternate.load(Ordering::Relaxed);
+        }
+        let accounts = self.accounts.lock().unwrap();
+        let now = quota_now_ms();
+        accounts.auto_rotate && accounts.active.as_ref().is_some_and(|active| {
+            accounts.entries.iter().any(|other| &other.record.key != active
+                && other.cooldown(now).is_none()
+                && other.usage_pressure(now).is_none_or(|used| used < 100.0))
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_test_quota_alternate(&self, available: bool) {
+        self.test_quota_alternate.store(available, Ordering::Relaxed);
     }
 
     pub fn has_available_account(&self) -> bool {

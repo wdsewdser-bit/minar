@@ -480,6 +480,85 @@ async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
 }
 
 #[harness_fixture_test::test]
+async fn account_switch_withdraws_the_queued_old_wrap_even_if_its_wait_was_rejected() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let registry = &rt.registry;
+    registry.register(ProviderEntry { id: "chatgpt".into(), kind: "chatgpt".into(), base_url: "".into(),
+        models: vec!["fixture".into()], has_key: true, provider: Some(f.model.clone()) });
+    registry.chatgpt.set_test_account("old");
+    let old = current_account(registry, "chatgpt", "fixture").unwrap();
+    let sid = f.create();
+    let now = auth::now_ms();
+    let reset = now + 600_000;
+    let add_wrap = |id: &str, account: &str| {
+        let payload = json!({"kind":"quota.wrap","job_id":id,"job_kind":"quota.wrap","status":"ready",
+            "summary":"wrap","provider_id":"chatgpt","model_id":"fixture","quota_account":account,"reset_at_ms":reset});
+        rt.store.enqueue_job_notification(id, &sid, "quota.wrap", &payload.to_string(), now).unwrap();
+        let row = rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().into_iter().find(|row| row.id == id).unwrap();
+        assert!(job_notifications::accept_notification(&rt.store, &rt.dispatcher, &row).unwrap().is_some());
+    };
+    add_wrap("old-wrap", &old);
+    registry.chatgpt.set_test_account("new");
+    let new = current_account(registry, "chatgpt", "fixture").unwrap();
+    add_wrap("new-wrap", &new);
+    assert_eq!(notices(&f, &sid, "quota.wrap").len(), 2);
+    let (sid_tx, old_tx, new_tx) = (sid.clone(), old.clone(), new);
+    rt.store.write_with(move |tx, _| {
+        for account in [&old_tx, &new_tx] {
+            tx.execute(WAIT, (&sid_tx, account, "chatgpt", "fixture", reset, true))?;
+        }
+        Ok(())
+    }).unwrap();
+    rt.quota_deliver_due(now).unwrap();
+    rt.quota_deliver_due(now + 1).unwrap();
+    let cancelled = f.events(&sid, "input.cancelled");
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0]["message_id"], "jmsg_old-wrap");
+    assert_eq!(cancelled[0]["reason"], "quota_account_switched");
+    let pending = rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap();
+    assert_eq!(pending.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["new-wrap"]);
+    assert!(f.model.requests.lock().unwrap().is_empty());
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn available_alternate_at_quota_threshold_warns_without_telling_the_model_to_stop() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let registry = &rt.registry;
+    registry.register(ProviderEntry { id: "chatgpt".into(), kind: "chatgpt".into(), base_url: "".into(),
+        models: vec!["fixture".into()], has_key: true, provider: Some(f.model.clone()) });
+    registry.chatgpt.set_test_account("active");
+    registry.chatgpt.set_test_quota_alternate(true);
+    let account = current_account(registry, "chatgpt", "fixture").unwrap();
+    let sid = f.create();
+    let now = auth::now_ms();
+    let reset = now + 600_000;
+    registry.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({"rate_limit":{
+        "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":reset/1000}
+    }}), now);
+    let stream = sid.clone();
+    rt.store.write_with(move |tx,_| {
+        tx.execute("UPDATE session SET backend_id='chatgpt',model_id='fixture',state='running' WHERE id=?1",[stream])?;
+        Ok(())
+    }).unwrap();
+    rt.quota_tick(now).unwrap();
+    rt.quota_tick(now + 1).unwrap();
+    assert_eq!(f.events(&sid, "provider.warning").len(), 1);
+    assert_eq!(wait_reset(&rt.store, &sid), None);
+    assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    assert!(f.model.requests.lock().unwrap().is_empty());
+
+    registry.chatgpt.set_test_quota_alternate(false);
+    let target = Target { sid: sid.clone(), account, provider:"chatgpt".into(), model:"fixture".into() };
+    record_notice(&rt.dispatcher, &target, Window { period:Period::FiveHour,used:90.0,reset }, now + 2, false).unwrap();
+    assert_eq!(wait_reset(&rt.store, &sid), Some(reset));
+    assert_eq!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap()[0].kind, "quota.wrap");
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
 async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
     use harness_types::{PreparedRequest, Message, NativeItem};
     let f = Fixture::new();
@@ -513,6 +592,9 @@ async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
     let started = f.model.requests.lock().unwrap();
     assert_eq!(started.len(), 2);
     assert!(started[0].messages.iter().all(|m| m.native_items.iter().all(|i| i.kind != "job_notification")));
+    let switched = serde_json::to_string(&started[0].messages).unwrap();
+    assert!(switched.contains("已切换 ChatGPT 订阅账号"));
+    assert!(!switched.contains("quota recovery test"));
     assert!(started[1].messages.iter().any(|m| m.native_items.iter().any(|i| i.kind == "job_notification")));
     drop(started);
     f.shutdown().await;

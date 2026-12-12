@@ -171,11 +171,7 @@ impl Drain {
             let route = if rows[0].kind.starts_with("quota.") {
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
                 if quota_automation::stale_chatgpt_wrap(&self.registry, &payload) {
-                    let id = rows[0].id.clone();
-                    store.write_with(move |tx, _| {
-                        harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms())?;
-                        Ok(())
-                    })?;
+                    dismiss_rotated_quota_wrap(&self.dispatcher, sid, &rows[0].id, auth::now_ms())?;
                     continue;
                 }
                 if !quota_automation::route_matches(&self.registry, &payload) { continue; }
@@ -368,12 +364,37 @@ fn notification_outcome(outcome: std::result::Result<harness_runtime::TurnOutcom
     }
 }
 
+/// Settle a wrap for an account we no longer use, including any queue card
+/// already published by the worker. Do not retract a notification that started a turn.
+pub(super) fn dismiss_rotated_quota_wrap(dispatcher: &Dispatcher, sid: &str, id: &str, now: i64) -> Result<()> {
+    let input_id = format!("jinp_{id}");
+    let payload = json!({"input_id": input_id, "message_id": format!("jmsg_{id}"),
+        "reason": "quota_account_switched"}).to_string();
+    let (sid, id) = (sid.to_owned(), id.to_owned());
+    dispatcher.commit(move |s| s.write_with(move |tx, _| {
+        if !harness_store::mark_job_notification_delivered_in_tx(tx, &id, now)? { return Ok(()); }
+        let inserted = tx.execute(
+            "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+             SELECT ?1,s.id,s.last_seq+1,'input.cancelled',1,?4,?5
+             FROM stream s JOIN event queued ON queued.stream_id=s.id AND queued.event_id=?3
+             WHERE s.id=?2 AND NOT EXISTS (
+                 SELECT 1 FROM event e INDEXED BY event_stream_type_seq
+                 WHERE e.stream_id=s.id AND e.type IN ('run.started','input.delivered','input.uncertain') AND e.seq>queued.seq
+                 AND (json_extract(e.payload_json,'$.input_id')=?6
+                      OR EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value=?6)))",
+            (format!("evt_jnotif_rotated_{id}"), &sid, format!("evt_jnotif_{id}"), now, payload, input_id),
+        )?;
+        if inserted != 0 { tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1", [&sid])?; }
+        Ok(())
+    }).map_err(Error::from))
+}
+
 fn borrow_route(route: &Option<(String, String, String)>) -> Option<(&str, &str, &str)> {
     route.as_ref().map(|(account, provider, model)| (account.as_str(), provider.as_str(), model.as_str()))
 }
 
 #[cfg(test)]
-fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotificationRecord) -> Result<Option<TurnRequest>> {
+pub(super) fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotificationRecord) -> Result<Option<TurnRequest>> {
     accept_notifications(store, dispatcher, std::slice::from_ref(row), None)
 }
 
