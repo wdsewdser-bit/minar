@@ -150,7 +150,12 @@ pub fn protect_key(value:&str, encrypt:bool) -> Result<String,String> {
         use std::{io::Write, process::Stdio};
         let script=if encrypt { "$v=[Console]::In.ReadToEnd();$s=ConvertTo-SecureString -String $v -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString $s))" }
         else { "$s=ConvertTo-SecureString ([Console]::In.ReadToEnd());$p=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($p))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p)}" };
-        let mut child=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"密钥加密存储不可用")?;
+        // A pwsh -> Cargo/app -> Windows PowerShell launch otherwise inherits
+        // PowerShell 7 modules incompatible with Windows PowerShell 5.1. Let
+        // this child reconstruct its own module path; keep DPAPI mandatory.
+        let mut child=harness_process::command("powershell.exe")
+            .env_remove("PSModulePath")
+            .args(["-NoProfile","-NonInteractive","-Command",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"密钥加密存储不可用")?;
         child.stdin.take().ok_or("密钥加密存储不可用")?.write_all(value.as_bytes()).map_err(|_|"密钥加密存储不可用")?;
         let out=child.wait_with_output().map_err(|_|"密钥加密存储不可用")?;
         if !out.status.success(){return Err("密钥加密存储不可用".into());}

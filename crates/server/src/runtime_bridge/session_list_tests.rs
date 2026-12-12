@@ -529,6 +529,9 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
     let f = Fixture::new();
     let custom = f._dir.path().join("recent-project");
     std::fs::create_dir_all(&custom).unwrap();
+    // The service persists a canonical path. Windows TEMP can use an 8.3 alias;
+    // resolve it before removing the test workspace, not after it disappears.
+    let expected_path = super::RuntimeService::display_workspace_path(&custom.canonicalize().unwrap());
 
     let older = create_named(&f, "ws-recent-old", "Older");
     tokio::time::sleep(Duration::from_millis(8)).await;
@@ -625,7 +628,7 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
         .cloned()
         .unwrap();
     assert_eq!(gone["exists"], false);
-    assert_eq!(gone["path_display"], super::RuntimeService::display_workspace_path(&custom));
+    assert_eq!(gone["path_display"], expected_path);
     let _ = older;
 }
 
