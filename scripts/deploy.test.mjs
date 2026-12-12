@@ -134,9 +134,9 @@ test('CLI install stages binary, renames old file, and modifies only mocked user
   assert.ifError(p.error);assert.equal(p.status,0,p.stdout+p.stderr);
   assert.equal(readFileSync(path.join(bin,'harness.exe'),'utf8'),'new executable');
   assert.ok(readdirSync(bin).some(f=>f.endsWith('.previous')));
-  assert.match(source,/Smoke \$NewProcess\s+InstallCli \$Target/);
+  assert.match(source,/Smoke \$NewProcess \$Target\.commit\s+InstallCli \$Target/);
   // Recovery must stop and rethrow if its smoke fails, before repointing the CLI.
-  assert.match(source,/Smoke \$restored\s*\}\s*catch\s*\{\s*StopOwned \$restored\s+throw\s*\}\s*InstallCli \$Previous/);
+  assert.match(source,/Smoke \$restored \$Previous\.commit\s*\}\s*catch\s*\{\s*StopOwned \$restored\s+throw\s*\}\s*InstallCli \$Previous/);
 });
 
 test('Port with multiple owners is refused before process inspection', () => {
