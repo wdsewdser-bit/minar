@@ -153,7 +153,6 @@ pub struct ToolGateway {
     browser: crate::browser::BrowserSession,
     baseline_failures: Option<Vec<String>>,
     last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
-    patch_proofs: std::collections::HashMap<String, crate::proof_carrying_patch::PatchProof>,
     evidence_max_handle_bytes: Option<usize>,
     evidence_max_session_bytes: Option<usize>,
 }
@@ -199,7 +198,6 @@ impl ToolGateway {
             fallback_attachment_session: None,
             baseline_failures: None,
             last_verify_result: None,
-            patch_proofs: std::collections::HashMap::new(),
             evidence_max_handle_bytes: None,
             evidence_max_session_bytes: None,
         }
@@ -348,6 +346,8 @@ impl ToolGateway {
         &mut self,
         mut opts: crate::targeted_verify::VerifyTargetsOptions,
     ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        use crate::proof_carrying_patch::{prepare_revision_scope, record_verification_receipt, stale_inputs};
+        use crate::targeted_verify::{VerificationRevision, VerificationRevisionState};
         if !self.features.targeted_verify {
             return Err(ToolsError::CapabilityUnsupported(
                 "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
@@ -361,6 +361,10 @@ impl ToolGateway {
                 json!({ "targets": opts.targets }),
             )
         })?;
+        // Do not fall back implicitly to an older green attempt after a new
+        // check fails before it can return a receipt.
+        self.last_verify_result = None;
+        let revision_scope = prepare_revision_scope(&self.workspace_root, &opts)?;
         if opts.baseline_failures.is_none() {
             opts.baseline_failures = self.baseline_failures.clone();
         }
@@ -389,6 +393,25 @@ impl ToolGateway {
                 res.evidence_handle = Some(handle);
             }
         }
+        if let Some(inputs) = revision_scope {
+            let file_count = inputs.len();
+            let stale_paths: Vec<_> = stale_inputs(&self.workspace_root, &inputs)
+                .into_iter().map(|stale| stale.path).collect();
+            let (state, receipt_id) = if !stale_paths.is_empty() {
+                (VerificationRevisionState::Changed, None)
+            } else if let Some(id) = self.attachment_session.as_deref() {
+                match record_verification_receipt(&self.store, id, inputs, &res) {
+                    Ok(receipt_id) => (VerificationRevisionState::Bound, Some(receipt_id)),
+                    Err(_) => (VerificationRevisionState::Unavailable, None),
+                }
+            } else {
+                (VerificationRevisionState::Unavailable, None)
+            };
+            if state != VerificationRevisionState::Bound && res.status == "passed" {
+                res.status = "incomplete".to_owned();
+            }
+            res.revision = Some(VerificationRevision { state, file_count, receipt_id, stale_paths });
+        }
         self.last_verify_result = Some(res.clone());
         Ok(res)
     }
@@ -403,33 +426,30 @@ impl ToolGateway {
                 "CAPABILITY_UNSUPPORTED: tool 'patch_proof' is disabled (HarnessFeatures::proof_carrying_patch = false)".to_owned(),
             ));
         }
+        let session_id = self.attachment_session.as_deref().ok_or_else(|| {
+            ToolsError::InvalidArgument("patch_proof requires an attached workspace session".to_owned())
+        })?;
         match crate::proof_carrying_patch::parse_patch_proof_args(args)? {
             crate::proof_carrying_patch::PatchProofAction::Create(opts) => {
+                let last_receipt_id = self.last_verify_result.as_ref()
+                    .and_then(|res| res.revision.as_ref())
+                    .and_then(|revision| revision.receipt_id.as_deref());
                 let proof = crate::proof_carrying_patch::create_patch_proof(
                     &self.workspace_root,
                     opts,
-                    self.last_verify_result.as_ref(),
-                    Some(&self.store),
+                    last_receipt_id,
+                    session_id,
+                    &self.store,
                 )?;
-                self.patch_proofs.insert(proof.patch_id.clone(), proof.clone());
                 Ok(serde_json::to_value(proof)?)
             }
             crate::proof_carrying_patch::PatchProofAction::Verify(opts) => {
-                let proof = if let Some(p) = opts.proof {
-                    p
-                } else if let Some(id) = opts.patch_id.as_deref() {
-                    self.patch_proofs.get(id).cloned().ok_or_else(|| {
-                        ToolsError::InvalidArgument(format!("unknown patch_id '{id}'"))
-                    })?
-                } else {
-                    return Err(ToolsError::InvalidArgument(
-                        "patch_proof verify requires 'patch_id' or 'proof'".to_owned(),
-                    ));
-                };
                 let check = crate::proof_carrying_patch::verify_patch_proof(
                     &self.workspace_root,
-                    &proof,
-                );
+                    &opts.patch_id,
+                    session_id,
+                    &self.store,
+                )?;
                 Ok(serde_json::to_value(check)?)
             }
         }

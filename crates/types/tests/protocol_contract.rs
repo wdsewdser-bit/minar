@@ -470,7 +470,11 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 1.3 方法清单唯一性
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 75);
+    assert_eq!(RpcMethod::ALL.len(), 79);
+    assert!(method_strs.contains("ledger.evidence"));
+    assert!(method_strs.contains("usage.receipt"));
+    assert!(method_strs.contains("session.revert.preview"));
+    assert!(method_strs.contains("permission.inbox"));
     assert!(method_strs.contains("session.subagents"));
     assert!(method_strs.contains("session.subagent_stop"));
     assert!(method_strs.contains("claude.channel.get"));
@@ -717,6 +721,8 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
             cache_write_known: true,
             cache_write_5m_tokens: Some(0),
             cache_write_1h_tokens: None,
+            cache_write_30m_tokens: None,
+            cache_write_12h_tokens: None,
             quota_bucket_id: Some(QuotaBucketId::new("anthropic:api")),
         },
     });

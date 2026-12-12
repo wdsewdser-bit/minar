@@ -545,10 +545,10 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
         lines.push("- h.bash results carry receipt_facts {file_changes, verified_coverage, unknowns, ...}: objective facts about what the command changed and verified; print and cite them instead of re-checking.");
     }
     if features.targeted_verify {
-        lines.push("- h.verify_targets(['tests/test_x.py::test_y', ...], timeout_ms?) or h.verify_targets({targets, cwd?, timeout_ms?, baseline_failures?}) runs only those pytest targets after an edit -> {status, passed_targets, failed_targets, new_failures?, scope_note}. A targeted pass is not a full-suite pass.");
+        lines.push("- h.verify_targets(['tests/test_x.py::test_y', ...], timeout_ms?) or h.verify_targets({targets, cwd?, timeout_ms?, baseline_failures?, require_exact?}) runs targeted pytest. Set require_exact:true for exact node IDs that must each explicitly pass; skipped/missing/incomplete results are not passes. A targeted pass is not a full-suite pass.");
     }
     if features.proof_carrying_patch {
-        lines.push("- h.patch_proof({paths, diff_summary?, verify_result?}) after a verified edit -> {patch_id, valid, ...}; later h.patch_proof({action: 'verify', patch_id}) -> {valid, version_matches, stale_files} tells whether that verification still holds for the current files.");
+        lines.push("- Before creating a proof, run h.verify_targets({targets, require_exact:true, proof_paths:[changed source/config paths]}); the host also binds the test files. h.patch_proof({paths, receipt_id?, diff_summary?}) uses the bound receipt (default: latest in this gateway). h.patch_proof({action:'verify', patch_id}) rechecks all bound bytes. No inline proofs or full-suite claim.");
     }
     if features.edit_by_string {
         lines.push("- h.edit(path, [{old, new}]) also works: old must occur exactly once in the file and is replaced by new; no line numbers or expected_rev needed (the host reads the current revision). Line-number hunks still work and can be mixed in the same call.");
@@ -764,6 +764,14 @@ fn verify_targets_tool_schema() -> Value {
                     "minItems": 1,
                     "description": "Pytest node IDs or file/test selectors to execute."
                 },
+                "require_exact": {
+                    "type": "boolean",
+                    "description": "Opt in: use up to 64 distinct exact pytest node IDs. All must explicitly pass in a complete report; skipped, missing or incomplete results do not pass."
+                },
+                "proof_paths": {
+                    "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 64,
+                    "description": "With require_exact:true, bind these workspace-relative source/config files and the selected test files at verification time. Returns a session receipt ID."
+                },
                 "timeout_ms": {
                     "type": "integer",
                     "minimum": 1,
@@ -789,7 +797,7 @@ fn verify_targets_tool_schema() -> Value {
 fn patch_proof_tool_schema() -> Value {
     json!({
         "name": "patch_proof",
-        "description": "Create or verify a version-bound Proof-Carrying Patch linking workspace file BLAKE3 hashes with TargetedVerify results and explicit scope.",
+        "description": "Create or verify a patch proof from an exact, revision-bound pytest receipt issued by the current session.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -801,23 +809,19 @@ fn patch_proof_tool_schema() -> Value {
                 "paths": {
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "Workspace-relative file paths to bind (required for action='create')."
+                    "description": "Covered workspace-relative files (required for create). All files bound at verification remain in scope."
                 },
                 "diff_summary": {
                     "type": "string",
                     "description": "Optional summary of changes covered by this proof."
                 },
-                "verify_result": {
-                    "type": "object",
-                    "description": "Optional VerifyTargetsResult object; defaults to the latest verify_targets result in this session."
+                "receipt_id": {
+                    "type": "string",
+                    "description": "Opaque revision.receipt_id from verify_targets (create only; defaults to the latest gateway result)."
                 },
                 "patch_id": {
                     "type": "string",
                     "description": "Proof ID to verify against current workspace files (for action='verify')."
-                },
-                "proof": {
-                    "type": "object",
-                    "description": "Full PatchProof object to verify against current workspace files (for action='verify')."
                 }
             },
             "required": ["action"],

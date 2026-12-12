@@ -99,6 +99,9 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 30,
     sql: include_str!("../migrations/0030_team_root_quota_notice.sql"),
+}, Migration {
+    version: 31,
+    sql: include_str!("../migrations/0031_responses_cache_write.sql"),
 }];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。
@@ -285,5 +288,31 @@ mod hot_schema_tests {
             check_hot_schema(&path),
             Err(StoreError::MigrationChecksumMismatch { .. })
         ));
+    }
+}
+
+#[test]
+fn responses_cache_write_migration_preserves_old_lifetimes_and_unknowns() {
+    let mut db = Connection::open_in_memory().unwrap();
+    let legacy: Vec<_> = MIGRATIONS.iter().copied().filter(|m| m.version < 31).collect();
+    apply_migrations_with(&mut db, &legacy).unwrap();
+    // Use isolated metering fixtures without unrelated session/epoch foreign keys.
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    db.execute_batch(
+        "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,cache_write_5m,cache_write_1h,cache_write_total,native_json,cost_policy_json,finalized_at_ms)
+        VALUES ('known','r','known','fixture','reported',10,20,30,'{}','{}',1),
+               ('unknown','r','unknown','fixture','unknown',NULL,NULL,NULL,'{}','{}',1);"
+    ).unwrap();
+    apply_migrations(&mut db).unwrap();
+    for (id, expected) in [
+        ("known", (Some(10),Some(20),Some(30),None,None)),
+        ("unknown", (None,None,None,None,None)),
+    ] {
+        type Lifetimes = (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>);
+        let actual: Lifetimes = db.query_row(
+            "SELECT cache_write_5m,cache_write_1h,cache_write_total,cache_write_30m,cache_write_12h FROM usage WHERE id=?1",
+            [id], |r| Ok((r.get::<_, Option<u64>>(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)),
+        ).unwrap();
+        assert_eq!(actual,expected);
     }
 }

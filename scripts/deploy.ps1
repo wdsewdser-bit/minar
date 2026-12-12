@@ -169,6 +169,24 @@ function CheckBridge([string]$Directory) {
         Native 'node' @('-e', "const s=require('@anthropic-ai/claude-agent-sdk'); if(typeof s.query!=='function')throw Error('SDK query missing'); console.log('bridge SDK require OK')")
     } finally { Pop-Location }
 }
+function ReadReleaseBuildCommit([string]$Exe) {
+    $reported = @(& $Exe build-commit)
+    if ($LASTEXITCODE -ne 0 -or $reported.Count -ne 1) {
+        throw "Staged executable did not report its build commit: $Exe"
+    }
+    return ([string]$reported[0]).Trim()
+}
+function AssertReleaseBuild([string]$Hash, [string]$Directory) {
+    # The target source, not a manifest or a wrong executable's exit status,
+    # decides whether this is a legacy release that cannot run the local probe.
+    if (!(Test-Path -LiteralPath (Join-Path $Directory 'crates/cli/src/build_identity.rs') -PathType Leaf)) {
+        return
+    }
+    $actual = ReadReleaseBuildCommit (Join-Path $Directory 'harness.exe')
+    if ($actual -cne $Hash) {
+        throw "Staged executable build mismatch: expected $Hash, got $actual ($Directory)"
+    }
+}
 function BuildRelease([string]$Hash) {
     $dir = Join-Path $ReleaseRoot $Hash.Substring(0,12)
     $manifest = Join-Path $dir 'deploy-release.json'
@@ -176,34 +194,43 @@ function BuildRelease([string]$Hash) {
         if (!(Test-Path -LiteralPath $manifest)) { throw "Incomplete release retained at $dir; inspect it and use a different ReleaseRoot (nothing is deleted automatically)" }
         $meta = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
         if ($meta.commit -ne $Hash) { throw "Release hash collision: $dir" }
+        AssertReleaseBuild $Hash $dir
         Log "Reuse immutable release $dir"
     } else {
         Log "Build $Hash while old service stays up"
-        Native 'git' @('-C',$Repo,'worktree','add','--detach',$dir,$Hash)
-        Push-Location $dir
+        # Cargo releases its internal lock before returning. A different home
+        # and release root may share this target, so protect the copy as well.
+        # Acquire before creating the worktree; contention must leave a stage retryable.
+        $null = [IO.Directory]::CreateDirectory($TargetDir)
+        $buildLock = LockFile (Join-Path $TargetDir '.minar-deploy-build.lock')
         try {
-            Native 'npm.cmd' @('--prefix','web','ci','--no-audit','--no-fund')
-            Native 'npm.cmd' @('--prefix','bridge/claude','ci','--no-audit','--no-fund')
-            Native 'npm.cmd' @('--prefix','web','run','build')
-            # One serialized build cache; never launch its executable (Windows locks running EXEs).
-            Native 'cargo' @('build','--locked','--release','-p','harness-cli','--target-dir',$TargetDir)
-            Copy-Item -LiteralPath (Join-Path $TargetDir 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
-            CheckBridge $dir
-            if (!(Test-Path -LiteralPath (Join-Path $dir 'web/dist/index.html'))) { throw 'Missing built web UI' }
-            $releaseMeta = [ordered]@{commit=$Hash; built_at=[DateTime]::UtcNow.ToString('o'); release=$dir}
-            # Stage older cold-only commits without falsely advertising the invoking script's protocol.
-            if (Test-Path -LiteralPath (Join-Path $dir 'crates/cli/src/hot_managed.rs')) {
-                $reported = @(& (Join-Path $dir 'harness.exe') keeper protocol)
-                [uint32]$protocol = 0
-                if ($LASTEXITCODE -ne 0 -or $reported.Count -ne 1 -or
-                    ![uint32]::TryParse(([string]$reported[0]).Trim(), [Globalization.NumberStyles]::None,
-                        [Globalization.CultureInfo]::InvariantCulture, [ref]$protocol) -or $protocol -eq 0) {
-                    throw 'Staged executable did not report a positive hot protocol'
-                }
-                $releaseMeta['hot_protocol'] = $protocol
+            Native 'git' @('-C',$Repo,'worktree','add','--detach',$dir,$Hash)
+            Push-Location $dir
+            try {
+                Native 'npm.cmd' @('--prefix','web','ci','--no-audit','--no-fund')
+                Native 'npm.cmd' @('--prefix','bridge/claude','ci','--no-audit','--no-fund')
+                Native 'npm.cmd' @('--prefix','web','run','build')
+                # Never launch the shared target executable (Windows locks running EXEs).
+                Native 'cargo' @('build','--locked','--release','-p','harness-cli','--target-dir',$TargetDir)
+                Copy-Item -LiteralPath (Join-Path $TargetDir 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
+            } finally { Pop-Location }
+        } finally { $buildLock.Dispose() }
+        AssertReleaseBuild $Hash $dir
+        CheckBridge $dir
+        if (!(Test-Path -LiteralPath (Join-Path $dir 'web/dist/index.html'))) { throw 'Missing built web UI' }
+        $releaseMeta = [ordered]@{commit=$Hash; built_at=[DateTime]::UtcNow.ToString('o'); release=$dir}
+        # Stage older cold-only commits without falsely advertising the invoking script's protocol.
+        if (Test-Path -LiteralPath (Join-Path $dir 'crates/cli/src/hot_managed.rs')) {
+            $reported = @(& (Join-Path $dir 'harness.exe') keeper protocol)
+            [uint32]$protocol = 0
+            if ($LASTEXITCODE -ne 0 -or $reported.Count -ne 1 -or
+                ![uint32]::TryParse(([string]$reported[0]).Trim(), [Globalization.NumberStyles]::None,
+                    [Globalization.CultureInfo]::InvariantCulture, [ref]$protocol) -or $protocol -eq 0) {
+                throw 'Staged executable did not report a positive hot protocol'
             }
-            JsonWrite $manifest $releaseMeta
-        } finally { Pop-Location }
+            $releaseMeta['hot_protocol'] = $protocol
+        }
+        JsonWrite $manifest $releaseMeta
     }
     foreach ($required in @('harness.exe','web/dist/index.html')) {
         if (!(Test-Path -LiteralPath (Join-Path $dir $required))) { throw "Release artifact missing: $dir/$required" }
@@ -677,7 +704,7 @@ function WaitHotResult($Keeper, $Id) {
     } while ($clock.Elapsed.TotalSeconds -lt 360)
     throw "Hot deploy $Id verdict still unavailable after polling; query keeper status with that ID; no cold fallback"
 }
-function Smoke($Running) {
+function Smoke($Running, [string]$ExpectedCommit) {
     Assert-HarnessListener $Running $Port
     foreach ($file in @($Running.stdout,$Running.stderr)) {
         if ($file -and (Test-Path -LiteralPath $file)) {
@@ -685,7 +712,7 @@ function Smoke($Running) {
             if ($bad) { throw "Smoke log failure: $($bad.Line) [$file]" }
         }
     }
-    Invoke-HarnessSmoke $Port $HarnessHome
+    Invoke-HarnessSmoke $Port $HarnessHome $ExpectedCommit
     Assert-HarnessListener $Running $Port
     Log "Smoke passed: correct PID and clean startup logs"
 }
@@ -820,7 +847,7 @@ try {
         }
         $running = [pscustomobject]@{id=$verified.brain_id; ticks=$verified.brain_ticks; keeper=$managedOwner; stdout=$null; stderr=$null}
         AssertHotDeploymentState $verified.descriptor $owner.descriptor $running
-        Smoke $running
+        Smoke $running $Hash
         InstallCli $verified.descriptor
         WriteHistory 'hot-switched'
         exit 0
@@ -834,6 +861,7 @@ try {
         if (!$rollbackTarget) { throw "No previous release recorded for $HarnessHome port $Port" }
         if ($rollbackTarget.commit -ne $Hash) { throw "Rollback target mismatch: previous commit is $($rollbackTarget.commit)" }
         $Target = $rollbackTarget
+        AssertReleaseBuild $Hash $Target.working_dir
         CheckBridge $Target.working_dir
         CheckRollbackTarget $Target
     }
@@ -850,6 +878,7 @@ try {
     $RecoveryPrevious = $slots.recoveryPrevious
     if ($Previous) {
         if (!(Test-Path -LiteralPath $Previous.exe)) { throw 'Previous executable missing: cannot guarantee rollback' }
+        AssertReleaseBuild $Previous.commit $Previous.working_dir
         CheckBridge $Previous.working_dir
     }
     if ($owner -and $Force) { Log "WARNING: -Force skips busy checks; active work may be interrupted" }
@@ -893,7 +922,7 @@ try {
         $StopToHealthMs = $switchTimer.ElapsedMilliseconds
         Log "Stop-to-health: ${StopToHealthMs} ms (smoke follows)"
     } else { Log "Start-to-health (no previous listener): $($switchTimer.ElapsedMilliseconds) ms" }
-    Smoke $NewProcess
+    Smoke $NewProcess $Target.commit
     InstallCli $Target
     SaveDeployment $Target $NextPrevious $NewProcess
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
@@ -914,7 +943,7 @@ try {
                 $restored = StartRelease $Previous -AsManaged:$restoreManaged
                 try {
                     $restored = WaitReleaseHealth $restored $Previous
-                    Smoke $restored
+                    Smoke $restored $Previous.commit
                 } catch {
                     StopOwned $restored
                     throw

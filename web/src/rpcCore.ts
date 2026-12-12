@@ -1098,21 +1098,40 @@ export function directoryReplyIsCurrent(replyGseq: string | undefined, appliedGs
 type CatalogTargets = {
   onProviders: (providers: ProviderStatus[]) => void;
   onTiers: (tiers: TierBindingInfo[], models: ModelPoolItem[]) => void;
+  onCatalogSettled?: (loaded: boolean) => void;
 };
+
+type CatalogLane = "providers" | "tiers" | "settled";
+const catalogReads = new WeakMap<HarnessRpcClient, {
+  next: number;
+  applied: Partial<Record<CatalogLane, number>>;
+}>();
 
 export async function refreshProviderCatalog(client: HarnessRpcClient, targets: CatalogTargets) {
   const connection = client.initResult;
+  let history = catalogReads.get(client);
+  if (!history) {
+    history = { next: 0, applied: {} };
+    catalogReads.set(client, history);
+  }
+  const current = history, request = ++current.next;
+  // Parallel catalog reads may arrive out of order, even on one connection.
+  const apply = (lane: CatalogLane, fn: () => void) => {
+    if (connection !== client.initResult || request < (current.applied[lane] ?? 0)) return;
+    current.applied[lane] = request;
+    fn();
+  };
   const replies = await Promise.allSettled([
     client.call<{ items: ProviderStatus[] }>("provider.list", {}).then((reply) => {
-      if (connection === client.initResult) targets.onProviders(reply.items);
+      apply("providers", () => targets.onProviders(reply.items));
     }),
     client.call<{ tiers: TierBindingInfo[]; available_models: ModelPoolItem[] }>("tier.list", {}).then((reply) => {
-      if (connection === client.initResult) targets.onTiers(reply.tiers, reply.available_models);
+      apply("tiers", () => targets.onTiers(reply.tiers, reply.available_models));
     }),
   ]);
-  for (const reply of replies) {
-    if (reply.status === "rejected") throw reply.reason;
-  }
+  const failure = replies.find(reply => reply.status === "rejected");
+  apply("settled", () => targets.onCatalogSettled?.(!failure));
+  if (failure) throw failure.reason;
 }
 
 /**
@@ -1126,16 +1145,16 @@ export async function bootstrapSessionSubscription(client: HarnessRpcClient, opt
   activeSession: () => string | null;
   onError?: (err: unknown) => void;
 }): Promise<{ count: number; listSupported: boolean }> {
-  // Never put catalog replies behind a baseline; automatic reconnect uses this same path.
   const connection = client.initResult;
   const report = (err: unknown) => {
-    if (!(err instanceof RpcError && err.isCapabilityUnsupported)) options.onError?.(err);
+    if (connection === client.initResult && !(err instanceof RpcError && err.isCapabilityUnsupported)) options.onError?.(err);
   };
-  // Pipeline independent reads, but keep the subscription behind catalog and directory application.
-  const [, directory] = await Promise.all([
-    refreshProviderCatalog(client, options).catch(report),
-    client.call<SessionDirectory>("session.list", { limit: SESSION_DIRECTORY_LIMIT }).catch(err => { report(err); return undefined; }),
-  ]);
+  // Start all reads before subscribing. Only the directory selects the timeline;
+  // a slow catalog refresh never hides local sessions or delays replay.
+  const directoryRead = client.call<SessionDirectory>("session.list", { limit: SESSION_DIRECTORY_LIMIT })
+    .catch(err => { report(err); return undefined; });
+  void refreshProviderCatalog(client, options).catch(report);
+  const directory = await directoryRead;
   if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
   const items = Array.isArray(directory?.items) ? directory.items : [];
   let listSupported = false;

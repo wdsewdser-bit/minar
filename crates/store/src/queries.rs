@@ -8,6 +8,37 @@ use serde_json::Value;
 
 use crate::{part_compaction::{read_event, record, slice_event, EventBounds, EVENT_COLS}, StoreError};
 
+/// Latest Claude bridge ledger entry per task at a live or historical session cut.
+/// Keep the handoff budget for open tasks first, not for repeated or completed work.
+pub fn latest_bridge_ledger(
+    db: &Connection,
+    session: &str,
+    through_seq: Option<i64>,
+) -> Result<Vec<Value>, StoreError> {
+    let mut stmt = db.prepare(
+        "WITH ranked AS (
+           SELECT n.id, n.status, e.seq,
+                  ROW_NUMBER() OVER (PARTITION BY n.task_key ORDER BY e.seq DESC) AS revision
+           FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id
+           WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%'
+             AND (?2 IS NULL OR e.seq<=?2) AND json_valid(n.content)
+         ), selected AS (
+           SELECT id, seq, CASE WHEN status IN ('active','blocked') THEN 0 ELSE 1 END AS priority
+           FROM ranked WHERE revision=1 ORDER BY priority, seq DESC LIMIT 25
+         )
+         SELECT n.content FROM selected s JOIN ledger_note n ON n.id=s.id
+         ORDER BY s.priority, s.seq DESC",
+    )?;
+    let mut rows = stmt.query((session, through_seq))?;
+    let mut entries = Vec::new();
+    while let Some(row) = rows.next()? {
+        if let Ok(value) = serde_json::from_str(&row.get::<_, String>(0)?) {
+            entries.push(value);
+        }
+    }
+    Ok(entries)
+}
+
 /// Route and lifecycle guard for a durable Claude cache baseline.
 pub struct CacheKeeperSession {
     pub guard: String,

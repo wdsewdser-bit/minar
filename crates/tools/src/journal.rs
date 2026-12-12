@@ -721,7 +721,10 @@ impl ChangeJournal {
                             before_ref.blake3, actual_hash
                         )));
                     }
-                    atomic_write_bytes(&first.abs_path, &bytes)?;
+                    // On Unix a rollback of an unchanged tool edit also leaves the inode alone.
+                    if !cfg!(unix) || actual_disk_bytes.as_deref() != Some(bytes.as_slice()) {
+                        atomic_write_bytes(&first.abs_path, &bytes)?;
+                    }
                     Some(bytes)
                 }
                 None => {

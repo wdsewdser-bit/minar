@@ -4,6 +4,8 @@
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -1418,12 +1420,67 @@ pub fn atomic_write_bytes_cas(
     atomic_write_bytes_inner(abs_path, expected_before_blake3, true, bytes)
 }
 
+fn check_atomic_replacement(
+    abs_path: &Path,
+    expected_blake3: &str,
+) -> Result<fs::Metadata, ToolsError> {
+    let meta = fs::symlink_metadata(abs_path).map_err(|_| {
+        ToolsError::rejected(
+            RejectionCode::StaleRevision,
+            format!("target {} disappeared before atomic rename", abs_path.display()),
+            json!({ "path": abs_path.display().to_string(), "expected_blake3": expected_blake3 }),
+        )
+    })?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(ToolsError::rejected(
+            RejectionCode::StaleRevision,
+            format!(
+                "target {} is no longer a regular file before rename",
+                abs_path.display()
+            ),
+            json!({ "path": abs_path.display().to_string(), "expected_blake3": expected_blake3 }),
+        ));
+    }
+    let disk = fs::read(abs_path)?;
+    let (disk_full, disk_short) = compute_blake3(&disk);
+    if disk_full != expected_blake3 {
+        return Err(ToolsError::rejected(
+            RejectionCode::StaleRevision,
+            format!(
+                "external modification detected before rename on {}: expected {}, found {}",
+                abs_path.display(),
+                &expected_blake3[..8.min(expected_blake3.len())],
+                disk_short
+            ),
+            json!({
+                "path": abs_path.display().to_string(),
+                "expected_blake3": expected_blake3,
+                "actual_rev_short": disk_short,
+                "actual_blake3": disk_full,
+            }),
+        ));
+    }
+    Ok(meta)
+}
+
 fn atomic_write_bytes_inner(
     abs_path: &Path,
     expected_before_blake3: Option<&str>,
     verify_cas: bool,
     bytes: &[u8],
 ) -> Result<(), ToolsError> {
+    // A same-byte replacement still needs the on-disk CAS, but need not touch the inode.
+    #[cfg(unix)]
+    if let (true, Some(expected)) = (verify_cas, expected_before_blake3) {
+        if blake3::hash(bytes).to_hex().as_str() == expected {
+            fire_test_cancel_hook("before_atomic_path_lock");
+            let lock = file_write_lock(abs_path)?;
+            let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            check_atomic_replacement(abs_path, expected)?;
+            return Ok(());
+        }
+    }
+
     let parent = abs_path.parent().ok_or_else(|| {
         ToolsError::InvalidArgument(format!("path {} has no parent directory", abs_path.display()))
     })?;
@@ -1436,15 +1493,23 @@ fn atomic_write_bytes_inner(
         .and_then(|n| n.to_str())
         .unwrap_or("file");
     let tmp_path = parent.join(format!(".harness-tmp-{file_name}-{pid}-{seq}"));
+    #[cfg(unix)]
+    let replacing = expected_before_blake3.is_some()
+        || (!verify_cas && fs::symlink_metadata(abs_path).is_ok_and(|meta| meta.is_file()));
 
     let write_res = (|| -> Result<(), ToolsError> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if replacing {
+            // Don't expose private file contents through the temporary path before applying its mode.
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp_path)?;
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
+        #[cfg(not(unix))]
         drop(f);
 
         // Different gateways share the check-and-rename critical section for this path.
@@ -1453,64 +1518,41 @@ fn atomic_write_bytes_inner(
         let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // 在 rename 前最后一刻无条件复核目标与写前快照一致，关闭 prepare I/O 窗口期的 TOCTOU 竞态。
         // Unconditionally re-verify disk state matches expected_before_blake3 right before rename.
-        if verify_cas {
-            match expected_before_blake3 {
-                Some(exp) => {
-                    let meta = fs::symlink_metadata(abs_path).map_err(|_| {
-                        ToolsError::rejected(
-                            RejectionCode::StaleRevision,
-                            format!(
-                                "target {} disappeared before atomic rename",
-                                abs_path.display()
-                            ),
-                            json!({ "path": abs_path.display().to_string(), "expected_blake3": exp }),
-                        )
-                    })?;
-                    if !meta.is_file() || is_reparse_or_symlink(&meta) {
-                        return Err(ToolsError::rejected(
-                            RejectionCode::StaleRevision,
-                            format!(
-                                "target {} is no longer a regular file before rename",
-                                abs_path.display()
-                            ),
-                            json!({ "path": abs_path.display().to_string(), "expected_blake3": exp }),
-                        ));
-                    }
-                    let disk = fs::read(abs_path)?;
-                    let (disk_full, disk_short) = compute_blake3(&disk);
-                    if disk_full != exp {
-                        return Err(ToolsError::rejected(
-                            RejectionCode::StaleRevision,
-                            format!(
-                                "external modification detected before rename on {}: expected {}, found {}",
-                                abs_path.display(),
-                                &exp[..8.min(exp.len())],
-                                disk_short
-                            ),
-                            json!({
-                                "path": abs_path.display().to_string(),
-                                "expected_blake3": exp,
-                                "actual_rev_short": disk_short,
-                                "actual_blake3": disk_full,
-                            }),
-                        ));
-                    }
+        let _existing = match (verify_cas, expected_before_blake3) {
+            (true, Some(expected)) => Some(check_atomic_replacement(abs_path, expected)?),
+            (true, None) => {
+                if fs::symlink_metadata(abs_path).is_ok() {
+                    return Err(ToolsError::rejected(
+                        RejectionCode::StaleRevision,
+                        format!(
+                            "target {} was created externally before atomic rename",
+                            abs_path.display()
+                        ),
+                        json!({ "path": abs_path.display().to_string() }),
+                    ));
                 }
-                None => {
-                    if fs::symlink_metadata(abs_path).is_ok() {
-                        return Err(ToolsError::rejected(
-                            RejectionCode::StaleRevision,
-                            format!(
-                                "target {} was created externally before atomic rename",
-                                abs_path.display()
-                            ),
-                            json!({ "path": abs_path.display().to_string() }),
-                        ));
-                    }
+                None
+            }
+            (false, _) => None,
+        };
+
+        #[cfg(unix)]
+        {
+            if replacing {
+                let existing = if verify_cas {
+                    _existing
+                } else {
+                    // Rollback has already checked the live file against the journal.
+                    Some(fs::symlink_metadata(abs_path)?).filter(fs::Metadata::is_file)
+                };
+                if let Some(meta) = existing {
+                    // Keep rwx bits; changed bytes must not inherit setuid/setgid/sticky bits.
+                    let mode = meta.permissions().mode() & 0o777;
+                    f.set_permissions(fs::Permissions::from_mode(mode))?;
                 }
             }
+            drop(f);
         }
-
         fire_test_cancel_hook("before_atomic_rename");
         fs::rename(&tmp_path, abs_path)?;
         Ok(())
@@ -1564,6 +1606,63 @@ fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
     assert!(!second_checked_early, "second writer checked the old revision before the first renamed");
     assert_eq!(second.join().unwrap().unwrap_err().rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fs::read(path).unwrap(), b"first");
+}
+
+#[cfg(unix)]
+#[test]
+fn unchanged_unix_write_rechecks_revision_without_staging_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unchanged.txt");
+    fs::write(&path, b"original").unwrap();
+    let expected = compute_blake3(b"original").0;
+    let target = path.clone();
+    TEST_CANCEL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |stage| {
+            if stage == "before_atomic_path_lock" {
+                assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+                fs::write(&target, b"external").unwrap();
+            }
+        }));
+    });
+    let result = atomic_write_bytes_cas(&path, Some(&expected), b"original");
+    TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
+    assert_eq!(
+        result.unwrap_err().rejection_code(),
+        Some(RejectionCode::StaleRevision)
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_replacement_stages_private_file_contents_with_private_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("private.txt");
+    fs::write(&path, b"original").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let expected = compute_blake3(b"original").0;
+    let root = dir.path().to_owned();
+    TEST_CANCEL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move |stage| {
+            if stage == "before_atomic_path_lock" {
+                let temp = fs::read_dir(&root)
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| {
+                        entry.file_name().to_string_lossy().starts_with(".harness-tmp-")
+                    })
+                    .expect("find staged replacement");
+                assert_eq!(temp.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
+        }));
+    });
+    let result = atomic_write_bytes_cas(&path, Some(&expected), b"changed");
+    TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = None);
+    result.unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
 }
 
 /// 原子删除磁盘文件（不存在则忽略）/ Remove a file on disk if it exists.

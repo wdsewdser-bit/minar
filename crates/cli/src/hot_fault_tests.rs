@@ -31,6 +31,14 @@ const activeWriter = () => {
   const first = JSON.parse((await commands.next()).value);
   if (first.op !== 'start') throw Error('missing post-Job start barrier');
   if (initial) {
+    const pidFile = path.join(root, 'initial.pid');
+    if (fs.existsSync(pidFile)) {
+      // Even a well-formed detach acknowledgment cannot be mistaken for exit.
+      const firstPid = Number(fs.readFileSync(pidFile, 'utf8'));
+      try { process.kill(firstPid, 0); throw Error('previous writer process is still alive'); }
+      catch (e) { if (e.code !== 'ESRCH') throw e; }
+    }
+    fs.writeFileSync(pidFile, String(process.pid));
     db = new DatabaseSync(file);
     db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS proof(value TEXT); BEGIN IMMEDIATE');
     log('boot'); await yes('serving');
@@ -52,10 +60,16 @@ const activeWriter = () => {
       case 'abort': log('abort'); await yes('serving'); break;
       case 'validate':
         if (m.manifest !== stamp) throw Error('manifest changed before old release');
-        log('validate'); await yes('valid'); break;
+        log('validate');
+        if (scenario !== 'validate_timeout') await yes('valid');
+        break;
       case 'detach':
-        db.exec('COMMIT'); db.close(); log('detach');
-        await yes('detached'); return;
+        log('detach');
+        if (scenario === 'detach_ack_timeout') break; // Keep the real SQLite writer.
+        db.exec('COMMIT'); db.close();
+        await yes('detached');
+        if (scenario === 'detach_exit_timeout') break; // Release replied, but process lives on.
+        return;
       case 'attach':
         if (m.manifest !== stamp) throw Error('replayed the wrong manifest');
         db.close(); db = new DatabaseSync(file);
@@ -163,11 +177,18 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
             output: ProcessOutput::Capture,
         })
         .unwrap();
-    let manager = Manager::start(launch, &old, book.clone(), BridgeBroker::default(), processes.clone())
+    let mut manager = Manager::start(launch, &old, book.clone(), BridgeBroker::default(), processes.clone())
         .await
         .unwrap();
+    let deadlines = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
+    match scenario {
+        "validate_timeout" => deadlines.validate = Duration::from_secs(1),
+        "detach_ack_timeout" | "detach_exit_timeout" => deadlines.detach = Duration::from_secs(1),
+        _ => (),
+    }
     assert_eq!(read_state(), cold, "cold boot is not a keeper state write");
     assert_eq!(manager.status()["keeper_writes_deploy_state"], true);
+    let original_pid = manager.status()["brain_pid"].as_u64().unwrap();
     let queued = manager
         .queue(&new, deployer.map(str::to_owned))
         .await
@@ -201,10 +222,14 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         assert!(kept.is_err(), "a cold-started brain must not inherit keeper processes");
         let status = manager.status();
         assert!(slot.is_some() && status["brain_pid"].is_u64(), "{status}");
+        assert_ne!(status["brain_pid"], original_pid, "{status}");
         assert_eq!(status["brain_commit"], "a".repeat(40));
         assert!(status["previous_brain_commit"].is_null(), "{status}");
     } else {
         assert!(kept.unwrap().running, "a settled hot switch keeps keeper processes");
+        if scenario == "validate_timeout" {
+            assert_eq!(manager.status()["brain_pid"], original_pid);
+        }
     }
     let phases = fs::read_to_string(tmp.path().join("audit")).unwrap();
     let phases: Vec<_> = phases.lines().map(str::to_owned).collect();
@@ -292,6 +317,47 @@ async fn hot_managed_fence_refusal_unparks_armed_original_writer_once() {
         ]
     );
     assert!(writes.is_empty());
+}
+
+#[tokio::test]
+async fn hot_managed_validate_timeout_resumes_the_same_old_brain() {
+    let (status, phases, writes) = exercise("validate_timeout", Some("synthetic-deployer")).await;
+    assert_eq!(
+        status,
+        DeployStatus::NotSwitched {
+            reason: "candidate validate deadline".into(),
+        }
+    );
+    assert_eq!(
+        phases,
+        [
+            "old:boot", "old:arm", "new:prepared", "old:fence", "new:validate", "old:abort",
+        ]
+    );
+    assert!(writes.is_empty());
+}
+
+#[tokio::test]
+async fn hot_managed_detach_deadline_requires_confirmed_old_exit_before_cold_recovery() {
+    for (scenario, expected_deadline) in [
+        ("detach_ack_timeout", "old detach acknowledgement deadline"),
+        ("detach_exit_timeout", "old exit after detach deadline"),
+    ] {
+        let (status, phases, writes) = exercise(scenario, None).await;
+        assert_eq!(
+            status,
+            DeployStatus::RecoveryFailed {
+                reason: format!("{expected_deadline}; old brain no longer confirmed serving"),
+            },
+            "{scenario}"
+        );
+        assert_eq!(
+            phases,
+            ["old:boot", "new:prepared", "old:fence", "new:validate", "old:detach", "old:boot"],
+            "{scenario}"
+        );
+        assert!(writes.is_empty(), "{scenario}: the manifest must not be replayed");
+    }
 }
 
 #[tokio::test]

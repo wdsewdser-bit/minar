@@ -104,6 +104,8 @@ impl FakeRecordedProvider {
                 cache_write_known: false,
                 cache_write_5m_tokens: None,
                 cache_write_1h_tokens: None,
+                cache_write_30m_tokens: None,
+                cache_write_12h_tokens: None,
                 quota_bucket_id: None,
             },
         }
@@ -524,6 +526,7 @@ async fn run_full_chain_for_preset(
     for required in [
         "session.create",
         "session.list",
+        "history.search",
         "session.revert",
         "session.compact",
         "turn.send",
@@ -816,8 +819,21 @@ async fn run_full_chain_for_preset(
         "[{preset}] resume missed finalized turn 2"
     );
 
-    // 7. 未接线方法仍返回 CAPABILITY_UNSUPPORTED (-32007)
-    let (unwired, _) = rpc_call(&mut ws_resumed, "unwired-1", "history.search", json!({"query": "x"})).await;
+    // 7. Search over the same authenticated socket after resume, without sending another turn.
+    let (found, _) = rpc_call(&mut ws_resumed, "find-1", "history.search",
+        json!({"session_id":session_id,"query":"while offline","limit":1})).await;
+    let first = &found["result"]["hits"][0];
+    assert_eq!(first["role"], "assistant", "{found}");
+    assert_eq!(first["snippet"], "missed while offline");
+    let (older, _) = rpc_call(&mut ws_resumed, "find-2", "history.search",
+        json!({"session_id":session_id,"query":"while offline","cursor":found["result"]["next_cursor"]})).await;
+    let second = &older["result"]["hits"][0];
+    assert_eq!(second["role"], "user", "{older}");
+    assert_eq!(second["snippet"], "Turn while offline");
+    assert_eq!(older["result"]["through_seq"], found["result"]["through_seq"]);
+
+    // 8. 未接线方法仍返回 CAPABILITY_UNSUPPORTED (-32007)
+    let (unwired, _) = rpc_call(&mut ws_resumed, "unwired-1", "ledger.get", json!({})).await;
     assert_eq!(unwired["error"]["code"], -32007);
 }
 

@@ -97,6 +97,15 @@ pub trait RequestProvider: Send + Sync + 'static {
     ) -> Result<WireRequest, ProviderError> {
         self.prepare(request)
     }
+    /// Optional host standing-guidance layout. Non-opted-in adapters must ignore the hint.
+    fn prepare_with_stable_developer_prefix(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+        _prefix: &harness_types::backend::StableDeveloperPrefix,
+    ) -> Result<WireRequest, ProviderError> {
+        self.prepare_with_capability_table(request, table)
+    }
     fn start(
         &self,
         request: WireRequest,
@@ -139,6 +148,10 @@ pub struct NormalizedUsage {
     /// 1 小时 TTL 缓存写入分项（如 Anthropic ephemeral_1h_input_tokens）/ 1h cache write breakdown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_30m_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_12h_tokens: Option<u64>,
     /// 输出 Token 总数 / Total output tokens.
     pub output_tokens: u64,
     /// 思考输出子集 Token 数（可选）/ Optional reasoning token subset.
@@ -158,6 +171,8 @@ impl NormalizedUsage {
             cache_write_known: usage.cache_write_known,
             cache_write_5m_tokens: usage.cache_write_5m_tokens,
             cache_write_1h_tokens: usage.cache_write_1h_tokens,
+            cache_write_30m_tokens: usage.cache_write_30m_tokens,
+            cache_write_12h_tokens: usage.cache_write_12h_tokens,
             output_tokens: usage.output_tokens,
             reasoning_tokens: usage.reasoning_tokens,
         }
@@ -183,6 +198,8 @@ impl NormalizedUsage {
             cache_write_known: self.cache_write_known,
             cache_write_5m_tokens: self.cache_write_5m_tokens,
             cache_write_1h_tokens: self.cache_write_1h_tokens,
+            cache_write_30m_tokens: self.cache_write_30m_tokens,
+            cache_write_12h_tokens: self.cache_write_12h_tokens,
             quota_bucket_id: Some(self.quota_bucket_id.clone()),
         }
     }
@@ -204,6 +221,8 @@ impl NormalizedUsage {
             "cache_write_known": self.cache_write_known,
             "cache_write_5m": self.cache_write_5m_tokens,
             "cache_write_1h": self.cache_write_1h_tokens,
+            "cache_write_30m": self.cache_write_30m_tokens,
+            "cache_write_12h": self.cache_write_12h_tokens,
             "out": self.output_tokens,
             "reasoning_tokens": self.reasoning_tokens,
         })
@@ -396,6 +415,40 @@ pub fn resolve_v1_endpoint(base_url: &str, resource: &str) -> String {
         format!("{trimmed}/{res}")
     } else {
         format!("{trimmed}/v1/{res}")
+    }
+}
+
+/// Classify only the canonical first-party model endpoints. A compatible
+/// protocol, familiar model name, or custom provider ID is not pricing evidence.
+pub fn direct_usage_billing_profile(kind: &str, base_url: &str) -> harness_types::UsageBillingProfile {
+    use harness_types::UsageBillingProfile as Profile;
+    let (resolved, host, path, profile) = match kind {
+        "responses" => (resolve_v1_endpoint(base_url, "responses"), "api.openai.com", "/v1/responses", Profile::OpenAiApi),
+        "anthropic" => (anthropic::endpoint(base_url, "messages"), "api.anthropic.com", "/v1/messages", Profile::AnthropicApi),
+        _ => return Profile::Unknown,
+    };
+    if reqwest::Url::parse(&resolved).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some(host) && url.path() == path
+            && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+            && url.query().is_none() && url.fragment().is_none()
+    }) { profile } else { Profile::Unknown }
+}
+
+#[test]
+fn billing_profile_requires_the_canonical_first_party_endpoint() {
+    use harness_types::UsageBillingProfile::*;
+    assert_eq!(direct_usage_billing_profile("responses", "https://api.openai.com/v1"), OpenAiApi);
+    assert_eq!(direct_usage_billing_profile("anthropic", "https://api.anthropic.com"), AnthropicApi);
+    for (kind, endpoint) in [
+        ("responses", "https://relay.example/v1"),
+        ("responses", "https://api.openai.com.relay.example/v1"),
+        ("responses", "https://api.openai.com:8443/v1"),
+        ("responses", "https://api.openai.com/private/v1/responses"),
+        ("responses", "https://api.openai.com/v1/responses?charge=custom"),
+        ("chatgpt", "https://api.openai.com/v1"),
+        ("claude-bridge", "https://api.anthropic.com"),
+    ] {
+        assert_eq!(direct_usage_billing_profile(kind, endpoint), Unknown, "{kind}: {endpoint}");
     }
 }
 

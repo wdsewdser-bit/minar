@@ -1,0 +1,11 @@
+.history-search,.history-search-results { display: flex; flex-direction: column; gap: var(--s2); }
+.history-search-form { display: flex; align-items: stretch; gap: var(--s2); }
+.history-search-form input { flex: 1; width: 0; min-width: 0; }
+.history-search-results { max-height: min(48dvh, 28rem); overflow: auto; padding: 2px; }
+.history-hit { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: start; }
+.history-hit-meta { color: var(--muted); font-size: .85em; }
+.history-snippet,.history-body { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.history-snippet mark { background: #f8d969; color: #202020; border-radius: .2em; }
+.history-body { margin: 0; max-height: min(42dvh, 26rem); overflow: auto; padding: var(--s2); line-height: 1.5; }
+.history-back { align-self: flex-start; display: inline-flex; align-items: center; gap: var(--s1); }
+.history-jump-focus { outline: 2px solid var(--accent); outline-offset: 2px; }

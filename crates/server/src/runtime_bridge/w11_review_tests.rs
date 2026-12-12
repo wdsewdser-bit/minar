@@ -2015,6 +2015,33 @@ async fn create_agy_session(f: &Fixture) -> String {
         .to_owned()
 }
 
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_constraint_is_not_sent_to_the_agy_bridge() {
+    let f = Fixture::new();
+    let mock = Arc::new(AgyMock::new());
+    install_agy(&f.service.registry, mock.clone());
+    let sid = create_agy_session(&f).await;
+    let text = "user-confirmed-only-for-native-http";
+    f.service.session_update(&f.admin, command("agy-rule", json!({
+        "session_id": sid, "expected_seq": f.seq(&sid),
+        "patch": {"session_constraint": {"text": text, "confirmed": true}}
+    }))).await.unwrap();
+
+    mock.push(vec![agy_init_line("card-agy"), agy_result_line("card-agy", "fixture response")], Duration::ZERO);
+    f.service.turn_send(&f.admin, command("agy-rule-turn", json!({
+        "session_id": sid, "skip_prefetch": true,
+        "content":[{"type":"text","text":"bridge fixture request"}]
+    }))).await.unwrap();
+    f.finalized(&sid).await;
+
+    assert_eq!(mock.call_count(), 1);
+    assert!(!mock.last_argv().contains(text));
+    let stdin = mock.stdin.lock().unwrap();
+    assert!(stdin[0].contains("bridge fixture request"));
+    assert!(!stdin[0].contains(text));
+    assert_eq!(f.service.session_get(json!({"session_id": sid})).unwrap()["summary"]["session_constraint"]["text"], text);
+}
+
 // 取消后立即回退：终态前正文和笔记已完成 / Finalize partial text and notes before an immediate post-cancel revert.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
@@ -3384,7 +3411,12 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             "#!/bin/sh\nexec node mock_pytest_w11.js \"$@\"\n",
         )
         .unwrap();
-        "sh ./pytest_w11.sh"
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join("pytest_w11.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        "./pytest_w11.sh"
     };
 
     // 1. Flags off: patch_proof rejected, bash failure has no trace_bundle
@@ -3461,10 +3493,11 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
             "run_code".into(),
             json!({
                 "code": format!(r#"
-                    const v = await h.verify_targets({{ targets: ["tests/test_calc.py::test_ok"], pytest_bin: "{bin}" }});
+                    const v = await h.verify_targets({{ targets: ["tests/test_calc.py::test_ok"], pytest_bin: "{bin}",
+                        require_exact: true, proof_paths: ["src/calc.py"] }});
                     const p = await h.patch_proof({{ action: "create", paths: ["src/calc.py"] }});
                     const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
-                    return {{ p, c1 }};
+                    return {{ p, c1, revision: v.revision }};
                 "#)
             }),
             CancellationToken::new(),
@@ -3472,7 +3505,9 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
         .await;
     assert!(!rc.is_error, "run_code failed: {}", rc.output);
     let rc_json: Value = serde_json::from_str(&rc.output).unwrap();
-    assert_eq!(rc_json["value"]["p"]["valid"], true);
+    assert_eq!(rc_json["value"]["revision"]["state"], "bound");
+    assert_eq!(rc_json["value"]["revision"]["receipt_id"], rc_json["value"]["p"]["receipt_id"]);
+    assert_eq!(rc_json["value"]["p"]["valid"], true, "{}", rc.output);
     assert_eq!(rc_json["value"]["c1"]["valid"], true);
     assert_eq!(rc_json["value"]["c1"]["is_full_suite"], false);
 

@@ -1382,6 +1382,8 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
                             cache_write_known: true,
                             cache_write_5m_tokens: None,
                             cache_write_1h_tokens: None,
+                            cache_write_30m_tokens: None,
+                            cache_write_12h_tokens: None,
                             quota_bucket_id: None,
                         },
                     },
@@ -1403,6 +1405,8 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
                             cache_write_known: true,
                             cache_write_5m_tokens: None,
                             cache_write_1h_tokens: None,
+                            cache_write_30m_tokens: None,
+                            cache_write_12h_tokens: None,
                             quota_bucket_id: None,
                         },
                     },
@@ -2222,6 +2226,8 @@ async fn actor_handoff_uses_uncached_plus_cache_read_excluding_output() {
                         cache_write_known: false,
                         cache_write_5m_tokens: None,
                         cache_write_1h_tokens: None,
+                        cache_write_30m_tokens: None,
+                        cache_write_12h_tokens: None,
                         quota_bucket_id: None,
                     },
                 },
@@ -2807,6 +2813,8 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
                             cache_write_known: true,
                             cache_write_5m_tokens: None,
                             cache_write_1h_tokens: None,
+                            cache_write_30m_tokens: None,
+                            cache_write_12h_tokens: None,
                             quota_bucket_id: None,
                         },
                     },
@@ -2864,6 +2872,75 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
     );
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pre_request_cache_expiry_only_uses_known_positive_ttl() {
+    for (ttl_secs, input_tokens, idle_ms, expect_expiry) in [
+        (0, 64_000, 999, false),
+        (0, 64_000, 1_000, false),
+        (0, 64_000, 301_000, false),
+        (300, 63_999, 301_000, false),
+        (300, 64_000, 300_000, false),
+        (300, 64_000, 301_000, true),
+    ] {
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let sid = SessionId::new("cache-ttl-boundary");
+        // Native response adapter without in-window stripping, like OAuth.
+        let mut caps = RequestCapabilities::native_api(ttl_secs);
+        caps.can_strip_thinking_in_window = false;
+        caps.rewind_available = false;
+        let backend = Arc::new(RecordingBackend::new(caps, vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta { text: "Cached reply".into() },
+                ModelEvent::Usage { usage: TokenUsage { input_tokens, ..Default::default() } },
+                ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+            ],
+        }]));
+        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_context_config(test_context_config(500_000, ContextLimits::default()).with_auto_handoff_on_force(true))
+            .with_clock(clock.clone());
+        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+
+        let first = handle.submit_turn(TurnRequest::new("Before idle")).await.unwrap();
+        let snap = handle.context_snapshot().await.unwrap();
+        assert_eq!(snap.effective_window_tokens, input_tokens);
+        assert_eq!(first.handoff_decision.unwrap().effective_limit, 256_000);
+
+        clock.advance_ms(idle_ms);
+        let next = handle.submit_turn(TurnRequest::new("After idle")).await.unwrap();
+        let expected = if expect_expiry {
+            HandoffAction::ForceHandoff { reason: HandoffReason::CacheExpired }
+        } else {
+            HandoffAction::None
+        };
+        let case = (ttl_secs, input_tokens, idle_ms);
+        assert_eq!(next.handoff_decision.map(|d| d.action), Some(expected), "case {case:?}");
+        assert_eq!(next.epoch_no, first.epoch_no + u64::from(expect_expiry), "case {case:?}");
+        let reqs = backend.requests();
+        assert_eq!(reqs.len(), 2);
+        if !expect_expiry {
+            assert!(reqs[1].messages.iter().any(|m| m.blocks.iter().any(
+                |b| matches!(b, Block::Text { text } if text == "Cached reply")
+            )), "ordinary continuation must retain the prior assistant message, case {case:?}");
+        }
+        handle.shutdown().await.unwrap();
+    }
+}
+
+#[test]
+fn unknown_cache_ttl_does_not_disable_token_or_byte_handoff() {
+    let mut engine = TowerEngine::new(test_context_config(500_000, ContextLimits::default()));
+    let features = HarnessFeatures::default();
+    let caps = RequestCapabilities::native_api(0);
+    let forced = HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold };
+    assert_eq!(engine.evaluate_handoff(230_400, &features, &caps, Some(1)).action, forced);
+
+    let byte_cap = 20 * 1024 * 1024;
+    engine.update_model_context(Some(500_000), byte_cap - 1);
+    assert_eq!(engine.evaluate_handoff(0, &features, &caps, Some(1)).action, HandoffAction::None);
+    engine.update_model_context(Some(500_000), byte_cap);
+    assert_eq!(engine.evaluate_handoff(0, &features, &caps, Some(1)).action, forced);
 }
 
 #[tokio::test]
@@ -3137,6 +3214,174 @@ fn rewind_crash_recovery_respects_the_commit_boundary() {
             }
         });
     }
+}
+
+fn context_retention_fixture(
+    sid: &str,
+    backend: Arc<RecordingBackend>,
+    delegation: bool,
+) -> (TempDir, Arc<Store>, SessionActorConfig, SessionActorHandle) {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new(sid);
+    let wid = WorkspaceId::new("retention-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid, root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    if delegation {
+        cfg = cfg.with_in_turn_rollovers(12, None, json!({"mode":"classic_tools","tools":[]}));
+    }
+    let handle = SessionActorHandle::spawn(cfg.clone(), backend, Arc::new(ScriptedToolRunner::new(vec![
+        ToolExecResult::ok_readonly("TOOL_EVIDENCE"),
+    ]))).unwrap();
+    (tmp, store, cfg, handle)
+}
+
+async fn skeletal_switch(handle: &SessionActorHandle) -> harness_runtime::SkeletalHandoffResult {
+    handle.compact(ActorCompactRequest {
+        mode: CompactMode::SkeletalHandoff,
+        target_checkpoint_id: None,
+        explicit_squash_requested: false,
+    }).await.unwrap().handoff_result.unwrap()
+}
+
+#[tokio::test]
+async fn handoff_keeps_real_user_input_alongside_later_job_notification() {
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "甲".repeat(10_500) },
+            ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+        ] },
+    ]));
+    let (_tmp, store, cfg, handle) = context_retention_fixture("notice-retention", backend.clone(), false);
+    let instruction = format!("{} NEVER_DEPLOY", "查看现有数据即可。".repeat(16));
+    handle.submit_turn(TurnRequest::new(&instruction)).await.unwrap();
+    let mut notice = TurnRequest::new("<task-notification>JOB_DONE</task-notification>");
+    notice.job_notification_meta = Some(json!({"kind":"job.subagent"}));
+    handle.submit_turn(notice).await.unwrap();
+    let switched = skeletal_switch(&handle).await;
+    assert!(switched.tower.tier3_text.contains(&instruction));
+    assert!(switched.tower.tier3_text.contains("NOTICE] <task-notification>JOB_DONE"));
+    assert!(!switched.tower.tier3_text.contains("USER] <task-notification>JOB_DONE"));
+    handle.shutdown().await.unwrap();
+
+    let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("notice-retention")).unwrap();
+    assert_eq!(rebuilt.tower_state.sealed_layer3_text.as_deref(), Some(switched.tower.rendered_text.as_str()));
+    let handle = SessionActorHandle::spawn(cfg.with_reconstructed_context(rebuilt).with_initial_run_seq(3),
+        backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
+    let wire = backend.requests().pop().unwrap();
+    assert!(wire.system_layers.iter().any(|s| s.contains(&instruction) && s.contains("NOTICE] <task-notification>JOB_DONE")));
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn message_pin_projects_once_before_budget_and_cannot_displace_latest_input() {
+    for pin_size in [7_550, 20_000] {
+        let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+        let (_tmp, store, _, handle) = context_retention_fixture("pin-retention", backend.clone(), false);
+        let original = format!("PIN_MARKER {} PIN_ORIGINAL_TAIL", "甲".repeat(pin_size));
+        handle.submit_turn(TurnRequest::new(&original)).await.unwrap();
+        let first = handle.context_snapshot().await.unwrap().window_messages[0].clone();
+        assert!(handle.toggle_pin(PinTargetKind::Message, first.id.as_str(), true).await.unwrap().changed);
+        let latest = format!("{} READ_ONLY", "继续复核。".repeat(40));
+        handle.submit_turn(TurnRequest::new(&latest)).await.unwrap();
+
+        let switched = skeletal_switch(&handle).await;
+        assert_eq!(switched.tower.rendered_text.matches("PIN_MARKER").count(), 1);
+        assert!(switched.tower.tier3_text.contains(&latest));
+        assert!(switched.tower.total_tokens <= 15_000, "{}", switched.tower.total_tokens);
+        assert_eq!(switched.tower.tier1_text.contains("PIN_ORIGINAL_TAIL"), pin_size == 7_550);
+        if pin_size > 15_000 {
+            assert!(switched.tower.tier1_text.contains(&format!("[原文见 #{}]", first.seq)));
+        }
+
+        handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
+        let wire = backend.requests().pop().unwrap();
+        let system = wire.system_layers.join("\n");
+        assert!(system.contains(&latest));
+        assert_eq!(system.matches("PIN_MARKER").count(), 1);
+        handle.shutdown().await.unwrap();
+        let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("pin-retention")).unwrap();
+        assert!(rebuilt.tower_state.pinned_items.iter().any(|pin| pin.id == first.id.0 && pin.content == original));
+        assert_eq!(rebuilt.tower_state.recent_skeletal_history.iter().find(|m| m.id == first.id).unwrap().blocks, first.blocks);
+        store.shutdown().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn api_delegation_rollover_sends_live_task_brief_once_with_recent_evidence() {
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "<note kind=\"progress\" task=\"check\" status=\"active\">NEXT_STEP_MARKER</note>".into() },
+            ModelEvent::ToolCall { call_id: CallId::new("inspect"), name: "read".into(), input: json!({"path":"fixture.txt"}) },
+            ModelEvent::ContextSnapshot { input_tokens: 175_000 },
+            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+        ] },
+    ]));
+    let (_tmp, store, cfg, handle) = context_retention_fixture("brief-retention", backend.clone(), true);
+    let brief = format!("TASK_BRIEF_MARKER {}", "甲".repeat(1_050));
+    handle.submit_turn(TurnRequest::new(&brief)).await.unwrap();
+
+    let requests = backend.requests();
+    assert_eq!(requests.len(), 2);
+    let wire = &requests[1];
+    assert_eq!(wire.system_layers.iter().map(|s| s.matches("TASK_BRIEF_MARKER").count()).sum::<usize>(), 0);
+    assert!(wire.system_layers[2].split("[L3.3").next().unwrap().contains("NEXT_STEP_MARKER"));
+    assert_eq!(wire.messages.iter().filter(|m| m.is_pinned && m.is_real_user_input() && m.blocks.iter().any(|b| {
+        matches!(b, Block::Text { text } if text == &brief)
+    })).count(), 1);
+    assert!(wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
+        matches!(b, Block::ToolResult { call_id, content, .. } if call_id.as_str() == "inspect" && content == "TOOL_EVIDENCE")
+    }));
+    assert!(wire.messages.iter().flat_map(|m| &m.blocks).any(|b| {
+        matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == "inspect")
+    }));
+    handle.shutdown().await.unwrap();
+    let rebuilt = reconstruct_session_context_from_events(&store, &SessionId::new("brief-retention")).unwrap();
+    assert!(rebuilt.window_messages.iter().any(|m| {
+        m.is_pinned && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text == &brief))
+    }));
+    assert!(rebuilt.tower_state.pinned_items.iter().any(|p| p.kind == "message" && p.content == brief));
+    let handle = SessionActorHandle::spawn(
+        cfg.with_reconstructed_context(rebuilt).with_initial_run_seq(2),
+        backend.clone(),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    ).unwrap();
+    handle.submit_turn(TurnRequest::new("Continue.")).await.unwrap();
+    let wire = serde_json::to_string(&backend.requests().pop().unwrap()).unwrap();
+    assert_eq!(wire.matches("TASK_BRIEF_MARKER").count(), 1);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
+async fn native_handoff_preview_does_not_hide_task_brief_from_the_tower() {
+    use harness_runtime::{FakeBackend, FakeStepScript};
+    use tokio::sync::Notify;
+
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::claude_subscription()));
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    backend.push_scripts([FakeStepScript::text("done").with_barriers(started.clone(), release.clone())]);
+    let (_tmp, store, cfg, initial) = context_retention_fixture(
+        "native-brief-retention", Arc::new(RecordingBackend::new(RequestCapabilities::claude_subscription(), vec![])), true,
+    );
+    initial.shutdown().await.unwrap();
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let entered = started.notified();
+    let answer = handle.submit_turn_channel(TurnRequest::new("SDK_TASK_BRIEF")).await.unwrap();
+    entered.await;
+    let proposal = handle.bridge_handoff("native-brief-retention-run-1".into(), None, None).await.unwrap();
+    assert_eq!(proposal["tower"].as_str().unwrap().matches("SDK_TASK_BRIEF").count(), 1);
+    release.notify_one();
+    assert_eq!(answer.await.unwrap().unwrap().status, RunStatus::Succeeded);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
 }
 
 #[tokio::test]
@@ -3483,6 +3728,84 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
 }
 
 #[tokio::test]
+async fn prepared_input_estimate_counts_fork_prefix_and_extra_layers_but_real_usage_wins() {
+    for actual in [None, Some(1_200)] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let sid = SessionId::new("fork-envelope");
+        let wid = WorkspaceId::new("ws-envelope");
+        let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+        let tools = json!({"mode":"classic_tools","tools":[{"name":"read","description":"Read a file."}]});
+        let inherited = vec!["甲".repeat(9_000), "project".into(), "prior context".into()];
+        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+            .with_store(store.clone())
+            .with_workspace(wid, root)
+            .with_context_config(test_context_config(200_000, ContextLimits::default()))
+            .with_in_turn_rollovers(12, Some((inherited.clone(), tools.clone())), tools.clone());
+        let mut events = vec![ModelEvent::TextDelta { text: "done".into() }];
+        if let Some(input_tokens) = actual {
+            events.push(ModelEvent::ContextSnapshot { input_tokens });
+        }
+        events.push(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None });
+        let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![ScriptedStep { events }]));
+        let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+        let mut turn = TurnRequest::new("check");
+        turn.system_layers.push("乙".repeat(1_500));
+        handle.submit_turn(turn).await.unwrap();
+        let wire = backend.requests().pop().unwrap();
+        assert_eq!(&wire.system_layers[..3], inherited.as_slice());
+        let expected = wire.system_layers.iter().map(|s| estimate_tokens(s)).sum::<u64>()
+            + wire.messages.iter().map(harness_context::estimate_message_tokens).sum::<u64>()
+            + harness_context::sandwich::estimate_tool_schema_tokens(&wire.tools_schema);
+        let context = handle.context_snapshot().await.unwrap();
+        assert_eq!(context.effective_window_tokens, actual.unwrap_or(expected));
+        assert_eq!(context.window_usage_source, if actual.is_some() {
+            WindowUsageSource::ReportedCanonical
+        } else {
+            WindowUsageSource::LocalEstimated
+        });
+        handle.shutdown().await.unwrap();
+        store.shutdown().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cold_context_estimate_counts_restored_image_blocks_not_storage_refs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("image-envelope");
+    let wid = WorkspaceId::new("ws-image-envelope");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone())
+        .with_workspace(wid, root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let backend = Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![]));
+    let handle = SessionActorHandle::spawn(cfg.clone(), backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let blob = store.put_blob(&vec![1; 150 * 1024], "image/png").unwrap();
+    let mut turn = TurnRequest::new("check images");
+    turn.user_content = std::iter::once(Block::Text { text: "check images".into() }).chain(
+        (0..20).map(|i| Block::Image { blob: blob.clone(), alt_text: Some(format!("fixture {i}")) })
+    ).collect();
+    handle.submit_turn(turn).await.unwrap();
+    handle.shutdown().await.unwrap();
+    let state = reconstruct_session_context_from_events(&store, &sid).unwrap();
+    assert!(state.last_canonical_input_usage.is_none());
+    let expected = state.window_messages.iter().map(harness_context::estimate_message_tokens).sum::<u64>()
+        + state.tower_state.sealed_layer3_text.as_deref().map_or(0, estimate_tokens);
+    assert!(expected >= 23_000, "{expected}");
+    let handle = SessionActorHandle::spawn(cfg.with_reconstructed_context(state).with_initial_run_seq(2),
+        backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let context = handle.context_snapshot().await.unwrap();
+    assert_eq!(context.effective_window_tokens, expected);
+    assert_eq!(context.window_usage_source, WindowUsageSource::LocalEstimated);
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}
+
+#[tokio::test]
 async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_handoff() {
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
@@ -3508,6 +3831,8 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
                         cache_write_known: true,
                         cache_write_5m_tokens: None,
                         cache_write_1h_tokens: None,
+                        cache_write_30m_tokens: None,
+                        cache_write_12h_tokens: None,
                         quota_bucket_id: None,
                     },
                 },
@@ -3717,6 +4042,8 @@ fn usage_step(text: &str) -> ScriptedStep {
                     cache_write_known: true,
                     cache_write_5m_tokens: None,
                     cache_write_1h_tokens: None,
+                    cache_write_30m_tokens: None,
+                    cache_write_12h_tokens: None,
                     quota_bucket_id: None,
                 },
             },

@@ -1,3 +1,11 @@
-import test from "node:test";import assert from "node:assert/strict";import {autoThinkingReason} from "../src/providerCore.ts";import type {ProviderStatus} from "../src/providerCore.ts";
+import test from "node:test";import assert from "node:assert/strict";import {autoThinkingReason,providerAvailability} from "../src/providerCore.ts";import type {ProviderStatus} from "../src/providerCore.ts";
 const base={provider_id:"c",kind:"claude-bridge",available:true} as ProviderStatus;
 test("automatic effort requires discovered model support, including Haiku",()=>{assert.match(autoThinkingReason(base,"claude-haiku-5-5")!,/未确认/);assert.equal(autoThinkingReason({...base,thinking_capabilities:{"claude-haiku-5-5":{supports_effort:true,effort_levels:["low","medium","high"]}}},"claude-haiku-5-5"),null);assert.match(autoThinkingReason({...base,thinking_capabilities:{"claude-haiku-5-5":{supports_effort:false}}},"claude-haiku-5-5")!,/未确认/);assert.match(autoThinkingReason({...base,kind:"agy"},"4h")!,/不能独立/);});
+
+test("a checking or unknown provider is not a definite failure", () => {
+  assert.equal(providerAvailability({...base,available:false,checked_at_ms:null}), "checking");
+  assert.equal(providerAvailability({...base,available:false,checked_at_ms:1,conversation_status:"checking"}), "checking");
+  assert.equal(providerAvailability({...base,available:false,checked_at_ms:null,conversation_status:"unknown"}), "unknown");
+  assert.equal(providerAvailability({...base,available:false,checked_at_ms:1,conversation_status:"auth_invalid"}), "unavailable");
+  assert.equal(providerAvailability({...base,checked_at_ms:null}), "ready");
+});

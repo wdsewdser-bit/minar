@@ -361,6 +361,43 @@ pub fn get_blob_with_conn(
     }
 }
 
+/// Read an immutable reference under a strict allocation cap. Treat a stale,
+/// corrupt, evicted or unreadable body as unavailable; never load an oversized
+/// file just to discover that its length no longer matches the database.
+pub fn read_verified_blob_with_conn(
+    conn: &Connection,
+    root_dir: &Path,
+    reference: &BlobRef,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    use std::io::Read;
+
+    let hash = &reference.blake3;
+    if reference.bytes > max_bytes || !is_bare_blake3_hex(hash) || reference.rev_short != hash[..8] {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT storage, CASE WHEN storage='inline' AND octet_length(inline_data)=byte_len THEN inline_data END
+         FROM blob WHERE hash=?1 AND byte_len=?2 AND media_type=?3
+           AND (storage='inline' OR (storage='file' AND relpath='blobs/'||hash))",
+    )?;
+    let mut rows = stmt.query(params![hash, reference.bytes, reference.media_type])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    let bytes = if row.get::<_, String>(0)? == "inline" {
+        let Some(data) = row.get::<_, Option<Vec<u8>>>(1)? else { return Ok(None) };
+        data
+    } else {
+        let Ok(file) = fs::File::open(root_dir.join("blobs").join(hash)) else { return Ok(None) };
+        let mut data = Vec::new();
+        if file.take(reference.bytes.saturating_add(1)).read_to_end(&mut data).is_err() {
+            return Ok(None);
+        }
+        data
+    };
+    Ok((bytes.len() as u64 == reference.bytes && blake3::hash(&bytes).to_hex().as_str() == hash)
+        .then_some(bytes))
+}
+
 pub fn get_blob_meta_with_conn(
     conn: &Connection,
     hash: &str,

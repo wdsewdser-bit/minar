@@ -4,6 +4,7 @@ pub mod image_resolver;
 pub mod attachments;
 pub mod auth;
 mod chatgpt;
+mod codex_companion;
 mod usage;
 mod message_projection;
 mod prefetch_contract;
@@ -137,6 +138,7 @@ mod web_release;
 #[derive(Clone)]
 pub struct Server {
     hot_ingress: Option<HotWriteGate>,
+    codex_companion: Option<codex_companion::Companion>,
     pub(crate) store: Store,
     pub auth: Auth,
     pub dispatcher: Dispatcher,
@@ -168,10 +170,11 @@ impl Server {
     }
     fn with_dispatcher(store: Store, allowlist: Allowlist, dispatcher: Dispatcher) -> Result<Self> {
         let auth = Auth::new(store.clone());
-        // Cap the six parallel routes below the pool size; other traffic shares the pool.
+        // Cap parallel reads below the pool size; other traffic shares the pool.
         let rpc_read_slots = Arc::new(tokio::sync::Semaphore::new(Self::rpc_read_slot_count(&store)));
         Ok(Self {
             hot_ingress:None,
+            codex_companion: None,
             store,
             rpc: Arc::new(rpc::RpcService::new()),
             rpc_read_slots,
@@ -209,6 +212,11 @@ impl Server {
         self.runtime = Some(runtime);
         self
     }
+    /// Opt-in host file; constructing this handle does not spawn a companion.
+    pub fn with_codex_companion(mut self, home: &Path, script: PathBuf) -> Self {
+        self.codex_companion = Some(codex_companion::Companion::new(home, script));
+        self
+    }
     /// 配置静态前端目录（web/dist）/ Configure static web/dist directory.
     pub fn with_web_dist(mut self, web_dist: PathBuf) -> Self {
         self.web_dist = Some(web_dist);
@@ -239,7 +247,8 @@ impl Server {
         self.router_with(true)
     }
     fn router_with(self, lan: bool) -> Router {
-        let local_routes = if lan { Router::new() } else { Router::new().route("/auth/local/cli", post(local_cli)) };
+        let local_routes = if lan { Router::new() } else { Router::new().route("/auth/local/cli", post(local_cli))
+            .route("/api/local/codex-persistent", post(codex_companion::handle).layer(DefaultBodyLimit::max(64 * 1024))) };
         let router = Router::new().merge(local_routes)
             .route("/healthz", get(healthz))
             .route("/", get(index))
@@ -457,11 +466,16 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
 }
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
+/// The identity embedded in this binary by the server build script.
+pub fn backend_build_commit() -> &'static str {
+    env!("HARNESS_BUILD_COMMIT")
+}
+
 async fn healthz(State(server): State<Server>) -> Json<Value> {
     let mut body = json!({
         "ok": true,
         "protocol_major": 1,
-        "backend_commit": env!("HARNESS_BUILD_COMMIT"),
+        "backend_commit": backend_build_commit(),
     });
     if let Some(dist) = server.serving_web_dist().await {
         if let Some(commit) = web_release::build_commit(&dist).await {

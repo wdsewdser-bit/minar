@@ -125,8 +125,41 @@ fn checked(c:&mut Connection, child:&str)->BackgroundSubagentJob {
     use team::TeamAcceptance;
     let tx=c.transaction().unwrap(); session(&tx,child,Some("owner"));
     let mut j=spec("board",child,None);
-    j.team.as_mut().unwrap().acceptance=Some(TeamAcceptance::NamedTest{command:"test fixture".into(),cwd:"src".into()});
+    j.team.as_mut().unwrap().acceptance=Some(TeamAcceptance::NamedTest{command:"test fixture".into(),cwd:"src".into(),exact_pytest:None});
     j.insert(&tx,0).unwrap();tx.commit().unwrap();j
+}
+
+#[test]
+fn strict_card_candidate_is_provisional_and_consumed_with_its_terminal_job() {
+    let mut c = db();
+    let mut j = spec("board", "strict", None);
+    j.team.as_mut().unwrap().acceptance = Some(team::TeamAcceptance::NamedTest {
+        command: "pytest exact".into(), cwd: ".".into(), exact_pytest: Some(team::ExactPytest {
+            targets: vec!["test_owner.py::test_example".into()], proof_paths: vec!["impl.py".into()],
+            frozen_fixtures: vec![("test_owner.py".into(), "private fixture stamp".into())],
+        }),
+    });
+    let tx = c.transaction().unwrap();
+    session(&tx, &j.child, Some("owner"));
+    j.insert(&tx, 0).unwrap();
+    assert!(team::begin_check(&tx, &j.child, &j.id, "pytest exact", ".").unwrap().is_none());
+    let ticket = team::begin_exact_check(&tx, &j.child, &j.id).unwrap().unwrap();
+    team::save_exact_candidate(&tx, &ticket, "host-receipt").unwrap();
+    tx.commit().unwrap();
+    assert!(!team::has_green_check(&c, &j.child, &j.id).unwrap());
+    let board = team::read_board(&c, "board", "owner").unwrap();
+    assert_eq!(board["cards"][0]["acceptance"]["exact_pytest"]["targets"][0], "test_owner.py::test_example");
+    assert!(!board.to_string().contains("private fixture stamp"));
+    assert_eq!(team::exact_candidate(&c, &j.child, &j.id).unwrap().unwrap().1, "host-receipt");
+
+    let tx = c.transaction().unwrap();
+    team::finish_check(&tx, &ticket, Some(0)).unwrap();
+    assert!(settle_background_subagent_in_tx(&tx, &j, "succeeded", json!({"call_id":j.call}), json!({}), 10).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(state(&c, &j.child), "accepted");
+    assert!(team::exact_candidate(&c, &j.child, &j.id).unwrap().is_none());
+    let metadata: i64 = c.query_row("SELECT count(*) FROM meta WHERE key LIKE 'team_exact_check:%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(metadata, 0);
 }
 fn settle(c:&mut Connection,j:&BackgroundSubagentJob,state:&str){
     let tx=c.transaction().unwrap(); let _=settle_background_subagent_in_tx(&tx,j,state,json!({"call_id":j.call}),json!({"output":"report"}),10).unwrap();
@@ -328,7 +361,7 @@ fn lead_acceptance_waits_for_active_members_and_processed_results() {
     }
     let mut c = db();
     let named = insert(&mut c, "owner", "named", TeamKind::Lead,
-        Some(team::TeamAcceptance::NamedTest {command:"test fixture".into(), cwd:"src".into()}));
+        Some(team::TeamAcceptance::NamedTest {command:"test fixture".into(), cwd:"src".into(),exact_pytest:None}));
     let judgment = insert(&mut c, "owner", "judgment", TeamKind::Lead, None);
     let first = insert(&mut c, "named", "named-member", TeamKind::OneShot, None);
     let second = insert(&mut c, "judgment", "judged-member", TeamKind::Resident, None);
@@ -369,7 +402,7 @@ fn lead_acceptance_waits_for_active_members_and_processed_results() {
 fn lead_gate_tracks_the_actual_latest_member_attempt_even_if_its_card_stays_accepted() {
     let mut c = db();
     let mut lead = spec("board", "lead", None);
-    lead.team.as_mut().unwrap().acceptance = Some(team::TeamAcceptance::NamedTest {command:"test fixture".into(), cwd:"src".into()});
+    lead.team.as_mut().unwrap().acceptance = Some(team::TeamAcceptance::NamedTest {command:"test fixture".into(), cwd:"src".into(),exact_pytest:None});
     let mut member = spec("lead-turn", "member", None);
     member.parent = "lead".into();
     member.team.as_mut().unwrap().acceptance = lead.team.as_ref().unwrap().acceptance.clone();

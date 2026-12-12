@@ -1,3 +1,4 @@
+import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
 import type { ContextUsage, DurableEvent, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
 import { blockerSummary, canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 
@@ -55,6 +56,8 @@ function ensureSortedBySeq(events: readonly DurableEvent[]): readonly DurableEve
   return events;
 }
 
+type InputDelivery = { label: string; runId?: string; cancelInputId?: string };
+
 export interface SessionTimelineProjection {
   byOwner: Map<string, DurableEvent[]>;
   byAnchor: Map<string, DurableEvent[]>;
@@ -67,7 +70,7 @@ export interface SessionTimelineProjection {
   backgroundCalls: Map<string, string>;
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
-  inputDelivery: Map<string, { label: string; runId?: string }>;
+  inputDelivery: Map<string, InputDelivery>;
   turnUsages: Map<string, TurnUsageSummary>;
   quotaTerminal: Map<string, DurableEvent>;
   quotaStarts: Map<string, DurableEvent>;
@@ -169,7 +172,8 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
         st.inputDelivery.set(id, { label: "插话 · 打断当前输出后送达，运行中的工具转入后台" });
       } else if (d.requested_delivery === "queue") {
         st.inputDelivery = new Map(st.inputDelivery);
-        st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后送达" });
+        st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后送达",
+          ...(d.cancelable_before_dispatch === true ? { cancelInputId: inputId } : {}) });
       }
     } else if (e.type === "run.started" && Array.isArray(d.input_ids)) {
       let cloned = false;
@@ -180,12 +184,18 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
           st.inputDelivery.delete(id);
         }
       }
+    } else if (e.type === "input.dispatching") {
+      const id = st.deliveryByInput.get(inputId);
+      if (id && st.inputDelivery.get(id)?.cancelInputId) {
+        st.inputDelivery = new Map(st.inputDelivery);
+        st.inputDelivery.set(id, { label: "正在投递 · 不可撤回" });
+      }
     } else if (e.type === "input.delivered" || e.type === "input.uncertain" || e.type === "input.cancelled") {
       const id = st.deliveryByInput.get(inputId) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
       if (id) {
         if (e.type === "input.cancelled") {
           st.inputDelivery = new Map(st.inputDelivery);
-          st.inputDelivery.set(id, { label: "未投递" });
+          st.inputDelivery.set(id, { label: d.reason === "user_cancelled_before_delivery" ? INPUT_WITHDRAWN_LABEL : "未投递" });
         } else if (e.type === "input.uncertain") {
           st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.set(id, { label: "投递未确认 · 不会自动重发", runId: e.run_id });
@@ -822,7 +832,7 @@ export function runIdsByUserTurn(events: DurableEvent[]): Map<string, string> {
 }
 
 /** Delivery belongs to the input card, not ownership of the assistant, tools or usage. */
-export function inputDeliveryByMessage(events: DurableEvent[]): Map<string, { label: string; runId?: string }> {
+export function inputDeliveryByMessage(events: DurableEvent[]): Map<string, InputDelivery> {
   return getSessionTimelineProjection(events).inputDelivery;
 }
 

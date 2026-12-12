@@ -19,10 +19,22 @@ export interface ProviderStatus {
   resolved_model_capabilities?: Record<string, ProviderModelCapability>;
   models: string[]; available: boolean; reason: string; checked_at_ms: number | null;
   connectivity?: "unchecked" | "reachable" | "unreachable";
-  conversation_status?: "unverified" | "ready" | "auth_invalid" | "unavailable";
+  conversation_status?: "unverified" | "checking" | "unknown" | "ready" | "auth_invalid" | "unavailable";
   last_error?: string | null;
   models_source: string; models_error?: string | null; key_set: boolean; account?: string | null;
 }
+export function providerAvailability(p: ProviderStatus | undefined): "ready" | "checking" | "unknown" | "unavailable" {
+  if (!p) return "unknown";
+  if (p.available) return "ready";
+  if (p.conversation_status === "unknown") return "unknown";
+  // Old backends use a null timestamp for a still-running check.
+  return p.conversation_status === "checking" || p.checked_at_ms === null ? "checking" : "unavailable";
+}
+export const unavailableProviderLabel = (p: ProviderStatus): string => {
+  const availability = providerAvailability(p);
+  return availability === "checking" ? "检测中" : availability === "unknown" ? "未确认" : "不可用";
+};
+
 const ALL_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
 // Offer Max wherever the model exposes XHigh; the wire adapter falls back when needed.
 function withMax(levels: ThinkingLevel[]): ThinkingLevel[] {
