@@ -1,5 +1,6 @@
 //! Single-writer Claude and native batch handoff. Only keeper-mode CLI entry points call these methods.
 use super::*;
+use harness_providers::chatgpt::session::HotPersistentState;
 use harness_providers::claude_bridge::{ClaudeRunningBatch, PreparedClaudeBatch};
 use harness_runtime::actor::ActorHandoff;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ enum PreparedSupervisor {
 #[derive(Serialize, Deserialize)]
 struct NativeParked {
     actor: ActorHandoff,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    persistent: Option<HotPersistentState>,
     live: TurnLiveState,
     user: turns::HotUserEpilogue,
 }
@@ -82,7 +85,8 @@ fn decode(bytes: &[u8]) -> Hot<Manifest> {
         }
     }
     if m.native_turns.iter().any(|t| !t.actor.is_native_boundary()
-        || t.live.session_id != t.actor.session_id.as_str() || t.live.hot_persist_failed) {
+        || t.live.session_id != t.actor.session_id.as_str() || t.live.hot_persist_failed
+        || t.actor.is_hot_persistent() != t.persistent.is_some()) {
         return Err("invalid native turn continuation".into());
     }
     validate_child_waits(&m.turns)?;
@@ -340,19 +344,23 @@ impl RuntimeService {
                     };
                     turns.push(Parked { actor, mcp: saved, supervisor });
                 } else if native.iter().any(|(s, _)| s == &sid) {
-                    let actor = handle.hot_snapshot(id).await.map_err(serr)?
+                    let mut actor = handle.hot_snapshot(id).await.map_err(serr)?
                         .filter(ActorHandoff::is_native_boundary)
                         .ok_or("native actor left its registered boundary")?;
-                    if self.registry.chatgpt.is_persistent_run(actor.run_id().as_str()) {
-                        return Err("native ChatGPT Persistent turn has not settled".into());
-                    }
+                    let run = actor.run_id().as_str();
+                    let persistent = if self.registry.chatgpt.is_persistent_run(run) {
+                        let state = self.registry.chatgpt.export_hot_persistent(run)
+                            .ok_or("native Persistent account or budget changed before the fence")?;
+                        actor.mark_hot_persistent();
+                        Some(state)
+                    } else { None };
                     let user = self.hot_user_epilogue(&sid, actor.input_id())?;
                     let live = self.registry.run_live_states.lock().unwrap()
                         .get(actor.run_id().as_str())
                         .map(|state| state.lock().unwrap().clone())
                         .filter(|state| !state.hot_persist_failed)
                         .ok_or("native run persistence did not settle")?;
-                    native_turns.push(NativeParked { actor, live, user });
+                    native_turns.push(NativeParked { actor, persistent, live, user });
                 } else if handle.hot_snapshot(id).await.map_err(serr)?.is_some() {
                     return Err("unregistered running actor".into());
                 }
@@ -420,7 +428,30 @@ impl RuntimeService {
     }
 
     pub async fn hot_resume_native(&self, id: u64, deployer: Option<&str>, line: Option<&str>) -> Hot<()> {
-        for (sid, handle, _) in self.hot_sessions() {
+        // The installed keeper already distinguishes success from recovery
+        // in its verdict. Keep compatibility with that keeper's wire.
+        let switched = line.is_some_and(|l| l.starts_with(&format!("[部署 {id}] 已切换到 ")));
+        for (sid, handle, runner) in self.hot_sessions() {
+            if switched {
+                let parked = handle.hot_native_parked_run(id).await.map_err(serr)?;
+                if let Some(run) = parked.filter(|r| self.registry.chatgpt.is_persistent_run(r.as_str())) {
+                    let run = run.as_str();
+                    let account = self.registry.chatgpt.persistent_account_key(run).ok_or("missing Persistent account")?;
+                    let notification = format!("deploy.continue:{run}");
+                    let cue = format!("[部署 {id}] 已切换。继续刚才未完成的任务，从上一步已提交的结果接着做；不要重跑已执行的工具。");
+                    let payload = json!({"job_id":notification,"job_kind":"deploy.continue","status":"ready",
+                        "summary":cue,"source_run":run,"account":account});
+                    self.store.enqueue_job_notification(&notification, &sid, "deploy.continue",
+                        &payload.to_string(), auth::now_ms()).map_err(serr)?;
+                    if let Err(error) = handle.hot_finish_for_continue(id).await {
+                        // No committed finish means the queued cue is ineligible.
+                        handle.hot_release_with_verdict(id, line.map(str::to_owned)).await.map_err(serr)?;
+                        return Err(serr(error));
+                    }
+                    runner.jobs.wake_notifications();
+                    continue;
+                }
+            }
             let verdict = line.filter(|_| deployer == Some(sid.as_str())).map(str::to_owned);
             handle.hot_release_with_verdict(id, verdict).await.map_err(serr)?;
         }
@@ -529,6 +560,11 @@ impl RuntimeService {
         let mut native = Vec::with_capacity(manifest.native_turns.len());
         for turn in manifest.native_turns {
             let actor = turn.actor;
+            if let Some(state) = turn.persistent {
+                if !self.registry.chatgpt.restore_hot_persistent(actor.run_id().as_str(), state).await {
+                    return Err("cannot restore Persistent account before GO".into());
+                }
+            }
             let sid = actor.session_id.as_str();
             let handle = self.ensure_session(sid).map_err(serr)?;
             if handle.snapshot().await.map_err(serr)?.state != harness_runtime::actor::SessionActorState::Idle {

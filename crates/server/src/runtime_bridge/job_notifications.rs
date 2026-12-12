@@ -3,6 +3,7 @@
 use super::*;
 use crate::agy_mcp::window::{AutoHandoff, AUTO_WAKE_KIND, AUTO_WAKE_PROMPT, AUTO_WAKE_VALID};
 use harness_store::JobNotificationRecord;
+use rusqlite::OptionalExtension;
 use harness_types::{tiers::{ModelSelector, OverrideDuration}, JobNotificationPayload, MessageId};
 use std::collections::BTreeSet;
 use tokio::sync::mpsc;
@@ -135,7 +136,7 @@ impl Drain {
                 // subagent results when that batch is ready to be admitted.
                 "job.subagent" if saw_subagent => {},
                 "job.subagent" => { saw_subagent = true; groups.push(vec![row]); }
-                "quota.resume" => groups.insert(0, vec![row]),
+                "quota.resume" | "deploy.continue" => groups.insert(0, vec![row]),
                 _ => groups.push(vec![row]),
             }
         }
@@ -153,6 +154,16 @@ impl Drain {
                     else { continue; };
                 std::iter::once(resume).chain(pending.into_iter().filter(|row| !inflight.contains(&row.id)
                     && (delivers_at_tool_boundary(&row.kind) || children.contains(&row.id)))).collect()
+            } else if rows[0].kind == "deploy.continue" {
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
+                let payload: Value = serde_json::from_str(&rows[0].payload)?;
+                if self.registry.chatgpt.current_account_key().as_deref() != payload["account"].as_str() {
+                    let id = rows[0].id.clone();
+                    store.write_with(move |tx, _| harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms()).map(|_| ()))?;
+                    continue;
+                }
+                if self.inflight.lock().unwrap().contains(&rows[0].id) { continue; }
+                rows
             } else if rows[0].kind == "job.subagent" {
                 // A user turn may have won admission since the idle wake. Do not
                 // freeze a batch behind it: results may arrive or become stale.
@@ -494,10 +505,30 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     let expires = (quota && !is_resume).then(|| notification["reset_at_ms"].as_i64()).flatten();
     let admission_route = route.clone();
     let auto_check = auto_handoff.clone();
+    let deploy_resume = (row.kind == "deploy.continue").then(|| notification["source_run"].as_str().unwrap_or_default().to_owned());
+    let deploy_resume_check = deploy_resume.clone();
     let handoff = (is_resume && notification["persistent_handoff"].is_object()).then(|| notification.clone());
     let accepted = dispatcher.commit(move |s| s.write_with(move |tx, _| {
         if !harness_store::job_notifications::job_wake_allowed(tx, &sid, &ids, borrow_route(&admission_route), is_resume, now)? {
             return Ok(false);
+        }
+        if let Some(source) = &deploy_resume_check {
+            let terminal: Option<(i64, String)> = tx.query_row(
+                "SELECT seq,COALESCE(json_extract(payload_json,'$.reason'),'') FROM event
+                 WHERE stream_id=?1 AND run_id=?2 AND type='run.finished' ORDER BY seq DESC LIMIT 1",
+                (&sid, source), |r| Ok((r.get(0)?,r.get(1)?)),
+            ).optional()?;
+            let Some((seq, reason)) = terminal else { return Ok(false); };
+            let fresh: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1
+                AND state='idle' AND parent_session_id IS NULL AND backend_id='chatgpt' AND model_id=?3
+                AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND
+                    (type IN ('run.started','input.uncertain') OR (type='input.enqueued' AND
+                    COALESCE(json_extract(payload_json,'$.role'),'user')<>'system_notification'))))
+                ", (&sid,seq,harness_providers::chatgpt::persistent::MODEL), |r| r.get(0))?;
+            if reason != "hot_deploy_continued" || !fresh {
+                for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; }
+                return Ok(false);
+            }
         }
         if let Some(wake) = &auto_check {
             if !tx.query_row(AUTO_WAKE_VALID, wake.guard_params(&sid, None), |row| row.get::<_,bool>(0))? {
@@ -536,7 +567,7 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     }).map_err(Error::from))?;
     if !accepted { return Ok(None); }
     let mut request = TurnRequest::new(prompt).with_input_id(input_id).with_content(blocks);
-    if is_resume && notification["persistent_handoff"].is_object() {
+    if deploy_resume.is_some() || (is_resume && notification["persistent_handoff"].is_object()) {
         request.override_selector = Some(ModelSelector {
             tier: None,
             explicit_model: Some(format!("chatgpt/{}", harness_providers::chatgpt::persistent::MODEL)),
