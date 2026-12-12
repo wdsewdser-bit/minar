@@ -47,6 +47,15 @@ limited to one per known window. No project-level strategy is persisted.
   {pipefail:true})`, check the returned status, not text in the log. Leave
   pipefail off for intentional early consumer exits (such as `head`); do not
   request it with Windows shells. Unix daemon lifetime is session-only.
+- In `run_code`, `ok` and the event state describe the JavaScript program, not
+  its commands. The optional `receipt` (also in `tool.state.h_summary.receipt`)
+  records up to eight `bash` / `verify_targets` steps in host call order, including
+  failed attempts and later retries. `h_call` is the one-based host observation
+  index; `omitted_steps` counts dropped entries. `output_saved` only marks a
+  captured output reference, not a deliverable or a test verdict. Missing
+  output or an unknown status is not a failure. `applied_writes` counts tracked
+  edits/writes that changed bytes, not distinct files or shell effects.
+  `unchanged_writes` counts no-ops. Check `applied_changes` before retrying.
 - Targeted pytest uses the host executable. The gateway releases its mutex
   while the child runs but retains workspace write ownership through receipt
   publication. Exact proofs bind test paths, requested source paths and local

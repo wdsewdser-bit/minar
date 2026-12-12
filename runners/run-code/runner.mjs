@@ -2495,7 +2495,13 @@ function handleRpcResult(msg) {
   } else {
     const errObj = msg.error || {};
     const code = typeof errObj.code === "string" ? errObj.code : "TOOL_ERROR";
-    const message = typeof errObj.message === "string" ? errObj.message : "tool call failed";
+    let message = typeof errObj.message === "string" ? errObj.message : "tool call failed";
+    // Only the gateway's regex parser can trigger this hint. Never retry the search
+    // as a literal: that could turn a rejected pattern into a false zero-hit result.
+    if (pending.tool === "h.grep" && code === "INVALID_ARGUMENT" &&
+        message.startsWith("invalid regex pattern '") && message.includes("': regex parse error:")) {
+      message += "\nIf JS consumed a backslash, preserve it with String.raw, e.g. await h.grep(String.raw`foo\\(`).";
+    }
     const hasDetail = errObj.detail !== undefined && errObj.detail !== null;
     const detailJson = hasDetail ? JSON.stringify(errObj.detail) : undefined;
     const errSummary = {

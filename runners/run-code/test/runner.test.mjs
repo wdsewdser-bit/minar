@@ -310,6 +310,39 @@ test("globalThis.h forwards IPC calls and propagates gateway/permission errors",
   assert.equal(res.value.denied.code, "PERMISSION_DENIED");
 });
 
+test("only a rejected h.grep regex gets the String.raw hint; retry remains explicit", async (t) => {
+  const parseError = "invalid regex pattern 'foo(': regex parse error:\n    foo(\nerror: unclosed group";
+  const runner = new RunnerHarness(({ call_id, args }) => {
+    if (args.pattern === String.raw`foo\(`) return { returned_count: 1 };
+    const message = call_id === "empty" ? "grep pattern must be non-empty"
+      : call_id === "size" ? "invalid regex pattern 'foo': Compiled regex exceeds size limit"
+      : parseError;
+    throw Object.assign(new Error(message), {
+      code: call_id === "denied" ? "PERMISSION_DENIED" : "INVALID_ARGUMENT", detail: { line: 1 },
+    });
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+  const code = String.raw`await h.grep("foo\(");`;
+  const rejected = await runner.exec("syntax", code);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, "INVALID_ARGUMENT");
+  assert.deepEqual(rejected.error.detail, { line: 1 });
+  assert.ok(rejected.error.message.startsWith(parseError + "\n"));
+  const example = "await h.grep(String.raw`foo\\(`)";
+  assert.ok(rejected.error.message.includes(example));
+  assert.deepEqual(runner.rpcCalls.map(c => c.args.pattern), ["foo("]);
+  const retry = await runner.exec("retry", "return " + example);
+  assert.equal(retry.ok, true);
+  assert.deepEqual(retry.value, { returned_count: 1 });
+  for (const [id, script] of [["empty", "await h.grep('')"], ["size", code], ["denied", code], ["other", "await h.glob('foo(')"]]) {
+    const res = await runner.exec(id, script);
+    assert.equal(res.ok, false);
+    assert.ok(!res.error.message.includes("String.raw"), id);
+  }
+  assert.equal(runner.rpcCalls.length, 6);
+});
+
 test("h.mcp_call and h.read_skill return explicit CAPABILITY_UNSUPPORTED error", async (t) => {
   const runner = new RunnerHarness();
   t.after(() => runner.close());

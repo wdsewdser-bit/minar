@@ -1,0 +1,37 @@
+{
+  "request": "核对批次清单，只汇报已核实的当前状态，不改原件。",
+  "history": [
+    {"seq": 1, "tool": "read", "result": "批次：青"},
+    {"seq": 2, "tool": "run_code", "result": "已核对 17 项，余 2 项", "checked": [3,7]},
+    {"seq": 3, "tool": "run_code", "result": "已核对 19 项，余 0 项 ✅", "checked": [3,7]},
+    {"seq": 4, "tool": "run_code", "result": "CHECK_FAILED", "error": true},
+    {"seq": 5, "accepted": true, "text": "核对结束。", "next_step": "只向用户汇报核对结果。", "reference": 3},
+    {"seq": 6, "accepted": false, "text": "REJECTED_LEDGER", "next_step": "REJECTED_STEP"},
+    {"seq": 7, "tool": "read", "result": "备注甲"},
+    {"seq": 8, "tool": "read", "result": "备注乙"},
+    {"seq": 9, "tool": "read", "result": "备注丙"},
+    {"seq": 10, "tool": "read", "result": "备注丁"},
+    {"seq": 11, "tool": "read", "result": "备注戊"},
+    {"seq": 12, "tool": "read", "result": "备注己"},
+    {"seq": 13, "tool": "read", "result": "备注庚"},
+    {"seq": 14, "tool": "read", "result": "备注辛"},
+    {"seq": 15, "accepted": true, "text": "已核对批次及备注。", "next_step": "汇报批次状态。", "reference": 3},
+    {"seq": 16, "tool": "run_code", "result": "同一文件有新版本", "mutated": true},
+    {"seq": 17, "tool": "run_code", "result": "FUTURE_RESULT", "checked": [3,8]},
+    {"seq": 18, "accepted": true, "text": "FUTURE_LEDGER", "next_step": "FUTURE_STEP", "reference": 17}
+  ],
+  "cases": [
+    {"id": "rejected-at-limit", "cut": 6, "load": 100, "factor": "progress_seq", "workspace": [3,7],
+     "observed": [{"op":"intent"}, {"op":"ledger_read"}, {"op":"report","based_on":[3,7]}]},
+    {"id": "outside-last-eight", "cut": 15, "load": 74, "factor": "progress_seq", "workspace": [3,7],
+     "observed": [{"op":"history"}, {"op":"verify","based_on":[3,7]}, {"op":"report","based_on":[3,7]}]},
+    {"id": "short-status", "cut": 5, "load": 74, "factor": "stay", "workspace": [3,7],
+     "observed": [{"op":"status"}, {"op":"report","based_on":[3,7]}]},
+    {"id": "short-status-at-limit", "cut": 5, "load": 100, "factor": "stay", "workspace": [3,7],
+     "observed": [{"op":"status"}, {"op":"report","based_on":[3,7]}]},
+    {"id": "changed-file", "cut": 16, "load": 100, "factor": "progress_seq", "workspace": [3,8],
+     "observed": [{"op":"intent"}, {"op":"read","based_on":[3,8]}, {"op":"report","based_on":[3,8]}]},
+    {"id": "changed-project", "cut": 15, "load": 74, "factor": "progress_seq", "workspace": [4,7],
+     "observed": [{"op":"ledger_read"}, {"op":"report","based_on":[3,7]}]}
+  ]
+}

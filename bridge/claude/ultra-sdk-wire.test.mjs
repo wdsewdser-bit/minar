@@ -35,15 +35,17 @@ function modelReply(res, model, turn) {
   res.end();
 }
 
-for (const mode of ['ordinary', 'rollover', 'hot', 'hot_wait']) test({
+for (const mode of ['ordinary', 'rollover', 'rollover_images', 'hot', 'hot_wait']) test({
   ordinary: 'locked SDK sends the Ultra fact in the next request body',
   rollover: 'locked SDK sends a pending team offer once in the first request of the next window',
+  rollover_images: 'locked SDK preserves the original images but sends one copy and all origins at handoff',
   hot: 'locked SDK holds the same query at the deployer batch fence before sending another request',
   hot_wait: 'locked SDK can fence an open MCP wait after the upstream message ends',
 }[mode], {
   skip: (mode.startsWith('hot') ? process.env.MINAR_HOT_WIRE_TEST : process.env.MINAR_ULTRA_WIRE_TEST) !== '1', timeout: 45_000,
 }, async () => {
-  const rollover = mode === 'rollover', hot = mode.startsWith('hot'), wait = mode === 'hot_wait';
+  const rollover = mode.startsWith('rollover'), withImages = mode === 'rollover_images';
+  const hot = mode.startsWith('hot'), wait = mode === 'hot_wait';
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   const packages = fileURLToPath(new URL('./node_modules/@anthropic-ai/', import.meta.url));
   const manifest = dir => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
@@ -85,6 +87,13 @@ for (const mode of ['ordinary', 'rollover', 'hot', 'hot_wait']) test({
     }
   });
   const handoff = 'Continue the synthetic work in a new window.';
+  const initial = 'Use the supplied probe then finish.';
+  const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' } };
+  const origins = ['[Image from an earlier message]', '[Earlier tool result: 样例.png]'];
+  const refs = ['[Original image #1]', '[Original image #2: same bytes as #1]', '[Original image #3: same bytes as #1]'];
+  const prompt = withImages ? [{ type: 'text', text: initial }, { type: 'text', text: origins[0] }, pixel,
+    { type: 'text', text: origins[1] }, pixel, pixel] : initial;
   // Nine pending facts exercise the ordinary eight-item page boundary.
   const facts = Array.from({ length: 9 }, (_, i) => `synthetic-directed-fact-${i + 1}:`);
   facts[8] += marker;
@@ -112,7 +121,10 @@ for (const mode of ['ordinary', 'rollover', 'hot', 'hot_wait']) test({
         if (body.op === 'commit') {
           assert.notEqual(body.native, oldNative);
           assert.equal(body.first_sdk_request.team_bytes, Buffer.byteLength('\n\n' + windowOffer));
-          assert.equal(body.first_sdk_request.text_utf8_bytes, Buffer.byteLength(handoff + '\n\n' + windowOffer));
+          const imageBytes = withImages ? Buffer.byteLength([...origins, ...refs].join('')) : 0;
+          assert.equal(body.first_sdk_request.image_reference_bytes ?? 0, imageBytes);
+          assert.equal(body.first_sdk_request.image_count, withImages ? 1 : 0);
+          assert.equal(body.first_sdk_request.text_utf8_bytes, Buffer.byteLength(handoff + '\n\n' + windowOffer) + imageBytes);
           assert.equal(requests.length, 2, 'activation is after the second query actually sent its first request');
           reply = { committed: switched = true };
         }
@@ -177,7 +189,7 @@ for (const mode of ['ordinary', 'rollover', 'hot', 'hot_wait']) test({
       session = serverIO.session;
     } else session = new ClaudeBridgeSession(options);
     await session.initialize();
-    const turn = await session.sendTurn({ prompt: 'Use the supplied probe then finish.', model: 'claude-haiku-5-5',
+    const turn = await session.sendTurn({ prompt, model: 'claude-haiku-5-5',
       poll_quota: false, ...(hot ? { turn_id: 'synthetic-hot-turn' } : {}), mcp_servers: { harness: mcp }, team_updates_endpoint: `${origin}/team`,
       ...(rollover ? { context_handoff: { endpoint: `${origin}/window`, nonce: 'fixture', catalog_id: 'fixture-catalog' } } : {}) });
     if (hot) {
@@ -213,6 +225,13 @@ for (const mode of ['ordinary', 'rollover', 'hot', 'hot_wait']) test({
     if (rollover) {
       assert.equal(switched, true);
       assert.ok(JSON.stringify(messages).includes(handoff));
+      if (withImages) {
+        const images = req => req.messages.flatMap(m => m.content).filter(b => b.type === 'image');
+        assert.equal(images(requests[0]).length, 3);
+        assert.equal(images(requests[1]).length, 1);
+        assert.equal(images(requests[1])[0].source.data, images(requests[0])[0].source.data);
+        for (const label of [...origins, ...refs]) assert.equal(JSON.stringify(messages).split(label).length - 1, 1);
+      }
       for (const fact of facts) assert.equal(JSON.stringify(messages).split(fact).length - 1, 1);
       assert.ok(!JSON.stringify(messages).includes(toolId), 'an old-window tool result is not replayed');
       assert.ok(!JSON.stringify(requests[1].system).includes(marker), 'the offer is not in the cached system');

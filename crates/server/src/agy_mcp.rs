@@ -1019,6 +1019,7 @@ mod tests {
                 Box::pin(async move {
                     let attempt = launches.fetch_add(1, Ordering::SeqCst) + 1;
                     assert!(args["timeout_ms"].as_u64().unwrap() > 600_000);
+                    assert!(args.get("foreground_wait_ms").is_none() && args.get("background").is_none());
                     jobs::RUNNING_JOB.with(|job| job.progress.push(b"build started"));
                     tokio::select! {
                         _ = cancel.cancelled() => jobs::failure("worker cancelled"),
@@ -1052,22 +1053,34 @@ mod tests {
         assert!(catalog.tools.iter().any(|tool| tool["name"] == "job" && tool["inputSchema"]["properties"]["wait_ms"]["type"] == "integer"));
         let (url, _, _) = srv.session_env("jobs").unwrap();
         let addr = url.trim_start_matches("http://").trim_end_matches("/mcp/tool");
-        let invoke = |request: Value| {
+        let post = |request: Value| {
             let token = &token;
             async move {
                 let (http, body) = tokio::time::timeout(std::time::Duration::from_secs(10), raw_post(addr, token, &request.to_string())).await.unwrap();
                 assert_eq!(http, 200, "{body}");
-                let response: Value = serde_json::from_str(&body).unwrap();
+                serde_json::from_str::<Value>(&body).unwrap()
+            }
+        };
+        let invoke = |request: Value| {
+            let response = post(request);
+            async move {
+                let response = response.await;
                 assert_eq!(response["ok"], true, "{response}");
                 serde_json::from_str::<Value>(response["output"].as_str().unwrap()).unwrap()
             }
         };
-        for (name, should_cancel) in [("bash", false), ("run_code", true)] {
+        // Keep the omitted-field cases. A strict-schema caller also sends false alongside
+        // a soft wait: that must use the supplied wait, not strict foreground or the default.
+        for (name, wait, strict_schema) in [
+            ("bash", None, false), ("run_code", Some(60), false), ("run_code", Some(180), true),
+        ] {
             let parent = CancellationToken::new();
             let native = CancellationToken::new();
             srv.set_bridge_turn("jobs", format!("origin-{name}"), &parent, native.clone());
             let mut args = json!({"cmd":"build","code":"console.log('build')"});
-            if should_cancel { args["foreground_wait_ms"] = json!(60); }
+            let should_cancel = name == "run_code";
+            if let Some(ms) = wait { args["foreground_wait_ms"] = json!(ms); }
+            if strict_schema { args["background"] = json!(false); }
             let result = invoke(json!({"tool":name,"arguments":args})).await;
             assert_eq!(result["background"], true);
             assert_eq!(result["foreground_timed_out"], true);
@@ -1077,7 +1090,7 @@ mod tests {
             assert_eq!(result["origin_run_id"], format!("origin-{name}"));
             assert_eq!(result["output_summary"], "build started");
             assert!(!srv.tool_activity("jobs").is_active(), "detached job must not pause another turn");
-            assert!(result["elapsed_ms"].as_u64().unwrap() >= if should_cancel { 60 } else { 120 });
+            assert!(result["elapsed_ms"].as_u64().unwrap() >= wait.unwrap_or(120));
             let id = result["job_id"].as_str().unwrap().to_owned();
             parent.cancel();
             native.cancel();
@@ -1108,9 +1121,15 @@ mod tests {
             assert_eq!(result["output"], if should_cancel { "worker cancelled" } else { "bash result from launch 1" });
             assert!(store.get_job_notification(&format!("notif-job-{id}")).unwrap().is_some());
         }
-        assert_eq!(runner.launches.load(Ordering::SeqCst), 2);
+        assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let parent = CancellationToken::new();
         srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new());
+        // A durable owner is present: reject the conflicting options before starting a job.
+        let conflict = post(json!({"tool":"run_code",
+            "arguments":{"code":"return 'held'","background":true,"foreground_wait_ms":180}})).await;
+        assert_eq!(conflict["is_error"], true);
+        assert_eq!(conflict["output"], "foreground_wait_ms cannot be combined with background");
+        assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let explicit = tokio::time::timeout(std::time::Duration::from_secs(5), invoke(json!({"tool":"run_code",
             "arguments":{"code":"return 'held'","background":true}}))).await.unwrap();
         assert_eq!(explicit["detach_reason"], "explicit");
@@ -1127,7 +1146,7 @@ mod tests {
         assert_eq!(invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"status"}})).await["job"]["state"], "running");
         assert_eq!(invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"cancel"}})).await["cancellation_requested"], true);
         assert_eq!(invoke(json!({"tool":"job","arguments":query})).await["job"]["state"], "cancelled");
-        assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
+        assert_eq!(runner.launches.load(Ordering::SeqCst), 4);
 
         let unavailable = Arc::new(LongTool { jobs: Default::default(), launches: Default::default(), finish: Default::default() });
         let turn = jobs::TurnJobs::new("origin-run_code".into(), &parent);

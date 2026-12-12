@@ -113,9 +113,9 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 
 
 const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, inputPrompt, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
   const calls = [], ops = [], events = [];
-  const teamOps = [], candidatePrompts = [];
+  const teamOps = [], candidatePrompts = [], ordinaryPrompts = [];
   let sentThrough = 0, executionCount = 0;
   let committed = false;
   const endpoint = http.createServer(async (req, res) => {
@@ -167,6 +167,8 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
         {type:'text',text:automatic ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed'}, pixel,
       ]);
       if (teamText !== undefined) assert.equal(sentThrough, 0, 'queueing the SDK prompt does not acknowledge delivery');
+    } else if (inputPrompt) {
+      ordinaryPrompts.push((await prompt[Symbol.asyncIterator]().next()).value.message.content);
     }
     if (failCandidate && (automatic || idx === (resumed ? 1 : 2))) throw Error('candidate startup failed');
     yield { type: 'system', subtype: 'init', session_id: id };
@@ -213,7 +215,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
   }
   try {
     await bridge.initialize({ model: 'claude-haiku-5-5', cwd: config, ...(automatic || resumed ? { session_id: 'old-native' } : {}) });
-    const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: withImage ? [{ type:'text', text:'Initial request' }, pixel] : 'Initial request', system_prompt: systemPrompt, poll_quota: false,
+    const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: inputPrompt ?? (withImage ? [{ type:'text', text:'Initial request' }, pixel] : 'Initial request'), system_prompt: systemPrompt, poll_quota: false,
       mcp_servers: server('base'),
       ...(teamText === undefined ? {} : {team_updates_endpoint: 'http://127.0.0.1:' + endpoint.address().port + '/team'}),
       ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
@@ -237,7 +239,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
     assert.equal(events.filter(e => e.event === 'turn_completed').length, 1);
     assert.equal(events.filter(e => e.event === 'stream_message' && e.data.type === 'result').length, 1);
     assert.equal(executionCount, automatic || resumed ? 0 : retryHard ? 2 : 1);
-    return { calls, ops, events, summary, teamOps, candidatePrompts };
+    return { calls, ops, events, summary, teamOps, candidatePrompts, ordinaryPrompts };
   } finally {
     await bridge.stop();
     rmSync(config, { recursive: true, force: true });
@@ -412,13 +414,73 @@ test('CLI fallback records degradation without switching or updating the CLI cat
 });
 
 
-test('candidate commit carries only UTF-8 text size and number of original images', async () => {
+test('candidate commit carries only UTF-8 text size and number of submitted images', async () => {
   const { ops } = await exercise({ automatic: true, withImage: true });
   const metric = ops.find(op => op.op === 'commit').first_sdk_request;
   assert.deepEqual(metric, {
     text_utf8_bytes: Buffer.byteLength('已换窗。只做账本中的 next_step，不要重做已完成的工作。'),
     image_count: 1,
   });
+});
+
+const textBlock = text => ({ type: 'text', text });
+const request = textBlock('Original request, replaced by the prepared handoff');
+const continuation = textBlock('Continue, earlier action already completed');
+const previous = textBlock('[Image from an earlier message, not part of this one]');
+const toolShot = path => textBlock(`[Image produced by the assistant's tools earlier, not sent by the user: ${path}]`);
+
+test('rollover keeps every image origin and original position, not duplicate pixel blocks', async () => {
+  // The provider combines a request with optional origin labels and image blocks.
+  const second = { ...pixel, source: { ...pixel.source, data: 'c2Vjb25k' } };
+  const inputPrompt = [request, previous, pixel, toolShot('甲.png'), structuredClone(pixel),
+    toolShot('乙.png'), second, toolShot('丙.png'), structuredClone(second)];
+  const before = structuredClone(inputPrompt);
+  const teamText = '[Team updates]\n已有结论 🧪';
+  const run = await exercise({ inputPrompt, teamText });
+  assert.deepEqual(run.ordinaryPrompts, [before]);
+  assert.deepEqual(inputPrompt, before);
+  const references = [previous, textBlock('[Original image #1]'), pixel,
+    toolShot('甲.png'), textBlock('[Original image #2: same bytes as #1]'),
+    toolShot('乙.png'), textBlock('[Original image #3]'), second,
+    toolShot('丙.png'), textBlock('[Original image #4: same bytes as #3]')];
+  assert.deepEqual(run.candidatePrompts, [[continuation, ...references, textBlock('\n\n' + teamText)]]);
+  const referenceBytes = references.reduce((n, block) => n + Buffer.byteLength(block.text ?? ''), 0);
+  const teamBytes = Buffer.byteLength('\n\n' + teamText);
+  assert.deepEqual(run.ops.find(op => op.op === 'commit').first_sdk_request, {
+    text_utf8_bytes: Buffer.byteLength(continuation.text) + referenceBytes + teamBytes,
+    image_count: 2, image_reference_bytes: referenceBytes, team_bytes: teamBytes,
+  });
+});
+
+test('resumed child keeps history, tool and current image slots; failed resume sends the original turn', async () => {
+  const inputPrompt = [request, previous, pixel, toolShot('duplicate.png'), pixel, pixel];
+  const options = { inputPrompt, resumed: true, resumeInputTokens: 1000 };
+  const run = await exercise(options);
+  assert.deepEqual(run.candidatePrompts, [[continuation, previous, textBlock('[Original image #1]'), pixel,
+    toolShot('duplicate.png'), textBlock('[Original image #2: same bytes as #1]'),
+    textBlock('[Original image #3: same bytes as #1]')]]);
+  assert.equal(run.ops.find(op => op.op === 'commit').first_sdk_request.image_count, 1);
+  const failed = await exercise({ ...options, failCandidate: true });
+  assert.deepEqual(failed.ordinaryPrompts, [inputPrompt]);
+  assert.deepEqual(failed.candidatePrompts, run.candidatePrompts);
+});
+
+test('handoff retains unique origins, mismatched MIME and unknown image metadata verbatim', async () => {
+  const attachments = [previous, pixel, { ...pixel, source: { ...pixel.source, media_type: 'image/jpeg' } },
+    { ...pixel, caption: 'specific meaning' }, { ...pixel, source: { ...pixel.source, extra: 'must remain' } }];
+  const run = await exercise({ inputPrompt: [request, ...attachments], automatic: true });
+  assert.deepEqual(run.candidatePrompts[0].slice(1), attachments);
+  const metrics = run.ops.find(op => op.op === 'commit').first_sdk_request;
+  assert.equal(metrics.image_count, 4);
+  assert.equal(metrics.image_reference_bytes, Buffer.byteLength(previous.text));
+});
+
+test('image-only input keeps the first image and recreates references exactly once per candidate', async () => {
+  const run = await exercise({ inputPrompt: [pixel, pixel], failCandidate: true, retryHard: true });
+  const expected = [continuation, textBlock('[Original image #1]'), pixel,
+    textBlock('[Original image #2: same bytes as #1]')];
+  assert.deepEqual(run.candidatePrompts, [expected, expected]);
+  assert.deepEqual(run.ordinaryPrompts[0], [pixel, pixel]);
 });
 
 test('commit keeps optional metrics at 2 MiB and drops only metrics one byte over', async () => {

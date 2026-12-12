@@ -80,6 +80,36 @@ export function toolActivity(events:DurableEvent[]) {
 const STATE_LABELS:Record<string,string>={running:"进行中",completed:"完成",failed:"失败",skipped:"已跳过",cancelled:"已取消",pending:"等待中",interrupted:"已中断"};
 const stateLabel=(state:unknown)=>STATE_LABELS[String(state??"running")]??String(state??"running");
 
+// Only the host receipt is authoritative. Scripts may return arbitrary look-alike JSON.
+function runCodeHint(tool:Rec):string {
+  if (tool.name!=="run_code" || (tool.state!=="completed" && tool.state!=="failed")) return "";
+  const receipt=(tool.h_summary as Rec|undefined)?.receipt as Rec|undefined;
+  if (!receipt) return "";
+  const parts:string[]=[];
+  for (const step of Array.isArray(receipt.steps)?receipt.steps:[]) {
+    const name=step?.tool==="bash"?"命令":step?.tool==="verify_targets"?"定向验证":"";
+    if (!name) continue;
+    switch (step.status) {
+      case "failed": parts.push(name+"曾失败"+(Number.isInteger(step.exit_code)?`（退出码 ${step.exit_code}）`:"")); break;
+      case "timed_out": parts.push(name+"曾超时"); break;
+      case "cancelled": parts.push(name+"曾取消"); break;
+      case "host_error": parts.push(name+"调用出错"); break;
+      case "no_match": parts.push(name+"未命中"); break;
+      case "incomplete": parts.push(name+"不完整"); break;
+      default: continue;
+    }
+    break;
+  }
+  if (receipt.preflight==="failed") parts.push("预检失败");
+  const writes=receipt.applied_writes;
+  if ((tool.state==="failed" || parts.length>0) && typeof writes==="number" && Number.isSafeInteger(writes) && writes>0) {
+    parts.push(`已写入 ${writes} 次`);
+  }
+  if (receipt.preflight==="skipped") parts.push("预检已跳过");
+  if (receipt.preflight==="not_run") parts.push("预检未运行");
+  return parts.join(" · ");
+}
+
 function subagentSummary(tool:Record<string,unknown>):string {
   const parts:string[]=[];
   if(typeof tool.tier==="string")parts.push(tool.tier);
@@ -275,8 +305,9 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
     if(isPrefetch()) return {state:"", label:"", rest:prefetchSummary(tool())};
     const state=String(tool().state??"running");
     if(isSubagent()) return {state, label:stateLabel(state), rest:subagentSummary(tool())};
-    return {state, label:tool().background===true&&isRunning()?"后台运行中":stateLabel(state),
-      rest:[isRunning()?firstLine(tool().command_summary):null,cleanRationale(tool().rationale)].filter(Boolean).join(" · ")||label()};
+    const hint=runCodeHint(tool());
+    return {state, label:tool().background===true&&isRunning()?"后台运行中":(hint?"脚本":"")+stateLabel(state),
+      rest:[hint,isRunning()?firstLine(tool().command_summary):null,cleanRationale(tool().rationale)].filter(Boolean).join(" · ")||label()};
   };
   const summaryDetail=createMemo(detail);
   const stateChip=()=><Show when={summaryDetail().state}><span class={"st st-"+summaryDetail().state} classList={{"has-rest":!!summaryDetail().rest}}>{summaryDetail().label}</span></Show>;
