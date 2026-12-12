@@ -81,7 +81,7 @@ pub(super) fn call_sync(
     host.tokio_handle.block_on(approve(
         &host.browser,
         &host.permissions,
-        &host.session_id,
+        &host.permission_session,
         &host.call_id,
         &policy,
         &args,
@@ -110,7 +110,7 @@ pub(super) async fn execute(
     if let Err(e) = approve(
         &runner.browser,
         &runner.permissions,
-        &runner.session_id,
+        runner.api_parent_id.as_deref().unwrap_or(&runner.session_id),
         call.as_str(),
         &policy,
         &args,
@@ -301,6 +301,7 @@ mod tests {
             readonly_tool_access: None,
             managed_timeout_ms: None,
             images: Vec::new(),
+            permission_session: sid.clone(),
             session_id: sid,
             call_id: "browser-host".into(),
             policy: runner.policy_id.clone(),
