@@ -263,6 +263,7 @@ struct LiveStdioConnection {
     pid: u32,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
+    torn_down: AtomicBool,
     disconnect_reason: Arc<Mutex<Option<String>>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpRpcError>>>>>,
     stdin_tx: Mutex<Option<mpsc::SyncSender<String>>>,
@@ -388,6 +389,13 @@ impl LiveStdioConnection {
     }
 
     fn teardown(&self) {
+        // 显式 teardown 之后 Drop 还会再调一次；第二次必须是空操作，否则会按已回收的 PID 杀进程树。
+        // Drop runs teardown again after an explicit call; the repeat must be a no-op.
+        if self.torn_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(test)]
+        tests::TEARDOWN_RUNS.with(|c| c.set(c.get() + 1));
         self.alive.store(false, Ordering::Release);
         {
             let mut guard = self.stdin_tx.lock().expect("stdin_tx");
@@ -404,15 +412,20 @@ impl LiveStdioConnection {
             }
         }
         let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
-        if let Some(job) = self.job.lock().expect("job").take() {
+        let job = self.job.lock().expect("job").take();
+        let had_job = job.is_some();
+        if let Some(job) = job {
             let _ = job.terminate(1);
             let _ = job.wait_until_empty_deadline(deadline);
         }
         if let Some(mut child) = self.child.lock().expect("child").take() {
+            if !had_job {
+                // 降级模式（无 Job）：趁仍持有子进程句柄、PID 不可能被复用时按 ToolHelp 清理整棵树。
+                // Degraded mode: walk the tree while the child handle still pins its PID.
+                let _ = terminate_process_tree_toolhelp(self.pid, 1, deadline);
+            }
             let _ = child.kill();
             let _ = bounded_wait(&mut child, deadline);
-        } else if self.pid != 0 {
-            let _ = terminate_process_tree_toolhelp(self.pid, 1, deadline);
         }
         let threads = std::mem::take(&mut *self.threads.lock().expect("threads"));
         for handle in threads {
@@ -1099,6 +1112,7 @@ fn connect_stdio_server(
         pid,
         next_id: AtomicU64::new(1),
         alive,
+        torn_down: AtomicBool::new(false),
         disconnect_reason,
         pending,
         stdin_tx: Mutex::new(Some(stdin_tx)),
@@ -1362,4 +1376,36 @@ fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static TEARDOWN_RUNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn failed_connect_teardown_then_drop_never_kills_by_stale_pid() {
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "node".to_owned(),
+            args: vec!["-e".to_owned(), "process.exit(0)".to_owned()],
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: 10,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        };
+        TEARDOWN_RUNS.with(|c| c.set(0));
+        // 服务器立即退出 → initialize 失败 → connect 内部 teardown，返回前 Drop 再走一次。
+        let err = connect_stdio_server("stale", &cfg, &|| false)
+            .err()
+            .expect("initialize must fail when the server exits");
+        assert!(err.contains("MCP initialize failed"), "{err}");
+        // 显式 teardown + Drop 只能真正清理一次（第二次曾按陈旧 PID 走 ToolHelp 杀树）。
+        assert_eq!(TEARDOWN_RUNS.with(Cell::get), 1);
+    }
 }
