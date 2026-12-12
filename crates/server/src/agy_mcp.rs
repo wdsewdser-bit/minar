@@ -69,6 +69,7 @@ struct SessionMcpRegistration {
     disable_subagent: bool,
     /// Session feature `enable_subagents=false`: no subagent/team tools (unlike `disable_subagent`, keeps native jobs).
     subagents_off: bool,
+    mistake_trial_selected: bool,
     is_subagent: bool,
     catalogs: Arc<Mutex<HashMap<String, Arc<[Value]>>>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
@@ -78,7 +79,17 @@ struct SessionMcpRegistration {
     hot_calls: Arc<Mutex<hot::Calls>>,
 }
 
+fn mistake_session_selected(session_id: &str, target: Option<&str>) -> bool {
+    target.is_some_and(|id| !id.is_empty() && id == session_id)
+}
+
 impl SessionMcpRegistration {
+    fn mistake_trial_enabled(&self) -> bool {
+        self.mistake_trial_selected && !self.is_subagent && self.subagents_off
+            && !self.team_root && !self.team_child && !self.team_lead
+            && self.tool_runner.readonly_tool_access().is_none()
+    }
+
     fn builtins(&self) -> Vec<Value> {
         let readonly = self.tool_runner.readonly_tool_access();
         bridge_tool_definitions(
@@ -261,6 +272,9 @@ impl AgyMcpServer {
                 browser_enabled: true,
                 disable_subagent: false,
                 subagents_off: false,
+                mistake_trial_selected: mistake_session_selected(
+                    session_id, std::env::var("MINAR_EXPERIMENT_MISTAKE_SESSION").ok().as_deref(),
+                ),
                 is_subagent: false,
                 catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
@@ -465,11 +479,16 @@ impl AgyMcpServer {
     pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog) -> Option<String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session).filter(|r| r.actor.is_some() && (r.is_subagent || r.tool_runner.readonly_tool_access().is_none()))?;
-        if base.tools.iter().any(|t| t["name"] == "ledger_append") {
+        let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
+        let has_mistake_trial = base.tools.iter().any(|t| t["name"] == window::MISTAKE_TOOL);
+        let mistake_trial = reg.mistake_trial_enabled();
+        if has_window && has_mistake_trial == mistake_trial {
             return Some(base.id.clone()); // Fork already has the exact SDK directory.
         }
-        let mut tools = base.tools.to_vec();
-        tools.extend(window::definitions());
+        let mut tools: Vec<_> = base.tools.iter()
+            .filter(|t| t["name"] != window::MISTAKE_TOOL).cloned().collect();
+        if !has_window { tools.extend(window::definitions()); }
+        if mistake_trial { tools.push(window::mistake_definition()); }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
         reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into());
         Some(id)
@@ -678,7 +697,8 @@ async fn execute_mcp_tool(
         }));
     let job_control = req.tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
     let window = reg.window.as_ref().filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v|v.to_str().ok()) == Some(w.catalog.as_str()));
-    let window_tool = window.filter(|_| window::tool(&req.tool));
+    let window_tool = window.filter(|_| window::tool(&req.tool)
+        && (req.tool != window::MISTAKE_TOOL || reg.mistake_trial_enabled()));
     let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
     let deploy = hot::deployer_for(&inner, &reg, &req.tool, &headers);
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
