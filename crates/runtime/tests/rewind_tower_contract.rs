@@ -3190,6 +3190,133 @@ async fn revert_commit_failure_treats_created_then_deleted_file_as_compensated()
     assert!(!ws_root.join("d.txt").exists());
 }
 
+fn assert_tool_calls_paired(messages: &[harness_types::events::Message], label: &str) {
+    let results: Vec<&CallId> = messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            Block::ToolResult { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+        .collect();
+    for block in messages.iter().flat_map(|m| m.blocks.iter()) {
+        if let Block::ToolUse { call_id, .. } = block {
+            assert!(results.contains(&call_id), "{label}: tool_use {call_id:?} has no tool_result");
+        }
+    }
+}
+
+struct BlockingToolRunner {
+    started: Arc<tokio::sync::Notify>,
+}
+
+impl ToolRunner for BlockingToolRunner {
+    fn execute(
+        &self,
+        _call_id: CallId,
+        _name: String,
+        _input: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        let started = Arc::clone(&self.started);
+        Box::pin(async move {
+            started.notify_one();
+            cancel.cancelled().await;
+            ToolExecResult::ok_readonly("partial output before stop")
+        })
+    }
+}
+
+async fn run_unfinished_notification_tool_turn(cancel_while_running: bool) {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-wake-tools".to_string());
+    let workspace_id = WorkspaceId("ws-wake-tools".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    store
+        .enqueue_job_notification(
+            "notif-wake-tools",
+            session_id.as_str(),
+            "job.bridge",
+            &json!({"job_id": "job-wake-tools", "status": "succeeded"}).to_string(),
+            1_700_000_000_500,
+        )
+        .unwrap();
+
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![ScriptedStep {
+            events: vec![
+                ModelEvent::ToolCall {
+                    call_id: CallId("c-wake-1".to_string()),
+                    name: "grep_search".to_string(),
+                    input: json!({"pattern": "a"}),
+                },
+                ModelEvent::ToolCall {
+                    call_id: CallId("c-wake-2".to_string()),
+                    name: "grep_search".to_string(),
+                    input: json!({"pattern": "b"}),
+                },
+                ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None },
+            ],
+        }],
+    ));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let tools = Arc::new(BlockingToolRunner { started: Arc::clone(&started) });
+    let mut cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    if !cancel_while_running {
+        cfg.max_steps_per_turn = 1;
+    }
+    let handle = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
+
+    let mut wake = TurnRequest::new("background job finished");
+    wake.job_notification_ids = vec!["notif-wake-tools".to_string()];
+    let reply = handle.submit_turn_channel(wake).await.unwrap();
+    let expected = if cancel_while_running {
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified()).await.unwrap();
+        assert!(handle.cancel_active_turn().await.unwrap());
+        RunStatus::Cancelled
+    } else {
+        RunStatus::Failed
+    };
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.unwrap().unwrap().unwrap();
+    assert_eq!(outcome.status, expected);
+
+    let window = handle.context_snapshot().await.unwrap().window_messages;
+    assert!(window.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))));
+    assert_tool_calls_paired(&window, "live window");
+    if cancel_while_running {
+        // 已执行的调用保留真实输出，未开始的调用标为取消。
+        let result_of = |id: &str| window.iter().flat_map(|m| m.blocks.iter()).find_map(|b| match b {
+            Block::ToolResult { call_id, content, .. } if call_id.0 == id => Some(content.clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(result_of("c-wake-1"), "partial output before stop");
+        assert!(result_of("c-wake-2").starts_with("CANCELLED:"));
+    }
+    let rebuilt = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert_tool_calls_paired(&rebuilt.window_messages, "rebuilt window");
+
+    handle.submit_turn(TurnRequest::new("next question")).await.unwrap();
+    let last = backend.requests().pop().unwrap();
+    assert_tool_calls_paired(&last.messages, "next request");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_notification_tool_batch_pairs_every_tool_call() {
+    run_unfinished_notification_tool_turn(true).await;
+}
+
+#[tokio::test]
+async fn notification_turn_over_step_limit_pairs_every_tool_call() {
+    run_unfinished_notification_tool_turn(false).await;
+}
+
 #[test]
 fn rewind_crash_recovery_respects_the_commit_boundary() {
     use harness_runtime::rewind::recover_interrupted_reverts;
