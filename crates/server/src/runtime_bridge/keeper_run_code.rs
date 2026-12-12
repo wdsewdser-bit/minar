@@ -305,6 +305,7 @@ impl SessionToolRunner {
                 managed_timeout_ms: Some(cfg.timeout_ms),
                 images: saved.images,
                 session_id: self.session_id.clone(),
+                permission_session: self.api_parent_id.clone().unwrap_or_else(|| self.session_id.clone()),
                 call_id: cfg.job.call_id.to_string(),
                 policy: self.policy_id.clone(),
                 job_execution: None, // Explicit jobs never use the foreground-steer path.

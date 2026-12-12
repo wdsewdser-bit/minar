@@ -187,7 +187,7 @@ pub(crate) fn parse_pytest_detailed(
     exit_code: Option<i32>,
     allow_empty_collection: bool,
 ) -> Option<PytestDetailedParse> {
-    parse_pytest_with_exact_evidence(text, exit_code, allow_empty_collection, false)
+    parse_pytest_with_exact_evidence(text, exit_code, allow_empty_collection, false, None)
 }
 
 pub(crate) fn parse_pytest_with_exact_evidence(
@@ -195,6 +195,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
     exit_code: Option<i32>,
     allow_empty_collection: bool,
     collect_exact: bool,
+    trace_cwd: Option<&std::path::Path>,
 ) -> Option<PytestDetailedParse> {
     static VERBOSE_TEST_RE: OnceLock<Regex> = OnceLock::new();
     static VERBOSE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
@@ -453,6 +454,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
 
         let mut loc_path: Option<String> = None;
         let mut loc_line: Option<usize> = None;
+        let mut raw_location = None;
         let mut e_lines: Vec<String> = Vec::new();
         let mut pointer_line: Option<String> = None;
         let mut fallback_lines: Vec<String> = Vec::new();
@@ -480,6 +482,7 @@ pub(crate) fn parse_pytest_with_exact_evidence(
                 let raw_p = caps.get(1).unwrap().as_str();
                 let ln = caps.get(2).unwrap().as_str().parse::<usize>().ok();
                 let norm_p = normalize_summary_path(raw_p, rootdir.as_deref());
+                raw_location = ln.map(|_| raw_p);
                 loc_path = Some(norm_p);
                 loc_line = ln;
                 let suffix = caps.get(3).map(|m| m.as_str().trim()).unwrap_or("");
@@ -525,6 +528,13 @@ pub(crate) fn parse_pytest_with_exact_evidence(
         };
 
         let snippet = clamp_snippet_chars(&raw_snippet, MAX_FAILURE_SNIPPET_CHARS);
+        // Pytest's traceback locations are relative to the invocation cwd,
+        // not necessarily its discovery rootdir. Preserve absolute locations
+        // before rootdir normalization; do not change IDs or baseline matching.
+        if let (Some(cwd), Some(raw)) = (trace_cwd, raw_location) {
+            let path = cwd.join(normalize_summary_path(raw, None));
+            loc_path = path.to_str().map(str::to_owned);
+        }
         failures.push(FailureSnippet {
             id,
             path: loc_path,

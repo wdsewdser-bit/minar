@@ -1,7 +1,7 @@
 //! Local accounts, cancellable browser/device attempts, vault-only persistence.
 #[path = "persistent_handoff.rs"]
 mod handoff;
-pub use handoff::PersistentHandoff;
+pub use handoff::{HotPersistentState, PersistentHandoff};
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;

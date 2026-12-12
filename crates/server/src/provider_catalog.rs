@@ -48,6 +48,21 @@ impl ConfigGenerations {
     }
 }
 
+// Only compare configured names; checking values would miss temporarily unavailable keys.
+// Windows environment variables (both User and process) are case-insensitive.
+fn shared_provider_key<'a>(
+    name: &str,
+    decision_prefix: &str,
+    mut other_refs: impl Iterator<Item = &'a str>,
+) -> bool {
+    let matches = |candidate: &str| {
+        if cfg!(windows) { name.eq_ignore_ascii_case(candidate) } else { name == candidate }
+    };
+    let prefix = if decision_prefix.is_empty() { "GEMINI_API_KEY" } else { decision_prefix };
+    // DecisionConfig::keys uses the bare prefix for slot 1, then _2 through _32.
+    other_refs.any(matches) || matches(prefix) || (2..=32).any(|i| matches(&format!("{prefix}_{i}")))
+}
+
 impl ProviderRegistry {
     pub(crate) fn delete_catalog_provider(&self,id:&str)->Result<()> {
         if id=="chatgpt" { return Err(Error::rpc(-32019,"BUILTIN_CHATGPT_PROVIDER_USE_CHATGPT_LOGOUT")); }
@@ -61,7 +76,10 @@ impl ProviderRegistry {
         let tmp=path.with_extension("json.provider-delete-tmp");
         std::fs::write(&tmp,serde_json::to_vec_pretty(&value)?).map_err(|_|Error::internal())?;
         // Remove stored user credentials, not any upstream OAuth account/subscription login.
-        if !p.api_key_env.is_empty() && !specs.values().any(|other|other.id!=id && other.api_key_env==p.api_key_env) {
+        // A key still read by another provider or by the decision backend stays.
+        let decision_prefix=self.decision.stored_config().api_key_env;
+        let other_refs = specs.values().filter(|other| other.id != id).map(|other| other.api_key_env.as_str());
+        if !p.api_key_env.is_empty() && !shared_provider_key(&p.api_key_env, &decision_prefix, other_refs) {
             harness_providers::catalog::delete_user_key(&p.api_key_env).map_err(|_|Error::rpc(-32000,"KEY_DELETE_FAILED"))?;
         }
         let key=format!("provider_deleted:{id}");let auth_key=format!("provider_auth:{id}");
@@ -358,6 +376,19 @@ impl futures_util::Stream for HealthStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_provider_key_respects_platform_and_decision_slots() {
+        let shared = |name: &str| shared_provider_key(name, "DECISION_KEY", ["OTHER_KEY"].into_iter());
+        for name in ["OTHER_KEY", "DECISION_KEY", "DECISION_KEY_2", "DECISION_KEY_32"] {
+            assert!(shared(name), "{name}");
+            assert_eq!(shared(&name.to_ascii_lowercase()), cfg!(windows), "{name}");
+        }
+        for name in ["DECISION_KEY_1", "DECISION_KEY_33", "DECISION_KEY_02", "OTHER_KEY_2"] {
+            assert!(!shared(name), "{name}");
+        }
+        assert!(shared_provider_key("GEMINI_API_KEY_2", "", std::iter::empty()));
+    }
     use harness_providers::catalog::{merge_agy_models, parse_agy_models_output};
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 //! Direct experimental ChatGPT subscription adapter, enabled by the server.
-//! Audited Codex/OpenCode protocol parameters and risks: docs/chatgpt-login.md.
+//! Audited Codex/OpenCode protocol parameters are pinned in native.rs.
 //! Harness identifies itself honestly; no CLI bridge, proxy, or plaintext token fallback.
 pub mod adapter;
 pub mod auth;

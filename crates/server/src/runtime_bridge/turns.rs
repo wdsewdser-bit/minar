@@ -705,9 +705,21 @@ impl RuntimeService {
         -> std::result::Result<HotUserEpilogue,String>
     {
         let unsupported = "active turn has no transferable user supervisor";
-        let user = self.hot_user_turns.lock().expect("hot supervisors")
-            .get(&(sid.to_owned(), input_id.ok_or(unsupported)?.to_owned()))
-            .cloned().ok_or(unsupported)?;
+        let input = input_id.ok_or(unsupported)?;
+        let tracked = self.hot_user_turns.lock().expect("hot supervisors")
+            .get(&(sid.to_owned(), input.to_owned())).cloned();
+        let user = if let Some(user) = tracked { user } else {
+            let notification = input.strip_prefix("jinp_").ok_or(unsupported)?;
+            let supported = self.store.read_with(|db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2
+                    AND kind IN ('deploy.continue','quota.resume'))", (notification,sid), |r| r.get::<_,bool>(0),
+            )?)).map_err(|e| e.to_string())?;
+            if !supported { return Err(unsupported.into()); }
+            let features = self.sessions.lock().unwrap().get(sid)
+                .map(|session| session.features.lock().unwrap().clone()).ok_or(unsupported)?;
+            Arc::new(UserEpilogue { input_id:input.to_owned(), features,
+                prefetch_mode:"off".into(), slices:vec![], agent:None })
+        };
         let (reads, tool_inputs) = if user.tracks_observations() {
             self.turn_observations(sid).ok_or("missing parked session")?.at_fence()
         } else { (vec![], vec![]) };
@@ -852,7 +864,7 @@ impl RuntimeService {
             tokio::task::spawn_blocking(move || {
                 if let Err(error) = finalize_turn_outcome(
                     &dispatcher, &store, &registry, &sid, &run_id, &user.features,
-                    &mut outcome, pending, false, None,
+                    &mut outcome, pending, user.input_id.starts_with("jinp_"), None,
                 ) {
                     record_runtime_error(&dispatcher, &sid, Some(&run_id), "run.terminal", &error.to_string());
                     None
@@ -862,6 +874,15 @@ impl RuntimeService {
             }).await
         };
         if let Ok(Some(outcome)) = finalized {
+            // A hot continuation is admitted only after the durable terminal event.
+            // The actor can become idle before its server supervisor writes that event.
+            if outcome.events.iter().any(|e| matches!(e,
+                PersistentEvent::RunFinished { reason, .. } if reason == "hot_deploy_continued"))
+            {
+                if let Some(s) = self.sessions.lock().unwrap().get(&sid) {
+                    s.session_tool_runner.jobs.wake_notifications();
+                }
+            }
             let quota_write = quota.map(|q| q.persist(store.clone(), sid.clone(), run_id_str.clone()));
             consider_auto_handoff(&registry, &store, &dispatcher, &self.update_gate, &self.rewinding,
                 &sid, &run_id_str, &inp_id, &outcome).await;

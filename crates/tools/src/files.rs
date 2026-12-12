@@ -1025,8 +1025,8 @@ pub fn resolve_edit_args(
             return Err(ToolsError::InvalidArgument("string hunk `old` must be non-empty".to_owned()));
         }
         let (hay, needle) = (text.replace("\r\n", "\n"), old.replace("\r\n", "\n"));
-        let positions: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
-        if positions.len() != 1 {
+        let (count, positions) = anchor_matches(&hay, &needle);
+        if count != 1 {
             let lines: Vec<usize> = positions
                 .iter()
                 .take(5)
@@ -1035,7 +1035,7 @@ pub fn resolve_edit_args(
             return Err(ToolsError::InvalidArgument(format!(
                 "`old` must occur exactly once in {}, found {} (lines {:?}); add surrounding text to make it unique",
                 wp.display,
-                positions.len(),
+                count,
                 lines
             )));
         }
@@ -1175,11 +1175,7 @@ pub fn prepare_edit(
         }
 
         let range_text = lines[(hunk.start - 1)..hunk.end].concat();
-        let match_count = if hunk.old_anchor.is_empty() {
-            0
-        } else {
-            range_text.matches(&hunk.old_anchor).count()
-        };
+        let (match_count, _) = anchor_matches(&range_text, &hunk.old_anchor);
 
         let updated_slice = if match_count == 1 {
             range_text.replacen(&hunk.old_anchor, &hunk.new_text, 1)
@@ -1706,6 +1702,43 @@ fn normalize_crlf_with_map(text: &str) -> (String, Vec<usize>) {
     (norm, map)
 }
 
+/// KMP over UTF-8 bytes preserves overlaps in O(hay + needle) time. A match
+/// necessarily begins on a UTF-8 boundary. Keep only the first five offsets
+/// for diagnostics, but retain the exact count even on repetitive input.
+fn anchor_matches(hay: &str, needle: &str) -> (usize, Vec<usize>) {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return (0, Vec::new());
+    }
+    let needle = needle.as_bytes();
+    let mut prefix = vec![0usize; needle.len()];
+    let mut matched = 0;
+    for i in 1..needle.len() {
+        while matched > 0 && needle[i] != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        matched += usize::from(needle[i] == needle[matched]);
+        prefix[i] = matched;
+    }
+
+    let mut count = 0;
+    let mut offsets = Vec::new();
+    matched = 0;
+    for (i, byte) in hay.bytes().enumerate() {
+        while matched > 0 && byte != needle[matched] {
+            matched = prefix[matched - 1];
+        }
+        matched += usize::from(byte == needle[matched]);
+        if matched == needle.len() {
+            count += 1;
+            if offsets.len() < 5 {
+                offsets.push(i + 1 - matched);
+            }
+            matched = prefix[matched - 1];
+        }
+    }
+    (count, offsets)
+}
+
 fn replace_anchor_with_eol_fallback(
     range_text: &str,
     old_anchor: &str,
@@ -1716,12 +1749,11 @@ fn replace_anchor_with_eol_fallback(
     }
     let norm_anchor = old_anchor.replace("\r\n", "\n");
     let (norm_range, norm_to_orig) = normalize_crlf_with_map(range_text);
-    let mut matches = norm_range.match_indices(&norm_anchor);
-    let (norm_start, matched) = matches.next()?;
-    if matches.next().is_some() {
+    let (_, positions) = anchor_matches(&norm_range, &norm_anchor);
+    let [norm_start] = positions[..] else {
         return None;
-    }
-    let norm_end = norm_start + matched.len();
+    };
+    let norm_end = norm_start + norm_anchor.len();
     let orig_start = norm_to_orig[norm_start];
     let orig_end = norm_to_orig[norm_end];
 
@@ -1762,13 +1794,12 @@ fn relocate_unique_anchor(hunk: &EditHunk, lines: &[&str], total_lines: usize) -
     let full = lines.concat();
     let (norm_full, norm_to_orig) = normalize_crlf_with_map(&full);
     let norm_anchor = hunk.old_anchor.replace("\r\n", "\n");
-    let mut found = norm_full.match_indices(&norm_anchor);
-    let (norm_start, matched) = found.next()?;
-    if found.next().is_some() {
+    let (_, positions) = anchor_matches(&norm_full, &norm_anchor);
+    let [norm_start] = positions[..] else {
         return None;
-    }
+    };
     let orig_start = norm_to_orig[norm_start];
-    let orig_last = norm_to_orig[norm_start + matched.len()] - 1;
+    let orig_last = norm_to_orig[norm_start + norm_anchor.len()] - 1;
     let mut offset = 0usize;
     let (mut start_line, mut end_line) = (0usize, 0usize);
     for (i, line) in lines.iter().enumerate() {
@@ -2002,16 +2033,17 @@ fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
     for i in (0..m).rev() {
         match toks[i] {
             GlobTok::DoubleStarSlash => {
+                // in_seg[j]：位于某个目录段内部，必须吃到下一个 '/' 才能退出到后续 token，
+                // 保证 '**/' 只匹配完整目录段，不会在文件名中途停下。
+                let mut in_seg = vec![false; n + 1];
                 for j in (0..=n).rev() {
-                    let mut ok = dp[i + 1][j];
-                    if !ok && j < n {
-                        if text[j] == b'/' {
-                            ok = dp[i + 1][j + 1] || dp[i][j + 1];
+                    in_seg[j] = j < n
+                        && if text[j] == b'/' {
+                            dp[i + 1][j + 1] || dp[i][j + 1]
                         } else {
-                            ok = dp[i][j + 1];
-                        }
-                    }
-                    dp[i][j] = ok;
+                            in_seg[j + 1]
+                        };
+                    dp[i][j] = dp[i + 1][j] || in_seg[j];
                 }
             }
             GlobTok::DoubleStar => {
@@ -2091,6 +2123,30 @@ mod tests {
             "walk should stop early after cancellation, visited={}",
             visited.load(AtomicOrdering::SeqCst)
         );
+    }
+
+    #[test]
+    fn double_star_slash_matches_only_whole_directory_segments() {
+        let m = |pat: &str, path: &str| glob_matches(&[pat.to_owned()], path);
+        assert!(!m("**/test_*.py", "src/mytest_x.py"));
+        assert!(!m("**/index.ts", "src/reindex.ts"));
+        assert!(!m("**/Cargo.toml", "xCargo.toml"));
+        assert!(!m("src/**/b.rs", "src/a/xb.rs"));
+        assert!(m("**/test_*.py", "test_a.py"));
+        assert!(m("**/test_*.py", "a/b/test_a.py"));
+        assert!(m("src/**/b.rs", "src/b.rs"));
+        assert!(m("src/**/b.rs", "src/a/c/b.rs"));
+        assert!(m("**/*.rs", "a/b.rs"));
+        assert!(m("a/**/", "a/b/"));
+
+        let tmp = TempDir::new().expect("tempdir");
+        for rel in ["src/mytest_x.py", "tests/test_a.py"] {
+            let p = tmp.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"pass\n").unwrap();
+        }
+        let res = glob_workspace(tmp.path(), "**/test_*.py", GlobOptions::default()).unwrap();
+        assert_eq!(res.files, vec!["tests/test_a.py".to_owned()]);
     }
 
     #[test]
@@ -2299,6 +2355,38 @@ mod tests {
         .err()
         .expect("ambiguous anchor must still be rejected");
         assert!(format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch"), "{err:?}");
+    }
+
+    #[test]
+    fn edit_anchor_uniqueness_counts_overlapping_occurrences() {
+        let tmp = TempDir::new().expect("tempdir");
+        let initial = b"a\n}\n}\n}\n";
+        fs::write(tmp.path().join("o.rs"), initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+        let is_mismatch = |err: &ToolsError| {
+            format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch")
+        };
+        // "}\n}" 在第 2 行与第 3 行各出现一次（互相重叠），不能当作唯一。
+        let err = resolve_edit_args(tmp.path(), "o.rs", json!([{"old": "}\n}", "new": "X"}]), None, true).unwrap_err();
+        assert!(err.to_string().contains("found 2"), "{err}");
+        let err = prepare_edit(tmp.path(), "o.rs", vec![
+            EditHunk { start: 2, end: 4, old_anchor: "}\n}".into(), new_text: "X".into() },
+        ], &rev).err().expect("overlapping duplicate anchor must be rejected");
+        assert!(is_mismatch(&err), "{err:?}");
+        // CRLF 文件 + LF 锚点走换行回退路径，同样拒绝；范围外重定位也不得选中其一。
+        let crlf = b"a\r\n}\r\n}\r\n}\r\n";
+        fs::write(tmp.path().join("c.rs"), crlf).unwrap();
+        let (_, rev) = compute_blake3(crlf);
+        for (start, end) in [(2, 4), (1, 1)] {
+            let err = prepare_edit(tmp.path(), "c.rs", vec![
+                EditHunk { start, end, old_anchor: "}\n}".into(), new_text: "X".into() },
+            ], &rev).err().expect("overlapping duplicate anchor must be rejected");
+            assert!(is_mismatch(&err), "{err:?}");
+        }
+        assert_eq!(anchor_matches("\u{e9}\u{e9}\u{e9}", "\u{e9}\u{e9}"), (2, vec![0, 2]));
+        let (count, sample) = anchor_matches(&"a".repeat(131072), &"a".repeat(65536));
+        assert_eq!(count, 65537);
+        assert_eq!(sample, vec![0, 1, 2, 3, 4]);
     }
 
     #[test]

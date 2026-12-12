@@ -2113,6 +2113,63 @@ fn default_preflight_real_failure_is_not_hidden_by_a_later_unsupported_file() {
 }
 
 #[test]
+fn default_preflight_accepts_jsonc_and_bom_json_without_false_failure() {
+    let fx = TestFixture::new();
+    fx.seed_file(
+        "tsconfig.json",
+        b"{\n  // c\n  /* \"x\": , */\n  \"compilerOptions\": {\"strict\": true, \"p\": \"a//b,]\",},\n}\n",
+    );
+    fx.seed_file("bom.json", "\u{feff}{\"a\":1}".as_bytes());
+    fx.seed_file("tsconfig.bad.json", b"{\n  // c\n  \"a\":\n}\n");
+    fx.seed_file("empty_comma.json", b"{,}");
+    let gate = |rel: &str| {
+        run_preflight_gate(
+            &DefaultPreflightChecker,
+            &fx.workspace_root,
+            &[TouchedFile {
+                path_display: rel.to_owned(),
+                abs_path: fx.workspace_root.join(rel),
+                operation: ChangeOperation::Replace,
+            }],
+            false,
+            Duration::from_secs(1),
+        )
+    };
+
+    let jsonc = gate("tsconfig.json");
+    assert_eq!(jsonc.tier1_status, PreflightStatus::Skipped, "{:?}", jsonc.diagnostics);
+    assert!(jsonc.allow_squash);
+
+    let bom = gate("bom.json");
+    assert_eq!(bom.tier1_status, PreflightStatus::Passed, "{:?}", bom.diagnostics);
+
+    let bad = gate("tsconfig.bad.json");
+    assert_eq!(bad.tier1_status, PreflightStatus::Failed);
+    assert_eq!(bad.diagnostics[0].line, Some(4));
+    assert!(!bad.allow_squash);
+
+    assert_eq!(gate("empty_comma.json").tier1_status, PreflightStatus::Failed);
+
+    for invalid in [
+        r#"{"compilerOptions": {}} /* unfinished"#,
+        r#"{"n": 1/* note */2}"#,
+        r#"{"key": tru/* note */e}"#,
+        r#"{"list":[1, /* c */ ,]}"#,
+        r#"{"list":[ /* c */ ,]}"#,
+        "{\"key\":1} // comment\rinvalid",
+    ] {
+        fx.seed_file("tsconfig.test.json", invalid.as_bytes());
+        let result = gate("tsconfig.test.json");
+        assert_eq!(result.tier1_status, PreflightStatus::Failed, "{invalid}");
+        assert!(!result.allow_squash, "{invalid}");
+        assert!(!result.diagnostics.is_empty(), "{invalid}");
+    }
+    // Ordinary JSON consumers do not accept comments or dangling commas.
+    fx.seed_file("package.json", br#"{"name":"demo",}"#);
+    assert_eq!(gate("package.json").tier1_status, PreflightStatus::Failed);
+}
+
+#[test]
 fn default_preflight_does_not_pass_a_batch_with_a_missing_input() {
     let fx = TestFixture::new();
     let mut gw = ToolGateway::new(

@@ -1,5 +1,5 @@
 //! Responses wire adapter for the audited direct subscription endpoint.
-//! Keep explicit transport injection for offline contracts; see docs/chatgpt-login.md.
+//! Keep explicit transport injection for offline contracts.
 use super::auth::{unix_now, AuthError, AuthManager};
 use crate::{
     post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, BoxFuture, HttpRequestSpec,

@@ -1948,11 +1948,22 @@ impl Store {
     /// 'file.change.aborted' 终止事件，以遵循 SPEC 1.4 仅追加事件日志契约并保持 seq 连续性。
     pub fn delete_prepared_file_change(&self, change_id: &ChangeId) -> Result<bool, StoreError> {
         let id = change_id.as_str().to_owned();
-        self.write_with(move |tx, _| {
-            let prep_row: Option<(String, String, Option<String>, Option<String>, i64, String, i64)> = tx
+        let (deleted, blob_files) = self.write_with(move |tx, root| {
+            let prep_row: Option<(
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                i64,
+                String,
+                i64,
+                Option<String>,
+                Option<String>,
+            )> = tx
                 .query_row(
                     "SELECT fc.workspace_id, fc.path_key, fc.before_blake3, fc.call_id,
-                            fc.prepared_gseq, e.stream_id, e.at_ms
+                            fc.prepared_gseq, e.stream_id, e.at_ms,
+                            fc.before_blob_hash, fc.after_blob_hash
                      FROM file_change fc
                      JOIN event e ON e.gseq = fc.prepared_gseq
                      WHERE fc.id = ?1 AND fc.phase = 'prepared'",
@@ -1966,6 +1977,8 @@ impl Store {
                             row.get(4)?,
                             row.get(5)?,
                             row.get(6)?,
+                            row.get(7)?,
+                            row.get(8)?,
                         ))
                     },
                 )
@@ -1978,16 +1991,29 @@ impl Store {
                 prepared_gseq,
                 stream_id,
                 prepared_at_ms,
+                fc_before_blob_hash,
+                fc_after_blob_hash,
             )) = prep_row
             else {
-                return Ok(false);
+                return Ok((false, Vec::new()));
             };
             let deleted = tx.execute(
                 "DELETE FROM file_change WHERE id = ?1 AND phase = 'prepared'",
                 params![id],
             )?;
             if deleted == 0 {
-                return Ok(false);
+                return Ok((false, Vec::new()));
+            }
+            // The deleted row was the only durable reference to its snapshot blobs; nothing
+            // else (session deletion included) can find them once it is gone.
+            let mut blob_files = Vec::new();
+            for hash in fc_before_blob_hash.into_iter().chain(fc_after_blob_hash) {
+                crate::session_cleanup::delete_unreferenced_blob_in_tx(
+                    tx,
+                    root,
+                    hash,
+                    &mut blob_files,
+                )?;
             }
             let current_seq: Option<i64> = tx
                 .query_row(
@@ -2027,8 +2053,10 @@ impl Store {
                     params![ev_id, stream_id, next_seq, now_ms, payload_str],
                 )?;
             }
-            Ok(true)
-        })
+            Ok((true, blob_files))
+        })?;
+        self.remove_unreferenced_blob_files(blob_files);
+        Ok(deleted)
     }
 
     pub fn get_file_change_status(

@@ -48,11 +48,12 @@ impl PermissionManager {
         self.background_child.as_ref().map_or(session_id, |(parent, _)| parent)
     }
 
+    // “始终允许”按规范动作名记取：h.write 与 write 是同一动作 / Always rules use the canonical action, so h.write and write are one action.
     pub fn has_always_rule(&self, session_id: &str, action: &str) -> bool {
         self.always_rules
             .lock()
             .expect("always_rules")
-            .contains(&(self.approval_session(session_id).to_owned(), action.to_owned()))
+            .contains(&(self.approval_session(session_id).to_owned(), canonical_permission_action(action).to_owned()))
     }
 
     pub(super) fn hot_always_rules(&self) -> BTreeSet<(String, String)> {
@@ -60,7 +61,10 @@ impl PermissionManager {
     }
 
     pub(super) fn restore_hot_always_rules(&self, rules: BTreeSet<(String, String)>) {
-        *self.always_rules.lock().expect("always_rules") = rules;
+        *self.always_rules.lock().expect("always_rules") = rules
+            .into_iter()
+            .map(|(sid, action)| (sid, canonical_permission_action(&action).to_owned()))
+            .collect();
     }
 
     // The authoritative receipt lives in permission.resolved and command_dedupe.
@@ -286,7 +290,7 @@ impl PermissionManager {
             self.always_rules
                 .lock()
                 .expect("always_rules")
-                .insert((entry.session_id.clone(), entry.action.clone()));
+                .insert((entry.session_id.clone(), canonical_permission_action(&entry.action).to_owned()));
         }
         if let Some(tx) = entry.waiter.take() {
             if reason == "user_reply" {
@@ -472,6 +476,25 @@ mod hot_tests {
         assert!(next.take_hot_wait(&sid, &call, "write").is_none());
         assert_eq!(f.events(&sid, "permission.requested").len(), 1);
         assert_eq!(f.events(&sid, "permission.resolved").len(), 1);
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn always_rule_for_run_code_name_covers_direct_tool() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let manager = PermissionManager::new(f.service.dispatcher.clone());
+        let (id, _rx, _) = manager
+            .request_permission(&sid, "rc-call", "h.write", json!(["a.txt"]))
+            .unwrap();
+        manager.reply(&f.admin, &id, PermissionDecisionKind::Always).unwrap();
+        assert!(manager.has_always_rule(&sid, "write"));
+        assert!(manager.has_always_rule(&sid, "h.write"));
+        assert!(!manager.has_always_rule(&sid, "edit"));
+
+        let restored = PermissionManager::new(f.service.dispatcher.clone());
+        restored.restore_hot_always_rules(BTreeSet::from([(sid.clone(), "h.edit".to_owned())]));
+        assert!(restored.has_always_rule(&sid, "edit"));
+        assert!(restored.has_always_rule(&sid, "h.edit"));
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

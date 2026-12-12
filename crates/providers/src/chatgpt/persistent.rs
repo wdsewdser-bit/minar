@@ -14,7 +14,7 @@ pub(super) fn unavailable() -> ProviderError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Policy {
     pub budget_seconds: i64,
     pub refresh_seconds: Option<i64>,

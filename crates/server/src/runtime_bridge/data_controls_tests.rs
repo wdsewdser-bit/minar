@@ -248,6 +248,21 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     f.shutdown().await;
 }
 #[harness_fixture_test::test]
+async fn provider_delete_keeps_key_shared_with_decision_backend() {
+    let f=Fixture::new();
+    let path=f._dir.path().join("config.json");
+    let env=format!("HARNESS_SHARED_DECISION_FIXTURE_{}",std::process::id());
+    let spec=harness_providers::catalog::ProviderConfig{id:"shared".into(),kind:"chat_completions".into(),base_url:"https://example.invalid".into(),api_key_env:format!("{env}_2"),models:vec!["one".into()]};
+    std::fs::write(&path,json!({"providers":[spec]}).to_string()).unwrap();
+    f.service.registry.configure_catalog(path,vec![spec]);
+    f.service.registry.configure_decision(harness_providers::decision::DecisionConfig{api_key_env:env.clone(),..Default::default()});
+    std::env::set_var(format!("{env}_2"),"shared-fixture-key");
+    let result=f.service.provider_delete(&f.admin,json!({"provider_id":"shared","force":true})).await.unwrap();
+    assert_eq!(result["deleted"],true);
+    assert_eq!(std::env::var(format!("{env}_2")).as_deref(),Ok("shared-fixture-key"),"the decision backend still reads this key");
+    std::env::remove_var(format!("{env}_2"));
+}
+#[harness_fixture_test::test]
 async fn ui2_pending_submission_blocks_force_delete() {
     let f=Fixture::new();f.service.pending_submissions.lock().unwrap().insert("pending".into(),1);
     assert_eq!(f.service.provider_delete(&f.admin,json!({"provider_id":"test","force":true})).await.unwrap_err().message,"PROVIDER_BUSY");

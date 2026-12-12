@@ -28,6 +28,17 @@ pub fn job_wake_allowed(
     is_resume: bool, now: i64,
 ) -> Result<bool, StoreError> {
     if job_wakes_paused(conn, sid)? { return Ok(false); }
+    // Receipt-only turns must not spend the old account between a native
+    // Persistent wrap and its durable resume. The same check runs again at
+    // actor start, including for receipts queued before the pause.
+    let mut receipt = false;
+    let mut pending = conn.prepare_cached("SELECT kind FROM job_notification
+        WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0)")?;
+    for id in ids {
+        let kind: Option<String> = pending.query_row((id, sid), |r| r.get(0)).optional()?;
+        let Some(kind) = kind else { return Ok(false); };
+        receipt |= kind == "daemon" || kind.starts_with("job.");
+    }
     // route = (account, provider, model). A session's own rejection covers its account; a peer's only the same model.
     if let Some((account, provider, model)) = route {
         let blocked: bool = conn.query_row("SELECT COALESCE((SELECT json_extract(value_json,'$.enabled')
@@ -35,14 +46,14 @@ pub fn job_wake_allowed(
             EXISTS(SELECT 1 FROM quota_wait WHERE account=?2 AND rejected=1 AND (session_id=?1
                 OR (provider_id=?5 AND model_id=?6 AND reset_at_ms>?3)))
             OR (NOT ?4 AND EXISTS(SELECT 1 FROM job_notification WHERE session_id=?1 AND kind='quota.resume'
-                AND delivered_at IS NULL AND json_extract(payload,'$.quota_account')=?2)))",
-            (sid, account, now, is_resume, provider, model), |r| r.get(0))?;
+                AND delivered_at IS NULL AND json_extract(payload,'$.quota_account')=?2))
+            OR (NOT ?4 AND ?7 AND ?5='chatgpt' AND EXISTS(SELECT 1 FROM quota_wait w
+                JOIN session s ON s.id=w.session_id
+                WHERE w.session_id=?1 AND w.account=?2 AND w.provider_id=?5 AND w.model_id=?6
+                  AND w.rejected=0 AND w.reset_at_ms>?3 AND s.parent_session_id IS NULL
+                  AND s.backend_id=?5 AND s.model_id=?6 AND s.current_thinking='persistent'))) ",
+            (sid, account, now, is_resume, provider, model, receipt), |r| r.get(0))?;
         if blocked { return Ok(false); }
-    }
-    let mut pending = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM job_notification
-        WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))")?;
-    for id in ids {
-        if !pending.query_row((id, sid), |r| r.get::<_, bool>(0))? { return Ok(false); }
     }
     Ok(true)
 }

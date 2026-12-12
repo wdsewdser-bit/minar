@@ -113,6 +113,9 @@ impl FenceSlot {
 enum HandoffStep {
     Claude(FencedStep),
     BeforeNextStep { previous_step: StepId },
+    // A distinct field deliberately fails decoding on releases that cannot
+    // safely restore a native Persistent run.
+    PersistentBoundary { persistent_previous_step: StepId },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,10 +159,19 @@ impl ActorHandoff {
         match &self.step {
             HandoffStep::Claude(step) => &step.identity.step_id,
             HandoffStep::BeforeNextStep { previous_step } => previous_step,
+            HandoffStep::PersistentBoundary { persistent_previous_step } => persistent_previous_step,
         }
     }
     pub fn is_native_boundary(&self) -> bool {
-        matches!(self.step, HandoffStep::BeforeNextStep { .. })
+        matches!(self.step, HandoffStep::BeforeNextStep { .. } | HandoffStep::PersistentBoundary { .. })
+    }
+    pub fn mark_hot_persistent(&mut self) {
+        if let HandoffStep::BeforeNextStep { previous_step } = &self.step {
+            self.step = HandoffStep::PersistentBoundary { persistent_previous_step: previous_step.clone() };
+        }
+    }
+    pub fn is_hot_persistent(&self) -> bool {
+        matches!(self.step, HandoffStep::PersistentBoundary { .. })
     }
     pub fn new_input_control(&self) -> Arc<crate::TurnInputControl> {
         Arc::new(crate::TurnInputControl::from_fence(self.input_state))
@@ -172,13 +184,14 @@ pub(super) enum HotCommand {
         oneshot::Sender<Result<Option<ActorHandoff>, RuntimeError>>,
     ),
     ArmNative(u64, oneshot::Sender<Result<Option<RunId>, RuntimeError>>),
-    NativeParked(u64, oneshot::Sender<Result<bool, RuntimeError>>),
+    NativeParked(u64, oneshot::Sender<Result<Option<RunId>, RuntimeError>>),
     Release(
         u64,
         Option<String>,
         oneshot::Sender<Result<(), RuntimeError>>,
     ),
     Detach(u64, oneshot::Sender<Result<(), RuntimeError>>),
+    FinishForHotContinue(u64, oneshot::Sender<Result<(), RuntimeError>>),
     Attach(
         ActorHandoff,
         AttachPoint,
@@ -205,7 +218,7 @@ impl HotCommand {
             Self::NativeParked(_, tx) => {
                 let _ = tx.send(Err(RuntimeError::ActorClosed));
             }
-            Self::Release(_, _, tx) | Self::Detach(_, tx) => {
+            Self::Release(_, _, tx) | Self::Detach(_, tx) | Self::FinishForHotContinue(_, tx) => {
                 let _ = tx.send(Err(RuntimeError::ActorClosed));
             }
             Self::Attach(_, _, _, _, tx) => {
@@ -238,8 +251,11 @@ impl SessionActorHandle {
     }
 
     pub async fn hot_native_parked(&self, deploy_id: u64) -> Result<bool, RuntimeError> {
-        self.hot_cmd(|tx| HotCommand::NativeParked(deploy_id, tx))
-            .await
+        Ok(self.hot_native_parked_run(deploy_id).await?.is_some())
+    }
+
+    pub async fn hot_native_parked_run(&self, deploy_id: u64) -> Result<Option<RunId>, RuntimeError> {
+        self.hot_cmd(|tx| HotCommand::NativeParked(deploy_id, tx)).await
     }
 
     pub async fn hot_release_with_verdict(
@@ -253,6 +269,10 @@ impl SessionActorHandle {
 
     pub async fn hot_release(&self, deploy_id: u64) -> Result<(), RuntimeError> {
         self.hot_release_with_verdict(deploy_id, None).await
+    }
+
+    pub async fn hot_finish_for_continue(&self, deploy_id: u64) -> Result<(), RuntimeError> {
+        self.hot_cmd(|tx| HotCommand::FinishForHotContinue(deploy_id, tx)).await
     }
 
     pub async fn hot_detach(&self, deploy_id: u64) -> Result<(), RuntimeError> {
@@ -384,7 +404,8 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                     s.identity.session_id == self.session_id
                         && s.identity.run_id == state.progress.run_id
                 }
-                (HandoffStep::BeforeNextStep { previous_step }, AttachPoint::Native(_)) => {
+                (HandoffStep::BeforeNextStep { previous_step }
+                | HandoffStep::PersistentBoundary { persistent_previous_step: previous_step }, AttachPoint::Native(_)) => {
                     previous_step.0
                         == format!(
                             "{}-step-{}",
@@ -422,7 +443,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
         let (observations, receiver) = mpsc::channel(8);
         let fence = FenceSlot::default();
         let (phase, native_arm) = match (state.step, point) {
-            (HandoffStep::BeforeNextStep { .. }, AttachPoint::Native(id)) => {
+            (HandoffStep::BeforeNextStep { .. } | HandoffStep::PersistentBoundary { .. }, AttachPoint::Native(id)) => {
                 (InFlightPhase::BeforeNextStep(cancel.clone()), Some(id))
             }
             (HandoffStep::Claude(step), AttachPoint::Claude(stream)) => {
@@ -504,9 +525,9 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 let _ = reply.send(Ok(run));
             }
             HotCommand::NativeParked(id, reply) => {
-                let parked = self.active_turn.as_ref().is_some_and(|t| {
+                let parked = self.active_turn.as_ref().filter(|t| {
                     t.native_arm == Some(id) && matches!(t.phase, InFlightPhase::BeforeNextStep(_))
-                });
+                }).map(|t| t.run_id.clone());
                 let _ = reply.send(Ok(parked));
             }
             HotCommand::Release(id, verdict, reply) => {
@@ -525,6 +546,19 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                     self.active_turn = Some(turn);
                 }
                 let _ = reply.send(Ok(()));
+            }
+            HotCommand::FinishForHotContinue(id, reply) => {
+                let eligible = self.pending_turns.is_empty() && self.active_turn.as_ref().is_some_and(|turn|
+                    turn.native_arm == Some(id) && !turn.cancel.is_cancelled()
+                    && matches!(turn.phase, InFlightPhase::BeforeNextStep(_)));
+                if eligible {
+                    let mut turn = self.active_turn.take().expect("checked");
+                    turn.end_reason = Some("hot_deploy_continued");
+                    self.finish_turn(turn, RunStatus::Succeeded, None);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(RuntimeError::SessionBusy));
+                }
             }
             HotCommand::Detach(id, reply) => {
                 if self.active_turn.as_ref().is_some_and(|t| {

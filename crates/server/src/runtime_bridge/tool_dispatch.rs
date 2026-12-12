@@ -798,6 +798,7 @@ impl SessionToolRunner {
                 let async_cancel = cancel.clone();
                 let call_id_str = call_id.as_str().to_owned();
                 let session_id_clone = session_id.clone();
+                let permission_session_clone = permission_session.clone();
                 let gateway_clone = Arc::clone(&gateway);
                 let permissions_clone = Arc::clone(&permissions);
                 let observations_clone = observations.clone();
@@ -827,6 +828,7 @@ impl SessionToolRunner {
                         managed_timeout_ms,
                         images: Vec::new(),
                         session_id: session_id_clone,
+                        permission_session: permission_session_clone,
                         call_id: call_id_str.clone(),
                         policy: policy_lock,
                         job_execution,

@@ -70,7 +70,7 @@ fn valid_secret(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
-/// 短配对码字母表：去掉 0/1/I/L/O/U 等易混字符，32 个符号 / Easily confused glyphs removed.
+/// 短配对码字母表：Crockford base32，去掉易混的 I/L/O/U，32 个符号 / Crockford base32 without the confusable I/L/O/U.
 pub const PAIR_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// 手输短码：8 位、40 bit 熵、一次性、短期 / Typed short code: 8 chars, 40 bits, one-shot, short-lived.
 pub fn random_pair_code() -> Result<String> {
@@ -81,7 +81,7 @@ pub fn random_pair_code() -> Result<String> {
         .map(|b| PAIR_CODE_ALPHABET[(b & 31) as usize] as char)
         .collect())
 }
-/// 规范化手输短码：忽略分隔符与大小写 / Normalize a typed short code, ignoring dashes and case.
+/// 规范化手输短码：忽略分隔符与大小写，O 视作 0、I/L 视作 1 / Normalize a typed short code, ignoring dashes and case; O reads as 0, I/L as 1.
 pub fn canonical_pair_code(input: &str) -> Option<String> {
     let mut out = String::with_capacity(8);
     for ch in input.chars() {
@@ -91,7 +91,11 @@ pub fn canonical_pair_code(input: &str) -> Option<String> {
         if !ch.is_ascii() {
             return None;
         }
-        let up = ch.to_ascii_uppercase();
+        let up = match ch.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            up => up,
+        };
         if !PAIR_CODE_ALPHABET.contains(&(up as u8)) {
             return None;
         }
@@ -710,6 +714,18 @@ impl Auth {
         loopback: bool,
         at: i64,
     ) -> Result<(PairGrant, String)> {
+        self.consume_at_ingress(secret, label, kind, loopback, loopback, at)
+    }
+    /// `loopback_ingress` 只按真实入口选择短码限流预算 / `loopback_ingress` picks the short-code budget from the real ingress only.
+    pub fn consume_at_ingress(
+        &self,
+        secret: &str,
+        label: &str,
+        kind: &str,
+        loopback: bool,
+        loopback_ingress: bool,
+        at: i64,
+    ) -> Result<(PairGrant, String)> {
         let short = canonical_pair_code(secret).is_some();
         if !(short || valid_secret(secret))
             || label.trim().is_empty()
@@ -718,7 +734,7 @@ impl Auth {
         {
             return Err(Error::invalid());
         }
-        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[usize::from(loopback)].admit(at) {
+        if short && !self.pair_attempts.lock().map_err(|_| Error::internal())?[usize::from(loopback_ingress)].admit(at) {
             return Err(Error::rpc(-32001, "PAIR_CODE_RATE_LIMITED"));
         }
         if !loopback && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {
@@ -895,4 +911,11 @@ fn pairing_window_is_bounded_and_reopens_without_timers() {
     assert!(!attempts.admit(60_000));
     assert!(attempts.admit(60_001));
     assert_eq!(attempts.0.len(), 12);
+}
+
+#[test]
+fn typed_pair_codes_map_confusable_letters_to_digits() {
+    assert_eq!(canonical_pair_code("IOAO-BLCO").as_deref(), Some("10A0B1C0"));
+    assert_eq!(canonical_pair_code("ioao blco").as_deref(), Some("10A0B1C0"));
+    assert_eq!(canonical_pair_code("UUUU-UUUU"), None);
 }

@@ -767,6 +767,14 @@ pub fn read_evidence_slice_by_handle_in_tx(
     let (slice_start, slice_end, text, has_more, next_offset) =
         slice_utf8_safe_anchored(&bytes, req.anchor, req.offset, effective_limit);
     let bytes_read = slice_end.saturating_sub(slice_start);
+    // Remaining quota smaller than the next UTF-8 character would otherwise yield the same
+    // empty page forever without ever reaching QUOTA_EXCEEDED.
+    if bytes_read == 0 && has_more && effective_limit > 0 && effective_limit < capped_limit {
+        return Err(StoreError::InvalidArgument(
+            "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character"
+                .to_owned(),
+        ));
+    }
 
     // 7. Record read-back metering in handle table, read log, and meta summary.
     let now = now_ms_blobs();
@@ -1055,6 +1063,12 @@ fn read_evidence_slice_core(
     let clipped = requested_limit > effective_limit;
 
     let (actual_offset, text, len, eof) = slice_utf8_safe(&bytes, offset, effective_limit);
+    if len == 0 && !eof && effective_limit > 0 && effective_limit < capped_limit {
+        return Err(StoreError::InvalidArgument(
+            "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character"
+                .to_owned(),
+        ));
+    }
     let truncated =
         resolve_evidence_truncated(conn, root_dir, session_id, blob_hash, &event_ids)?;
 

@@ -296,7 +296,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     }
     if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
   }
-  if (!TURN_TYPES(e.type) && !(e.type === "run.finished" && d.status === "failed" && blockerSummary(d.reason))) return;
+  if (!TURN_TYPES(e.type) && !isQuotaWrapFinish(e) && !(e.type === "run.finished" && d.status === "failed" && blockerSummary(d.reason))) return;
 
   const byInput = typeof d.input_id === "string" ? st.inputs.get(d.input_id) : undefined;
   const callId = typeof d.call_id === "string" ? d.call_id : undefined;
@@ -480,6 +480,10 @@ export type FlowSegment =
   | { kind: "report"; key: string; callId: string; text: string; images?: unknown[] }
   | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
   | { kind: "window"; key: string; detail: string };
+
+/** A controlled quota wrap ends the model turn, not its background work. */
+export const isQuotaWrapFinish = (e: DurableEvent) =>
+  e.type === "run.finished" && e.data.reason === "quota_paused" && e.data.status === "cancelled";
 
 export const isWindowSwitch = (e: DurableEvent) => e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
 

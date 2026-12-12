@@ -1007,7 +1007,7 @@ async fn ultra_wrap_requires_own_acknowledged_inbox_item_and_same_run() {
     let t = Target { sid:sid.clone(), account, provider:PROVIDER.into(), model:MODEL.into() };
     let target = pause_target(PROVIDER, MODEL, ThinkingLevel::Low);
     let paused = |run| quota_pause_confirmed(&rt.registry, &sid, run, &target, None).unwrap();
-    team::root_notice(rt, &t, Window {period:Period::FiveHour, used:90.0, reset}, auth::now_ms()).unwrap();
+    team::root_notice(rt, &t, Window {period:Period::FiveHour, used:90.0, reset}, auth::now_ms(), false).unwrap();
     assert!(!paused("fixture-active"));
     let owner = sid.clone();
     let through = rt.store.read_with(|db| harness_store::team::offer_window(db, &sid)).unwrap().unwrap().through;
@@ -1124,6 +1124,11 @@ async fn persistent_quota_tick_does_not_transfer_another_sessions_reading_after_
     assert_eq!(wait_reset(&rt.store,&sid),None);
     assert_eq!(f.events(&other_sid,"provider.warning").len(),1);
     assert_eq!(wait_reset(&rt.store,&other_sid),Some(reset));
+    let wrap: String = rt.store.read_with(|db| Ok(db.query_row(
+        "SELECT json_extract(payload,'$.summary') FROM job_notification WHERE session_id=?1 AND kind='quota.wrap'",
+        [&other_sid], |r| r.get(0))?)).unwrap();
+    assert!(wrap.contains("等额度重置"));
+    assert!(!wrap.contains(persistent::SWITCH_NOTICE));
     assert!(schedule_rejection(&rt.registry,&sid,&old,&ProviderError::RateLimited {
         message:format!("HTTP 429 {}",json!({"quota_exhausted":true,"reset_at_ms":reset})),
         retry_after_ms:Some(600_000),
@@ -1137,7 +1142,7 @@ async fn persistent_quota_tick_does_not_transfer_another_sessions_reading_after_
 }
 
 #[harness_fixture_test::test]
-async fn persistent_quota_wrap_then_daemon_receipt_preserves_the_same_pause_boundary() {
+async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
     let f = Fixture::new();
     let rt = &f.service;
     let reg = rt.registry.clone();
@@ -1151,9 +1156,10 @@ async fn persistent_quota_wrap_then_daemon_receipt_preserves_the_same_pause_boun
         "primary_window":{"used_percent":90,"limit_window_seconds":18000,"reset_at":reset/1000}
     }}),now);
     *f.model.pause_after_first.lock().unwrap() = None;
-    f.model.scripts.lock().unwrap().extend(["saved-pause", "ack-receipt", "ack-result", "continuation"].map(|s|
+    f.model.scripts.lock().unwrap().extend(["saved-pause", "continuation"].map(|s|
         vec![ModelEvent::TextDelta{text:s.to_owned()}]));
-    rt.quota_tick(now).unwrap();
+    let account = gpt_account(&rt.registry).unwrap();
+    rt.quota_tick_with_switch(now, Some(&account)).unwrap();
     tokio::time::timeout(Duration::from_secs(5),async {
         while notices(&f,&sid,"quota.wrap").is_empty() { tokio::task::yield_now().await; }
     }).await.unwrap();
@@ -1163,14 +1169,68 @@ async fn persistent_quota_wrap_then_daemon_receipt_preserves_the_same_pause_boun
     let wrap_run = f.model.requests.lock().unwrap()[1].run_id.as_str().to_string();
     reg.chatgpt.pin_test_persistent_run(&wrap_run);
     assert_eq!(wait_reset(&rt.store, &sid),Some(reset));
+    assert_eq!(notices(&f, &sid, "quota.wrap")[0]["notification"]["summary"], persistent::SWITCH_NOTICE);
+    assert!(rt.persistent_boundary(now).unwrap().is_some());
     let row = json!({"job_id":"finished-daemon","job_kind":"daemon","summary":"daemon complete","status":"succeeded"});
     rt.store.enqueue_job_notification("receipt", &sid, "daemon", &row.to_string(),auth::now_ms()).unwrap();
-    rt.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.jobs.wake_notifications();
-    assert_eq!(finished(&f,&sid,3).await[2]["status"], "succeeded");
+
     let row = json!({"job_id":"finished-job","job_kind":"job.bridge","summary":"result ready","status":"succeeded"});
     rt.store.enqueue_job_notification("receipt-2", &sid, "job.bridge", &row.to_string(),auth::now_ms()).unwrap();
-    rt.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.jobs.wake_notifications();
-    assert_eq!(finished(&f,&sid,4).await[3]["status"], "succeeded");
+    let (mut rounds, prior) = {
+        let sessions = rt.sessions.lock().unwrap();
+        let state = &sessions[&sid];
+        let mut rounds = state._job_notifications.rounds.clone();
+        let prior = *rounds.borrow_and_update();
+        state.session_tool_runner.jobs.wake_notifications();
+        (rounds, prior)
+    };
+    tokio::time::timeout(Duration::from_secs(5), rounds.wait_for(|n| *n > prior)).await.unwrap().unwrap();
+    assert_eq!(f.events(&sid, "run.started").len(), 2, "receipts cannot open a turn on the old account");
+    assert_eq!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(), 2);
+    assert!(rt.persistent_boundary(now).unwrap().is_some(), "receipts do not steal the cutoff");
+    // The shared admission check is also called by the actor for work that
+    // entered its pending queue just before the quota wait was inserted.
+    assert!(!rt.store.read_with(|db| harness_store::job_notifications::job_wake_allowed(
+        db, &sid, &["receipt".into()], Some((&account, "chatgpt", harness_providers::chatgpt::persistent::MODEL)), false, now,
+    )).unwrap());
+    // Mirror the real sequence: the quota wrap succeeds, then the ordinary
+    // skeletal handoff advances the session epoch and seals a new checkpoint.
+    let event_seq = append_internal_event(&rt.dispatcher, &sid, "context.activated", None,
+        json!({"reason":"skeletal_handoff"}), None, now).unwrap();
+    let owner = sid.clone();
+    rt.store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO checkpoint(id,session_id,through_seq,through_gseq,epoch_no,
+            context_spec_hash,context_hash,file_change_cut,created_at_ms)
+            SELECT 'quota-fixture-handoff',s.id,e.seq,e.gseq,s.epoch_no+1,
+            c.context_spec_hash,c.context_hash,c.file_change_cut,?3
+            FROM session s JOIN checkpoint c ON c.id=s.active_checkpoint_id
+            JOIN event e ON e.stream_id=s.id AND e.seq=?2 WHERE s.id=?1",
+            (&owner,event_seq as i64,now))?;
+        tx.execute("UPDATE session SET epoch_no=epoch_no+1,active_checkpoint_id='quota-fixture-handoff'
+            WHERE id=?1", [&owner])?;
+        Ok(())
+    }).unwrap();
+    assert!(rt.persistent_boundary(now).unwrap().is_some(), "skeletal handoff preserves the source");
+    let owner = sid.clone();
+    for (reason, expected) in [("rewind_squash", false), ("skeletal_handoff", true)] {
+        let owner = owner.clone();
+        rt.store.write_with(move |tx, _| {
+            tx.execute("UPDATE event SET payload_json=json_set(payload_json,'$.reason',?3)
+                WHERE stream_id=?1 AND seq=?2", (&owner,event_seq as i64,reason))?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(rt.persistent_boundary(now).unwrap().is_some(), expected);
+    }
+    // Restore the fixture actor's unchanged epoch; the durable cross-window
+    // boundary has already been asserted above against the changed checkpoint.
+    let owner = sid.clone();
+    rt.store.write_with(move |tx, _| {
+        tx.execute("UPDATE session SET epoch_no=epoch_no-1,
+            active_checkpoint_id=(SELECT id FROM checkpoint WHERE session_id=?1
+                AND id<>'quota-fixture-handoff' ORDER BY through_seq DESC LIMIT 1)
+            WHERE id=?1", [&owner])?;
+        Ok(())
+    }).unwrap();
     let boundary = rt.persistent_boundary(now).unwrap().expect("receipt-only turn must not replace pause");
     let key = blake3::hash(b"other").to_hex().to_string();
     assert!(rt.commit_persistent_handoff(boundary,key,move || {
@@ -1178,7 +1238,14 @@ async fn persistent_quota_wrap_then_daemon_receipt_preserves_the_same_pause_boun
         true
     }).unwrap());
     rt.quota_deliver_due(now).unwrap();
-    assert_eq!(finished(&f,&sid,5).await[4]["status"], "succeeded");
+    assert_eq!(finished(&f,&sid,3).await[2]["status"], "succeeded");
+    assert_eq!(f.events(&sid, "run.started").len(), 3);
+    let wake = notices(&f, &sid, "quota.resume");
+    let jobs = wake[0]["notification"]["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs.iter().filter(|j| j["job_id"] == "finished-daemon").count(), 1);
+    assert_eq!(jobs.iter().filter(|j| j["job_id"] == "finished-job").count(), 1);
+    assert!(rt.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
     assert_eq!(wait_reset(&rt.store,&sid),None);
     assert_eq!(notices(&f,&sid,"quota.resume")[0]["notification"]["persistent_handoff"]["source_run"], wrap_run);
     assert_eq!(notices(&f,&sid,"quota.resume").len(),1);
