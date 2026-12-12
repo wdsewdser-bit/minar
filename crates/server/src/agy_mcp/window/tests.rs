@@ -1303,14 +1303,17 @@ async fn opt_in_progress_excerpt_is_bounded_deduplicated_and_never_replayed() {
 #[test]
 fn mistake_trial_is_exact_and_never_inherited_by_children_or_teams() {
     let mut reg = review_registration();
-    assert!(!reg.mistake_trial_allowed(false, false));
-    assert!(!reg.mistake_trial_allowed(true, true));
-    assert!(reg.mistake_trial_allowed(true, false));
+    assert!(!reg.mistake_trial_allowed(false));
+    assert!(!reg.subagents_off);
+    assert!(reg.builtins().iter().any(|def| def["name"] == "subagent"));
+    assert!(reg.mistake_trial_allowed(true));
+    reg.subagents_off = true;
+    assert!(reg.mistake_trial_allowed(true));
     reg.team_root = true;
-    assert!(!reg.mistake_trial_allowed(true, false));
+    assert!(!reg.mistake_trial_allowed(true));
     reg.team_root = false;
     reg.is_subagent = true;
-    assert!(!reg.mistake_trial_allowed(true, false));
+    assert!(!reg.mistake_trial_allowed(true));
     assert!(definitions().iter().all(|def| def["name"] != MISTAKE_TOOL));
     assert_eq!(mistake_definition()["name"], MISTAKE_TOOL);
 }
@@ -1327,6 +1330,17 @@ async fn mistake_trial_preserves_executor_words_and_checks_run_evidence() {
         "a caller cannot enable the trial by sending a raw MCP request");
     assert!(turn.record_mistake(json!({"failure_seq":repair,"repair_seq":failure,"note":note})).is_err());
     assert!(turn.record_mistake(json!({"failure_seq":failure,"repair_seq":repair+1,"note":note})).is_err());
+    let delegated = turn.event(ACTION, json!({"name":"subagent","is_error":false})).unwrap();
+    assert!(turn.record_mistake(json!({"failure_seq":failure,"repair_seq":delegated,"note":note})).is_err());
+    let delegated_failure = turn.event(ACTION, json!({"name":"subagent","is_error":true})).unwrap();
+    let checked = turn.event(ACTION, json!({"name":"run_code","is_error":false})).unwrap();
+    assert!(turn.record_mistake(json!({"failure_seq":delegated_failure,"repair_seq":checked,"note":note})).is_err());
+    let mut child = review_registration();
+    child.is_subagent = true;
+    turn.mistake_trial = true;
+    assert!(turn.execute_tool(&child, MISTAKE_TOOL, args.clone()).await.is_err(),
+        "a forked child cannot use the parent tool even with its schema");
+
     assert!(turn.record_mistake(json!({"failure_seq":failure,"repair_seq":repair,"note":"错".repeat(101)})).is_err());
     assert_eq!(turn.record_mistake(args.clone()).unwrap()["recorded"], true);
     assert_eq!(turn.record_mistake(args.clone()).unwrap()["reason"], "already_recorded");

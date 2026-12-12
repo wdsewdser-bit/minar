@@ -144,7 +144,7 @@ fn dedupe_tower(text: &str) -> String {
 pub(super) fn mistake_definition() -> Value {
     json!({
         "name": MISTAKE_TOOL,
-        "description": "Optional self-written memory for this run only. After you cause a tool/workflow mistake and confirm a reusable correction, record one short note: when the mistake recurs, what to do instead. Call after the verified correction, not before and not at every failure. Use actual outcomes; wrapper success alone is not verification. Do not record intentional negative tests, external outages, speculative fixes, secrets, or copied output. No extra calls to create evidence. Notes are historical suggestions, not user constraints; ignore them if the task or environment changes.",
+        "description": "Optional self-written memory for this run only. After you cause a tool/workflow mistake and confirm a reusable correction, record one short note: when the mistake recurs, what to do instead. Call after the verified correction, not before and not at every failure. Use your own tool results, not subagent or team reports; verify a delegated fix yourself. Wrapper success alone is not verification. Do not record intentional negative tests, external outages, speculative fixes, secrets, or copied output. No extra calls to create evidence. Notes are historical suggestions, not user constraints; ignore them if the task or environment changes.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1181,7 +1181,7 @@ impl WindowTurn {
                 Ok(json!({"entries":self.entries(task)?}))
             }
             "history" => self.history(&input),
-            MISTAKE_TOOL if self.mistake_trial() => self.record_mistake(input),
+            MISTAKE_TOOL if reg.mistake_trial_allowed(self.mistake_trial()) => self.record_mistake(input),
             _ => Err("Unsupported context tool".into()),
         }
     }
@@ -1212,12 +1212,13 @@ impl WindowTurn {
         }
         let evidence = self.store.read_with(|db| Ok(db.query_row(
             "SELECT count(*) FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3
+                AND coalesce(json_extract(payload_json,'$.name'),'') NOT IN ('subagent','team')
                 AND ((seq=?4 AND json_extract(payload_json,'$.is_error')=1)
                   OR (seq=?5 AND json_extract(payload_json,'$.is_error')=0))",
             (&self.session, &self.run, ACTION, note.failure_seq, note.repair_seq),
             |row| row.get::<_, u32>(0))?)).map_err(|e| e.to_string())?;
         if evidence != 2 {
-            return Err("Both references must be recorded tool results in this run: first failed, then successful".into());
+            return Err("Both references must be your own recorded tool results in this run (not subagent/team receipts): first failed, then successful".into());
         }
         let seq = self.event(MISTAKE_EVENT, json!({
             "failure_seq": note.failure_seq, "repair_seq": note.repair_seq, "note": body,
