@@ -2184,3 +2184,74 @@ fn targeted_verify_keeps_write_exclusion_but_allows_concurrent_gateway_reads() {
     assert_eq!(gateway.lock().unwrap().last_verify_result().unwrap().exit_code, Some(0));
     assert!(write_lock.try_lock().is_ok());
 }
+
+#[test]
+fn read_many_returns_canonical_reads_in_order_and_never_writes() {
+    let (_dir, root, mut gateway) = new_gateway_harness();
+    let a = "a\r\n中文\r\nend";
+    let b = "pub fn answer() {}\n";
+    fs::write(root.join("a"), a).unwrap();
+    fs::write(root.join("b.rs"), b).unwrap();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    gateway.begin_batch(BatchOptions::default()).unwrap();
+    let ordinary = runner.exec("serial", r#"
+        const rows = await Promise.all([h.read('b.rs',{outline_only:true}), h.read('a',{start:2,end:2}), h.read('b.rs')]);
+        return {rows,raw:rows[1].content};
+    "#, None, None, &mut gateway).unwrap();
+    let many = runner.exec("many", r#"
+        const rows = await h.read_many([{path:'b.rs',outline_only:true}, {path:'a',start:2,end:2}, 'b.rs']);
+        return {rows,raw:rows[1].content};
+    "#, None, None, &mut gateway).unwrap();
+    assert!(ordinary.ok && many.ok, "{ordinary:?} {many:?}");
+    assert_eq!(many.value, ordinary.value);
+    assert_eq!(many.value["raw"], "中文\r\n");
+    assert_eq!(many.value["rows"][1]["numbered_content"], "2: 中文");
+    assert!(many.value["rows"][1].get("content").is_none());
+
+    let bad = runner.exec("bad", r#"
+        await h.read_many(['a',{path:'b.rs',content:'not a write'}]);
+        await h.write('never-created','not reached');
+    "#, None, None, &mut gateway).unwrap();
+    assert!(!bad.ok);
+    assert_eq!(bad.error.unwrap().code, "INVALID_ARGUMENT");
+    assert!(!root.join("never-created").exists());
+
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let err = RunCodeHost::call_tool(&mut gateway, "h.read_many",
+        serde_json::json!({"reads":[{"path":"a"},{"path":"b.rs"}]}), Some(cancelled)).unwrap_err();
+    assert!(matches!(err, ToolsError::Cancelled(_)));
+    assert_eq!(fs::read_to_string(root.join("a")).unwrap(), a);
+    assert_eq!(fs::read_to_string(root.join("b.rs")).unwrap(), b);
+    assert!(gateway.commit_batch().unwrap().changes.is_empty());
+}
+
+#[test]
+#[ignore = "offline warm-runner comparison; not a latency gate"]
+fn read_many_compare_native_file_elapsed() {
+    let (_dir, root, mut gateway) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    let files = (0..6).map(|i| format!("source-{i}.txt")).collect::<Vec<_>>();
+    for name in &files {
+        fs::write(root.join(name), format!("{name}\n{}", format!("{}\n", "x".repeat(100)).repeat(5000))).unwrap();
+    }
+    let prefix = format!("const files = {}; ", serde_json::to_string(&files).unwrap());
+    let scripts = [
+        "const rows = await Promise.all(files.map(p=>h.read(p,{start:1,end:3})));",
+        "const rows = await h.read_many(files.map(path=>({path,start:1,end:3})));"
+    ].map(|script| format!("{prefix}{script} return rows.map(r=>[r.blake3,r.content]);"));
+    let mut samples = [Vec::new(),Vec::new()];
+    let mut expected = None;
+    for round in 0..12 {
+        for index in [round%2, 1-round%2] {
+            let start = std::time::Instant::now();
+            let r = runner.exec(&format!("compare-{round}-{index}"), &scripts[index], None, None, &mut gateway).unwrap();
+            let micros = start.elapsed().as_micros();
+            assert!(r.ok, "{r:?}");
+            assert_eq!(expected.get_or_insert_with(|| r.value.clone()), &r.value);
+            if round != 0 { samples[index].push(micros); }
+        }
+    }
+    for v in &mut samples { v.sort_unstable(); }
+    eprintln!("warm file fixture median: Promise.all={} us read_many={} us; n={} each",samples[0][5],samples[1][5],samples[0].len());
+}

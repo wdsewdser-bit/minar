@@ -388,6 +388,23 @@ impl SessionRunCodeHost {
         if let Some(obj) = args.as_object_mut() {
             obj.remove("_object_overload");
         }
+        if tool == "h.read_many" {
+            let batch = self.call_tool_inner(tool, args.clone(), cancel, bash);
+            if let Ok(Value::Array(items)) = batch {
+                // Keep observations, hot files, dedup and progress on the serial host, in order.
+                // No read is credited when the whole callback failed or was cancelled.
+                let mut results = Vec::with_capacity(items.len());
+                for (i, value) in items.into_iter().enumerate() {
+                    let input = &args["reads"][i];
+                    let value = self.observe_callback("h.read", input, Ok(value))?;
+                    self.h_summary.record_call("read", &HSummaryTracker::extract_meta("read", input), Ok(&value));
+                    results.push(value);
+                }
+                return Ok(Value::Array(results));
+            }
+            self.h_summary.record_call(canonical, &meta, batch.as_ref());
+            return batch;
+        }
         let res = self.call_tool_inner(tool, args, cancel, bash);
         self.h_summary.record_call(canonical, &meta, res.as_ref());
         res
@@ -410,13 +427,25 @@ impl SessionRunCodeHost {
             ));
         }
 
-        let name = tool.strip_prefix("h.").unwrap_or(tool);
+        // read_many is private to run_code and can only issue ordinary checked reads.
+        let name = if tool == "h.read_many" { "read" } else { tool.strip_prefix("h.").unwrap_or(tool) };
         if let Some(allow_session_logs) = self.readonly_tool_access {
             if !harness_types::features::readonly_tool_allowed(name, allow_session_logs) {
                 return Err(ToolsError::PermissionDenied(format!(
                     "PERMISSION_DENIED: '{tool}' is not available in a readonly session"
                 )));
             }
+        }
+        if tool == "h.read_many" {
+            if !is_supported_gateway_tool("h.read") || is_mutating_tool("h.read") {
+                return Err(ToolsError::PermissionDenied("read_many requires read-only file access".into()));
+            }
+            let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
+            let values = harness_tools::read_many(&root, &args, cancel.as_ref())?;
+            if self.async_cancel.is_cancelled() {
+                return Err(ToolsError::Cancelled("CANCELLED: read_many".into()));
+            }
+            return Ok(values);
         }
         if name == "session_logs" {
             if self.readonly_tool_access != Some(true) {
@@ -1051,6 +1080,38 @@ mod tests {
         assert!(!serialized.contains("a.rs"));
         assert!(!serialized.contains("b.rs"));
         assert!(!serialized.contains("c.rs"));
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn read_many_records_ordered_reads_in_a_readonly_session() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        std::fs::write(root.join("a"), "one\ntwo\n").unwrap();
+        std::fs::write(root.join("b"), "other\n").unwrap();
+        let mut runner = SessionToolRunner::new(
+            sid.clone(), "isolated".into(), root.clone(), f.service.store.clone(),
+            Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
+            Arc::new(Mutex::new("deny_unapproved".into())),
+            f.service.dispatcher.clone(), f.service.permissions.clone(),
+        );
+        runner.readonly_tool_access = Some(false);
+        let code = r#"
+            const rows = await h.read_many(['b',{path:'a',start:2,end:2}]);
+            return rows.map(r=>r.content);
+        "#;
+        let res = runner.execute(CallId::new("rc-many"), "run_code".into(), json!({
+            "code": code, "rationale": "Read two independent excerpts without changing files."
+        }), CancellationToken::new()).await;
+        assert!(!res.is_error, "{}", res.output);
+        let result: Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(result["value"], json!(["other\n", "two\n"]));
+        let events = f.events(&sid, "tool.state");
+        let event = events.iter().find(|e| e["call_id"]=="rc-many" && e["state"]=="completed").unwrap();
+        assert_eq!(event["h_summary"]["by_tool"]["read"], 2);
+        assert_eq!(event["h_summary"]["read"]["ranged_calls"], 1);
+        assert_eq!(res.applied_file_changes, 0);
+        assert_eq!(res.hot_files.len(), 2);
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

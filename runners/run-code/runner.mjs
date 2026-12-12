@@ -274,6 +274,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
           } else {
             try {
               const parsed = _JSON_parse(resJson);
+              if (tool === "h.read_many" && _Array_isArray(parsed)) {
+                for (const item of parsed) bridge("registerToolResult", "h.read", item);
+              }
               if ((tool === "h.read" || tool === "h.bash" || tool === "h.grep") && parsed !== null && typeof parsed === "object" && !_Array_isArray(parsed)) {
                 bridge("registerToolResult", tool, parsed);
               }
@@ -371,6 +374,14 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.outline_only !== undefined) payload.outline_only = _Boolean(opts.outline_only);
       }
       return invokeHost("h.read", payload);
+    },
+    read_many: function read_many(files) {
+      if (!_Array_isArray(files) || !files.length || files.length > 64) {
+        return _Promise.reject(makeCodedError("INVALID_ARGUMENT", "read_many expects 1..64 files"));
+      }
+      const reads = [];
+      for (const file of files) reads.push(typeof file === "string" ? { path: file } : file);
+      return invokeHost("h.read_many", { reads });
     },
     grep: function grep(pattern, opts = {}) {
       const payload = { pattern };

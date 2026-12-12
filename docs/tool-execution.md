@@ -10,8 +10,24 @@ SDK calls still share the session execution slot and the runner's transaction
 boundary. In particular, `Promise.all` in a script batches lookups without
 another model response, but the runner dispatches host callbacks through one
 mutable host. It does **not** promise simultaneous disk reads. Removing either
-lock would permit overlapping journals. True parallel read-only scripts require
-independent reader state and an ordered join for cancellation and observations.
+lock would permit overlapping journals.
+
+Use one explicit read-only callback for independent workspace text files:
+
+```js
+const [config, code] = await h.read_many(['config.toml', {path:'src/main.rs', start:1, end:40}]);
+console.log(config.rev_short, code.content);
+```
+
+The host checks every requested path and range before opening any file for
+reading, then uses the ordinary checked reader on bounded, joined workers.
+It returns ordinary read objects in request order. A validation error, read
+failure, or cancellation rejects the group; no partial output counts towards
+progress. File reads are not a coherent filesystem snapshot: check revisions
+before editing. The group is limited to 64 regular files, 8 MiB combined source
+size (including unselected ranges), and 1 MiB combined JSON results. The usual
+model output cap also applies. For attachments, images, or large files use
+individual `h.read` calls. Shell, edits, and other callbacks remain ordered.
 
 The stall gate counts a response once, not once per sibling tool. It credits
 new file revisions and ranges, new search results, and new successful commands.

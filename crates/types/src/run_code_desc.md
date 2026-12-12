@@ -2,6 +2,7 @@ Run an async JavaScript body in a sandbox. Host helpers live on `h`; every h.* c
 
 Files (paths relative to the workspace):
 - h.read(path, {start?, end?, outline_only?}) -> {path, rev_short, blake3, bytes, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines; a start past EOF returns an error with the total line count.
+- h.read_many(['a', {path:'b', start:1, end:20}]) -> ordered h.read results. Parallel regular workspace text files only (up to 64 files, 8 MiB combined source, 1 MiB results); the batch rejects on error. Use h.read for attachments or larger files.
 - h.grep(regex, {path?, glob?, context_lines?, max_matches?}) -> {matches: [{path, line, text, rev_short, before, after}], returned_count, truncated, skipped?: [{path, reason}]}. path may be a directory or one file.
 - h.glob(pattern, {path?, max_files?}) -> {files, returned_count, truncated}.
 - h.edit(path, [{start, end, old_anchor, new_text}], expected_rev) -> {path, after_rev_short, unified_diff, ...} or {path, ok, after_rev_short, line_range?} when compact_edit_ack is enabled. Every hunk uses line numbers of the file as it is now and hunks must not overlap; old_anchor must occur exactly once inside lines start..end, and only that text is replaced; if it misses that range but occurs exactly once in the whole file, the hunk is moved to that occurrence. expected_rev is the rev_short (or blake3) from h.read or h.grep; the next edit of the same file uses the returned after_rev_short.
@@ -16,7 +17,7 @@ Errors and time: a rejected call throws an error with err.code (e.g. STALE_REVIS
 
 Working rules:
 - One program per phase: locate, read, edit and verify inside the same run_code call, joined with variables and if. When information is missing, keep looking in the same program instead of stopping after one lookup.
-- Batch as many ready, independent lookups and checks as practical in the same response. Use one run_code script with Promise.all for independent reads when a shared summary or excerpts suffice. Aim for combined results within about 10% of the remaining context; size by output, not a fixed count. The host may serialize execution. Order dependent steps, writes and shell commands.
+- Batch as many ready, independent lookups and checks as practical in the same response. Use h.read_many for independent file excerpts, or Promise.all for other independent lookups. Aim for combined results within about 10% of the remaining context; size by output, not a fixed count. The host may serialize execution. Order dependent steps, writes and shell commands.
 - When items need separate complete results or the task requires one call per item, send those ready calls together in the same assistant response, one item per call. Do not wait for another response between independent items.
 - Print excerpts by default, but include the full relevant text when required. Do not print an entire helper result object: content overlaps numbered_content and stdout overlaps output (applied_changes is already attached on completion).
 - Locate with h.grep / h.glob first, then read only the start..end range you need.

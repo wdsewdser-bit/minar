@@ -606,7 +606,7 @@ pub fn bridge_tool_definitions(
     if readonly {
         let logs = if allow_session_logs { ", and h.session_logs({limit?, only_errors?, keyword?})" } else { "" };
         run_code["description"] = json!(format!(
-            "Run an async JavaScript body in a readonly sandbox. Only h.read(path, {{start?, end?, outline_only?}}), h.grep(regex, {{path?, glob?, context_lines?, max_matches?}}), h.glob(pattern, {{path?, max_files?}}), h.evidence_slice({{ref?, handle?, anchor?, offset?, limit?}}){logs} are allowed. Always await h.* helpers. All other helpers are denied. Only console.log lines and the return value are returned."
+            "Run an async JavaScript body in a readonly sandbox. Only h.read(path, {{start?, end?, outline_only?}}), h.read_many(['file', {{path,start?,end?,outline_only?}}]) for ordered parallel workspace text reads (64 files, 8 MiB source and 1 MiB response total), h.grep(regex, {{path?, glob?, context_lines?, max_matches?}}), h.glob(pattern, {{path?, max_files?}}), h.evidence_slice({{ref?, handle?, anchor?, offset?, limit?}}){logs} are allowed. Always await h.* helpers. All other helpers are denied. Only console.log lines and the return value are returned."
         ));
         run_code["parameters"]["properties"].as_object_mut().unwrap().remove("squash_transaction");
     }

@@ -14,6 +14,8 @@ pub mod jobs;
 pub mod journal;
 pub mod mcp;
 mod model_view;
+mod read_many;
+pub use read_many::read_many;
 pub mod output_summary;
 pub mod preflight;
 pub mod proof_carrying_patch;

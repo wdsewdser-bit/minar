@@ -112,6 +112,9 @@ impl RunCodeHost for ToolGateway {
         args: Value,
         cancel: Option<CancelToken>,
     ) -> Result<Value, ToolsError> {
+        if tool == "h.read_many" {
+            return crate::read_many(self.workspace_root(), &args, cancel.as_ref());
+        }
         let val = self.call_tool_with_cancel(tool, args, cancel)?;
         let feat = self.features().clone();
         if feat.compact_edit_ack && matches!(tool, "edit" | "h.edit" | "write" | "h.write") {
