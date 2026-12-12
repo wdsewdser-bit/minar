@@ -1055,19 +1055,27 @@ fn connect_stdio_server(
                         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                             continue;
                         };
-                        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                            if msg.get("method").is_some() {
-                                let resp = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": { "code": -32601, "message": "Method not found" }
-                                });
+                        // 服务器发来的请求：原样回显 id（数字或字符串），ping 回空结果，其余回 -32601。
+                        // Server-to-client request: echo the raw id; answer ping, reject the rest.
+                        if let Some(method) = msg.get("method") {
+                            if let Some(id) = msg.get("id").filter(|v| !v.is_null()) {
+                                let resp = if method == "ping" {
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                                } else {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32601, "message": "Method not found" }
+                                    })
+                                };
                                 if let Ok(mut s) = serde_json::to_string(&resp) {
                                     s.push('\n');
                                     let _ = writer_tx.try_send(s);
                                 }
-                                continue;
                             }
+                            continue;
+                        }
+                        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
                             let waiter = stdout_pending.lock().expect("pending").remove(&id);
                             if let Some(tx) = waiter {
                                 if let Some(err_obj) = msg.get("error").filter(|v| !v.is_null()) {
@@ -1407,5 +1415,50 @@ mod tests {
         assert!(err.contains("MCP initialize failed"), "{err}");
         // 显式 teardown + Drop 只能真正清理一次（第二次曾按陈旧 PID 走 ToolHelp 杀树）。
         assert_eq!(TEARDOWN_RUNS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn server_ping_and_string_id_requests_get_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ping_server.mjs");
+        std::fs::write(&script, r#"
+import readline from 'node:readline';
+const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
+let initId;
+const seen = {};
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    initId = msg.id;
+    send({ id: 'p1', method: 'ping' });
+    send({ id: 'r1', method: 'roots/list' });
+    send({ id: 7, method: 'sampling/createMessage', params: {} });
+  } else if (msg.method === 'tools/list') {
+    send({ id: msg.id, result: { tools: [{ name: 'demo', inputSchema: { type: 'object' } }] } });
+  } else if (!msg.method) {
+    seen[msg.id] = msg;
+    if (Object.keys(seen).length === 3) {
+      const ok = JSON.stringify(seen.p1.result) === '{}'
+        && seen.r1.error?.code === -32601 && seen[7].error?.code === -32601;
+      send(ok
+        ? { id: initId, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'ping', version: '1' } } }
+        : { id: initId, error: { code: -32000, message: 'bad replies: ' + JSON.stringify(seen) } });
+    }
+  }
+}
+"#).unwrap();
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "node".to_owned(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: 5,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        };
+        let conn = connect_stdio_server("ping", &cfg, &|| false)
+            .unwrap_or_else(|e| panic!("server requests must be answered: {e}"));
+        assert_eq!(conn.tools.len(), 1);
     }
 }
