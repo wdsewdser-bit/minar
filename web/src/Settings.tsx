@@ -604,15 +604,14 @@ export function Settings(props: SettingsProps) {
                   <>
                     <div class="row">
                       <div class="row-l"><div>自动记错</div><div class="row-d">
-                        仅「{session().title}」。Claude SDK 执行模型验证修正后自行写笔记，只在同一次运行换窗时保留。需要开启 Claude 回合内换窗和长对话历史压缩，并关闭子代理。保存后下次运行生效。
+                        仅「{session().title}」。Claude SDK 执行模型验证修正后自行写笔记，只在同一次运行换窗时保留。需要开启 Claude 回合内换窗和长对话历史压缩。可以和子代理同时开启，但不会直接记入子代理的报告。保存后下次运行生效。
                       </div></div>
                       <Toggle label="自动记错" checked={currentSessionFlags()?.enable_mistake_notes === true}
-                        disabled={featuresUnavailable() || !session().editable || sessionExperimentSaving() || !currentSessionFlags()
-                          || (currentSessionFlags()?.enable_subagents !== false && !currentSessionFlags()?.enable_mistake_notes)}
+                        disabled={featuresUnavailable() || !session().editable || sessionExperimentSaving() || !currentSessionFlags()}
                         onChange={v => void changeSessionExperiment({ enable_mistake_notes: v })} />
                     </div>
                     <div class="row">
-                      <div class="row-l"><div>允许子代理</div><div class="row-d">只影响这个会话。开启时，自动记错不生效。</div></div>
+                      <div class="row-l"><div>允许子代理</div><div class="row-d">只影响这个会话。可与自动记错同时开启。</div></div>
                       <Toggle label="当前会话允许子代理" checked={Boolean(currentSessionFlags() && currentSessionFlags()?.enable_subagents !== false)}
                         disabled={featuresUnavailable() || !session().editable || sessionExperimentSaving() || !currentSessionFlags()}
                         onChange={v => void changeSessionExperiment({ enable_subagents: v })} />

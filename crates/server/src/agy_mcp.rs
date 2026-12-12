@@ -79,9 +79,10 @@ struct SessionMcpRegistration {
 }
 
 impl SessionMcpRegistration {
-    fn mistake_trial_allowed(&self, opted_in: bool, subagents_enabled: bool) -> bool {
-        opted_in && !self.is_subagent && !subagents_enabled
-            && !self.team_root && !self.team_child && !self.team_lead
+    fn mistake_trial_allowed(&self, opted_in: bool) -> bool {
+        // Allowing dispatch does not turn the main executor into a child or team participant.
+        opted_in && !self.is_subagent
+            && !self.team_child && !self.team_lead
             && self.tool_runner.readonly_tool_access().is_none()
     }
 
@@ -473,7 +474,7 @@ impl AgyMcpServer {
         let reg = sessions.get(session).filter(|r| r.actor.is_some() && (r.is_subagent || r.tool_runner.readonly_tool_access().is_none()))?;
         let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
         let has_mistake_trial = base.tools.iter().any(|t| t["name"] == window::MISTAKE_TOOL);
-        let mistake_trial = reg.mistake_trial_allowed(features.enable_mistake_notes, features.enable_subagents);
+        let mistake_trial = reg.mistake_trial_allowed(features.enable_mistake_notes);
         if has_window && has_mistake_trial == mistake_trial {
             return Some((base.id.clone(), mistake_trial)); // Fork already has the exact SDK directory.
         }
@@ -690,7 +691,7 @@ async fn execute_mcp_tool(
     let job_control = req.tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
     let window = reg.window.as_ref().filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v|v.to_str().ok()) == Some(w.catalog.as_str()));
     let window_tool = window.filter(|turn| window::tool(&req.tool)
-        && (req.tool != window::MISTAKE_TOOL || turn.mistake_trial()));
+        && (req.tool != window::MISTAKE_TOOL || reg.mistake_trial_allowed(turn.mistake_trial())));
     let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
     let deploy = hot::deployer_for(&inner, &reg, &req.tool, &headers);
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
