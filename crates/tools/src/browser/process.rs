@@ -8,13 +8,31 @@ use std::{
 };
 
 pub fn executable() -> Result<PathBuf> {
-    for product in [
-        "Microsoft/Edge/Application/msedge.exe",
-        "Google/Chrome/Application/chrome.exe",
-    ] {
-        for root in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
-            if let Some(root) = std::env::var_os(root) {
-                let p = PathBuf::from(root).join(product);
+    if cfg!(windows) {
+        for product in [
+            "Microsoft/Edge/Application/msedge.exe",
+            "Google/Chrome/Application/chrome.exe",
+        ] {
+            for root in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
+                if let Some(root) = std::env::var_os(root) {
+                    let p = PathBuf::from(root).join(product);
+                    if p.is_file() {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(p) = std::env::var_os("PATH").and_then(|path| find_on_path(&path)) {
+            return Ok(p);
+        }
+        if cfg!(target_os = "macos") {
+            for app in [
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ] {
+                let p = PathBuf::from(app);
                 if p.is_file() {
                     return Ok(p);
                 }
@@ -22,6 +40,23 @@ pub fn executable() -> Result<PathBuf> {
         }
     }
     Err("System Edge/Chrome not found".into())
+}
+
+/// Linux/macOS installs put the browser launcher on PATH rather than under Program Files.
+fn find_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    const NAMES: [&str; 6] = [
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ];
+    NAMES.iter().find_map(|name| {
+        std::env::split_paths(path)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    })
 }
 
 pub struct LocalProcess {
@@ -268,5 +303,22 @@ impl Drop for Starting {
         if let Some(p @ Process::Keeper { .. }) = self.0.as_mut() {
             p.terminate();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_on_path_locates_chromium_launchers() {
+        let empty = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let chromium = bin.path().join("chromium");
+        std::fs::write(&chromium, "").unwrap();
+        let path = std::env::join_paths([empty.path(), bin.path()]).unwrap();
+        assert_eq!(find_on_path(&path), Some(chromium));
+        let path = std::env::join_paths([empty.path()]).unwrap();
+        assert_eq!(find_on_path(&path), None);
     }
 }
