@@ -2425,6 +2425,17 @@ export function App() {
                   return project_tiers;
                 } : undefined}
                 onSaveTier={async (scope, binding, workspaceId) => { await client.mutate("tier.set", buildTierSetParams(scope, binding, workspaceId)); if (scope === "machine") dispatch({ type: "tiers.updated", tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)) }); }}
+                sessionExperiment={activeSession() ? {
+                  id: activeSession()!.session_id,
+                  title: activeSession()!.title,
+                  editable: ready() && !activeArchived() && !running() && !sending()
+                    && (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("send"),
+                } : undefined}
+                loadSessionExperiment={async (id) =>
+                  (await client.call<{ features: { enable_mistake_notes?: boolean; enable_subagents?: boolean } }>("features.get", { scope: "session", id })).features}
+                saveSessionExperiment={async (id, patch) => {
+                  await client.mutate("features.set", { scope: "session", id, patch });
+                }}
                 onSaveFeatures={async (req, next) => {
                   if (req.kind === "preset") await client.mutate("features.set", { scope: "machine", preset: req.preset }, { dedupeKey: `features.set:preset:${req.preset}` });
                   else await client.mutate("features.set", { scope: "machine", patch: req.patch });

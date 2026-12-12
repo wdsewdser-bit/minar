@@ -233,6 +233,7 @@ impl RuntimeService {
         let mut features = self.load_features("machine", "default")?;
         // The machine kill switch is evaluated live, not copied into a new session opt-out.
         features.enable_turn_quota = true;
+        features.enable_mistake_notes = false;
         if let Some(ov) = params.get("features_override").filter(|v| !v.is_null()) {
             let patch: HarnessFeaturesPatch = serde_json::from_value(ov.clone())?;
             features.apply_patch(&patch);

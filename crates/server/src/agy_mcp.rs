@@ -12,7 +12,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use harness_runtime::actor::{BoxFuture, SessionActorHandle, ToolRunner, ToolExecResult};
 use harness_types::features::{bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed};
-use harness_types::CallId;
+use harness_types::{CallId, HarnessFeatures};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -79,6 +79,12 @@ struct SessionMcpRegistration {
 }
 
 impl SessionMcpRegistration {
+    fn mistake_trial_allowed(&self, opted_in: bool, subagents_enabled: bool) -> bool {
+        opted_in && !self.is_subagent && !subagents_enabled
+            && !self.team_root && !self.team_child && !self.team_lead
+            && self.tool_runner.readonly_tool_access().is_none()
+    }
+
     fn builtins(&self) -> Vec<Value> {
         let readonly = self.tool_runner.readonly_tool_access();
         bridge_tool_definitions(
@@ -462,17 +468,22 @@ impl AgyMcpServer {
         Ok(PinnedBridgeCatalog { id, tools })
     }
 
-    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog) -> Option<String> {
+    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog, features: &HarnessFeatures) -> Option<(String, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session).filter(|r| r.actor.is_some() && (r.is_subagent || r.tool_runner.readonly_tool_access().is_none()))?;
-        if base.tools.iter().any(|t| t["name"] == "ledger_append") {
-            return Some(base.id.clone()); // Fork already has the exact SDK directory.
+        let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
+        let has_mistake_trial = base.tools.iter().any(|t| t["name"] == window::MISTAKE_TOOL);
+        let mistake_trial = reg.mistake_trial_allowed(features.enable_mistake_notes, features.enable_subagents);
+        if has_window && has_mistake_trial == mistake_trial {
+            return Some((base.id.clone(), mistake_trial)); // Fork already has the exact SDK directory.
         }
-        let mut tools = base.tools.to_vec();
-        tools.extend(window::definitions());
+        let mut tools: Vec<_> = base.tools.iter()
+            .filter(|t| t["name"] != window::MISTAKE_TOOL).cloned().collect();
+        if !has_window { tools.extend(window::definitions()); }
+        if mistake_trial { tools.push(window::mistake_definition()); }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
         reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into());
-        Some(id)
+        Some((id, mistake_trial))
     }
 
     pub(crate) fn idle_claude_window(&self, session: &str) -> Option<Arc<window::WindowTurn>> {
@@ -678,7 +689,8 @@ async fn execute_mcp_tool(
         }));
     let job_control = req.tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
     let window = reg.window.as_ref().filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v|v.to_str().ok()) == Some(w.catalog.as_str()));
-    let window_tool = window.filter(|_| window::tool(&req.tool));
+    let window_tool = window.filter(|turn| window::tool(&req.tool)
+        && (req.tool != window::MISTAKE_TOOL || turn.mistake_trial()));
     let team_tool = req.tool == "team" && (reg.team_root || reg.team_child);
     let deploy = hot::deployer_for(&inner, &reg, &req.tool, &headers);
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())

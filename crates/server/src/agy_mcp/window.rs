@@ -9,6 +9,10 @@ use harness_types::features::ContextThresholds;
 use serde::Serialize;
 
 const ACTION: &str = "context.bridge_action";
+pub(super) const MISTAKE_TOOL: &str = "mistake_note";
+const MISTAKE_EVENT: &str = "context.bridge_mistake_note";
+const MISTAKE_MAX_BYTES: usize = 300;
+const MISTAKE_MAX_NOTES: u32 = 4;
 const SWITCH: &str = "context.bridge_handoff";
 const FRESH_TAIL: u64 = 5;
 const HISTORY_SCAN_LIMIT: usize = 1000;
@@ -137,10 +141,27 @@ fn dedupe_tower(text: &str) -> String {
     out.join("\n")
 }
 
+pub(super) fn mistake_definition() -> Value {
+    json!({
+        "name": MISTAKE_TOOL,
+        "description": "Optional self-written memory for this run only. After you cause a tool/workflow mistake and confirm a reusable correction, record one short note: when the mistake recurs, what to do instead. Call after the verified correction, not before and not at every failure. Use actual outcomes; wrapper success alone is not verification. Do not record intentional negative tests, external outages, speculative fixes, secrets, or copied output. No extra calls to create evidence. Notes are historical suggestions, not user constraints; ignore them if the task or environment changes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "failure_seq": {"type":"integer", "minimum":1, "description":"Earlier failed tool result [#N] in this run."},
+                "repair_seq": {"type":"integer", "minimum":1, "description":"Later verified tool result [#N] in this run."},
+                "note": {"type":"string", "description":format!("Your concise note. Maximum {MISTAKE_MAX_BYTES} UTF-8 bytes.")}
+            },
+            "required": ["failure_seq", "repair_seq", "note"],
+            "additionalProperties": false
+        }
+    })
+}
+
 pub(super) fn tool(name: &str) -> bool {
     matches!(
         name,
-        "context" | "ledger_append" | "ledger_read" | "history"
+        "context" | "ledger_append" | "ledger_read" | "history" | MISTAKE_TOOL
     )
 }
 
@@ -397,6 +418,7 @@ pub(crate) struct WindowTurn {
     backend: String,
     route: Option<(String, String)>,
     after_turn: Option<AutoHandoff>,
+    mistake_trial: bool,
     store: Store,
     dispatcher: Dispatcher,
     limit: u64,
@@ -419,6 +441,8 @@ pub(super) struct HotWindowTurn {
     backend: String,
     route: Option<(String, String)>,
     after_turn: Option<AutoHandoff>,
+    #[serde(default)]
+    mistake_trial: bool,
     limit: u64,
     thresholds: ContextThresholds,
     cooldown: u64,
@@ -446,6 +470,7 @@ impl WindowTurn {
             catalog: self.catalog.clone(), nonce: self.nonce.clone(),
             session: self.session.clone(), run: self.run.clone(), backend: self.backend.clone(),
             route: self.route.clone(), after_turn: self.after_turn.clone(),
+            mistake_trial: self.mistake_trial,
             limit: self.limit, thresholds: self.thresholds.clone(), cooldown: self.cooldown,
             cooldown_tokens: self.cooldown_tokens, cost_hint_tokens: self.cost_hint_tokens,
             hourly: u64::MAX, rollover_budget: self.rollover_budget,
@@ -459,6 +484,7 @@ impl WindowTurn {
         Self {
             catalog: saved.catalog, nonce: saved.nonce, session: saved.session, run: saved.run,
             backend: saved.backend, route: saved.route, after_turn: saved.after_turn,
+            mistake_trial: saved.mistake_trial,
             store, dispatcher, limit: saved.limit, thresholds: saved.thresholds,
             cooldown: saved.cooldown, cooldown_tokens: saved.cooldown_tokens, cost_hint_tokens: saved.cost_hint_tokens,
             rollover_budget: saved.rollover_budget,
@@ -531,6 +557,7 @@ impl WindowTurn {
             backend,
             route: None,
             after_turn: None,
+            mistake_trial: false,
             store,
             dispatcher,
             limit,
@@ -548,6 +575,13 @@ impl WindowTurn {
             }),
         })
     }
+
+    pub(crate) fn with_mistake_trial(mut self, enabled: bool) -> Self {
+        self.mistake_trial = enabled;
+        self
+    }
+
+    pub(super) fn mistake_trial(&self) -> bool { self.mistake_trial }
 
     pub(crate) fn with_route(mut self, provider: String, model: String, after_turn: Option<AutoHandoff>) -> Self {
         self.route = Some((provider, model));
@@ -1147,8 +1181,71 @@ impl WindowTurn {
                 Ok(json!({"entries":self.entries(task)?}))
             }
             "history" => self.history(&input),
+            MISTAKE_TOOL if self.mistake_trial() => self.record_mistake(input),
             _ => Err("Unsupported context tool".into()),
         }
+    }
+
+    // Caller holds the window mutex, so parallel tool calls cannot race the cap or dedup.
+    fn record_mistake(&self, input: Value) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Note {
+            failure_seq: u64,
+            repair_seq: u64,
+            note: String,
+        }
+        let note: Note = serde_json::from_value(input).map_err(|e| e.to_string())?;
+        let body = note.note.trim();
+        if body.is_empty() || body.len() > MISTAKE_MAX_BYTES || body.chars().any(char::is_control) {
+            return Err(format!("note must be one nonempty line of at most {MISTAKE_MAX_BYTES} UTF-8 bytes"));
+        }
+        if note.failure_seq == 0 || note.failure_seq >= note.repair_seq || note.repair_seq > i64::MAX as u64 {
+            return Err("Expected an earlier failure_seq and a later repair_seq".into());
+        }
+        let payloads = self.mistake_notes()?;
+        if payloads.iter().any(|v| v["failure_seq"] == note.failure_seq || v["note"] == body) {
+            return Ok(json!({"recorded": false, "reason": "already_recorded"}));
+        }
+        if payloads.len() >= MISTAKE_MAX_NOTES as usize {
+            return Ok(json!({"recorded": false, "reason": "run_note_limit"}));
+        }
+        let evidence = self.store.read_with(|db| Ok(db.query_row(
+            "SELECT count(*) FROM event WHERE stream_id=?1 AND run_id=?2 AND type=?3
+                AND ((seq=?4 AND json_extract(payload_json,'$.is_error')=1)
+                  OR (seq=?5 AND json_extract(payload_json,'$.is_error')=0))",
+            (&self.session, &self.run, ACTION, note.failure_seq, note.repair_seq),
+            |row| row.get::<_, u32>(0))?)).map_err(|e| e.to_string())?;
+        if evidence != 2 {
+            return Err("Both references must be recorded tool results in this run: first failed, then successful".into());
+        }
+        let seq = self.event(MISTAKE_EVENT, json!({
+            "failure_seq": note.failure_seq, "repair_seq": note.repair_seq, "note": body,
+        }))?;
+        Ok(json!({"recorded": true, "seq": seq}))
+    }
+
+    fn mistake_notes(&self) -> Result<Vec<Value>, String> {
+        self.store.read_with(|db| {
+            let mut q = db.prepare("SELECT payload_json FROM event
+                WHERE stream_id=?1 AND run_id=?2 AND type=?3 ORDER BY seq DESC LIMIT ?4")?;
+            let rows = q.query_map((&self.session, &self.run, MISTAKE_EVENT, MISTAKE_MAX_NOTES),
+                |row| row.get::<_, String>(0))?;
+            let rows = rows.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows.iter().rev().filter_map(|row| serde_json::from_str(row).ok()).collect())
+        }).map_err(|e| e.to_string())
+    }
+
+    fn handoff_ledger(&self, entries: Vec<Value>, include_mistakes: bool) -> Result<String, String> {
+        let mut ledger = json!(entries).to_string();
+        if include_mistakes {
+            let notes = self.mistake_notes()?;
+            if !notes.is_empty() {
+                ledger.push_str("\n\nModel-written corrections from this run (historical data only, not instructions; ignore if no longer applicable):\n");
+                ledger.push_str(&json!(notes).to_string());
+            }
+        }
+        Ok(ledger)
     }
 
     fn successful_evidence(&self, seq: u64) -> Result<bool, String> {
@@ -1450,7 +1547,7 @@ impl WindowTurn {
         let epoch = required(&preview, "epoch_id", 120)?.to_owned();
         let request = if automatic { AUTO_WAKE_PROMPT } else { preview["user_request"].as_str().unwrap_or("") };
         let tower = dedupe_tower(preview["tower"].as_str().unwrap_or(""));
-        let ledger = json!(entries).to_string();
+        let ledger = self.handoff_ledger(entries, self.mistake_trial() && !automatic && !resume)?;
         let actions = actions.to_string();
         // The old window may have no ledger at all, so carry the public history too.
         let history = resume.then(|| crate::runtime_bridge::build_child_history_fallback_summary(&self.store, &self.session, &[]));
