@@ -431,8 +431,9 @@ pub(super) fn accept_lead_notifications(
 
 fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord], route: Option<(String, String, String)>) -> Result<Option<TurnRequest>> {
     let row = &rows[0];
+    let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
     if route.is_some() && !store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
-        c, &row.session_id, &[], borrow_route(&route), row.kind == "quota.resume", auth::now_ms(),
+        c, &row.session_id, &ids, borrow_route(&route), row.kind == "quota.resume", auth::now_ms(),
     ))? { return Ok(None); }
     let mut prompt = String::new();
     let mut notifications = Vec::new();
@@ -496,7 +497,6 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
         "notification": notification,
     });
     let sid = row.session_id.clone();
-    let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
     let receipt_ids = ids.clone();
     let message_id_tx = message_id.clone();
     let now = auth::now_ms();
