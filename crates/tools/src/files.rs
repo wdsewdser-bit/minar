@@ -1025,7 +1025,7 @@ pub fn resolve_edit_args(
             return Err(ToolsError::InvalidArgument("string hunk `old` must be non-empty".to_owned()));
         }
         let (hay, needle) = (text.replace("\r\n", "\n"), old.replace("\r\n", "\n"));
-        let positions: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
+        let positions = overlapping_match_indices(&hay, &needle);
         if positions.len() != 1 {
             let lines: Vec<usize> = positions
                 .iter()
@@ -1178,7 +1178,7 @@ pub fn prepare_edit(
         let match_count = if hunk.old_anchor.is_empty() {
             0
         } else {
-            range_text.matches(&hunk.old_anchor).count()
+            overlapping_match_indices(&range_text, &hunk.old_anchor).len()
         };
 
         let updated_slice = if match_count == 1 {
@@ -1706,6 +1706,22 @@ fn normalize_crlf_with_map(text: &str) -> (String, Vec<usize>) {
     (norm, map)
 }
 
+/// 返回 needle 的全部出现位置（含相互重叠的出现），供锚点唯一性判断；`match_indices` 会漏掉重叠出现。
+/// All start offsets of `needle` in `hay`, overlapping ones included (`match_indices` skips them).
+fn overlapping_match_indices(hay: &str, needle: &str) -> Vec<usize> {
+    let mut positions = Vec::new();
+    if needle.is_empty() {
+        return positions;
+    }
+    let mut from = 0usize;
+    while let Some(off) = hay[from..].find(needle) {
+        let p = from + off;
+        positions.push(p);
+        from = p + hay[p..].chars().next().map_or(1, char::len_utf8);
+    }
+    positions
+}
+
 fn replace_anchor_with_eol_fallback(
     range_text: &str,
     old_anchor: &str,
@@ -1716,12 +1732,10 @@ fn replace_anchor_with_eol_fallback(
     }
     let norm_anchor = old_anchor.replace("\r\n", "\n");
     let (norm_range, norm_to_orig) = normalize_crlf_with_map(range_text);
-    let mut matches = norm_range.match_indices(&norm_anchor);
-    let (norm_start, matched) = matches.next()?;
-    if matches.next().is_some() {
+    let [norm_start] = overlapping_match_indices(&norm_range, &norm_anchor)[..] else {
         return None;
-    }
-    let norm_end = norm_start + matched.len();
+    };
+    let norm_end = norm_start + norm_anchor.len();
     let orig_start = norm_to_orig[norm_start];
     let orig_end = norm_to_orig[norm_end];
 
@@ -1762,13 +1776,11 @@ fn relocate_unique_anchor(hunk: &EditHunk, lines: &[&str], total_lines: usize) -
     let full = lines.concat();
     let (norm_full, norm_to_orig) = normalize_crlf_with_map(&full);
     let norm_anchor = hunk.old_anchor.replace("\r\n", "\n");
-    let mut found = norm_full.match_indices(&norm_anchor);
-    let (norm_start, matched) = found.next()?;
-    if found.next().is_some() {
+    let [norm_start] = overlapping_match_indices(&norm_full, &norm_anchor)[..] else {
         return None;
-    }
+    };
     let orig_start = norm_to_orig[norm_start];
-    let orig_last = norm_to_orig[norm_start + matched.len()] - 1;
+    let orig_last = norm_to_orig[norm_start + norm_anchor.len()] - 1;
     let mut offset = 0usize;
     let (mut start_line, mut end_line) = (0usize, 0usize);
     for (i, line) in lines.iter().enumerate() {
@@ -2324,6 +2336,35 @@ mod tests {
         .err()
         .expect("ambiguous anchor must still be rejected");
         assert!(format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch"), "{err:?}");
+    }
+
+    #[test]
+    fn edit_anchor_uniqueness_counts_overlapping_occurrences() {
+        let tmp = TempDir::new().expect("tempdir");
+        let initial = b"a\n}\n}\n}\n";
+        fs::write(tmp.path().join("o.rs"), initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+        let is_mismatch = |err: &ToolsError| {
+            format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch")
+        };
+        // "}\n}" 在第 2 行与第 3 行各出现一次（互相重叠），不能当作唯一。
+        let err = resolve_edit_args(tmp.path(), "o.rs", json!([{"old": "}\n}", "new": "X"}]), None, true).unwrap_err();
+        assert!(err.to_string().contains("found 2"), "{err}");
+        let err = prepare_edit(tmp.path(), "o.rs", vec![
+            EditHunk { start: 2, end: 4, old_anchor: "}\n}".into(), new_text: "X".into() },
+        ], &rev).err().expect("overlapping duplicate anchor must be rejected");
+        assert!(is_mismatch(&err), "{err:?}");
+        // CRLF 文件 + LF 锚点走换行回退路径，同样拒绝；范围外重定位也不得选中其一。
+        let crlf = b"a\r\n}\r\n}\r\n}\r\n";
+        fs::write(tmp.path().join("c.rs"), crlf).unwrap();
+        let (_, rev) = compute_blake3(crlf);
+        for (start, end) in [(2, 4), (1, 1)] {
+            let err = prepare_edit(tmp.path(), "c.rs", vec![
+                EditHunk { start, end, old_anchor: "}\n}".into(), new_text: "X".into() },
+            ], &rev).err().expect("overlapping duplicate anchor must be rejected");
+            assert!(is_mismatch(&err), "{err:?}");
+        }
+        assert_eq!(overlapping_match_indices("ééé", "éé"), vec![0, 2]);
     }
 
     #[test]
