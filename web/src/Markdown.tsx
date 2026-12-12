@@ -8,7 +8,8 @@ function safeLink(href:string):string|undefined {
 }
 function inline(text:string,depth=0):JSX.Element {
  if(depth>8)return text;
- const pieces:JSX.Element[]=[];const pattern=/(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^\s)]+\))/g;let at=0;
+ // 链接地址允许一层成对括号（如维基百科词条）/ Link URLs may hold one level of balanced parentheses (e.g. Wikipedia titles).
+ const pieces:JSX.Element[]=[];const pattern=/(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\((?:[^\s()]|\([^\s()]*\))+\))/g;let at=0;
  for(const match of text.matchAll(pattern)){
   const n=match.index??0;pieces.push(text.slice(at,n));const token=match[0];
   if(token.startsWith("\x60"))pieces.push(<code>{token.slice(1,-1)}</code>);

@@ -76,3 +76,9 @@ test("a line opening with inline triple-backtick code is not a fence",async()=>{
  assert.equal(parseBlocks("run\n"+F+"npm install"+F+" then\nmore").length,1);
  const fenced=parseBlocks(F+"js\nx\n"+F);assert.equal(fenced.length,1);assert.equal(fenced[0].kind,"code");assert.equal(fenced[0].lang,"js");
 });
+test("link URLs keep balanced parentheses",()=>{
+ const html=renderToString(()=>Markdown({text:"[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)) end"}));
+ assert.match(html,/href="https:\/\/en.wikipedia.org\/wiki\/Rust_\(programming_language\)"/);assert.doesNotMatch(html,/<\/a>(<!--[^>]*-->)*\)/);
+ assert.match(renderToString(()=>Markdown({text:"[x](https://a.b/c) (aside)"})),/href="https:\/\/a.b\/c"/);
+ assert.doesNotMatch(renderToString(()=>Markdown({text:"[x](javascript:alert(1))"})),/href=/);
+});
