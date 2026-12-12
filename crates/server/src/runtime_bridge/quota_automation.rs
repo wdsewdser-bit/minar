@@ -716,21 +716,26 @@ impl RuntimeService {
         }).collect();
         team::release(&self.store, due, now)?;
         let pending = self.store.read_with(|c| {
-            let mut q = c.prepare("SELECT n.session_id,n.payload FROM job_notification n JOIN session s ON s.id=n.session_id
-               WHERE n.delivered_at IS NULL AND n.kind IN ('quota.wrap','quota.handoff','quota.resume') AND s.state IN ('idle','running')
-               AND NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||n.session_id)
+            let mut q = c.prepare("SELECT n.session_id,n.payload,n.id,
+               NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||n.session_id)
                AND NOT EXISTS(SELECT 1 FROM quota_wait w WHERE w.session_id=n.session_id AND w.rejected=1
-                   AND w.account=json_extract(n.payload,'$.quota_account'))")?;
-            let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                   AND w.account=json_extract(n.payload,'$.quota_account'))
+               FROM job_notification n JOIN session s ON s.id=n.session_id
+               WHERE n.delivered_at IS NULL AND n.kind IN ('quota.wrap','quota.handoff','quota.resume') AND s.state IN ('idle','running')")?;
+            let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?)))?;
             Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
         })?;
-        let sessions: BTreeSet<_> = pending
-            .into_iter()
-            .filter_map(|(sid, payload)| {
-                let payload = serde_json::from_str(&payload).ok()?;
-                (route_matches(&self.registry, &payload) || stale_chatgpt_wrap(&self.registry, &payload)).then_some(sid)
-            })
-            .collect();
+        let mut sessions = BTreeSet::new();
+        for (sid, payload, id, can_wake) in pending {
+            let Ok(payload) = serde_json::from_str(&payload) else { continue; };
+            // Cleanup is not a wake: the old account may already have a rejected wait,
+            // and the worker may still be waiting on its previously admitted notice.
+            if stale_chatgpt_wrap(&self.registry, &payload) {
+                job_notifications::dismiss_rotated_quota_wrap(&self.dispatcher, &sid, &id, now)?;
+            } else if can_wake && route_matches(&self.registry, &payload) {
+                sessions.insert(sid);
+            }
+        }
         for sid in sessions {
             if let Err(error) = self.ensure_session(&sid) {
                 eprintln!("could not wake quota notification for {sid}: {error}");

@@ -72,7 +72,11 @@ export function MessageList(props: MessageListProps) {
   const pinnedItems = createMemo(() => props.session?.pinnedItems);
   const projection = createMemo(() => getSessionTimelineProjection(events()));
   const inputRunIds = createMemo(() => projection().runIdsByUserTurn);
-  const messages = createMemo(() => orderMessagesByRun(rawMessages(), events(), inputRunIds()));
+  const messages = createMemo(() => {
+    const dismissed = projection().dismissedQuotaMessages;
+    const visible = dismissed.size ? rawMessages().filter((m) => m.role !== "system_notification" || !dismissed.has(m.message_id)) : rawMessages();
+    return orderMessagesByRun(visible, events(), inputRunIds());
+  });
   // Live, durable and legacy-final cards can use different layouts but share a fold viewport.
   const thinkingScroll = new Map<string, number>();
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));

@@ -71,6 +71,7 @@ export interface SessionTimelineProjection {
   runIdsByUserTurn: Map<string, string>;
   runStarts: Map<string, string>;
   inputDelivery: Map<string, InputDelivery>;
+  dismissedQuotaMessages: Set<string>;
   turnUsages: Map<string, TurnUsageSummary>;
   quotaTerminal: Map<string, DurableEvent>;
   quotaStarts: Map<string, DurableEvent>;
@@ -108,6 +109,7 @@ function createProjectionAcc(): ProjectionAcc {
     runIdsByUserTurn: new Map(),
     runStarts: new Map(),
     inputDelivery: new Map(),
+    dismissedQuotaMessages: new Set(),
     turnUsages: new Map(),
     quotaTerminal: new Map(),
     quotaStarts: new Map(),
@@ -130,8 +132,22 @@ function createProjectionAcc(): ProjectionAcc {
   };
 }
 
+function dismissedQuotaMessage(e: DurableEvent): string | undefined {
+  return e.type === "input.cancelled" && e.data?.reason === "quota_account_switched"
+    && typeof e.data.message_id === "string" ? e.data.message_id : undefined;
+}
+
 function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   const d = (e.data ?? {}) as Record<string, unknown>;
+  const dismissed = dismissedQuotaMessage(e);
+  if (dismissed && !st.dismissedQuotaMessages.has(dismissed)) {
+    // A queued row may already anchor streaming pieces. Replay once without that
+    // input so hiding the obsolete card never hides the running reply or tools.
+    st.outOfOrder = true;
+    return;
+  }
+  if (dismissed || (e.type === "input.enqueued" && d.role === "system_notification"
+    && st.dismissedQuotaMessages.has(String(d.message_id ?? "")))) return;
   const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
 
   if (e.type === "run.started" && e.run_id && !st.runStarts.has(e.run_id)) {
@@ -333,6 +349,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     runIdsByUserTurn: st.runIdsByUserTurn,
     runStarts: st.runStarts,
     inputDelivery: st.inputDelivery,
+    dismissedQuotaMessages: st.dismissedQuotaMessages,
     turnUsages: st.turnUsages,
     quotaTerminal: st.quotaTerminal,
     quotaStarts: st.quotaStarts,
@@ -363,6 +380,10 @@ export function getSessionTimelineProjection(events: readonly DurableEvent[]): S
   if (st.outOfOrder) {
     const sorted = ensureSortedBySeq(events);
     const rebuilt = createProjectionAcc();
+    for (const e of sorted) {
+      const id = dismissedQuotaMessage(e);
+      if (id) rebuilt.dismissedQuotaMessages.add(id);
+    }
     for (const e of sorted) {
       rebuilt.lastSeq = e.seq ?? "0";
       stepProjection(rebuilt, e);

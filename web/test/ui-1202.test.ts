@@ -367,3 +367,24 @@ test("a notification waiting behind a running turn says it is queued until its o
   assert.equal(getSessionTimelineProjection(started).inputDelivery.get("jn1"), undefined);
   assert.ok(!renderSession(started, "r2").includes("已排队"));
 });
+
+test("account switch removes only the old quota card and keeps the streaming reply", () => {
+  n = 0;
+  const waiting = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "q1" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("input.enqueued", { message_id: "old", input_id: "old-in", role: "system_notification", text: "old account wrap" }),
+    ev("message.part", { message_id: "assistant", kind: "text", text: "still working" }, "r1"),
+  ];
+  assert.match(renderSession(waiting, "r1"), /old account wrap/);
+  const cancelled = [...waiting, ev("input.cancelled", { input_id: "old-in", message_id: "old", reason: "quota_account_switched" }),
+    ev("input.enqueued", { message_id: "fresh", input_id: "fresh-in", role: "system_notification", text: "new account wrap" })];
+  const projected = getSessionTimelineProjection(cancelled);
+  assert.equal(projected.inputDelivery.has("old"), false);
+  assert.equal(projected.runningAnchorByRun.get("r1"), "u1");
+  assert.equal(projected.inputDelivery.has("fresh"), true);
+  const html = renderSession(cancelled, "r1");
+  assert.doesNotMatch(html, /old account wrap/);
+  assert.match(html, /still working/);
+  assert.match(html, /new account wrap/);
+});
