@@ -38,22 +38,22 @@ pub(super) fn tick(runtime: &RuntimeService, cache: &HashMap<String, Vec<Window>
             if chatgpt_has_quota_alternate(&runtime.registry, &target.provider, &target.account) {
                 record_notice(&runtime.dispatcher, &target, window, now, true)?;
             } else {
-                notice(&runtime.dispatcher, &target, Some(&sid), &recipients, window, now, running)?;
+                notice(&runtime.dispatcher, &target, Some(&sid), &recipients, window, now, running, false)?;
             }
         }
     }
     Ok(())
 }
 
-pub(super) fn root_notice(runtime: &RuntimeService, target: &Target, window: Window, now: i64) -> Result<()> {
+pub(super) fn root_notice(runtime: &RuntimeService, target: &Target, window: Window, now: i64, switch: bool) -> Result<()> {
     let running = runtime.store.read_with(|db| Ok(db.query_row(&format!(
         "SELECT EXISTS(SELECT 1 FROM run r WHERE r.session_id=?1 AND {ACTIVE_RUN})"),
         [&target.sid], |r| r.get::<_, bool>(0))?))?;
-    notice(&runtime.dispatcher, target, None, &[], window, now, running)
+    notice(&runtime.dispatcher, target, None, &[], window, now, running, switch)
 }
 
 fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancestors: &[Option<&str>],
-    window: Window, now: i64, running: bool) -> Result<()> {
+    window: Window, now: i64, running: bool, switch: bool) -> Result<()> {
     let target = target.clone();
     let source = source.map(str::to_owned);
     let ancestors: Vec<_> = ancestors.iter().flatten().map(|s| s.to_string()).collect();
@@ -61,11 +61,11 @@ fn notice(dispatcher: &Dispatcher, target: &Target, source: Option<&str>, ancest
     let reset_at = crate::runtime_bridge::turns::format_utc_iso_ms(reset);
     let own_reading = format!("{}已用 {used:.1}%", period.label());
     let branch_reading = format!("一个直属分支的{own_reading}");
-    let own_text = format!("{own_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。{}", match period {
+    let own_text = if switch && running { persistent::SWITCH_NOTICE.to_owned() } else { format!("{own_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。{}", match period {
         Period::Week => "请更新台账后继续；不安排暂停或保活。",
         Period::FiveHour if running => CHILD_WRAP,
         Period::FiveHour => "当前没有运行中的回合；不会为了此提醒新开一轮。",
-    });
+    }) };
     let branch_text = format!("{branch_reading}（提醒生成时的读数）；当时预计于 {reset_at}（UTC）重置。只有受影响的路由需要收尾。");
     dispatcher.commit(|store| Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(()); }
