@@ -203,6 +203,9 @@ flowchart TB
 - **缓存失效守卫（`crates/runtime/src/cache_guard.rs`）**：
   - 监测非预期缓存命中率暴跌，若确认某模型通道不支持无损切换（`lossless_thinking_switch`），将能力降级记录持久化并上报告警（`backend.capability_downgraded`）。
 
+- **Rewind-Squash 离线成本回放**：`cargo test --locked -p harness-runtime --test rewind_tower_contract rewind_squash_cost`。用合成使用量比较同一追加负载下保留热前缀或折叠后的第 1 / 3 / 5 步累计输入成本；读、写、裸输入分开加权。数据缺失时不补零，不把换窗前后不同任务当成同一回放。`context.activated.tokens_freed` 是序列化体积估算，不等于原生实际输入减少，更不是节省金额。
+  - 小幅收缩可在短期更贵；大幅收缩即使首步全冷也能摊回。成本估算不替代预检、原生锚点、明确折叠意图或事务封口。原生锚点若早于两份状态不同的摘要，不应只因为任务 ID 相同就删掉旧状态。回放覆盖了写入已落盘时折叠持久化失败、重放与重试仍保留两份摘要的契约；不以成本调整在线折叠策略或默认配置。缓存守卫只在实际折叠成功并替换活跃窗口后清理基线；原生锚点校验失败、持久化失败不会丢弃尚未完成的核验。
+
 ---
 
 ## 11. 权限、配对与安全隔离
