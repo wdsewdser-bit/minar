@@ -64,7 +64,7 @@ pub struct HarnessFeatures {
     #[serde(default = "crate::browser::default_enabled")]
     pub enable_claude_in_turn_handoff: bool,
     /// Opt-in executor-written corrections for the same Claude SDK run.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enable_mistake_notes: bool,
     /// 正文 <note> 流式顺手记 / Code-fence-aware inline <note> extraction.
     pub enable_inline_notes: bool,

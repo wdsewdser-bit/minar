@@ -617,15 +617,15 @@ async fn mistake_notes_setting_only_changes_the_selected_session() {
     let b = create("mistake-b");
     assert_ne!(a, b);
     let get = |sid: &str| f.service.features_get(json!({"scope":"session", "id":sid})).unwrap()["features"].clone();
-    assert_eq!(get(&a)["enable_mistake_notes"], false);
-    assert_eq!(get(&b)["enable_mistake_notes"], false);
+    assert_eq!(get(&a)["enable_mistake_notes"], Value::Null);
+    assert_eq!(get(&b)["enable_mistake_notes"], Value::Null);
 
     f.service.features_set(&f.admin, ui2_command("mistake-machine", json!({
         "scope":"machine", "patch":{"enable_mistake_notes":true},
     }))).await.unwrap();
-    assert_eq!(f.service.features_get(json!({"scope":"machine"})).unwrap()["features"]["enable_mistake_notes"], false);
+    assert_eq!(f.service.features_get(json!({"scope":"machine"})).unwrap()["features"]["enable_mistake_notes"], Value::Null);
     let c = create("mistake-c");
-    assert_eq!(get(&c)["enable_mistake_notes"], false);
+    assert_eq!(get(&c)["enable_mistake_notes"], Value::Null);
 
     let change = |key: &str, enabled: bool| ui2_command(key, json!({
         "scope":"session", "id":a, "patch":{"enable_mistake_notes":enabled},
@@ -633,9 +633,9 @@ async fn mistake_notes_setting_only_changes_the_selected_session() {
     f.service.features_set(&f.admin, change("mistake-on", true)).await.unwrap();
     assert_eq!(get(&a)["enable_mistake_notes"], true);
     assert_eq!(get(&a)["enable_subagents"], true, "no collateral reconfiguration");
-    assert_eq!(get(&b)["enable_mistake_notes"], false);
+    assert_eq!(get(&b)["enable_mistake_notes"], Value::Null);
     f.service.features_set(&f.admin, change("mistake-off", false)).await.unwrap();
-    assert_eq!(get(&a)["enable_mistake_notes"], false);
-    assert_eq!(get(&b)["enable_mistake_notes"], false);
+    assert_eq!(get(&a)["enable_mistake_notes"], Value::Null);
+    assert_eq!(get(&b)["enable_mistake_notes"], Value::Null);
     f.shutdown().await;
 }
