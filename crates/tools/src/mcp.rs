@@ -263,6 +263,7 @@ struct LiveStdioConnection {
     pid: u32,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
+    torn_down: AtomicBool,
     disconnect_reason: Arc<Mutex<Option<String>>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpRpcError>>>>>,
     stdin_tx: Mutex<Option<mpsc::SyncSender<String>>>,
@@ -388,6 +389,13 @@ impl LiveStdioConnection {
     }
 
     fn teardown(&self) {
+        // 显式 teardown 之后 Drop 还会再调一次；第二次必须是空操作，否则会按已回收的 PID 杀进程树。
+        // Drop runs teardown again after an explicit call; the repeat must be a no-op.
+        if self.torn_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(test)]
+        tests::TEARDOWN_RUNS.with(|c| c.set(c.get() + 1));
         self.alive.store(false, Ordering::Release);
         {
             let mut guard = self.stdin_tx.lock().expect("stdin_tx");
@@ -404,15 +412,20 @@ impl LiveStdioConnection {
             }
         }
         let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
-        if let Some(job) = self.job.lock().expect("job").take() {
+        let job = self.job.lock().expect("job").take();
+        let had_job = job.is_some();
+        if let Some(job) = job {
             let _ = job.terminate(1);
             let _ = job.wait_until_empty_deadline(deadline);
         }
         if let Some(mut child) = self.child.lock().expect("child").take() {
+            if !had_job {
+                // 降级模式（无 Job）：趁仍持有子进程句柄、PID 不可能被复用时按 ToolHelp 清理整棵树。
+                // Degraded mode: walk the tree while the child handle still pins its PID.
+                let _ = terminate_process_tree_toolhelp(self.pid, 1, deadline);
+            }
             let _ = child.kill();
             let _ = bounded_wait(&mut child, deadline);
-        } else if self.pid != 0 {
-            let _ = terminate_process_tree_toolhelp(self.pid, 1, deadline);
         }
         let threads = std::mem::take(&mut *self.threads.lock().expect("threads"));
         for handle in threads {
@@ -1042,19 +1055,27 @@ fn connect_stdio_server(
                         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
                             continue;
                         };
-                        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
-                            if msg.get("method").is_some() {
-                                let resp = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": { "code": -32601, "message": "Method not found" }
-                                });
+                        // 服务器发来的请求：原样回显 id（数字或字符串），ping 回空结果，其余回 -32601。
+                        // Server-to-client request: echo the raw id; answer ping, reject the rest.
+                        if let Some(method) = msg.get("method") {
+                            if let Some(id) = msg.get("id").filter(|v| !v.is_null()) {
+                                let resp = if method == "ping" {
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                                } else {
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": { "code": -32601, "message": "Method not found" }
+                                    })
+                                };
                                 if let Ok(mut s) = serde_json::to_string(&resp) {
                                     s.push('\n');
                                     let _ = writer_tx.try_send(s);
                                 }
-                                continue;
                             }
+                            continue;
+                        }
+                        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
                             let waiter = stdout_pending.lock().expect("pending").remove(&id);
                             if let Some(tx) = waiter {
                                 if let Some(err_obj) = msg.get("error").filter(|v| !v.is_null()) {
@@ -1099,6 +1120,7 @@ fn connect_stdio_server(
         pid,
         next_id: AtomicU64::new(1),
         alive,
+        torn_down: AtomicBool::new(false),
         disconnect_reason,
         pending,
         stdin_tx: Mutex::new(Some(stdin_tx)),
@@ -1362,4 +1384,81 @@ fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static TEARDOWN_RUNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn failed_connect_teardown_then_drop_never_kills_by_stale_pid() {
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "node".to_owned(),
+            args: vec!["-e".to_owned(), "process.exit(0)".to_owned()],
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: 10,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        };
+        TEARDOWN_RUNS.with(|c| c.set(0));
+        // 服务器立即退出 → initialize 失败 → connect 内部 teardown，返回前 Drop 再走一次。
+        let err = connect_stdio_server("stale", &cfg, &|| false)
+            .err()
+            .expect("initialize must fail when the server exits");
+        assert!(err.contains("MCP initialize failed"), "{err}");
+        // 显式 teardown + Drop 只能真正清理一次（第二次曾按陈旧 PID 走 ToolHelp 杀树）。
+        assert_eq!(TEARDOWN_RUNS.with(Cell::get), 1);
+    }
+
+    #[test]
+    fn server_ping_and_string_id_requests_get_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("ping_server.mjs");
+        std::fs::write(&script, r#"
+import readline from 'node:readline';
+const send = msg => console.log(JSON.stringify({ jsonrpc: '2.0', ...msg }));
+let initId;
+const seen = {};
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    initId = msg.id;
+    send({ id: 'p1', method: 'ping' });
+    send({ id: 'r1', method: 'roots/list' });
+    send({ id: 7, method: 'sampling/createMessage', params: {} });
+  } else if (msg.method === 'tools/list') {
+    send({ id: msg.id, result: { tools: [{ name: 'demo', inputSchema: { type: 'object' } }] } });
+  } else if (!msg.method) {
+    seen[msg.id] = msg;
+    if (Object.keys(seen).length === 3) {
+      const ok = JSON.stringify(seen.p1.result) === '{}'
+        && seen.r1.error?.code === -32601 && seen[7].error?.code === -32601;
+      send(ok
+        ? { id: initId, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'ping', version: '1' } } }
+        : { id: initId, error: { code: -32000, message: 'bad replies: ' + JSON.stringify(seen) } });
+    }
+  }
+}
+"#).unwrap();
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "node".to_owned(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: 5,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        };
+        let conn = connect_stdio_server("ping", &cfg, &|| false)
+            .unwrap_or_else(|e| panic!("server requests must be answered: {e}"));
+        assert_eq!(conn.tools.len(), 1);
+    }
 }

@@ -180,7 +180,15 @@ pub fn build_trace_bundle(
     evidence_ref: Option<BlobRef>,
     opts: &TraceBundleOptions,
 ) -> Option<TraceBundle> {
-    let parsed_frames = extract_trace_frames(output);
+    bundle_frames(workspace_root, extract_trace_frames(output), evidence_ref, opts)
+}
+
+fn bundle_frames(
+    workspace_root: &Path,
+    parsed_frames: Vec<ParsedTraceFrame>,
+    evidence_ref: Option<BlobRef>,
+    opts: &TraceBundleOptions,
+) -> Option<TraceBundle> {
     if parsed_frames.is_empty() {
         return None;
     }
@@ -322,7 +330,7 @@ pub fn project_trace_bundle<'a>(
         return base;
     };
 
-    let (is_failure, text, evidence_ref) = match tool_name {
+    let (frames, evidence_ref) = match tool_name {
         "bash" | "h.bash" => {
             let status = raw.get("status").and_then(Value::as_str);
             let exit_code = raw.get("exit_code").and_then(Value::as_i64);
@@ -344,7 +352,7 @@ pub fn project_trace_bundle<'a>(
             let ev_ref = raw
                 .get("output_ref")
                 .and_then(|v| BlobRef::deserialize(v).ok());
-            (failed, combined, ev_ref)
+            (extract_trace_frames(&combined), ev_ref)
         }
         "verify_targets" | "h.verify_targets" => {
             let status = raw.get("status").and_then(Value::as_str);
@@ -352,16 +360,24 @@ pub fn project_trace_bundle<'a>(
             if !failed {
                 return base;
             }
-            let mut snippet_text = String::new();
+            let mut frames = Vec::new();
             if let Some(arr) = raw.get("failure_snippets").and_then(Value::as_array) {
                 for item in arr {
-                    if let Some(file) = item.get("file").and_then(Value::as_str) {
-                        let line = item.get("line").and_then(Value::as_u64).unwrap_or(1);
-                        snippet_text.push_str(&format!("{file}:{line}:\n"));
-                    }
-                    if let Some(msg) = item.get("message").and_then(Value::as_str) {
-                        snippet_text.push_str(msg);
-                        snippet_text.push('\n');
+                    // The structured location already carries the verified
+                    // workspace base. A quoted assertion in the free-form
+                    // snippet is not another location, even if it looks like one.
+                    let path = item.get("path").or_else(|| item.get("file")).and_then(Value::as_str);
+                    let line = item.get("line").and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0);
+                    if let (Some(path), Some(line)) = (path, line) {
+                        frames.push(ParsedTraceFrame {
+                            raw_path: path.to_owned(),
+                            line,
+                            symbol: None,
+                        });
+                    } else if let Some(msg) = item.get("message").and_then(Value::as_str) {
+                        // Older receipts carried unstructured trace text here.
+                        frames.extend(extract_trace_frames(msg));
                     }
                 }
             }
@@ -369,16 +385,12 @@ pub fn project_trace_bundle<'a>(
                 .get("evidence_ref")
                 .or_else(|| raw.get("output_ref"))
                 .and_then(|v| BlobRef::deserialize(v).ok());
-            (failed, snippet_text, ev_ref)
+            (frames, ev_ref)
         }
         _ => return base,
     };
 
-    if !is_failure || text.trim().is_empty() {
-        return base;
-    }
-
-    let Some(bundle) = build_trace_bundle(root, &text, evidence_ref, &TraceBundleOptions::default())
+    let Some(bundle) = bundle_frames(root, frames, evidence_ref, &TraceBundleOptions::default())
     else {
         return base;
     };
