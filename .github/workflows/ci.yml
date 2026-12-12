@@ -57,7 +57,7 @@ jobs:
       - name: Install locked SDK for server loopback fixtures
         run: npm ci --prefix bridge/claude --no-audit --no-fund
       - name: Tools and server unit tests (isolated fixtures, no live providers)
-        run: cargo test --locked -p harness-tools -p harness-server --lib
+        run: cargo test --locked -p harness-tools -p harness-server --lib -- --test-threads=2
         env:
           HARNESS_LIVE_SMOKE: '0'
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
