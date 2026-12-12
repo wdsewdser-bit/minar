@@ -2,7 +2,7 @@
 use crate::{auth, Error, Ingress, Result, Server};
 use axum::{
     body::Bytes,
-    extract::{Path, State},
+    extract::{FromRequest, Path, Request, State},
     http::{header, HeaderMap},
     response::{IntoResponse, Response},
     Extension, Json,
@@ -42,9 +42,14 @@ pub async fn upload(
     Extension(ingress): Extension<Ingress>,
     Path((session, name)): Path<(String, String)>,
     headers: HeaderMap,
-    body: Bytes,
-) -> Result<Json<Value>> {
+    request: Request,
+) -> Result<Response> {
+    // 先鉴权再读取请求体，未认证请求不能让服务端缓冲大块上传 / Authenticate before buffering the body.
     authenticate(&server, &headers, ingress, true)?;
+    let body = match Bytes::from_request(request, &server).await {
+        Ok(body) => body,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     if body.len() > MAX_FILE_BYTES {
         return Err(Error::invalid());
     }
@@ -60,7 +65,8 @@ pub async fn upload(
         .put_attachment(&session, &id, &name, mime, &body, auth::now_ms())?;
     Ok(Json(
         json!({"id":a.id,"session_id":session,"name":a.name,"blob":a.blob,"url":format!("/api/sessions/{session}/attachments/{}",a.id)}),
-    ))
+    )
+    .into_response())
 }
 pub async fn download(
     State(server): State<Server>,

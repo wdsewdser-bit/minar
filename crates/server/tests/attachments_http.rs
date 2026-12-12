@@ -104,6 +104,31 @@ async fn upload_is_authenticated_size_limited_and_owned_by_session() {
     );
 }
 #[tokio::test]
+async fn unauthenticated_upload_is_rejected_before_body_is_read() {
+    use futures_util::StreamExt;
+    let (_d, _s, server, _key) = fixture();
+    // A body that never finishes: the 401 must not wait for it to be buffered.
+    let body = futures_util::stream::once(async {
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x"))
+    })
+    .chain(futures_util::stream::pending());
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/sessions/a/attachments/upload/note.txt")
+        .header("host", "127.0.0.1:18791")
+        .header("authorization", format!("Bearer {}", "0".repeat(64)))
+        .body(Body::from_stream(body))
+        .unwrap();
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.router().oneshot(request),
+    )
+    .await
+    .expect("auth must run before the upload body is read")
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+#[tokio::test]
 async fn cookie_upload_requires_origin_and_csrf() {
     let (_d, _s, server, _key) = fixture();
     let router = server.clone().router();
