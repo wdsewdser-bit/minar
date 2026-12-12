@@ -977,6 +977,80 @@ fn record_tier1_diagnostic(
     diagnostics.push(diag);
 }
 
+/// 去掉字符串字面量之外的 `//`、`/* */` 注释与 `}`/`]` 前的尾逗号（JSONC → JSON），保留换行以维持行号。
+/// Strip JSONC comments and trailing commas outside string literals, keeping newlines so line numbers hold.
+fn strip_jsonc(text: &str) -> String {
+    let mut no_comments = Vec::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = chars.next() {
+        if in_str {
+            no_comments.push(c);
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    no_comments.push(next);
+                }
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_str = true;
+                no_comments.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                while chars.peek().is_some_and(|&n| n != '\n') {
+                    chars.next();
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = '\0';
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        no_comments.push('\n');
+                    }
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                }
+            }
+            _ => no_comments.push(c),
+        }
+    }
+
+    let mut out = String::with_capacity(no_comments.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut prev_significant = '\0';
+    for (i, &c) in no_comments.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+        } else if c == ',' && !matches!(prev_significant, '{' | '[' | ',') {
+            let next = no_comments[i + 1..].iter().find(|n| !n.is_whitespace());
+            if matches!(next, Some('}' | ']')) {
+                continue;
+            }
+        }
+        if !c.is_whitespace() {
+            prev_significant = c;
+        }
+        out.push(c);
+    }
+    out
+}
+
 // One worker, one deadline, one check of each file's final on-disk state.
 // Publish completed checks as we go: a later timeout cannot erase earlier
 // findings, and unvisited files remain skipped rather than inheriting a pass.
@@ -1062,7 +1136,10 @@ fn run_tier1_files_until_deadline(
                     TierCheckResult::Failed { diagnostics }
                 };
             }
-            if let Err(err) = serde_json::from_str::<serde_json::Value>(&text) {
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            if serde_json::from_str::<serde_json::Value>(text).is_ok() {
+                // 严格 JSON 通过 / Strict JSON passes.
+            } else if let Err(err) = serde_json::from_str::<serde_json::Value>(&strip_jsonc(text)) {
                 record_tier1_diagnostic(
                     &mut diagnostics,
                     partial_diagnostics,
@@ -1073,6 +1150,9 @@ fn run_tier1_files_until_deadline(
                         message: format!("invalid JSON: {err}"),
                     },
                 );
+            } else {
+                // 仅在去掉注释/尾逗号后才合法（tsconfig.json 等 JSONC）：拿不准，标 skipped。
+                any_skipped = true;
             }
             if time_left().is_zero() {
                 return if diagnostics.is_empty() {
