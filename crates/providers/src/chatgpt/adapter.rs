@@ -130,14 +130,23 @@ impl RequestProvider for ChatGptProvider {
             if request.provider_id.0 != "chatgpt" {
                 return Err(provider_auth(AuthError::IdentityMismatch));
             }
+            let persistent = super::persistent::is_wire(&request.payload);
+            if persistent && url != super::native::RESPONSES_URL {
+                return Err(super::persistent::unavailable());
+            }
             let mut credential = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 result = auth.access_credential(unix_now()) => result.map_err(provider_auth)?,
             };
             let mut refreshed = false;
+            let mut retry_policy = config.retry_policy.clone();
+            if persistent {
+                // A failed connection is not proof that a long inference was never admitted.
+                retry_policy.max_retries = 0;
+            }
             let response = loop {
-                let spec = HttpRequestSpec {
+                let mut spec = HttpRequestSpec {
                     url: url.clone(),
                     headers: vec![
                         ("content-type".into(), "application/json".into()),
@@ -151,7 +160,10 @@ impl RequestProvider for ChatGptProvider {
                     ],
                     body: request.payload.clone(),
                 };
-                match post_preserving_auth_status(&transport, spec, &config.retry_policy, cancel.clone()).await {
+                if persistent {
+                    spec.headers.push((super::persistent::LITE_HEADER.into(), "true".into()));
+                }
+                match post_preserving_auth_status(&transport, spec, &retry_policy, cancel.clone()).await {
                     Ok(r) => break r,
                     Err(RequestFailure::Status(failure)) if failure.status == 403 => {
                         // 模型权限不足只拒绝本次请求，不使账号凭据失效。
@@ -182,7 +194,7 @@ impl RequestProvider for ChatGptProvider {
                 response.stream,
                 decoder,
                 cancel,
-                config.http_timeouts.stream_idle_timeout,
+                if persistent { std::time::Duration::from_secs(86_400) } else { config.http_timeouts.stream_idle_timeout },
             ))
         })
     }

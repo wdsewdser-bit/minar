@@ -57,6 +57,8 @@ pub enum ThinkingLevel {
     XHigh,
     /// 最高思考 / Maximum thinking effort.
     Max,
+    /// Native GPT-6.3 persistent reasoning, not an automatic effort tier.
+    Persistent,
 }
 
 /// 越级/切换模型或思考强度的有效时长 / Lifetime of a model or thinking override.

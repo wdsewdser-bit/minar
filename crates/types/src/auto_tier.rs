@@ -39,7 +39,7 @@ pub struct TierDecision {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TierHistory {candidate:Option<(AutoTierMode,u8,u8)>,streak:u8}
-fn effort_rank(e:ThinkingLevel)->u8 {match e {ThinkingLevel::Off=>0,ThinkingLevel::Low=>1,ThinkingLevel::Medium=>2,ThinkingLevel::High=>3,ThinkingLevel::XHigh=>4,ThinkingLevel::Max=>5}}
+fn effort_rank(e:ThinkingLevel)->u8 {match e {ThinkingLevel::Off=>0,ThinkingLevel::Low=>1,ThinkingLevel::Medium=>2,ThinkingLevel::High=>3,ThinkingLevel::XHigh=>4,ThinkingLevel::Max|ThinkingLevel::Persistent=>5}}
 impl TierHistory {
  fn choose(&mut self,mode:AutoTierMode,current:u8,suggested:Option<u8>,explicit:bool,cost:bool,n:u8)->(bool,&'static str) {
   if explicit {self.reset();return (false,"explicit_selection");}
@@ -70,7 +70,7 @@ pub fn decision_input(tier:Tier,effort:ThinkingLevel,user:&str,assistant:&str)->
  serde_json::json!({"current_tier":tier,"current_effort":effort,"user_message":user.chars().take(8000).collect::<String>(),"previous_assistant_tail":tail}).to_string()
 }
 pub fn relative_tier(current:Tier,direction:&str)->Tier {match direction {"up"=>match current {Tier::Low=>Tier::Med,Tier::Med=>Tier::High,_=>current},"down"=>match current {Tier::High=>Tier::Med,Tier::Med=>Tier::Low,_=>current},_=>current}}
-pub fn relative_effort(current:ThinkingLevel,direction:&str)->ThinkingLevel {use ThinkingLevel::*;match direction {"up"=>match current {Off=>Low,Low=>Medium,Medium=>High,High=>XHigh,XHigh=>Max,Max=>Max},"down"=>match current {Max=>XHigh,XHigh=>High,High=>Medium,Medium=>Low,Low=>Off,Off=>Off},_=>current}}
+pub fn relative_effort(current:ThinkingLevel,direction:&str)->ThinkingLevel {use ThinkingLevel::*;match direction {"up"=>match current {Off=>Low,Low=>Medium,Medium=>High,High=>XHigh,XHigh=>Max,Max=>Max,Persistent=>Persistent},"down"=>match current {Max=>XHigh,XHigh=>High,High=>Medium,Medium=>Low,Low=>Off,Off=>Off,Persistent=>Persistent},_=>current}}
 pub fn accepted_direction<'a>(direction:&'a str,confidence:Option<f64>,up:f64,down:f64,protected:bool)->&'a str {
  if direction=="down"&&(protected||confidence.is_none_or(|c|c<down))||direction=="up"&&confidence.is_none_or(|c|c<up) {"keep"} else {direction}
 }

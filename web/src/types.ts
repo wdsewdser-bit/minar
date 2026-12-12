@@ -1,7 +1,7 @@
 export type DeviceScope = "read" | "send" | "approve" | "manage" | "exec";
 
 export type Tier = "low" | "med" | "high" | "xhigh";
-export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
 export type ToolSurfaceMode = "compact_2" | "classic_tools";
 export type AntiSlumpMode = "subagent" | "borrow";
 export type FeaturePreset = "ultra_saver" | "balanced" | "vanilla_classic";

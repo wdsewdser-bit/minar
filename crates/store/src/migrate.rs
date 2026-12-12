@@ -15,6 +15,11 @@ const THINKING_MAX: Migration = Migration {
     sql: include_str!("../migrations/0011_thinking_max.sql"),
 };
 
+const THINKING_PERSISTENT: Migration = Migration {
+    version: 32,
+    sql: include_str!("../migrations/0032_thinking_persistent.sql"),
+};
+
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     sql: include_str!("../migrations/0001_init.sql"),
@@ -102,7 +107,7 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 31,
     sql: include_str!("../migrations/0031_responses_cache_write.sql"),
-}];
+}, THINKING_PERSISTENT];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。
 /// Normalizes CRLF to LF before hashing so autocrlf checkouts match the LF hash; LF input hashes unchanged (old DBs stay valid).
@@ -206,11 +211,18 @@ pub fn apply_migrations_with(
             }
         }
 
-        let rebuild = m == THINKING_MAX;
+        let rebuild = m == THINKING_MAX || m == THINKING_PERSISTENT;
         if rebuild {
             // SQLite only allows toggling foreign_keys outside a transaction.
             conn.pragma_update(None, "foreign_keys", false)?;
         }
+        let legacy_alter: Option<i64> = if m == THINKING_PERSISTENT {
+            // The replacement has the same columns and final name. Views such as
+            // team_cards must keep referencing session while it is replaced.
+            let previous = conn.pragma_query_value(None, "legacy_alter_table", |r| r.get(0))?;
+            conn.pragma_update(None, "legacy_alter_table", true)?;
+            Some(previous)
+        } else { None };
         let applied = (|| -> Result<(), StoreError> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute_batch(m.sql)?;
@@ -230,6 +242,9 @@ pub fn apply_migrations_with(
             tx.commit()?;
             Ok(())
         })();
+        if let Some(previous) = legacy_alter {
+            conn.pragma_update(None, "legacy_alter_table", previous)?;
+        }
         if rebuild {
             conn.pragma_update(None, "foreign_keys", true)?;
         }
@@ -303,7 +318,9 @@ fn responses_cache_write_migration_preserves_old_lifetimes_and_unknowns() {
         VALUES ('known','r','known','fixture','reported',10,20,30,'{}','{}',1),
                ('unknown','r','unknown','fixture','unknown',NULL,NULL,NULL,'{}','{}',1);"
     ).unwrap();
-    apply_migrations(&mut db).unwrap();
+    // This fixture deliberately has no run foreign key. Scope it to the migration under test.
+    let through_31: Vec<_> = MIGRATIONS.iter().copied().filter(|m| m.version <= 31).collect();
+    apply_migrations_with(&mut db, &through_31).unwrap();
     for (id, expected) in [
         ("known", (Some(10),Some(20),Some(30),None,None)),
         ("unknown", (None,None,None,None,None)),

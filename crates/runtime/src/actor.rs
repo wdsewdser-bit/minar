@@ -5827,7 +5827,11 @@ async fn execute_backend_step<B: RuntimeBackend>(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            _ = backend.at_cache_rebuild(&req.provider_id) => {},
+            _ = async {
+                if req.thinking != ThinkingLevel::Persistent {
+                    backend.at_cache_rebuild(&req.provider_id).await;
+                }
+            } => {},
         }
     }
     let stream = tokio::select! {

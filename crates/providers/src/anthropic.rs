@@ -79,7 +79,7 @@ impl Default for ThinkingBudgetConfig {
 impl ThinkingBudgetConfig {
     pub fn for_level(&self, level: ThinkingLevel) -> Option<u64> {
         match level {
-            ThinkingLevel::Off => None,
+            ThinkingLevel::Off | ThinkingLevel::Persistent => None,
             ThinkingLevel::Low => Some(self.low),
             ThinkingLevel::Medium => Some(self.medium),
             ThinkingLevel::High => Some(self.high),
@@ -473,6 +473,7 @@ fn apply_anthropic_thinking_config(
                 payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
                 payload.insert("output_config".to_owned(), json!({ "effort": "high" }));
             }
+            ThinkingLevel::Persistent => return Err(ProviderError::CapabilityUnsupported { capability: "native ChatGPT 6.3 Persistent".into() }),
             level @ (ThinkingLevel::XHigh | ThinkingLevel::Max) => {
                 let wire_level = entry.and_then(|entry| {
                     crate::capabilities::advertised_upper_effort(&entry.supported_thinking_levels, level)

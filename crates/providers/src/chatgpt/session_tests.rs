@@ -9,6 +9,7 @@ mod rotation {
     struct Upstream {
         sent: Mutex<Vec<String>>,
         tiers: Mutex<Vec<Option<String>>>,
+        lite: Mutex<Vec<bool>>,
         fail: Vec<&'static str>,
     }
     struct Empty;
@@ -22,6 +23,8 @@ mod rotation {
         fn post_sse(&self, req: HttpRequestSpec, _: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
             let id = req.headers.iter().find(|(k,_)| k == "chatgpt-account-id").unwrap().1.clone();
             self.sent.lock().unwrap().push(id.clone());
+            self.lite.lock().unwrap().push(req.headers.iter().any(|(k, v)|
+                k == crate::chatgpt::persistent::LITE_HEADER && v == "true"));
             self.tiers.lock().unwrap().push(req.body["service_tier"].as_str().map(str::to_owned));
             let exhausted = self.fail.contains(&id.as_str());
             Box::pin(async move {
@@ -122,6 +125,39 @@ mod rotation {
         let index = s.storage.load_index().unwrap().unwrap();
         assert!(index.accounts[0].cooldown.is_some());
         assert!(index.accounts[1].cooldown.is_none());
+    }
+
+    #[tokio::test]
+    async fn persistent_is_native_and_does_not_rotate_or_replace_max() {
+        use harness_types::*;
+        use crate::chatgpt::persistent::{MODEL, Policy};
+        let (s, http) = fixture(vec!["alice"]).await;
+        let account_key = ChatGptSession::key(&tokens("alice"));
+        let p = s.provider(None);
+        let mut request = PreparedRequest {
+            session_id: "s".into(), run_id: "r".into(), step_id: "one".into(),
+            provider_id: "chatgpt".into(), model_id: MODEL.into(), tier: Tier::XHigh,
+            thinking: ThinkingLevel::Persistent, quota_bucket_id: native::QUOTA_BUCKET.into(),
+            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 16,
+        };
+        assert!(p.prepare(request.clone()).is_err());
+        assert!(http.sent.lock().unwrap().is_empty());
+        s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
+        *s.persistent_policy.lock().unwrap() = Some((account_key, Policy { budget_seconds:86_400, refresh_seconds:Some(43_200) }));
+        assert_eq!(s.thinking_capabilities()[MODEL]["native_persistent"], true);
+        let first = p.prepare(request.clone()).unwrap();
+        assert_eq!(first.payload["reasoning"], json!({"effort":"disabled","context":"all_turns"}));
+        request.step_id = "two".into();
+        let followup = p.prepare(request.clone()).unwrap();
+        assert_eq!(first.payload["input"][0], followup.payload["input"][0]);
+        assert!(matches!(p.start(followup, CancellationToken::new()).await, Err(ProviderError::RateLimited { .. })));
+        assert_eq!(*http.sent.lock().unwrap(), ["alice"]);
+        assert_eq!(*http.lite.lock().unwrap(), [true]);
+        request.thinking = ThinkingLevel::Max;
+        assert_eq!(p.prepare(request.clone()).unwrap().payload["reasoning"]["effort"], "max");
+        request.thinking = ThinkingLevel::Persistent;
+        request.model_id = "gpt-6.2-astra".into();
+        assert!(p.prepare(request).is_err());
     }
 
     fn observe(s: &ChatGptSession) {

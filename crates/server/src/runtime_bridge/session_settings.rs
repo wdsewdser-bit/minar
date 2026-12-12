@@ -302,6 +302,9 @@ impl RuntimeService {
             .transpose()?;
 
         for target in std::iter::once(&primary).chain(fallback.iter()) {
+            if target.default_thinking == ThinkingLevel::Persistent {
+                return Err(Error::rpc(-32007, "PERSISTENT_IS_SESSION_ONLY"));
+            }
             if self.registry.provider_deleted(target.provider_id.as_str()) {
                 return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
             }
@@ -1139,6 +1142,7 @@ pub(super) fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
         "high" => Ok(ThinkingLevel::High),
         "xhigh" => Ok(ThinkingLevel::XHigh),
         "max" => Ok(ThinkingLevel::Max),
+        "persistent" => Ok(ThinkingLevel::Persistent),
         _ => Err(Error::invalid()),
     }
 }
@@ -1151,6 +1155,7 @@ pub(super) fn thinking_to_str(t: ThinkingLevel) -> &'static str {
         ThinkingLevel::High => "high",
         ThinkingLevel::XHigh => "xhigh",
         ThinkingLevel::Max => "max",
+        ThinkingLevel::Persistent => "persistent",
     }
 }
 

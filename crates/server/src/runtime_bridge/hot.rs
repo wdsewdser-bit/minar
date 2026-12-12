@@ -343,6 +343,9 @@ impl RuntimeService {
                     let actor = handle.hot_snapshot(id).await.map_err(serr)?
                         .filter(ActorHandoff::is_native_boundary)
                         .ok_or("native actor left its registered boundary")?;
+                    if self.registry.chatgpt.is_persistent_run(actor.run_id().as_str()) {
+                        return Err("native ChatGPT Persistent turn has not settled".into());
+                    }
                     let user = self.hot_user_epilogue(&sid, actor.input_id())?;
                     let live = self.registry.run_live_states.lock().unwrap()
                         .get(actor.run_id().as_str())

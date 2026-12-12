@@ -49,3 +49,22 @@ fn upgrade_preserves_xhigh_and_accepts_max() {
     check(&conn, "max");
     assert!(matches!(apply_migrations_with(&mut conn, old), Err(harness_store::StoreError::UnsupportedMigrationVersion { version: 11 })));
 }
+
+#[test]
+fn persistent_upgrade_preserves_existing_max_and_can_store_a_distinct_effort() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    let old = &MIGRATIONS[..MIGRATIONS.len()-1];
+    assert_eq!(old.last().unwrap().version, 31);
+    apply_migrations_with(&mut conn, old).unwrap();
+    seed(&conn, "max");
+    assert!(conn.execute("UPDATE run SET thinking_level='persistent'", []).is_err());
+    apply_migrations(&mut conn).unwrap();
+    check(&conn, "max");
+    conn.execute_batch("UPDATE session SET current_thinking='persistent' WHERE id='s';
+        UPDATE run SET thinking_level='persistent';").unwrap();
+    for sql in ["SELECT current_thinking FROM session WHERE id='s'", "SELECT thinking_level FROM run WHERE id='r'"] {
+        assert_eq!(conn.query_row(sql, [], |row| row.get::<_, String>(0)).unwrap(), "persistent");
+    }
+    assert!(conn.execute("UPDATE tier_binding SET default_thinking='persistent'", []).is_err());
+    assert!(!conn.prepare("PRAGMA foreign_key_check").unwrap().exists([]).unwrap());
+}

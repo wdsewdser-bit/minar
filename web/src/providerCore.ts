@@ -8,6 +8,7 @@ export interface ProviderModelCapability {
   context_window?: number;
   default_cache_ttl_secs?: number;
   default_thinking?: ThinkingLevel;
+  native_persistent?: boolean;
   effort_variants?: Partial<Record<ThinkingLevel, string>>;
   model_aliases?: string[];
 }
@@ -124,7 +125,7 @@ export function autoThinkingReason(p:ProviderStatus|undefined,model:string,pool?
 }
 export function thinkingChoices(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): ThinkingLevel[] {
   const poolLevels = findPoolItem(pool, p?.provider_id, model)?.supported_thinking_levels;
-  if (poolLevels && poolLevels.length > 0) return withMax([...poolLevels]);
+  if (poolLevels && poolLevels.length > 0) return withMax(poolLevels.filter(level => level !== "persistent"));
   const base = family(model);
   const capLevels = resolvedCapability(p, model)?.effort_levels ?? p?.thinking_capabilities?.[model]?.effort_levels ?? p?.thinking_capabilities?.[base]?.effort_levels;
   if (capLevels && capLevels.length > 0) {
@@ -143,6 +144,14 @@ export function thinkingChoices(p: ProviderStatus | undefined, model: string, po
   if (/deepseek/i.test(model)) return ["off", "high"];
   if (p?.kind.startsWith("claude") || p?.kind === "anthropic") return /opus|fable/.test(model) ? [...ALL_LEVELS] : ["off","low","medium","high"];
   return /gpt-[56]|o[134]/.test(model) ? [...ALL_LEVELS] : ["off"];
+}
+// Native Persistent is a distinct session-only opt-in, never an automatic effort
+// or a tier default. Neither a model name nor a third-party catalogue suffices.
+export function sessionThinkingChoices(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): ThinkingLevel[] {
+  const ordinary = thinkingChoices(p, model, pool);
+  return p?.provider_id === "chatgpt" && p.kind === "chatgpt" && p.available
+    && model === "gpt-6.3-astra" && p.thinking_capabilities?.[model]?.native_persistent === true
+    ? [...ordinary, "persistent"] : ordinary;
 }
 // Project an old saved wire ID for display without mutating the saved selection.
 export function displayTarget(t: TierBindingTarget, p?: ProviderStatus): TierBindingTarget {

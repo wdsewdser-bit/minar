@@ -105,6 +105,8 @@ pub struct ChatGptSession {
     login_state: Mutex<String>,
     models: Mutex<Vec<String>>,
     model_capabilities: Mutex<std::collections::BTreeMap<String, Value>>,
+    persistent_policy: Mutex<Option<(String, super::persistent::Policy)>>,
+    persistent_runs: Mutex<std::collections::HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
     prepared: Arc<Mutex<PreparedAdapters>>,
     #[cfg(feature = "test-support")]
     test_quota: Arc<Mutex<QuotaSnapshot>>,
@@ -125,6 +127,8 @@ impl Default for ChatGptSession {
             login_state: Mutex::new("idle".into()),
             models: Mutex::new(vec![]),
             model_capabilities: Default::default(),
+            persistent_policy: Default::default(),
+            persistent_runs: Default::default(),
             prepared: Default::default(),
             #[cfg(feature = "test-support")]
             test_quota: Default::default(),
@@ -277,7 +281,41 @@ impl ChatGptSession {
         Ok(())
     }
     pub fn thinking_capabilities(&self) -> Value {
-        json!(*self.model_capabilities.lock().unwrap())
+        let mut capabilities = json!(*self.model_capabilities.lock().unwrap());
+        if self.active().ok().is_some_and(|account| self.persistent_policy_for(&account).is_some()) {
+            capabilities[super::persistent::MODEL]["native_persistent"] = json!(true);
+        }
+        capabilities
+    }
+
+    fn persistent_policy_for(&self, account: &Account) -> Option<super::persistent::Policy> {
+        self.persistent_policy.lock().unwrap().as_ref()
+            .filter(|(key, _)| key == &account.record.key)
+            .map(|(_, policy)| policy.clone())
+    }
+
+    pub fn is_persistent_run(&self, run_id: &str) -> bool {
+        self.persistent_runs.lock().unwrap().contains_key(run_id)
+    }
+
+    fn persistent_deadline(&self, account: &Account, run: &str) -> Result<chrono::DateTime<chrono::Utc>, ProviderError> {
+        let policy = self.persistent_policy_for(account).ok_or_else(super::persistent::unavailable)?;
+        let now = chrono::Utc::now();
+        let mut runs = self.persistent_runs.lock().unwrap();
+        // No unbounded process state from completed requests.
+        runs.retain(|id, (_, started)| id == run || (now - *started).num_seconds() <= 86_400);
+        let (account_key, start) = runs.entry(run.to_owned()).or_insert_with(|| (account.record.key.clone(), now));
+        if account_key != &account.record.key {
+            return Err(ProviderError::AuthRequired { message: "Persistent run's ChatGPT account changed; refusing to move the run".into() });
+        }
+        let age = (now - *start).num_seconds();
+        if age >= policy.budget_seconds {
+            return Err(ProviderError::CapabilityUnsupported { capability: "the Persistent run's deadline has elapsed".into() });
+        }
+        if policy.refresh_seconds.is_some_and(|seconds| age >= seconds) {
+            *start = now;
+        }
+        Ok(*start + chrono::Duration::seconds(policy.budget_seconds))
     }
     pub fn models(&self) -> Vec<String> {
         self.models.lock().unwrap().clone()
@@ -341,7 +379,10 @@ impl ChatGptSession {
         // Serialize with logout/account switches, but token refresh remains single-flight in AuthManager.
         let _op = self.operation.lock().await;
         self.load()?;
-        let auth = self.auth()?;
+        let account = self.active()?;
+        let auth = &account.auth;
+        // A failed refresh must not keep offering unverified Persistent support.
+        *self.persistent_policy.lock().unwrap() = None;
         let token = auth.access_token(auth::unix_now()).await?;
         let response = native::client()
             .get(format!("{}/models", native::BASE_URL))
@@ -375,9 +416,12 @@ impl ChatGptSession {
         if models.is_empty() {
             return Err(AuthError::InvalidTokens);
         }
+        *self.persistent_policy.lock().unwrap() = value["models"].as_array().unwrap()
+            .iter().find_map(super::persistent::Policy::from_model)
+            .map(|policy| (account.record.key, policy));
         let metadata=value["models"].as_array().unwrap().iter().filter_map(|model| {
             let id=model["slug"].as_str()?;
-            let levels=model["supported_reasoning_levels"].as_array().into_iter().flatten().filter_map(|v|v["effort"].as_str()).map(|s|if s=="none" {"off"}else{s}).collect::<Vec<_>>();
+            let levels=model["supported_reasoning_levels"].as_array().into_iter().flatten().filter_map(|v|v["effort"].as_str()).filter(|s| *s != "persistent").map(|s|if s=="none" {"off"}else{s}).collect::<Vec<_>>();
             let supports_vision = model["input_modalities"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("image")));
             let display_name = model["display_name"].as_str().or_else(|| model["title"].as_str());
             let context_window = model["context_window"].as_u64().or_else(|| model["max_context_tokens"].as_u64()).or_else(|| model["context_length"].as_u64());
@@ -406,6 +450,7 @@ impl ChatGptSession {
     fn clear_models(&self) {
         self.models.lock().unwrap().clear();
         self.model_capabilities.lock().unwrap().clear();
+        *self.persistent_policy.lock().unwrap() = None;
     }
 
     async fn install_locked(&self, tokens: TokenSet) -> Result<(), AuthError> {
@@ -808,6 +853,17 @@ impl RequestProvider for SessionProvider {
             })
     }
     fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
+        let account = self.session.active().map_err(provider_error)?;
+        let deadline = if r.thinking == harness_types::ThinkingLevel::Persistent {
+            if r.model_id != super::persistent::MODEL || r.quota_bucket_id.0 == "prefetch" {
+                return Err(super::persistent::unavailable());
+            }
+            let deadline = self.session.persistent_deadline(&account, r.run_id.as_str())?;
+            // Reuse the ordinary content/tool codec, then replace the wire's reasoning object.
+            // An intermediate conventional effort is never sent.
+            r.thinking = harness_types::ThinkingLevel::Max;
+            Some(deadline)
+        } else { None };
         let mut table = None;
         if let Some(capability) = self
             .session
@@ -855,12 +911,14 @@ impl RequestProvider for SessionProvider {
                 });
             }
         }
-        let account = self.session.active().map_err(provider_error)?;
         let provider = Arc::new(self.session.adapter_for(&account, self.resolver.clone()).map_err(provider_error)?);
         let mut wire = match table.as_ref() {
             Some(table) => provider.prepare_with_capability_table(r, table)?,
             None => provider.prepare(r)?,
         };
+        if let Some(deadline) = deadline {
+            super::persistent::encode(&mut wire.payload, deadline)?;
+        }
         self.session.apply_service_tier(&mut wire, &account)?;
         let key = format!("{}:{}", wire.request_key, wire.wire_hash);
         let mut prepared = self.prepared.lock().unwrap();
@@ -890,10 +948,17 @@ impl RequestProvider for SessionProvider {
                 }
                 return provider.start(r, c).await;
             }
+            let persistent = super::persistent::is_wire(&r.payload);
+            if persistent {
+                let active = session.active().map_err(provider_error)?;
+                if !Arc::ptr_eq(&active.auth, &account.auth) || session.persistent_policy_for(&account).is_none() {
+                    return Err(super::persistent::unavailable());
+                }
+            }
             let replacement = {
                 let accounts = session.accounts.lock().unwrap();
                 let now = quota_now_ms();
-                if accounts.auto_rotate && accounts.entries.iter().any(|a| Arc::ptr_eq(&a.auth, &account.auth) && a.cooldown(now).is_some()) {
+                if !persistent && accounts.auto_rotate && accounts.entries.iter().any(|a| Arc::ptr_eq(&a.auth, &account.auth) && a.cooldown(now).is_some()) {
                     Some(accounts.entries.iter().find(|a| a.cooldown(now).is_none()).cloned().ok_or_else(|| accounts.all_cooling(now))?)
                 } else { None }
             };
@@ -906,6 +971,7 @@ impl RequestProvider for SessionProvider {
             let mut replay_wire = r.clone();
             let result = match provider.start(r.clone(), c.clone()).await {
                 Err(error) => {
+                    if persistent { return Err(error); }
                     let Some(next) = session.on_exhausted(&account, &error, true).await? else { return Err(error); };
                     provider = Arc::new(session.adapter_for(&next, resolver).map_err(provider_error)?);
                     account = next;
