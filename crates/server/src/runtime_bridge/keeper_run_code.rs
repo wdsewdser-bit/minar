@@ -644,6 +644,8 @@ impl BashCallback<'_> {
             timeout_ms: Option<u64>,
             #[serde(default)]
             shell: BashShell,
+            #[serde(default)]
+            pipefail: bool,
         }
         let a: Args = serde_json::from_value(args)?;
         stopped(self.cancel, self.guest)?;
@@ -674,6 +676,7 @@ impl BashCallback<'_> {
             &BashOptions {
                 cwd: a.cwd,
                 shell: a.shell,
+                pipefail: a.pipefail,
                 timeout_ms: Some(
                     a.timeout_ms
                         .unwrap_or(self.cfg.timeout_ms)

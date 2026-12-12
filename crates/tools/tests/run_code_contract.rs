@@ -2098,3 +2098,30 @@ fn b1_logs_truncated_reports_counts_and_model_hint_while_untruncated_is_byte_ide
     assert_eq!(legacy.dropped_log_calls, None);
     assert_eq!(legacy.dropped_error_calls, None);
 }
+
+#[test]
+#[cfg(unix)]
+fn short_shell_reports_real_pipeline_status_without_changing_defaults() {
+    let (_dir, _ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    let script = r#"
+        const verified = await h.sh('(printf "out"; printf "err" >&2; exit 7) | cat', {pipefail:true});
+        const implicit = await h.sh('false | cat');
+        const early = await h.bash('yes | head -n1');
+        const warning = await h.sh('echo "FAILED tests: 0"', {pipefail:true});
+        let unsupported;
+        try { await h.sh('true', {shell:'sh', pipefail:true}); } catch (e) { unsupported = e.code; }
+        return {verified, implicit, early:early.status, warning, unsupported};
+    "#;
+    let out = runner.exec("shell-status", script, Some(8000), None, &mut gw).unwrap();
+    assert!(out.ok, "{:?}", out.error);
+    assert_eq!(out.value["verified"]["status"], "failed");
+    assert_eq!(out.value["verified"]["exit_code"], 7);
+    assert_eq!(out.value["verified"]["stdout"], "out");
+    assert_eq!(out.value["verified"]["stderr"], "err");
+    assert!(out.value["verified"].get("output").is_none());
+    assert_eq!(out.value["implicit"]["status"], "succeeded");
+    assert_eq!(out.value["early"], "succeeded");
+    assert_eq!(out.value["warning"]["status"], "succeeded");
+    assert_eq!(out.value["unsupported"], "INVALID_ARGUMENT");
+}

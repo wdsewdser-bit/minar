@@ -71,6 +71,8 @@ pub struct BashOptions {
     pub timeout_ms: Option<u64>,
     /// 显式指定 shell / Optional explicit shell override.
     pub shell: BashShell,
+    /// Opt in for verification pipelines only. Never change ordinary shell/daemon defaults.
+    pub pipefail: bool,
     /// 可选取消令牌 / Optional cancellation token for preemptive process-tree kill.
     pub cancel: Option<CancelToken>,
     /// 显式覆盖是否启用 exit 0 折叠（None 时遵循 HarnessFeatures::enable_bash_compress）/ Override folding toggle.
@@ -207,6 +209,20 @@ pub(crate) fn build_shell_command(
     cwd: &Path,
     shell: BashShell,
 ) -> Result<Command, ToolsError> {
+    shell_command(cmd_str, cwd, shell, false)
+}
+
+fn shell_command(
+    cmd_str: &str,
+    cwd: &Path,
+    shell: BashShell,
+    pipefail: bool,
+) -> Result<Command, ToolsError> {
+    if pipefail && (cfg!(windows) || shell != BashShell::Auto) {
+        return Err(ToolsError::InvalidArgument(
+            "pipefail requires the default Unix Bash shell; otherwise run the check directly and inspect exit_code".into(),
+        ));
+    }
     if cmd_str.trim().is_empty() {
         return Err(ToolsError::InvalidArgument(
             "command must not be empty".to_owned(),
@@ -257,6 +273,9 @@ pub(crate) fn build_shell_command(
         }
         BashShell::Auto => {
             let mut c = harness_process::command("bash");
+            if pipefail {
+                c.args(["-o", "pipefail"]);
+            }
             c.args(["-lc", cmd_str]);
             c
         }
@@ -465,7 +484,7 @@ pub fn execute_bash(
         ));
     }
     let cwd = resolve_workspace_cwd(workspace_root, opts.cwd.as_deref())?;
-    let command = build_shell_command(cmd_str, &cwd, opts.shell)?;
+    let command = shell_command(cmd_str, &cwd, opts.shell, opts.pipefail)?;
 
     let timeout = opts
         .timeout_ms

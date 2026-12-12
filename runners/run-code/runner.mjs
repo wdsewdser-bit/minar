@@ -478,8 +478,21 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.cwd !== undefined) payload.cwd = opts.cwd;
         if (opts.timeout_ms !== undefined) payload.timeout_ms = opts.timeout_ms;
         if (opts.shell !== undefined) payload.shell = opts.shell;
+        if (opts.pipefail !== undefined) payload.pipefail = opts.pipefail;
       }
       return invokeHost("h.bash", payload);
+    },
+    // The short form is a projection, not an alternative execution path.
+    sh: async function sh(cmd, opts) {
+      const r = await h.bash(cmd, opts);
+      const result = { status: r.status, exit_code: r.exit_code ?? null, stdout: r.stdout, stderr: r.stderr };
+      if (r.warnings) result.warnings = r.warnings;
+      if (r.stdout_truncated || r.stderr_truncated) {
+        result.stdout_truncated = r.stdout_truncated;
+        result.stderr_truncated = r.stderr_truncated;
+        if (r.evidence_handle) result.evidence_handle = r.evidence_handle;
+      }
+      return result;
     },
     daemon_start: function daemon_start(id, cmd, opts = {}) {
       const payload = { id, cmd };

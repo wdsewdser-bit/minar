@@ -489,9 +489,25 @@ impl ToolGateway {
 
     pub fn prepare_bash_call(&self, args: Value, cancel: Option<crate::CancelToken>) -> Result<impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static, ToolsError> {
         #[derive(Deserialize)]
-        struct Args { cmd: String, cwd: Option<String>, timeout_ms: Option<u64>, #[serde(default)] shell: BashShell }
+        struct Args {
+            cmd: String,
+            cwd: Option<String>,
+            timeout_ms: Option<u64>,
+            #[serde(default)]
+            shell: BashShell,
+            #[serde(default)]
+            pipefail: bool,
+        }
         let a: Args = serde_json::from_value(args)?;
-        Ok(self.prepare_bash(a.cmd, BashOptions { cwd:a.cwd,timeout_ms:a.timeout_ms,shell:a.shell,cancel,cleanup_timeout:Some(Duration::from_secs(2)),..Default::default() }))
+        Ok(self.prepare_bash(a.cmd, BashOptions {
+            cwd: a.cwd,
+            timeout_ms: a.timeout_ms,
+            shell: a.shell,
+            pipefail: a.pipefail,
+            cancel,
+            cleanup_timeout: Some(Duration::from_secs(2)),
+            ..Default::default()
+        }))
     }
 
     /// An empty batch can be reconstructed under the same identity after GO.
@@ -1348,28 +1364,8 @@ impl ToolGateway {
                 Ok(serde_json::to_value(res)?)
             }
             "bash" | "h.bash" => {
-                #[derive(Deserialize)]
-                struct Args {
-                    cmd: String,
-                    #[serde(default)]
-                    cwd: Option<String>,
-                    #[serde(default)]
-                    timeout_ms: Option<u64>,
-                    #[serde(default)]
-                    shell: BashShell,
-                }
-                let a: Args = serde_json::from_value(args)?;
-                let res = self.bash(
-                    &a.cmd,
-                    BashOptions {
-                        cwd: a.cwd,
-                        timeout_ms: a.timeout_ms,
-                        shell: a.shell,
-                        cancel,
-                        cleanup_timeout: Some(Duration::from_secs(2)),
-                        ..BashOptions::default()
-                    },
-                )?;
+                let mut res = self.prepare_bash_call(args, cancel)?()?;
+                self.finish_bash(&mut res);
                 Ok(serde_json::to_value(res)?)
             }
             "daemon_start" | "h.daemon_start" => {

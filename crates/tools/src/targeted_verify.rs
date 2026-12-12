@@ -468,6 +468,7 @@ pub fn execute_verify_targets(
             cwd: opts.cwd,
             timeout_ms: Some(timeout_ms),
             shell: BashShell::Auto,
+            pipefail: false,
             cancel: opts.cancel,
             compress_override: Some(false),
             compress_config: None,
