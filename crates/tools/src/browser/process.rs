@@ -8,20 +8,73 @@ use std::{
 };
 
 pub fn executable() -> Result<PathBuf> {
-    for product in [
-        "Microsoft/Edge/Application/msedge.exe",
-        "Google/Chrome/Application/chrome.exe",
-    ] {
-        for root in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
-            if let Some(root) = std::env::var_os(root) {
-                let p = PathBuf::from(root).join(product);
-                if p.is_file() {
+    if cfg!(windows) {
+        for product in [
+            "Microsoft/Edge/Application/msedge.exe",
+            "Google/Chrome/Application/chrome.exe",
+        ] {
+            for root in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
+                if let Some(root) = std::env::var_os(root) {
+                    let p = PathBuf::from(root).join(product);
+                    if is_launcher(&p) {
+                        return Ok(p);
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(p) = std::env::var_os("PATH").and_then(|path| find_on_path(&path)) {
+            return Ok(p);
+        }
+        if cfg!(target_os = "macos") {
+            for app in [
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ] {
+                let p = PathBuf::from(app);
+                if is_launcher(&p) {
                     return Ok(p);
                 }
             }
         }
     }
     Err("System Edge/Chrome not found".into())
+}
+
+fn is_launcher(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    // A non-executable file must not mask a later working installation.
+    // Check the current user's access, not just whether any execute bit is set.
+    #[cfg(unix)]
+    {
+        rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Linux/macOS installs put the browser launcher on PATH rather than under Program Files.
+/// Empty or relative entries resolve against the server's cwd, so they are skipped.
+fn find_on_path(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    const NAMES: [&str; 6] = [
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ];
+    NAMES.iter().find_map(|name| {
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|p| is_launcher(p))
+    })
 }
 
 pub struct LocalProcess {
@@ -268,5 +321,58 @@ impl Drop for Starting {
         if let Some(p @ Process::Keeper { .. }) = self.0.as_mut() {
             p.terminate();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_launcher(path: &Path) {
+        std::fs::write(path, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_on_path_skips_non_executable_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let blocked = first.path().join("chromium");
+        std::fs::write(&blocked, "").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(find_on_path(&path), None);
+
+        let launcher = second.path().join("launcher");
+        write_launcher(&launcher);
+        let chromium = second.path().join("chromium");
+        symlink(&launcher, &chromium).unwrap();
+        assert_eq!(find_on_path(&path), Some(chromium));
+    }
+
+    #[test]
+    fn find_on_path_locates_chromium_launchers() {
+        let empty = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let chromium = bin.path().join("chromium");
+        write_launcher(&chromium);
+        let path = std::env::join_paths([empty.path(), bin.path()]).unwrap();
+        assert_eq!(find_on_path(&path), Some(chromium));
+        let path = std::env::join_paths([empty.path()]).unwrap();
+        assert_eq!(find_on_path(&path), None);
+
+        let cwd = std::env::current_dir().unwrap();
+        let local = tempfile::tempdir_in(&cwd).unwrap();
+        write_launcher(&local.path().join("chromium"));
+        let relative = local.path().strip_prefix(&cwd).unwrap();
+        let path = std::env::join_paths([relative, empty.path()]).unwrap();
+        assert_eq!(find_on_path(&path), None);
     }
 }
