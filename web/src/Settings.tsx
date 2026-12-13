@@ -42,19 +42,27 @@ import { parseContextWindowInput } from "./turnCore.ts";
 import type { FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, Tier, TierBindingInfo, TierBindingTarget, UltraDefaultTiers } from "./types.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
-export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance";
+export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
+/**
+ * 两层：基础层只放预设、模型、服务商、设备和外观；其余进“高级”。分区 id 不变，深链（openSettings("tiers") 等）照旧可用 /
+ * Two tiers: the basic tier holds presets, models, providers, devices and appearance; everything else is advanced.
+ */
 export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
-  ["features", "功能开关"],
+  ["features", "预设"],
   ["tiers", "模型与档位"],
-  ["decision", "自动化"],
   ["providers", "供应商与账户"],
-  ["mcp", "MCP 服务器"],
   ["devices", "设备与配对"],
-  ["appearance", "通用"],
+  ["appearance", "外观与通用"],
+  ["advanced", "功能与实验"],
+  ["decision", "自动化"],
+  ["mcp", "MCP 服务器"],
 ];
+export const ADVANCED_SECTIONS: ReadonlySet<SettingsSection> = new Set<SettingsSection>(["advanced", "decision", "mcp"]);
+export const isAdvancedSection = (section: SettingsSection) => ADVANCED_SECTIONS.has(section);
 
 const SECTION_DESC: Record<SettingsSection, string> = {
-  features: "选择一套预设，再按需要调整功能开关。",
+  features: "选择一套预设；单项开关、上下文上限和实验功能在“高级 · 功能与实验”。",
+  advanced: "按需要单独调整功能开关、上下文上限、保活和实验功能。",
   tiers: "管理可用模型、档位绑定和 Ultra 角色的默认档位。",
   decision: "设置自动选档、提前停止后的续跑和回答前的代码预取。",
   providers: "连接模型供应商，管理订阅登录和本机凭据。",
@@ -80,11 +88,12 @@ export function SettingsNav(props: { section: SettingsSection; onSection: (secti
         });
       }}
     >
-      <For each={SETTINGS_SECTIONS}>{([id, label]) => (
-        <button type="button" data-section={id} class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
+      <For each={SETTINGS_SECTIONS}>{([id, label]) => (<>
+        <Show when={id === "advanced"}><span class="nav-group-label" role="presentation">高级</span></Show>
+        <button type="button" data-section={id} data-nav-tier={isAdvancedSection(id) ? "advanced" : "basic"} class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
           {label}
         </button>
-      )}</For>
+      </>)}</For>
     </nav>
   );
 }
@@ -189,7 +198,7 @@ export interface SettingsProps {
 /** Drafts are collected into one explicit save, with per-item retry. */
 export function Settings(props: SettingsProps) {
   const [sessionFlags, { mutate: setSessionFlags, refetch: refreshSessionFlags }] = createResource(
-    () => props.section === "features" && props.loadSessionExperiment && props.sessionExperiment?.id,
+    () => props.section === "advanced" && props.loadSessionExperiment && props.sessionExperiment?.id,
     async (id) => {
       try { return { id, flags: await props.loadSessionExperiment!(id), error: false }; }
       catch { return { id, flags: undefined, error: true }; }
@@ -589,6 +598,11 @@ export function Settings(props: SettingsProps) {
                 </For>
               </div>
               <Show when={presetDraft() && featureReq()?.kind === "preset"}><p class="muted">已在草稿里应用预设“{PRESET_META.find((p) => p.id === presetDraft())?.zh}”，保存后生效。</p></Show>
+              <p class="row-d settings-more">需要单独调整某一项？<button type="button" class="btn-link" onClick={() => props.onSection("advanced")}>打开高级 · 功能与实验</button></p>
+            </Show>
+
+            <Show when={props.section === "advanced"}>
+              <Show when={featuresUnavailable()}><p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p></Show>
               <h3 class="group-h">常用功能</h3>
               <div class="settings-group">
                 <For each={FEATURE_FLAGS_META.filter((f) => f.group === "core")}>

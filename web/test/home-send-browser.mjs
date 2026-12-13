@@ -78,7 +78,7 @@ function installHomeSendRpc() {
   };
 }
 
-export async function verifyHomeSend({ cdp, js, until, fill, value, url }) {
+export async function verifyHomeSend({ cdp, js, until, fill, value, url, shot = async () => {} }) {
   await cdp("Page.enable");
   const { identifier } = await cdp("Page.addScriptToEvaluateOnNewDocument", { source: "(" + installHomeSendRpc + ")()" });
   const input = "消息输入框";
@@ -98,6 +98,17 @@ export async function verifyHomeSend({ cdp, js, until, fill, value, url }) {
       await cdp("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile });
       await cdp("Page.navigate", { url });
       await until(() => js('window.homeSendRpc?.subscribed && !!document.querySelector(".home")'));
+      if (!mobile) {
+        // 还没有会话就先选附件：暂存在本机，首条消息建好会话后上传并随消息发出 / Staged before the first session exists.
+        await js(`{
+          const input = document.querySelector('.composer input[type=file]');
+          const files = new DataTransfer();
+          files.items.add(new File(["plan"], "plan.txt", {type:"text/plain"}));
+          input.files = files.files;
+          input.dispatchEvent(new Event("change", {bubbles:true}));
+        }`);
+        await until(() => js('!!document.querySelector(".attachment-card.is-staged")'));
+      }
       await fill(input, "submitted once");
       await js(send + ".click()");
       await until(() => js("!!homeSendRpc.listeners.create"));
@@ -108,7 +119,7 @@ export async function verifyHomeSend({ cdp, js, until, fill, value, url }) {
       assert.equal(await js(send + ".disabled"), true, "the send lock follows the new session id");
       await submitAgain();
       assert.equal(await js("homeSendRpc.creates"), 1);
-      assert.deepEqual(await sends(), [["first", "1", [{ type: "text", text: "submitted once" }], []]]);
+      assert.deepEqual(await sends(), [["first", "1", [{ type: "text", text: "submitted once" }], mobile ? [] : ["first-attachment"]]]);
 
       await js(`{
         const input = document.querySelector('.composer input[type=file]');
@@ -128,6 +139,32 @@ export async function verifyHomeSend({ cdp, js, until, fill, value, url }) {
       assert.equal(await js('!!document.querySelector(".attachment-card.is-ready")'), true);
       assert.equal((await sends()).length, 1, "neither a directory refresh nor an edit submits a second turn");
       console.log(width + "px: first send retains original text/target, subsequent draft and attachment survive the receipt");
+      if (mobile) {
+        // 手机底部导航：可见、四个入口；“会话”弹层可用返回键关掉 / Phone bottom nav; Back closes the sessions sheet.
+        assert.equal(await js('getComputedStyle(document.querySelector(".bottom-nav")).display'), "flex");
+        assert.deepEqual(await js('[...document.querySelectorAll(".bottom-nav-item")].map(b=>b.textContent.trim())'), ["对话", "会话", "账本", "设置"]);
+        await js('document.activeElement?.blur()');
+        for (const t of ["dark", "light"]) { await js('document.documentElement.dataset.theme=' + JSON.stringify(t)); await shot("app-mobile-" + t); }
+        await js('[...document.querySelectorAll(".bottom-nav-item")].find(b=>b.textContent.trim()==="会话").click()');
+        await until(() => js('document.querySelectorAll("[role=dialog]").length===1'));
+        await shot("app-mobile-sessions-sheet");
+        await js("history.back()");
+        await until(() => js('document.querySelectorAll("[role=dialog]").length===0'));
+        assert.match(await js("location.href"), /^http/);
+        // 同一拍里关弹层、开面板（会话弹层开着时点底栏“账本”）：面板不能被弹层的延迟回退带走 / Sheet closed and panel opened in one tick.
+        await js('[...document.querySelectorAll(".bottom-nav-item")].find(b=>b.textContent.trim()==="会话").click()');
+        await until(() => js('document.querySelectorAll("[role=dialog]").length===1'));
+        await js('[...document.querySelectorAll(".bottom-nav-item")].find(b=>b.textContent.trim()==="账本").click()');
+        await new Promise(resolve => setTimeout(resolve, 300));
+        assert.equal(await js('!!document.querySelector(".side-panel")'), true, "panel survives the sheet's deferred back");
+        assert.equal(await js('document.querySelectorAll(".sheet").length'), 0, "the sessions sheet closed");
+        await js("history.back()");
+        await until(() => js('!document.querySelector(".side-panel")'));
+        assert.match(await js("location.href"), /^http/);
+        console.log("390px: bottom navigation shows four entries, Back closes the sessions sheet, sheet-to-panel keeps the panel");
+      } else {
+        await shot("app-desktop");
+      }
     }
   } finally {
     await cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier });

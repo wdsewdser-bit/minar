@@ -2,7 +2,7 @@ import { createLogMemo } from "./state.tsx";
 import { visibleTimer } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
@@ -11,6 +11,88 @@ import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, cleanRationale, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
+import { groupTimeline } from "./toolTimeline.ts";
+import { formatDurationMs } from "./subagentCore.ts";
+import { CONTINUE_TEXT, truncationLabel, turnTruncation } from "./truncationCore.ts";
+import { SLOT_MARGIN_PX, SlotWindow, slotInitiallyMounted, slotPinned } from "./renderWindow.ts";
+
+/** 同一个滚动容器的所有槽位共用一个观察器 / One IntersectionObserver per scroll container. */
+const slotObservers = new WeakMap<Element, { io: IntersectionObserver; handlers: Map<Element, (near: boolean) => void> }>();
+function observeSlot(root: HTMLElement, el: HTMLElement, handler: (near: boolean) => void): () => void {
+  let shared = slotObservers.get(root);
+  if (!shared) {
+    const handlers = new Map<Element, (near: boolean) => void>();
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) handlers.get(entry.target)?.(entry.isIntersecting);
+    }, { root, rootMargin: `${SLOT_MARGIN_PX}px 0px` });
+    shared = { io, handlers };
+    slotObservers.set(root, shared);
+  }
+  const current = shared;
+  current.handlers.set(el, handler);
+  current.io.observe(el);
+  return () => { current.io.unobserve(el); current.handlers.delete(el); };
+}
+
+const SLOT_REVEAL_EVENT = "minar-slot-reveal";
+
+/**
+ * 找到某条消息的节点；它若是窗口化留下的占位，先同步渲染成真正的消息再返回 /
+ * Find a message node; a windowed placeholder is rendered synchronously first.
+ */
+export function revealMessage(root: ParentNode, messageId: string): HTMLElement | null {
+  const selector = `[data-message-id="${CSS.escape(messageId)}"]`;
+  const first = root.querySelector<HTMLElement>(selector);
+  if (!first?.classList.contains("msg-slot-idle")) return first;
+  first.parentElement?.dispatchEvent(new Event(SLOT_REVEAL_EVENT));
+  return [...root.querySelectorAll<HTMLElement>(selector)].find((el) => !el.classList.contains("msg-slot-idle")) ?? root.querySelector<HTMLElement>(selector);
+}
+
+/**
+ * 时间线的一个槽位：靠近视口才渲染内容，远离时换成等高占位（带 data-message-id，历史搜索跳转仍能定位）。
+ * 末尾和运行中的回合常驻；服务端渲染或没有 IntersectionObserver 时全部渲染。
+ * One timeline slot: content renders near the viewport and collapses to a same-height placeholder (keeping data-message-id
+ * so history jumps still land) when far away. Tail and running turns stay mounted; SSR renders everything.
+ */
+function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinned: boolean; children: JSX.Element }) {
+  if (isServer || typeof IntersectionObserver === "undefined") return <div class="msg-slot">{props.children}</div>;
+  const [near, setNear] = createSignal(props.initial);
+  const mounted = () => props.pinned || near();
+  let el!: HTMLDivElement;
+  let root: HTMLElement | null = null;
+  // 常驻期间也算“近”：失去常驻后只有观察器判定远离才卸载，卸载前一定量过高度 / Pinned counts as near, so unmounting always goes through hide().
+  createEffect(() => { if (props.pinned) setNear(true); });
+  const show = () => {
+    if (near()) return;
+    const slotTop = el.getBoundingClientRect().top;
+    const viewTop = root ? root.getBoundingClientRect().top : 0;
+    // 贴底跟随时补偿后要重新贴底，否则 TimelineFollow 会当成用户上滚 / While following the bottom, stay at the bottom after the change.
+    const atBottom = !!root && root.scrollHeight - root.clientHeight - root.scrollTop <= 2;
+    setNear(true);
+    const adjust = props.win.mount(props.id, el.getBoundingClientRect().height, slotTop, viewTop);
+    if (!root) return;
+    if (atBottom) root.scrollTop = root.scrollHeight;
+    else if (adjust) root.scrollTop += adjust;
+  };
+  const hide = () => {
+    if (!near() || props.pinned) return;
+    props.win.unmount(props.id, el.getBoundingClientRect().height);
+    setNear(false);
+  };
+  onMount(() => {
+    root = el.closest<HTMLElement>(".messages-scroll");
+    // 跳转时同步渲染：revealMessage 发这个事件 / Synchronous reveal for jumps.
+    el.addEventListener(SLOT_REVEAL_EVENT, show);
+    onCleanup(() => el.removeEventListener(SLOT_REVEAL_EVENT, show));
+    if (!root) { setNear(true); return; }
+    onCleanup(observeSlot(root, el, (isNear) => (isNear ? show() : hide())));
+  });
+  return <div class="msg-slot" ref={el} data-slot={mounted() ? "live" : "idle"}>
+    <Show when={mounted()} fallback={<div class="msg-slot-idle" data-message-id={props.id} style={{ height: `${props.win.placeholder(props.id)}px` }} />}>
+      {props.children}
+    </Show>
+  </div>;
+}
 import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isQuotaWrapFinish, isWindowSwitch, orderMessagesByRun, pendingTurnTails, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
@@ -31,6 +113,11 @@ export interface MessageListProps {
   session: SessionView | null;
   showTurnQuota?: boolean;
   turnQuotaReadings?: import("./types.ts").TurnQuotaReadings;
+  /** 最后一个回合被截断时发送“继续”；不碰输入框草稿 / Send "continue" for the last truncated turn without touching the draft. */
+  onContinue?: () => void;
+  continueBusy?: boolean;
+  /** 断线：已加载的历史照常显示，没加载过的会话给出说明 / Offline: loaded history stays; unloaded sessions explain why. */
+  offline?: boolean;
   live: LiveBlock[];
   loading?: boolean;
   noProvider: boolean;
@@ -181,6 +268,16 @@ export function MessageList(props: MessageListProps) {
     }
     return undefined;
   });
+  // 窗口化渲染：每个会话一份高度表 / Windowed rendering keeps one height table per session.
+  const slotWindow = createMemo(() => (props.session?.session_id, new SlotWindow()));
+  const activeTurnId = () => (props.session?.activeRunId ? turns().runningAnchor ?? lastInput() : undefined);
+  /** 会话里最后一次结束是否被截断；只挂在最后一个回合下 / Truncation of the session's last finished run, shown under the last turn only. */
+  const lastTruncation = createMemo(() => turnTruncation(events()));
+  const lastTurnInput = createMemo(() => {
+    const list = ids();
+    for (let i = list.length - 1; i >= 0; i--) { const m = byId().get(list[i]); if (m && isTurnInput(m)) return m.message_id; }
+    return undefined;
+  });
   const userTurn = createMemo(() => {
     const turnsMap = new Map<string, number>();
     let n = 0;
@@ -221,7 +318,8 @@ export function MessageList(props: MessageListProps) {
         when={ids().length > 0 || live().size > 0}
         fallback={
           <Show when={!props.noProvider}>
-            <Show when={!props.loading} fallback={<div class="empty-state" role="status"><span class="spinner" aria-hidden="true" /><p class="muted">正在加载历史消息…</p></div>}>
+            <Show when={!props.loading || props.offline} fallback={<div class="empty-state" role="status"><span class="spinner" aria-hidden="true" /><p class="muted">正在加载历史消息…</p></div>}>
+            <Show when={!(props.offline && props.session)} fallback={<div class="empty-state" role="status"><p class="empty-title">离线</p><p class="muted">这个会话的历史还没加载到本机，恢复连接后会自动加载。其他已打开过的会话仍可浏览。</p></div>}>
             <Show when={props.session || !props.home} fallback={props.home}>
             <div class="empty-state">
               <p class="empty-title">{props.session ? "开始对话" : "未选择会话"}</p>
@@ -229,11 +327,13 @@ export function MessageList(props: MessageListProps) {
             </div>
             </Show>
             </Show>
+            </Show>
           </Show>
         }
       >
         <For each={ids()}>
-          {(id) => (
+          {(id, index) => (
+            <WindowSlot id={id} win={slotWindow()} initial={slotInitiallyMounted(index(), ids().length)} pinned={slotPinned(index(), ids().length, activeTurnId() === id)}>
             <Show when={byId().get(id)}>
               {(msg) => (
                 <>
@@ -300,11 +400,15 @@ export function MessageList(props: MessageListProps) {
                         return rid && !lastAssistantByRun().has(rid) ? receiptLink(rid) : undefined;
                       })()}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
+                      truncation={lastTurnInput() === id && !!lastTruncation() && inputRunIds().get(id) === lastTruncation()?.runId ? lastTruncation() : null}
+                      onContinue={!props.session?.activeRunId && lastTurnInput() === id ? props.onContinue : undefined}
+                      continueBusy={props.continueBusy}
                     />
                   </Show>
                 </>
               )}
             </Show>
+            </WindowSlot>
           )}
         </For>
         <For each={[...live().keys()]}>
@@ -424,6 +528,7 @@ function ToolGroup(props: {
   const runningAgents = () => tools().filter((t) => t.name === "subagent" && (t.state ?? "running") === "running").length;
   const interactiveTools = () => tools().filter(isInteractiveTool);
   const activeTool = () => [...tools()].reverse().find((t) => (t.state ?? "running") === "running") ?? tools().at(-1);
+  const timeline = createMemo(() => groupTimeline(tools(), props.now));
   const actionSummary = () => {
     const t = activeTool();
     if (!t) return "工具调用";
@@ -446,6 +551,12 @@ function ToolGroup(props: {
           <span class="s">{actionSummary()}</span>
           <Show when={runningAgents() > 0}><span class="t group-agents">{`${runningAgents()} 个子代理运行中`}</span></Show>
           <Show when={failedCount() > 0}><span class="t group-fail-badge">{`${failedCount()} 项失败`}</span></Show>
+          {/* 每步一个点：折叠时也能看到进度、失败和合计耗时 / One mark per step plus the total time, visible while collapsed. */}
+          <span class="tl-strip" aria-hidden="true">
+            <Show when={timeline().more > 0}><span class="tl-more">+{timeline().more}</span></Show>
+            <For each={timeline().marks}>{(mark) => <i class={"tl-mark is-" + mark} />}</For>
+          </span>
+          <Show when={timeline().totalMs > 0}><span class="t tl-total">{formatDurationMs(Math.round(timeline().totalMs))}</span></Show>
         </summary>
         <Show when={isServer || toggled() || open()}>
           <div class="flow-group-body">
@@ -481,7 +592,16 @@ function ToolGroup(props: {
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; pending?: import("./turnCore.ts").TurnFlowOptions["pending"]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+/** 回合被截断时的提示和“继续” / Notice shown under a truncated turn, with a Continue action. */
+export function TruncatedNotice(props: { reason: string; onContinue?: () => void; busy?: boolean }) {
+  return <div class="turn-truncated" role="status">
+    <Icon name="alert" size={14} />
+    <span>{truncationLabel(props.reason)}</span>
+    <Show when={props.onContinue}>{(go) => <button type="button" class="btn-secondary btn-sm" disabled={props.busy} title={`发送“${CONTINUE_TEXT}”让助手接着写，不影响输入框里的草稿`} onClick={() => go()()}>{CONTINUE_TEXT}</button>}</Show>
+  </div>;
+}
+
+function TurnBody(props: { truncation?: import("./truncationCore.ts").TruncationInfo | null; onContinue?: () => void; continueBusy?: boolean; events: DurableEvent[]; pending?: import("./turnCore.ts").TurnFlowOptions["pending"]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
@@ -626,6 +746,7 @@ function TurnBody(props: { events: DurableEvent[]; pending?: import("./turnCore.
         {() => <div class="inline-note" role="status">旧回合已因额度收尾</div>}
       </For>
       <Show when={blocker()}>{(summary) => <div class="inline-note" role="status">需要人工介入：{summary()}</div>}</Show>
+      <Show when={!props.running && props.truncation}>{(info) => <TruncatedNotice reason={info().reason} onContinue={props.onContinue} busy={props.continueBusy} />}</Show>
       <Show when={props.fallbackUsage || props.fallbackQuota || props.onShowReceipt}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} onShowReceipt={props.onShowReceipt} /></Show>
     </>
   );

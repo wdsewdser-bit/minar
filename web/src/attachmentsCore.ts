@@ -1,7 +1,7 @@
 export interface UploadedAttachment {
  id:string; session_id:string; name:string; blob:{blake3:string;bytes:number;media_type:string}; url?:string;
 }
-export interface AttachmentDraft {key:string;session:string;file:File;preview?:string;progress:number;status:"uploading"|"ready"|"failed";uploaded?:UploadedAttachment;error?:string}
+export interface AttachmentDraft {key:string;session:string;file:File;preview?:string;progress:number;status:"staged"|"uploading"|"ready"|"failed";uploaded?:UploadedAttachment;error?:string}
 export function fileError(file:Pick<File,"size"|"type"|"name">):string|undefined {
  if(file.size===0)return "不能上传空文件";
  const image=file.type.startsWith("image/");
