@@ -988,6 +988,29 @@ async fn completed_turn_auto_wake_still_observes_cooldown_at_the_force_line() {
 }
 
 #[tokio::test]
+async fn automatic_handoff_allows_only_durable_bridge_background_jobs() {
+    use harness_types::events::RunStatus;
+    let (_dir, turn) = fixture();
+    let turn = turn.with_route("test".into(), "model".into(), None);
+    turn.event("input.enqueued", json!({"input_id":"inp"})).unwrap();
+    turn.observe(&json!({"native":"old","request":"m","tokens":75})).await.unwrap();
+    record_auto_ledger(&turn, "next", "in_progress", "Run tests");
+    turn.event("run.finished", json!({"status":"succeeded","reason":"succeeded"})).unwrap();
+    turn.control(&review_registration(), json!({"op":"complete","normal":true})).await.unwrap();
+    let plan = || turn.plan_auto_handoff("r", "inp", RunStatus::Succeeded, "可以在这里换窗");
+    turn.store.write_with(|tx, _| {
+        tx.execute("INSERT INTO job(id,session_id,kind,state,spec_json,created_at_ms,updated_at_ms) VALUES ('bg','s','exec','running','{}',1,1)", [])?;
+        Ok(())
+    }).unwrap();
+    assert!(plan().await.unwrap().is_none());
+    turn.store.write_with(|tx, _| {
+        tx.execute("UPDATE job SET spec_json=?1 WHERE id='bg'", [json!({"bridge_background":true}).to_string()])?;
+        Ok(())
+    }).unwrap();
+    assert!(plan().await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn automatic_handoff_is_cancelled_by_new_user_input_and_skips_model_requested_switch() {
     use harness_types::events::RunStatus;
     let (_dir, turn) = fixture();

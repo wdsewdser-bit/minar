@@ -2767,6 +2767,44 @@ fn r2_uuidv7_reopen_rollback_and_truncation_never_reuse_historical_ids() {
 /// Backslash paths, CJK content, CRLF and BOM must round-trip byte-for-byte.
 #[cfg(windows)]
 #[test]
+fn large_host_read_keeps_both_ends_and_full_digest() {
+    let fx = TestFixture::new();
+    let text = format!("FIRST\n{}\nLAST", "文".repeat(80_000));
+    fx.seed_file("large.txt", text.as_bytes());
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::balanced());
+    let value = gw.call_tool("h.read", serde_json::json!({"path":"large.txt"})).unwrap();
+    let content = value["content"].as_str().unwrap();
+    assert!(content.starts_with("FIRST") && content.ends_with("LAST"));
+    assert!(content.chars().count() <= 32768 && !content.contains('�'));
+    assert_eq!(value["output_truncated"], true);
+    assert_eq!(value["blake3"], compute_blake3(text.as_bytes()).0);
+    assert_eq!(value["total_lines"], 3);
+}
+
+#[test]
+fn gbk_and_utf16_edits_keep_encoding_and_crlf() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::balanced());
+    gw.bootstrap_session().unwrap();
+    for (i, bytes) in [b"\xd6\xd0\xce\xc4\r\n".to_vec(),
+        b"\xff\xfe\x2d\x4e\x87\x65\r\0\n\0".to_vec(), b"\xfe\xff\x4e\x2d\x65\x87\0\r\0\n".to_vec(),
+        "中文\r\n".as_bytes().to_vec()].into_iter().enumerate() {
+        let path = format!("example{i}.txt");
+        fx.seed_file(&path, &bytes);
+        let read = gw.read(&path, ReadOptions::default()).unwrap();
+        assert_eq!(read.content, "中文\r\n");
+        gw.edit(&path, vec![EditHunk { start:1, end:1, old_anchor:"中文".into(), new_text:"中文\n中文".into() }], &read.rev_short).unwrap();
+        let skip = if i == 1 || i == 2 { 2 } else { 0 };
+        assert_eq!(fx.read_disk(&path), [&bytes[..], &bytes[skip..]].concat());
+        let matches = gw.grep("中文", GrepOptions { path: Some(path.clone()), ..Default::default() }).unwrap();
+        assert_eq!(matches.returned_count, 2);
+        let rev = gw.read(&path, ReadOptions::default()).unwrap().rev_short;
+        gw.write(&path, "中文\n", WriteOptions { expected_rev: Some(rev), ..Default::default() }).unwrap();
+        assert_eq!(fx.read_disk(&path), bytes);
+    }
+}
+
+#[test]
 fn backslash_path_cjk_crlf_and_bom_round_trip() {
     let fx = TestFixture::new();
     let bom_crlf = "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    10\r\n}\r\n";

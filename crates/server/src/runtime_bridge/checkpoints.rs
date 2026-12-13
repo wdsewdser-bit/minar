@@ -511,7 +511,9 @@ impl RuntimeService {
         })?;
         if seq != expected { return Err(Error::rpc(-32005, "REVISION_CONFLICT")); }
         drop(gate);
-        self.registry.agy_mcp.cancel_background(sid, Some(&runs)).await;
+        // A shell started before the checkpoint can still overwrite a restored file.
+        let rewinds_files = plan.is_some_and(|req| req.mode != harness_types::rpc::RevertMode::ContextOnly);
+        self.registry.agy_mcp.cancel_background(sid, (!rewinds_files).then_some(&runs)).await;
         if let Some(plan) = plan {
             harness_runtime::rewind::preflight_store_revert(&self.store, plan).map_err(runtime_rpc_error)?;
         }

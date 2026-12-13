@@ -493,7 +493,7 @@ impl AgyMcpServer {
             let reg = sessions.get(session)?;
             (reg.window.clone()?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
         };
-        (!activity.is_active() && !tools.has_background_work()).then_some(window)
+        (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
     }
 
     pub(crate) fn set_claude_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {

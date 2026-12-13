@@ -61,6 +61,16 @@ struct Capture {
     truncated: bool,
 }
 
+impl Capture {
+    fn decoded(&self) -> crate::windows_process::DecodedOutput {
+        if !self.truncated { return decode_raw_output(&self.data); }
+        let mut capture = crate::output_limit::Capture::default();
+        let cap = self.data.len().saturating_sub(1);
+        capture.push(&self.data, cap);
+        decode_raw_output(&capture.finish(cap).0)
+    }
+}
+
 mod bytes {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{Deserialize, Deserializer, Serializer};
@@ -126,12 +136,13 @@ impl KeeperBash {
                 continue;
             }
             let chunk = host.read(id, stream, capture.offset)?;
-            let len = chunk
-                .data
-                .len()
-                .min(self.max_capture_bytes.saturating_sub(capture.data.len()));
-            capture.truncated |= chunk.start > capture.offset || len < chunk.data.len();
-            capture.data.extend_from_slice(&chunk.data[..len]);
+            let cap = self.max_capture_bytes;
+            capture.truncated |= chunk.start > capture.offset || capture.data.len() + chunk.data.len() > cap;
+            capture.data.extend_from_slice(&chunk.data);
+            if capture.data.len() > cap {
+                let head = cap * 7 / 10;
+                capture.data.drain(head..capture.data.len() - (cap - head));
+            }
             if let Some(tail) = &cancel.job_output {
                 tail.push(&chunk.data);
             }
@@ -169,8 +180,8 @@ impl KeeperBash {
                     ExecStatus::Cancelled | ExecStatus::TimedOut => None,
                 },
                 exit_status: None,
-                stdout: decode_raw_output(&self.stdout.data),
-                stderr: decode_raw_output(&self.stderr.data),
+                stdout: self.stdout.decoded(),
+                stderr: self.stderr.decoded(),
                 stdout_truncated: self.stdout.truncated,
                 stderr_truncated: self.stderr.truncated,
                 cleanup_incomplete: !drained,

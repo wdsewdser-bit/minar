@@ -364,6 +364,8 @@ pub struct SessionToolRunner {
     browser: harness_tools::browser::BrowserSession,
     jobs: harness_tools::JobRegistry,
     execution_slot: Arc<tokio::sync::Mutex<()>>,
+    background_shell: Arc<tokio::sync::Mutex<()>>,
+    script_lane: Arc<tokio::sync::Mutex<()>>,
     keeper_run_code: keeper_run_code::RunCodeSlot,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,

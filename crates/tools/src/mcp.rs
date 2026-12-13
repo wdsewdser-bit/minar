@@ -478,7 +478,7 @@ struct McpHostInner {
     config: Mutex<McpConfig>,
     slots: Mutex<BTreeMap<String, ServerSlot>>,
     snapshot: Mutex<McpCatalogSnapshot>,
-    op_lock: Mutex<()>,
+    op_lock: std::sync::RwLock<()>,
     updates: Mutex<()>,
     next_probe: AtomicU64,
     retired: Mutex<Vec<Arc<LiveStdioConnection>>>,
@@ -504,7 +504,7 @@ impl McpHost {
                 config: Mutex::new(McpConfig::default()),
                 slots: Mutex::new(BTreeMap::new()),
                 snapshot: Mutex::new(McpCatalogSnapshot::default()),
-                op_lock: Mutex::new(()),
+                op_lock: std::sync::RwLock::new(()),
                 updates: Mutex::new(()),
                 next_probe: AtomicU64::new(1),
                 retired: Mutex::new(Vec::new()),
@@ -648,31 +648,37 @@ impl McpHost {
     }
 
     fn probe(&self, probes: Vec<McpProbe>) {
-        let _op = self.inner.op_lock.lock().expect("mcp_op");
-        self.teardown_retired();
-        for (name, cfg, generation) in probes {
-            let current = || self.probe_is_current(&name, generation);
-            if !current() {
-                continue;
+        let _op = self.inner.op_lock.read().expect("mcp_op");
+        std::thread::scope(|scope| {
+            scope.spawn(|| self.teardown_retired());
+            for (name, cfg, generation) in probes {
+                scope.spawn(move || self.probe_one(name, cfg, generation));
             }
-            let result = connect_stdio_server(&name, &cfg, &|| !current());
-            let _update = self.inner.updates.lock().expect("mcp updates");
-            if !current() {
-                // Dropping a connection can wait on its child process; do it outside the state lock.
-                drop(_update);
-                drop(result);
-                continue;
-            }
-            let slot = match result {
-                Ok(conn) => ServerSlot::Connected(Arc::new(conn)),
-                Err(err) => {
-                    eprintln!("[mcp-host] failed to connect MCP server '{name}': {err}");
-                    ServerSlot::Error(err)
-                }
-            };
-            self.inner.slots.lock().expect("mcp_slots").insert(name, slot);
-            self.rebuild_snapshot();
+        });
+    }
+
+    fn probe_one(&self, name: String, cfg: McpServerConfig, generation: u64) {
+        let current = || self.probe_is_current(&name, generation);
+        if !current() {
+            return;
         }
+        let result = connect_stdio_server(&name, &cfg, &|| !current());
+        let _update = self.inner.updates.lock().expect("mcp updates");
+        if !current() {
+            // Dropping a connection can wait on its child process; do it outside the state lock.
+            drop(_update);
+            drop(result);
+            return;
+        }
+        let slot = match result {
+            Ok(conn) => ServerSlot::Connected(Arc::new(conn)),
+            Err(err) => {
+                eprintln!("[mcp-host] failed to connect MCP server '{name}': {err}");
+                ServerSlot::Error(err)
+            }
+        };
+        self.inner.slots.lock().expect("mcp_slots").insert(name, slot);
+        self.rebuild_snapshot();
     }
 
     fn rebuild_snapshot(&self) -> McpCatalogSnapshot {
@@ -908,7 +914,7 @@ impl McpHost {
     /// 服务关闭时结束所有 MCP 子进程并等待回收。
     pub fn shutdown(&self) {
         self.inner.shutting_down.store(true, Ordering::Release);
-        let _op = self.inner.op_lock.lock().expect("mcp_op");
+        let _op = self.inner.op_lock.write().expect("mcp_op");
         let update = self.inner.updates.lock().expect("mcp updates");
         let slots = {
             let mut guard = self.inner.slots.lock().expect("mcp_slots");
@@ -1342,7 +1348,7 @@ fn decode_mcp_call_result(
     };
 
     McpCallOutput {
-        output,
+        output: crate::output_limit::clip(&output, crate::output_limit::MODEL_CHARS),
         is_error,
         images,
     }

@@ -39,6 +39,8 @@ impl SessionToolRunner {
             browser: gateway.browser(),
             jobs: gateway.jobs().clone(),
             execution_slot: Arc::new(tokio::sync::Mutex::new(())),
+            background_shell: Arc::new(tokio::sync::Mutex::new(())),
+            script_lane: Arc::new(tokio::sync::Mutex::new(())),
             keeper_run_code: Default::default(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
@@ -242,10 +244,16 @@ impl ToolRunner for SessionToolRunner {
         }
     }
     fn has_background_work(&self) -> bool {
-        if self.jobs.list().iter().any(|j| !j.state.is_terminal()) { return true; }
+        self.jobs.list().iter().any(|j| !j.state.is_terminal())
+            || self.blocks_window_handoff()
+            || self.gateway.try_lock().map_or(true, |gw| gw.daemon_list().iter()
+                .any(|d| d.state == harness_types::events::DaemonState::Running))
+    }
+    fn blocks_window_handoff(&self) -> bool {
+        if self.jobs.blocks_handoff() { return true; }
         let Ok(gateway) = self.gateway.try_lock() else { return true; };
-        gateway
-                .daemon_list()
+        gateway.daemons()
+                .list_session_daemons()
                 .iter()
                 .any(|d| matches!(d.state, harness_types::events::DaemonState::Running))
             || self
@@ -769,9 +777,14 @@ impl SessionToolRunner {
                 } else {
                     None
                 };
-                let Some(_slot) = self_subagent.acquire_execution_slot(&cancel).await else {
-                    return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name);
+                // One Node exchange/batch per gateway. Queue for it before taking the write slot.
+                let _script = tokio::select! { biased;
+                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    guard = self_subagent.script_lane.clone().lock_owned() => guard,
                 };
+                let mut slot = self_subagent.acquire_execution_slot(&cancel).await;
+                if slot.is_none() { return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name); }
+                let _foreground = running_job.as_ref().map(|job| job.execution.hold_slot(slot.take().unwrap()));
                 let readonly_tool_access = self_subagent.readonly_tool_access;
                 let squash_transaction = readonly_tool_access.is_none()
                     && input["squash_transaction"].as_bool().unwrap_or(false);
@@ -1212,12 +1225,22 @@ impl SessionToolRunner {
             }
             let worker_cancel = tool_cancel.clone();
             let worker_features = features.clone();
-            let _slot = if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
+            // Explicit background shells have their own cancellable queue. They
+            // must never wait for one another with the foreground slot held.
+            let detached = running_job.as_ref().is_some_and(|job| self_subagent.jobs.is_bridge_background(&job.id));
+            let _shell = if detached {
+                Some(tokio::select! { biased;
+                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    guard = self_subagent.background_shell.clone().lock_owned() => guard,
+                })
+            } else { None };
+            let mut slot = if detached { None } else if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
                 let Some(slot) = self_subagent.acquire_execution_slot(&cancel).await else {
                     return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name);
                 };
                 Some(slot)
             } else { None };
+            let _foreground = running_job.as_ref().and_then(|job| slot.take().map(|s| job.execution.hold_slot(s)));
             if cancel.is_cancelled() { tool_cancel.cancel(); }
             let terminal = running_job.as_ref().map(|job| job.exec_status.clone());
             let receipt_job = self_subagent.receipt_job();
@@ -1245,12 +1268,15 @@ impl SessionToolRunner {
                     })?;
                     return Ok((value, (0, 0), None, Vec::new(), Vec::new()));
                 }
+                if matches!(canonical_permission_action(&exec_name), "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs") {
+                    let execute = gateway.lock().expect("gateway").independent_call(&exec_name, exec_input, Some(worker_cancel));
+                    return Ok((execute()?, (0, 0), None, Vec::new(), Vec::new()));
+                }
                 let is_write = is_file_write_tool(&exec_name);
-                // A direct file mutation must own the same batch boundary as run_code.
-                let _batch_guard = is_write.then(|| run_code_runner.lock().expect("run_code_runner"));
                 let mut gw = gateway.lock().expect("gateway");
                 gw.set_features(worker_features);
                 if is_write {
+                    gw.standalone(|gw| {
                     gw.begin_batch(BatchOptions::with_two_tier())?;
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {
@@ -1284,6 +1310,7 @@ impl SessionToolRunner {
                             Err(e)
                         }
                     }
+                    })
                 } else {
                     let (val, images) = gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
                     let mut hot_files = Vec::new();
@@ -1387,6 +1414,9 @@ impl SessionToolRunner {
                             serde_json::to_string(&projected).unwrap_or(out_str)
                         }
                     };
+                    let output = if matches!(name.as_str(), "bash" | "h.bash") {
+                        harness_tools::output_limit::bash_model_output(&output)
+                    } else { output };
                     let output = if features.soft_gate {
                         self_subagent.behavior_gate_postprocess_classic(
                             &features,
@@ -2202,7 +2232,10 @@ impl SessionToolRunner {
         let gate_arc = self.ensure_behavior_gate();
         let now_ms = self.behavior_gate_now_ms();
         let signature = build_action_signature(name, input);
-        let repeat_key = build_repeat_key(name, input);
+        let repeat_key = if effect_class == "read" || matches!(canonical_permission_action(name), "daemon_list" | "daemon_status")
+            || (name == "job" && matches!(input["action"].as_str(), Some("status" | "wait"))) {
+            None
+        } else { build_repeat_key(name, input) };
         let context_tokens = self
             .behavior_gate_context_tokens
             .load(std::sync::atomic::Ordering::Relaxed);

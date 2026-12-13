@@ -147,7 +147,7 @@ pub struct ToolGateway {
     write_lock: Arc<Mutex<()>>,
     active_batch: Option<ActiveBatch>,
     jobs: JobRegistry,
-    daemons: DaemonManager,
+    daemons: Arc<DaemonManager>,
     pub(crate) attachment_session: Option<String>,
     pub(crate) fallback_attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
@@ -260,7 +260,7 @@ impl ToolGateway {
             write_lock: Arc::new(Mutex::new(())),
             active_batch: None,
             jobs,
-            daemons,
+            daemons: Arc::new(daemons),
             attachment_session: None,
             fallback_attachment_session: None,
             baseline_failures: None,
@@ -348,7 +348,7 @@ impl ToolGateway {
     }
 
     /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
-    /// h.bash: execute a shell command under workspace write lease and Windows Job Object isolation.
+    /// h.bash: admit a shell command under workspace write lease and Windows Job Object isolation.
     /// 设置或清除当前会话/工作区已知基线失败集合 / Set or clear known baseline failures for TargetedVerify.
     pub fn set_evidence_read_quota(
         &mut self,
@@ -557,6 +557,9 @@ impl ToolGateway {
         move || {
             let _guard = lock.try_lock().map_err(|_| ToolsError::rejected(RejectionCode::WorkspaceLocked,
                 "workspace write lease is held; cannot execute h.bash", json!({"cmd":cmd})))?;
+            // Arbitrary shell writes cannot be predicted. Serialize admission only;
+            // file tools use path locks and revision CAS at the actual write.
+            drop(_guard);
             execute_bash(&root, &cmd, opts, &features, &jobs, Some(&store))
         }
     }
@@ -1137,6 +1140,15 @@ impl ToolGateway {
 
     /// 开启文件修改批次（批次内不中途预检，commit_batch 时统一双层预检）。
     /// Begin a file-mutation batch (preflight is deferred until commit_batch).
+    /// Caller holds the gateway mutex throughout. Never mix a standalone edit
+    /// into the suspended script's journal or commit its pending changes.
+    pub fn standalone<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let suspended = self.active_batch.take();
+        let result = f(self);
+        self.active_batch = suspended;
+        result
+    }
+
     pub fn begin_batch(&mut self, options: BatchOptions) -> Result<u64, ToolsError> {
         self.begin_batch_with_origin(options, None)
     }
@@ -1314,6 +1326,151 @@ impl ToolGateway {
         }
     }
 
+    /// Copy only the handles required for I/O; never wait on a process under the gateway lock.
+    pub fn independent_call(&self, name: &str, args: Value, cancel: Option<crate::CancelToken>)
+        -> impl FnOnce() -> Result<Value, ToolsError> + Send + 'static {
+        let root = self.workspace_root.clone();
+        let daemons = self.daemons.clone();
+        let name = name.to_owned();
+        move || {
+            if cancel.as_ref().is_some_and(crate::CancelToken::is_cancelled) {
+                return Err(ToolsError::Cancelled("tool call cancelled before execution".into()));
+            }
+            match name.strip_prefix("h.").unwrap_or(&name) {
+                "grep" | "glob" => Self::search(&root, &name, args, cancel),
+                _ => Self::daemon_call(&daemons, &name, args),
+            }
+        }
+    }
+
+    fn search(root: &std::path::Path, name: &str, args: Value, cancel: Option<crate::CancelToken>) -> Result<Value, ToolsError> {
+        match name {
+            "grep" | "h.grep" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    pattern: String,
+                    #[serde(default)]
+                    path: Option<String>,
+                    #[serde(default)]
+                    glob: Option<String>,
+                    #[serde(default)]
+                    context_lines: usize,
+                    #[serde(default)]
+                    max_matches: Option<usize>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = grep_workspace_with_cancel(root,
+                    &a.pattern,
+                    GrepOptions {
+                        path: a.path,
+                        glob: a.glob,
+                        context_lines: a.context_lines,
+                        max_matches: a.max_matches,
+                    },
+                    cancel.as_ref(),
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "glob" | "h.glob" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    pattern: String,
+                    #[serde(default)]
+                    path: Option<String>,
+                    #[serde(default)]
+                    max_files: Option<usize>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = glob_workspace_with_cancel(root,
+                    &a.pattern,
+                    GlobOptions {
+                        path: a.path,
+                        max_files: a.max_files,
+                    },
+                    cancel.as_ref(),
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            _ => Err(ToolsError::InvalidArgument("not a search tool".into())),
+        }
+    }
+
+    fn daemon_call(daemons: &DaemonManager, name: &str, args: Value) -> Result<Value, ToolsError> {
+        match name {
+            "daemon_start" | "h.daemon_start" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    id: String,
+                    cmd: String,
+                    #[serde(default)]
+                    cwd: Option<String>,
+                    #[serde(default)]
+                    shell: BashShell,
+                    #[serde(default)]
+                    max_log_lines: Option<usize>,
+                    #[serde(default)]
+                    port: Option<u16>,
+                    #[serde(default)]
+                    persist: bool,
+                    ready_timeout_ms: Option<u64>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                if a.ready_timeout_ms.is_some() && a.port.is_none() {
+                    return Err(ToolsError::InvalidArgument("ready_timeout_ms requires port".into()));
+                }
+                let res = daemons.start(
+                    &a.id,
+                    &a.cmd,
+                    DaemonStartOptions {
+                        cwd: a.cwd,
+                        shell: a.shell,
+                        max_log_lines: a.max_log_lines,
+                        port: a.port,
+                        persist: a.persist,
+                        ..DaemonStartOptions::default()
+                    },
+                )?;
+                let mut reply = serde_json::to_value(&res)?;
+                if let (Some(ms), Some(port)) = (a.ready_timeout_ms, a.port) {
+                    let started = std::time::Instant::now();
+                    let timeout = Duration::from_millis(ms);
+                    let addr = std::net::SocketAddr::from(([127,0,0,1], port));
+                    reply["ready"] = json!(loop {
+                        let left = timeout.saturating_sub(started.elapsed());
+                        if left.is_zero() || !daemons.status(&a.id).is_ok_and(|s| s.state == harness_types::events::DaemonState::Running) { break false; }
+                        if std::net::TcpStream::connect_timeout(&addr, left.min(Duration::from_millis(100))).is_ok() { break true; }
+                        std::thread::sleep(Duration::from_millis(25).min(left));
+                    });
+                }
+                if res.job_id.is_some() {
+                    reply["wait_hint"] = serde_json::json!("If the top-level job tool is available, use action=wait with this job_id to await this launch. Read logs with h.daemon_logs.");
+                }
+                Ok(reply)
+            }
+            "daemon_logs" | "h.daemon_logs" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    id: String,
+                    #[serde(default)]
+                    lines: Option<usize>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = daemons.logs(&a.id, DaemonLogsOptions { lines: a.lines })?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "daemon_stop" | "h.daemon_stop" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    id: String,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = daemons.stop(&a.id)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            _ => Err(ToolsError::InvalidArgument("not a daemon tool".into())),
+        }
+    }
+
     /// 统一 JSON 工具分发入口（兼容 classic_tools 与 run_code h.* 工具名）。
     /// Unified JSON tool dispatcher (supports both classic_tools and h.* names).
     pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, ToolsError> {
@@ -1356,54 +1513,21 @@ impl ToolGateway {
                     },
                     cancel.as_ref(),
                 )?;
-                Ok(serde_json::to_value(res)?)
-            }
-            "grep" | "h.grep" => {
-                #[derive(Deserialize)]
-                struct Args {
-                    pattern: String,
-                    #[serde(default)]
-                    path: Option<String>,
-                    #[serde(default)]
-                    glob: Option<String>,
-                    #[serde(default)]
-                    context_lines: usize,
-                    #[serde(default)]
-                    max_matches: Option<usize>,
+                let mut value = serde_json::to_value(res)?;
+                let cap = 32 * 1024;
+                for key in ["content", "numbered_content"] {
+                    if let Some(text) = value[key].as_str().filter(|s| s.chars().nth(cap).is_some()) {
+                        value[key] = json!(crate::output_limit::clip(text, cap));
+                        value["output_truncated"] = json!(true);
+                    }
                 }
-                let a: Args = serde_json::from_value(args)?;
-                let res = self.grep_with_cancel(
-                    &a.pattern,
-                    GrepOptions {
-                        path: a.path,
-                        glob: a.glob,
-                        context_lines: a.context_lines,
-                        max_matches: a.max_matches,
-                    },
-                    cancel.as_ref(),
-                )?;
-                Ok(serde_json::to_value(res)?)
-            }
-            "glob" | "h.glob" => {
-                #[derive(Deserialize)]
-                struct Args {
-                    pattern: String,
-                    #[serde(default)]
-                    path: Option<String>,
-                    #[serde(default)]
-                    max_files: Option<usize>,
+                if value["output_truncated"] == true {
+                    value.as_object_mut().unwrap().remove("outline");
+                    value["hint"] = json!("Middle omitted. Read a smaller start/end line range; check rev_short.");
                 }
-                let a: Args = serde_json::from_value(args)?;
-                let res = self.glob_with_cancel(
-                    &a.pattern,
-                    GlobOptions {
-                        path: a.path,
-                        max_files: a.max_files,
-                    },
-                    cancel.as_ref(),
-                )?;
-                Ok(serde_json::to_value(res)?)
+                Ok(value)
             }
+            "grep" | "h.grep" | "glob" | "h.glob" => Self::search(&self.workspace_root, name, args, cancel),
             "edit" | "h.edit" => {
                 #[derive(Deserialize)]
                 struct Args {
@@ -1449,61 +1573,8 @@ impl ToolGateway {
                 self.finish_bash(&mut res);
                 Ok(serde_json::to_value(res)?)
             }
-            "daemon_start" | "h.daemon_start" => {
-                #[derive(Deserialize)]
-                struct Args {
-                    id: String,
-                    cmd: String,
-                    #[serde(default)]
-                    cwd: Option<String>,
-                    #[serde(default)]
-                    shell: BashShell,
-                    #[serde(default)]
-                    max_log_lines: Option<usize>,
-                    #[serde(default)]
-                    port: Option<u16>,
-                    #[serde(default)]
-                    persist: bool,
-                }
-                let a: Args = serde_json::from_value(args)?;
-                let res = self.daemon_start(
-                    &a.id,
-                    &a.cmd,
-                    DaemonStartOptions {
-                        cwd: a.cwd,
-                        shell: a.shell,
-                        max_log_lines: a.max_log_lines,
-                        port: a.port,
-                        persist: a.persist,
-                        ..DaemonStartOptions::default()
-                    },
-                )?;
-                let mut reply = serde_json::to_value(&res)?;
-                if res.job_id.is_some() {
-                    reply["wait_hint"] = serde_json::json!("If the top-level job tool is available, use action=wait with this job_id to await this launch. Read logs with h.daemon_logs.");
-                }
-                Ok(reply)
-            }
-            "daemon_logs" | "h.daemon_logs" => {
-                #[derive(Deserialize)]
-                struct Args {
-                    id: String,
-                    #[serde(default)]
-                    lines: Option<usize>,
-                }
-                let a: Args = serde_json::from_value(args)?;
-                let res = self.daemon_logs(&a.id, DaemonLogsOptions { lines: a.lines })?;
-                Ok(serde_json::to_value(res)?)
-            }
-            "daemon_stop" | "h.daemon_stop" => {
-                #[derive(Deserialize)]
-                struct Args {
-                    id: String,
-                }
-                let a: Args = serde_json::from_value(args)?;
-                let res = self.daemon_stop(&a.id)?;
-                Ok(serde_json::to_value(res)?)
-            }
+            "daemon_start" | "h.daemon_start" | "daemon_logs" | "h.daemon_logs" | "daemon_stop" | "h.daemon_stop" =>
+                Self::daemon_call(&self.daemons, name, args),
             "evidence_slice" | "h.evidence_slice" => {
                 self.evidence_slice_from_args_with_caller(None, &args, "classic")
             }

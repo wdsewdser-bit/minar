@@ -292,6 +292,9 @@ pub trait ToolRunner: Send + Sync + 'static {
         Err("runner cannot restore this wait".into())
     }
     fn has_background_work(&self)->bool {false}
+    fn blocks_window_handoff(&self) -> bool {
+        self.has_background_work() || self.bridge_job_registry().is_some_and(|jobs| jobs.blocks_handoff())
+    }
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
     fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
@@ -2165,8 +2168,7 @@ where
     }
 
     fn handoff_blocked_by_background(&self, provider: &ProviderId) -> bool {
-        self.is_claude_window(provider) && (self.tools.has_background_work()
-            || self.tools.bridge_job_registry().is_some_and(|jobs| !jobs.bridge_jobs_after(None).is_empty()))
+        self.is_claude_window(provider) && self.tools.blocks_window_handoff()
     }
 
     /// 最近一次 Claude 回合是否启用了回合内换窗 / Whether the latest Claude run had in-turn handoff.
