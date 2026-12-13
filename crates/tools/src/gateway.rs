@@ -1138,6 +1138,94 @@ impl ToolGateway {
         Ok(result)
     }
 
+    /// 删除文件（apply_patch 用）：与 write 同样的两阶段日志，带 expected_rev CAS。
+    /// Delete a file (used by apply_patch): same two-phase journal as write, with expected_rev check.
+    pub(crate) fn delete_file(&mut self, path: &str, expected_rev: &str) -> Result<FileMutationResult, ToolsError> {
+        let lock = Arc::clone(&self.write_lock);
+        let _guard = lock.try_lock().map_err(|_| {
+            ToolsError::rejected(
+                RejectionCode::WorkspaceLocked,
+                "workspace write lease is held; cannot apply apply_patch",
+                json!({ "path": path }),
+            )
+        })?;
+        let wp = crate::files::resolve_workspace_path(&self.workspace_root, path)?;
+        let raw = std::fs::read(&wp.abs)?;
+        let (full, short) = crate::files::compute_blake3(&raw);
+        if expected_rev != short && expected_rev != full {
+            return Err(ToolsError::rejected(
+                RejectionCode::StaleRevision,
+                format!("stale revision on {}: expected {}, actual {}", wp.display, expected_rev, short),
+                json!({ "path": wp.display, "expected_rev": expected_rev, "actual_rev_short": short }),
+            ));
+        }
+        let before_text = crate::text_codec::decode(&raw).map(|(t, _)| t).unwrap_or_default();
+        let diff = crate::files::build_unified_diff(&wp.display, &before_text, "");
+        let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
+        let entry_idx = self.journal.prepare_change_with_origin(
+            batch_id,
+            &wp,
+            ChangeOperation::Delete,
+            Some(&raw),
+            self.active_batch.as_ref().and_then(|b| b.bridge_origin.clone()),
+        )?;
+        let change_id = self.journal.entries()[entry_idx].change_id.to_string();
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.entry_indices.push(entry_idx);
+        }
+        if let Err(err) = crate::files::atomic_remove_file(&wp.abs) {
+            self.journal.abort_prepared_change(entry_idx);
+            if let Some(batch) = self.active_batch.as_mut() {
+                batch.entry_indices.pop();
+            }
+            return Err(err);
+        }
+        self.journal.mark_deleted_in_memory(entry_idx, diff.clone());
+        let result = FileMutationResult {
+            change_id,
+            path: wp.display.clone(),
+            operation: ChangeOperation::Delete,
+            before_rev_short: Some(short),
+            before_blake3: Some(full),
+            after_rev_short: String::new(),
+            after_blake3: String::new(),
+            unified_diff: diff.clone(),
+        };
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.touched_files.push(TouchedFile {
+                path_display: wp.display,
+                abs_path: wp.abs,
+                operation: ChangeOperation::Delete,
+            });
+            batch.changes.push(result.clone());
+        }
+        if let Err(err) = self.journal.persist_applied_in_store(entry_idx, Some(&raw), None, &diff) {
+            if self.active_batch.is_none() {
+                let _ = self.journal.rollback_entries(&[entry_idx]);
+            }
+            return Err(err);
+        }
+        Ok(result)
+    }
+
+    /// h.apply_patch：先解析并在内存里校验整个补丁，全部通过后才逐文件写入（每个文件照常记 file_change）。
+    /// h.apply_patch: parse and validate the whole patch in memory, then write file by file through write/delete.
+    pub fn apply_patch(&mut self, patch: &str) -> Result<Vec<FileMutationResult>, ToolsError> {
+        let ops = crate::apply_patch::parse(patch)?;
+        let planned = crate::apply_patch::plan(&self.workspace_root, ops)?;
+        let mut results = Vec::with_capacity(planned.len());
+        for action in planned {
+            let res = match action {
+                crate::apply_patch::Planned::Write { path, content, expected_rev } => {
+                    self.write(&path, &content, WriteOptions { expected_rev, force: false })?
+                }
+                crate::apply_patch::Planned::Delete { path, expected_rev } => self.delete_file(&path, &expected_rev)?,
+            };
+            results.push(res);
+        }
+        Ok(results)
+    }
+
     /// 开启文件修改批次（批次内不中途预检，commit_batch 时统一双层预检）。
     /// Begin a file-mutation batch (preflight is deferred until commit_batch).
     /// Caller holds the gateway mutex throughout. Never mix a standalone edit
@@ -1567,6 +1655,14 @@ impl ToolGateway {
                     },
                 )?;
                 Ok(serde_json::to_value(res)?)
+            }
+            "apply_patch" | "h.apply_patch" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    patch: String,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                Ok(serde_json::to_value(self.apply_patch(&a.patch)?)?)
             }
             "bash" | "h.bash" => {
                 let mut res = self.prepare_bash_call(args, cancel)?()?;

@@ -119,6 +119,7 @@ pub(super) fn is_supported_gateway_tool(name: &str) -> bool {
         name,
         "read"
             | "h.read"
+            | "h.apply_patch"
             | "grep"
             | "h.grep"
             | "glob"
@@ -155,6 +156,7 @@ pub(super) fn is_mutating_tool(name: &str) -> bool {
             | "h.edit"
             | "write"
             | "h.write"
+            | "h.apply_patch"
             | "bash"
             | "h.bash"
             | "daemon_start"
@@ -167,7 +169,7 @@ pub(super) fn is_mutating_tool(name: &str) -> bool {
 }
 
 pub(super) fn is_file_write_tool(name: &str) -> bool {
-    matches!(name, "edit" | "h.edit" | "write" | "h.write")
+    matches!(name, "edit" | "h.edit" | "write" | "h.write" | "h.apply_patch")
 }
 
 fn tool_effect_class(name: &str) -> &'static str {
@@ -175,7 +177,7 @@ fn tool_effect_class(name: &str) -> &'static str {
         "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob" | "daemon_logs"
         | "h.daemon_logs" | "session_logs" | "h.session_logs" | "evidence_slice"
         | "h.evidence_slice" | "patch_proof" | "h.patch_proof" => "read",
-        "edit" | "h.edit" | "write" | "h.write" => "mutate",
+        "edit" | "h.edit" | "write" | "h.write" | "h.apply_patch" => "mutate",
         _ => "exec",
     }
 }
@@ -188,6 +190,7 @@ pub(super) fn canonical_permission_action(name: &str) -> &str {
 pub(super) fn tool_permission_preview(input: &Value) -> Value {
     json!(input
         .get("content")
+        .or_else(|| input.get("patch"))
         .or_else(|| input.get("new_string"))
         .or_else(|| input.get("cmd"))
         .or_else(|| input.get("command"))

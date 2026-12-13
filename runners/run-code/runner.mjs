@@ -483,6 +483,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.write", payload);
     },
+    apply_patch: function apply_patch(patch) {
+      return invokeHost("h.apply_patch", { patch });
+    },
     bash: function bash(cmd, opts = {}) {
       const payload = { cmd };
       if (opts && typeof opts === "object") {

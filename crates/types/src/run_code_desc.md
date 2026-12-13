@@ -7,6 +7,7 @@ Files (paths relative to the workspace):
 - h.glob(pattern, {path?, max_files?}) -> {files, returned_count, truncated}.
 - h.edit(path, [{start, end, old_anchor, new_text}], expected_rev) -> {path, after_rev_short, unified_diff, ...} or {path, ok, after_rev_short, line_range?} when compact_edit_ack is enabled. Every hunk uses line numbers of the file as it is now and hunks must not overlap; old_anchor must occur exactly once inside lines start..end, and only that text is replaced; if it misses that range but occurs exactly once in the whole file, the hunk is moved to that occurrence. expected_rev is the rev_short (or blake3) from h.read or h.grep; the next edit of the same file uses the returned after_rev_short.
 - h.write(path, content, {expected_rev?, force?}) -> same receipt as h.edit. Creates a file; overwriting an existing file needs its expected_rev (missing/stale throws STALE_REVISION unless force: true for scratch files you own).
+- h.apply_patch(patchText) -> [{path, operation, after_rev_short, unified_diff, ...}] per file. Codex format: *** Begin Patch / *** Add File: p (+lines) / *** Update File: p (optional *** Move to: q, then @@ hunks with ' ', '-', '+' lines) / *** Delete File: p / *** End Patch. All hunks are validated before any file is written; a missing or ambiguous context throws and writes nothing.
 
 Commands:
 - For a short command: return h.sh('git status --short'); it uses h.bash with the same options and returns {status, exit_code, stdout, stderr} without duplicating output. Check status, not words in the logs.

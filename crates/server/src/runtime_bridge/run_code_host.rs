@@ -665,6 +665,11 @@ impl SessionRunCodeHost {
                         && value["after_blake3"] != value["before_blake3"] {
                         job.record_write()?;
                     }
+                    if tool == "h.apply_patch" && value.as_array().is_some_and(|files| {
+                        files.iter().any(|f| f["after_blake3"] != f["before_blake3"])
+                    }) {
+                        job.record_write()?;
+                    }
                 }
                 (gw.features().clone(), gw.workspace_root().to_owned(), result)
             };
