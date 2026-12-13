@@ -10,6 +10,10 @@ import { backgroundJobsFromEvents } from "./stateCore.ts";
 import { ComposerDrafts, type SubmittedDraft } from "./composerDraftCore.ts";
 import { randomUuid } from "./uuid.ts";
 import { getSessionTimelineProjection, selectContextUsage } from "./turnCore.ts";
+import { CONTINUE_TEXT } from "./truncationCore.ts";
+import { withoutModalMarker } from "./modalHistory.ts";
+import { revealMessage } from "./Messages.tsx";
+import type { TurnUsageSummary } from "./types.ts";
 import { For, Show, batch, createEffect, createMemo, createSignal, on, onCleanup, onMount, untrack } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, SettingsNav, type SettingsSection } from "./Settings.tsx";
@@ -38,7 +42,7 @@ import { SidePanel, createDocked } from "./SidePanel.tsx";
 import { backLabel, createPanelNav, panelTab, panelTop, type PanelStack } from "./panelNav.ts";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
-import { ApprovalCards, Composer, ContextRing, PermissionTag, QuotaExpiry, SessionControls, policyLabel } from "./Composer.tsx";
+import { ApprovalCards, Composer, ContextMeter, PermissionTag, QuotaExpiry, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel } from "./Ledger.tsx";
 import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { FirstSession } from "./firstSessionCore.ts";
@@ -229,7 +233,8 @@ export function App() {
   const panelNav = createPanelNav({
     history: {
       get state() { return window.history.state; },
-      pushState: (data, unused) => window.history.pushState(data, unused),
+      // 面板新条目不能继承刚关掉的弹层标记，否则弹层的延迟回退会把面板当成自己退掉 / A new panel entry must not inherit a closed modal's marker.
+      pushState: (data, unused) => window.history.pushState(withoutModalMarker(data), unused),
       replaceState: (data, unused) => window.history.replaceState(data, unused),
       go: (delta) => window.history.go(delta),
     },
@@ -265,6 +270,33 @@ export function App() {
     };
     window.addEventListener("keydown", onShortcut);
     onCleanup(() => window.removeEventListener("keydown", onShortcut));
+  });
+  /** 整个窗口都能接收拖放的文件；有弹层、在设置页或未登录时不收 / Window-wide file drop; ignored under modals, in Settings or signed out. */
+  const [fileDragging, setFileDragging] = createSignal(false);
+  onMount(() => {
+    let depth = 0;
+    const isFiles = (e: DragEvent) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files");
+    const accepts = () => view() === "chat" && !!authSession() && !hasActiveModal() && !createModalOpen();
+    const enter = (e: DragEvent) => { if (!isFiles(e)) return; depth++; if (accepts()) setFileDragging(true); };
+    const leave = (e: DragEvent) => { if (!isFiles(e)) return; depth = Math.max(0, depth - 1); if (!depth) setFileDragging(false); };
+    const over = (e: DragEvent) => { if (!isFiles(e)) return; e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = accepts() ? "copy" : "none"; };
+    const drop = (e: DragEvent) => {
+      depth = 0; setFileDragging(false);
+      if (!isFiles(e) || e.defaultPrevented) return;
+      // 文件落在页面任何地方都不能让浏览器打开它 / Never let the browser navigate to a dropped file.
+      e.preventDefault();
+      if (accepts()) attachmentDrafts.add(Array.from(e.dataTransfer?.files ?? []));
+    };
+    window.addEventListener("dragenter", enter);
+    window.addEventListener("dragleave", leave);
+    window.addEventListener("dragover", over);
+    window.addEventListener("drop", drop);
+    onCleanup(() => {
+      window.removeEventListener("dragenter", enter);
+      window.removeEventListener("dragleave", leave);
+      window.removeEventListener("dragover", over);
+      window.removeEventListener("drop", drop);
+    });
   });
   onMount(() => {
     const onPopState = (event: PopStateEvent) => panelNav.popstate(event.state);
@@ -951,7 +983,7 @@ export function App() {
     const sendOwner = draftOwner;
     // Capture at submission, not once the newly created session happens to be visible.
     let draft = retry?.draft ?? composerDrafts.capture(s?.session_id, attachments.map(a => a.key));
-    const attachmentIds = attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []);
+    let attachmentIds = attachments.flatMap(a => a.uploaded ? [a.uploaded.id] : []);
     const submittedDelivery = delivery();
     let sendSessionKey = s?.session_id ?? "";
     setSendingSessions((v) => acquireSendSlot(v, sendSessionKey));
@@ -986,12 +1018,21 @@ export function App() {
           if (canContinue) setSheet(null);
         });
         if (!canContinue || connection !== client.initResult || !ready()) {
+          // 暂存附件跟着草稿去新会话并开始上传 / Staged files follow the draft to the new session.
+          void attachmentDrafts.adopt(sid).catch(() => {});
           setActionFeedback(`已创建「${created.title}」，消息未发出，请回到该会话核对草稿后发送。`);
           if (ready()) void refreshSessionDirectory();
           return;
         }
         // Creation supplied the id and revision already; a slow directory read must not delay the send.
         void refreshSessionDirectory();
+        if (attachments.some(a => a.status === "staged")) {
+          try { attachmentIds = [...attachmentIds, ...await attachmentDrafts.adopt(sid)]; }
+          catch {
+            setActionFeedback(`已创建「${created.title}」，但附件上传失败，消息未发出；在附件上点“重试”后再发送。`);
+            return;
+          }
+        }
       }
       const sid = sendSessionKey;
       const expectedSeq = s?.lastSeq ?? sessionRevisions.next(sid, state().sessions[sid]?.lastSeq ?? "0");
@@ -1486,7 +1527,8 @@ export function App() {
   const jumpToHistoryHit = (sessionId: string, hit: HistorySearchHit): boolean => {
     if (activeSessionId() !== sessionId || hit.archived) return false;
     const root = timelineContent();
-    const node = root?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(hit.message_id)}"]`);
+    // 窗口化留下的占位先同步渲染成真正的消息，再滚动和高亮 / A windowed placeholder renders synchronously before scrolling and highlighting.
+    const node = root ? revealMessage(root, hit.message_id) : null;
     if (!node || !node.getClientRects().length) return false;
     setHistorySearchSession(null);
     requestAnimationFrame(() => {
@@ -1704,6 +1746,26 @@ export function App() {
   const effortAutoMode = () => !!autoConfig()?.auto_tier && (autoConfig()?.auto_tier_mode ?? "effort") === "effort";
   const targetInvalid = () => currentProvider()?.selection_status === "provider_deleted" || currentTarget().selection_status === "provider_deleted";
   const currentWindow = createMemo(() => getSessionTimelineProjection(activeEvents()).window);
+  /** 本会话最近一次运行的用量（换窗、费用字段后端暂未提供）/ Usage of the latest run in this session. */
+  const lastRunUsage = createMemo(() => { let last: TurnUsageSummary | undefined; for (const u of getSessionTimelineProjection(activeEvents()).turnUsages.values()) last = u; return last; });
+  const [continuing, setContinuing] = createSignal(false);
+  /** 截断回合的“继续”：单独发一条，不动输入框草稿和附件 / Continue a truncated turn without touching the composer draft. */
+  const sendContinue = async () => {
+    const s = activeSession();
+    if (!s || continuing() || running() || sending() || s.archived || currentUnconfirmedSend()) return;
+    if (!ready() || isUnsupported("turn.send")) { setActionFeedback(blockedSendMessage(!ready() ? "disconnected" : "unsupported")); return; }
+    const sid = s.session_id;
+    setContinuing(true);
+    setSendingSessions(v => acquireSendSlot(v, sid));
+    try {
+      await sendComposerDraft(client, { session_id: sid, expected_seq: s.lastSeq ?? sessionRevisions.next(sid, "0"), text: CONTINUE_TEXT, attachments: [], delivery: "queue" }, () => {}, randomUuid());
+    } catch (err) {
+      setActionFeedback("“继续”未发出：" + explainError(err instanceof Error ? err.message : String(err)));
+    } finally {
+      setSendingSessions(v => releaseSendSlot(v, sid));
+      setContinuing(false);
+    }
+  };
   const contextUsage = () => selectContextUsage(activeSession()?.contextUsage, activeSession()?.contextUsageSeq, usageContext());
   const pillProps = () => ({
     target: currentTarget(),
@@ -1764,6 +1826,7 @@ export function App() {
       activeSessionId={state().activeSessionId}
       nowMs={nowMs()}
       creating={creating()}
+      offline={!ready()}
       createUnsupported={isUnsupported("session.create")}
       canManage={canManage()}
       archivingId={archivingId()}
@@ -1899,7 +1962,8 @@ export function App() {
       }
     >
       <div class={`app view-${view()}${panelView() && view() === "chat" ? " panel-open" : ""}${view() === "chat" && sidebarCollapsed() ? " side-collapsed" : ""}`}>
-        <fieldset class="auth-controls" disabled={!ready()} data-region="sidebar" title={!ready() ? "先配对或等待重新连接" : ""}>
+        {/* 断线时已加载的会话照样能翻：只有未登录才整栏禁用，需要连接的操作各自判断 / Offline keeps loaded history browsable; only actions that need the connection are gated. */}
+        <fieldset class="auth-controls" disabled={!authSession()} data-region="sidebar" data-offline={authSession() && !ready() ? "" : undefined} title={!authSession() ? "先配对或等待重新连接" : ""}>
           <aside class="sidebar" aria-label="会话侧栏">
             <div class="brand">
               <span class="logo" aria-hidden="true">M</span>
@@ -2130,6 +2194,9 @@ export function App() {
                       onRestoreWithdrawn={restoreWithdrawnDraft}
                       onRestoreFailed={!activeArchived() && !running() && !currentUnconfirmedSend() ? restoreWithdrawnDraft : undefined}
                       onFeedback={setActionFeedback}
+                      onContinue={() => void sendContinue()}
+                      continueBusy={continuing() || sending() || !ready()}
+                      offline={!!authSession() && !ready()}
                     />
                     </SubagentLive.Provider>
                     </ChildSessionOpener.Provider>
@@ -2178,7 +2245,7 @@ export function App() {
                   {/* 状态行：上下文用量在最左，离停止键远；右侧是到期额度和手机上的额度入口 / Status line; context sits far from Stop. */}
                   <div class="composer-status">
                     <Show when={activeSession()}>
-                      <ContextRing window={currentWindow()} usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
+                      <ContextMeter window={currentWindow()} run={running() ? undefined : lastRunUsage()} usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} />
                     </Show>
                     <span class={`status-live${statusTone()}`} aria-hidden="true">{statusLine()}</span>
                     <span class="sr-only" role="status">{announcedStatus()}</span>
@@ -2281,6 +2348,29 @@ export function App() {
             </div>
           </Show>
 
+          {/* 手机底部导航：对话、会话、子代理或账本、设置；输入时让位给键盘 / Phone bottom navigation; hidden while typing. */}
+          <nav class="bottom-nav" aria-label="主导航">
+            <button type="button" class="bottom-nav-item" aria-current={view() === "chat" && !sheet() && !panelView() ? "page" : undefined}
+              onClick={() => { if (view() === "settings") { if (!leaveSettings()) return; } setSheet(null); if (panelView()) panelNav.close(); }}>
+              <Icon name="chat" size={19} /><span>对话</span>
+            </button>
+            <button type="button" class="bottom-nav-item" aria-current={sheet() === "sessions" ? "page" : undefined} onClick={() => setSheet(sheet() === "sessions" ? null : "sessions")}>
+              <Icon name="menu" size={19} /><span>会话</span>
+            </button>
+            <Show when={subagentCount() > 0} fallback={
+              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={ledgerOpen() ? "page" : undefined} onClick={() => { setSheet(null); if (ledgerOpen()) panelNav.close(); else panelNav.open({ kind: "ledger" }); }}>
+                <Icon name="ledger" size={19} /><span>账本</span><Show when={ledgerCount() > 0}><span class="bottom-nav-count">{ledgerCount()}</span></Show>
+              </button>
+            }>
+              <button type="button" class="bottom-nav-item" disabled={view() !== "chat"} aria-current={subagentListOpen() || panelView()?.kind === "agent" ? "page" : undefined} onClick={() => { setSheet(null); toggleSubagentList(); }}>
+                <Icon name="agents" size={19} /><span>子代理</span><Show when={runningSubagents() > 0}><span class="bottom-nav-count is-live">{runningSubagents()}</span></Show>
+              </button>
+            </Show>
+            <button type="button" class="bottom-nav-item" aria-current={view() === "settings" ? "page" : undefined} onClick={() => (view() === "settings" ? void leaveSettings() : openSettings())}>
+              <Icon name="gear" size={19} /><span>设置</span>
+            </button>
+          </nav>
+
           <Show when={sheet() === "sessions"}>
             <Sheet title="会话" onClose={() => setSheet(null)}>
               {sessionPanel()}
@@ -2319,6 +2409,9 @@ export function App() {
           </Show>
         </fieldset>
 
+        <Show when={fileDragging()}>
+          <div class="drop-overlay" aria-hidden="true"><div class="drop-card"><Icon name="plus" size={20} /><span>松开即可添加为附件</span></div></div>
+        </Show>
         <Show when={shownReceipt()} keyed>{shown =>
           <RunReceiptDialog sessionId={shown.sessionId} runId={shown.runId} client={client}
             onClose={() => setShownReceipt(undefined)} />

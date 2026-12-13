@@ -8,6 +8,9 @@ import {
   formatSubagentDuration,
   splitSubagents,
   subagentStateLabel,
+  subagentDisplayState,
+  subagentFailureText,
+  DELIVER_AFTER_TURN_HINT,
   type ChildSessionViewData,
   type ChildViewState,
 } from "./subagentCore.ts";
@@ -51,6 +54,26 @@ function StateBadge(props: { state: string; spin?: boolean }) {
 }
 
 const RUNNING_FOLD = "running-agents";
+
+/**
+ * “结果待送达”一行：子代理已完成，结果要等主会话结束当前回合才送进去。onDeliver 是将来的送达接口；
+ * 没有时按钮只解释何时送达 / Pending-delivery strip; without a delivery RPC the button explains when it will arrive.
+ */
+export function DeliverNote(props: { onDeliver?: () => Promise<unknown> | void }) {
+  const [hint, setHint] = createSignal("");
+  const deliver = async () => {
+    if (!props.onDeliver) { setHint(DELIVER_AFTER_TURN_HINT); return; }
+    setHint("正在送达…");
+    try { await props.onDeliver(); setHint("已请求送达"); } catch (e) { setHint("送达失败：" + (e instanceof Error ? e.message : String(e))); }
+  };
+  return <div class="subagent-deliver">
+    <span>已完成，结果还没送进主会话</span>
+    <Show when={props.onDeliver} fallback={<span class="subagent-deliver-hint" title={DELIVER_AFTER_TURN_HINT}>· 结束当前回合后送达</span>}>
+      <button type="button" class="btn-link" title="把结果送进主会话" onClick={() => void deliver()}>现在送达</button>
+    </Show>
+    <Show when={hint()}><span role="status">{hint()}</span></Show>
+  </div>;
+}
 
 /**
  * 输入框上方的运行中子代理汇总：收起时一行最新进展，展开逐个列出，点一行进详情 /
@@ -268,7 +291,7 @@ export function SubagentList(props: {
         <AgentAvatar name={name()} />
         <span class="subagent-row-top">
           <strong class="agent-name" title={name()}>{name()}</strong>
-          <StateBadge state={item().state} />
+          <StateBadge state={subagentDisplayState(item())} />
           <Show when={duration()}><span class="subagent-dur">{duration()}</span></Show>
         </span>
         <span class="subagent-row-meta">
@@ -280,8 +303,9 @@ export function SubagentList(props: {
           <Show when={openable()} fallback={<span class="muted">旧记录无独立子会话</span>}><span class="agent-open" aria-hidden="true">查看<Icon name="chevron" size={13} /></span></Show>
         </span>
         <span class="subagent-row-brief" title={report() ? task() + "\n" + report() : task()}>{report() || task()}</span>
-        <Show when={item().error}><span class="subagent-row-err">{item().error}</span></Show>
+        <Show when={item().state !== "running" && subagentFailureText(item())}>{(reason) => <span class="subagent-row-err subagent-fail" title={reason()}>失败原因：{reason()}</span>}</Show>
       </button>
+      <Show when={subagentDisplayState(item()) === "pending_delivery"}><DeliverNote /></Show>
       <Show when={(item().latest_report?.images?.length ?? 0) > 0}>
         <div class="subagent-row-images"><ChatImageThumbs name={() => item().name || "子代理汇报"} images={item().latest_report?.images} grid /></div>
       </Show>
@@ -391,8 +415,9 @@ export function SubagentDetail(props: {
     <Show when={typeof reads()[messageId] === "string"}><p class="inline-alert" role="alert">正文加载失败：{reads()[messageId]}</p></Show>
   </>;
   // 续用时父会话可能先看到运行状态，子会话新事件还没写入 / A resumed run can show in the parent before its first child event.
-  const status = () => props.item?.state ?? (data().finished ? (data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus ?? "failed") : "running");
+  const status = () => props.item ? subagentDisplayState(props.item) : (data().finished ? (data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus ?? "failed") : "running");
   const running = () => status() === "running";
+  const failure = () => (status() === "failed" || status() === "interrupted" || status() === "paused" ? subagentFailureText(props.item) : undefined);
   const ledger = createMemo(() => buildLedgerModel([...data().earlier.flatMap((round) => round.notes), ...data().notes]));
   const taskCount = () => ledger().open.length + ledger().closed.length;
   const activeTask = () => ledger().open.find((card) => ledgerTaskActive(card.status));
@@ -422,6 +447,8 @@ export function SubagentDetail(props: {
         <Show when={props.view.loadingMore}><span class="cs-loading muted" title="正在补载更早内容…">补载中</span></Show>
       </div>
       <Show when={props.item?.task_summary}>{(summary) => <p class="agent-summary" title={summary()}>{summary()}</p>}</Show>
+      <Show when={failure()}>{(reason) => <p class="subagent-fail" role="note">失败原因：{reason()}</p>}</Show>
+      <Show when={status() === "pending_delivery"}><DeliverNote /></Show>
       <Show when={running()} fallback={
         <Show when={activeTask()}>{(task) => {
           const text = () => "进行中 · " + task().title + (task().latest.entry?.next_step ? " — 下一步：" + task().latest.entry?.next_step : "");

@@ -10,6 +10,8 @@ export interface SessionPanelProps {
   activeSessionId: string | null;
   nowMs: number;
   creating: boolean;
+  /** 断线：列表照常可翻，新建、改名、归档、删除这些要连接的操作禁用 / Offline: browsing works; mutations are disabled. */
+  offline?: boolean;
   createUnsupported: boolean;
   canManage: boolean;
   archivingId: string | null;
@@ -28,6 +30,7 @@ export interface SessionPanelProps {
  * Session list: new, search, grouping by time or project; archived sessions sit behind one row at the end.
  * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
  */
+const OFFLINE_HINT = "连接已断开：已加载的会话仍可浏览，恢复连接后再操作";
 const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [["time", "按时间"], ["project", "按项目"]];
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
@@ -51,12 +54,12 @@ export function SessionPanel(props: SessionPanelProps) {
 
   const menuFor = (s: SessionView): MenuItem[] => {
     const items: MenuItem[] = [
-      { label: "重命名", icon: "edit", onSelect: () => props.onRename(s) },
+      { label: "重命名", icon: "edit", disabled: props.offline, hint: props.offline ? OFFLINE_HINT : undefined, onSelect: () => props.onRename(s) },
       {
         label: s.archived ? "取消归档" : "归档",
         icon: "archive",
-        disabled: props.archivingId === s.session_id || (!s.archived && !!s.activeRunId),
-        hint: !s.archived && s.activeRunId ? "运行中的会话请先停止再归档" : undefined,
+        disabled: props.offline || props.archivingId === s.session_id || (!s.archived && !!s.activeRunId),
+        hint: props.offline ? OFFLINE_HINT : !s.archived && s.activeRunId ? "运行中的会话请先停止再归档" : undefined,
         onSelect: () => props.onArchive(s, !s.archived),
       },
     ];
@@ -65,8 +68,8 @@ export function SessionPanel(props: SessionPanelProps) {
         label: "删除…",
         icon: "trash",
         danger: true,
-        disabled: props.deleting || !!s.activeRunId,
-        hint: s.activeRunId ? "运行中的会话请先停止再删除" : undefined,
+        disabled: props.offline || props.deleting || !!s.activeRunId,
+        hint: props.offline ? OFFLINE_HINT : s.activeRunId ? "运行中的会话请先停止再删除" : undefined,
         onSelect: () => props.onDelete(s),
       });
     }
@@ -90,8 +93,8 @@ export function SessionPanel(props: SessionPanelProps) {
       <button
         type="button"
         class="new-session"
-        disabled={props.creating || props.createUnsupported}
-        title={props.createUnsupported ? "当前服务不支持新建会话（session.create 不可用）" : "新建会话（Ctrl+Shift+O）"}
+        disabled={props.offline || props.creating || props.createUnsupported}
+        title={props.offline ? OFFLINE_HINT : props.createUnsupported ? "当前服务不支持新建会话（session.create 不可用）" : "新建会话（Ctrl+Shift+O）"}
         onClick={props.onCreate}
       >
         <Icon name="plus" />

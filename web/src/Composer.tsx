@@ -2,9 +2,10 @@ import { For, Show, createEffect, onCleanup, type JSX } from "solid-js";
 import { pasteHandling } from "./attachmentsCore.ts";
 import { formatQuotaResetClock, type ExpiringQuotaWindow } from "./usageCore.ts";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
-import { contextRingInfo, windowLabel, type SessionWindow } from "./turnCore.ts";
+import { contextRingInfo, formatTurnUsage, windowLabel, type SessionWindow } from "./turnCore.ts";
 import type { DecisionSettings } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
+import type { TurnUsageSummary } from "./types.ts";
 import type { AutoTierSelection, ContextUsage, ModelPoolItem, PendingPermission, PermissionDecision, TierBindingInfo, TierBindingTarget } from "./types.ts";
 import { Icon, Popover, Select } from "./ui.tsx";
 
@@ -222,6 +223,45 @@ export function ContextRing(props: { usage?: ContextUsage | null; window?: Sessi
   );
 }
 
+const kTokens = (n: number) => (n >= 1_000_000 ? (n / 1_000_000).toFixed(1) + "M" : n >= 1000 ? (n / 1000).toFixed(n >= 100_000 ? 0 : 1) + "k" : String(n));
+
+/**
+ * 上下文用量条：当前窗口用量、第几窗（换窗标记）和本次运行的用量。handoffPercent 是换窗触发点在条上的位置，
+ * 后端还没给这个字段时不画；费用同理 / Context meter: usage of the current window, the window number,
+ * the switch point (when the server reports it) and this run's usage. Cost is shown once the server reports it.
+ */
+export function ContextMeter(props: { usage?: ContextUsage | null; window?: SessionWindow; run?: TurnUsageSummary; handoffPercent?: number | null; costUsd?: number | null }) {
+  const info = () => contextRingInfo(props.usage);
+  const runText = () => {
+    const r = props.run;
+    if (!r) return "";
+    return `本次 ↑${kTokens(r.input_tokens)} ↓${kTokens(r.output_tokens)}` + (typeof props.costUsd === "number" ? ` · $${props.costUsd.toFixed(props.costUsd < 1 ? 3 : 2)}` : "");
+  };
+  const label = () => [
+    props.window ? windowLabel(props.window) + "。" : "",
+    info()?.label ?? "",
+    typeof props.handoffPercent === "number" ? `；用到约 ${Math.round(props.handoffPercent)}% 时换窗` : "",
+    props.run ? "。本次运行：" + formatTurnUsage(props.run).text : "",
+    typeof props.costUsd === "number" ? `，费用约 $${props.costUsd.toFixed(3)}` : "",
+  ].join("");
+  return (
+    <Show when={info()}>
+      {(i) => (
+        <span class={`ctx-ring ctx-meter tone-${i().tone}`} tabindex="0" role="img" aria-label={label()} data-tip={label()}
+          onClick={e => e.currentTarget.focus()} onKeyDown={e => { if (e.key === "Escape") e.currentTarget.blur(); }}>
+          <Show when={props.window}>{win => <span class="ctx-win" classList={{ "is-later": win().number > 1 }}>窗 {win().number}{win().fromStart ? "" : "+"}</span>}</Show>
+          <span class="ctx-bar" aria-hidden="true" classList={{ unknown: i().percent === null }}>
+            <span class="ctx-bar-fill" style={{ width: `${i().percent ?? 0}%` }} />
+            <Show when={typeof props.handoffPercent === "number"}><span class="ctx-bar-mark" style={{ left: `${Math.min(100, Math.max(0, props.handoffPercent!))}%` }} /></Show>
+          </span>
+          <span class="ctx-pct">{i().percent !== null ? Math.round(i().percent!) + "%" : "—"}</span>
+          <Show when={runText()}><span class="ctx-run">{runText()}</span></Show>
+        </span>
+      )}
+    </Show>
+  );
+}
+
 /**
  * 输入框：Enter 发送（输入法组字中不发送）；上沿只可能有审批卡；底栏左侧附件、权限、运行中的排队 | 插话，
  * 右侧 Ultra、模型·思考、停止与发送。上下文用量、额度和运行状态在输入框下面的状态行。/
@@ -260,6 +300,7 @@ export function Composer(props: {
   left?: JSX.Element;
   right?: JSX.Element;
 }) {
+  // 拖放由整个窗口接收（App 里的整窗拖放），表单不再单独处理，免得加两次 / Drops are handled window-wide in App.
   let area: HTMLTextAreaElement | undefined;
   let form: HTMLFormElement | undefined;
   onCleanup(() => props.onCompositionChange?.(false));
@@ -294,7 +335,7 @@ export function Composer(props: {
   const sendLabel = () => props.sending ? "发送中" : props.retrySend ? "重试确认上一条" : "发送";
   const stopTitle = () => (props.stopUnsupported ? "当前服务不支持停止" : props.running ? "停止当前回合" : "当前没有运行中的回合");
   return (
-    <form ref={form} class="composer" onSubmit={props.onSubmit} onDragOver={e=>{if(e.dataTransfer?.types.includes("Files"))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer?.files.length){e.preventDefault();props.onFiles?.(Array.from(e.dataTransfer.files));}}}>
+    <form ref={form} class="composer" onSubmit={props.onSubmit}>
       {props.approval}
       {props.attachments}
       <textarea

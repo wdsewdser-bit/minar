@@ -36,7 +36,7 @@
 :root, [data-theme="dark"] {
   --bg: #171716; --side: #121211; --surface: #1e1e1c; --sunken: #131312; --hover: #272725;
   --panel: var(--sunken); --raised: #242422;
-  --line: #2b2b28; --line-strong: #3b3b37; --text: #ecebe8; --sub: #a5a39d; --mute: #73716b;
+  --line: #2b2b28; --line-strong: #3b3b37; --text: #ecebe8; --sub: #a5a39d; --mute: #918f89;
   --ac: #2dbfa9; --ac-hover: #48d1bc; --ac-text: #5ad7c3; --on-ac: #06201c;
   --ac-soft: color-mix(in srgb, var(--ac) 13%, transparent);
   --attn: #e0a63a; --attn-soft: rgb(224 166 58 / 0.12); --attn-line: rgb(224 166 58 / 0.45);
@@ -53,7 +53,7 @@
 [data-theme="light"] {
   --bg: #fcfcfb; --side: #f5f5f3; --surface: #ffffff; --sunken: #f3f3f1; --hover: #ecece9;
   --panel: var(--sunken); --raised: #ffffff;
-  --line: #e7e6e2; --line-strong: #d6d5d0; --text: #1b1b19; --sub: #5c5b57; --mute: #8d8c86;
+  --line: #e7e6e2; --line-strong: #d6d5d0; --text: #1b1b19; --sub: #5c5b57; --mute: #6a6963;
   --ac: #0f766e; --ac-hover: #0b5f59; --ac-text: #0f766e; --on-ac: #ffffff;
   --ac-soft: color-mix(in srgb, var(--ac) 9%, transparent);
   --attn: #b45309; --attn-soft: #fdf3dc; --attn-line: #ebcb8b;
@@ -553,6 +553,12 @@ pre.fold-body { margin-left: calc(2em + 10px); }
 .team-tag.job-running, .team-tag.card-accepted, .subagent-badge.state-running { background: var(--ac-soft); color: var(--ac-text); }
 .team-tag.card-ready_to_verify, .team-tag.card-needs_work, .subagent-badge.state-paused { background: var(--attn-soft); color: var(--attn); }
 .subagent-badge.state-failed { background: var(--danger-soft); color: var(--danger); }
+.subagent-badge.state-pending_delivery { background: var(--attn-soft); color: var(--attn); }
+.subagent-deliver { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 2px 0 6px 40px; font-size: var(--fs-xs); color: var(--sub); }
+.subagent-deliver .btn-link { font-size: var(--fs-xs); }
+.subagent-fail { display: block; margin-top: 2px; padding: 6px 8px; border-radius: 6px; background: var(--danger-soft); color: var(--danger); font-size: var(--fs-xs); overflow-wrap: anywhere; white-space: normal; text-align: left; }
+.nav-group-label { display: block; padding: 14px 12px 4px; font-size: var(--fs-xs); color: var(--mute); letter-spacing: 0.04em; }
+.settings-more { margin-top: var(--s3); }
 .team-card dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px var(--s3); margin: var(--s2) 0 0; }
 .team-card dt { color: var(--sub); }
 .team-card dd { margin: 0; white-space: pre-wrap; }
@@ -749,7 +755,8 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .composer textarea {
   display: block; width: 100%; border: 0 !important; background: transparent !important; box-shadow: none !important;
   resize: none; padding: 12px 16px 4px !important; min-height: 48px; max-height: 240px;
-  font: var(--fs-body)/1.5 var(--font); color: var(--text);
+  /* 16px：iOS 聚焦字号小于 16px 的输入框会放大页面 / iOS zooms into inputs below 16px. */
+  font: 16px/1.5 var(--font); color: var(--text);
 }
 .composer textarea::placeholder { color: var(--mute); }
 .composer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1); padding: 4px 8px 8px; min-width: 0; }
@@ -1188,6 +1195,9 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .approval-what { margin: 2px 0; }
   .approval-preview { max-height: 64px; margin: 4px 0; padding: 6px 10px; }
   .pair-grid { flex-direction: column; }
+  /* 手机上所有可输入控件至少 16px，iOS 不再放大页面 / No iOS focus zoom on phones. */
+  input:not([type="checkbox"]):not([type="radio"]), select, textarea { font-size: 16px; }
+  .settings-nav-mobile .nav-group-label { display: inline-flex; flex: none; align-items: center; white-space: nowrap; padding: 0 2px 0 10px; border-left: 1px solid var(--line); margin-left: 4px; }
 }
 
 /* 平板：侧栏收窄保留，右面板是抽屉 / Tablets keep a narrower sidebar; the right panel is a drawer. */
@@ -1542,3 +1552,75 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 }
 
 .session-constraint-text { width: 100%; box-sizing: border-box; resize: vertical; }
+
+/* =========================================================================
+   第三轮界面：工具时间线条、截断提示、上下文用量条、拖放、手机底部导航
+   ========================================================================= */
+/* 工具组摘要里每步一个点 / One mark per step in a collapsed tool group. */
+.tl-strip { display: inline-flex; align-items: center; gap: 3px; flex: none; padding-left: 4px; }
+.tl-mark { width: 6px; height: 6px; border-radius: 50%; background: var(--line-strong); flex: none; }
+.tl-mark.is-done { background: var(--mute); opacity: 0.55; }
+.tl-mark.is-running { background: var(--ac); animation: tl-pulse 1.2s ease-in-out infinite; }
+.tl-mark.is-failed { background: var(--danger); }
+.tl-mark.is-stopped { background: transparent; box-shadow: inset 0 0 0 1px var(--mute); }
+.tl-more { font-size: 11px; color: var(--mute); margin-right: 1px; font-variant-numeric: tabular-nums; }
+.flow-group > summary .tl-total { margin-left: 4px; }
+@keyframes tl-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .tl-mark.is-running { animation: none; } }
+@media (max-width: 420px) { .tl-strip { display: none; } }
+
+/* 回答被截断 · 继续 / Truncated turn notice. */
+.turn-truncated { display: flex; align-items: center; gap: 8px; margin: 4px 0 10px; padding: 6px 8px 6px 10px; border-radius: var(--r1); background: var(--attn-soft); color: var(--attn); font-size: var(--fs-sm); }
+.turn-truncated .btn-sm { margin-left: auto; }
+
+/* 上下文用量条：窗号、细条、百分比、本次用量 / Context meter. */
+.ctx-meter { gap: 6px; padding: 0 6px; }
+.ctx-win { font-size: var(--fs-xs); color: var(--mute); font-variant-numeric: tabular-nums; }
+.ctx-win.is-later { color: var(--sub); }
+.ctx-bar { position: relative; flex: none; width: 56px; height: 4px; border-radius: 2px; background: var(--line-strong); }
+.ctx-bar.unknown { background: repeating-linear-gradient(90deg, var(--line-strong) 0 3px, transparent 3px 6px); }
+.ctx-bar-fill { position: absolute; inset: 0 auto 0 0; border-radius: 2px; background: var(--sub); transition: width 0.3s ease; }
+.ctx-meter.tone-warn .ctx-bar-fill { background: var(--warn); }
+.ctx-meter.tone-danger .ctx-bar-fill { background: var(--danger); }
+.ctx-bar-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; border-radius: 1px; background: var(--text); opacity: 0.7; }
+.ctx-run { font-size: var(--fs-xs); color: var(--mute); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .ctx-bar-fill { transition: none; } }
+
+/* 整窗拖放 / Window-wide drop target. */
+.drop-overlay { position: fixed; inset: 0; z-index: 80; pointer-events: none; display: grid; place-items: center; background: color-mix(in srgb, var(--bg) 72%, transparent); box-shadow: inset 0 0 0 2px var(--ac); }
+.drop-card { display: inline-flex; align-items: center; gap: 10px; padding: 12px 18px; border-radius: var(--r2); background: var(--surface); border: 1px solid var(--line-strong); color: var(--text); box-shadow: var(--shadow); font-weight: 500; }
+
+/* 断线时侧栏仍可浏览 / Offline sidebar stays browsable. */
+fieldset[data-region="sidebar"][data-offline] .new-session { opacity: 0.6; }
+
+/* 手机底部导航 / Phone bottom navigation. */
+.bottom-nav { display: none; }
+@media screen and (max-width: 767px) {
+  .ctx-run { display: none; }
+  .ctx-bar { width: 40px; }
+  .bottom-nav {
+    display: flex; flex: none; align-items: stretch; justify-content: space-around;
+    border-top: 1px solid var(--line); background: var(--side);
+    padding: 2px 4px env(safe-area-inset-bottom);
+  }
+  .bottom-nav-item {
+    position: relative; flex: 1 1 0; min-width: 0; min-height: 50px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    color: var(--mute); font-size: 11px; border-radius: var(--r1);
+  }
+  .bottom-nav-item[aria-current="page"] { color: var(--text); }
+  .bottom-nav-item[aria-current="page"] svg { color: var(--ac-text); }
+  .bottom-nav-item:disabled { opacity: 0.45; }
+  .bottom-nav-count { position: absolute; top: 5px; left: calc(50% + 6px); min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--sunken); color: var(--sub); font-size: 10px; line-height: 16px; text-align: center; }
+  .bottom-nav-count.is-live { background: var(--ac); color: var(--on-ac); }
+  /* 有底栏时安全区由底栏让出，输入框不再重复留白 / The nav owns the safe area. */
+  .composer-dock { padding-bottom: var(--s2); }
+  /* 打字时键盘已占住底部，底栏让位 / Typing: the keyboard owns the bottom edge. */
+  .app:has(.composer textarea:focus) .bottom-nav { display: none; }
+  .app:has(.composer textarea:focus) .composer-dock { padding-bottom: calc(var(--s2) + env(safe-area-inset-bottom)); }
+}
+
+/* 窗口化渲染的槽位：flow-root 让高度包含内部外边距，量出来的占位才准 / Slots contain their margins so measured heights are exact. */
+.msg-slot { display: flow-root; }
+/* 槽位之间外边距不再折叠：用户消息的上边距相应收一点，节奏与原来一致 / Margins no longer collapse across slots; trim the user gap to keep the rhythm. */
+.msg-slot > .msg-user:first-child { margin-top: var(--s3); }
+.msg-slot-idle { contain: size layout paint; }
