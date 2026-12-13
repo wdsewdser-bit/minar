@@ -2,6 +2,31 @@ use super::*;
 use super::w11_review_tests::{Fixture, command};
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_skips_malformed_pending_input_and_resumes_the_next() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let contents = serde_json::to_vec(&[Block::Text { text: "queued".into() }]).unwrap();
+    let content_ref = f.service.store.put_blob(&contents, "application/json").unwrap();
+    for id in [json!(null), json!(42), json!("good")] {
+        append_internal_event(&f.service.dispatcher, &sid, "input.enqueued", None, json!({
+            "admission_version":1, "input_id":id, "message_id":"msg-good", "content_ref":content_ref,
+            "requested_delivery":"queue", "skip_prefetch":true, "device_id":f.admin.id,
+        }), None, auth::now_ms()).unwrap();
+    }
+    f.service.shutdown().await;
+    let restarted = f.restart();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let starts = f.events(&sid, "run.started");
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["input_ids"], json!(["good"]));
+    restarted.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() {
     let f = Fixture::new();
     let sid = f.create();
@@ -121,7 +146,9 @@ async fn stop_without_actor_repairs_residual_state_even_when_backend_cannot_be_l
         assert_eq!(reply["status"],"already_terminal");
     }
     assert_eq!(f.events(&sid,"run.finished").len(),1);
+    assert_eq!(f.events(&sid,"run.finished")[0]["reason"], "用户停止");
     assert_eq!(f.events(&sid,"permission.resolved").len(),1);
+    assert_eq!(f.events(&sid,"permission.resolved")[0]["reason"], "用户停止");
     assert!(f.service.sessions.lock().unwrap().is_empty());
     let late=f.service.permission_reply(&f.admin,command("late",json!({"permission_id":permission,"decision":"once"}))).unwrap();
     assert_eq!(late["status"],"already_resolved");

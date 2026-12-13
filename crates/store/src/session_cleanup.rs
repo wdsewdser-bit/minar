@@ -107,9 +107,7 @@ fn collect_pair_hashes(
     Ok(())
 }
 
-pub(crate) fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<bool, StoreError> {
-    let mut stmt = tx.prepare_cached(
-        "SELECT EXISTS(
+const BLOB_REFERENCED_SQL: &str = "SELECT EXISTS(
             SELECT 1 FROM attachment WHERE blob_hash = ?1
             UNION ALL
             SELECT 1 FROM event_blob WHERE blob_hash = ?1
@@ -135,9 +133,28 @@ pub(crate) fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<boo
             SELECT 1 FROM evidence_handle WHERE blob_hash = ?1
             UNION ALL
             SELECT 1 FROM file_workset WHERE current_blob_hash = ?1
-        )",
-    )?;
+        )";
+
+pub(crate) fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<bool, StoreError> {
+    let mut stmt = tx.prepare_cached(BLOB_REFERENCED_SQL)?;
     Ok(stmt.query_row([hash], |r| r.get(0))?)
+}
+
+#[test]
+fn cleanup_and_message_projection_seek_by_hash_and_message_id() {
+    let mut db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::migrate::apply_migrations(&mut db).unwrap();
+    let plan = |sql: &str| {
+        db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap()
+            .query_map(["probe"], |r| r.get::<_,String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n")
+    };
+    let refs = plan(BLOB_REFERENCED_SQL);
+    assert!(!refs.lines().any(|s| s.starts_with("SCAN ") && s != "SCAN CONSTANT ROW"), "{refs}");
+    for kind in ["message.part", "input.enqueued"] {
+        let query = plan(&format!("SELECT payload_json FROM event WHERE stream_id='s' AND type='{kind}' AND json_extract(payload_json,'$.message_id')=?1 ORDER BY seq"));
+        assert!(query.contains("event_project_message") && query.contains("<expr>=?") && !query.contains("TEMP B-TREE"), "{query}");
+    }
 }
 
 fn is_safe_blob_relpath(relpath: &str) -> bool {

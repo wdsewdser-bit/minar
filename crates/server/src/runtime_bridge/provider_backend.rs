@@ -1169,6 +1169,7 @@ impl ProviderRegistry {
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
                     hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1277,6 +1278,7 @@ impl ProviderRegistry {
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
                     hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1509,6 +1511,7 @@ impl ProviderRegistry {
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
                     hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1649,6 +1652,7 @@ impl ProviderRegistry {
                 run_id: run_id_ev.clone(),
                 has_context_snapshot: false,
                 hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                 stream_open: Arc::new(AtomicBool::new(true)),
             });

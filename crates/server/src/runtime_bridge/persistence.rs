@@ -162,33 +162,90 @@ pub(super) fn append_stream_event(
     }
 }
 
+#[derive(Clone)]
+struct PreparedEvent {
+    evt_id: String,
+    at_ms: i64,
+    sid: String,
+    etype: String,
+    rid: Option<String>,
+    payload: Value,
+    payload_str: String,
+}
+
+impl PreparedEvent {
+    fn new(stream_id: &str, event_type: &str, run_id: Option<&str>, payload: Value,
+           event_id: Option<String>, at_ms: i64) -> Result<Self> {
+        let evt_id = match event_id {
+            Some(id) => id,
+            None => format!("evt_{}", auth::random_secret()?),
+        };
+        Ok(Self {
+            at_ms,
+            evt_id,
+            sid: stream_id.to_owned(),
+            etype: event_type.to_owned(),
+            rid: run_id.map(str::to_owned),
+            payload_str: serde_json::to_string(&payload)?,
+            payload,
+        })
+    }
+
+    fn insert(&self, tx: &rusqlite::Transaction<'_>) -> std::result::Result<i64, harness_store::StoreError> {
+        let Self { evt_id, sid, etype, rid, payload, payload_str, at_ms } = self;
+        let current_seq: i64 = tx.query_row(
+            "SELECT last_seq FROM stream WHERE id = ?1",
+            [sid],
+            |r| r.get(0),
+        )?;
+        let next_seq = current_seq + 1;
+        tx.execute(
+            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+            (next_seq, sid),
+        )?;
+        tx.execute(
+            "INSERT INTO event (
+                event_id, stream_id, seq, type, event_version, at_ms,
+                operation_id, run_id, payload_json
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, ?6, ?7)",
+            (evt_id, sid, next_seq, etype, at_ms, rid, payload_str),
+        )?;
+
+        harness_store::link_event_blobs_in_tx(tx, evt_id, payload)?;
+        if etype == "message.part" {
+            if let Some(run) = rid.as_deref() {
+                harness_store::part_compaction::mark_pending(tx,sid,run)?;
+            }
+        }
+        if let Err(e) = harness_store::metering::project_event_in_tx(tx, sid, etype, rid.as_deref(), payload, *at_ms) {
+            eprintln!("metering {etype} transaction failed for {sid}: {e}");
+            return Err(e);
+        }
+        Ok(next_seq)
+    }
+}
+
+// Keep the original rows, timestamps, seq/gseq and pending-compaction marks.
+// Only the SQLite commit is shared. No stream ownership is held by the writer.
+pub(super) fn queue_message_part(
+    dispatcher: &Dispatcher, sid: &str, run: &str, payload: Value,
+    failure: Arc<Mutex<Option<String>>>,
+) -> Result<()> {
+    let event = PreparedEvent::new(sid, "message.part", Some(run), payload, None, auth::now_ms())?;
+    dispatcher.enqueue_stream_part(move |tx| event.insert(tx).map(|_| ()), move |result| {
+        if let Err(error) = result {
+            failure.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| error.to_string());
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_event(
     dispatcher: &Dispatcher, stream_id: &str, event_type: &str, run_id: Option<&str>,
     payload: Value, event_id: Option<String>, at_ms: i64, compact_finished: bool,
     stream_open: Option<&Arc<AtomicBool>>,
 ) -> Result<u64> {
-    let evt_id = match event_id {
-        Some(id) => id,
-        None => format!("evt_{}", auth::random_secret()?),
-    };
-    #[derive(Clone)]
-    struct PreparedEvent {
-        evt_id: String,
-        sid: String,
-        etype: String,
-        rid: Option<String>,
-        payload: Value,
-        payload_str: String,
-    }
-    let event = PreparedEvent {
-        evt_id,
-        sid: stream_id.to_owned(),
-        etype: event_type.to_owned(),
-        rid: run_id.map(str::to_owned),
-        payload_str: serde_json::to_string(&payload)?,
-        payload,
-    };
+    let event = PreparedEvent::new(stream_id, event_type, run_id, payload, event_id, at_ms)?;
     dispatcher.commit(move |store| {
         let write = |event: PreparedEvent, compaction_rolled_back: Option<Arc<AtomicBool>>| {
             let stream_open = stream_open.cloned();
@@ -196,35 +253,8 @@ fn append_event(
                 if stream_open.as_ref().is_some_and(|open| !open.load(Ordering::Acquire)) {
                     return Ok(0);
                 }
-                let PreparedEvent { evt_id, sid, etype, rid, payload, payload_str } = event;
-                let current_seq: i64 = tx.query_row(
-                    "SELECT last_seq FROM stream WHERE id = ?1",
-                    [&sid],
-                    |r| r.get(0),
-                )?;
-                let next_seq = current_seq + 1;
-                tx.execute(
-                    "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                    (next_seq, &sid),
-                )?;
-                tx.execute(
-                    "INSERT INTO event (
-                        event_id, stream_id, seq, type, event_version, at_ms,
-                        operation_id, run_id, payload_json
-                     ) VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, ?6, ?7)",
-                    (&evt_id, &sid, next_seq, &etype, at_ms, &rid, &payload_str),
-                )?;
-
-                harness_store::link_event_blobs_in_tx(tx, &evt_id, &payload)?;
-                if etype == "message.part" {
-                    if let Some(run) = rid.as_deref() {
-                        harness_store::part_compaction::mark_pending(tx,&sid,run)?;
-                    }
-                }
-                if let Err(e) = harness_store::metering::project_event_in_tx(tx, &sid, &etype, rid.as_deref(), &payload, at_ms) {
-                    eprintln!("metering {etype} transaction failed for {sid}: {e}");
-                    return Err(e);
-                }
+                let next_seq = event.insert(tx)?;
+                let PreparedEvent { sid, etype, rid, payload_str, .. } = event;
                 if etype == "run.started" {
                     tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
                 } else if etype == "run.finished" {
@@ -263,7 +293,7 @@ fn append_event(
         let result = write(event.clone(), Some(Arc::clone(&rolled_back)));
         if rolled_back.load(Ordering::Acquire) {
             // Wait for the first writer command to finish, then open a fresh
-            // transaction under the same dispatcher gate. The pending mark predates both.
+            // transaction. The pending mark predates both.
             write(event, None)
         } else {
             result

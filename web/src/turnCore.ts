@@ -1,5 +1,5 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
-import type { ContextUsage, DurableEvent, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
+import type { ContextUsage, DurableEvent, LiveBlock, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
 import { blockerSummary, canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
@@ -91,6 +91,7 @@ export interface SessionTimelineProjection {
   quotaDefaultBox: { value: Map<string, string[]> | null };
   partTurns: Set<string>;
   partMessageIds: Set<string>;
+  partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
 }
 
 interface ProjectionAcc extends SessionTimelineProjection {
@@ -130,6 +131,7 @@ function createProjectionAcc(): ProjectionAcc {
     quotaDefaultBox: { value: new Map() },
     partTurns: new Set(),
     partMessageIds: new Set(),
+    partOffsets: new Map(),
     lastSeq: "0",
     outOfOrder: false,
     inputs: new Map(),
@@ -175,6 +177,7 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
   if (dismissed || (e.type === "input.enqueued" && d.role === "system_notification"
     && st.dismissedQuotaMessages.has(String(d.message_id ?? "")))) return;
+  if (e.type === "message.finalized") st.partOffsets.delete(String(d.message_id));
   const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
 
   if (e.type === "run.started" && e.run_id && !st.runStarts.has(e.run_id)) {
@@ -344,6 +347,20 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
   if (e.type === "message.part") {
     const mid = String(d.message_id ?? "");
+    // Live text contains a separator between model steps; durable parts do not.
+    // Track offsets in the existing append pass, not by rescanning a turn per delta.
+    const offset = st.partOffsets.get(mid) ?? { text: 0, reasoning: 0, anchor };
+    offset.anchor = anchor;
+    offset.step = d.step_id;
+    const length = String(d.text ?? "").length;
+    if (isText) {
+      if (offset.text && offset.textStep !== d.step_id) offset.text++;
+      offset.textStep = d.step_id;
+      offset.text += length;
+    } else {
+      offset.reasoning += length;
+    }
+    st.partOffsets.set(mid, offset);
     if (!st.partMessageIds.has(mid)) {
       st.partMessageIds = new Set(st.partMessageIds);
       st.partMessageIds.add(mid);
@@ -384,6 +401,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     quotaDefaultBox: st.quotaDefaultBox,
     partTurns: st.partTurns,
     partMessageIds: st.partMessageIds,
+    partOffsets: st.partOffsets,
   };
 }
 
@@ -515,7 +533,25 @@ function extractReportText(d: Record<string, unknown>): string {
   return "";
 }
 
+type LiveTail = { messageId: string; text: string; reasoning: string };
+
+// Once a turn has durable parts the aggregate live card is hidden. Keep its
+// not-yet-committed suffix visible without inserting provisional cursor rows.
+export function pendingTurnTails(projection: SessionTimelineProjection, blocks: LiveBlock[]) {
+  const tails = new Map<string, LiveTail>();
+  for (const block of blocks) {
+    const offset = projection.partOffsets.get(block.message_id);
+    if (!offset?.anchor) continue;
+    const separator = offset.text && offset.textStep !== offset.step && block.text[offset.text] === "\n" ? 1 : 0;
+    const text = block.text.slice(offset.text + separator);
+    const reasoning = block.reasoning?.slice(offset.reasoning) ?? "";
+    if (text || reasoning) tails.set(offset.anchor, { messageId: block.message_id, text, reasoning });
+  }
+  return tails;
+}
+
 export interface TurnFlowOptions {
+  pending?: LiveTail;
   isPinnedOutside?: (seg: GroupChildSegment) => boolean;
   /** 运行中：最后一段思考留在分组外，实时可见 / While running keep the trailing reasoning outside groups. */
   liveTail?: boolean;
@@ -736,7 +772,8 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     st.dirtyCleaned = false;
     st.groupedCache.clear();
   }
-  const cacheKey = options?.isPinnedOutside ? "" : (options?.liveTail ? "live" : "settled");
+  const pending = options?.pending;
+  const cacheKey = options?.isPinnedOutside || pending ? "" : (options?.liveTail ? "live" : "settled");
   if (cacheKey) {
     const cached = st.groupedCache.get(cacheKey);
     if (cached) return cached;
@@ -755,7 +792,23 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     run = [];
   };
   const isPinned = options?.isPinnedOutside;
-  for (const seg of st.cleanedOut) {
+  let visible = st.cleanedOut;
+  if (pending) {
+    visible = [...visible];
+    const last = st.rawOut.at(-1);
+    for (const kind of ["reasoning", "text"] as const) {
+      if (!pending[kind]) continue;
+      const merge = last?.kind === kind && last.messageId === pending.messageId && !(kind === "text" && pending.reasoning);
+      // A new step after a tool has a live-only separator. Keep real
+      // newlines within a growing Markdown segment intact.
+      const suffix = kind === "text" && last?.kind === "tool" ? pending.text.replace(/^\n/, "") : pending[kind];
+      const raw = merge ? last.text + suffix : suffix;
+      const text = kind === "text" ? stripNotes(raw) : raw;
+      if (merge && st.cleanedByRaw.at(-1)) visible.pop();
+      if (text) visible.push({ kind, key: merge ? last.key : "live:" + kind, messageId: pending.messageId, text });
+    }
+  }
+  for (const seg of visible) {
     if ((seg.kind === "tool" || seg.kind === "reasoning") && !isPinned?.(seg)) {
       run.push(seg);
     } else {

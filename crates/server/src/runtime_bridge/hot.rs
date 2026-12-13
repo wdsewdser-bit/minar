@@ -753,6 +753,7 @@ impl RuntimeService {
             clamped: live["clamped"] == true,
             has_context_snapshot: live["sampled"] == true,
             hot_durable: true,
+            part_failure: None,
             pending_event: None,
             stream_open: Arc::new(AtomicBool::new(true)),
         });

@@ -23,10 +23,111 @@ async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion(
     }
     assert!(serde_json::to_string(&f.model.requests.lock().unwrap()[0]).unwrap().contains("[User file attachment:"));let _=accepted;
 }
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_stream_batch_publishes_before_commit_and_flushes_on_end_or_drop() {
+    use std::sync::mpsc::sync_channel;
+    use crate::replay::Subscribe;
+    for end in ["eof", "finished", "interrupt"] {
+        let f = Fixture::new();
+        let sid = f.create();
+        let dispatcher = f.service.dispatcher.clone();
+        let mut sub = dispatcher.begin_with_live_deltas(&f.admin, Subscribe {
+            session_ids: vec![sid.clone()], include_global: false, mode: "baseline".into(), cursor: None,
+        }, true).unwrap().subscription;
+        let state = Arc::new(Mutex::new(TurnLiveState {
+            session_id: sid.clone(), agy_gateway_route: None, message_id: "stream-m".into(),
+            last_step_id: String::new(), step_has_emitted: false, run_started_emitted: true,
+            hot_persist_failed: false, rev: 0, text: String::new(), reasoning: String::new(),
+        }));
+        let fragments = ["先", "🦀", "后", "!", "end"];
+        let mut events: Vec<_> = fragments.into_iter().map(|s| {
+            Ok(ModelEvent::TextDelta { text: s.into() })
+        }).collect();
+        if end == "finished" {
+            events.push(Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }));
+        }
+        let mut stream = LiveBridgeStream {
+            inner: Box::pin(futures_util::stream::iter(events)),
+            dispatcher: dispatcher.clone(), session_id: sid.clone(), step_id: "step".into(),
+            live_state: state, provider_id: "test".into(), model_id: "one".into(), context_window: None,
+            context_window_source: None, physical_window: None, clamped: false, run_id: "stream-run".into(),
+            has_context_snapshot: false, hot_durable: true, part_failure: None, pending_event: None,
+            stream_open: Arc::new(AtomicBool::new(true)),
+        };
+        let read_parts = || f.service.store.read_with(|db| {
+            let mut stmt = db.prepare("SELECT json_extract(payload_json,'$.text') FROM event WHERE stream_id=?1 AND type='message.part' ORDER BY seq")?;
+            let rows = stmt.query_map([&sid], |r| r.get::<_,String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }).unwrap();
+        let (ready, waiting) = sync_channel(1);
+        let (resume, paused) = sync_channel(1);
+        let held = dispatcher.clone();
+        let writer = std::thread::spawn(move || held.commit(|store| {
+            store.write_with(move |_, _| {
+                ready.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })?;
+            Ok(())
+        }));
+        waiting.recv().unwrap();
+        let before = f.service.store.write_generation();
+        let n = if end == "interrupt" { 3 } else { fragments.len() };
+        for (i, expected) in fragments[..n].iter().enumerate() {
+            stream.next().await.unwrap().unwrap();
+            let frames = dispatcher.poll(&mut sub).unwrap();
+            if i == 0 {
+                assert_eq!(frames[0]["method"], "stream.snapshot");
+                assert_eq!(frames[0]["params"]["text"], *expected);
+            } else {
+                assert_eq!(frames[0]["method"], "stream.delta");
+                assert_eq!(frames[0]["params"]["text"]["append"], *expected);
+            }
+        }
+        assert!(read_parts().is_empty());
+        resume.send(()).unwrap();
+        if end != "interrupt" {
+            let last = stream.next().await;
+            if end == "finished" {
+                assert!(matches!(last, Some(Ok(ModelEvent::Finished { .. }))));
+            } else {
+                assert!(last.is_none());
+            }
+            assert_eq!(read_parts(), &fragments[..n]);
+        }
+        drop(stream);
+        writer.join().unwrap().unwrap();
+        assert_eq!(read_parts(), &fragments[..n]);
+        assert_eq!(f.service.store.write_generation() - before, 2, "held write + one batch");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_stream_batch_complete_when_turn_finishes() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let fragments: Vec<_> = (0..160).map(|i| format!("{i}字")).collect();
+    f.model.scripts.lock().unwrap().push_back(fragments.iter().map(|s| {
+        ModelEvent::TextDelta { text: s.clone() }
+    }).collect());
+    f.service.turn_send(&f.admin, ui2_command("batch-turn", json!({
+        "session_id":sid, "content":[{"type":"text","text":"test"}], "skip_prefetch":true,
+    }))).await.unwrap();
+    ui2_wait(&f, &sid).await;
+    let parts = f.events(&sid, "message.part");
+    let body: String = parts.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert_eq!(body, fragments.concat());
+    assert_eq!(f.finalized(&sid).await["text"], body);
+    f.service.shutdown().await;
+    let restarted = f.restart();
+    assert_eq!(f.events(&sid, "message.part"), parts);
+    restarted.shutdown().await;
+}
+
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{session_id:sid.clone(),agy_gateway_route:None,message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,hot_persist_failed:false,rev:0,text:String::new(),reasoning:String::new()}));
-    let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into(),has_context_snapshot:false,hot_durable:true,pending_event:None,stream_open:Arc::new(AtomicBool::new(true))};
+    let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into(),has_context_snapshot:false,hot_durable:true,part_failure:None,pending_event:None,stream_open:Arc::new(AtomicBool::new(true))};
     use futures_util::StreamExt;
     stream.next().await;stream.next().await;
     append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"tool","state":"running","name":"read"}),None,auth::now_ms());

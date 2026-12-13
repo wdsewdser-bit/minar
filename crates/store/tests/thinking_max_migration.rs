@@ -53,7 +53,7 @@ fn upgrade_preserves_xhigh_and_accepts_max() {
 #[test]
 fn persistent_upgrade_preserves_existing_max_and_can_store_a_distinct_effort() {
     let mut conn = Connection::open_in_memory().unwrap();
-    let old = &MIGRATIONS[..MIGRATIONS.len()-1];
+    let old = &MIGRATIONS[..MIGRATIONS.partition_point(|m| m.version < 32)];
     assert_eq!(old.last().unwrap().version, 31);
     apply_migrations_with(&mut conn, old).unwrap();
     seed(&conn, "max");

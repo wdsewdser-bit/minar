@@ -461,6 +461,7 @@ async fn serve(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut changes = server.dispatcher.subscribe_changes();
     let mut last_auth_check = tokio::time::Instant::now();
+    let mut last_replay = None;
     // 上一页发出过消息且回放未完时立即取下一页；无进展则退回节拍，避免空转。
     // Drain a pending replay without waiting for the tick, but only while pages make progress.
     let mut drain = false;
@@ -490,7 +491,8 @@ async fn serve(
                 if device.expires_at_ms.is_some_and(|e| e <= now) {
                     return Err(CloseReason::Unauthenticated);
                 }
-                if last_auth_check.elapsed() >= Duration::from_secs(2) {
+                let refresh = last_auth_check.elapsed() >= Duration::from_secs(2);
+                if refresh {
                     if check_current(server, device).await.is_err() {
                         return Err(CloseReason::Unauthenticated);
                     }
@@ -498,6 +500,15 @@ async fn serve(
                 }
                 drain = false;
                 if let Some(mut sub) = subscription.take() {
+                    if !sub.replay_pending() {
+                        // Sample before polling: a concurrent change must wake us again.
+                        let version = server.dispatcher.replay_version();
+                        if !refresh && last_replay == Some(version) {
+                            subscription = Some(sub);
+                            continue;
+                        }
+                        last_replay = Some(version);
+                    }
                     let through = sub.through;
                     let dispatcher = server.dispatcher.clone();
                     let (sub, messages) = crate::blocking(move || {
@@ -588,6 +599,7 @@ async fn serve(
                             for message in replay.notifications {
                                 conn.send(message).await?;
                             }
+                            last_replay = None;
                             subscription = Some(replay.subscription);
                             continue;
                         }
