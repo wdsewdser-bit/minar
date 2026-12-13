@@ -459,7 +459,10 @@ function MessageTime(props: { at?: number }) {
 
 function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[]; onShowReceipt?: () => void }) {
   const view = () => props.usage && formatTurnUsage(props.usage);
-  const link = () => <Show when={props.onShowReceipt}><button type="button" class="btn-link" onClick={props.onShowReceipt}>用量明细</button></Show>;
+  // 只按“有没有回调”决定显示；点击时再取回调，父组件每次传新函数也不重建按钮。
+  // Gate on presence only and read the handler at click time, so a fresh callback identity doesn't rebuild the button.
+  const hasReceipt = createMemo(() => !!props.onShowReceipt);
+  const link = () => <Show when={hasReceipt()}><button type="button" class="btn-link" onClick={() => props.onShowReceipt?.()}>用量明细</button></Show>;
   return (
     <Show when={view()} fallback={<div class="turn-usage"><QuotaText lines={props.quota ?? []} />{link()}</div>}>
       {(v) => <div class={`turn-usage${v().cacheInvalidated ? " is-cache-miss" : ""}`}>

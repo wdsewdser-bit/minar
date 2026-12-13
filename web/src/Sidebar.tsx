@@ -36,6 +36,10 @@ const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [["time", "按�
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
 
+const META_ATTN = "等你批准";
+const META_RUN = "运行中";
+const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
+
 export function SessionPanel(props: SessionPanelProps) {
   const [query, setQuery] = createSignal("");
   const archivedView = () => props.filter === "archived";
@@ -79,10 +83,12 @@ export function SessionPanel(props: SessionPanelProps) {
   /** 状态点：琥珀 = 等你批准，青 = 运行中，空心 = 其余 / Amber waits on you, teal is running, hollow otherwise. */
   const dot = (s: SessionView): [string, string] =>
     s.pendingPermissions.length > 0 ? ["s-dot attn", "等你批准"] : s.activeRunId ? ["s-dot run-dot", "运行中"] : ["s-dot", ""];
-  const meta = (s: SessionView) => {
-    const parts: JSX.Element[] = [];
-    if (s.pendingPermissions.length > 0) parts.push(<span class="attn">等你批准</span>);
-    else if (s.activeRunId) parts.push(<span class="run">运行中</span>);
+  // 返回纯字符串：For 按值复用行，流式期间会话对象频繁更新也不重建节点。
+  // Plain strings so For reuses rows by value while the session object churns during streaming.
+  const meta = (s: SessionView): string[] => {
+    const parts: string[] = [];
+    if (s.pendingPermissions.length > 0) parts.push(META_ATTN);
+    else if (s.activeRunId) parts.push(META_RUN);
     if (s.archived) parts.push("已归档");
     if (sessionGroupPref() !== "project" && s.workspaceId && s.workspaceId !== "default") parts.push(projectOf(s));
     if (s.subagentCount) parts.push(`${s.subagentCount} 个子代理`);
@@ -141,7 +147,7 @@ export function SessionPanel(props: SessionPanelProps) {
                         <span class="session-title">{sess().title || "未命名会话"}</span>
                         <span class="session-when">{relativeTime(sess().lastActivityAtMs, props.nowMs)}</span>
                         <Show when={meta(sess()).length > 0}>
-                          <span class="session-meta"><For each={meta(sess())}>{(part, n) => <>{n() > 0 ? " · " : ""}{part}</>}</For></span>
+                          <span class="session-meta"><For each={meta(sess())}>{(part, n) => <>{n() > 0 ? " · " : ""}<Show when={metaClass(part)} fallback={part}>{(cls) => <span class={cls()}>{part}</span>}</Show></>}</For></span>
                         </Show>
                       </button>
                       <MoreMenu ariaLabel={`会话操作：${sess().title || "未命名会话"}`} triggerClass="icon-btn more-btn row-more" items={menuFor(sess())} />
