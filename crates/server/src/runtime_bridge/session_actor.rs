@@ -217,6 +217,7 @@ impl RuntimeService {
                     )
                     .map_err(runtime_rpc_error)?,
                 );
+        cfg.auto_retry_safety_block = child_settings.is_none();
         if let Some(settings) = child_settings {
             let (provider, model) = initial_selector.explicit_model.as_deref()
                 .and_then(|m| m.split_once('/')).ok_or_else(Error::invalid)?;

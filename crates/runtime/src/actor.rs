@@ -459,6 +459,8 @@ pub struct SessionActorConfig {
     pub max_steps_per_turn: usize,
     /// Automatically continue a turn whose reply was cut off by an output limit. Off by default.
     pub auto_continue_on_truncation: bool,
+    /// Automatically retry (up to MAX_SAFETY_RETRIES) when the provider's safety classifier blocks a reply. Main sessions only.
+    pub auto_retry_safety_block: bool,
     pub max_pending_turns: usize,
     in_turn_rollover_limit: Option<u64>,
     initial_prompt_prefix: Option<(Vec<String>, Value)>,
@@ -508,6 +510,7 @@ impl SessionActorConfig {
             // 达到上限会把回合判为失败。/ Runaway guard only; long native-loop turns routinely exceed 32 steps.
             max_steps_per_turn: 1000,
             auto_continue_on_truncation: false,
+            auto_retry_safety_block: false,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
             in_turn_rollover_limit: None,
             initial_prompt_prefix: None,
@@ -1164,6 +1167,7 @@ impl SessionActorHandle {
             window_usage_source,
             max_steps_per_turn: config.max_steps_per_turn,
             auto_continue_on_truncation: config.auto_continue_on_truncation,
+            auto_retry_safety_block: config.auto_retry_safety_block,
             in_turn_rollover_limit: config.in_turn_rollover_limit,
             max_pending_turns: config.max_pending_turns,
             backend,
@@ -1872,6 +1876,7 @@ struct SessionActor<B, T> {
     window_usage_source: WindowUsageSource,
     max_steps_per_turn: usize,
     auto_continue_on_truncation: bool,
+    auto_retry_safety_block: bool,
     in_turn_rollover_limit: Option<u64>,
     max_pending_turns: usize,
     backend: Arc<B>,
@@ -4165,7 +4170,7 @@ where
     /// Queue an automatic retry after a safety-classifier block. Returns via the flag when the turn should continue.
     fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, text: &str, native_items: &[harness_types::NativeItem]) {
         self.active_turn_resumed_by_safety_retry = false;
-        if turn.cancel.is_cancelled() || !self.pending_turns.is_empty() { return; }
+        if !self.auto_retry_safety_block || turn.cancel.is_cancelled() || !self.pending_turns.is_empty() { return; }
         if turn.safety_retries < MAX_SAFETY_RETRIES {
             turn.safety_retries += 1;
             self.safety_retry_count = turn.safety_retries;

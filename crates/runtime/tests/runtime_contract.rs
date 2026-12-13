@@ -119,11 +119,12 @@ fn spawn_actor<T: harness_runtime::ToolRunner>(
     backend: Arc<FakeBackend>,
     tools: Arc<T>,
 ) -> SessionActorHandle {
-    let cfg = SessionActorConfig::new(
+    let mut cfg = SessionActorConfig::new(
         SessionId("sess-test".to_string()),
         features,
         test_router_config(baseline_tier),
     );
+    cfg.auto_retry_safety_block = true;
     SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
 }
 
