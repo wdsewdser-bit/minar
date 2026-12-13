@@ -658,7 +658,8 @@ exit 0
         non_utf8_res.raw_stderr,
         vec![0xC0, 0xAF, b'e', b'r', b'r', b'\n']
     );
-    assert!(non_utf8_res.stdout.contains('\u{FFFD}'));
+    // Lossy decoding shows U+FFFD; a single-byte OEM page decodes 0xFF.. as real characters.
+    assert_eq!(non_utf8_res.stdout.contains('\u{FFFD}'), non_utf8_res.stdout_lossy);
     assert!(non_utf8_res.stdout.contains("ok"));
     assert!(non_utf8_res.stderr.contains("err"));
 
