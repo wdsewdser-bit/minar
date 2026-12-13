@@ -648,13 +648,15 @@ command_help!("Host: Unix. Default shell: Bash. For verification pipelines use {
 pub fn subagent_tool_schema() -> Value {
     json!({
         "name": "subagent",
-        "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list (read-only). Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results arrive automatically; do not poll. Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
+        "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list. Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results will arrive after you end this turn. If you have no other work, end the turn immediately; do not sleep or poll. For results within this turn use action: wait or run_code h.subagent_wait({names, mode, timeout_ms}). Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
         "parameters": {
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list"], "description": "Omit to dispatch or resume; list returns the current session's children and their status, failure reason and resumability." },
+                "action": {"type": "string","enum": ["list","wait"],"description": "Omit to dispatch or resume. list returns children with status and reports; wait returns selected children when any/all finish or timeout_ms expires (default 30000), without stopping them. Both acknowledge returned reports."},
+                "names": {"type": "array","items": {"type": "string"},"description": "Child names or IDs to wait for. Omit for running children and unread results."},
+                "mode": {"type": "string","enum": ["any","all"],"default": "any"},
                 "name": { "type": "string", "description": "Optional short name for a new child. Defaults to a short name from the first task sentence; duplicates receive a suffix." },
-                "task": { "type": "string", "description": "Non-empty task prompt or follow-up message. Required unless action is list." },
+                "task": { "type": "string", "description": "Non-empty task prompt or follow-up message. Required unless action is list or wait." },
                 "brief": { "type": "string", "description": "Legacy alias for task." },
                 "background": { "type": "boolean", "default": true },
                 "resume": {

@@ -401,6 +401,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.glob", payload);
     },
+    subagent_wait: function subagent_wait({ names, mode, timeout_ms } = {}) {
+      return invokeHost("h.subagent_wait", { names, mode, timeout_ms });
+    },
     session_logs: function session_logs(opts = {}) {
       const { limit, only_errors, keyword } = opts;
       return invokeHost("h.session_logs", { limit, only_errors, keyword });

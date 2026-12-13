@@ -10,6 +10,68 @@ async fn wait_for<T>(mut ready: impl FnMut() -> Option<T>) -> T {
 }
 
 #[harness_fixture_test::test]
+async fn subagent_wait_reads_mid_turn_report_without_a_second_delivery() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let finish = Arc::new(tokio::sync::Notify::new());
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(finish.clone(), vec![
+        ModelEvent::TextDelta { text: "MID_TURN_CHILD_REPORT".into() },
+    ]));
+    provider.push_low(tool_call_events("dispatch-child", "subagent", json!({"name":"review", "task":"inspect", "context":"fresh"})));
+    provider.push_low(tool_call_events("wait-child", "subagent", json!({"action":"wait", "names":["review"], "mode":"all"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent received it".into() }]);
+    send(&f, &sid, "wait-in-turn").await;
+    // The subagent tool owns its lifecycle events; wait/list do not emit dispatch events.
+    wait_for(|| (provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == sid).count() == 2).then_some(())).await;
+    finish.notify_one();
+    let finalized = f.finalized(&sid).await;
+    assert_eq!(finalized["text"], "parent received it", "runs: {:?}, tools: {:?}, pending: {:?}",
+        f.events(&sid, "run.finished"), f.events(&sid, "tool.state"), f.service.store.list_undelivered_job_notifications(Some(&sid)));
+    let requests = provider.take_requests();
+    assert!(requests.iter().any(|r| has_tool_result(r, "wait-child", "MID_TURN_CHILD_REPORT", false)));
+    assert_eq!(requests.iter().filter(|r| r.session_id.as_str() == sid).count(), 3);
+    assert!(f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    assert_eq!(f.events(&sid, "run.started").len(), 1);
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
+async fn subagent_list_acknowledges_pending_reports_and_foreground_resume_replaces_old_result() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+    let key = format!("job_wake_paused:{sid}");
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,'true')", [key])?;
+        Ok(())
+    }).unwrap();
+    let exec = |id: &str, input| runner.dispatch_subagent(CallId::new(id), input,
+        CancellationToken::new(), Some(RunId::new("test-origin")));
+    let pending = || f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap();
+    let panel = || f.service.session_subagents(json!({"session_id":sid})).unwrap()["items"][0].clone();
+    provider.push_med(vec![ModelEvent::TextDelta { text: "OLD_REPORT".into() }]);
+    let dispatched = exec("old", json!({"name":"review", "task":"review", "context":"fresh"})).await;
+    assert!(!dispatched.is_error, "{}", dispatched.output);
+    wait_for(|| (panel()["resumable"] == true && panel()["result_pending"] == true).then_some(())).await;
+    let old = pending()[0].id.clone();
+    provider.push_med(vec![ModelEvent::TextDelta { text: "NEW_REPORT".into() }]);
+    let resumed = exec("new", json!({"resume":"review", "task":"again", "background":false})).await;
+    assert!(!resumed.is_error && resumed.output.contains("NEW_REPORT"), "{}", resumed.output);
+    assert!(pending().is_empty());
+    let notification = f.service.store.get_job_notification(&old).unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&notification.payload).unwrap()["superseded"], true);
+    let list = exec("list-new", json!({"action":"list"})).await;
+    assert!(list.output.contains("NEW_REPORT") && !list.output.contains("OLD_REPORT"), "{}", list.output);
+    provider.push_med(vec![ModelEvent::TextDelta { text: "FINAL_REPORT".into() }]);
+    let last = exec("last", json!({"resume":"review", "task":"final"})).await;
+    assert!(!last.is_error, "{}", last.output);
+    wait_for(|| (panel()["resumable"] == true && panel()["result_pending"] == true).then_some(())).await;
+    let list = exec("list-final", json!({"action":"list"})).await;
+    assert!(list.output.contains("FINAL_REPORT"), "{}", list.output);
+    assert!(pending().is_empty());
+    assert_eq!(panel()["result_pending"], false);
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test]
 async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     let runner = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
@@ -47,6 +109,10 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
         let identity = json!({"name":name,"child_id":child,"task_summary":"fx.js."});
         assert!(requests.iter().any(|r| has_tool_result(r, call, &identity.to_string(), false)), "missing admission: {identity}");
     }
+    let timeout = exec("wait-running", json!({"action":"wait", "mode":"any", "timeout_ms":100})).await;
+    let timeout: Value = serde_json::from_str(&timeout.output).unwrap();
+    assert_eq!(timeout["timed_out"], true);
+    assert_eq!(timeout["items"].as_array().unwrap().len(), 2);
     let list = exec("list-running", json!({"action":"list"})).await;
     let list: Value = serde_json::from_str(&list.output).unwrap();
     assert_eq!(list["items"].as_array().unwrap().len(), 2);
@@ -80,6 +146,9 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     assert!(failed["summary"].as_str().unwrap().starts_with(&prefix), "{failed}");
     assert!(failed["error"].as_str().unwrap().contains("mid-stream network fixture failure"), "{failed}");
 
+    let via_script = runner.execute(CallId::new("wait-script"), "run_code".into(),
+        json!({"code":"return await h.subagent_wait({names:['fx-js'], mode:'all', timeout_ms:100});"}), CancellationToken::new()).await;
+    assert!(!via_script.is_error && via_script.output.contains(&"验".repeat(220)), "{}", via_script.output);
     let list = exec("list-terminal", json!({"action":"list"})).await;
     let list: Value = serde_json::from_str(&list.output).unwrap();
     let children = list["items"].as_array().unwrap();
@@ -88,6 +157,7 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
         ("fleet-js", failed["child_id"].as_str().unwrap(), "failed")] {
         let item = children.iter().find(|item| item["name"] == name).unwrap();
         assert_eq!(item["child_id"], id);
+        assert!(item["report"]["output"].is_string(), "{item}");
         assert_eq!(item["status"], status, "{item}");
         assert_eq!(item["resumable"], true, "{item}");
         assert!(item["last_activity_at_ms"].as_i64().unwrap() > 0);
@@ -248,6 +318,12 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
         f.service.default_bindings.lock().unwrap().clone()).unwrap();
     wait_for(|| (f.events(&sid, "run.finished").len() == 2).then_some(())).await;
     let card = notice(&f, &sid, "interrupted").unwrap();
+    let recovered = &f.events(&sid, "subagent.failed")[0];
+    let dispatched = &f.events(&sid, "subagent.started")[0];
+    for key in ["tier", "provider", "model"] {
+        assert!(recovered[key].is_string(), "{key}: {recovered}");
+        assert_eq!(recovered[key], dispatched[key]);
+    }
     assert_eq!(card["notification"]["job_id"], child);
     assert_eq!(card["notification"]["summary"], "子代理 interrupted-task（interrupted task）已中断：被中断：宿主重启中断了后台子代理；可用名称或 ID 续接。");
     assert!(f.service.store.get_job_notification(card["notification"]["id"].as_str().unwrap()).unwrap().unwrap().delivered_at.is_some());

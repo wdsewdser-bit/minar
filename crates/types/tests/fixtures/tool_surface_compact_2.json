@@ -86,15 +86,16 @@
       }
     },
     {
-      "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list (read-only). Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results arrive automatically; do not poll. Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
+      "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list. Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results will arrive after you end this turn. If you have no other work, end the turn immediately; do not sleep or poll. For results within this turn use action: wait or run_code h.subagent_wait({names, mode, timeout_ms}). Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
       "name": "subagent",
       "parameters": {
         "additionalProperties": false,
         "properties": {
           "action": {
-            "description": "Omit to dispatch or resume; list returns the current session's children and their status, failure reason and resumability.",
+            "description": "Omit to dispatch or resume. list returns children with status and reports; wait returns selected children when any/all finish or timeout_ms expires (default 30000), without stopping them. Both acknowledge returned reports.",
             "enum": [
-              "list"
+              "list",
+              "wait"
             ],
             "type": "string"
           },
@@ -125,6 +126,14 @@
             },
             "type": "array"
           },
+          "mode": {
+            "default": "any",
+            "enum": [
+              "any",
+              "all"
+            ],
+            "type": "string"
+          },
           "model": {
             "type": "string"
           },
@@ -132,7 +141,27 @@
             "description": "Optional short name for a new child. Defaults to a short name from the first task sentence; duplicates receive a suffix.",
             "type": "string"
           },
-          "perspective": {"type": "string", "enum": ["correctness", "boundary_concurrency", "security", "regression", "user_flow", "simplification", "doc_consistency", "adversarial"], "description": "Review lens. Appends that lens's review instructions to the end of the task and defaults context to fresh. Keep the task text identical across lenses so reviewers share a cached prefix."},
+          "names": {
+            "description": "Child names or IDs to wait for. Omit for running children and unread results.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "perspective": {
+            "description": "Review lens. Appends that lens's review instructions to the end of the task and defaults context to fresh. Keep the task text identical across lenses so reviewers share a cached prefix.",
+            "enum": [
+              "correctness",
+              "boundary_concurrency",
+              "security",
+              "regression",
+              "user_flow",
+              "simplification",
+              "doc_consistency",
+              "adversarial"
+            ],
+            "type": "string"
+          },
           "preset": {
             "type": "string"
           },
@@ -141,7 +170,7 @@
             "type": "string"
           },
           "task": {
-            "description": "Non-empty task prompt or follow-up message. Required unless action is list.",
+            "description": "Non-empty task prompt or follow-up message. Required unless action is list or wait.",
             "type": "string"
           },
           "thinking": {

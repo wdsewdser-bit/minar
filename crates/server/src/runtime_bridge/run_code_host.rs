@@ -125,6 +125,8 @@ pub(super) struct HSummaryTracker {
     // This host-only observer is scoped to the same run_code batch as the summary.
     #[serde(skip)]
     receipt_job: Option<team_receipts::ReceiptJob>,
+    #[serde(default)]
+    pub(super) child_changes: usize,
     summary: HSummary,
     /// (normalized_path, rev) -> [(start_line, end_line)].
     #[serde(with = "ranges")]
@@ -464,6 +466,21 @@ impl SessionRunCodeHost {
                 return Err(ToolsError::Cancelled("CANCELLED: read_many".into()));
             }
             return Ok(values);
+        }
+        if name == "subagent_wait" {
+            let runner = self.child_runner.as_ref().ok_or_else(|| ToolsError::PermissionDenied("subagents disabled".into()))?;
+            let mut input = args;
+            input["action"] = json!("wait");
+            let wait = self.async_cancel.child_token();
+            let hook_id = cancel.as_ref().and_then(|c| {
+                let wait = wait.clone();
+                c.register_abort_hook(move || wait.cancel())
+            });
+            let _guard = RpcCancelHookGuard { cancel, hook_id };
+            let (value, changes) = self.tokio_handle.block_on(runner.child_results(&input, &wait))
+                .map_err(ToolsError::InvalidArgument)?;
+            self.h_summary.child_changes += changes;
+            return Ok(value);
         }
         if name == "session_logs" {
             if self.readonly_tool_access != Some(true) {

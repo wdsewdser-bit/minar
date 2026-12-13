@@ -459,6 +459,7 @@ impl RuntimeService {
                     sid.clone(),
                     workspace_root.clone(),
                     touched_snapshot,
+                    harness_runtime::prefetch_precise::has_explicit_request(&user_text),
                     recent_turns,
                     prefetch_slots,
                 ),

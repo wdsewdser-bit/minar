@@ -23,10 +23,11 @@ impl RuntimeService {
     }
 }
 
-/// A single worker per actor serializes wakes and model turns without a delivery lock.
+/// Idle and busy listeners share the admission gate and in-flight receipts.
 /// Dropping the session stops delivery; uncommitted rows survive shutdown/restart.
 pub(super) struct NotificationWorker {
     task: tokio::task::JoinHandle<()>,
+    busy_task: tokio::task::JoinHandle<()>,
     urgent_task: tokio::task::JoinHandle<()>,
     urgent: mpsc::Sender<()>,
     #[cfg(test)]
@@ -36,6 +37,7 @@ pub(super) struct NotificationWorker {
 impl Drop for NotificationWorker {
     fn drop(&mut self) {
         self.task.abort();
+        self.busy_task.abort();
         self.urgent_task.abort();
     }
 }
@@ -70,10 +72,9 @@ enum Scope {
 
 const MID_WORK_NOTICE_HINT: &str = "If this arrived while other work was in progress, take it into account and continue that work.\n";
 
-/// 命令和守护进程的结束通知不等整个回合：排进队列，当前工具批结束后送达。
-/// Finished commands and daemons are queued at once and delivered after the current tool batch.
+/// Completions, including child results, may follow the current tool batch.
 pub(super) fn delivers_at_tool_boundary(kind: &str) -> bool {
-    kind == "daemon" || (kind.starts_with("job.") && kind != "job.subagent")
+    kind == "daemon" || kind.starts_with("job.")
 }
 
 impl Drain {
@@ -118,9 +119,9 @@ impl Drain {
     async fn round(&self, scope: Scope) -> Result<()> {
         let (store, sid) = (&self.store, &self.sid);
         if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { return Ok(()); }
-        // Briefly debounce native completions.
+        // Coalesce bursts and give an active wait first use of its child report.
         let mut rows = self.pending(scope)?;
-        if rows.iter().any(|row| row.kind == "job.bridge") {
+        if rows.iter().any(|row| row.kind == "job.bridge" || (scope == Scope::Running && row.kind == "job.subagent")) {
             tokio::time::sleep(Duration::from_millis(120)).await;
             rows = self.pending(scope)?;
         }
@@ -131,7 +132,7 @@ impl Drain {
             match row.kind.as_str() {
                 // 结束的命令和守护进程合成一条通知、一个回合；逐条送会让积压的每一条各开一轮。
                 // Finished commands and daemons share one notice and one turn; one turn each turns a backlog into as many turns.
-                kind if delivers_at_tool_boundary(kind) => finished.push(row),
+                kind if kind != "job.subagent" && delivers_at_tool_boundary(kind) => finished.push(row),
                 // Keep the position of the first subagent result, but rescan all
                 // subagent results when that batch is ready to be admitted.
                 "job.subagent" if saw_subagent => {},
@@ -153,7 +154,7 @@ impl Drain {
                 let Some(resume) = pending.iter().find(|row| row.id == rows[0].id && !inflight.contains(&row.id)).cloned()
                     else { continue; };
                 std::iter::once(resume).chain(pending.into_iter().filter(|row| !inflight.contains(&row.id)
-                    && (delivers_at_tool_boundary(&row.kind) || children.contains(&row.id)))).collect()
+                    && ((row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind)) || children.contains(&row.id)))).collect()
             } else if rows[0].kind == "deploy.continue" {
                 if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
@@ -165,14 +166,13 @@ impl Drain {
                 if self.inflight.lock().unwrap().contains(&rows[0].id) { continue; }
                 rows
             } else if rows[0].kind == "job.subagent" {
-                // A user turn may have won admission since the idle wake. Do not
-                // freeze a batch behind it: results may arrive or become stale.
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
-                store.pending_subagent_notifications(sid, auth::now_ms())?
+                let children = store.pending_subagent_notifications(sid, auth::now_ms())?;
+                let inflight = self.inflight.lock().unwrap();
+                children.into_iter().filter(|row| !inflight.contains(&row.id)).collect()
             } else if delivers_at_tool_boundary(&rows[0].kind) {
                 // Take the batch now: notices that arrived while earlier groups were delivered join it.
                 let inflight = self.inflight.lock().unwrap().clone();
-                self.pending(scope)?.into_iter().filter(|row| delivers_at_tool_boundary(&row.kind) && !inflight.contains(&row.id)).collect()
+                self.pending(scope)?.into_iter().filter(|row| row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind) && !inflight.contains(&row.id)).collect()
             } else {
                 let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(sid))?.into_iter().map(|row| row.id).collect();
                 let inflight = self.inflight.lock().unwrap();
@@ -200,7 +200,7 @@ impl Drain {
                 let route = quota_automation::notification_session_route(store, sid)?.and_then(|(provider, model)|
                     quota_automation::current_account(&self.registry, &provider, &model).map(|account| (account, provider, model)));
                 if let Some((account, provider, model)) = &route {
-                    if (delivers_at_tool_boundary(&rows[0].kind) || rows[0].kind == "job.subagent")
+                    if delivers_at_tool_boundary(&rows[0].kind)
                         && quota_automation::hold_shared_job_wake(store, sid, account, provider, model)? { continue; }
                 }
                 route
@@ -242,8 +242,10 @@ impl NotificationWorker {
     /// Wait for cancellation to release the worker's store and actor references.
     pub(super) async fn shutdown(mut self) {
         self.task.abort();
+        self.busy_task.abort();
         self.urgent_task.abort();
         let _ = (&mut self.task).await;
+        let _ = (&mut self.busy_task).await;
         let _ = (&mut self.urgent_task).await;
     }
 
@@ -279,18 +281,33 @@ impl NotificationWorker {
         let (round_tx, rounds) = tokio::sync::watch::channel(0);
         let main = Arc::clone(&drain);
         let task = tokio::spawn(async move {
-            loop {
-                let scope = tokio::select! {
-                    biased;
-                    idle = wake.recv() => if idle.is_some() { Scope::All } else { break },
-                    busy = busy_wake.recv() => if busy.is_some() { Scope::Running } else { break },
-                };
-                if let Err(error) = main.round(scope).await {
+            while wake.recv().await.is_some() {
+                if let Err(error) = main.round(Scope::All).await {
                     eprintln!("job notification delivery for {} failed: {error}", main.sid);
                 }
                 // Tests count completed idle drains; a mid-turn round only queues notices.
                 #[cfg(test)]
-                if scope == Scope::All { round_tx.send_modify(|n| *n += 1); }
+                round_tx.send_modify(|n| *n += 1);
+            }
+        });
+        // The idle listener awaits its own notification turn's reply. Keep listening
+        // during that turn, including when the busy listener itself owns a turn.
+        let busy = Arc::clone(&drain);
+        let busy_task = tokio::spawn(async move {
+            let mut rounds = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    msg = busy_wake.recv() => {
+                        if msg.is_none() { break; }
+                        let busy = Arc::clone(&busy);
+                        rounds.spawn(async move {
+                            if let Err(error) = busy.round(Scope::Running).await {
+                                eprintln!("busy notification delivery for {} failed: {error}", busy.sid);
+                            }
+                        });
+                    }
+                    _ = rounds.join_next(), if !rounds.is_empty() => {}
+                }
             }
         });
         let (urgent, mut urgent_rx) = mpsc::channel(1);
@@ -301,7 +318,7 @@ impl NotificationWorker {
                 }
             }
         });
-        Self { task, urgent_task, urgent, #[cfg(test)] rounds }
+        Self { task, busy_task, urgent_task, urgent, #[cfg(test)] rounds }
     }
 }
 
@@ -681,6 +698,39 @@ mod tests {
     }
 
     #[harness_fixture_test::test]
+    async fn subagent_completion_reaches_tool_boundary_inside_a_notification_turn() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, _) = worker_state(&f.service, &sid);
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        f.model.scripts.lock().unwrap().extend([
+            vec![ModelEvent::ToolCall { call_id: CallId::new("notice-read"), name: "read".into(), input: json!({"path":"missing"}) }],
+            vec![ModelEvent::TextDelta { text: "second result handled".into() }],
+        ]);
+        enqueue_subagent_result(&f, &sid, "one", "one", "FIRST_NOTICE", false, 1);
+        jobs.wake_notifications();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.model.requests.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+            enqueue_subagent_result(&f, &sid, "two", "two", "SECOND_NOTICE", false, 2);
+            jobs.wake_notifications();
+            while handle.snapshot().await.unwrap().pending_turns != 1 { tokio::time::sleep(Duration::from_millis(10)).await; }
+            release.notify_one();
+            while !f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let requests = f.model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let text = serde_json::to_string(&requests[1].messages).unwrap();
+        assert!(text.find("notice-read").unwrap() < text.find("SECOND_NOTICE").unwrap());
+        drop(requests);
+        assert_eq!(f.events(&sid, "input.enqueued").len(), 2);
+        f.shutdown().await;
+    }
+
+    #[harness_fixture_test::test]
     async fn long_turn_coalesces_fresh_subagent_results_and_skips_superseded_failure() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1000,9 +1050,9 @@ mod tests {
 
     /// Subagent results keep waiting for an idle actor: only command and daemon notices are queued mid-turn.
     #[test]
-    fn only_command_and_daemon_notices_follow_the_tool_boundary() {
-        for kind in ["job.bridge", "job.exec", "job.run_code", "daemon"] { assert!(delivers_at_tool_boundary(kind), "{kind}"); }
-        for kind in ["job.subagent", "quota.wrap", "quota.resume", AUTO_WAKE_KIND] { assert!(!delivers_at_tool_boundary(kind), "{kind}"); }
+    fn commands_children_and_daemons_follow_the_tool_boundary() {
+        for kind in ["job.bridge", "job.exec", "job.run_code", "daemon", "job.subagent"] { assert!(delivers_at_tool_boundary(kind), "{kind}"); }
+        for kind in ["quota.wrap", "quota.resume", AUTO_WAKE_KIND] { assert!(!delivers_at_tool_boundary(kind), "{kind}"); }
     }
 
     #[harness_fixture_test::test]
