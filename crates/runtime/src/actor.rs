@@ -3402,7 +3402,21 @@ where
     /// At a completed tool batch: whether the next queued input cannot join this run's next step
     /// (a job notice, an input with attachments or its own model, one accepted before this run).
     /// Such an input must not wait for the whole run, so the run ends here and it starts the next one.
-    fn queued_input_needs_its_own_run(&self, turn: &ActiveTurn) -> bool {
+    fn queued_input_needs_its_own_run(&mut self, turn: &ActiveTurn) -> bool {
+        // wait/list or a resume can settle a child while this tool batch is in flight.
+        // Do not end the active run for a now stale notice. Re-scan any unread siblings.
+        while let (Some(store), Some(head)) = (&self.store, self.pending_turns.front()) {
+            let request = &head.request;
+            if !request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent") { break; }
+            let pending = store.read_with(|db| harness_store::job_notifications::job_wake_allowed(
+                db, self.session_id.as_str(), &request.job_notification_ids, None, false, now_unix_ms_actor(),
+            ));
+            if !matches!(pending, Ok(false)) { break; }
+            let stale = self.pending_turns.pop_front().expect("checked front");
+            let _ = stale.reply.send(Err(RuntimeError::JobWakeDeferred));
+            if self.pending_turns.is_empty() { turn.input_control.clear_queue_waiting(); }
+            self.job_wake_deferred = true;
+        }
         let Some(head) = self.pending_turns.front() else { return false; };
         if turn.cancel.is_cancelled() || self.in_turn_rollover_limit.is_some()
             || self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::Api { return false; }

@@ -874,7 +874,7 @@ impl SubagentEventProjection {
             let entry = self.by_child.entry(cid).or_insert_with(|| json!({}));
             if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
                 if etype == "subagent.started" || (etype == "tool.state" && payload["state"] == "running") {
-                    for k in ["state", "status", "finished_at_ms", "duration_ms", "error", "failure_reason", "timed_out", "partial"] {
+                    for k in ["state", "status", "finished_at_ms", "duration_ms", "error", "failure_reason", "timed_out", "partial", "output", "summary", "report_handle", "output_truncated", "background"] {
                         dst.remove(k);
                     }
                 }
@@ -905,6 +905,10 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
     let projections = guard.as_deref_mut().unwrap_or(&mut uncached);
     if projections.len() >= 32 && !projections.contains_key(session_id) { projections.clear(); }
     let projection = projections.entry(session_id.to_owned()).or_default();
+    // A child persists its receipt before leaving the live map. Snapshot live IDs
+    // first, so a concurrent completion cannot look terminal in an older SQL view.
+    let active: BTreeSet<String> = registry.map(|registry| registry.subagent_runs.lock().expect("subagent runs")
+        .iter().filter(|(_, run)| run.parent == session_id).map(|(id, _)| id.clone()).collect()).unwrap_or_default();
     let items = store.read_with(|c| {
             let mut parent = c.prepare_cached(
                 "SELECT st.last_seq FROM session s JOIN stream st ON st.id=s.id WHERE s.id=?1 AND s.state<>'deleted'",
@@ -970,8 +974,7 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                     }
                 }
 
-                let is_active = registry.is_some_and(|registry| registry.subagent_runs
-                    .lock().expect("subagent runs").contains_key(&child_id));
+                let is_active = active.contains(&child_id);
                 let ev_state = ev["state"].as_str();
                 let state = if is_active {
                     "running"
@@ -1030,7 +1033,34 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                 let status = subagent_status(&ev, state, is_active);
                 let last_activity_at_ms = [Some(updated_at_ms), child_activity_at, ev["at_ms"].as_i64(), run_ended_at]
                     .into_iter().flatten().max().unwrap_or(updated_at_ms);
-                // Parent tool only consumes status; the UI also shows the latest explicit report.
+                // Read the current attempt only. Keep its exact receipt ID so a later resume
+                // cannot cause a tool to acknowledge a report it never returned.
+                let mut notice = c.prepare_cached("SELECT n.id,n.delivered_at,n.payload FROM job_notification n
+                    WHERE n.id='notif-subagent-'||(
+                        SELECT j.id FROM job j WHERE j.session_id=?1 AND j.kind='subagent'
+                        AND json_extract(j.spec_json,'$.child_id')=?2 ORDER BY j.rowid DESC LIMIT 1)
+                    AND NOT COALESCE(json_extract(n.payload,'$.superseded'),0)
+                    AND NOT COALESCE(json_extract(n.payload,'$.withdrawn'),0)")?;
+                let mut notices = notice.query((session_id, &child_id))?;
+                let mut pending = false;
+                let mut receipt = None;
+                let mut report = Value::Null;
+                let mut changes = 0;
+                if let Some(row) = notices.next()?.filter(|_| ev["background"] != false) {
+                    pending = row.get::<_,Option<i64>>(1)?.is_none();
+                    if limit.is_none() && !is_active {
+                        let payload: Value = serde_json::from_str(&row.get::<_,String>(2)?).unwrap_or_default();
+                        if let Some(output) = payload.get("output") {
+                            report = json!({"output":output, "handle":payload["report_handle"], "output_truncated":payload["output_truncated"]});
+                            if pending { receipt = Some(row.get::<_,String>(0)?); }
+                            changes = payload["applied_file_changes"].as_u64().unwrap_or(0);
+                        }
+                    }
+                } else if limit.is_none() && !is_active {
+                    if let Some(output) = ev.get("output").or_else(|| ev.get("summary")) {
+                        report = json!({"output":output, "handle":ev["report_handle"], "output_truncated":ev["output_truncated"]});
+                    }
+                }
                 let latest_report = if limit.is_some() {
                     let seq: i64 = r.get(13)?;
                     if projection.reports.len() >= 500 && !projection.reports.contains_key(&child_id) { projection.reports.clear(); }
@@ -1059,9 +1089,10 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                     last_report.clone()
                 } else { Value::Null };
                 let can_resume = !is_active && harness_store::team::resident_phase(c, &child_id)?.as_deref() != Some("released");
-                out.push(json!({
+                let mut item = json!({
                     "child_id": child_id,
                     "latest_report": latest_report,
+                    "result_pending": pending,
                     "name": name,
                     "task_summary": task_summary,
                     "status": status,
@@ -1089,7 +1120,13 @@ pub(super) fn list_subagents(store: &Store, registry: Option<&ProviderRegistry>,
                     "timed_out": ev["timed_out"],
                     "partial": ev["partial"],
                     "error": ev["error"],
-                }));
+                });
+                if limit.is_none() && !report.is_null() {
+                    item["report"] = report;
+                    item["receipt_id"] = json!(receipt);
+                    item["changes"] = json!(changes);
+                }
+                out.push(item);
             }
             if limit.is_none() {
                 // Do not resurrect a deleted durable child or show a rejected dispatch as a child.
@@ -1507,6 +1544,12 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
                         now,
                     ),
                 )?;
+                // Foreground resumes do not create jobs. Settle outstanding attempts for
+                // either kind of resume atomically with admission, not on a later drain.
+                tx.execute("UPDATE job_notification SET delivered_at=?2,
+                    payload=json_set(payload,'$.superseded',json('true'))
+                    WHERE session_id=(SELECT parent_session_id FROM session WHERE id=?1)
+                    AND kind='job.subagent' AND delivered_at IS NULL AND json_extract(payload,'$.child_id')=?1", (&sid, now))?;
                 Ok((background.as_ref().map(|job| job.insert(tx, now)).transpose()?, name))
             })
             .map_err(Error::from)

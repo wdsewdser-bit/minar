@@ -297,8 +297,8 @@ impl BackgroundDispatch {
     fn admit(&mut self, name: &str, task_summary: &str) {
         if let (Some(job), Some(reply)) = (&self.job, self.admission.take()) {
             let identity = dispatch_identity(name, &job.child, task_summary);
-            let delivery = if self.by_lead { "成员已在后台派发。结果会沿现有作业通知直接送到你；继续你的工作，不用轮询。" }
-                else { "子代理已在后台派发。结果会自动送达，无需轮询。" };
+            let who = if self.by_lead { "成员" } else { "子代理" };
+            let delivery = format!("{who}已在后台派发。结果会在你结束当前回合之后送达；若没有别的事可做就直接结束回合，不要睡眠等待。如需在回合内拿到结果，请用 subagent 的 wait 动作。");
             let _ = reply.send(ToolExecResult::ok_readonly(format!(
                 "{delivery}\n{identity}\n\n[subagent_id: {}]", job.child
             )));
@@ -739,45 +739,112 @@ impl SessionToolRunner {
         }
     }
 
+    pub(super) fn child_wait_runner(&self, enabled: bool) -> Option<Self> {
+        (enabled && (!self.is_subagent || self.api_child.as_ref().is_some_and(|child| child.team_lead)))
+            .then(|| self.clone())
+    }
+
+    pub(super) async fn child_results(&self, input: &Value, cancel: &CancellationToken)
+        -> std::result::Result<(Value, usize), String> {
+        let waiting = input["action"] == "wait";
+        let names: Vec<String> = match input.get("names").filter(|_| waiting) {
+            None => Vec::new(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| "INVALID_ARGUMENT: names must be an array of child names")?,
+        };
+        let any = match input.get("mode").filter(|_| waiting) {
+            None => true,
+            Some(v) if v == "any" => true,
+            Some(v) if v == "all" => false,
+            _ => return Err("INVALID_ARGUMENT: mode must be any or all".into()),
+        };
+        let timeout = match input.get("timeout_ms") {
+            None => 30_000,
+            Some(v) => v.as_u64().ok_or("INVALID_ARGUMENT: timeout_ms must be a non-negative integer")?,
+        };
+        let start = tokio::time::Instant::now();
+        let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
+        let mut selected = Vec::new();
+        loop {
+            if cancel.is_cancelled() { return Err("CANCELLED".into()); }
+            let mut children = sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None)
+                .map_err(|e| e.to_string())?;
+            if waiting {
+                // Freeze the default set so old, already delivered reports cannot satisfy a new wait-any.
+                if selected.is_empty() {
+                    for name in &names {
+                        let child = children.iter().find(|c| c["child_id"] == *name || c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+                            .ok_or_else(|| format!("INVALID_ARGUMENT: unknown child {name}"))?;
+                        selected.push(child["child_id"].clone());
+                    }
+                    if names.is_empty() {
+                        selected.extend(children.iter().filter(|c| c["status"] == "running" || c["result_pending"] == true)
+                            .map(|c| c["child_id"].clone()));
+                    }
+                }
+                children.retain(|c| selected.contains(&c["child_id"]));
+            }
+            let running = children.iter().filter(|c| c["status"] == "running").count();
+            let ready = running == 0 || (any && running < children.len());
+            let remaining = Duration::from_millis(timeout).saturating_sub(start.elapsed());
+            if waiting && !ready && !remaining.is_zero() {
+                // The completion is persisted before the live slot is removed. If the
+                // child finished during the snapshot, refresh rather than miss its signal.
+                let done = registry.as_ref().map(|registry| {
+                    let live = registry.subagent_runs.lock().expect("subagent runs");
+                    children.iter().filter(|c| c["status"] == "running")
+                        .filter_map(|c| live.get(c["child_id"].as_str()?).map(|run| run.done.clone()))
+                        .collect::<Vec<_>>()
+                }).unwrap_or_default();
+                if done.len() != running { continue; }
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err("CANCELLED".into()),
+                    _ = tokio::time::sleep(remaining) => continue,
+                    _ = futures_util::future::select_all(done.into_iter().map(CancellationToken::cancelled_owned).map(Box::pin)) => continue,
+                }
+            }
+            let mut receipts = Vec::new();
+            let mut items = Vec::new();
+            for child in children {
+                let mut item = json!({"name":child["name"], "child_id":child["child_id"], "status":child["status"],
+                    "task_summary":child["task_summary"], "last_activity_at_ms":child["last_activity_at_ms"],
+                    "failure_reason":child["failure_reason"], "resumable":child["resumable"]});
+                if child["status"] != "running" && !child["report"].is_null() {
+                    item["report"] = child["report"].clone();
+                    if let Some(id) = child["receipt_id"].as_str() {
+                        receipts.push((id.to_owned(), child["changes"].as_u64().unwrap_or(0) as usize));
+                    }
+                }
+                items.push(item);
+            }
+            let mut result = json!({"items":items});
+            if waiting { result["timed_out"] = json!(!ready); }
+            let changes = if receipts.is_empty() { 0 } else {
+                self.store.write_with(move |tx, _| {
+                    let mut changes = 0;
+                    for (id, count) in receipts {
+                        if harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms())? { changes += count; }
+                    }
+                    Ok(changes)
+                }).map_err(|e| e.to_string())?
+            };
+            return Ok((result, changes));
+        }
+    }
+
     pub(super) async fn dispatch_subagent(&self, call_id: CallId, input: Value, cancel: CancellationToken, origin: Option<RunId>) -> ToolExecResult {
         match input.get("action") {
-            Some(action) if action == "list" => {
-                let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
-                return match sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None) {
-                    Ok(items) => {
-                        // Temporary lead actors do not own a wake worker. On an explicit list,
-                        // expose the current member attempt's existing bounded result, not an earlier resume.
-                        let reports = if self.api_child.as_ref().is_some_and(|c| c.team_lead) {
-                            self.store.read_with(|db| {
-                                let mut stmt = db.prepare("SELECT c.child,json_object('output',json_extract(n.payload,'$.output'),
-                                    'handle',json_extract(n.payload,'$.report_handle'),'output_truncated',json_extract(n.payload,'$.output_truncated'))
-                                    FROM team_cards c JOIN job_notification n ON n.id='notif-subagent-'||(
-                                        SELECT j.id FROM job j WHERE j.session_id=c.owner AND j.kind='subagent'
-                                          AND json_extract(j.spec_json,'$.child_id')=c.child ORDER BY j.rowid DESC LIMIT 1)
-                                    WHERE c.owner=?1")?;
-                                let rows = stmt.query_map([&self.session_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
-                                Ok(rows.collect::<std::result::Result<std::collections::HashMap<_,_>,_>>()?)
-                            })
-                        } else { Ok(Default::default()) };
-                        let reports = match reports { Ok(reports) => reports, Err(error) => return subagent_error(error) };
-                        let items: Vec<_> = items.into_iter().map(|item| {
-                            let mut value = json!({
-                            "name": item["name"], "child_id": item["child_id"], "status": item["status"],
-                            "task_summary": item["task_summary"], "last_activity_at_ms": item["last_activity_at_ms"],
-                            "failure_reason": item["failure_reason"], "resumable": item["resumable"],
-                            });
-                            if let Some(report) = item["child_id"].as_str().and_then(|id| reports.get(id)) {
-                                value["report"] = serde_json::from_str(report).expect("SQL json_object");
-                            }
-                            value
-                        }).collect();
-                        ToolExecResult::ok_readonly(json!({"items": items}).to_string())
+            Some(action) if action == "list" || action == "wait" => {
+                return match self.child_results(&input, &cancel).await {
+                    Ok((value, changes)) => {
+                        let mut result = ToolExecResult::ok_readonly(value.to_string());
+                        result.applied_file_changes = changes;
+                        result
                     }
                     Err(error) => subagent_error(error),
                 };
             }
             None => {},
-            Some(_) => return subagent_error("INVALID_ARGUMENT: subagent 'action' must be list (omit to dispatch or resume)"),
+            Some(_) => return subagent_error("INVALID_ARGUMENT: subagent 'action' must be list or wait (omit to dispatch or resume)"),
         }
         if self.is_subagent && (self.team_job.is_none() || !self.api_child.as_ref().is_some_and(|child| child.team_lead)) {
             return subagent_error("Only the Ultra main session or a team lead can dispatch");
@@ -1795,6 +1862,7 @@ output,
 
         if bg_job.is_none() {
             let mut event = terminal_event.clone();
+            event["output"] = json!(parent_output);
             if explicitly_cancelled { event["state"] = json!("cancelled"); }
             append_observed_event(&self.dispatcher, &self.session_id,
                 // Synchronous partial output remains a completed tool result; status still describes the child.
@@ -2020,9 +2088,7 @@ output,
                 };
                 match event {
                     BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
-                        if text.len() + delta.len() > 24000 {
-                            return Err("subagent output limit".into());
-                        }
+                        // Stream the full answer; parent_report bounds the result and archives omitted bytes.
                         text.push_str(&delta);
                         partial_state.lock().expect("partial").push_delta(&delta);
                         append_observed_event(

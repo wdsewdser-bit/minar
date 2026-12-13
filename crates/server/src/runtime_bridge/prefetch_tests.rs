@@ -30,7 +30,7 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     for (state, output) in [("running", "".to_string()), ("completed", json!({"results":[{"name":"bash","output":{"stdout":"","stderr":traceback,"status":"failed","exit_code":1}}]}).to_string())] {
         append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
     }
-    let (files,_,turns,outputs,_,_) = collect_prefetch_context(&f.service.store,&sid,&root,&[],recent_turns);
+    let (files,_,turns,outputs,_,_) = collect_prefetch_context(&f.service.store,&sid,&root,&[],false,recent_turns);
     assert!(!files.is_empty()); assert!(turns.join(" ").contains("先运行 python"));
     assert!(!turns.join(" ").contains("blocks"), "must decode Message JSON");
     assert_eq!(outputs.len(),2); assert!(outputs.iter().all(|s| s.contains("Traceback")));
@@ -242,8 +242,8 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     assert_eq!(event["miss_files"][0]["path"],"other.rs");
     assert_eq!(event["whole_file_reads"],1);
     assert!(!event["notes"].as_array().unwrap().is_empty());
-    // 没读、回答引用了切片行号：记 covered_used；什么都没读也没引用：记 covered/unused。
-    // No re-read but the answer cites a slice line → covered_used; otherwise covered/unused.
+    // 没读、回答引用了切片行号：记 covered_used；什么都没读也没引用：只记 unused。
+    // No re-read but the answer cites a slice line → covered_used; otherwise unused.
     write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_2","run_2","succeeded",&slices,&[],
         crate::prefetch_outcome::TurnSignals{final_text:"see source.rs:12",tool_inputs:""});
     write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_3","run_3","failed",&slices,&[],signals);
@@ -253,7 +253,7 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     assert_eq!(events[1]["counts"]["covered"],1);
     assert_eq!(events[1]["files"][0]["line_reference"],true);
     assert_eq!(events[2]["counts"]["unused"],1);
-    assert_eq!(events[2]["counts"]["covered"],1);
+    assert_eq!(events[2]["counts"]["covered"],0);
     assert_eq!(events[2]["turn_status"],"failed");
 }
 
@@ -325,6 +325,11 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     std::fs::write(dir.join("src/deep/nested/crash.rs"), "pub fn crash_entry() {}\n").unwrap();
     run_git(&["add", "."]);
     run_git(&["commit", "-m", "init"]);
+
+    let sid = f.create();
+    let collect = |explicit| collect_prefetch_context(&f.service.store, &sid, dir, &[], explicit, vec![]).0;
+    assert!(collect(false).is_empty(), "git ls-files alone is not a session workset");
+    assert!(!collect(true).is_empty(), "explicit locations still need the git index");
 
     // Add a session-touched untracked file; it must appear first and nested files must be found.
     std::fs::write(dir.join("src/deep/session_only.rs"), "pub fn touched() {}\n").unwrap();

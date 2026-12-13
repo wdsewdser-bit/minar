@@ -539,7 +539,7 @@ impl SessionToolRunner {
                 } else {
                     "exec"
                 }
-            } else if name == "subagent" && input["action"] == "list" {
+            } else if name == "subagent" && matches!(input["action"].as_str(), Some("list" | "wait")) {
                 "read"
             } else {
                 tool_effect_class(&name)
@@ -649,7 +649,7 @@ impl SessionToolRunner {
             }
 
             if name == "subagent" {
-                if features.soft_gate && input["action"] != "list" {
+                if features.soft_gate && input.get("action").is_none() {
                     self_subagent.behavior_gate_record_subagent_adoption();
                 }
                 return Box::pin(self_subagent.dispatch_subagent(call_id, input, cancel, SUBAGENT_ORIGIN.try_with(Clone::clone).ok())).await;
@@ -811,6 +811,7 @@ impl SessionToolRunner {
                 let worker_features = features.clone();
                 let worker_browser = self_subagent.browser.clone();
                 let worker_store = self_subagent.store.clone();
+                let child_runner = self_subagent.child_wait_runner(features.enable_subagents);
                 let receipt_job = self_subagent.receipt_job();
                 let mut worker = tokio::task::spawn_blocking(move || {
                     // Serialize the entire batch, not just the Node exchange. Never
@@ -824,6 +825,7 @@ impl SessionToolRunner {
                         gw.begin_batch_with_origin(b_opts, bridge_origin)?;
                     }
                     let mut host = SessionRunCodeHost {
+                        child_runner,
                         readonly_tool_access,
                         managed_timeout_ms,
                         images: Vec::new(),
@@ -1746,6 +1748,7 @@ impl SessionToolRunner {
         match joined_res {
             Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, mut h_summary, batch_hot_files)) => {
                 h_summary.record_batch(&report);
+                let applied_file_changes = report.changes.len() + h_summary.child_changes;
                 let hot_files = if self_subagent.is_subagent {
                     Vec::new()
                 } else {
@@ -1889,7 +1892,7 @@ impl SessionToolRunner {
                             images: images.clone(),
                             output: model_output,
                             is_error: false,
-                            applied_file_changes: report.changes.len(),
+                            applied_file_changes,
                             squash_requested: squash_transaction && report.squash_allowed,
                             tracked_op_succeeded,
                             preflight_status: pf_status,
@@ -1967,7 +1970,7 @@ impl SessionToolRunner {
                             images: images.clone(),
                             output: model_output,
                             is_error: true,
-                            applied_file_changes: report.changes.len(),
+                            applied_file_changes,
                             squash_requested: false,
                             tracked_op_succeeded: false,
                             preflight_status: pf_status,
@@ -2015,7 +2018,7 @@ impl SessionToolRunner {
                             images: images.clone(),
                             output: model_output,
                             is_error: true,
-                            applied_file_changes: report.changes.len(),
+                            applied_file_changes,
                             squash_requested: false,
                             tracked_op_succeeded: false,
                             preflight_status: pf_status,

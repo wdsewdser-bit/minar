@@ -396,6 +396,7 @@ pub struct SessionToolRunner {
 }
 
 struct SessionRunCodeHost {
+    child_runner: Option<SessionToolRunner>,
     job_execution: Option<harness_tools::jobs::JobExecution>,
     pinned_policy: Option<String>,
     readonly_tool_access: Option<bool>,

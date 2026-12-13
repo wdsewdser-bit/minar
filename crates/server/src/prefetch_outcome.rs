@@ -2,13 +2,13 @@
 //! Prefetch outcome loop: compare this turn's injected slices with the main model's behaviour.
 //!
 //! 判定规则（schema_version = 2，按文件判定）/ Verdict rules (schema_version = 2, per file):
-//! 1. 本回合没有再读该预取文件 / The file was not read again this turn → covered:
+//! 1. 本回合没有再读该预取文件 / The file was not read again this turn:
 //!    - covered_used：最终回答文本引用了该文件切片范围内的行号（如 `scheduler.rs:478`），
 //!      或本回合工具调用入参里出现切片正文中的标识符（长度 >= 4、非关键字）；
 //!      covered_used: the final answer cites a line number inside the slice, or any identifier
 //!      (>= 4 chars, non-keyword) from the slice body appears in this turn's tool inputs.
 //!    - unused：两者都没有 / neither signal is present.
-//!    两个子计数之和就是 covered / covered is the sum of the two.
+//!    只有实际使用才算命中 / Only covered_used counts as coverage.
 //! 2. 读了该文件且读取行段全部落在切片内 → redundant_read（重复读取已注入的内容）。
 //!    Read again, and every read span lies inside the slices → redundant_read: the injected
 //!    content was not trusted and had to be re-read.
@@ -199,7 +199,7 @@ impl Verdict {
     }
 
     pub fn is_covered(self) -> bool {
-        matches!(self, Self::CoveredUsed | Self::Unused)
+        matches!(self, Self::CoveredUsed)
     }
 }
 
@@ -243,8 +243,8 @@ pub struct MissFile {
     pub whole_file_reads: usize,
 }
 
-/// 计数：covered 是 covered_used 与 unused 之和。
-/// Counts: covered is the sum of covered_used and unused.
+/// 计数：covered 只计实际使用的切片。
+/// Counts: covered excludes unused slices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
     pub covered: usize,
@@ -610,7 +610,7 @@ pub fn classify(
         }
         report.files.push(outcome);
     }
-    report.counts.covered = report.counts.covered_used + report.counts.unused;
+    report.counts.covered = report.counts.covered_used;
     // 预取集合之外的文件：按文件聚合，保持首次出现的顺序。
     // Files outside the prefetch set: one entry per file, first-seen order.
     let mut miss_order: Vec<String> = Vec::new();
@@ -670,18 +670,16 @@ pub fn summarize_recent_outcomes(payloads: &[Value]) -> NetOutcomeSummary {
         out.samples += 1;
         let version = p.get("schema_version").and_then(Value::as_u64).unwrap_or(1);
         let (covered, redundant, miss) = if version >= 2 || counts.contains_key("covered") {
-            let used = counts.get("covered_used").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let unused = counts.get("unused").and_then(Value::as_u64).unwrap_or(0) as usize;
-            let cov = counts
-                .get("covered")
-                .and_then(Value::as_u64)
-                .map(|v| v as usize)
-                .unwrap_or(used + unused);
+            // Older v2 producers included unused slices in covered. Prefer the split.
+            let cov = counts.get("covered_used").and_then(Value::as_u64).unwrap_or_else(|| {
+                let total = counts.get("covered").and_then(Value::as_u64).unwrap_or(0);
+                total.saturating_sub(counts.get("unused").and_then(Value::as_u64).unwrap_or(0))
+            }) as usize;
             let red = counts.get("redundant").and_then(Value::as_u64).unwrap_or(0) as usize;
             let mis = counts.get("miss").and_then(Value::as_u64).unwrap_or(0) as usize;
             (cov, red, mis)
         } else {
-            let cov = counts.get("unused").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let cov = 0; // v1 has no evidence of actual use.
             let red = counts.get("hit").and_then(Value::as_u64).unwrap_or(0) as usize;
             let mis = counts.get("miss").and_then(Value::as_u64).unwrap_or(0) as usize;
             (cov, red, mis)
@@ -814,7 +812,7 @@ mod tests {
         assert_eq!(report.files[0].verdict, Verdict::Unused);
         assert_eq!(
             report.counts,
-            Counts { covered: 1, covered_used: 0, unused: 1, redundant: 0, miss: 0, miss_file: 0 }
+            Counts { covered: 0, covered_used: 0, unused: 1, redundant: 0, miss: 0, miss_file: 0 }
         );
     }
 
@@ -990,12 +988,12 @@ mod tests {
             &[],
             TurnSignals { final_text: "scheduler.rs:500 is the entry.", tool_inputs: "" },
         );
-        assert_eq!(report.counts.covered, 2);
+        assert_eq!(report.counts.covered, 1);
         assert_eq!(report.counts.covered_used, 1);
         assert_eq!(report.counts.unused, 1);
         let payload = report.payload("inp_9", "run_9", "succeeded");
         assert_eq!(payload["schema_version"], 2);
-        assert_eq!(payload["counts"]["covered"], 2);
+        assert_eq!(payload["counts"]["covered"], 1);
         assert_eq!(payload["counts"]["covered_used"], 1);
         assert_eq!(payload["counts"]["unused"], 1);
         assert_eq!(payload["counts"]["redundant"], 0);
@@ -1032,9 +1030,9 @@ mod tests {
         ];
         let summary = summarize_recent_outcomes(&payloads);
         assert_eq!(summary.samples, 2);
-        assert_eq!(summary.covered, 3);
+        assert_eq!(summary.covered, 1);
         assert_eq!(summary.redundant, 3);
         assert_eq!(summary.miss, 2);
-        assert_eq!(summary.net, -2);
+        assert_eq!(summary.net, -4);
     }
 }
