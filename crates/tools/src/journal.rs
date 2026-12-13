@@ -383,6 +383,16 @@ impl ChangeJournal {
         }
     }
 
+    /// 删除类变更落盘后标 Applied：没有 after 快照，回滚时据此认定磁盘上应当不存在该文件。
+    /// Mark a delete Applied: no after blob, so rollback expects the file to be absent.
+    pub fn mark_deleted_in_memory(&mut self, entry_idx: usize, unified_diff: String) {
+        if let Some(entry) = self.entries.get_mut(entry_idx) {
+            entry.after_blob = None;
+            entry.unified_diff = unified_diff;
+            entry.phase = ChangePhase::Applied;
+        }
+    }
+
     /// 将已落盘的 Applied 变更持久化进 harness-store（原地终结 prepared 行至 applied，无残留 prepared）。
     /// Persist Applied state in harness-store by transitioning prepared -> applied in-place.
     pub fn persist_applied_in_store(
