@@ -110,6 +110,9 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, THINKING_PERSISTENT, Migration {
     version: 33,
     sql: include_str!("../migrations/0033_blob_references_and_message_parts.sql"),
+}, Migration {
+    version: 34,
+    sql: include_str!("../migrations/0034_permission_always_rule.sql"),
 }];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。

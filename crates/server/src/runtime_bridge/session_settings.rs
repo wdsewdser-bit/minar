@@ -13,6 +13,17 @@ pub(super) fn ultra_default_tiers(store: &Store) -> Result<UltraDefaultTiers> {
 }
 
 impl RuntimeService {
+    /// Drops a session's runtime after a settings apply failure, stopping it first so the
+    /// old actor and its job worker do not keep running detached. The next use rebuilds it
+    /// from the persisted settings.
+    async fn stop_and_drop_session(&self, session_id: &str) {
+        let removed = self.sessions.lock().expect("sessions").remove(session_id);
+        if let Some(state) = removed {
+            state._job_notifications.shutdown().await;
+            let _ = state.handle.shutdown().await;
+        }
+    }
+
     pub(super) fn seed_tiers_if_empty(&self) -> Result<()> {
         let count: i64 = self.store.read_with(|c| {
             Ok(c.query_row(
@@ -393,7 +404,7 @@ impl RuntimeService {
                     };
                     if let Err(e) = applied {
                         record_runtime_error(&self.dispatcher, &sid, None, "tier.set.apply", &e);
-                        self.sessions.lock().expect("sessions").remove(&sid);
+                        self.stop_and_drop_session(&sid).await;
                     }
                 }
             }
@@ -999,7 +1010,7 @@ impl RuntimeService {
                     "session.update.apply",
                     &e.to_string(),
                 );
-                self.sessions.lock().expect("sessions").remove(&session_id);
+                self.stop_and_drop_session(&session_id).await;
                 return Err(Error::internal());
             }
             if let Some(model) = agy_prewarm_model.as_deref() {
@@ -1026,7 +1037,7 @@ impl RuntimeService {
                         "session.update.features",
                         &e.to_string(),
                     );
-                    self.sessions.lock().expect("sessions").remove(&session_id);
+                    self.stop_and_drop_session(&session_id).await;
                     return Err(Error::internal());
                 }
             }

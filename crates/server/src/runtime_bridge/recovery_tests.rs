@@ -277,7 +277,7 @@ async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marke
         for text in ["中","🙂"] { append_internal_event(dispatcher,&sid,"message.part",Some(run),json!({"message_id":run,"text":text}),None,auth::now_ms()).unwrap(); }
     };
     let finish=|run:&str| persistence::persist_terminal(dispatcher,&sid,run,&[PersistentEvent::RunFinished {
-        run_id:RunId::new(run),status:RunStatus::Cancelled,reason:"test".into(),pending_input_ids:vec![],reverted_to_baseline_tier:None,usage:None,
+        run_id:RunId::new(run),status:RunStatus::Cancelled,reason:"test".into(),pending_input_ids:vec![],reverted_to_baseline_tier:None,usage:None,truncation:None,
     }]).unwrap();
     let state=|run:&str| store.read_with(|c| Ok(c.query_row("SELECT sum(type='message.part'),sum(type='run.finished'),(SELECT count(*) FROM part_compaction_pending WHERE run_id=?1) FROM event WHERE run_id=?1",[run],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,usize>(1)?,r.get::<_,usize>(2)?)))?)).unwrap();
     seed("success");
@@ -310,7 +310,7 @@ async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_trans
     }).unwrap();
     persistence::persist_terminal(dispatcher, &sid, run, &[PersistentEvent::RunFinished {
         run_id: RunId::new(run), status: RunStatus::Cancelled, reason: "test rollback".into(),
-        pending_input_ids: vec![], reverted_to_baseline_tier: None, usage: None,
+        pending_input_ids: vec![], reverted_to_baseline_tier: None, usage: None, truncation: None,
     }]).unwrap();
     let after = store.list_events(&sid, 0, u32::MAX).unwrap();
     assert_eq!(&after[..before.len()], &before);

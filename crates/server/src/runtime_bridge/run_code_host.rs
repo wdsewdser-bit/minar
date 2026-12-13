@@ -543,8 +543,8 @@ impl SessionRunCodeHost {
         if is_mutating_tool(tool) {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
-            let always = !detached && (self.permissions.has_always_rule(&self.permission_session, tool)
-                || self.permissions.has_always_rule(&self.permission_session, action));
+            let resources = super::permissions::approval_resources(&args);
+            let always = !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
             let policy = if detached { self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into()) }
                 else { self.policy.lock().expect("policy").clone() };
             if policy != "auto_approve"
@@ -561,12 +561,6 @@ impl SessionRunCodeHost {
                     )));
                 }
 
-                let resources = args
-                    .get("path")
-                    .or_else(|| args.get("cmd"))
-                    .cloned()
-                    .map(|v| json!([v]))
-                    .unwrap_or_else(|| json!([]));
                 let (perm_id, rx, deadline) = self
                     .permissions
                     .request_permission_details(
@@ -595,25 +589,13 @@ impl SessionRunCodeHost {
                 let permissions = Arc::clone(&self.permissions);
                 let async_cancel = self.async_cancel.clone();
                 let decision = self.tokio_handle.block_on(async move {
-                    tokio::select! {
-                        _ = async_cancel.cancelled() => {
-                            permissions.resolve_cancelled(&perm_id);
-                            Err(ToolsError::Cancelled(
-                                "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
-                            ))
-                        }
-                        _ = rpc_async_cancel.cancelled() => {
-                            permissions.resolve_cancelled(&perm_id);
-                            Err(ToolsError::Cancelled(
-                                "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned(),
-                            ))
-                        }
-                        _ = permissions.wait_until_deadline(deadline) => {
-                            permissions.resolve_timeout(&perm_id);
-                            Ok(PermissionDecisionKind::Reject)
-                        }
-                        res = rx => Ok(res.unwrap_or(PermissionDecisionKind::Reject)),
-                    }
+                    permissions.await_decision(&perm_id, rx, deadline, &async_cancel, Some(&rpc_async_cancel)).await.map_err(|extra| {
+                        ToolsError::Cancelled(if extra {
+                            "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned()
+                        } else {
+                            "CANCELLED: tool call cancelled while awaiting permission".to_owned()
+                        })
+                    })
                 })?;
 
                 if decision == PermissionDecisionKind::Reject {

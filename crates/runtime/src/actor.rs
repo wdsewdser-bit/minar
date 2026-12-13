@@ -75,6 +75,11 @@ use crate::tower::{
 };
 
 /// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
+/// Upper bound for automatic continuations of a truncated reply within one turn.
+const MAX_AUTO_CONTINUES: u32 = 3;
+/// How long a cancelled turn may take to wind down before the actor force-finishes it.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+pub const RUN_FINISHED_REASON_TRUNCATED: &str = "truncated";
 pub const RUN_FINISHED_REASON_SUCCEEDED: &str = "succeeded";
 /// The wrap-up succeeded, but the original task is waiting for quota recovery.
 pub const RUN_FINISHED_REASON_QUOTA_PAUSED: &str = "quota_paused";
@@ -436,6 +441,8 @@ pub struct SessionActorConfig {
     pub router_config: TierRouterConfig,
     pub estimated_window_tokens: u64,
     pub max_steps_per_turn: usize,
+    /// Automatically continue a turn whose reply was cut off by an output limit. Off by default.
+    pub auto_continue_on_truncation: bool,
     pub max_pending_turns: usize,
     in_turn_rollover_limit: Option<u64>,
     initial_prompt_prefix: Option<(Vec<String>, Value)>,
@@ -484,6 +491,7 @@ impl SessionActorConfig {
             // 只兜底失控循环：原生工具循环（AGY 网关、GPT 直连）的长任务一回合常超过 32 步，
             // 达到上限会把回合判为失败。/ Runaway guard only; long native-loop turns routinely exceed 32 steps.
             max_steps_per_turn: 1000,
+            auto_continue_on_truncation: false,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
             in_turn_rollover_limit: None,
             initial_prompt_prefix: None,
@@ -1139,6 +1147,7 @@ impl SessionActorHandle {
             last_canonical_input_usage,
             window_usage_source,
             max_steps_per_turn: config.max_steps_per_turn,
+            auto_continue_on_truncation: config.auto_continue_on_truncation,
             in_turn_rollover_limit: config.in_turn_rollover_limit,
             max_pending_turns: config.max_pending_turns,
             backend,
@@ -1620,6 +1629,9 @@ struct StepModelOutput {
     observed_request_usage: bool,
     finished_normally: bool,
     batch_boundary_end: bool,
+    /// Set when the provider stopped because it hit an output limit (max_tokens / length).
+    #[serde(default)]
+    truncated: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1738,6 +1750,9 @@ macro_rules! active_turn {
             pending_verdict: Option<String>,
             input_control: Arc<crate::TurnInputControl>,
             end_reason: Option<&'static str>,
+            truncation: Option<String>,
+            auto_continues: u32,
+            cancel_deadline: Option<tokio::time::Instant>,
             dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
             reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
             cancel: CancellationToken,
@@ -1762,7 +1777,7 @@ macro_rules! active_turn {
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
                 ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample,
-                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None }
+                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None, truncation: None, auto_continues: 0, cancel_deadline: None }
             }
         }
     }
@@ -1834,6 +1849,7 @@ struct SessionActor<B, T> {
     last_canonical_input_usage: Option<HandoffInputUsage>,
     window_usage_source: WindowUsageSource,
     max_steps_per_turn: usize,
+    auto_continue_on_truncation: bool,
     in_turn_rollover_limit: Option<u64>,
     max_pending_turns: usize,
     backend: Arc<B>,
@@ -1940,8 +1956,15 @@ where
                     None => break,
                 },
                 Some(mut turn) => {
+                    // A cancelled turn that has not wound down by the deadline is force-finished.
+                    let cancel_deadline = turn.cancel.is_cancelled().then(|| {
+                        *turn.cancel_deadline.get_or_insert_with(|| tokio::time::Instant::now() + CANCEL_GRACE)
+                    });
                     tokio::select! {
                         biased;
+                        _ = tokio::time::sleep_until(cancel_deadline.unwrap_or_else(tokio::time::Instant::now)), if cancel_deadline.is_some() => {
+                            self.force_finish_cancelled(turn);
+                        }
                         maybe_cmd = rx.recv() => {
                             self.active_turn = Some(turn);
                             match maybe_cmd {
@@ -1995,6 +2018,23 @@ where
         if let Some(tx) = shutdown_reply {
             let _ = tx.send(());
         }
+    }
+
+    fn force_finish_cancelled(&mut self, mut turn: ActiveTurn) {
+        match &turn.phase {
+            InFlightPhase::RunningStep(h) => h.abort(),
+            InFlightPhase::RunningTools(h) => h.abort(),
+            InFlightPhase::ShadowConsult(_, h) => h.abort(),
+            InFlightPhase::DecidingEarlyStop(h) => h.abort(),
+            InFlightPhase::BeforeNextStep(_) => {}
+        }
+        eprintln!("session {} run {}: cancelled turn did not stop within {:?}; forcing it to finish", self.session_id, turn.run_id, CANCEL_GRACE);
+        turn.warnings.push(EphemeralNotification::ServerWarning {
+            code: "CANCEL_FORCED".into(),
+            message: "cancelled turn did not stop in time and was force-finished".into(),
+        });
+        self.close_open_tool_calls(&mut turn, Vec::new(), "cancelled: the turn was force-finished after the stop grace period");
+        self.finish_turn(turn, RunStatus::Cancelled, None);
     }
 
     fn invalidate_cache(&mut self, reason: &str) {
@@ -2060,7 +2100,7 @@ where
         if keeper.paused.is_some() { return None; }
         let checked = last_tick.max(start);
         // No current policy can also mean a transient hot-deploy fence.
-        let Some(p) = &self.cache_policy else { return Some(checked + Duration::from_secs(1)); };
+        let Some(p) = &self.cache_policy else { return Some(checked + Duration::from_secs(5)); };
         let elapsed = |at| checked.saturating_duration_since(at);
         let ttl = Duration::from_secs(p.ttl_secs).saturating_sub(elapsed(start));
         // Expiry was already observed; only fresh user/model work can establish
@@ -2068,8 +2108,9 @@ where
         if ttl.is_zero() { return None; }
         // Refresh dynamic quota/idle counters promptly while waiting or running a
         // background job, and at the existing 1s cadence once a probe is due.
-        let cap = if keeper.background_active || keeper.quota_wake_in_secs.is_some() { 1_000 } else { 15_000 };
+        let cap = if keeper.background_active || keeper.quota_wake_in_secs.is_some() { 5_000 } else { 15_000 };
         let delay = keeper.next_probe_in_ms(p, elapsed).unwrap_or(cap).clamp(1_000, cap);
+        // An idle session with nothing pending sleeps at the long cadence; only imminent work shortens it.
         Some(checked + ttl.min(Duration::from_millis(delay)))
     }
 
@@ -2235,6 +2276,14 @@ where
             ActorCommand::SubmitTurn { request, mut deferred, reply } => {
                 let input_id = InputId(request.input_id.clone().unwrap_or_else(|| format!("input-{}", self.next_input_seq)));
                 self.next_input_seq += 1;
+                // A cache probe is background work: a user turn cancels it instead of queueing behind it.
+                if self.active_turn.is_none() && self.preparing.is_none() && request.job_notification_meta.is_none() {
+                    if let Some(probe) = self.cache_probe.take() {
+                        probe.cancel.cancel();
+                        drop(probe);
+                        self.publish_cache_status(false);
+                    }
+                }
                 // A probe occupies the generation slot, not the command loop.
                 let busy = self.active_turn.is_some() || self.preparing.is_some() || self.cache_probe.is_some();
                 if busy && self.pending_turns.len() >= self.max_pending_turns && request.job_notification_meta.is_none() {
@@ -2892,6 +2941,9 @@ where
             tool_boundary: false,
             input_control: Default::default(),
             end_reason: None,
+            truncation: None,
+            auto_continues: 0,
+            cancel_deadline: None,
             closed_for_steer: false,
             dispatching: None,
             provider_failed: false,
@@ -4116,6 +4168,30 @@ where
         }
 
         if output.tool_calls.is_empty() {
+            if let Some(reason) = output.truncated.clone() {
+                if self.auto_continue_on_truncation && turn.auto_continues < MAX_AUTO_CONTINUES
+                    && !output.text.is_empty() && !turn.cancel.is_cancelled() && self.pending_turns.is_empty()
+                {
+                    turn.auto_continues += 1;
+                    let active = turn.last_executed_target.as_ref().expect("executed target").clone();
+                    let mut assistant_msg = self.make_message(
+                        Role::Assistant,
+                        vec![Block::Text { text: output.text.clone() }],
+                        Provenance::Model { provider_id: active.provider_id, model_id: active.model_id, tier: active.tier },
+                    );
+                    assistant_msg.native_items = output.native_items.clone();
+                    turn.messages.push(assistant_msg);
+                    turn.messages.push(self.make_message(Role::User, vec![Block::Text {
+                        text: "上一条回复因输出长度上限被截断，请从中断处继续，不要重复已写内容。".into(),
+                    }], Provenance::CoreSynthetic));
+                    self.before_next_step(&mut turn);
+                    self.active_turn = Some(turn);
+                    return;
+                }
+                turn.truncation = Some(reason);
+            } else {
+                turn.truncation = None;
+            }
             if output.batch_boundary_end { turn.end_reason = Some("batch_boundary"); }
             let (has_notes, note_only) = if self.in_turn_rollover_limit.is_some() {
                 let notes = extract_notes_with_seqs(&output.text, &self.features, &BTreeSet::new());
@@ -4286,17 +4362,28 @@ where
                     streak = None;
                     executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
                 } else {
-                    let res = tools_runner
-                        .execute_in_turn_controlled(
-                            &run_id,
-                            tc.call_id.clone(),
-                            tc.name.clone(),
-                            tc.input.clone(),
-                            cancel.child_token(),
-                            control.clone(),
-                        )
-                        .await;
-                    let stop_reason = res.reported_blocker().map(|summary| format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}"))
+                    // Each call runs in its own task so a panic is attributed to that call only.
+                    let mut inner = AbortOnDrop(tokio::spawn({
+                        let runner = Arc::clone(&tools_runner);
+                        let (run_id, call_id, name, input) = (run_id.clone(), tc.call_id.clone(), tc.name.clone(), tc.input.clone());
+                        let (token, control) = (cancel.child_token(), control.clone());
+                        async move { runner.execute_in_turn_controlled(&run_id, call_id, name, input, token, control).await }
+                    }));
+                    let mut panicked = None;
+                    let res = match (&mut inner.0).await {
+                        Ok(res) => res,
+                        Err(error) if error.is_panic() => {
+                            let panic = error.into_panic();
+                            let detail = panic.downcast_ref::<&str>().map(|s| (*s).to_owned())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "non-string panic payload".into());
+                            let message = format!("tool {} panicked: {detail}", tc.name);
+                            panicked = Some(format!("tool task panicked: {message}"));
+                            ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(format!("TOOL_PANICKED: {message}")) }
+                        }
+                        Err(error) => ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(format!("TOOL_ABORTED: {error}")) },
+                    };
+                    let stop_reason = panicked.or_else(|| res.reported_blocker().map(|summary| format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}")))
                         .or_else(|| ToolFailureStreak::observe(&mut streak, &tc, &res));
                     executed.push((tc, res));
                     if stop_reason.is_some() {
@@ -4461,6 +4548,7 @@ where
             RunStatus::Succeeded if is_empty_response => {
                 RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
             }
+            RunStatus::Succeeded if turn.truncation.is_some() => RUN_FINISHED_REASON_TRUNCATED.to_string(),
             RunStatus::Succeeded => RUN_FINISHED_REASON_SUCCEEDED.to_string(),
             RunStatus::Cancelled => error
                 .clone()
@@ -4482,6 +4570,7 @@ where
             pending_input_ids,
             reverted_to_baseline_tier: reverted_tier_name,
             usage: None,
+            truncation: if status == RunStatus::Succeeded { turn.truncation.clone() } else { None },
         };
         let reported_blocker = status == RunStatus::Failed
             && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX));
@@ -5795,6 +5884,12 @@ where
     }
 }
 
+/// Aborts the wrapped task when dropped, so cancelling a batch also stops its in-flight call.
+struct AbortOnDrop<T>(JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 enum InFlightDone {
     ParkedCancelled,
     EarlyStop(EarlyStopContext, EarlyStopDecision),
@@ -6006,6 +6101,19 @@ async fn execute_backend_step<B: RuntimeBackend>(
         cache_observations, fence, StepModelOutput::default(), false).await
 }
 
+/// Maps a provider stop/finish reason that means "output limit hit" to a stable label.
+fn truncation_reason(finish_reason: &str, native: Option<&str>) -> Option<String> {
+    for raw in [finish_reason, native.unwrap_or("")] {
+        match raw.to_ascii_lowercase().as_str() {
+            "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => {
+                return Some(raw.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 async fn collect_step(
     mut stream: ModelStream, cancel: CancellationToken,
     mut meter: hot::StepMeter, store: Option<Arc<Store>>,
@@ -6016,7 +6124,7 @@ async fn collect_step(
 
     let StepModelOutput { mut text, mut final_window_text_start, mut reasoning_text, mut native_items,
         mut tool_calls, mut last_usage, mut observed_request_usage, mut finished_normally,
-        mut batch_boundary_end } = initial;
+        mut batch_boundary_end, mut truncated } = initial;
 
     loop {
         let next_item = tokio::select! {
@@ -6040,7 +6148,7 @@ async fn collect_step(
                         output: StepModelOutput { text: text.clone(), final_window_text_start,
                             reasoning_text: reasoning_text.clone(), native_items: native_items.clone(),
                             tool_calls: tool_calls.clone(), last_usage: last_usage.clone(),
-                            observed_request_usage, finished_normally, batch_boundary_end },
+                            observed_request_usage, finished_normally, batch_boundary_end, truncated: truncated.clone() },
                         meter_usage: meter.usage.clone(), partial: meter.usage_is_partial,
                         actual_model: meter.actual_model.clone(), has_usage_checkpoints };
                     let wake = fence.park(deploy_id, snapshot);
@@ -6168,6 +6276,7 @@ async fn collect_step(
             Some(Ok(ModelEvent::Finished { finish_reason, native_finish_reason })) => {
                 batch_boundary_end = native_finish_reason.as_deref() == Some("harness_batch_boundary_end");
                 finished_normally = matches!(finish_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
+                truncated = truncation_reason(&finish_reason, native_finish_reason.as_deref());
                 break;
             }
             None => break,
@@ -6188,6 +6297,7 @@ async fn collect_step(
         observed_request_usage,
         finished_normally,
         batch_boundary_end,
+        truncated,
     })
 }
 

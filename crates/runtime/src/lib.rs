@@ -32,7 +32,7 @@ pub use actor::{
     AcceptedInputChannels, InputBoundary, InputDisposition, InputPolicy, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest, WindowUsageSource,
     DEFAULT_MAX_PENDING_TURNS,
     RUN_FINISHED_REASON_BLOCKER_PREFIX, RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
-    RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SUCCEEDED,
+    RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SUCCEEDED, RUN_FINISHED_REASON_TRUNCATED,
 };
 pub use cache_guard::{
     default_capability_downgrades_path, BeforeRenameHook, CacheDowngradeEvent,
