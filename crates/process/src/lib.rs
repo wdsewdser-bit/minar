@@ -46,6 +46,25 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// Kill `pid` and its descendants: `taskkill /T` on Windows, the process group elsewhere
+/// (children must have been started as group leaders).
+pub fn kill_process_tree(pid: u32) {
+    use std::process::Stdio;
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = command("taskkill");
+        cmd.args(["/T", "/F", "/PID", &pid.to_string()]);
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = command("kill");
+        cmd.args(["-9", "--", &format!("-{pid}")]);
+        cmd
+    };
+    let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
 /// Set additional Windows flags without overwriting the no-window policy.
 /// Callers managing a Job Object may need CREATE_SUSPENDED, for example.
 #[cfg(windows)]

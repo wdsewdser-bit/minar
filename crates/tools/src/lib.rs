@@ -15,6 +15,7 @@ pub mod gateway;
 pub mod jobs;
 pub mod journal;
 pub mod mcp;
+mod process_guard;
 mod model_view;
 mod read_many;
 pub use read_many::read_many;

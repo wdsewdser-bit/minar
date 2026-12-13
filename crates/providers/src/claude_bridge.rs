@@ -1488,27 +1488,8 @@ fn claude_overload_takes_precedence_over_rate_limit_text() {
         ProviderError::RateLimited { message, .. } if message.contains("insufficient_quota")));
 }
 
-/// 终止子进程树（Windows 使用 `taskkill /T /F`，POSIX 使用 kill）。
-pub fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = harness_process::command("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = harness_process::command("kill")
-            .args(["-9", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
+/// 终止子进程树 / Kill process tree（共享实现在 harness-process）。
+pub use harness_process::kill_process_tree;
 
 /// 已启动的 Claude Node 桥接进程抽象 / Spawned Claude Node bridge handle.
 pub struct SpawnedClaudeBridge {
