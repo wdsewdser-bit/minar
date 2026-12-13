@@ -19,10 +19,14 @@ function buildTestDb(dbPath) {
     .filter((f) => f.endsWith(".sql"))
     .sort();
   assert.ok(files.length >= 10, "应加载全部迁移 SQL 文件");
+  // Mirror crates/store/src/migrate.rs: table rebuilds (e.g. 0032) need foreign keys off and
+  // legacy_alter_table on, so views such as team_cards keep referencing the replaced table.
+  db.exec("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;");
   for (const file of files) {
     const sql = fs.readFileSync(path.join(MIGRATIONS_DIR, file), "utf8");
     db.exec(sql);
   }
+  db.exec("PRAGMA legacy_alter_table = OFF; PRAGMA foreign_keys = ON;");
 
   // 基础外键依赖：workspace -> stream -> session -> run -> usage / event
   db.prepare(
@@ -177,6 +181,7 @@ test("flight-recorder CLI JSON 与 --session / --since-ms / Markdown 验证", ()
     assert.match(md, /未归类的事件类型及计数/);
     assert.match(md, /message\.part/);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // Windows may hold the SQLite file briefly after close (indexer/AV); retry, and never mask the test result.
+    try { fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch {}
   }
 });
