@@ -97,7 +97,7 @@ function slice(begin, end) {
 }
 const read = slice('function Read-DeployBusy(', 'function Wait-DeployIdle(');
 const wait = slice('function Wait-DeployIdle(', 'function StopOwned(');
-const preBackup = slice('    if ($owner -and $Force)', '    AssertBackupDiskSpace');
+const preBackup = slice('    if ($owner -and $Force)', '    # ---- pre-stop backup ----');
 const stop = slice('    Wait-DeployIdle $owner 0', '    $Started = StartRelease');
 const ownerCheck = slice('function InspectCurrent(', 'function FormatByteSize(');
 function powershell(body) {

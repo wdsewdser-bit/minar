@@ -1,5 +1,5 @@
 #requires -Version 5.1
-<# Unattended Windows deployment. Never deletes releases or restores data automatically; prunes old deploy backups beyond -Keep. #>
+<# Unattended Windows deployment. Never deletes releases or restores data automatically. Backs up only database.sqlite (online snapshot) and only when the target release has migrations the live database has not applied (-SkipBackup disables); prunes older deploy backups beyond -Keep (default 1). #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true, Position=0)][ValidatePattern('^[0-9a-fA-F]{7,40}$')][string]$Commit,
@@ -12,6 +12,7 @@ param(
     [switch]$Hot,
     [switch]$WebOnly,
     [switch]$SkipCliInstall,
+    [switch]$SkipBackup,   # skip the pre-stop database snapshot even if migrations are pending (rollback to the old DB is then impossible)
     [switch]$Force,
     [switch]$Detached,   # internal: set on the rerun outside the caller's job object
     [ValidateRange(0,3600)][int]$IdleWaitSeconds = 60,
@@ -53,6 +54,7 @@ $Stamp = Get-Date -Format 'yyyyMMddTHHmmssfff'
 $RunId = "$Stamp-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $Backup = $null
+$MigrationsPending = $true   # conservative until PlanPreStopBackup proves otherwise
 $NewProcess = $null
 $Stopped = $false
 $CliStartLease = $null
@@ -363,12 +365,11 @@ function ResolveBackupRoot([string]$HomePath, [string]$ConfiguredRoot = $env:HAR
     return $candidate
 }
 function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $HomePath, [object]$AvailableBytesOverride = $null) {
-    [long]$sourceBytes = GetDirectorySizeBytes (Join-Path $HomePath 'data')
-    foreach ($name in @('config.json', 'auth.key')) {
-        $f = Join-Path $HomePath $name
-        if (Test-Path -LiteralPath $f) {
-            $sourceBytes += (Get-Item -LiteralPath $f).Length
-        }
+    # Only database.sqlite (plus its WAL, which the online snapshot folds in) is copied; attachments and blobs are not.
+    [long]$sourceBytes = 0
+    foreach ($name in @('database.sqlite', 'database.sqlite-wal')) {
+        $f = Join-Path (Join-Path $HomePath 'data') $name
+        if (Test-Path -LiteralPath $f -PathType Leaf) { $sourceBytes += (Get-Item -LiteralPath $f).Length }
     }
     [long]$requiredBytes = [long][Math]::Ceiling($sourceBytes * 1.2)
     $rootPath = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($TargetBackupRoot))
@@ -377,16 +378,47 @@ function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $H
     } else {
         ([IO.DriveInfo]::new($rootPath)).AvailableFreeSpace
     }
-    Log ("Pre-stop backup space check on {0} (backup root {1}): source={2}, required(1.2x)={3}, available={4}" -f $rootPath, $TargetBackupRoot, (FormatByteSize $sourceBytes), (FormatByteSize $requiredBytes), (FormatByteSize $freeBytes))
+    Log ("Pre-stop backup space check on {0} (backup root {1}): database={2}, required(1.2x)={3}, available={4}" -f $rootPath, $TargetBackupRoot, (FormatByteSize $sourceBytes), (FormatByteSize $requiredBytes), (FormatByteSize $freeBytes))
     if ($freeBytes -lt $requiredBytes) {
-        $enMsg = "Insufficient disk space on {0} for pre-stop backup: required {1} (source {2} * 1.2), available {3}. Clean up old backups under {4} or free disk space before deploying."
+        $enMsg = "Insufficient disk space on {0} for pre-stop backup: required {1} (database {2} * 1.2), available {3}. Clean up old backups under {4} or free disk space before deploying."
         # UTF-8 encoded Chinese message for PowerShell 5.1 compatibility without file BOM:
         $cnMsg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('5aSH5Lu95omA5Zyo55uYIHswfSDlj6/nlKjnqbrpl7TkuI3otrPvvJrpooTorqHpnIDopoEgezF977yI5rqQ5pWw5o2uIHsyfSDnmoQgMS4yIOWAje+8ie+8jOW9k+WJjeWPr+eUqCB7M33jgILor7flhYjmuIXnkIYgezR9IOS4i+eahOaXp+Wkh+S7veaIlumHiuaUvuejgeebmOepuumXtOWQjuWGjemDqOe9suOAgg=='))
         throw (("$enMsg / $cnMsg") -f $rootPath, (FormatByteSize $requiredBytes), (FormatByteSize $sourceBytes), (FormatByteSize $freeBytes), $TargetBackupRoot)
     }
 }
 function CopySnapshot([string]$Destination) {
-    Native 'node' @((Join-Path $PSScriptRoot 'deploy-snapshot.mjs'),$HarnessHome,$Destination)
+    # Database only (online SQLite snapshot, verified with quick_check); no attachments/blobs/config.
+    Native 'node' @((Join-Path $PSScriptRoot 'deploy-snapshot.mjs'),$HarnessHome,$Destination,'--db-only')
+}
+# Decide whether the pre-stop database backup is needed. True when the target release ships migrations
+# that the live database has not applied, or when that cannot be determined (conservative).
+function PlanPreStopBackup($Desc) {
+    $script:MigrationsPending = $true
+    $live = Join-Path $HarnessHome 'data/database.sqlite'
+    if (!(Test-Path -LiteralPath $live -PathType Leaf)) {
+        $script:MigrationsPending = $false
+        Log 'No live database.sqlite yet: nothing to back up'
+        return $false
+    }
+    $pending = $null
+    try {
+        $dir = Join-Path $Desc.working_dir 'crates/store/migrations'
+        $raw = & node (Join-Path $PSScriptRoot 'deploy-pending-migrations.mjs') $live $dir
+        if ($LASTEXITCODE -ne 0) { throw "migration check failed: $raw" }
+        $pending = @((($raw | Select-Object -Last 1) | ConvertFrom-Json).pending)
+    } catch {
+        Log "WARNING: cannot determine pending migrations ($_); backing up conservatively"
+    }
+    if ($null -eq $pending) { $needed = $true }
+    elseif ($pending.Count -eq 0) { $needed = $false; $script:MigrationsPending = $false }
+    else { $needed = $true; Log "Target release has $($pending.Count) migration(s) not yet applied to the live database: $($pending -join ', ')" }
+    if ($SkipBackup) {
+        if ($needed) { Log 'WARNING: -SkipBackup given although a backup is needed; the old release may be unable to open the migrated database and there will be no pre-deployment database to restore' }
+        else { Log 'Pre-stop database backup skipped (-SkipBackup)' }
+        return $false
+    }
+    if (!$needed) { Log 'No new migrations to run: pre-stop database backup skipped' }
+    return $needed
 }
 # Run on the still-serving instance for an explicit downgrade. Older cold-only
 # releases lack this read-only command; a missing default config is valid for serve.
@@ -424,6 +456,7 @@ function PrepareRecoveryPoint([string]$Snapshot, [int]$Seconds, [bool]$Explicit)
     return $Seconds
 }
 function CompleteRecoveryPoint([string]$Snapshot) {
+    if (!$Snapshot) { return }   # no backup was taken for this run
     $pin = Join-Path $Snapshot 'RECOVERY_REQUIRED'
     if (!(Test-Path -LiteralPath $pin)) { return }
     $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
@@ -438,12 +471,19 @@ function CompleteRecoveryPoint([string]$Snapshot) {
     }
 }
 function AssertAutoRollbackSchema([string]$Snapshot) {
-    $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
     $live = Join-Path $HarnessHome 'data/database.sqlite'
-    try {
-        $reason = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
-        if ($LASTEXITCODE -eq 0) { return }
-    } catch { $reason = $_.Exception.Message }
+    if ($Snapshot) {
+        $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
+        try {
+            $reason = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
+            if ($LASTEXITCODE -eq 0) { return }
+        } catch { $reason = $_.Exception.Message }
+    } else {
+        # No snapshot: either no migration was pending (schema unchanged) or the backup was skipped/unavailable.
+        $pendingFlag = Get-Variable -Name MigrationsPending -ValueOnly -ErrorAction SilentlyContinue
+        if ($pendingFlag -eq $false) { Log 'No pre-stop backup and no pending migration: schema unchanged, rollback target can use the database'; return }
+        $reason = 'no pre-stop backup to compare migration ledgers'
+    }
     # A different ledger is not necessarily incompatible. Only the previous
     # binary can certify its own schema; never probe by starting a live writer.
     if ($Previous.PSObject.Properties['exe'] -and (Test-Path -LiteralPath $Previous.exe -PathType Leaf)) {
@@ -453,7 +493,7 @@ function AssertAutoRollbackSchema([string]$Snapshot) {
             return
         } catch { $reason = "$reason; previous preflight: $_" }
     }
-    throw "Manual recovery required: cannot verify that the prior release can use the current schema ($reason). Current data left intact; do NOT restore the pre-stop snapshot over later writes. Backup: $Snapshot"
+    throw "Manual recovery required: cannot verify that the prior release can use the current schema ($reason). Current data left intact; do NOT restore the pre-stop snapshot over later writes. Backup: $(if ($Snapshot) {$Snapshot} else {'(none taken)'})"
 }
 function Read-DeployBusy([int]$TimeoutMs) {
     $program = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -807,7 +847,7 @@ function Retention {
     $dirsToPrune.Add([IO.Path]::GetFullPath($effectiveBackupRoot).TrimEnd('\','/'))
     $normalizedHome = [IO.Path]::GetFullPath($HarnessHome).TrimEnd('\','/')
     if ($dirsToPrune -notcontains $normalizedHome) { $dirsToPrune.Add($normalizedHome) }
-    Log "Retention: keep newest $Keep backups for port $Port; delete older ones"
+    Log "Retention: keep newest $Keep database backup(s) for port $Port; delete older ones (a new backup must have succeeded and the deployment is healthy)"
     foreach ($dirPath in $dirsToPrune) {
         if (!(Test-Path -LiteralPath $dirPath)) { continue }
         $backups = @(Get-ChildItem -LiteralPath $dirPath -Directory -Filter 'backup-pre-*' | Where-Object Name -match $pattern | Sort-Object Name -Descending)
@@ -865,7 +905,7 @@ try {
         $plannedBackupRoot = ResolveBackupRoot $HarnessHome
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; backup root=$plannedBackupRoot; release root=$ReleaseRoot"
-        Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> wait for idle -> online SQLite and file backup -> recheck idle -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
+        Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> wait for idle -> database-only online SQLite snapshot, only if the target has unapplied migrations (none: skipped; -SkipBackup: skipped) -> recheck idle -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
         Log "Failure after stop: restart the previous executable if the migration ledger matches or its read-only preflight accepts the database (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
         if ($Managed -or ($state -and $state.PSObject.Properties['keeper'] -and $state.keeper)) {
             Log 'Managed cold plan: verify current brain and keeper; stop the keeper tree; start managed unless rollback release is cold-only'
@@ -961,9 +1001,12 @@ try {
     }
     if ($owner -and $Force) { Log "WARNING: -Force skips busy checks; active work may be interrupted" }
     Wait-DeployIdle $owner $IdleWaitSeconds
+    # ---- pre-stop backup ----
+    $BackupNeeded = PlanPreStopBackup $Target
+    if ($BackupNeeded) {
     AssertBackupDiskSpace $HarnessHome $BackupRoot
     $Backup = Join-Path $BackupRoot "backup-pre-$Stamp-$($Hash.Substring(0,12))-$RunId"
-    Log "Pre-stop backup: $Backup/pre-stop (online SQLite snapshot plus live file copy)"
+    Log "Pre-stop backup: $Backup/pre-stop/data/database.sqlite (online SQLite snapshot, database only)"
     try {
         CopySnapshot (Join-Path $Backup 'pre-stop')
         JsonWrite (Join-Path $Backup 'deployment.json') ([ordered]@{time=[DateTime]::UtcNow.ToString('o'); target=$Target; previous=$Previous; port=$Port})
@@ -980,6 +1023,7 @@ try {
         throw
     }
     $SmokeTimeoutSeconds = PrepareRecoveryPoint $Backup $SmokeTimeoutSeconds ($PSBoundParameters.ContainsKey('SmokeTimeoutSeconds'))
+    }
     # A new run may have started during the backup; do not enter rollback on refusal.
     Wait-DeployIdle $owner 0
     if ($managedOwner) {
@@ -1036,6 +1080,9 @@ try {
             } else { WriteHistory 'no-previous-release' 'First deployment failed; no prior executable to restart' }
         } catch {
             Log "AUTOMATIC ROLLBACK FAILED: $_"
+            if (!$Backup -and $Previous) {
+                Log "No pre-deployment database backup exists for this run (no pending migration, or -SkipBackup). The database schema was not changed by a pending migration unless -SkipBackup hid one; investigate the failure and restart the previous release $($Previous.release) against the current data. Older backups under the backup root are NOT a substitute for later writes."
+            }
             if ($Backup -and $Previous) {
                 Log "If the previous release cannot open the migrated DB, restore the database from the pre-deployment backup (docs/deploy-recovery.md):"
                 Log "1. Stop the keeper and every writer. Preserve the complete current $HarnessHome/data including database.sqlite-wal and -shm."
