@@ -631,6 +631,7 @@ fn convert_gemini_messages(
         .enumerate()
         .rev()
         .find(|(_, m)| m.role == Role::Assistant
+            && m.complete
             && m.source != Provenance::CoreSynthetic
             && !has_gemini_native_content_parts(m))
         .map(|(idx, _)| idx);

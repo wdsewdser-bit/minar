@@ -734,27 +734,13 @@ pub fn read_new_thinking_from_transcript(
     conv_id: &str,
     seen_steps: &mut HashSet<u64>,
 ) -> Vec<String> {
-    if conv_id.trim().is_empty() {
-        return Vec::new();
-    }
-    let path = brain_dir
-        .join(conv_id)
-        .join(".system_generated")
-        .join("logs")
-        .join("transcript_full.jsonl");
-    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
-        return Vec::new();
-    };
-    let reader = BufReader::new(file);
+    collect_thinking(&mut IncrementalTranscriptReader::new(), brain_dir, conv_id, seen_steps)
+}
+
+fn collect_thinking(reader: &mut IncrementalTranscriptReader, brain_dir: &Path, conv_id: &str, seen_steps: &mut HashSet<u64>) -> Vec<String> {
+    reader.refresh(brain_dir, conv_id);
     let mut out = Vec::new();
-    for line in reader.lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+    for v in reader.steps.drain(..) {
         let step_idx = v
             .get("step_index")
             .and_then(Value::as_u64)
@@ -866,6 +852,7 @@ pub struct AgyStreamParser {
     pub denied_actions: Vec<Value>,
     pub rate_limited_message: Option<String>,
     seen_thinking_steps: HashSet<u64>,
+    thinking_reader: IncrementalTranscriptReader,
     scoped_usage: bool,
     rate_limited_summary: Option<TokenUsage>,
     interactive_usage_sum: Option<TokenUsage>,
@@ -894,6 +881,7 @@ impl AgyStreamParser {
             denied_actions: Vec::new(),
             rate_limited_message: None,
             seen_thinking_steps: HashSet::new(),
+            thinking_reader: IncrementalTranscriptReader::new(),
             scoped_usage: false,
             rate_limited_summary: None,
             interactive_usage_sum: None,
@@ -913,7 +901,7 @@ impl AgyStreamParser {
 
     pub fn poll_thinking(&mut self) -> Vec<Result<BackendEvent,ProviderError>> {
         match (self.brain_dir.as_deref(),self.conversation_id.as_deref()) {
-            (Some(root),Some(cid))=>read_new_thinking_from_transcript(root,cid,&mut self.seen_thinking_steps).into_iter()
+            (Some(root),Some(cid))=>collect_thinking(&mut self.thinking_reader,root,cid,&mut self.seen_thinking_steps).into_iter()
                 .map(|text|Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text}))).collect(),
             _=>Vec::new(),
         }

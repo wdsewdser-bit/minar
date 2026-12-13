@@ -1791,19 +1791,32 @@ export class ClaudeBridgeSession {
       (this.transcriptResolver ? this.transcriptResolver(batch?.session_id || this.sessionId, this.cwd) : null);
     if (!file || !ids.length) return false;
     const deadline = Date.now() + this.batchTranscriptTimeoutMs;
+    const seen = new Set();
+    let offset = 0, inode;
     for (;;) {
       try {
-        const raw = await fs.promises.readFile(file, 'utf8');
-        if (raw.endsWith('\n')) {
-          const seen = new Set();
-          for (const line of raw.split('\n')) {
-            if (!line.trim()) continue;
-            let row; try { row = JSON.parse(line); } catch { continue; }
-            const content = row?.type === 'user' && Array.isArray(row.message?.content) ? row.message.content : [];
-            for (const block of content) if (block?.type === 'tool_result') seen.add(block.tool_use_id);
+        const handle = await fs.promises.open(file, 'r');
+        try {
+          const stat = await handle.stat();
+          if (stat.ino !== inode || stat.size < offset) {
+            inode = stat.ino;
+            offset = 0;
+            seen.clear();
           }
-          if (ids.every((id) => seen.has(id))) return true;
-        }
+          if (stat.size > offset) {
+            const bytes = Buffer.alloc(stat.size - offset);
+            const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
+            const complete = bytes.subarray(0, bytesRead).lastIndexOf(10) + 1;
+            offset += complete;
+            for (const line of bytes.toString('utf8', 0, complete).split('\n')) {
+              if (!line.includes('tool_result')) continue;
+              let row; try { row = JSON.parse(line); } catch { continue; }
+              const content = row?.type === 'user' && Array.isArray(row.message?.content) ? row.message.content : [];
+              for (const block of content) if (block?.type === 'tool_result') seen.add(block.tool_use_id);
+            }
+            if (offset === stat.size && ids.every((id) => seen.has(id))) return true;
+          }
+        } finally { await handle.close(); }
       } catch { /* not created yet */ }
       if (Date.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, 50));
@@ -2108,6 +2121,7 @@ export class ClaudeBridgeSession {
         !turn.resultEvent.is_error && !turn.interrupted ? { cache_baseline_available: true } : {}),
       ...(turn?.resultEvent?.harness_batch_boundary_end ? { batch_boundary_end: true } : {}),
       ...(this.channel === INTERACTIVE && turn?.interrupted ? { interrupted:true } : {}),
+      stop_reason: turn?.resultEvent?.stop_reason ?? null,
       result_text: turn?.resultEvent?.result ?? null,
       usage,
       cache_check: cacheCheck,

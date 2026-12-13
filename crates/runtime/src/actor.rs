@@ -6142,7 +6142,7 @@ async fn collect_step(
             }
             Some(Ok(ModelEvent::Finished { finish_reason, native_finish_reason })) => {
                 batch_boundary_end = native_finish_reason.as_deref() == Some("harness_batch_boundary_end");
-                finished_normally = matches!(finish_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
+                finished_normally = matches!(finish_reason.as_str(), "stop" | "end_turn" | "stop_sequence" | "length");
                 break;
             }
             None => break,

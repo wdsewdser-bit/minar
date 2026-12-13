@@ -51,7 +51,7 @@ export function isRealUserEntry(entry) {
   return false;
 }
 
-export function parseTranscriptJsonl(rawText) {
+export function parseTranscriptJsonl(rawText, sourceLines) {
   if (typeof rawText !== 'string') {
     throw new Error('Transcript content must be a string');
   }
@@ -62,15 +62,12 @@ export function parseTranscriptJsonl(rawText) {
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
         throw new Error('Entry must be a JSON object');
       }
+      sourceLines?.set(obj, line);
       return obj;
     } catch (err) {
       throw new Error(`Invalid JSON at transcript line ${idx + 1}: ${err.message}`);
     }
   });
-}
-
-function deepClone(obj) {
-  return JSON.parse(JSON.stringify(obj));
 }
 
 function isThinkingBlock(block) {
@@ -101,7 +98,8 @@ export function findUnclosedTailTools(entries, lastRealUserIdx) {
 export function stripTailFromEntries(entries, options = {}) {
   const { protectedUuids = [] } = options;
   const protectedSet = new Set((protectedUuids || []).filter(Boolean));
-  const cloned = deepClone(entries);
+  // Only assistant content and parent links can change; never mutate the input.
+  const cloned = entries.slice();
 
   let lastRealUserIdx = -1;
   for (let i = 0; i < cloned.length; i++) {
@@ -144,7 +142,7 @@ export function stripTailFromEntries(entries, options = {}) {
   const out = [];
 
   for (let i = 0; i < cloned.length; i++) {
-    const entry = cloned[i];
+    let entry = cloned[i];
     if (i > lastRealUserIdx && entry.type === 'assistant' && Array.isArray(entry.message?.content)) {
       const nonThinking = entry.message.content.filter((c) => !isThinkingBlock(c));
       const hasThinking = nonThinking.length < entry.message.content.length;
@@ -161,7 +159,7 @@ export function stripTailFromEntries(entries, options = {}) {
         }
 
         strippedBlocks += entry.message.content.length - nonThinking.length;
-        entry.message.content = nonThinking;
+        entry = { ...entry, message: { ...entry.message, content: nonThinking } };
         if (nonThinking.length === 0) {
           if (entry.uuid) {
             droppedUuids.set(entry.uuid, entry.parentUuid ?? null);
@@ -186,9 +184,9 @@ export function stripTailFromEntries(entries, options = {}) {
     return cur ?? null;
   };
 
-  for (const entry of out) {
+  for (const [index, entry] of out.entries()) {
     if (entry.parentUuid && droppedUuids.has(entry.parentUuid)) {
-      entry.parentUuid = resolveParent(entry.parentUuid);
+      out[index] = { ...entry, parentUuid: resolveParent(entry.parentUuid) };
     }
   }
 
@@ -204,7 +202,7 @@ export function stripTailFromEntries(entries, options = {}) {
 }
 
 function stableEqual(a, b) {
-  return JSON.stringify(a) === JSON.stringify(b);
+  return a === b || JSON.stringify(a) === JSON.stringify(b);
 }
 
 export function verifyStrippedTranscript({
@@ -233,16 +231,18 @@ export function verifyStrippedTranscript({
       }
     }
   }
+  const verified = new Set();
   for (const uuid of parentByUuid.keys()) {
     let cur = parentByUuid.get(uuid);
     const seen = new Set([uuid]);
-    while (cur) {
+    while (cur && !verified.has(cur)) {
       if (seen.has(cur)) {
         throw new Error(`Cycle detected in parentUuid chain involving ${cur}`);
       }
       seen.add(cur);
       cur = parentByUuid.get(cur) ?? null;
     }
+    for (const id of seen) verified.add(id);
   }
 
   let afterIdx = 0;
@@ -444,7 +444,8 @@ export function stripTailFile(filePath, options = {}) {
       });
     }
 
-    const beforeEntries = parseTranscriptJsonl(originalRaw);
+    const sourceLines = new WeakMap();
+    const beforeEntries = parseTranscriptJsonl(originalRaw, sourceLines);
     const plan = stripTailFromEntries(beforeEntries, { protectedUuids });
 
     if (!plan.changed) {
@@ -483,7 +484,7 @@ export function stripTailFile(filePath, options = {}) {
     fsOps.writeFileSync(backupPath, originalRaw, 'utf8');
 
     // 2. 写临时文件 -> rename 前复核 mtimeMs/size -> 原子 rename
-    const newRaw = plan.entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
+    const newRaw = plan.entries.map((e) => sourceLines.get(e) ?? JSON.stringify(e)).join('\n') + '\n';
     const tmpPath = path.join(targetDir, `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
 
     let postRenameStat = null;
@@ -534,7 +535,8 @@ export function stripTailFile(filePath, options = {}) {
     // 3. 写后校验：失败时先确认未被并发追加再从备份还原；若已被并发追加，绝不覆盖，只抛错保留备份
     try {
       const writtenRaw = fsOps.readFileSync(filePath, 'utf8');
-      const afterEntries = parseTranscriptJsonl(writtenRaw);
+      if (writtenRaw !== newRaw) throw new Error('Transcript differs from the verified strip plan');
+      const afterEntries = plan.entries;
       verifyStrippedTranscript({
         beforeEntries,
         afterEntries,

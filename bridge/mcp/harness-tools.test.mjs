@@ -8,6 +8,26 @@ import { fileURLToPath } from 'node:url';
 
 const baseline = JSON.parse(await readFile(new URL('./fixtures/tools-list-no-catalog.json', import.meta.url), 'utf8'));
 
+test('notifications/cancelled closes the pending MCP HTTP call without responding', { timeout: 5000 }, async t => {
+  const { createMcpHandler } = await import('./harness-tools.mjs');
+  let received, closed;
+  const started = new Promise(resolve => { received = resolve; });
+  const disconnected = new Promise(resolve => { closed = resolve; });
+  const server = http.createServer((req, res) => {
+    res.once('close', closed);
+    req.resume();
+    received();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const handle = createMcpHandler({ HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:' + server.address().port, HARNESS_MCP_TOKEN: 'test' });
+  const call = handle({ id: 1, method: 'tools/call', params: { name: 'slow' } });
+  await started;
+  assert.equal(await handle({ method: 'notifications/cancelled', params: { requestId: 1 } }), null);
+  assert.equal(await call, null);
+  await disconnected;
+});
+
 test('baseline rationale is optional and has no minimum length', () => {
   for (const tool of baseline.result.tools) {
     // JSON Schema permits omitting required (the same as an empty list).

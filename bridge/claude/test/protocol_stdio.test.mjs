@@ -129,8 +129,13 @@ test('protocol_single_reader_nonblocking_steer_and_interrupt_during_gate', async
 
   const send = (obj) => stdin.write(JSON.stringify(obj) + '\n');
 
-  send({ id: 'init-1', op: 'initialize', params: {} });
+  const contract = JSON.parse(fs.readFileSync(new URL('../protocol.json', import.meta.url), 'utf8'));
+  send({ id: 'bad-version', op: 'initialize', protocol_version: 'invalid', params: {} });
+  const refused = await collector.waitFor(m => m.id === 'bad-version');
+  assert.equal(refused.error.code, 'PROTOCOL_MISMATCH');
+  send({ id: 'init-1', op: 'initialize', protocol_version: contract.version, params: {} });
   const initResp = await collector.waitFor((m) => m.type === 'response' && m.id === 'init-1');
+  assert.equal(initResp.result.protocol_version, contract.version);
   assert.equal(initResp.ok, true);
   assert.equal(initResp.result.state, 'Idle');
 

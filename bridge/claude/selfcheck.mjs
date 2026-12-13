@@ -316,7 +316,37 @@ export async function checkInteractiveCli({cliExecutable, cliRunner=defaultCliRu
   return {available:true,executable:resolved.executable,version:version.stdout.match(/\d+\.\d+\.\d+/)?.[0]??null,resume_session_at_supported:false};
 }
 
+// Cache only successful, static probes. Interactive login and injected probes must run live.
 export async function runSelfCheck(options = {}) {
+  if (options.sdkModuleLoader || options.sdkInspector || options.sdkDirResolver || options.cliRunner ||
+      (options.channel ?? claudeChannel()) === INTERACTIVE) return probe(options);
+  let key, file;
+  try {
+    const { executable } = safeResolveClaudeExecutable(options.cliExecutable);
+    const stamp = file => {
+      const stat = fs.statSync(file);
+      return [String(file), stat.size, stat.mtimeMs];
+    };
+    key = JSON.stringify([process.version, options.channel ?? claudeChannel(),
+      stamp(new URL(import.meta.url)), stamp(new URL('./jsonl_strip.mjs', import.meta.url)),
+      stamp(path.join(locateInstalledSdkDir(), 'package.json')), stamp(executable)]);
+    file = path.join(process.env.HARNESS_HOME || path.join(os.homedir(), '.harness'), 'cache', 'claude-selfcheck.json');
+    const cached = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (cached.key === key && cached.report?.preferred_transport === 'sdk') return cached.report;
+  } catch { /* first start or unavailable installation */ }
+  const report = await probe(options);
+  if (file && report.preferred_transport === 'sdk' && !report.warnings.length) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = file + '.' + process.pid;
+      fs.writeFileSync(tmp, JSON.stringify({ key, report }), { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch { /* optional cache */ }
+  }
+  return report;
+}
+
+async function probe(options) {
   if ((options.channel ?? claudeChannel()) === INTERACTIVE) {
     const cli=await checkInteractiveCli(options);
     return {checked_at:Date.now(),sdk:{available:false,error:'disabled in interactive mode'},cli,

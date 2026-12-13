@@ -584,12 +584,10 @@ impl ProviderRegistry {
                 let mut replacement = None;
                 message.native_items.retain(|item| {
                     if item.kind != "job_notification" || item.payload["kind"] != "quota.wrap" { return true; }
-                    if quota_automation::stale_chatgpt_wrap(self, &item.payload) {
-                        replacement = Some("【Harness】已切换 ChatGPT 订阅账号。旧账号的额度收尾指令已撤销；请从当前进度继续原任务，无需等待旧账号重置。");
-                        false
-                    } else if !persistent && item.payload["quota_account"].as_str().is_some_and(|account|
-                        quota_automation::chatgpt_has_quota_alternate(self, "chatgpt", account)) {
-                        replacement = Some("【Harness】ChatGPT 有可用备用账号。此条额度提醒不要求收尾，请继续原任务。");
+                    if quota_automation::stale_chatgpt_wrap(self, &item.payload) ||
+                    (!persistent && item.payload["quota_account"].as_str().is_some_and(|account|
+                        quota_automation::chatgpt_has_quota_alternate(self, "chatgpt", account))) {
+                        replacement = Some("【Harness】如已切换 ChatGPT 订阅账号或有可用备用账号，旧账号的额度收尾指令已撤销；请从当前进度继续原任务，无需等待旧账号重置。");
                         false
                     } else { true }
                 });

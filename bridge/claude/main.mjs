@@ -5,7 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeBridgeSession } from './session.mjs';
 
-export const PROTOCOL_VERSION = '1.0';
+const protocol = JSON.parse(readFileSync(new URL('./protocol.json', import.meta.url), 'utf8'));
+export const PROTOCOL_VERSION = protocol.version;
 
 export function createBridgeServer({
   stdin = process.stdin,
@@ -138,7 +139,11 @@ export function createBridgeServer({
     }
 
     try {
-      switch (op) {
+      if (req.protocol_version !== undefined && req.protocol_version !== PROTOCOL_VERSION) {
+      await sendError(id, { code: 'PROTOCOL_MISMATCH', message: 'Expected bridge protocol ' + PROTOCOL_VERSION });
+      return;
+    }
+    switch (op) {
         case 'ping':
           await sendResponse(id, { pong: true, protocol_version: PROTOCOL_VERSION, state: session.state, ts: Date.now() });
           break;

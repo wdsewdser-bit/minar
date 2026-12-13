@@ -16,7 +16,7 @@ export function hasHarnessEnv(env = process.env) {
   return endpoint.length > 0 && token.length > 0;
 }
 
-function requestHarness(endpoint, token, { payload, list = false, catalog, key, reattach, sdkId }) {
+function requestHarness(endpoint, token, { payload, list = false, catalog, key, reattach, sdkId, signal }) {
   return new Promise((resolve, reject) => {
     let parsedUrl;
     try {
@@ -31,6 +31,7 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
     const req = mod.request(
       parsedUrl,
       {
+        signal,
         method: list ? 'GET' : 'POST',
         headers: {
           'X-Harness-Mcp-Token': token,
@@ -94,10 +95,11 @@ function keeperStatus(endpoint, id) {
   });
 }
 
-async function waitForHandoff(handoff) {
+async function waitForHandoff(handoff, signal) {
   // Queued includes old brain rendezvous and the bounded single rollback attempt.
   let busySince;
   for (;;) {
+    signal?.throwIfAborted();
     let reply;
     try { reply = await keeperStatus(handoff.keeper, handoff.deploy_id); }
     catch (error) {
@@ -116,17 +118,17 @@ async function waitForHandoff(handoff) {
   }
 }
 
-export async function forwardToolCall(endpoint, token, payload, catalog, sdkId) {
+export async function forwardToolCall(endpoint, token, payload, catalog, sdkId, signal) {
   try {
     const key = randomUUID(); // JSON-RPC ids can start again at 1 in every adapter.
     let reattach = false;
     let data;
     for (;;) {
-      data = await requestHarness(endpoint, token, { payload, catalog, key, reattach, sdkId });
+      data = await requestHarness(endpoint, token, { payload, catalog, key, reattach, sdkId, signal });
       const h = data.handoff;
       if (!h || !['not_started', 'reattach'].includes(h.resend)) break;
       reattach ||= h.resend === 'reattach';
-      await waitForHandoff(h);
+      await waitForHandoff(h, signal);
     }
     const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
     return {
@@ -141,9 +143,14 @@ export async function forwardToolCall(endpoint, token, payload, catalog, sdkId) 
 export function createMcpHandler(env = process.env) {
   const server = env.HARNESS_MCP_SERVER;
   const prefix = server ? `mcp__${server}__` : '';
+  const pending = new Map();
   return async function handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return null;
     const { id, method, params } = msg;
+    if (method === 'notifications/cancelled') {
+      pending.get(params?.requestId)?.abort();
+      return null;
+    }
     if (id === undefined || id === null) return null;
 
     if (method === 'initialize') {
@@ -202,12 +209,16 @@ export function createMcpHandler(env = process.env) {
       const token = String(env.HARNESS_MCP_TOKEN).trim();
       const name = String(params?.name ?? '');
       const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
-      const result = await forwardToolCall(endpoint, token, {
-        name: prefix + name,
-        arguments: args,
-        call_id: String(id),
-      }, env.HARNESS_MCP_CATALOG, params?._meta?.['claudecode/toolUseId']);
-      return { jsonrpc: '2.0', id, result };
+      const controller = new AbortController();
+      pending.set(id, controller);
+      try {
+        const result = await forwardToolCall(endpoint, token, {
+          name: prefix + name,
+          arguments: args,
+          call_id: String(id),
+        }, env.HARNESS_MCP_CATALOG, params?._meta?.['claudecode/toolUseId'], controller.signal);
+        return controller.signal.aborted ? null : { jsonrpc: '2.0', id, result };
+      } finally { pending.delete(id); }
     }
 
     return {
