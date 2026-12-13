@@ -111,9 +111,14 @@ impl RuntimeService {
     }
 
     pub(super) fn ensure_session(&self, session_id: &str) -> Result<SessionActorHandle> {
-        // Hold initialization through sequence recovery, spawn and publication.
-        let mut sessions = self.sessions.lock().expect("sessions");
-        if let Some(s) = sessions.get(session_id) {
+        if let Some(s) = self.sessions.lock().expect("sessions").get(session_id) {
+            return Ok(s.handle.clone());
+        }
+        // Initialisation (history replay, sequence recovery, spawn) is serialised per session only;
+        // the global map lock is held just to look up and publish.
+        let init_lock = Arc::clone(self.session_init_locks.lock().expect("init locks").entry(session_id.to_owned()).or_default());
+        let _init = init_lock.lock().expect("session init");
+        if let Some(s) = self.sessions.lock().expect("sessions").get(session_id) {
             return Ok(s.handle.clone());
         }
         let row = self.store.read_with(|c| {
@@ -285,7 +290,7 @@ impl RuntimeService {
         let job_notifications = job_notifications::NotificationWorker::spawn(
             self, session_id.to_owned(), handle.clone(), session_tool_runner.jobs.clone(), Arc::clone(&features_arc), idle_wake_rx, busy_wake_rx,
         );
-        sessions.insert(
+        self.sessions.lock().expect("sessions").insert(
             session_id.to_owned(),
             ActiveSessionState {
                 handle: handle.clone(),
@@ -307,5 +312,39 @@ impl RuntimeService {
             job_wake.notify_one();
         }
         Ok(handle)
+    }
+}
+
+#[cfg(test)]
+mod init_tests {
+    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // A slow cold start (history replay) of one session must not stop another session from opening.
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_session_open_does_not_block_other_sessions() {
+        let f = Fixture::new();
+        let slow = f.create();
+        let other = f.service.session_create(&f.admin, command("create-other", serde_json::json!({"workspace_id": "isolated"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+        assert_ne!(slow, other);
+        // Drop the live actors so both sessions take the real cold-start path.
+        for sid in [&slow, &other] { f.service.sessions.lock().unwrap().remove(sid); }
+        let slow_lock = f.service.session_init_locks.lock().unwrap().entry(slow.clone()).or_default().clone();
+        let held = slow_lock.lock().unwrap(); // stands in for the replay of a huge history
+        let (tx, rx) = mpsc::channel();
+        let (service, slow_id) = (f.service.clone(), slow.clone());
+        let opener = tokio::task::spawn_blocking(move || { let r = service.ensure_session(&slow_id).is_ok(); tx.send(r).unwrap(); });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(rx.try_recv().is_err(), "the slow session must still be opening");
+        let (service, other_id) = (f.service.clone(), other.clone());
+        let started = std::time::Instant::now();
+        let second = tokio::time::timeout(Duration::from_secs(20), tokio::task::spawn_blocking(move || service.ensure_session(&other_id).is_ok())).await.expect("other session must not wait for the slow one").unwrap();
+        assert!(second, "another session opens while the first one is mid-replay");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(rx.try_recv().is_err(), "the slow session is still blocked");
+        drop(held);
+        assert!(rx.recv_timeout(Duration::from_secs(30)).expect("slow session finishes once released"));
+        opener.await.unwrap();
     }
 }

@@ -258,12 +258,25 @@ impl RuntimeBackend for SessionBackend {
                 let mode = decision.advice.mode;
                 let model = target.model_id.clone();
                 let provider = target.provider_id.as_str().to_owned();
-                let _=store.write_with(move|tx,_| {
+                let written = store.write_with(move|tx,_| {
+                    let previous: Option<String> = tx.query_row("SELECT baseline_tier FROM session WHERE id=?1",[&sid],|r|r.get(0)).ok();
                     tx.execute("UPDATE session SET baseline_tier=?1,active_tier=?1,current_thinking=COALESCE(?2,current_thinking),settings_json=json_set(settings_json,'$.tier',?1,'$.thinking',COALESCE(?2,json_extract(settings_json,'$.thinking'))) WHERE id=?3",(selected.as_str(),effort.as_str(),&sid))?;
                     tx.execute("UPDATE session SET model_id=?1,backend_id=?2 WHERE id=?3",(&model,&provider,&sid))?;
                     if mode==harness_types::auto_tier::AutoTierMode::Tier {tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.explicit_model',NULL) WHERE id=?1",[&sid])?;}
-                    Ok(())
+                    Ok(previous)
                 });
+                // Overwriting the persisted baseline must be visible in the decision event, and a failed write must not be silent.
+                match written {
+                    Ok(previous) => {
+                        let now = payload["selected"].as_str().map(str::to_owned);
+                        payload["previous_baseline_tier"] = json!(previous);
+                        payload["baseline_overwritten"] = json!(previous.is_some() && previous != now);
+                    }
+                    Err(error) => {
+                        payload["baseline_write_error"] = json!(error.to_string());
+                        eprintln!("tier decision could not persist the baseline for session {}: {error}", session.as_str());
+                    }
+                }
             }
         }
         append_observed_event(
@@ -1048,15 +1061,23 @@ impl ProviderRegistry {
                 {
                     claude.close_session(&session_id);
                     reset = true;
-                    let public_context = request
-                        .messages
+                    // The prior conversation travels as ordinary prompt text of the fresh native session,
+                    // not as a system layer: the system prefix stays stable and the history becomes
+                    // normal, cacheable session history. The current user message is not repeated.
+                    let history_end = request.messages.iter().rposition(|m| m.role == Role::User).map_or(request.messages.len(), |mut first| {
+                        while first > 0 && request.messages[first - 1].role == Role::User { first -= 1; }
+                        first
+                    });
+                    let public_context = request.messages[..history_end]
                         .iter()
                         .map(|m| format!("{:?}: {}", m.role, message_text(m)))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    request.system_layers.push(format!(
-                        "Accepted public conversation for the selected model:\n{public_context}"
-                    ));
+                    if !public_context.is_empty() {
+                        user_prompt = format!(
+                            "[Accepted public conversation so far, for context only]\n{public_context}\n\n[Current request]\n{user_prompt}"
+                        );
+                    }
                     append_observed_event(
                         &dispatcher,
                         &session_id,

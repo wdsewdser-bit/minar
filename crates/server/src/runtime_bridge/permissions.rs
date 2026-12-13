@@ -4,6 +4,61 @@ use super::*;
 
 const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Restriction of an "always allow" rule: exactly one of a directory or a command prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleScope {
+    pub directory: String,
+    pub command_prefix: String,
+}
+
+impl RuleScope {
+    pub fn parse(rule: &Value) -> Result<Self> {
+        let obj = rule.as_object().ok_or_else(Error::invalid)?;
+        // Other restriction kinds (resources, expiry, ...) stay unsupported: never silently broaden them.
+        if obj.keys().any(|k| k != "directory" && k != "command_prefix") {
+            return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED: restricted permission rules other than directory / command_prefix"));
+        }
+        let get = |key: &str| match obj.get(key) {
+            None | Some(Value::Null) => Ok(String::new()),
+            Some(Value::String(s)) if s.len() <= 1024 && !s.trim().is_empty() => Ok(s.trim().to_owned()),
+            _ => Err(Error::invalid()),
+        };
+        let (directory, command_prefix) = (get("directory")?, get("command_prefix")?);
+        if directory.is_empty() == command_prefix.is_empty() { return Err(Error::invalid()); }
+        if !directory.is_empty() && !std::path::Path::new(&directory).is_absolute() { return Err(Error::invalid()); }
+        Ok(Self { directory, command_prefix })
+    }
+}
+
+/// The resources an approval request (and a scoped always-rule) is evaluated against.
+pub(super) fn approval_resources(input: &Value) -> Value {
+    input
+        .get("path")
+        .or_else(|| input.get("cmd"))
+        .or_else(|| input.get("targets"))
+        .cloned()
+        .map(|v| if v.is_array() { v } else { json!([v]) })
+        .unwrap_or_else(|| json!([]))
+}
+
+const COMMAND_CHAIN_CHARS: &[char] = &[';', '&', '|', '`', '$', '<', '>', '\n', '\r', '(', ')', '{', '}'];
+
+/// A scoped rule matches one approval resource. A command prefix matches whole words and never a
+/// command that chains or substitutes other commands; a directory matches paths below it.
+fn scoped_rule_matches(directory: &str, prefix: &str, item: &str) -> bool {
+    if !prefix.is_empty() {
+        let item = item.trim();
+        return !item.contains(COMMAND_CHAIN_CHARS)
+            && (item == prefix || item.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(char::is_whitespace)));
+    }
+    let path = std::path::Path::new(item);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return false; }
+    let norm = |p: &std::path::Path| -> std::path::PathBuf {
+        if cfg!(windows) { std::path::PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p.to_path_buf() }
+    };
+    norm(path).starts_with(norm(std::path::Path::new(directory)))
+}
+
 impl PermissionDecisionKind {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -25,14 +80,79 @@ impl PermissionManager {
             entries: Default::default(),
             hot_resends: Default::default(),
             always_rules: Default::default(),
+            scoped_rules: Default::default(),
+            store: None,
             background_child: None,
             clock,
         }
     }
 
+    /// Attaches the database and loads the persisted "always allow" rules.
+    pub(super) fn with_store(mut self, store: Store) -> Self {
+        let rows = store.read_with(|c| {
+            let mut q = c.prepare("SELECT session_id, action, directory, command_prefix FROM permission_always_rule")?;
+            let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        });
+        match rows {
+            Ok(rows) => {
+                for (sid, action, dir, prefix) in rows {
+                    if dir.is_empty() && prefix.is_empty() {
+                        self.always_rules.lock().expect("always_rules").insert((sid, action));
+                    } else {
+                        self.scoped_rules.lock().expect("scoped_rules").insert((sid, action, dir, prefix));
+                    }
+                }
+            }
+            Err(error) => eprintln!("could not load persisted always-allow rules: {error}"),
+        }
+        self.store = Some(store);
+        self
+    }
+
+    /// Whether a persisted or in-memory always rule covers this call. A scoped rule needs
+    /// `resources` (the approval resources: paths or one command) to match.
+    pub(super) fn always_allows(&self, session_id: &str, names: &[&str], resources: &Value) -> bool {
+        let sid = self.approval_session(session_id);
+        if names.iter().any(|name| self.has_always_rule(session_id, name)) {
+            return true;
+        }
+        let items: Vec<&str> = resources.as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        if items.is_empty() { return false; }
+        let canonical: Vec<&str> = names.iter().map(|n| canonical_permission_action(n)).collect();
+        let rules = self.scoped_rules.lock().expect("scoped_rules");
+        rules.iter().any(|(rule_sid, action, dir, prefix)| {
+            rule_sid == sid && canonical.contains(&action.as_str())
+                && items.iter().all(|item| scoped_rule_matches(dir, prefix, item))
+        })
+    }
+
+    /// One wait for a permission decision: reply, timeout, or cancellation (of `cancel` or `extra`).
+    /// Err(false) means `cancel` fired, Err(true) means `extra` did; the request is already resolved as cancelled.
+    pub(super) async fn await_decision(
+        &self,
+        id: &str,
+        rx: oneshot::Receiver<PermissionDecisionKind>,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+        extra: Option<&CancellationToken>,
+    ) -> std::result::Result<PermissionDecisionKind, bool> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => { self.resolve_cancelled(id); Err(false) }
+            _ = async { match extra { Some(token) => token.cancelled().await, None => std::future::pending().await } } => {
+                self.resolve_cancelled(id);
+                Err(true)
+            }
+            res = rx => Ok(res.unwrap_or(PermissionDecisionKind::Reject)),
+            _ = self.wait_until_deadline(deadline) => { self.resolve_timeout(id); Ok(PermissionDecisionKind::Reject) }
+        }
+    }
+
     pub(super) fn for_background_child(&self, parent: &str, child: &str) -> Self {
         Self {
-            dispatcher: self.dispatcher.clone(), entries: self.entries.clone(), hot_resends: self.hot_resends.clone(), always_rules: self.always_rules.clone(),
+            dispatcher: self.dispatcher.clone(), entries: self.entries.clone(), hot_resends: self.hot_resends.clone(), always_rules: self.always_rules.clone(), scoped_rules: self.scoped_rules.clone(), store: self.store.clone(),
             clock: self.clock.clone(), background_child: Some((self.approval_session(parent).to_owned(), child.to_owned())),
         }
     }
@@ -85,6 +205,13 @@ impl PermissionManager {
         entries.retain(|_, e| e.session_id != session && e.background_child.as_deref() != Some(session));
         self.hot_resends.lock().expect("hot resends").retain(|_, id| entries.contains_key(id));
         self.always_rules.lock().expect("always_rules").retain(|(sid, _)| sid != session);
+        self.scoped_rules.lock().expect("scoped_rules").retain(|(sid, ..)| sid != session);
+        if let Some(store) = &self.store {
+            let sid = session.to_owned();
+            if let Err(error) = store.write_with(move |tx, _| { tx.execute("DELETE FROM permission_always_rule WHERE session_id=?1", [&sid])?; Ok(()) }) {
+                eprintln!("could not delete persisted always-allow rules of {session}: {error}");
+            }
+        }
     }
 
     pub fn request_permission(
@@ -269,6 +396,7 @@ impl PermissionManager {
         decision: PermissionDecisionKind,
         reason: &str,
         by: Option<&str>,
+        scope: Option<&RuleScope>,
     ) -> Result<u64> {
         let mut payload = json!({"permission_id":id,"decision":decision.as_str(),"reason":reason});
         if let Some(device) = by {
@@ -287,10 +415,27 @@ impl PermissionManager {
         entry.seq = seq;
         entry.resolved_decision = Some(decision.clone());
         if decision == PermissionDecisionKind::Always {
-            self.always_rules
-                .lock()
-                .expect("always_rules")
-                .insert((entry.session_id.clone(), canonical_permission_action(&entry.action).to_owned()));
+            let action = canonical_permission_action(&entry.action).to_owned();
+            let (dir, prefix) = scope.map_or((String::new(), String::new()), |s| (s.directory.clone(), s.command_prefix.clone()));
+            if dir.is_empty() && prefix.is_empty() {
+                self.always_rules.lock().expect("always_rules").insert((entry.session_id.clone(), action.clone()));
+            } else {
+                self.scoped_rules.lock().expect("scoped_rules")
+                    .insert((entry.session_id.clone(), action.clone(), dir.clone(), prefix.clone()));
+            }
+            if let Some(store) = &self.store {
+                let (sid, now) = (entry.session_id.clone(), self.clock.now_ms());
+                if let Err(error) = store.write_with(move |tx, _| {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO permission_always_rule(session_id, action, directory, command_prefix, created_at_ms) VALUES (?1,?2,?3,?4,?5)",
+                        (&sid, &action, &dir, &prefix, now),
+                    )?;
+                    Ok(())
+                }) {
+                    // The decision stands for this run; it only will not survive a restart.
+                    eprintln!("could not persist always-allow rule for {}: {error}", entry.session_id);
+                }
+            }
         }
         if let Some(tx) = entry.waiter.take() {
             if reason == "user_reply" {
@@ -309,7 +454,7 @@ impl PermissionManager {
             return;
         }
         if let Err(e) =
-            self.record_resolution(id, entry, PermissionDecisionKind::Reject, reason, None)
+            self.record_resolution(id, entry, PermissionDecisionKind::Reject, reason, None, None)
         {
             record_runtime_error(
                 &self.dispatcher,
@@ -331,7 +476,17 @@ impl PermissionManager {
         &self,
         device: &Device,
         permission_id: &str,
+        decision: PermissionDecisionKind,
+    ) -> Result<Value> {
+        self.reply_scoped(device, permission_id, decision, None)
+    }
+
+    pub fn reply_scoped(
+        &self,
+        device: &Device,
+        permission_id: &str,
         mut decision: PermissionDecisionKind,
+        scope: Option<&RuleScope>,
     ) -> Result<Value> {
         let mut guard = self.entries.lock().expect("permissions");
         let entry = guard.get_mut(permission_id).ok_or_else(Error::not_found)?;
@@ -354,6 +509,7 @@ impl PermissionManager {
             } else {
                 Some(device.id.as_str())
             },
+            scope,
         )?;
         Ok(
             json!({"status":if expired {"already_resolved"} else {"applied"}, "decision":decision.as_str(),"seq":seq.to_string()}),
@@ -385,14 +541,16 @@ impl RuntimeService {
             "reject" => PermissionDecisionKind::Reject,
             _ => return Err(Error::invalid()),
         };
-        // Restricted rules are not implemented: never silently broaden their scope.
-        if params.get("rule").is_some_and(|r| !r.is_null()) {
-            return Err(Error::rpc(
-                -32007,
-                "CAPABILITY_UNSUPPORTED: restricted permission rules",
-            ));
-        }
-        let acceptance = self.permissions.reply(device, permission_id, decision)?;
+        // A restricted rule (directory or command prefix) applies only with "always"; anything
+        // malformed is rejected rather than silently widened to an unrestricted rule.
+        let scope = match params.get("rule").filter(|r| !r.is_null()) {
+            None => None,
+            Some(rule) => {
+                if decision != PermissionDecisionKind::Always { return Err(Error::invalid()); }
+                Some(RuleScope::parse(rule)?)
+            }
+        };
+        let acceptance = self.permissions.reply_scoped(device, permission_id, decision, scope.as_ref())?;
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
         let out = self.store.write_with(move |tx, _| {
@@ -413,6 +571,49 @@ impl RuntimeService {
 
 #[cfg(test)]
 mod hot_tests {
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn always_rule_survives_restart_and_scoped_rules_are_narrow() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let manager = &f.service.permissions;
+        let (id, _rx, _) = manager.request_permission(&sid, "c1", "write", json!(["/ws/a.txt"])).unwrap();
+        manager.reply(&f.admin, &id, PermissionDecisionKind::Always).unwrap();
+        let scope = RuleScope::parse(&json!({"command_prefix": "cargo test"})).unwrap();
+        let (id, _rx, _) = manager.request_permission(&sid, "c2", "bash", json!(["cargo test -p x"])).unwrap();
+        manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&scope)).unwrap();
+        let dir = std::env::temp_dir().join("approved-dir");
+        let dir_scope = RuleScope::parse(&json!({"directory": dir.to_string_lossy()})).unwrap();
+        let (id, _rx, _) = manager.request_permission(&sid, "c3", "edit", json!([dir.join("a.rs").to_string_lossy()])).unwrap();
+        manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&dir_scope)).unwrap();
+
+        // A brand new manager over the same database stands in for a restart.
+        let restarted = PermissionManager::with_clock(f.service.dispatcher.clone(), Arc::new(harness_types::SystemClock))
+            .with_store(f.service.store.clone());
+        assert!(restarted.has_always_rule(&sid, "write"));
+        assert!(restarted.has_always_rule(&sid, "h.write"));
+        assert!(!restarted.has_always_rule(&sid, "bash"));
+        assert!(restarted.always_allows(&sid, &["bash"], &json!(["cargo test -p x"])));
+        assert!(!restarted.always_allows(&sid, &["bash"], &json!(["cargo testx"])));
+        assert!(!restarted.always_allows(&sid, &["bash"], &json!(["cargo test; rm -rf /"])));
+        assert!(!restarted.always_allows(&sid, &["bash"], &json!(["cargo build"])));
+        assert!(restarted.always_allows(&sid, &["edit"], &json!([dir.join("sub").join("b.rs").to_string_lossy()])));
+        assert!(!restarted.always_allows(&sid, &["edit"], &json!([dir.join("..").join("x.rs").to_string_lossy()])));
+        assert!(!restarted.always_allows(&sid, &["edit"], &json!(["relative.rs"])));
+        assert!(!restarted.always_allows("other-session", &["edit"], &json!([dir.join("a.rs").to_string_lossy()])));
+        restarted.forget_deleted_session(&sid);
+        let again = PermissionManager::new(f.service.dispatcher.clone()).with_store(f.service.store.clone());
+        assert!(!again.has_always_rule(&sid, "write"));
+    }
+
+    #[test]
+    fn rule_scope_requires_exactly_one_restriction() {
+        assert!(RuleScope::parse(&json!({})).is_err());
+        assert!(RuleScope::parse(&json!({"command_prefix": "git", "directory": "/x"})).is_err());
+        assert!(RuleScope::parse(&json!({"directory": "relative/dir"})).is_err());
+        assert!(RuleScope::parse(&json!({"command_prefix": "git status", "extra": 1})).is_err());
+        assert!(RuleScope::parse(&json!({"command_prefix": "git status"})).is_ok());
+    }
+
     use super::*;
     use crate::runtime_bridge::w11_review_tests::Fixture;
 

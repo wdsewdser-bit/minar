@@ -352,7 +352,7 @@ async fn no_probe_during_turn_or_after_ttl() {
     a.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn real_request_waits_for_probe() {
+async fn real_request_cancels_probe_instead_of_waiting() {
     let b = Arc::new(Mock::new(3));
     b.hold.store(true, Ordering::SeqCst);
     b.fake
@@ -365,17 +365,15 @@ async fn real_request_waits_for_probe() {
     a.snapshot().await.unwrap();
     clock.advance_ms(245_000);
     tokio::time::timeout(Duration::from_secs(3), b.started.notified()).await.unwrap();
-    let mut next = a
-        .submit_turn_channel(TurnRequest::new("queued"))
+    // The probe is held open on purpose; a user turn must not queue behind it.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), a.submit_turn(TurnRequest::new("queued")))
         .await
+        .expect("user turn must not wait for the cache probe")
         .unwrap();
-    let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
-    assert_eq!(snapshot.pending_turns, 1);
-    assert!(next.try_recv().is_err());
-    assert_eq!(b.fake.recorded_requests().len(), 1);
-    b.gate.notify_one();
-    next.await.unwrap().unwrap();
+    assert_eq!(outcome.status, harness_types::events::RunStatus::Succeeded);
     assert_eq!(b.fake.recorded_requests().len(), 2);
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
+    assert_eq!(snapshot.pending_turns, 0);
     a.shutdown().await.unwrap();
 }
 #[tokio::test]

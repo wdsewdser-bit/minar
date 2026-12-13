@@ -582,6 +582,9 @@ pub enum PersistentEvent {
         reverted_to_baseline_tier: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TurnUsageSummary>,
+        /// Provider stop reason ("length", "max_tokens", ...) when the final reply was cut off by an output limit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncation: Option<String>,
     },
     #[serde(rename = "step.started")]
     StepStarted {

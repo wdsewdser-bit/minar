@@ -4180,3 +4180,76 @@ async fn auto_relative_effort_is_blocked_for_three_turns_after_slump() {
 
 #[path = "cases/actor_hot.rs"]
 mod actor_hot;
+
+fn truncated_script(text: &str, finish_reason: &str) -> FakeStepScript {
+    FakeStepScript {
+        events: vec![
+            Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() }),
+            Ok(harness_types::ModelEvent::Finished { finish_reason: finish_reason.to_string(), native_finish_reason: None }),
+        ],
+        delay: None,
+        on_start: None,
+        wait_for_release: None,
+    }
+}
+
+#[tokio::test]
+async fn tool_panic_is_attributed_to_the_panicking_call_only() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_script(FakeStepScript::tool_calls(vec![
+        (CallId("c1".into()), "h.read".into(), json!({"path": "a.rs"})),
+        (CallId("c2".into()), "h.bash".into(), json!({"cmd": "boom"})),
+        (CallId("c3".into()), "h.read".into(), json!({"path": "b.rs"})),
+    ]));
+    let tools = Arc::new(FakeToolRunner::new());
+    tools.push_result(ToolExecResult::ok_readonly("first call really finished"));
+    tools.push_panic("disk exploded");
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, tools);
+    let outcome = handle.submit_turn(TurnRequest::new("panic one of three")).await.expect("actor survives");
+
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert!(outcome.error.as_deref().unwrap_or("").contains("disk exploded"), "{:?}", outcome.error);
+    let by_id = |id: &str| outcome.tool_outputs.iter().find(|o| o.call_id.0 == id);
+    let first = by_id("c1").expect("c1 keeps its real result");
+    assert!(!first.is_error && first.output == "first call really finished");
+    let second = by_id("c2").expect("c2 records the panic");
+    assert!(second.is_error && second.output.contains("panicked") && second.output.contains("disk exploded"), "{}", second.output);
+    assert!(by_id("c3").is_none(), "c3 never ran and must not be reported as panicked or executed");
+    assert!(!outcome.tool_outputs.iter().any(|o| o.output.contains("cancel")));
+}
+
+#[tokio::test]
+async fn truncated_reply_finishes_with_explicit_truncation_reason() {
+    for finish in ["length", "max_tokens"] {
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+        backend.push_script(truncated_script("a half written answ", finish));
+        let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, Arc::new(FakeToolRunner::new()));
+        let outcome = handle.submit_turn(TurnRequest::new("write a lot")).await.expect("turn");
+        assert_eq!(outcome.status, RunStatus::Succeeded);
+        let finished = outcome.events.iter().find_map(|e| match e {
+            PersistentEvent::RunFinished { reason, truncation, .. } => Some((reason.clone(), truncation.clone())),
+            _ => None,
+        }).expect("run.finished");
+        assert_eq!(finished.0, harness_runtime::RUN_FINISHED_REASON_TRUNCATED);
+        assert_eq!(finished.1.as_deref(), Some(finish));
+    }
+    // A normal stop carries no truncation.
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_script(FakeStepScript::text("done"));
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, Arc::new(FakeToolRunner::new()));
+    let outcome = handle.submit_turn(TurnRequest::new("short")).await.expect("turn");
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { truncation: None, reason, .. } if reason == RUN_FINISHED_REASON_SUCCEEDED)));
+}
+
+#[tokio::test]
+async fn auto_continue_resumes_a_truncated_reply_only_when_enabled() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([truncated_script("first half, ", "length"), FakeStepScript::text("second half")]);
+    let mut cfg = SessionActorConfig::new(SessionId("sess-test".to_string()), HarnessFeatures::default(), test_router_config(Tier::Low));
+    cfg.auto_continue_on_truncation = true;
+    let handle = SessionActorHandle::spawn(cfg, Arc::clone(&backend), Arc::new(FakeToolRunner::new())).expect("spawn");
+    let outcome = handle.submit_turn(TurnRequest::new("long answer")).await.expect("turn");
+    assert!(outcome.assistant_text.contains("first half") && outcome.assistant_text.contains("second half"), "{}", outcome.assistant_text);
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { truncation: None, .. })));
+    assert_eq!(backend.recorded_requests().len(), 2);
+}

@@ -1054,7 +1054,7 @@ impl SessionToolRunner {
             if old_approval.is_some() || (is_mutating_tool(&name)
                 && policy != "auto_approve"
                 && !(policy == "auto_edits" && is_file_write_tool(&name))
-                && !permissions.has_always_rule(&permission_session, &name))
+                && !permissions.always_allows(&permission_session, &[&name], &super::permissions::approval_resources(&input)))
             {
                 if old_approval.is_none() && policy == "deny_unapproved" {
                     let msg =
@@ -1091,13 +1091,7 @@ impl SessionToolRunner {
                     };
                 }
 
-                let resources = input
-                    .get("path")
-                    .or_else(|| input.get("cmd"))
-                    .or_else(|| input.get("targets"))
-                    .cloned()
-                    .map(|v| if v.is_array() { v } else { json!([v]) })
-                    .unwrap_or_else(|| json!([]));
+                let resources = super::permissions::approval_resources(&input);
                 let Ok((perm_id, rx, deadline)) = old_approval.map(Ok).unwrap_or_else(|| permissions.request_permission_details(
                     &permission_session,
                     call_id.as_str(),
@@ -1120,10 +1114,9 @@ impl SessionToolRunner {
                     };
                 };
 
-                let decision = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        permissions.resolve_cancelled(&perm_id);
+                let decision = match permissions.await_decision(&perm_id, rx, deadline, &cancel, None).await {
+                    Ok(decision) => decision,
+                    Err(_) => {
                         return ToolExecResult {
                             images: Vec::new(),
                             output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
@@ -1137,11 +1130,6 @@ impl SessionToolRunner {
                             harness_notes: Vec::new(),
                         hot_files: Vec::new(),
                         };
-                    }
-                    res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
-                    _ = permissions.wait_until_deadline(deadline) => {
-                        permissions.resolve_timeout(&perm_id);
-                        PermissionDecisionKind::Reject
                     }
                 };
 
@@ -1594,16 +1582,9 @@ async fn execute_mcp_tool(
             ) else {
                 return fail("PERMISSION_DENIED: failed to open permission request".to_owned());
             };
-            let decision = tokio::select! {
-                _ = cancel.cancelled() => {
-                    runner.permissions.resolve_cancelled(&perm_id);
-                    return fail("CANCELLED: MCP tool call cancelled while awaiting permission".to_owned());
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    runner.permissions.resolve_timeout(&perm_id);
-                    PermissionDecisionKind::Reject
-                }
-                res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
+            let decision = match runner.permissions.await_decision(&perm_id, rx, deadline, &cancel, None).await {
+                Ok(decision) => decision,
+                Err(_) => return fail("CANCELLED: MCP tool call cancelled while awaiting permission".to_owned()),
             };
             if decision == PermissionDecisionKind::Reject {
                 return fail(format!("PERMISSION_DENIED: '{qualified_name}' was not approved"));

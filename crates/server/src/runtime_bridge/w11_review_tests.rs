@@ -4174,9 +4174,14 @@ async fn hot_handoff_preserves_only_session_always_approval() {
     ).await;
     assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
 
+    // A cold restart keeps the rule now: it is persisted, but still scoped to its session and action.
     let cold = f.restart();
     let result = runner(&cold, &sid, "deny_unapproved").execute(
-        CallId::new("after-cold"), "bash".into(), bash, CancellationToken::new(),
+        CallId::new("after-cold"), "bash".into(), bash.clone(), CancellationToken::new(),
+    ).await;
+    assert!(!result.is_error && result.output.contains("HOT_ALWAYS_OK"), "{}", result.output);
+    let result = runner(&cold, &other, "deny_unapproved").execute(
+        CallId::new("after-cold-other"), "bash".into(), bash, CancellationToken::new(),
     ).await;
     assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
 }

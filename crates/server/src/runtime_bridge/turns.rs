@@ -87,12 +87,8 @@ impl Drop for PendingSubmission {
 
 impl RuntimeService {
     pub async fn turn_send(&self, device: &Device, params: Value) -> Result<Value> {
-        let update_guard = self.update_gate.clone().lock_owned().await;
         if self.hot_drain.load(Ordering::Acquire) { return Err(Error::rpc(-32006, "HOT_DEPLOY_DRAINING")); }
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;
-        if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
-            return Ok(replayed);
-        }
 
         let session_id = params
             .get("session_id")
@@ -103,7 +99,7 @@ impl RuntimeService {
         let service = self.clone();
         let sid = session_id.clone();
         let (blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
-             delivery, tier_ov, model_ov, thinking_ov, update_guard) = crate::blocking(move || {
+             delivery, tier_ov, model_ov, thinking_ov) = crate::blocking(move || {
             // 已归档会话不接收新输入，也不为它启动执行体；取消归档由用户显式操作。
             // An archived session takes no new input and gets no actor; unarchiving stays an explicit user action.
             if sessions::is_archived(&service.store, &sid)? {
@@ -142,8 +138,16 @@ impl RuntimeService {
             }
             let handle = service.ensure_session(&sid)?;
             Ok((blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
-                delivery, tier_ov, model_ov, thinking_ov, update_guard))
+                delivery, tier_ov, model_ov, thinking_ov))
         }).await?;
+        // The global gate only covers admission. Cold start (session history replay) above ran
+        // under the per-session init lock, so it never blocks other sessions' sends.
+        let update_guard = self.update_gate.clone().lock_owned().await;
+        if self.hot_drain.load(Ordering::Acquire) { return Err(Error::rpc(-32006, "HOT_DEPLOY_DRAINING")); }
+        if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
+            return Ok(replayed);
+        }
+        self.reject_while_rewinding(&session_id)?;
         self.validate_selected_provider(&handle, &session_id, tier_ov, model_ov.as_deref())
             .await?;
         let attachment_delivery = crate::attachments::validate_model(
