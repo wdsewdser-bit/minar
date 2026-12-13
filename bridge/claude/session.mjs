@@ -1382,7 +1382,7 @@ export class ClaudeBridgeSession {
     let hasWindowUsage = false;
     const active = () => this.#turnGeneration === turnGen && this.activeTurn && !this.activeTurn.interrupted;
     const fresh = plan => {
-      const prompt = handoffPrompt(plan.prompt, p.prompt);
+      const prompt = plan.include_images === false ? plan.prompt : handoffPrompt(plan.prompt, p.prompt);
       return { ...p, mcpServers: window.servers, sessionId: null, resumeSessionAt: null, resumeDropsTurn: null, prompt, streamingInput: true };
     };
     if (p.contextHandoff.after_turn && active()) {
@@ -1660,7 +1660,7 @@ export class ClaudeBridgeSession {
       resumeDropsTurn: p.resumeDropsTurn,
       pathToClaudeCodeExecutable: resolvedCli,
       allowedTools: p.allowedTools,
-      env: { ...this.env, ...(p.env || {}) },
+      env: { ...this.env, ...(p.env || {}), ...(control && { DISABLE_AUTO_COMPACT: "1" }) },
       channel: this.channel,
       abortController,
       ...(!interactive ? { hooks: { ...hooks, PostToolBatch: [{ ...windowBatch, hooks: [batchHook] }] } } : {}),

@@ -248,6 +248,37 @@ async fn automatic_squash_after_native_handoff_without_fresh_anchor_keeps_histor
     run_post_handoff_squash(false).await;
 }
 
+#[test]
+fn tower_chapter_keeps_opening_and_final_conclusion() {
+    use harness_types::{Block, Message, MessageId, Role, events::Provenance};
+    let seqs = (1..=8).collect::<Vec<u64>>();
+    let messages = seqs.iter().map(|&seq| Message {
+        id: MessageId::new(format!("msg-{seq}")), seq, role: Role::Assistant,
+        blocks: vec![Block::Text { text: format!("part-{seq} {}", "字".repeat(100)) }],
+        extracted_notes: vec![], skeletal_summary: String::new(), canonical_bytes_ref: None,
+        source: Provenance::CoreSynthetic, is_pinned: false, complete: true, native_items: vec![],
+    }).collect::<Vec<_>>();
+    let card = harness_context::compress_messages_to_chapter_card("test", &messages, &seqs).unwrap();
+    assert!(card.outcome_summary.contains("part-1") && card.outcome_summary.contains("part-8"));
+}
+
+#[test]
+fn tower_prefix_and_catalog_are_locked_until_next_epoch() {
+    let mut engine = harness_runtime::TowerEngine::new(Default::default());
+    let features = HarnessFeatures::default();
+    let caps = RequestCapabilities::native_api(300);
+    let first = engine.assemble_request(&features, &caps, &[], &[], &[], true);
+    let tools = [json!({"name":"new_tool","input_schema":{"type":"object"}})];
+    let skills = ["new_skill".to_owned()];
+    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    // Standing layers are locked within an epoch; the live tool catalog is not.
+    assert_eq!(first.system_layers, second.system_layers);
+    assert_ne!(first.tools_schema, second.tools_schema);
+    engine.state_mut().epoch_no += 1;
+    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    assert_ne!(first.prefix_blob, next.prefix_blob);
+}
+
 fn state_seal_seq(store: &Store, sid: &SessionId, checkpoint: &str) -> u64 {
     store.read_with(|c| Ok(c.query_row(
         "SELECT seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'

@@ -160,6 +160,8 @@ pub(super) struct AccountRecord {
 pub(super) struct Cooldown {
     pub until: i64,
     pub estimated: bool,
+    #[serde(default)]
+    pub attempts: u8,
 }
 
 pub(super) fn rotation_default() -> bool { true }
