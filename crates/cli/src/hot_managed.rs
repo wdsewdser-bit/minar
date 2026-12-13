@@ -109,11 +109,13 @@ impl Launch {
     }
 }
 
+type Replies = Arc<Mutex<Lines<BufReader<ChildStdout>>>>;
+
 struct Peer {
     control_uncertain: bool,
     process: Child,
     input: ChildStdin,
-    output: Lines<BufReader<ChildStdout>>,
+    output: Replies,
     release: PathBuf,
     commit: String,
     #[cfg(windows)]
@@ -161,7 +163,7 @@ impl Peer {
             _job: job,
             control_uncertain: false,
             input: process.stdin.take().unwrap(),
-            output: BufReader::new(process.stdout.take().unwrap()).lines(),
+            output: Arc::new(Mutex::new(BufReader::new(process.stdout.take().unwrap()).lines())),
             process,
             release,
             commit,
@@ -174,16 +176,19 @@ impl Peer {
             .map_err(|e| e.to_string())
     }
     async fn read(&mut self) -> Phase<Value> {
-        let line = self
-            .output
-            .next_line()
+        Self::read_from(&self.output).await
+    }
+    async fn read_from(output: &Replies) -> Phase<Value> {
+        let line = output.lock().await.next_line()
             .await
             .map_err(|e| e.to_string())?
             .ok_or("brain control EOF")?;
         serde_json::from_str(&line).map_err(|e| e.to_string())
     }
     async fn ack(&mut self) -> Phase<Value> {
-        let msg = self.read().await?;
+        Self::check_ack(self.read().await?)
+    }
+    fn check_ack(msg: Value) -> Phase<Value> {
         if msg["ok"] != true {
             return Err(msg["error"].as_str().unwrap_or("brain refused").to_owned());
         }
@@ -278,6 +283,53 @@ impl Manager {
             cutover_timeouts: CutoverTimeouts::default(),
         }))
     }
+    pub(crate) fn supervise(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut failures = 0;
+            let mut stable_since = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(manager) = weak.upgrade() else { break };
+                // Deployment holds this slot from arm through GO/abort and recovery.
+                let Ok(mut slot) = manager.active.try_lock() else { continue };
+                let Some(peer) = slot.as_mut() else { continue };
+                match peer.process.try_wait() {
+                    Ok(None) => {
+                        if stable_since.elapsed() >= Duration::from_secs(60) { failures = 0; }
+                        continue;
+                    }
+                    Err(e) => { eprintln!("Cannot verify brain exit: {e}"); continue; }
+                    Ok(Some(status)) => eprintln!("Serving brain exited: {status}"),
+                }
+                let release = peer.release.clone();
+                *slot = None;
+                manager.serving.write().unwrap().pid = None;
+                manager.broker.stop_all().await;
+                loop {
+                    if failures >= 5 {
+                        eprintln!("Brain restart limit reached; cold deployment required");
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1 << failures)).await;
+                    failures += 1;
+                    manager.processes.stop_all().await;
+                    match timeout(RECOVERY_START, boot(&release, &manager.launch)).await {
+                        Ok(Ok((peer, pid))) => {
+                            eprintln!("Restarted serving brain {pid} ({})", peer.commit);
+                            manager.serving.write().unwrap().pid = Some(pid);
+                            *slot = Some(peer);
+                            stable_since = Instant::now();
+                            break;
+                        }
+                        Ok(Err(e)) => eprintln!("Brain restart {failures} failed: {e}"),
+                        Err(_) => eprintln!("Brain restart {failures} timed out"),
+                    }
+                }
+            }
+        });
+    }
+
     pub(crate) fn status(&self) -> Value {
         let switching = self.active.try_lock().is_err();
         let serving = self.serving.read().unwrap();
@@ -305,7 +357,7 @@ impl Manager {
             .map_err(|_| "another hot deploy is in progress".to_string())?;
         let old = slot.as_mut().ok_or("no serving brain")?;
         if old.control_uncertain {
-            return Err("post-GO acknowledgement unresolved; inspect the serving process before cold restart".into());
+            return Err("control acknowledgement unresolved; waiting for the serving process".into());
         }
         let destination = std::fs::canonicalize(release).map_err(|e| e.to_string())?;
         // The cold launcher owns the first state write. Do not race it before
@@ -316,10 +368,43 @@ impl Manager {
             .map_err(|e| format!("cannot read managed deploy state: {e}"))?;
         let id = self.book.queue();
         if let Some(session) = &deployer {
-            if let Err(reason) = old
-                .request(json!({"op":"arm","deploy_id":id,"session":session}))
-                .await
-            {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let arm = json!({"op":"arm","deploy_id":id,"session":session});
+            let result = match timeout_at(deadline, old.send(arm)).await {
+                Ok(Ok(())) => timeout_at(deadline, old.ack()).await,
+                Ok(Err(e)) => Ok(Err(e)),
+                Err(_) => {
+                    // A partial write cannot be followed by another command.
+                    old.control_uncertain = true;
+                    Ok(Err("arm send deadline".into()))
+                }
+            };
+            if result.is_err() {
+                let reason = "arm acknowledgement deadline".to_string();
+                self.book.finish(id, DeployStatus::NotSwitched { reason: reason.clone() });
+                // Drain in order and disarm before another deployment can issue commands.
+                let session = session.clone();
+                old.control_uncertain = true;
+                let replies = old.output.clone();
+                let active = self.active.clone();
+                tokio::spawn(async move {
+                    let reply = Peer::read_from(&replies).await;
+                    let mut slot = active.lock().await;
+                    let Some(old) = slot.as_mut().filter(|p| Arc::ptr_eq(&p.output, &replies)) else { return };
+                    let Ok(msg) = reply else { return };
+                    if msg["ok"] == true {
+                        let abort = old.request(json!({"op":"abort","deploy_id":id,
+                            "deployer":session,"line":"arm deadline"}));
+                        if !matches!(timeout(Duration::from_secs(30), abort).await, Ok(Ok(_))) {
+                            eprintln!("Late arm cleanup failed");
+                            return;
+                        }
+                    }
+                    old.control_uncertain = false;
+                });
+                return Err(reason);
+            }
+            if let Err(reason) = result.unwrap() {
                 self.book.finish(
                     id,
                     DeployStatus::NotSwitched {
@@ -351,6 +436,7 @@ impl Manager {
                 released: false,
                 old_known_serving: true,
                 fence_reply_pending: false,
+                pending_confirmation: None,
             };
             let result = hot_switch::switch(&manager.book, id, &mut p).await;
             if let DeployStatus::RecoveryFailed { reason } = &result {
@@ -366,9 +452,7 @@ impl Manager {
                     }
                 }
             } else if let DeployStatus::CommittedUnconfirmed { reason } = &result {
-                // A peer with an unread acknowledgement cannot safely take
-                // another command. Retain its process + job ownership and
-                // leave the real writer alone until explicit intervention.
+                // Keep the same stream and never replay GO or resume_native.
                 let peer = p.active.as_mut().unwrap();
                 peer.control_uncertain = true;
                 eprintln!("Hot deployment {id} committed but unconfirmed: {reason}; no rollback");
@@ -377,6 +461,43 @@ impl Manager {
                     manager.broker.release_all(id, p.deployer.as_deref(), &line, GateDecision::Release).await;
                 }
                 *slot = p.active.take();
+                if let Some(native) = p.pending_confirmation {
+                    // Let observers inspect the uncertain peer. queue rejects it
+                    // until the outstanding frame has actually been consumed.
+                    let replies = slot.as_ref().unwrap().output.clone();
+                    drop(slot);
+                    let late = Peer::read_from(&replies).await.and_then(Peer::check_ack);
+                    let mut slot = manager.active.lock().await;
+                    // The supervisor may already have replaced an exited writer.
+                    if !slot.as_ref().is_some_and(|peer| Arc::ptr_eq(&peer.output, &replies)) { return; }
+                    let peer = slot.take().unwrap();
+                    let fallback = peer.release != p.destination;
+                    p.active = Some(peer);
+                    let refusal = fallback.then_some("candidate refused; previous release resumed");
+                    let confirmed = async {
+                        let ack = late?;
+                        if !native {
+                            p.publish_serving(ack)?;
+                            p.release_native_after_go(refusal).await?;
+                        }
+                        Phase::Ok(())
+                    }.await;
+                    match confirmed {
+                        Ok(()) => {
+                            p.active.as_mut().unwrap().control_uncertain = false;
+                            let (status, line) = match refusal {
+                                None => (DeployStatus::Switched, "late switch confirmed"),
+                                Some(reason) => (DeployStatus::NotSwitched { reason: reason.into() }, reason),
+                            };
+                            manager.book.finish(id, status);
+                            if !native {
+                                manager.broker.release_all(id, p.deployer.as_deref(), line, GateDecision::Release).await;
+                            }
+                        }
+                        Err(e) => eprintln!("Late deployment {id} confirmation failed: {e}"),
+                    }
+                    *slot = p.active.take();
+                }
             } else {
                 let line = match &result {
                     DeployStatus::Switched => format!(
@@ -446,8 +567,25 @@ struct Deployment {
     old_known_serving: bool,
     /// The fence was sent but its reply, ok or not, has not been read yet.
     fence_reply_pending: bool,
+    // None: no outstanding reply. Some(false): serving. Some(true): resume_native.
+    pending_confirmation: Option<bool>,
 }
 impl Deployment {
+    fn publish_serving(&self, ack: Value) -> Phase {
+        if ack["phase"] != "serving" {
+            return Err("adopter did not start serving after GO".into());
+        }
+        let peer = self.active.as_ref().unwrap();
+        let pid = peer.process.id().ok_or("adopter exited")?;
+        let mut serving = self.manager.serving.write().unwrap();
+        let identity = ReleaseIdentity::from(peer);
+        if identity.release != serving.current.release {
+            serving.previous = Some(std::mem::replace(&mut serving.current, identity));
+        }
+        serving.pid = Some(pid);
+        Ok(())
+    }
+
     fn peer(&mut self, target: Brain) -> &mut Option<Peer> {
         match target {
             Brain::Candidate => &mut self.candidate,
@@ -594,19 +732,11 @@ impl Participants for Deployment {
         Ok(())
     }
     async fn serving_after_go(&mut self) -> Phase {
-        let ack = self.active.as_mut().unwrap().ack().await?;
-        if ack["phase"] != "serving" {
-            return Err("adopter did not start serving after GO".into());
-        }
-        let peer = self.active.as_ref().unwrap();
-        let pid = peer.process.id().ok_or("adopter exited")?;
-        let mut serving = self.manager.serving.write().unwrap();
-        let identity = ReleaseIdentity::from(peer);
-        if identity.release != serving.current.release {
-            serving.previous = Some(std::mem::replace(&mut serving.current, identity));
-        }
-        serving.pid = Some(pid);
-        Ok(())
+        self.pending_confirmation = Some(false);
+        let ack = self.active.as_mut().unwrap().ack().await;
+        self.pending_confirmation = None;
+        let ack = ack?;
+        self.publish_serving(ack)
     }
     async fn release_native_after_go(&mut self, reason: Option<&str>) -> Phase {
         let peer = self.active.as_mut().ok_or("missing serving brain")?;
@@ -630,8 +760,12 @@ impl Participants for Deployment {
                 }
             }
         }
-        peer.request(json!({"op":"resume_native","deploy_id":id,
+        peer.send(json!({"op":"resume_native","deploy_id":id,
             "deployer":self.deployer,"line":line})).await?;
+        self.pending_confirmation = Some(true);
+        let ack = peer.ack().await;
+        self.pending_confirmation = None;
+        ack?;
         Ok(())
     }
     fn confirmation_budgets(&self) -> (Duration, Duration) {
@@ -753,7 +887,10 @@ pub(crate) async fn serve_brain(
         result=&mut http=>{result??;return Err("server exited before admission".into())}
     }
     frame(json!({"ok":true,"phase":"serving"}))?;
-    while let Some(cmd) = commands.recv().await {
+    while let Some(cmd) = tokio::select! {
+        cmd = commands.recv() => cmd,
+        result = &mut http => { result??; return Err("HTTP server exited".into()); }
+    } {
         let id = cmd["deploy_id"].as_u64().ok_or("missing deployment id")?;
         let result = match cmd["op"].as_str() {
             Some("arm") => reply(

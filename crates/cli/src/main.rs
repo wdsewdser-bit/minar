@@ -8,6 +8,7 @@ mod hot_ipc;
 mod hot_managed;
 mod hot_process;
 mod hot_switch;
+mod ops;
 
 use std::{error::Error, future::Future, net::SocketAddr, path::PathBuf, pin::Pin, sync::Arc};
 
@@ -40,6 +41,7 @@ async fn main() -> CliResult {
             }
         }
         Some("build-commit") => build_identity::report(args.next()),
+        Some("ops") => ops::entry(args.collect()),
         Some("keeper") => keeper_entry(args.collect()).await,
         Some("deploy") => {
             let args: Vec<_> = args.collect();

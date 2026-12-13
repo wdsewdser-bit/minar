@@ -7,6 +7,7 @@ param(
     [switch]$DryRun,
     [switch]$StageOnly,
     [switch]$Rollback,
+    [switch]$StagedRollback,
     [switch]$Managed,
     [switch]$Hot,
     [switch]$WebOnly,
@@ -19,7 +20,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [ValidateRange(1,10000)][int]$Keep = 1,
     [ValidateRange(10,3600)][int]$SmokeTimeoutSeconds = 90,
-    [switch]$RequireClaudeReady,
+    [switch]$RequireClaudeReady = $true,
     [string[]]$LanAddress = @()
 )
 Set-StrictMode -Version Latest
@@ -408,7 +409,12 @@ function CheckRollbackTarget($Desc) {
 # until an operator has reconciled any newer writes (docs/deploy-recovery.md).
 function PrepareRecoveryPoint([string]$Snapshot, [int]$Seconds, [bool]$Explicit) {
     $before = Join-Path $Snapshot 'pre-stop/data/database.sqlite'
-    if (!(Test-Path -LiteralPath $before)) { return $Seconds }
+    if (!(Test-Path -LiteralPath $before -PathType Leaf)) {
+        if (Test-Path -LiteralPath (Join-Path $HarnessHome 'data/database.sqlite')) {
+            throw 'Missing pre-migration SQLite snapshot; no process stopped'
+        }
+        return $Seconds
+    }
     $info = & node (Join-Path $Repo 'scripts/deploy-db-check.mjs') $before
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect pre-stop database; no process stopped' }
     $db = $info | ConvertFrom-Json
@@ -438,7 +444,16 @@ function AssertAutoRollbackSchema([string]$Snapshot) {
         $reason = & node (Join-Path $Repo 'scripts/deploy-rollback-schema.mjs') $before $live
         if ($LASTEXITCODE -eq 0) { return }
     } catch { $reason = $_.Exception.Message }
-    throw "Manual recovery required: cannot verify that the prior release can use the current schema ($reason). Current data left intact; do NOT restore the pre-stop snapshot over later writes. See docs/deploy-recovery.md. Use a compatible release, or rehearse recovery in a separate copy. Backup: $Snapshot"
+    # A different ledger is not necessarily incompatible. Only the previous
+    # binary can certify its own schema; never probe by starting a live writer.
+    if ($Previous.PSObject.Properties['exe'] -and (Test-Path -LiteralPath $Previous.exe -PathType Leaf)) {
+        try {
+            Native $Previous.exe @('keeper','preflight',$Previous.release,(Join-Path $HarnessHome 'data'),(Join-Path $HarnessHome 'config.json'))
+            Log 'Previous executable accepted the migrated database in read-only preflight'
+            return
+        } catch { $reason = "$reason; previous preflight: $_" }
+    }
+    throw "Manual recovery required: cannot verify that the prior release can use the current schema ($reason). Current data left intact; do NOT restore the pre-stop snapshot over later writes. Backup: $Snapshot"
 }
 function Read-DeployBusy([int]$TimeoutMs) {
     $program = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -825,7 +840,10 @@ try {
     $Commit = $Hash
     $state = $null
     if (Test-Path -LiteralPath $StatePath) { $state = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json }
-    if ($Rollback -and $DryRun -and (!$state -or !$state.PSObject.Properties['keeper'] -or !$state.keeper)) {
+    if ($StagedRollback -and !$Rollback) { throw '-StagedRollback requires -Rollback' }
+    if ($StagedRollback -and $DryRun) {
+        $Target = ResolveKeeperRelease $Hash (Join-Path $ReleaseRoot $Hash.Substring(0,12)) $null
+    } elseif ($Rollback -and $DryRun -and (!$state -or !$state.PSObject.Properties['keeper'] -or !$state.keeper)) {
         if (!$state -or !$state.previous) { throw "No previous release recorded for $HarnessHome port $Port" }
         # Mandatory commit is a safety guard: rollback must name the expected previous commit.
         if ($state.previous.commit -ne $Hash) { throw "Rollback target mismatch: previous commit is $($state.previous.commit)" }
@@ -848,7 +866,7 @@ try {
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; backup root=$plannedBackupRoot; release root=$ReleaseRoot"
         Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> wait for idle -> online SQLite and file backup -> recheck idle -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
-        Log "Failure after stop: restart the previous executable only if the pre-stop migration ledger still matches (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
+        Log "Failure after stop: restart the previous executable if the migration ledger matches or its read-only preflight accepts the database (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
         if ($Managed -or ($state -and $state.PSObject.Properties['keeper'] -and $state.keeper)) {
             Log 'Managed cold plan: verify current brain and keeper; stop the keeper tree; start managed unless rollback release is cold-only'
         }
@@ -915,7 +933,9 @@ try {
         if (!$managedOwner -and $state -and $state.PSObject.Properties['keeper'] -and $state.keeper) {
             throw 'Managed keeper is unavailable; cannot verify its previous release. Use an explicit cold target.'
         }
-        $rollbackTarget = if ($managedOwner) {$owner.previous} elseif ($state) {$state.previous} else {$null}
+        $rollbackTarget = if ($PSBoundParameters['StagedRollback']) {
+            ResolveKeeperRelease $Hash (Join-Path $ReleaseRoot $Hash.Substring(0,12)) $null
+        } elseif ($managedOwner) {$owner.previous} elseif ($state) {$state.previous} else {$null}
         if (!$rollbackTarget) { throw "No previous release recorded for $HarnessHome port $Port" }
         if ($rollbackTarget.commit -ne $Hash) { throw "Rollback target mismatch: previous commit is $($rollbackTarget.commit)" }
         $Target = $rollbackTarget
@@ -1016,6 +1036,12 @@ try {
             } else { WriteHistory 'no-previous-release' 'First deployment failed; no prior executable to restart' }
         } catch {
             Log "AUTOMATIC ROLLBACK FAILED: $_"
+            if ($Backup -and $Previous) {
+                Log "If the previous release cannot open the migrated DB, restore the database from the pre-deployment backup (docs/deploy-recovery.md):"
+                Log "1. Stop the keeper and every writer. Preserve the complete current $HarnessHome/data including database.sqlite-wal and -shm."
+                Log "2. In a separate copy of the home, restore $Backup/pre-stop/data/database.sqlite to data/database.sqlite without stale WAL/SHM. Verify integrity and reconcile writes since the snapshot."
+                Log "3. After verifying the copy and approving recovery, move the original data aside, install the verified data and restart the previous release $($Previous.release). Do not overwrite later writes."
+            }
             try { WriteHistory 'auto-rollback-failed' "$reason; recovery: $_" } catch { Log "WriteHistory write failed: $_" }
         }
     }

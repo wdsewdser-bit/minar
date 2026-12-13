@@ -48,7 +48,7 @@ export interface McpStateResponse {
 
 export const ANODE_DEFAULT_SERVER: McpServerConfig = {
   enabled: false,
-  command: "D:/Computer Use/Anode/dist/anode.exe",
+  command: "anode.exe",
   args: ["mcp"],
   env: {},
   timeout_secs: 120,

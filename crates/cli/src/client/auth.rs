@@ -42,12 +42,6 @@ pub fn normalize_url(raw: &str) -> Result<String> {
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
-struct Lock(PathBuf);
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
 pub fn transport_url(url: &str) -> String {
     // serve currently binds IPv4 loopback; the IPv6 loopback alias denotes the same local daemon.
     url.replace("[::1]", "127.0.0.1")
@@ -66,16 +60,16 @@ pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<Str
     fs::create_dir_all(parent)?;
     // Serialize first pairing, so concurrent CLI invocations cannot create duplicate devices.
     let lock_path = path.with_extension("pair-lock");
-    let _file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-        .map_err(|_| {
-            Error::client(
-                "Credential is locked by another CLI; if it crashed, remove the .pair-lock file",
-            )
-        })?;
-    let _lock = Lock(lock_path);
+    let _lock = fs::OpenOptions::new()
+        .read(true).write(true).create(true).truncate(false).open(lock_path)?;
+    // A persistent lock file avoids unlink/recreate races. The OS unlocks it on exit.
+    loop {
+        match _lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
     if path.exists() {
         secure_path(&path, false)?;
         match serde_json::from_str::<Credential>(&fs::read_to_string(&path)?) {

@@ -13,7 +13,7 @@ import {
 
 test("anode default config is disabled and matches integration spec", () => {
   assert.equal(ANODE_DEFAULT_SERVER.enabled, false);
-  assert.equal(ANODE_DEFAULT_SERVER.command, "D:/Computer Use/Anode/dist/anode.exe");
+  assert.equal(ANODE_DEFAULT_SERVER.command, "anode.exe");
   assert.deepEqual(ANODE_DEFAULT_SERVER.args, ["mcp"]);
   assert.equal(ANODE_DEFAULT_SERVER.timeout_secs, 120);
   assert.ok(ANODE_DEFAULT_SERVER.allowed_tools.includes("seat_status"));
