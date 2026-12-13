@@ -4338,36 +4338,37 @@ fn bridge_safeguards_error() -> FakeStepScript {
 }
 
 #[tokio::test]
-async fn bridge_safeguards_error_is_retried_then_continues() {
+async fn bridge_safeguards_error_without_window_support_stops_with_reason() {
+    // Vanilla features have no in-turn window switch: retrying in the same native window cannot help, so stop.
     let backend = Arc::new(FakeBackend::default());
-    let tools = Arc::new(FakeToolRunner::new());
-    backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("continued")]);
-    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
-    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
-    assert_eq!(outcome.status, RunStatus::Succeeded);
-    assert!(outcome.assistant_text.contains("continued"));
-    assert_eq!(backend.recorded_requests().len(), 2);
-    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
-}
-
-#[tokio::test]
-async fn bridge_safeguards_error_stops_after_limit_and_on_report_safety_block() {
-    let limit = harness_runtime::MAX_SAFETY_RETRIES as usize;
-    let backend = Arc::new(FakeBackend::default());
-    backend.push_scripts((0..=limit).map(|_| bridge_safeguards_error()).collect::<Vec<_>>());
+    backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("must not run")]);
     let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), Arc::new(FakeToolRunner::new()));
     let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Failed);
-    assert_eq!(backend.recorded_requests().len(), limit + 1);
-    assert_eq!(warning_codes(&outcome.events).last().map(String::as_str), Some("SAFETY_BLOCK_RETRY_EXHAUSTED"));
+    assert_eq!(backend.recorded_requests().len(), 1);
+    assert_eq!(backend.safety_window_arms(), 0);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))));
+}
 
+#[tokio::test]
+async fn api_refusal_retry_drops_the_blocked_step_from_the_next_request() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
-    backend.push_scripts([bridge_safeguards_error(),
-        FakeStepScript::tool_calls(vec![(CallId::new("sb"), "report_safety_block".into(), json!({"reason": "really unsafe"}))])]);
-    tools.push_results([ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", "really unsafe")]);
-    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools);
+    backend.push_scripts([refusal_script("PARTIAL-BLOCKED-TEXT ", "refusal", Some("read")), FakeStepScript::text("continued")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
     let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
-    assert_eq!(outcome.status, RunStatus::Failed);
-    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "safety_block: really unsafe")));
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(!outcome.assistant_text.contains("PARTIAL-BLOCKED-TEXT"), "{}", outcome.assistant_text);
+    assert_eq!(backend.safety_window_arms(), 0, "API channel has no native window to switch");
+    let second = &backend.recorded_requests()[1];
+    let texts: Vec<String> = second.messages.iter().flat_map(|m| m.blocks.iter()).map(|b| format!("{b:?}")).collect();
+    assert!(!texts.iter().any(|t| t.contains("PARTIAL-BLOCKED-TEXT")), "blocked reply leaked into the retry: {texts:?}");
+    assert!(!second.messages.iter().any(|m| m.role == harness_types::Role::Assistant), "blocked step must not be resent");
+    let notes: Vec<String> = second.messages.iter().flat_map(|m| m.blocks.iter()).filter_map(|b| match b {
+        harness_types::Block::HarnessNote { source, text } if source == "safety_block" => Some(text.to_lowercase()), _ => None }).collect();
+    assert_eq!(notes.len(), 1);
+    for word in ["thinking", "reasoning", "思考", "推理", "转写", "会话记录", "transcript"] {
+        assert!(!notes[0].contains(word), "notice must not contain {word}");
+    }
 }

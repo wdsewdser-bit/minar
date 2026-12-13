@@ -93,6 +93,11 @@ impl RuntimeBackend for SessionBackend {
     fn cache_keepalive_invalidate(&self, session: &SessionId) {
         if self.api_child.is_none() { self.registry.invalidate_keeper(session.as_str()); }
     }
+    fn arm_safety_window_switch(&self, session: &SessionId) -> bool {
+        if self.api_child.is_some() { return false; }
+        self.registry.safety_window_switch.lock().expect("safety_window_switch").insert(session.as_str().to_owned());
+        true
+    }
     fn early_stop_enabled(&self) -> bool {
         self.api_child.is_none() && self.registry.decision.config().early_stop
     }
@@ -654,6 +659,7 @@ impl ProviderRegistry {
         let provider = self.provider_registration(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
+        let safety_window_switch = Arc::clone(&self.safety_window_switch);
         let agy_bridge = self.agy_bridge();
         let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
         let gw_sidecar = self.agy_gateway_sidecar.clone();
@@ -1127,7 +1133,11 @@ impl ProviderRegistry {
                 if let Some(window) = &window {
                     let live_native = claude.claude_session_id(&session_id);
                     let native = (!reset && pending_rewind.is_none()).then(|| live_native.as_deref().or(resume_ref.as_deref())).flatten();
-                    opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(window.bridge_options(&mcp_env.endpoint, native).await));
+                    let mut handoff_options = window.bridge_options(&mcp_env.endpoint, native).await;
+                    if safety_window_switch.lock().expect("safety_window_switch").remove(session_id.as_str()) && native.is_some() {
+                        handoff_options["safety_switch"] = serde_json::json!(true);
+                    }
+                    opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(handoff_options));
                 }
                 opts.input_boundary_endpoint = input_boundary_endpoint;
                 opts.team_updates_endpoint = team_updates_endpoint;

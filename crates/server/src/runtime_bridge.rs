@@ -233,6 +233,8 @@ pub struct ProviderRegistry {
     providers: Mutex<BTreeMap<String, RegisteredProvider>>,
     pub(crate) dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
+    /// Sessions whose next Claude bridge request must open a fresh native window first (safety-classifier block).
+    safety_window_switch: Arc<Mutex<std::collections::HashSet<String>>>,
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
     agy_gateway_config: Mutex<harness_providers::GeminiNativeConfig>,
     agy_gateway: Mutex<Option<Arc<harness_providers::GeminiNativeProvider>>>,
