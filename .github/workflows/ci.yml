@@ -63,6 +63,10 @@ jobs:
       # PowerShell fixtures use Windows and temporary homes. No live deploy or cleanup.
       - name: Script fixtures, run-code runner and gateway protocol
         shell: pwsh
+        # The runner's default TEMP is an 8.3 short path (RUNNER~1); tests compare realpaths.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: |
           $tests = (Get-ChildItem scripts/*.test.mjs).FullName
           node --test @tests runners/run-code/test/runner.test.mjs sidecars/agy-gateway/protocol.test.mjs
@@ -72,6 +76,9 @@ jobs:
       # browser/IPC deployment rehearsals and large timing fixtures need dedicated hosts.
       # Do not run sidecars/agy-gateway/smoke.mjs (requires a logged-in local gateway).
       - name: Offline workspace unit and integration tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --locked --workspace -- --test-threads=2
 
   bridge:

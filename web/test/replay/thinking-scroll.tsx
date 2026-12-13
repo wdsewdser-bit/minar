@@ -14,10 +14,11 @@ Object.assign(window, { replayTurnClocks: () => {
     store.dispatch({ type: "event.received", event: { event_id: id, seq: id, gseq: id, stream_id: "clock",
       type, data, at_ms: seq, event_version: 1, run_id: "run-" + turn } });
   };
-  for (let i = 0; i <= 40; i++) {
+  // Stay inside SLOT_INITIAL_TAIL (24) so every turn is rendered; the point is that finished turns run no clock.
+  for (let i = 0; i <= 20; i++) {
     send(i, "input.enqueued", { input_id: "i" + i, message_id: "m" + i, text: "turn " + i });
     send(i, "run.started", { input_ids: ["i" + i] });
-    if (i < 40) send(i, "run.finished", { status: "succeeded" });
+    if (i < 20) send(i, "run.finished", { status: "succeeded" });
   }
   const clocks = new Set<number>();
   const start = window.setInterval, stop = window.clearInterval;
@@ -32,7 +33,7 @@ Object.assign(window, { replayTurnClocks: () => {
     try {
       const turns = document.querySelectorAll(".msg-user").length;
       const running = clocks.size;
-      send(40, "run.finished", { status: "succeeded" });
+      send(20, "run.finished", { status: "succeeded" });
       return { turns, running, idle: clocks.size };
     } finally { dispose(); }
   } finally { window.setInterval = start; window.clearInterval = stop; }
