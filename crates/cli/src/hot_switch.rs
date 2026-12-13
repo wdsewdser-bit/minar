@@ -153,13 +153,20 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
             if let Err(err) = p.reap(Candidate).await {
                 reason.push_str(&format!("; standby cleanup: {err}"));
             }
-            return match until(
-                5,
-                "old release after refusal",
-                p.resume_old_after_refusal(&reason),
-            )
-            .await
-            {
+            // A slow abort is not evidence of failure. Keep draining the
+            // same fence/abort exchange; EOF or explicit refusal still fails.
+            let resumed = {
+                let resume = p.resume_old_after_refusal(&reason);
+                tokio::pin!(resume);
+                match tokio::time::timeout(Duration::from_secs(5), &mut resume).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        eprintln!("Waiting for slow abort on the original writer");
+                        resume.await
+                    }
+                }
+            };
+            return match resumed {
                 Ok(()) => NotSwitched { reason },
                 Err(e) => RecoveryFailed {
                     reason: format!("{reason}; {e}"),

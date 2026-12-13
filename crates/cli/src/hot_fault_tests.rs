@@ -54,6 +54,7 @@ const activeWriter = () => {
       case 'arm': log('arm'); await yes('armed'); break;
       case 'fence':
         log('fence');
+        if (scenario === 'very_late' && !initial) db.exec('BEGIN IMMEDIATE');
         if (scenario === 'fence_timeout') break;
         if (scenario === 'late_fence' || scenario === 'late_fence_error') await new Promise(resolve => setTimeout(resolve, 400));
         if (scenario === 'fence_refused') await send({ok:false,error:'synthetic native turn still generating'});
@@ -78,7 +79,7 @@ const activeWriter = () => {
         db.close(); db = new DatabaseSync(file);
         // Will fail if either the old brain or the replaced candidate still owns SQLite.
         db.exec('BEGIN IMMEDIATE'); log('attached');
-        if (db.prepare('SELECT count(*) AS n FROM proof').get().n !== 0)
+        if (db.prepare('SELECT count(*) AS n FROM proof').get().n !== (scenario === 'very_late' && label === 'old' ? 1 : 0))
           throw Error('fallback attempted after an irreversible GO write');
         if (label === 'new' && scenario === 'pre_go') {
           // Remain alive, holding the writer until the keeper reaps this process.
@@ -89,6 +90,7 @@ const activeWriter = () => {
         db.prepare('INSERT INTO proof(value) VALUES(?)').run(label);
         db.exec('COMMIT'); log('go');
         if (scenario === 'post_go' && label === 'new') process.exit(23);
+        if (scenario === 'very_late' && label === 'new') await new Promise(resolve => setTimeout(resolve, 1700));
         if (scenario === 'late_serving') await new Promise(resolve => setTimeout(resolve, 400));
         await yes('serving'); break;
       case 'resume_native':
@@ -152,6 +154,61 @@ fn fixture_node() -> PathBuf {
         copy
     })
     .clone()
+}
+
+#[tokio::test]
+async fn hot_supervisor_restarts_exited_brain_outside_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = stage(tmp.path(), "old", &"a".repeat(40), &fixture_node());
+    fs::write(tmp.path().join("scenario"), "restart").unwrap();
+    let manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
+        Arc::new(StatusBook::default()), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    let before = manager.status()["brain_pid"].clone();
+    manager.supervise();
+    manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let status = manager.status();
+            if status["brain_pid"].is_u64() && status["brain_pid"] != before {
+                assert_eq!(status["brain_commit"], "a".repeat(40));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_late_confirmation_allows_next_deployment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = stage(tmp.path(), "old", &"a".repeat(40), &fixture_node());
+    let new = stage(tmp.path(), "new", &"b".repeat(40), &fixture_node());
+    fs::write(tmp.path().join("scenario"), "very_late").unwrap();
+    let book = Arc::new(StatusBook::default());
+    let mut manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
+        book.clone(), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    let limits = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
+    limits.confirmation = Duration::from_millis(100);
+    limits.grace = Duration::from_millis(100);
+    manager.supervise();
+    manager.queue(&new, None).await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        let mut late = false;
+        loop {
+            match book.status(1) {
+                Some(DeployStatus::CommittedUnconfirmed { .. }) => late = true,
+                Some(DeployStatus::Switched) => break,
+                _ => (),
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(late);
+        manager.queue(&old, None).await.unwrap();
+        let mut slot = manager.active.lock().await;
+        assert_eq!(book.status(2), Some(DeployStatus::Switched));
+        slot.as_mut().unwrap().reap().await.unwrap();
+    }).await.unwrap();
 }
 
 async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<String>, Vec<String>) {

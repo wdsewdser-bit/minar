@@ -94,7 +94,7 @@ flowchart TB
 以下为 `turn.send` 触发一次完整回合的典型路径（核心实现位于 `crates/server/src/runtime_bridge/turns.rs` 与 `crates/runtime/src/actor.rs`）：
 
 1. **接入与幂等去重**：客户端通过 WebSocket `/rpc` 发送 `turn.send`。`RuntimeService::turn_send` 检查设备权限、会话回退锁（`reject_while_rewinding`）及 `command_dedupe` 幂等表，解析附件（`crates/server/src/attachments.rs`）并校验目标模型是否可用及是否支持视觉输入。
-2. **可选前置预取（`enable_prefetch`）**：若未跳过预取且开关开启，`crates/runtime/src/prefetch.rs` 在严格预算（快速通道 300ms、硬超时 10s，最多 16 个切片）内执行只读源码切片预取（`prefetch_locate.rs` / `prefetch_precise.rs`），生成 `prefetch.completed` 事件，不修改主路由器状态。
+2. **可选前置预取（`enable_prefetch`）**：若未跳过预取且开关开启，`crates/runtime/src/prefetch.rs` 在严格预算（快速通道 300ms，常规总预算 10s；Gemini agent 模式为子代理超时（默认 30s）加 5s 余量，最低 10s，默认共 35s；最多 16 个切片）内执行只读源码切片预取（`prefetch_locate.rs` / `prefetch_precise.rs`），生成 `prefetch.completed` 事件，不修改主路由器状态。
 3. **入队与 Actor 调度**：`input.enqueued` 持久化并广播，输入进入会话级 `SessionActorHandle`（`crates/runtime/src/actor.rs`）。若当前已有回合在运行，支持 `queue` 排队或打断/转向（视后端能力而定）。
 4. **模型路由与上下文拼装**：
    - `TierRouter`（`crates/runtime/src/tier_router.rs`）根据会话基准档位及本次 `tier_override` / `model_override` / `thinking_override` 解析目标模型与思考强度；若启用 `auto_tier`，可参考决策 API（`crates/providers/src/decision.rs`）建议。
@@ -201,7 +201,7 @@ flowchart TB
   - 支持按全局、供应商、精确模型 ID 配置 TTL 与保活间隔（`cache.keepalive.get` / `cache.keepalive.set`），并限制最大空闲保活次数（`max_idle_keepalives`、`subagent_max_idle_keepalives`）与最小前缀 Token 阈值（`min_prefix_tokens`，默认 1024）。
   - 内置保护熔断：连续失败次数超限（`max_consecutive_failures`，默认 3）或账户限流百分比超限（`max_rate_limit_percent`，默认 90%）时自动停止保活。
 - **缓存失效守卫（`crates/runtime/src/cache_guard.rs`）**：
-  - 监测非预期缓存命中率暴跌，若确认某模型通道不支持无损切换（`lossless_thinking_switch`），将能力降级记录持久化并上报告警（`backend.capability_downgraded`）。
+  - 守卫只核验声明支持无损思考切换（`lossless_thinking_switch`）的通道。当前内置后端均未声明该能力（`crates/types/src/backend.rs`），正常运行不会触发这条自动降级和 `backend.capability_downgraded` 告警路径。它与空闲保活是两套机制。
 
 - **Rewind-Squash 离线成本回放**：`cargo test --locked -p harness-runtime --test rewind_tower_contract rewind_squash_cost`。用合成使用量比较同一追加负载下保留热前缀或折叠后的第 1 / 3 / 5 步累计输入成本；读、写、裸输入分开加权。数据缺失时不补零，不把换窗前后不同任务当成同一回放。`context.activated.tokens_freed` 是序列化体积估算，不等于原生实际输入减少，更不是节省金额。
   - 小幅收缩可在短期更贵；大幅收缩即使首步全冷也能摊回。成本估算不替代预检、原生锚点、明确折叠意图或事务封口。原生锚点若早于两份状态不同的摘要，不应只因为任务 ID 相同就删掉旧状态。回放覆盖了写入已落盘时折叠持久化失败、重放与重试仍保留两份摘要的契约；不以成本调整在线折叠策略或默认配置。缓存守卫只在实际折叠成功并替换活跃窗口后清理基线；原生锚点校验失败、持久化失败不会丢弃尚未完成的核验。

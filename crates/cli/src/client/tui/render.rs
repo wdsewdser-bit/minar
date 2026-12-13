@@ -64,14 +64,22 @@ pub fn draw(frame: &mut Frame, state: &State) {
         columns[0],
         &mut selection,
     );
-    let mut lines: Vec<Line> = Vec::new();
+    // Each logical line occupies at least one visual row. Walk backwards only
+    // far enough to fill the viewport plus its scroll offset before wrapping.
+    let budget = columns[1].height.saturating_sub(2) as usize + state.scroll as usize;
+    let mut chunks = Vec::new();
+    let mut count = 0;
     if let Some(session) = state.current() {
-        for row in &session.rows {
+        for row in session.rows.iter().rev() {
+            if count >= budget { break; }
+            let mut lines: Vec<Line> = Vec::new();
             if row.kind == "tool" {
                 lines.push(Line::styled(
                     format!("  [tool] {}", safe(&row.text)),
                     Style::default().fg(Color::Yellow),
                 ));
+                count += 1;
+                chunks.push(lines);
                 continue;
             }
             lines.push(Line::styled(
@@ -108,8 +116,11 @@ pub fn draw(frame: &mut Frame, state: &State) {
                 lines.push(Line::raw(text.to_owned()));
             }
             lines.push(Line::raw(""));
+            count += lines.len();
+            chunks.push(lines);
         }
     }
+    let lines: Vec<Line> = chunks.into_iter().rev().flatten().collect();
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)

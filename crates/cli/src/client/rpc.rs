@@ -22,6 +22,8 @@ use tokio_tungstenite::{
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 pub struct Rpc {
+    url: String,
+    token: String,
     sink: futures_util::stream::SplitSink<Socket, Message>,
     pending: Pending,
     pub events: mpsc::Receiver<Value>,
@@ -35,6 +37,9 @@ impl Drop for Rpc {
     }
 }
 impl Rpc {
+    pub(super) fn endpoint(&self) -> super::RunEndpoint<'_> {
+        super::RunEndpoint { url: &self.url, token: &self.token }
+    }
     pub async fn connect(url: &str, token: &str) -> Result<Self> {
         let ws = format!(
             "{}/rpc",
@@ -108,6 +113,8 @@ impl Rpc {
             reader_pending.lock().unwrap().clear();
         });
         let mut rpc = Self {
+            url: url.to_owned(),
+            token: token.to_owned(),
             sink,
             pending,
             events,

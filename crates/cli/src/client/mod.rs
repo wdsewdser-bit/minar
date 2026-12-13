@@ -72,6 +72,7 @@ impl From<std::io::Error> for Error {
     }
 }
 const USAGE: &str = "Harness CLI
+  harness ops list | clean [--keep N] [--yes] | rollback COMMIT
   harness [tui] [--session ID | --new [--cwd DIR]] [--url URL]
   harness serve [server options]
   harness backup verify --snapshot-db FILE --session-id ID  (offline; no restore)
@@ -577,6 +578,7 @@ struct RunEndpoint<'a> {
 
 async fn retry_transport<T>(mut attempt: impl AsyncFnMut() -> Result<T>) -> Result<T> {
     let mut delay = Duration::from_millis(250);
+    let mut retries = 5;
     loop {
         let result = tokio::select! {
             _ = tokio::signal::ctrl_c() => return Err(Error::interrupted()),
@@ -586,7 +588,8 @@ async fn retry_transport<T>(mut attempt: impl AsyncFnMut() -> Result<T>) -> Resu
             } => result,
         };
         match result {
-            Err(e) if e.kind == ErrorKind::Transport => {
+            Err(e) if e.kind == ErrorKind::Transport && retries > 0 => {
+                retries -= 1;
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
             result => return result,
@@ -602,8 +605,7 @@ impl RunEndpoint<'_> {
         }
         // Use an unsubscribed socket for the reply, so replay traffic cannot
         // fill the notification queue while we are waiting on this command.
-        retry_transport(async || {
-            let mut replacement = Rpc::connect(self.url, self.token).await?;
+        self.reconnect(async |mut replacement| {
             replacement.call(method, params.clone()).await
         }).await
     }
@@ -623,10 +625,16 @@ impl RunEndpoint<'_> {
         }
     }
 
+    async fn reconnect<T>(&self, mut restore: impl AsyncFnMut(Rpc) -> Result<T>) -> Result<T> {
+        retry_transport(async || {
+            let replacement = Rpc::connect(self.url, self.token).await?;
+            restore(replacement).await
+        }).await
+    }
+
     async fn resubscribe(&self, rpc: &mut Rpc, sid: &str, cursor: &mut Cursor) -> Result<()> {
         eprintln!("Run subscription disconnected; reconnecting (Ctrl+C exits while waiting).");
-        *rpc = retry_transport(async || {
-            let mut replacement = Rpc::connect(self.url, self.token).await?;
+        *rpc = self.reconnect(async |mut replacement| {
             match replacement.start_subscription(sid, Some(cursor)).await {
                 Ok(_) => {}
                 Err(e) if matches!(e.kind, ErrorKind::Rpc(-32011 | -32012 | -32013)) => {
