@@ -1182,6 +1182,123 @@ mod tests {
     }
 
     #[harness_fixture_test::test]
+    async fn keeper_run_code_allows_foreground_batch_while_background_is_live() {
+        use crate::agy_mcp::jobs;
+        use harness_process::keeper::*;
+
+        // Only the keeper wire is simulated. Leave the detached batch open after
+        // its first write until the real foreground Node exchange has committed.
+        #[derive(Default)]
+        struct Keeper {
+            written: tokio::sync::Notify,
+            release: AtomicBool,
+        }
+        impl KeeperProcesses for Keeper {
+            fn spawn(&self, _: SpawnProcess) -> std::io::Result<ProcessStatus> { self.status("") }
+            fn status(&self, _: &str) -> std::io::Result<ProcessStatus> {
+                Ok(ProcessStatus { pid: 42, running: true, exit_code: None, timed_out: false, endpoint: None })
+            }
+            fn read(&self, _: &str, _: OutputStream, offset: u64) -> std::io::Result<OutputChunk> {
+                let mut frames = format!("{}\n{}\n", json!({"type":"ready"}), json!({
+                    "type":"rpc_call", "call_id":"keeper-script", "req_id":"1", "tool":"h.write",
+                    "args":{"path":"keeper.txt","content":"background"}
+                }));
+                if self.release.load(Ordering::Acquire) {
+                    frames.push_str(&format!("{}\n", json!({"type":"exec_result","call_id":"keeper-script","ok":true})));
+                }
+                Ok(OutputChunk { start: offset, end: frames.len() as u64, data: frames.as_bytes()[offset as usize..].to_vec(), eof: false })
+            }
+            fn write(&self, _: &str, bytes: &[u8]) -> std::io::Result<()> {
+                let frame: Value = serde_json::from_slice(bytes).unwrap();
+                if frame["type"] == "rpc_result" {
+                    assert_eq!(frame["ok"], true, "{frame}");
+                    self.written.notify_one();
+                }
+                Ok(())
+            }
+            fn stop(&self, id: &str) -> std::io::Result<ProcessStatus> { self.status(id) }
+            fn forget(&self, _: &str) -> std::io::Result<()> { Ok(()) }
+        }
+
+        let f = Fixture::new();
+        let keeper = Arc::new(Keeper::default());
+        f.service.registry.set_keeper_processes(keeper.clone()).unwrap();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        seed_origin(&f, &sid, "keeper-origin");
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        *runner.policy_id.lock().unwrap() = "auto_approve".into();
+        let run = RunId::new("keeper-origin");
+        let receipt = runner.execute_in_turn(&run, CallId::new("keeper-script"), "run_code".into(), json!({
+            "code":"await h.write('keeper.txt', 'background');", "background":true, "timeout_ms":20000,
+            "rationale":"Keep a detached script alive while a foreground batch commits",
+        }), CancellationToken::new()).await;
+        assert!(!receipt.is_error, "{}", receipt.output);
+        let receipt: Value = serde_json::from_str(&receipt.output).unwrap();
+        let id = receipt["job_id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), keeper.written.notified()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(6), runner.execute_in_turn(&run,
+            CallId::new("front-script"), "run_code".into(), json!({
+                "code":"await h.write('front.txt', 'foreground'); return 'done';", "background":false, "timeout_ms":3000,
+                "rationale":"Check that the foreground owns an independent file batch",
+            }), CancellationToken::new())).await.unwrap();
+        assert_eq!(runner.jobs.get(&harness_types::JobId::new(id)).unwrap().state, JobState::Running);
+        keeper.release.store(true, Ordering::Release);
+        assert!(!result.is_error && result.output.contains("done"), "{}", result.output);
+        assert_eq!(result.applied_file_changes, 1);
+        let terminal = jobs::control(Some(&f.service.store), &sid, &runner.jobs,
+            &json!({"job_id":id,"action":"wait","wait_ms":5000}), CancellationToken::new()).await;
+        let terminal: Value = serde_json::from_str(&terminal.output).unwrap();
+        assert_eq!(terminal["job"]["state"], "succeeded", "{terminal}");
+        let attributed: i64 = f.service.store.read_with(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM file_change WHERE json_extract(metadata_json,'$.bridge_job_id')=?1 AND path_key='keeper.txt'",
+            [id], |row| row.get(0))?)).unwrap();
+        assert_eq!(attributed, 1);
+        drop(runner);
+        f.shutdown().await;
+    }
+
+    #[harness_fixture_test::test]
+    async fn run_code_slot_timeout_identifies_holder_and_releases_script_lane() {
+        use crate::agy_mcp::jobs;
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        seed_origin(&f, &sid, "slot-origin");
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        *runner.policy_id.lock().unwrap() = "auto_approve".into();
+        let slot = runner.execution_slot.lock("job_id=slot-holder", None).await;
+        let run = RunId::new("slot-origin");
+        let strict = tokio::time::timeout(Duration::from_secs(2), runner.execute_in_turn(&run,
+            CallId::new("strict-wait"), "run_code".into(), json!({
+                "code":"return 'not executed';", "timeout_ms":50, "background":false,
+                "rationale":"Check that the execution slot wait respects the hard timeout",
+            }), CancellationToken::new())).await.unwrap();
+        assert!(strict.is_error && strict.output.contains("TIMEOUT") && strict.output.contains("slot-holder"), "{}", strict.output);
+        // Promotion needs a persisted origin. If it fails, do not await a
+        // still-queued worker until the (much later) hard execution deadline.
+        let refused = tokio::time::timeout(Duration::from_secs(2), runner.execute_in_turn(&RunId::new("missing-origin"),
+            CallId::new("failed-promotion"), "run_code".into(), json!({
+                "code":"return 'not executed';", "foreground_wait_ms":100, "timeout_ms":10000,
+                "rationale":"Report the slot owner when this turn cannot create a durable job",
+            }), CancellationToken::new())).await.unwrap();
+        assert!(refused.is_error && refused.output.contains("TIMEOUT") && refused.output.contains("slot-holder"), "{}", refused.output);
+        let promoted = runner.execute_in_turn(&run, CallId::new("soft-wait"), "run_code".into(), json!({
+            "code":"return 'released';", "foreground_wait_ms":150, "timeout_ms":5000,
+            "rationale":"Identify the current slot owner in the promotion receipt",
+        }), CancellationToken::new()).await;
+        drop(slot);
+        let receipt: Value = serde_json::from_str(&promoted.output).unwrap();
+        assert_eq!(receipt["blocked_by"], "job_id=slot-holder", "{receipt}");
+        let terminal = jobs::control(Some(&f.service.store), &sid, &runner.jobs,
+            &json!({"job_id":receipt["job_id"],"action":"wait","wait_ms":5000}), CancellationToken::new()).await;
+        let terminal: Value = serde_json::from_str(&terminal.output).unwrap();
+        assert_eq!(terminal["job"]["state"], "succeeded", "{terminal}");
+        drop(runner);
+        f.shutdown().await;
+    }
+
+    #[harness_fixture_test::test]
     async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_wins() {
         use crate::agy_mcp::jobs::{self, TurnJobs};
         let f = Fixture::new();
@@ -1223,6 +1340,12 @@ mod tests {
         let receipt: Value = serde_json::from_str(&receipt.output).unwrap();
         assert_eq!(receipt["detach_reason"], "foreground_timeout");
         let id = receipt["job_id"].as_str().unwrap();
+        let queued = tokio::time::timeout(Duration::from_secs(2), runner.execute_in_turn(&RunId::new("script-origin"),
+            CallId::new("lane-wait"), "run_code".into(), json!({
+                "code":"return 'not executed';", "background":false, "timeout_ms":50,
+                "rationale":"Report the managed script holding the resident Node lane",
+            }), CancellationToken::new())).await.unwrap();
+        assert!(queued.is_error && queued.output.contains("TIMEOUT") && queued.output.contains(id), "{}", queued.output);
         // The write is attributed while the batch is still live, not only after commit.
         let attributed: i64 = f.service.store.read_with(|c| Ok(c.query_row(
             "SELECT COUNT(*) FROM file_change WHERE json_extract(metadata_json,'$.bridge_job_id')=?1 AND json_extract(metadata_json,'$.origin_run_id')='script-origin'",
@@ -1519,7 +1642,7 @@ mod tests {
 
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
-        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), origin: RunId::new("before-B"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let scope = crate::agy_mcp::jobs::RunningJob { queue: Default::default(), id: job.clone(), origin: RunId::new("before-B"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
         let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("late-write"),"run_code".into(),json!({"code":"return await h.write('late.txt', 'before B');","rationale":"Verify restoration of a journalled file written before the checkpoint"}), CancellationToken::new())).await;
 
         assert_eq!(result.applied_file_changes,1,"{}",result.output);
@@ -1582,7 +1705,7 @@ mod tests {
         assert!(jobs.promote(&job).unwrap());
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
-        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), origin: RunId::new("before-wake"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let scope = crate::agy_mcp::jobs::RunningJob { queue: Default::default(), id: job.clone(), origin: RunId::new("before-wake"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
         let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("wake-write"), "run_code".into(),
             json!({"code":"return await h.write('wake.txt', 'keep this');","rationale":"Journal a background write before the wake starts"}), CancellationToken::new())).await;
         assert_eq!(result.applied_file_changes, 1, "{}", result.output);

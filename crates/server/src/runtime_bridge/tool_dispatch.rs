@@ -11,10 +11,37 @@ fn cancelled_queued_tool(dispatcher: &Dispatcher, sid: &str, call: &CallId, name
     ToolExecResult {is_error:true,..ToolExecResult::ok_readonly(output)}
 }
 
-impl SessionToolRunner {
-    async fn acquire_execution_slot(&self, cancel: &CancellationToken) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        tokio::select! { biased; _ = cancel.cancelled() => None, slot = self.execution_slot.clone().lock_owned() => Some(slot) }
+#[derive(Clone, Default)]
+pub(super) struct ToolLane {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    owner: crate::agy_mcp::jobs::LaneOwner,
+}
+
+impl ToolLane {
+    pub(super) async fn lock(&self, owner: &str, queue: Option<&crate::agy_mcp::jobs::QueueWait>) -> tokio::sync::OwnedMutexGuard<()> {
+        let guard = match self.gate.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(queue) = queue {
+                    *queue.waiting_on.lock().unwrap() = Some(self.owner.clone());
+                }
+                let guard = self.gate.clone().lock_owned().await;
+                if let Some(queue) = queue {
+                    *queue.waiting_on.lock().unwrap() = None;
+                }
+                guard
+            }
+        };
+        *self.owner.lock().unwrap() = owner.to_owned();
+        guard
     }
+}
+
+fn lane_owner(job: Option<&crate::agy_mcp::jobs::RunningJob>, call: &CallId) -> String {
+    job.map_or_else(|| format!("call_id={call}"), |job| format!("job_id={}", job.id))
+}
+
+impl SessionToolRunner {
 
     pub fn new(
         session_id: String,
@@ -38,9 +65,9 @@ impl SessionToolRunner {
             permissions,
             browser: gateway.browser(),
             jobs: gateway.jobs().clone(),
-            execution_slot: Arc::new(tokio::sync::Mutex::new(())),
+            execution_slot: Default::default(),
             background_shell: Arc::new(tokio::sync::Mutex::new(())),
-            script_lane: Arc::new(tokio::sync::Mutex::new(())),
+            script_lane: Default::default(),
             keeper_run_code: Default::default(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
@@ -784,14 +811,6 @@ impl SessionToolRunner {
                 } else {
                     None
                 };
-                // One Node exchange/batch per gateway. Queue for it before taking the write slot.
-                let _script = tokio::select! { biased;
-                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
-                    guard = self_subagent.script_lane.clone().lock_owned() => guard,
-                };
-                let mut slot = self_subagent.acquire_execution_slot(&cancel).await;
-                if slot.is_none() { return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name); }
-                let _foreground = running_job.as_ref().map(|job| job.execution.hold_slot(slot.take().unwrap()));
                 let readonly_tool_access = self_subagent.readonly_tool_access;
                 let squash_transaction = readonly_tool_access.is_none()
                     && input["squash_transaction"].as_bool().unwrap_or(false);
@@ -806,6 +825,34 @@ impl SessionToolRunner {
                         ).await;
                     }
                 }
+                // Only the resident Node runner shares the session's active batch.
+                // Both waits consume one budget; never take the write slot first.
+                let owner = lane_owner(running_job.as_ref(), &call_id);
+                let queue = running_job.as_ref().map(|job| job.queue.clone()).unwrap_or_default();
+                let budget = timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis)
+                    .unwrap_or_else(|| RunCodeConfig::default().default_timeout);
+                let acquire = async {
+                    let script = self_subagent.script_lane.lock(&owner, Some(&queue)).await;
+                    let slot = self_subagent.execution_slot.lock(&owner, Some(&queue)).await;
+                    (script, slot)
+                };
+                let guards = tokio::select! { biased;
+                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    guards = tokio::time::timeout(budget, acquire) => guards.ok(),
+                    _ = queue.promotion_failed.cancelled() => None,
+                };
+                let Some((_script, slot)) = guards else {
+                    let blocker = queue.blocker().unwrap_or_else(|| "unknown owner".to_owned());
+                    let output = format!("TIMEOUT: run_code waiting for script lane or execution slot; blocked by {blocker}");
+                    if let Some(job) = &running_job {
+                        *job.exec_status.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None));
+                    }
+                    append_observed_event(&dispatcher, &tool_event_session, "tool.state", None,
+                        json!({"call_id":call_id,"name":name,"state":"failed","error":output}), None, auth::now_ms());
+                    return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(output) };
+                };
+                let mut slot = Some(slot);
+                let _foreground = running_job.as_ref().map(|job| job.execution.hold_slot(slot.take().unwrap()));
                 let tool_cancel = match &running_job {
                     Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None).with_job_execution(job.execution.clone()),
                     None => CancelToken::new(),
@@ -1232,10 +1279,11 @@ impl SessionToolRunner {
                 })
             } else { None };
             let mut slot = if detached { None } else if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
-                let Some(slot) = self_subagent.acquire_execution_slot(&cancel).await else {
-                    return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name);
-                };
-                Some(slot)
+                let owner = lane_owner(running_job.as_ref(), &call_id);
+                tokio::select! { biased;
+                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    slot = self_subagent.execution_slot.lock(&owner, None) => Some(slot),
+                }
             } else { None };
             let _foreground = running_job.as_ref().and_then(|job| slot.take().map(|s| job.execution.hold_slot(s)));
             if cancel.is_cancelled() { tool_cancel.cancel(); }

@@ -14,8 +14,25 @@ const MAX_JOB_WAIT_MS: u64 = 600_000;
 const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
+// The slot can change hands while a call is queued. Read its current owner
+// at timeout, not a snapshot taken when joining the queue.
+pub(crate) type LaneOwner = Arc<Mutex<String>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct QueueWait {
+    pub(crate) waiting_on: Arc<Mutex<Option<LaneOwner>>>,
+    pub(crate) promotion_failed: CancellationToken,
+}
+
+impl QueueWait {
+    pub(crate) fn blocker(&self) -> Option<String> {
+        self.waiting_on.lock().unwrap().as_ref().map(|owner| owner.lock().unwrap().clone())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RunningJob {
+    pub(crate) queue: QueueWait,
     pub(crate) id: JobId,
     pub(crate) origin: RunId,
     pub(crate) execution: harness_tools::jobs::JobExecution,
@@ -301,7 +318,8 @@ pub(crate) async fn dispatch(
     let progress = harness_tools::jobs::JobOutputTail::default();
     let full_output = Arc::new(Mutex::new(None));
     let exec_status = Arc::new(Mutex::new(None));
-    let context = RunningJob { id: id.clone(), origin: turn.run_id(), execution, progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
+    let queue = QueueWait::default();
+    let context = RunningJob { queue: queue.clone(), id: id.clone(), origin: turn.run_id(), execution, progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
     let call_id = call_id.clone();
     let name = name.to_owned();
     let mut args = args.clone();
@@ -381,18 +399,28 @@ pub(crate) async fn dispatch(
             match promotion {
                 Ok(true) => break,
                 Ok(false) if reason == "user_steer" => refused += 1,
-                Ok(false) => return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false)),
+                Ok(false) => {
+                    queue.promotion_failed.cancel();
+                    return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false));
+                }
                 Err(error) => {
                     eprintln!("could not promote bridge job {id}: {error}");
+                    queue.promotion_failed.cancel();
                     return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false));
                 }
             }
         }
     }
-    Some((ToolExecResult::ok_readonly(json!({"job_id":id,"status":if explicit_bg { "queued" } else { "running" }, "background":true,
+    let mut receipt = json!({"job_id":id,"status":if explicit_bg { "queued" } else { "running" }, "background":true,
         "promoted":!explicit_bg, "timed_out":reason == "foreground_timeout", "foreground_timed_out":reason == "foreground_timeout",
         "detach_reason":reason,
         "origin_run_id":turn.run_id(), "elapsed_ms":started.elapsed().as_millis(),
         "output_summary":progress.summary(),
-        "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."}).to_string()), true))
+        "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."});
+    if reason == "foreground_timeout" {
+        if let Some(blocker) = queue.blocker() {
+            receipt["blocked_by"] = json!(blocker);
+        }
+    }
+    Some((ToolExecResult::ok_readonly(receipt.to_string()), true))
 }
