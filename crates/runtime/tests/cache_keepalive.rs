@@ -253,6 +253,9 @@ async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
     clock.advance_ms(245_000);
     b.started.notified().await;
     actor.snapshot().await.unwrap();
+    // A confirmed 429 starts backoff without spending an idle keepalive slot.
+    assert_eq!(b.status.lock().unwrap()["count"], 0);
+    assert_eq!(b.status.lock().unwrap()["failures"], 1);
     assert_eq!(b.status.lock().unwrap()["next_at_ms"], 375_000);
     assert_eq!(b.status.lock().unwrap()["expires_at_ms"], 400_000);
 
@@ -266,7 +269,9 @@ async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
     b.started.notified().await;
     actor.snapshot().await.unwrap();
     assert_eq!(b.probes.load(Ordering::SeqCst), 2);
-    // A subsequent real transport error retains the former 5-second behavior.
+    // An ambiguous transport error consumes a slot and retains the 5-second retry floor.
+    assert_eq!(b.status.lock().unwrap()["count"], 1);
+    assert_eq!(b.status.lock().unwrap()["failures"], 2);
     clock.advance_ms(4_000);
     tokio::task::yield_now().await;
     actor.snapshot().await.unwrap();
@@ -275,8 +280,9 @@ async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
     b.started.notified().await;
     actor.snapshot().await.unwrap();
     assert_eq!(b.probes.load(Ordering::SeqCst), 3);
-    assert_eq!(b.status.lock().unwrap()["count"], 3);
+    assert_eq!(b.status.lock().unwrap()["count"], 2);
     assert_eq!(b.status.lock().unwrap()["failures"], 0);
+    assert_eq!(b.status.lock().unwrap()["expires_at_ms"], 680_000);
     actor.shutdown().await.unwrap();
 }
 
