@@ -308,14 +308,33 @@ pub(crate) async fn dispatch(
     args["timeout_ms"] = json!(timeout.unwrap_or(BACKGROUND_DEFAULT_MS));
     let native_cancel = cancel.clone();
     let origin_cancel = turn.parent.clone();
+    // Total-lifetime watchdog for a detached run_code: its own timeout plus twice the runner's
+    // outer grace. It covers time spent queued or stuck where the runner's deadline never starts.
+    let watchdog = (name == "run_code").then(|| Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(BACKGROUND_DEFAULT_MS))
+        + 2 * harness_tools::run_code::RunCodeConfig::default().extra_grace_timeout);
     let worker_id = id.clone();
     let worker_jobs = jobs.clone();
     let mut worker = tokio::spawn(async move {
         let worker_token = token.clone();
         let mut execution = tokio::spawn(RUNNING_JOB.scope(context, async move { runner.execute(call_id, name, args, worker_token).await }));
+        let wall_clock = Instant::now().into_std();
+        let expired = async {
+            let Some(limit) = watchdog else { return std::future::pending::<()>().await };
+            // Wall-clock based so a paused or advanced tokio clock cannot fire it early.
+            while wall_clock.elapsed() < limit { tokio::time::sleep(Duration::from_millis(250)).await; }
+        };
         let joined = tokio::select! {
             biased;
             result = &mut execution => result,
+            _ = expired => {
+                let message = format!("TIMEOUT: background {} exceeded its {}ms lifetime limit and was terminated",
+                    "run_code", watchdog.map_or(0, |limit| limit.as_millis()));
+                token.cancel();
+                if tokio::time::timeout(Duration::from_secs(5), &mut execution).await.is_err() { execution.abort(); }
+                worker_jobs.finish_job_with_result(&worker_id, JobState::TimedOut, None, Vec::new(),
+                    Some(json!({"reason": message})), Some(message.clone()), 0);
+                return failure(&message);
+            }
             _ = native_cancel.cancelled() => { worker_jobs.cancel_if_foreground(&worker_id); execution.await },
             _ = origin_cancel.cancelled() => { worker_jobs.cancel_if_foreground(&worker_id); execution.await },
         };

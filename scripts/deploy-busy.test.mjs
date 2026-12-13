@@ -33,7 +33,9 @@ function counts(home) {
   const p = runProbe(home);
   assert.ifError(p.error);
   assert.equal(p.status, 0, p.stderr);
-  return JSON.parse(p.stdout);
+  const { blockers, ...rest } = JSON.parse(p.stdout);
+  assert.ok(Array.isArray(blockers));
+  return rest;
 }
 
 test('probe counts active parent/child runs and running jobs from the live WAL', t => {
@@ -171,4 +173,18 @@ test('PowerShell reads the real probe with a spaced home path and rejects an unr
     try { Read-DeployBusy 3000; throw 'Expected probe refusal' }
     catch { if ($_.Exception.Message -notlike '*deployment postponed*') { throw } }
   `);
+});
+
+test('probe names the sessions and jobs that block, at most five', t => {
+  const { home, db } = fixture(t);
+  db.exec(`DROP TABLE job; CREATE TABLE job(id TEXT, session_id TEXT, kind TEXT, state TEXT);`);
+  for (let i = 0; i < 7; i++) db.prepare("INSERT INTO job VALUES (?, 'parent', 'run_code', 'running')").run('job' + i);
+  db.exec("INSERT INTO job VALUES ('done','parent','exec','succeeded')");
+  const p = runProbe(home);
+  assert.equal(p.status, 0, p.stderr);
+  const out = JSON.parse(p.stdout);
+  assert.equal(out.background_jobs, 7);
+  assert.deepEqual(out.blockers.map(b => b.job_id), ['job0', 'job1', 'job2', 'job3', 'job4']);
+  assert.deepEqual(out.blockers[0], { session_id: 'parent', job_id: 'job0', kind: 'run_code' });
+  assert.match(deploy, /blocking jobs: /);
 });

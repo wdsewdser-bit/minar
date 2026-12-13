@@ -533,6 +533,12 @@ function Wait-DeployIdle($Owner, [int]$Seconds) {
         if ($counts.parent_runs -eq 0 -and $counts.child_runs -eq 0 -and
             $counts.background_jobs -eq 0 -and $counts.pending_inputs -eq 0) { return }
         $reason = "parent runs=$($counts.parent_runs), child runs=$($counts.child_runs), background jobs=$($counts.background_jobs), accepted inputs=$($counts.pending_inputs)"
+        $blockers = if ($counts.PSObject.Properties['blockers']) { $counts.blockers } else { @() }
+        $named = @($blockers | Where-Object { $_ } | ForEach-Object { "session_id=$($_.session_id) job_id=$($_.job_id) kind=$($_.kind)" })
+        if ($named.Count -gt 0) {
+            $more = if ($counts.background_jobs -gt $named.Count) { "; +$($counts.background_jobs - $named.Count) more" } else { '' }
+            $reason += "; blocking jobs: $($named -join '; ')$more"
+        }
         $remaining = $budget - $clock.ElapsedMilliseconds
         if ($remaining -le 0) { throw "Active work ($reason); deployment postponed" }
         Log "Waiting for idle ($reason)"

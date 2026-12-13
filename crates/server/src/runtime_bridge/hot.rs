@@ -171,49 +171,62 @@ impl RuntimeService {
         actors
     }
     // A real browser process / running daemon cannot settle just because its owner is idle.
-    fn persistent_hot_blocker(&self) -> Option<&'static str> {
-        for (_, _, runner) in self.hot_sessions() {
+    fn persistent_hot_blocker(&self) -> Option<String> {
+        for (sid, _, runner) in self.hot_sessions() {
             if runner.browser.local_process_active() {
-                return Some("brain owns a running browser");
+                return Some(format!("brain owns a running browser: session_id={sid}"));
             }
             if runner.gateway.try_lock().is_ok_and(|g| {
                 !g.daemons().keeper_owned() && g.daemon_list()
                     .iter()
                     .any(|d| matches!(d.state, harness_types::events::DaemonState::Running))
             }) {
-                return Some("brain owns a running daemon");
+                return Some(format!("brain owns a running daemon: session_id={sid}"));
             }
         }
         None
     }
-    pub(super) async fn transient_hot_blocker(&self, live: &[(String, String)]) -> Hot<Option<&'static str>> {
+    pub(super) async fn transient_hot_blocker(&self, live: &[(String, String)]) -> Hot<Option<String>> {
         if self.hot_user_epilogue_unsettled(live) {
-            return Ok(Some("user turn finalization still settling"));
+            return Ok(Some("user turn finalization still settling".to_owned()));
         }
         // A private actor and its owning dispatch supervisor must BOTH exist. In particular
         // an AGY child, a preparatory step or an idle lead finalizing member results stays
         // a blocker even if some other Claude session is already parked.
         let children = self.registry.hot_child_actors();
-        if self.registry.subagent_runs.lock().unwrap().keys().any(|sid| {
-            !children.iter().any(|(child, _, _)| child == sid)
-                || !live.iter().any(|(active, _)| active == sid)
-        }) {
-            return Ok(Some("subagent job has not settled"));
+        let mut unsettled: Vec<String> = self.registry.subagent_runs.lock().unwrap().keys()
+            .filter(|sid| {
+                !children.iter().any(|(child, _, _)| child == *sid)
+                    || !live.iter().any(|(active, _)| active == *sid)
+            })
+            .map(|sid| format!("session_id={sid} kind=subagent"))
+            .collect();
+        if !unsettled.is_empty() {
+            unsettled.sort();
+            return Ok(Some(format!("subagent job has not settled: {}", blocker_detail(&unsettled))));
         }
         if !self.registry.prefetch_controls.lock().unwrap().is_empty() {
-            return Ok(Some("prefetch has not settled"));
+            return Ok(Some("prefetch has not settled".to_owned()));
         }
-        for (sid, actor, runner) in self.hot_sessions() {
-            if runner.jobs.has_hot_job_blocker_except(runner.keeper_run_code_at_bash().as_ref())
-                || runner.gateway.try_lock().is_err()
-            {
-                return Ok(Some("brain-owned job has not settled"));
+        let sessions = self.hot_sessions();
+        let mut owned = Vec::new();
+        for (sid, _, runner) in &sessions {
+            for (job, kind) in runner.jobs.hot_job_blockers_except(runner.keeper_run_code_at_bash().as_ref()) {
+                owned.push(format!("session_id={sid} job_id={job} kind={}", kind.as_str()));
             }
+            if runner.gateway.try_lock().is_err() {
+                owned.push(format!("session_id={sid} gateway busy"));
+            }
+        }
+        if !owned.is_empty() {
+            return Ok(Some(format!("brain-owned job has not settled: {}", blocker_detail(&owned))));
+        }
+        for (sid, actor, _) in sessions {
             let snapshot = actor.snapshot().await.map_err(serr)?;
             if snapshot.state != harness_runtime::actor::SessionActorState::Idle
                 && !live.iter().any(|(s, _)| s == &sid)
             {
-                return Ok(Some("non-switchable turn is running"));
+                return Ok(Some("non-switchable turn is running".to_owned()));
             }
         }
         // Includes accepted inputs still preparing and completed turns still finalizing.
@@ -233,7 +246,7 @@ impl RuntimeService {
             .any(|(s, count)| *count != 1 + expected.get(s).copied().unwrap_or(0)
                 || !live.iter().any(|(sid, _)| sid == s))
         {
-            return Ok(Some("accepted input or finalization still in progress"));
+            return Ok(Some("accepted input or finalization still in progress".to_owned()));
         }
         Ok(None)
     }
@@ -248,7 +261,7 @@ impl RuntimeService {
             self.hot_drain.store(true, Ordering::Release);
         }
         let native = self.hot_native_armed(id).await?;
-        let mut last_blocker = "work is still running";
+        let mut last_blocker = "work is still running".to_owned();
         let pre = async {
             self.registry.cache_keepalive.hot_probes.close().await;
             loop {
@@ -785,5 +798,24 @@ impl RuntimeService {
             PreparedSupervisor::Child(child) => self.hot_finish_child(child, pending, reply),
         }
         Ok(())
+    }
+}
+
+/// At most five entries, then a count of the rest, so a deploy reason stays one readable line.
+fn blocker_detail(items: &[String]) -> String {
+    let mut text = items.iter().take(5).cloned().collect::<Vec<_>>().join("; ");
+    if items.len() > 5 { text.push_str(&format!("; (+{} more)", items.len() - 5)); }
+    text
+}
+
+#[cfg(test)]
+mod blocker_detail_tests {
+    use super::blocker_detail;
+    #[test]
+    fn lists_at_most_five_blockers_and_counts_the_rest() {
+        let items: Vec<String> = (0..7).map(|i| format!("session_id=s{i} job_id=j{i} kind=run_code")).collect();
+        let text = blocker_detail(&items);
+        assert!(text.contains("job_id=j4") && !text.contains("job_id=j5") && text.ends_with("(+2 more)"), "{text}");
+        assert_eq!(blocker_detail(&items[..1]), "session_id=s0 job_id=j0 kind=run_code");
     }
 }

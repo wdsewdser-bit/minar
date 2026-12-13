@@ -124,7 +124,12 @@ impl JobRegistry {
     }
 
     pub fn has_hot_job_blocker_except(&self, handoff: Option<&JobId>) -> bool {
-        self.jobs.lock().unwrap().values().any(|e| {
+        !self.hot_job_blockers_except(handoff).is_empty()
+    }
+
+    /// Jobs that block a hot handoff, as (job id, kind). Single source for the bool gate above.
+    pub fn hot_job_blockers_except(&self, handoff: Option<&JobId>) -> Vec<(JobId, JobKind)> {
+        let mut out: Vec<_> = self.jobs.lock().unwrap().values().filter(|e| {
             if handoff == Some(&e.record.job_id) {
                 return false;
             }
@@ -134,7 +139,9 @@ impl JobRegistry {
                 Some(slot) => !e.settled && !(e.background && slot.lock().unwrap().active()),
                 None => !e.record.state.is_terminal(),
             }
-        })
+        }).map(|e| (e.record.job_id.clone(), e.record.kind)).collect();
+        out.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        out
     }
 
     pub fn pause_keeper_bash(&self) -> Vec<KeeperBashHandoff> {

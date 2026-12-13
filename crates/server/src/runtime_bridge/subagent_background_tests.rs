@@ -404,8 +404,9 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             let live = bridge.hot_active_turns();
             assert!(live.iter().any(|(s, _)| s == &child));
             wait_for(|| (!f.service.hot_user_epilogue_unsettled(&live)).then_some(())).await;
-            assert_eq!(f.service.transient_hot_blocker(&live).await.unwrap(),
-                Some("subagent job has not settled"));
+            let blocker = f.service.transient_hot_blocker(&live).await.unwrap().unwrap();
+            assert!(blocker.starts_with("subagent job has not settled: ")
+                && blocker.contains(&format!("session_id={child}")) && blocker.contains("kind=subagent"), "{blocker}");
             std::fs::write(f._dir.path().join("allow-meter-final"), b"").unwrap();
             wait_for(|| (!f.events(&sid, "subagent.completed").is_empty()).then_some(())).await;
             assert_eq!(ledger(), [(child.clone(),"succeeded".into(),"reported".into(),Some(30),Some(13),false)]);
