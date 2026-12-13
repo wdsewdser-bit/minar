@@ -161,7 +161,7 @@ mod rotation {
         *s.persistent_policy.lock().unwrap() = Some((account_key, Policy { budget_seconds:86_400, refresh_seconds:Some(43_200) }));
         assert_eq!(s.thinking_capabilities()[MODEL]["native_persistent"], true);
         let first = p.prepare(request.clone()).unwrap();
-        assert_eq!(first.payload["reasoning"], json!({"effort":"disabled","context":"all_turns"}));
+        assert_eq!(first.payload["reasoning"], json!({"effort":"disabled","context":"all_turns","summary":"auto"}));
         request.step_id = "two".into();
         let followup = p.prepare(request.clone()).unwrap();
         assert_eq!(first.payload["input"][0], followup.payload["input"][0]);
