@@ -1814,6 +1814,15 @@ fn execute_store_revert_inner(
 
     let context_changed = do_context && latest_ctx.window_messages.iter().map(|m|&m.id).collect::<Vec<_>>()
         != base_active_messages.iter().map(|m|&m.id).collect::<Vec<_>>();
+    // The reconstructed window omits turns that never sealed a checkpoint (failed runs) and
+    // everything before a window change, yet those messages are still visible on the timeline.
+    // A context revert must be able to retire them (is_squashed) even if the window is unchanged.
+    let timeline_changed = do_context && !context_changed && store.read_with(|c| Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message WHERE session_id=?1 AND finalized_seq>?2
+           AND is_squashed=0 AND role IN ('user','assistant'))",
+        (req.session_id.as_str(), resolved.through_seq as i64), |r| r.get::<_, bool>(0),
+    )?))?;
+    let context_changed = context_changed || timeline_changed;
     let files_changed = prepared_files.as_ref().is_some_and(|(prepared,conflicts)|!prepared.is_empty()||!conflicts.is_empty());
     if !context_changed && !files_changed {
         return Err(RuntimeError::InvalidArgument("NOTHING_TO_REVERT: 没有可回退的内容".into()));
