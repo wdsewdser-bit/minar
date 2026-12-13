@@ -235,7 +235,7 @@ async fn rewind_squash_summarizes_ultra_member_writes_without_restoring_them() {
 async fn send_failing(f:&Fixture,sid:&str,id:&str) {
  let count=f.events(sid,"run.finished").len();
  f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:format!("partial {id}")}]);
- *f.model.failure_after_script.lock().unwrap()=Some(ProviderError::Transport{message:"API Error: safeguards flagged this message".into(),retryable:false});
+ *f.model.failure_after_script.lock().unwrap()=Some(ProviderError::Transport{message:"connection reset by peer".into(),retryable:false});
  f.service.turn_send(&f.admin,command(id,json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":id}]}))).await.unwrap();
  tokio::time::timeout(Duration::from_secs(5),async {while f.events(sid,"run.finished").len()==count {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
 }
