@@ -1278,6 +1278,38 @@ mod tests {
     }
 
     #[harness_fixture_test::test]
+    async fn user_stop_cancels_background_run_code_started_by_that_run() {
+        use crate::agy_mcp::jobs::{self, TurnJobs};
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        seed_origin(&f, &sid, "stop-origin");
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        *runner.policy_id.lock().unwrap() = "auto_approve".into();
+        let parent = CancellationToken::new();
+        let turn = TurnJobs::new("stop-origin".into(), &parent);
+        let (cmd, shell) = if cfg!(windows) { ("Start-Sleep -Seconds 60", "power_shell") } else { ("sleep 60", "sh") };
+        let mut args = json!({
+            "code":format!("return await h.bash({}, {{shell: {}, timeout_ms:60000}});", json!(cmd), json!(shell)),
+            "rationale":"Verify a user stop ends detached scripts", "background":true, "timeout_ms":60000,
+        });
+        let (receipt, detached) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new("stop-script"), "run_code", &mut args,
+            CancellationToken::new(), Duration::from_secs(300)).await.unwrap();
+        assert!(detached && !receipt.is_error, "{}", receipt.output);
+        let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
+        assert_eq!(runner.jobs.get(&harness_types::JobId::new(&id)).unwrap().state, JobState::Running);
+        f.service.turn_interrupt(&f.admin, crate::runtime_bridge::w11_review_tests::command("stop-bg",
+            json!({"session_id":sid,"run_id":"stop-origin"}))).await.unwrap();
+        let query = json!({"job_id":id,"action":"wait"});
+        let result = tokio::time::timeout(Duration::from_secs(15), jobs::control(Some(&f.service.store), &sid,
+            &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let result: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(result["job"]["state"], "cancelled", "{result}");
+        drop(runner);
+        f.shutdown().await;
+    }
+
+    #[harness_fixture_test::test]
     async fn bridge_recovery_reconciles_notification_and_terminal_event_failpoints() {
         let f = Fixture::new();
         let sid = f.create();

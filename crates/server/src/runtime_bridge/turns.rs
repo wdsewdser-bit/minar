@@ -1303,6 +1303,13 @@ impl RuntimeService {
             .await?
         };
         let cancelled = signalled_early || actor_cancelled || provider_signalled;
+        // A user stop also ends the bridge background jobs started by that run, even when the run
+        // itself already finished. Bounded so a stuck job cannot hold the stop acknowledgement.
+        {
+            let origins = std::collections::HashSet::from([run_id.clone()]);
+            let mcp = self.registry.agy_mcp();
+            let _ = tokio::time::timeout(Duration::from_secs(10), mcp.cancel_background(&session_id, Some(&origins))).await;
+        }
         if cancelled {
             if !actor_cancelled && !signalled_early {
                 let store = self.store.clone();
