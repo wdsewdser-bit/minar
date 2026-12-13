@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createInitialState,
-  directorySessionIds,
+
   partitionSessions,
   reduceState,
   sortSessions,
@@ -223,16 +223,7 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
   assert.equal(state.sessions["s2"], undefined);
   assert.equal(state.activeSessionId, "s1");
 
-  // directorySessionIds ignores sessions that were deleted in the same timeline batch.
-  const listed = directorySessionIds(
-    [
-      makeEvt(1, "global", "session.listed", 100, { session_id: "s-del" }),
-      makeEvt(2, "global", "session.deleted", 200, { session_id: "s-del" }),
-      makeEvt(3, "global", "session.listed", 300, { session_id: "s-live" }),
-    ],
-    () => false,
-  );
-  assert.deepEqual(listed, ["s-live"]);
+
   assert.match(explainError("SESSION_BUSY"), /先停止/);
   assert.match(explainError("turn.send: SESSION_ARCHIVED"), /取消归档/);
 });

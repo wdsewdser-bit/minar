@@ -9,7 +9,13 @@ import { applyChildMessageContent } from "../src/subagentCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import "../src/styles.css";
 
-const probe = { dirty: false, saves: [] as number[], release: undefined as (() => void) | undefined,
+const decision = {
+  api_key_env: "", prefetch_backend: "gemini", prefetch_mode: "local", prefetch_subagent_timeout_ms: 1000,
+  prefetch_locate: "local", prefetch_threshold: 1, relevance_threshold: 1, max_files: 1, timeout_ms: 1000,
+  configured: false, reason: null,
+} as const;
+const runtime = { catalog_fingerprint: "mock", tools: [], servers: [] };
+const probe = { modelWrites: [] as unknown[], rotationWrites: [] as unknown[], pairRequests: 0, mcpWrites: 0, keyAttempts: 0, dirty: false, saves: [] as number[], release: undefined as (() => void) | undefined,
   tierWrites: [] as Record<string, unknown>[], keep: [] as number[], quota: [] as number[], reads: 0, reasoning: 0, retries: 0 };
 Object.assign(window, { probe });
 const [mode, setMode] = createSignal("settings");
@@ -30,8 +36,24 @@ render(() => <>
         <fieldset class="auth-controls" data-region="settings">
           <Settings section={section()} onSection={setSection} workspaceId={workspaceId()} providers={[{ provider_id: "mock", kind: "chat_completions", base_url: "http://localhost", api_key_env: "MOCK", models: ["mock-model"], available: true, reason: "", checked_at_ms: null, models_source: "config", key_set: true }]} tiers={[]} availableModels={[]}
             features={normalizeFeatures({})} activePreset={null} unsupportedMethods={{}}
-            onRecheck={async () => {}} onSaveProvider={async () => ""} onSaveTier={async (scope, binding, id) => { probe.tierWrites.push(buildTierSetParams(scope, binding, id)); }} onSaveFeatures={async () => {}}
-            devices={{ connected: true, canManage: false, scopes: [], createPair: async () => { throw new Error("unexpected"); }, listDevices: async () => [], revokeDevice: async () => {}, onNotice: () => {} }}
+            onRecheck={async () => {}} onSaveProvider={async () => ""} loadProjectTiers={async () => []} onSaveTier={async (scope, binding, id) => { probe.tierWrites.push(buildTierSetParams(scope, binding, id)); }} onSaveFeatures={async () => {}}
+            listModels={async () => [{ provider_id: "mock", model_id: "mock-model", alias: "mock", enabled: true,
+              default_thinking: "low", context_window: 256000, max_output_tokens: 4096, supports_vision: false }]}
+            setModelEnabled={async (...args) => { probe.modelWrites.push(args); }}
+            setModelContextWindow={async (...args) => { probe.modelWrites.push(args); }}
+            chatgptAction={async (method, params) => {
+              if (method === "chatgpt.set_auto_rotate") probe.rotationWrites.push(params);
+              return { auto_rotate: true };
+            }}
+            loadDecision={async () => decision}
+            saveDecision={async (_, key) => {
+              if (key !== "mock-key") throw new Error("missing key");
+              if (++probe.keyAttempts === 1) throw new Error("offline");
+              return decision;
+            }}
+            loadMcp={async () => ({ config: { servers: {} }, runtime })}
+            saveMcp={async config => { probe.mcpWrites++; return { config, runtime }; }}
+            devices={{ connected: true, canManage: true, scopes: [], createPair: async () => { probe.pairRequests++; throw new Error("mock pairing"); }, listDevices: async () => [], revokeDevice: async () => {}, onNotice: () => {} }}
             globalContextWindow={windowSize()} onDirtyChange={dirty => { probe.dirty = dirty; }}
             onSaveGlobalContextWindow={async n => { probe.saves.push(n!); await new Promise<void>(done => { probe.release = done; }); setWindowSize(n!); }}
             loadCacheKeepalive={async () => ({ enabled: true, max_idle_keepalives: 1, subagent_max_idle_keepalives: 1, min_prefix_tokens: 1,

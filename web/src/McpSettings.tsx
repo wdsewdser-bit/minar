@@ -1,3 +1,5 @@
+import { visibleTimer } from "./visibility.ts";
+import type { SaveItem } from "./settingsSave.ts";
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import {
   ANODE_DEFAULT_SERVER,
@@ -19,21 +21,23 @@ import {
 } from "./mcpCore.ts";
 import { Toggle } from "./ui.tsx";
 
-export interface McpSettingsProps {
+interface McpDraftOptions {
+  saving: boolean;
   load?: () => Promise<McpStateResponse>;
   save?: (config: McpConfig) => Promise<McpStateResponse>;
   reconnect?: (server?: string) => Promise<McpStateResponse>;
   canManage?: boolean;
-  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export function McpSettings(props: McpSettingsProps) {
+/** Owned by the settings shell so navigation cannot drop an unfinished form. */
+export function createMcpDraft(props: McpDraftOptions) {
   const [state, setState] = createSignal<McpStateResponse>();
   const [draft, setDraft] = createSignal<McpConfig>({ servers: {} });
   const [rawDrafts, setRawDrafts] = createSignal<Record<string, McpRawServerDraft>>({});
   const [error, setError] = createSignal("");
   const [notice, setNotice] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const [pending, setBusy] = createSignal(false);
+  const busy = () => pending() || props.saving;
 
   const [newName, setNewName] = createSignal("");
   const [newCmd, setNewCmd] = createSignal("");
@@ -50,8 +54,6 @@ export function McpSettings(props: McpSettingsProps) {
       allow: newAllow(),
     }),
   );
-  createEffect(() => props.onDirtyChange?.(dirty()));
-  onCleanup(() => props.onDirtyChange?.(false));
 
   const applyResponse = (res: McpStateResponse) => {
     setState(res);
@@ -72,52 +74,32 @@ export function McpSettings(props: McpSettingsProps) {
     }
   };
 
-  onMount(() => void refresh());
-
-  // Poll only while a probe is pending. A poll updates status, never unsaved edits.
-  createEffect(() => {
-    const current = state();
-    const load = props.load;
-    if (busy() || !load || !current?.runtime.servers.some(s => s.state === "connecting")) return;
-    let stale = false;
-    const poll = async () => {
+  const saveItem = (): SaveItem => ({
+    key: "mcp", label: "MCP 服务器", run: async () => {
+      setBusy(true);
+      setError("");
+      setNotice("");
       try {
-        const next = await load();
-        if (!stale) setState(next);
-      } catch {
-        if (!stale) timer = setTimeout(poll, 1000);
-      }
-    };
-    let timer = setTimeout(poll, 500);
-    onCleanup(() => { stale = true; clearTimeout(timer); });
+        if (!props.save || props.canManage === false) throw new Error("当前连接不能保存 MCP 配置");
+        if (newName().trim() || newCmd().trim() || newArgs().trim() || newAllow().trim() || (newEnv().trim() && newEnv().trim() !== "{}")) {
+          throw new Error("请先添加或清空正在填写的 MCP 服务器");
+        }
+        const validated = validateAndBuildMcpConfig(draft(), rawDrafts());
+        if (!validated.ok) throw new Error(validated.error);
+        applyResponse(await props.save(validated.config));
+        setNotice("已保存并应用 MCP 配置");
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+        throw e;
+      } finally { setBusy(false); }
+    },
   });
-
-  const saveConfig = async (next: McpConfig, msg = "已保存并应用 MCP 配置", validateRaw = true) => {
-    if (!props.save) return;
-    let payload = next;
-    if (validateRaw) {
-      const validated = validateAndBuildMcpConfig(next, rawDrafts());
-      if (!validated.ok) {
-        setNotice("");
-        setError(validated.error);
-        return;
-      }
-      payload = validated.config;
-    }
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      const res = await props.save(payload);
-      applyResponse(res);
-      setNotice(msg);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
+  const discard = () => {
+    const current = state();
+    if (current) applyResponse(current);
+    setNewName(""); setNewCmd(""); setNewArgs(""); setNewEnv("{}"); setNewAllow("");
+    setError(""); setNotice("");
   };
-
   const reconnect = async (server?: string) => {
     if (!props.reconnect) return;
     setBusy(true);
@@ -173,7 +155,7 @@ export function McpSettings(props: McpSettingsProps) {
       setNewArgs("");
       setNewEnv("{}");
       setNewAllow("");
-      void saveConfig(next, "已添加 MCP 服务器 '" + name + "'");
+      setNotice("MCP 草稿已修改，保存后生效");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -183,6 +165,43 @@ export function McpSettings(props: McpSettingsProps) {
     state()?.runtime.servers.find((s) => s.name === name);
 
   const serverNames = () => Object.keys(draft().servers).sort();
+  return {
+    dirty, discard, saveItem, pending, busy, refresh, reconnect, patchServer, addServer, statusOf, serverNames,
+    state, setState, draft, setDraft, rawDrafts, setRawDrafts, error, setError, notice, setNotice,
+    newName, setNewName, newCmd, setNewCmd, newArgs, setNewArgs, newEnv, setNewEnv, newAllow, setNewAllow,
+  };
+}
+
+export function McpSettings(props: {
+  model: ReturnType<typeof createMcpDraft>;
+  load?: () => Promise<McpStateResponse>;
+  canManage: boolean;
+  onSave: () => void;
+}) {
+  const {
+    pending, busy, refresh, reconnect, patchServer, addServer, statusOf, serverNames,
+    state, setState, draft, setDraft, rawDrafts, setRawDrafts, error, setError, notice, setNotice,
+    newName, setNewName, newCmd, setNewCmd, newArgs, setNewArgs, newEnv, setNewEnv, newAllow, setNewAllow,
+  } = props.model;
+  onMount(() => { if (!pending() && !props.model.dirty()) void refresh(); });
+
+  // Poll only while a probe is pending. A poll updates status, never unsaved edits.
+  createEffect(() => {
+    const current = state();
+    const load = props.load;
+    if (busy() || !load || !current?.runtime.servers.some(s => s.state === "connecting")) return;
+    let stale = false;
+    const poll = async () => {
+      try {
+        const next = await load();
+        if (!stale) setState(prev => prev ? { ...prev, runtime: next.runtime } : next);
+      } catch {
+        if (!stale) timer = visibleTimer(poll, 1000, true);
+      }
+    };
+    let timer = visibleTimer(poll, 500, true);
+    onCleanup(() => { stale = true; timer(); });
+  });
 
   return (
     <section class="mcp-settings">
@@ -208,7 +227,7 @@ export function McpSettings(props: McpSettingsProps) {
               <button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={() => void reconnect()}>
                 全部重连
               </button>
-              <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={() => void saveConfig(draft())}>
+              <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={() => props.onSave()}>
                 {busy() ? "应用中…" : "保存并应用"}
               </button>
             </div>
@@ -250,7 +269,7 @@ export function McpSettings(props: McpSettingsProps) {
                     onChange={(v) => {
                       const next = toggleMcpServer(draft(), name, v);
                       setDraft(next);
-                      void saveConfig(next, (v ? "已启用 " : "已停用 ") + name);
+                      setNotice("MCP 草稿已修改，保存后生效");
                     }}
                   />
                 </div>
@@ -262,7 +281,7 @@ export function McpSettings(props: McpSettingsProps) {
                     <input
                       type="text"
                       value={srv().command}
-                      disabled={props.canManage === false}
+                      disabled={busy() || props.canManage === false}
                       onInput={(e) => patchServer(name, { command: e.currentTarget.value })}
                     />
                   </label>
@@ -272,7 +291,7 @@ export function McpSettings(props: McpSettingsProps) {
                       class="code-input"
                       rows={2}
                       value={rawDrafts()[name]?.args ?? JSON.stringify(srv().args)}
-                      disabled={props.canManage === false}
+                      disabled={busy() || props.canManage === false}
                       onInput={(e) => {
                         const v = e.currentTarget.value;
                         setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], args: v } }));
@@ -291,7 +310,7 @@ export function McpSettings(props: McpSettingsProps) {
                       class="code-input"
                       rows={3}
                       value={rawDrafts()[name]?.env ?? JSON.stringify(srv().env, null, 2)}
-                      disabled={props.canManage === false}
+                      disabled={busy() || props.canManage === false}
                       onInput={(e) => {
                         const v = e.currentTarget.value;
                         setRawDrafts((prev) => ({ ...prev, [name]: { ...prev[name], env: v } }));
@@ -309,7 +328,7 @@ export function McpSettings(props: McpSettingsProps) {
                     <input
                       type="text"
                       value={srv().allowed_tools.join(", ")}
-                      disabled={props.canManage === false}
+                      disabled={busy() || props.canManage === false}
                       onInput={(e) => patchServer(name, { allowed_tools: parseCommaList(e.currentTarget.value) })}
                     />
                   </label>
@@ -318,7 +337,7 @@ export function McpSettings(props: McpSettingsProps) {
                     <input
                       type="text"
                       value={srv().blocked_tools.join(", ")}
-                      disabled={props.canManage === false}
+                      disabled={busy() || props.canManage === false}
                       onInput={(e) => patchServer(name, { blocked_tools: parseCommaList(e.currentTarget.value) })}
                     />
                   </label>
@@ -330,7 +349,7 @@ export function McpSettings(props: McpSettingsProps) {
                       min="1"
                       max="3600"
                       value={srv().timeout_secs}
-                      disabled={props.canManage === false}
+                      disabled={busy() || props.canManage === false}
                       onInput={(e) => patchServer(name, { timeout_secs: Number(e.currentTarget.value) || 120 })}
                     />
                   </label>
@@ -370,7 +389,7 @@ export function McpSettings(props: McpSettingsProps) {
                           setRawDrafts((prev) => { const n = { ...prev }; delete n[name]; return n; });
                           const next = removeMcpServer(draft(), name);
                           setDraft(next);
-                          void saveConfig(next, "已移除 " + name);
+                          setNotice("MCP 草稿已修改，保存后生效");
                         }}
                       >
                         移除服务器
@@ -391,7 +410,7 @@ export function McpSettings(props: McpSettingsProps) {
               type="text"
               placeholder="服务器名（例如 mytools，不含 '__'）"
               value={newName()}
-              disabled={props.canManage === false}
+              disabled={busy() || props.canManage === false}
               onInput={(e) => setNewName(e.currentTarget.value)}
             />
           </label>
@@ -401,7 +420,7 @@ export function McpSettings(props: McpSettingsProps) {
               type="text"
               placeholder="命令路径（例如 node 或 npx）"
               value={newCmd()}
-              disabled={props.canManage === false}
+              disabled={busy() || props.canManage === false}
               onInput={(e) => setNewCmd(e.currentTarget.value)}
             />
           </label>
@@ -411,7 +430,7 @@ export function McpSettings(props: McpSettingsProps) {
               type="text"
               placeholder='参数（JSON 数组，例如 ["server.mjs"]，可留空）'
               value={newArgs()}
-              disabled={props.canManage === false}
+              disabled={busy() || props.canManage === false}
               onInput={(e) => setNewArgs(e.currentTarget.value)}
             />
           </label>
@@ -421,7 +440,7 @@ export function McpSettings(props: McpSettingsProps) {
               type="text"
               placeholder='环境变量 JSON（例如 {"FOO":"bar"}）'
               value={newEnv()}
-              disabled={props.canManage === false}
+              disabled={busy() || props.canManage === false}
               onInput={(e) => setNewEnv(e.currentTarget.value)}
             />
           </label>
@@ -431,7 +450,7 @@ export function McpSettings(props: McpSettingsProps) {
               type="text"
               placeholder="可选白名单工具（逗号分隔，留空不按白名单过滤）"
               value={newAllow()}
-              disabled={props.canManage === false}
+              disabled={busy() || props.canManage === false}
               onInput={(e) => setNewAllow(e.currentTarget.value)}
             />
           </label>
@@ -448,7 +467,7 @@ export function McpSettings(props: McpSettingsProps) {
             </Show>
             <span class="spacer" />
             <button type="button" class="btn-primary btn-sm" disabled={busy() || props.canManage === false} onClick={addServer}>
-              添加并保存
+              添加到草稿
             </button>
           </div>
         </div>

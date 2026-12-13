@@ -1,4 +1,6 @@
-import { For, Show, createMemo, createSignal } from "solid-js";
+import type { createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
+import type { FieldDrafts } from "./settingsDraft.ts";
+import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js";
 import type { ModelListResponse, ModelPoolItem, ProviderWindowInfo } from "./types.ts";
 import {
   formatDurationInput,
@@ -6,7 +8,6 @@ import {
   parseDurationInput,
   parseKeepaliveCountInput,
   thresholdSecs,
-  type CacheKeepaliveConfig,
 } from "./cacheKeepaliveCore.ts";
 import { modelLabel } from "./providerCore.ts";
 import { fmtTokens, parseContextWindowInput } from "./turnCore.ts";
@@ -36,32 +37,23 @@ export function ModelPoolDropdown(props: {
   setEnabled: (providerId: string, modelId: string, enabled: boolean) => Promise<void>;
   setProviderContextWindow?: (providerId: string, contextWindow: number | null) => Promise<void>;
   setModelContextWindow?: (providerId: string, modelId: string, contextWindow: number | null) => Promise<void>;
-  loadCacheKeepalive?: () => Promise<CacheKeepaliveConfig>;
-  saveCacheKeepalive?: (config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>;
+  fields: FieldDrafts;
+  saving: boolean;
+  keepalive: ReturnType<typeof createKeepaliveDraft>;
   /** 被档位绑定的模型 provider/model 集合，开关旁标“档位使用中” / Models referenced by tier bindings. */
   bound: Set<string>;
 }) {
   const [items, setItems] = createSignal<ModelPoolItem[] | null>(null);
   const [globalWindow, setGlobalWindow] = createSignal<number>(256_000);
   const [providerWindows, setProviderWindows] = createSignal<Record<string, ProviderWindowInfo>>({});
-  const [keepalive, setKeepalive] = createSignal<CacheKeepaliveConfig | null>(null);
+  const keepalive = createMemo(props.keepalive.preview);
+  void props.keepalive.load();
   const [query, setQuery] = createSignal("");
-  const [busy, setBusy] = createSignal("");
   const [error, setError] = createSignal("");
-  // 串行化保活配置保存，避免并发先读后写互相覆盖 / Serialize keepalive saves to prevent read-modify-write races.
-  let keepaliveQueue: Promise<void> = Promise.resolve();
-  const enqueueKeepaliveSave = (task: () => Promise<void>) => {
-    const next = keepaliveQueue.then(task, task);
-    keepaliveQueue = next.catch(() => {});
-    return next;
-  };
   const [loadError, setLoadError] = createSignal("");
   const reload = async () => {
     try {
-      const [res, ka] = await Promise.all([
-        props.load(),
-        props.loadCacheKeepalive ? props.loadCacheKeepalive() : Promise.resolve(null),
-      ]);
+      const res = await props.load();
       if (Array.isArray(res)) {
         setItems(res);
       } else {
@@ -69,14 +61,17 @@ export function ModelPoolDropdown(props: {
         if (typeof res.global_context_window === "number") setGlobalWindow(res.global_context_window);
         if (res.provider_windows) setProviderWindows(res.provider_windows);
       }
-      if (ka) setKeepalive(ka);
       setLoadError("");
     } catch (e) {
       setLoadError(e instanceof Error ? e.message : String(e));
     }
   };
-  void reload();
-  const enabledCount = () => (items() ?? []).filter((m) => m.enabled !== false).length;
+  createEffect(on(() => props.saving, saving => {
+    if (!saving) void reload();
+  }));
+  const modelKey = (m: ModelPoolItem) => JSON.stringify([m.provider_id, m.model_id]);
+  const isEnabled = (m: ModelPoolItem) => props.fields.read("enabled:" + modelKey(m), m.enabled !== false);
+  const enabledCount = () => (items() ?? []).filter(isEnabled).length;
   const groups = createMemo(() => {
     const q = query().trim().toLowerCase();
     const map = new Map<string, ModelPoolItem[]>();
@@ -87,48 +82,32 @@ export function ModelPoolDropdown(props: {
     }
     return [...map.entries()];
   });
-  const toggle = async (m: ModelPoolItem, enabled: boolean) => {
-    const key = `${m.provider_id}/${m.model_id}`;
-    setBusy(key); setError("");
-    try {
-      await props.setEnabled(m.provider_id, m.model_id, enabled);
-      await reload();
-    } catch (e) {
-      setError(`${m.model_id}：${modelToggleError(e)}`);
-      await reload();
-    } finally { setBusy(""); }
+  const toggle = (m: ModelPoolItem, enabled: boolean) => {
+    props.fields.edit("enabled:" + modelKey(m), m.model_id + " 启用状态", m.enabled !== false, enabled,
+      () => props.setEnabled(m.provider_id, m.model_id, enabled), modelToggleError);
   };
-  const setGroup = async (provider: string, enabled: boolean) => {
-    for (const m of (items() ?? []).filter((x) => x.provider_id === provider && (x.enabled !== false) !== enabled && !(enabled === false && props.bound.has(`${x.provider_id}/${x.model_id}`)))) await toggle(m, enabled);
+  const setGroup = (provider: string, enabled: boolean) => {
+    for (const m of items() ?? []) {
+      if (m.provider_id !== provider || isEnabled(m) === enabled) continue;
+      if (!enabled && props.bound.has(m.provider_id + "/" + m.model_id)) continue;
+      toggle(m, enabled);
+    }
   };
-  const saveProviderWindow = async (provider: string, raw: string) => {
-    if (!props.setProviderContextWindow) return;
+  const providerWindow = (id: string) => props.fields.read("provider:" + id, providerWindows()[id]?.context_window ?? null);
+  const modelWindow = (m: ModelPoolItem) => props.fields.read("window:" + modelKey(m), m.context_window_override ?? null);
+  const saveProviderWindow = (provider: string, raw: string) => {
     const parsed = parseContextWindowInput(raw);
-    if (!parsed.ok) { setError(`${provider}：${parsed.error}`); return; }
-    const cur = providerWindows()[provider]?.context_window ?? null;
-    if (parsed.value === cur) { setError(""); return; }
-    setBusy(`provider:${provider}`); setError("");
-    try {
-      await props.setProviderContextWindow(provider, parsed.value);
-      await reload();
-    } catch (e) {
-      setError(`${provider}：${modelToggleError(e)}`);
-    } finally { setBusy(""); }
+    if (!parsed.ok) { setError(provider + "：" + parsed.error); return; }
+    setError("");
+    props.fields.edit("provider:" + provider, provider + " 通用上下文上限", providerWindows()[provider]?.context_window ?? null,
+      parsed.value, () => props.setProviderContextWindow!(provider, parsed.value), modelToggleError);
   };
-  const saveModelWindow = async (m: ModelPoolItem, raw: string) => {
-    if (!props.setModelContextWindow) return;
+  const saveModelWindow = (m: ModelPoolItem, raw: string) => {
     const parsed = parseContextWindowInput(raw);
-    if (!parsed.ok) { setError(`${m.model_id}：${parsed.error}`); return; }
-    const cur = m.context_window_override ?? null;
-    if (parsed.value === cur) { setError(""); return; }
-    const key = `${m.provider_id}/${m.model_id}`;
-    setBusy(key); setError("");
-    try {
-      await props.setModelContextWindow(m.provider_id, m.model_id, parsed.value);
-      await reload();
-    } catch (e) {
-      setError(`${m.model_id}：${modelToggleError(e)}`);
-    } finally { setBusy(""); }
+    if (!parsed.ok) { setError(m.model_id + "：" + parsed.error); return; }
+    setError("");
+    props.fields.edit("window:" + modelKey(m), m.model_id + " 上下文上限", m.context_window_override ?? null,
+      parsed.value, () => props.setModelContextWindow!(m.provider_id, m.model_id, parsed.value), modelToggleError);
   };
   const providerDefaultTtl = (provider: string, list: ModelPoolItem[]): number =>
     list.find((m) => m.default_cache_ttl_secs != null)?.default_cache_ttl_secs
@@ -138,7 +117,8 @@ export function ModelPoolDropdown(props: {
       ? { secs: rawIv, inherited: true }
       : { secs: thresholdSecs(effTtl), inherited: false };
   const saveProviderKeepalive = (provider: string, list: ModelPoolItem[], field: "ttl" | "interval" | "count", raw: string) => {
-    if (!props.loadCacheKeepalive || !props.saveCacheKeepalive || !keepalive()) return;
+    const latest = keepalive();
+    if (!latest || props.saving) return;
     const parsed = field === "ttl"
       ? parseDurationInput(raw, { allowZero: true, min: 31, max: 604800 })
       : field === "interval"
@@ -146,30 +126,24 @@ export function ModelPoolDropdown(props: {
         : parseKeepaliveCountInput(raw);
     if (!parsed.ok) { setError(`${provider}：${parsed.error}`); return; }
     const nextVal = parsed.value;
-    void enqueueKeepaliveSave(async () => {
-      try {
-        const latest = await props.loadCacheKeepalive!();
-        const mapKey = field === "ttl" ? "providers" : field === "interval" ? "provider_keepalive_intervals" : "provider_max_idle_keepalives";
-        if ((latest[mapKey]?.[provider] ?? null) === nextVal) { setKeepalive(latest); setError(""); return; }
-        if (field === "interval" && nextVal !== null) {
-          const effTtl = latest.providers[provider] ?? providerDefaultTtl(provider, list);
-          if (effTtl > 0 && nextVal >= effTtl) {
-            setError(`${provider}：保活间隔必须小于对应缓存时间（${formatDurationLabel(effTtl)}）`);
-            return;
-          }
-        }
-        setError("");
-        const nextMap = { ...(latest[mapKey] ?? {}) };
-        if (nextVal === null) delete nextMap[provider];
-        else nextMap[provider] = nextVal;
-        setKeepalive(await props.saveCacheKeepalive!({ ...latest, [mapKey]: nextMap }));
-      } catch (e) {
-        setError(`${provider}：${modelToggleError(e)}`);
+    const mapKey = field === "ttl" ? "providers" : field === "interval" ? "provider_keepalive_intervals" : "provider_max_idle_keepalives";
+    if ((latest[mapKey]?.[provider] ?? null) === nextVal) { setError(""); return; }
+    if (field === "interval" && nextVal !== null) {
+      const effTtl = latest.providers[provider] ?? providerDefaultTtl(provider, list);
+      if (effTtl > 0 && nextVal >= effTtl) {
+        setError(`${provider}：保活间隔必须小于对应缓存时间（${formatDurationLabel(effTtl)}）`);
+        return;
       }
-    });
+    }
+    setError("");
+    const nextMap = { ...(latest[mapKey] ?? {}) };
+    if (nextVal === null) delete nextMap[provider];
+    else nextMap[provider] = nextVal;
+    props.keepalive.editOverrides({ ...latest, [mapKey]: nextMap });
   };
   const saveModelKeepalive = (m: ModelPoolItem, list: ModelPoolItem[], field: "ttl" | "interval" | "count", raw: string) => {
-    if (!props.loadCacheKeepalive || !props.saveCacheKeepalive || !keepalive()) return;
+    const latest = keepalive();
+    if (!latest || props.saving) return;
     const parsed = field === "ttl"
       ? parseDurationInput(raw, { allowZero: true, min: 31, max: 604800 })
       : field === "interval"
@@ -177,34 +151,27 @@ export function ModelPoolDropdown(props: {
         : parseKeepaliveCountInput(raw);
     if (!parsed.ok) { setError(`${m.model_id}：${parsed.error}`); return; }
     const nextVal = parsed.value;
-    void enqueueKeepaliveSave(async () => {
-      try {
-        const latest = await props.loadCacheKeepalive!();
-        const mapKey = field === "ttl" ? "models" : field === "interval" ? "model_keepalive_intervals" : "model_max_idle_keepalives";
-        if ((latest[mapKey]?.[m.provider_id]?.[m.model_id] ?? null) === nextVal) { setKeepalive(latest); setError(""); return; }
-        if (field === "interval" && nextVal !== null) {
-          const effTtl = latest.models[m.provider_id]?.[m.model_id] ?? latest.providers[m.provider_id] ?? m.default_cache_ttl_secs ?? providerDefaultTtl(m.provider_id, list);
-          if (effTtl > 0 && nextVal >= effTtl) {
-            setError(`${m.model_id}：保活间隔必须小于对应缓存时间（${formatDurationLabel(effTtl)}）`);
-            return;
-          }
-        }
-        setError("");
-        const outer = { ...(latest[mapKey] ?? {}) };
-        const inner = { ...(outer[m.provider_id] ?? {}) };
-        if (nextVal === null) {
-          delete inner[m.model_id];
-          if (Object.keys(inner).length === 0) delete outer[m.provider_id];
-          else outer[m.provider_id] = inner;
-        } else {
-          inner[m.model_id] = nextVal;
-          outer[m.provider_id] = inner;
-        }
-        setKeepalive(await props.saveCacheKeepalive!({ ...latest, [mapKey]: outer }));
-      } catch (e) {
-        setError(`${m.model_id}：${modelToggleError(e)}`);
+    const mapKey = field === "ttl" ? "models" : field === "interval" ? "model_keepalive_intervals" : "model_max_idle_keepalives";
+    if ((latest[mapKey]?.[m.provider_id]?.[m.model_id] ?? null) === nextVal) { setError(""); return; }
+    if (field === "interval" && nextVal !== null) {
+      const effTtl = latest.models[m.provider_id]?.[m.model_id] ?? latest.providers[m.provider_id] ?? m.default_cache_ttl_secs ?? providerDefaultTtl(m.provider_id, list);
+      if (effTtl > 0 && nextVal >= effTtl) {
+        setError(`${m.model_id}：保活间隔必须小于对应缓存时间（${formatDurationLabel(effTtl)}）`);
+        return;
       }
-    });
+    }
+    setError("");
+    const outer = { ...(latest[mapKey] ?? {}) };
+    const inner = { ...(outer[m.provider_id] ?? {}) };
+    if (nextVal === null) {
+      delete inner[m.model_id];
+      if (Object.keys(inner).length === 0) delete outer[m.provider_id];
+      else outer[m.provider_id] = inner;
+    } else {
+      inner[m.model_id] = nextVal;
+      outer[m.provider_id] = inner;
+    }
+    props.keepalive.editOverrides({ ...latest, [mapKey]: outer });
   };
   return (
     <div class="pool-row">
@@ -234,7 +201,7 @@ export function ModelPoolDropdown(props: {
                   <>
                     <div class="select-group">
                       <span>{provider}</span>
-                      <span class="muted">{list.filter((m) => m.enabled !== false).length}/{list.length}</span>
+                      <span class="muted">{list.filter(isEnabled).length}/{list.length}</span>
                       <span class="spacer" />
                       <Show when={props.setProviderContextWindow}>
                         <input
@@ -243,13 +210,13 @@ export function ModelPoolDropdown(props: {
                           aria-label={`${provider} 通用上下文上限`}
                           title="供应商通用上下文上限（支持 k 后缀，留空继承全局）"
                           placeholder={`继承 ${fmtTokens(globalWindow())}`}
-                          value={formatWindowValue(providerWindows()[provider]?.context_window)}
-                          disabled={busy() === `provider:${provider}`}
+                          value={formatWindowValue(providerWindow(provider))}
+                          disabled={props.saving}
                           onBlur={(e) => void saveProviderWindow(provider, e.currentTarget.value)}
                           onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void saveProviderWindow(provider, e.currentTarget.value); } }}
                         />
                       </Show>
-                      <Show when={props.loadCacheKeepalive && props.saveCacheKeepalive && Boolean(keepalive())}>
+                      <Show when={props.keepalive.canSave() && Boolean(keepalive())}>
                         <span class="pool-ka-group">
                           <input
                             class="pool-ka-input"
@@ -258,6 +225,7 @@ export function ModelPoolDropdown(props: {
                             title="供应商缓存时间（支持 5m / 1h / 秒数，0=关闭，留空继承默认）"
                             placeholder={`缓存 ${formatDurationLabel(providerDefaultTtl(provider, list))}`}
                             value={formatDurationInput(keepalive()?.providers[provider])}
+                            disabled={props.saving}
                             onBlur={(e) => saveProviderKeepalive(provider, list, "ttl", e.currentTarget.value)}
                             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveProviderKeepalive(provider, list, "ttl", e.currentTarget.value); } }}
                           />
@@ -268,6 +236,7 @@ export function ModelPoolDropdown(props: {
                             title="供应商保活间隔（≥30s 且小于缓存时间，留空继承全局/自动）"
                             placeholder={(() => { const cfg = keepalive(); if (!cfg) return "自动"; const effTtl = cfg.providers[provider] ?? providerDefaultTtl(provider, list); const effIv = resolveEffInterval(cfg.keepalive_interval_secs, effTtl); return `${effIv.inherited ? "继承" : "自动"} ${formatDurationLabel(effIv.secs)}`; })()}
                             value={formatDurationInput(keepalive()?.provider_keepalive_intervals?.[provider])}
+                            disabled={props.saving}
                             onBlur={(e) => saveProviderKeepalive(provider, list, "interval", e.currentTarget.value)}
                             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveProviderKeepalive(provider, list, "interval", e.currentTarget.value); } }}
                           />
@@ -278,20 +247,21 @@ export function ModelPoolDropdown(props: {
                             title="供应商保活次数上限（0~10000，留空继承全局）"
                             placeholder={`次数 ${keepalive()?.max_idle_keepalives ?? 1}`}
                             value={keepalive()?.provider_max_idle_keepalives[provider] ?? ""}
+                            disabled={props.saving}
                             onBlur={(e) => saveProviderKeepalive(provider, list, "count", e.currentTarget.value)}
                             onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveProviderKeepalive(provider, list, "count", e.currentTarget.value); } }}
                           />
                         </span>
                       </Show>
-                      <button type="button" class="btn-link" onClick={() => void setGroup(provider, true)}>全开</button>
-                      <button type="button" class="btn-link" onClick={() => void setGroup(provider, false)}>全关</button>
+                      <button type="button" class="btn-link" disabled={props.saving} onClick={() => setGroup(provider, true)}>全开</button>
+                      <button type="button" class="btn-link" disabled={props.saving} onClick={() => setGroup(provider, false)}>全关</button>
                     </div>
                     <For each={list}>
                       {(m) => {
                         const key = `${m.provider_id}/${m.model_id}`;
                         const pEff = providerWindows()[provider]?.effective_window ?? globalWindow();
                         return (
-                          <div class={`pool-item${m.enabled === false ? " off" : ""}`}>
+                          <div class={`pool-item${!isEnabled(m) ? " off" : ""}`}>
                             <span class="pool-name"><span class="truncate">{m.display_name || modelLabel(m.model_id)}</span>
                               <Show when={props.bound.has(key)}><span class="tag">档位使用中</span></Show>
                               <Show when={m.supports_vision}><span class="tag">图片</span></Show>
@@ -303,13 +273,13 @@ export function ModelPoolDropdown(props: {
                                 aria-label={`${m.model_id} 上下文上限`}
                                 title="模型单独上下文上限（支持 k 后缀，留空继承供应商/全局）"
                                 placeholder={`继承 ${fmtTokens(pEff)}`}
-                                value={formatWindowValue(m.context_window_override)}
-                                disabled={busy() === key}
+                                value={formatWindowValue(modelWindow(m))}
+                                disabled={props.saving}
                                 onBlur={(e) => void saveModelWindow(m, e.currentTarget.value)}
                                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void saveModelWindow(m, e.currentTarget.value); } }}
                               />
                             </Show>
-                            <Show when={props.loadCacheKeepalive && props.saveCacheKeepalive && Boolean(keepalive())}>
+                            <Show when={props.keepalive.canSave() && Boolean(keepalive())}>
                               <span class="pool-ka-group">
                                 <input
                                   class="pool-ka-input"
@@ -318,6 +288,7 @@ export function ModelPoolDropdown(props: {
                                   title="模型缓存时间（支持 5m / 1h / 秒数，0=关闭，留空继承供应商/默认）"
                                   placeholder={(() => { const cfg = keepalive(); const pTtl = cfg?.providers[m.provider_id] ?? m.default_cache_ttl_secs ?? providerDefaultTtl(m.provider_id, list); return `继承 ${formatDurationLabel(pTtl)}`; })()}
                                   value={formatDurationInput(keepalive()?.models[m.provider_id]?.[m.model_id])}
+                                  disabled={props.saving}
                                   onBlur={(e) => saveModelKeepalive(m, list, "ttl", e.currentTarget.value)}
                                   onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveModelKeepalive(m, list, "ttl", e.currentTarget.value); } }}
                                 />
@@ -328,6 +299,7 @@ export function ModelPoolDropdown(props: {
                                   title="模型保活间隔（≥30s 且小于缓存时间，留空继承供应商/全局/自动）"
                                   placeholder={(() => { const cfg = keepalive(); if (!cfg) return "自动"; const pTtl = cfg.providers[m.provider_id] ?? m.default_cache_ttl_secs ?? providerDefaultTtl(m.provider_id, list); const effTtl = cfg.models[m.provider_id]?.[m.model_id] ?? pTtl; const pIvRaw = cfg.provider_keepalive_intervals?.[m.provider_id] ?? cfg.keepalive_interval_secs; const effIv = resolveEffInterval(pIvRaw, effTtl); return `${effIv.inherited ? "继承" : "自动"} ${formatDurationLabel(effIv.secs)}`; })()}
                                   value={formatDurationInput(keepalive()?.model_keepalive_intervals?.[m.provider_id]?.[m.model_id])}
+                                  disabled={props.saving}
                                   onBlur={(e) => saveModelKeepalive(m, list, "interval", e.currentTarget.value)}
                                   onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveModelKeepalive(m, list, "interval", e.currentTarget.value); } }}
                                 />
@@ -338,12 +310,13 @@ export function ModelPoolDropdown(props: {
                                   title="模型保活次数上限（0~10000，留空继承供应商/全局）"
                                   placeholder={(() => { const cfg = keepalive(); return `继承 ${cfg?.provider_max_idle_keepalives[m.provider_id] ?? cfg?.max_idle_keepalives ?? 1}`; })()}
                                   value={keepalive()?.model_max_idle_keepalives[m.provider_id]?.[m.model_id] ?? ""}
+                                  disabled={props.saving}
                                   onBlur={(e) => saveModelKeepalive(m, list, "count", e.currentTarget.value)}
                                   onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveModelKeepalive(m, list, "count", e.currentTarget.value); } }}
                                 />
                               </span>
                             </Show>
-                            <Toggle label={`启用 ${m.model_id}`} checked={m.enabled !== false} disabled={busy() === key || (m.enabled !== false && props.bound.has(key))} onChange={(v) => void toggle(m, v)} />
+                            <Toggle label={`启用 ${m.model_id}`} checked={isEnabled(m)} disabled={props.saving || (isEnabled(m) && props.bound.has(key))} onChange={(v) => void toggle(m, v)} />
                           </div>
                         );
                       }}

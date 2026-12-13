@@ -127,13 +127,13 @@ export interface ReconcilablePendingSend {
 
 /** 用事件中的持久 (device_id, command_id) 与待确认发送对账，命中则返回可确认项，绝不猜正文 / Reconcile pending sends by durable (device_id, command_id). */
 export function reconcilePendingSends<T extends ReconcilablePendingSend>(
-  pending: ReadonlyMap<string, T>,
+  pending: Map<string, T>,
   events: readonly DurableEvent[],
 ): { remaining: Map<string, T>; confirmed: Array<{ sessionId: string; entry: T }> } {
   if (pending.size === 0 || events.length === 0) {
-    return { remaining: new Map(pending), confirmed: [] };
+    return { remaining: pending, confirmed: [] };
   }
-  const remaining = new Map(pending);
+  let remaining = pending;
   const confirmed: Array<{ sessionId: string; entry: T }> = [];
   for (const event of events) {
     if (event.type !== "input.enqueued") continue;
@@ -145,6 +145,7 @@ export function reconcilePendingSends<T extends ReconcilablePendingSend>(
     const commandId = typeof event.data.command_id === "string" ? event.data.command_id : undefined;
     if (!deviceId || !commandId) continue;
     if (entry.deviceId === deviceId && entry.commandId === commandId) {
+      if (remaining === pending) remaining = new Map(pending);
       remaining.delete(sessionId);
       confirmed.push({ sessionId, entry });
     }

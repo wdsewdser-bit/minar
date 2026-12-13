@@ -303,7 +303,7 @@ export interface RpcClientOptions {
   onInitialized?: (init: InitializeResult) => void;
   onReconnect?: () => Promise<void>;
   onRecoveryPaused?: () => void;
-  onNotification?: (note: RpcNotification) => void;
+  onNotification?: (note: RpcNotification, cursor?: Cursor | null) => void;
   onCapabilityUnsupported?: (method: string, err: RpcError) => void;
   /** 握手失败后的会话探测；默认请求 /auth/session / Session probe used when the handshake never opens. */
   authProbe?: () => Promise<AuthProbeResult>;
@@ -651,6 +651,7 @@ export class HarnessRpcClient {
   /** Keep only one timeline subscribed. Serialize changes through the replay barrier,
    * not merely the RPC acceptance, so a new selection cannot discard in-flight chunks. */
   rebaselineTimeline(): Promise<void> {
+    this.appliedCursor = null;
     this.timelineBaselineRequested = true;
     return this.setTimelineSession(this.timelineTarget);
   }
@@ -761,44 +762,10 @@ export class HarnessRpcClient {
     }
   }
 
-  private pendingSessionAdds = new Set<string>();
-  private addSessionsInFlight: Promise<void> | null = null;
-
-  /**
-   * 合并多个“追加会话订阅”请求，同一时刻只有一个 subscribe 在飞，避免互相丢弃分块。
-   * Coalesce session-add requests: one subscribe in flight at a time so they never discard each other's chunks.
-   */
-  addSessions(ids: string[]): Promise<void> {
-    for (const id of ids) {
-      if (id && id !== "global" && !this.subscribedSessions.includes(id)) this.pendingSessionAdds.add(id);
-    }
-    if (this.addSessionsInFlight) return this.addSessionsInFlight;
-    if (this.pendingSessionAdds.size === 0) return Promise.resolve();
-    const run = async (): Promise<void> => {
-      try {
-        while (this.pendingSessionAdds.size > 0) {
-          await Promise.resolve(); // 让同一批事件先汇集 / let a burst accumulate
-          const next = [...this.subscribedSessions, ...this.pendingSessionAdds];
-          this.pendingSessionAdds.clear();
-          await this.subscribe(next, this.includeGlobal);
-        }
-      } finally {
-        this.addSessionsInFlight = null;
-      }
-    };
-    this.addSessionsInFlight = run();
-    return this.addSessionsInFlight;
-  }
-
-  /** 已订阅或排队待订阅的会话 / Sessions subscribed or queued for subscription. */
-  isSessionTracked(id: string): boolean {
-    return this.subscribedSessions.includes(id) || this.pendingSessionAdds.has(id);
-  }
-
   /** 移除已删除会话的本地订阅记录 / Drop deleted sessions from tracked subscription state. */
   removeSessions(ids: string[]): void {
     const dropSet = new Set(ids);
-    for (const id of dropSet) this.pendingSessionAdds.delete(id);
+
     this.subscribedSessions = this.subscribedSessions.filter((id) => !dropSet.has(id));
   }
 
@@ -952,25 +919,33 @@ export class HarnessRpcClient {
     this.opts.onNotification?.({ type: "stream.snapshot", block });
   }
 
+  /** The reducer receives the exact resume point we will publish, including
+   * the old point during partial resume. A thrown dispatch never acknowledges. */
+  private deliverTimeline(note: RpcNotification, cursor: Cursor | null): void {
+    this.opts.onNotification?.(note, cursor);
+    if (!this.timelineBaselineRequested) this.appliedCursor = cursor;
+  }
+
+  // Notification delivery is synchronous. Only acknowledge a cut after the reducer
+  // accepts it; a thrown callback must leave the previous resume point intact.
+  private commitBaseline(logEpoch: string): void {
+    const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
+    this.partialBaselineEpoch = undefined;
+    this.deliverTimeline({ type: "baseline.commit", baseline, logEpoch }, {
+      subscription_key: baseline.subscriptionKey, log_epoch: logEpoch, gseq: baseline.cutGseq,
+    });
+    for (const block of baseline.liveBlocks) this.rememberLive(block);
+    this.subscribePhase = "live";
+    this.replayFailures = 0;
+    this.timelineSync?.resolve();
+  }
+
   private handleNotification(method: string, params: any): void {
     const logEpoch = this.initResult?.log_epoch ?? this.appliedCursor?.log_epoch ?? "";
     switch (method) {
       case "subscription.snapshot": {
         this.assembler.pushChunk(params as SnapshotChunk);
-        if (this.assembler.isReady()) {
-          const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
-          this.partialBaselineEpoch = undefined;
-          for (const block of baseline.liveBlocks) this.rememberLive(block);
-          this.subscribePhase = "live";
-          this.appliedCursor = {
-            subscription_key: baseline.subscriptionKey,
-            log_epoch: logEpoch,
-            gseq: baseline.cutGseq,
-          };
-          this.replayFailures = 0;
-          this.timelineSync?.resolve();
-          this.opts.onNotification?.({ type: "baseline.commit", baseline, logEpoch });
-        }
+        if (this.assembler.isReady()) this.commitBaseline(logEpoch);
         break;
       }
       case "subscription.synced": {
@@ -979,35 +954,13 @@ export class HarnessRpcClient {
         const epoch = String(params.log_epoch ?? logEpoch);
         if (this.activeSubscribeMode === "baseline") {
           this.assembler.markSynced(subKey, gseq);
-          if (this.assembler.isReady()) {
-            const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
-            this.partialBaselineEpoch = undefined;
-            for (const block of baseline.liveBlocks) this.rememberLive(block);
-            this.subscribePhase = "live";
-            this.appliedCursor = {
-              subscription_key: baseline.subscriptionKey,
-              log_epoch: epoch,
-              gseq: baseline.cutGseq,
-            };
-            this.replayFailures = 0;
-            this.timelineSync?.resolve();
-            this.opts.onNotification?.({
-              type: "baseline.commit",
-              baseline,
-              logEpoch: epoch,
-            });
-          }
+          if (this.assembler.isReady()) this.commitBaseline(epoch);
         } else {
+          this.deliverTimeline({ type: "resume.synced", subscriptionKey: subKey, gseq, logEpoch: epoch },
+            { subscription_key: subKey, log_epoch: epoch, gseq });
           this.subscribePhase = "live";
-          this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
           this.replayFailures = 0;
           this.timelineSync?.resolve();
-          this.opts.onNotification?.({
-            type: "resume.synced",
-            subscriptionKey: subKey,
-            gseq,
-            logEpoch: epoch,
-          });
         }
         break;
       }
@@ -1015,30 +968,20 @@ export class HarnessRpcClient {
         const subKey = String(params.subscription_key ?? "");
         const gseq = String(params.gseq ?? "0");
         const epoch = String(params.log_epoch ?? logEpoch);
+        this.deliverTimeline({ type: "watermark", subscriptionKey: subKey, gseq, logEpoch: epoch },
+          { subscription_key: subKey, log_epoch: epoch, gseq });
         this.subscribePhase = "live";
-        this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
-        this.opts.onNotification?.({
-          type: "watermark",
-          subscriptionKey: subKey,
-          gseq,
-          logEpoch: epoch,
-        });
         break;
       }
       case "event": {
         const evt = params as DurableEvent;
+        const advance = this.subscribePhase === "live" && this.appliedCursor && evt.gseq &&
+          BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq);
+        const cursor = advance && this.appliedCursor ? { ...this.appliedCursor, gseq: evt.gseq } : this.appliedCursor;
+        this.deliverTimeline({ type: "event", event: evt }, cursor);
         if (evt.type === "message.finalized" && typeof evt.data.message_id === "string") {
           this.liveBases.delete(evt.data.message_id);
         }
-        if (this.subscribePhase === "live" && this.appliedCursor && evt.gseq) {
-          if (BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq)) {
-            this.appliedCursor = {
-              ...this.appliedCursor,
-              gseq: evt.gseq,
-            };
-          }
-        }
-        this.opts.onNotification?.({ type: "event", event: evt });
         break;
       }
       case "stream.snapshot": {

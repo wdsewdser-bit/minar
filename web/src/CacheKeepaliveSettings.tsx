@@ -1,5 +1,5 @@
 import { onMount, Show } from 'solid-js';
-import { formatDurationInput, parseDurationInput, type CacheKeepaliveConfig } from './cacheKeepaliveCore.ts';
+import { mergeKeepalive, formatDurationInput, parseDurationInput, type CacheKeepaliveConfig } from './cacheKeepaliveCore.ts';
 import { createSettingsDraft } from './settingsDraft.ts';
 import { Toggle } from './ui.tsx';
 
@@ -12,7 +12,11 @@ export function createKeepaliveDraft(load: () => (() => Promise<CacheKeepaliveCo
     persist: async draft => {
       const parsed = parseDurationInput(draft.interval, { min: 30, max: 604799 });
       if (!parsed.ok) throw new Error(parsed.error);
-      return remember(await save()!({ ...draft.config, keepalive_interval_secs: parsed.value, ...JSON.parse(draft.overrides) }));
+      const saved = baseline!;
+      const latest = await load()!();
+      const config = mergeKeepalive(latest, saved.config, draft.config, draft.overrides === saved.overrides ? undefined : draft.overrides);
+      if (draft.interval !== saved.interval) config.keepalive_interval_secs = parsed.value;
+      return remember(await save()!(config));
     },
   });
   const dirtyLabels = () => {
@@ -26,12 +30,21 @@ export function createKeepaliveDraft(load: () => (() => Promise<CacheKeepaliveCo
       ...(draft.overrides !== baseline.overrides ? ['供应商 / 模型 TTL、间隔与次数覆盖（JSON）'] : []),
     ];
   };
-  return { ...state, dirtyLabels };
+  // The model pool and the JSON editor edit the same override maps.
+  const preview = () => {
+    const draft = state.draft();
+    if (!draft || !baseline) return;
+    try {
+      return mergeKeepalive(draft.config, baseline.config, draft.config, draft.overrides);
+    } catch { return undefined; } // Invalid JSON is reported by the form on save.
+  };
+  const editOverrides = (config: CacheKeepaliveConfig) => state.edit({ overrides: fromConfig(config).overrides });
+  return { ...state, dirtyLabels, preview, editOverrides };
 }
 
-export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createKeepaliveDraft>; saving: boolean }) {
+export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createKeepaliveDraft>; onSave: () => void; saving: boolean }) {
  const s = props.state;
- const { draft, error, saved, busy, save } = s;
+ const { draft, error, saved, busy } = s;
  const disabled = () => props.saving || busy() || !s.canSave();
  onMount(() => void s.load());
  return <section class="keepalive">
@@ -51,7 +64,7 @@ export function CacheKeepaliveSettings(props: { state: ReturnType<typeof createK
      <textarea aria-label="供应商/模型 TTL 和次数覆盖" class="code-input" rows={10} value={c().overrides} disabled={disabled()} onInput={e=>s.edit({ overrides: e.currentTarget.value })}/>
     </div>
    </details>
-   <div class="row"><span class="muted">{saved()?'已保存':s.dirty()?'有未保存的保活改动':'修改后点保存才生效'}</span><span class="spacer"/><button type="button" class="btn-primary btn-sm" disabled={disabled() || !s.dirty()} onClick={()=>void save()}>{busy()?'保存中…':'保存保活设置'}</button></div>
+   <div class="row"><span class="muted">{saved()?'已保存':s.dirty()?'有未保存的保活改动':'修改后点保存才生效'}</span><span class="spacer"/><button type="button" class="btn-primary btn-sm" disabled={disabled() || !s.dirty()} onClick={()=>props.onSave()}>{busy()?'保存中…':'保存保活设置'}</button></div>
    <Show when={error()}><p class="inline-alert" role="alert">{error()}</p></Show>
   </div>}</Show>
  </section>;

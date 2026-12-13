@@ -43,10 +43,11 @@ const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*
 const cells=(line:string)=>{const parts=line.trim().match(/(?:\\\||\x60[^\x60]*\x60|[^|])+|\|/g)??[];const out:string[]=[""];for(const p of parts){if(p==="|")out.push("");else out[out.length-1]+=p;}const t=line.trim();if(t.startsWith("|"))out.shift();if(t.endsWith("|")&&!t.endsWith("\\|"))out.pop();return out.map(c=>c.trim().replace(/\\\|/g,"|"));};
 const isRule=(line:string)=>line.includes("|")&&cells(line).length>0&&cells(line).every(c=>/^:?-+:?$/.test(c));
 const isTable=(lines:string[],n:number)=>lines[n].includes("|")&&n+1<lines.length&&isRule(lines[n+1])&&cells(lines[n]).length===cells(lines[n+1]).length;
-function blocks(source:string):Block[]{
+function blocks(source:string, starts?:number[]):Block[]{
  const lines=source.replace(/\r\n?/g,"\n").split("\n"),out:Block[]=[];let n=0;
  while(n<lines.length){
   if(!lines[n].trim()){n++;continue;}
+  starts?.push(n);
   const fence=lines[n].match(FENCE);
   // 信息串里有反引号的行是行内代码而非围栏 / A line whose info string contains a backtick is inline code, not a fence.
   // 闭围栏只含反引号，且不短于开围栏：四个反引号里可以放三个反引号的示例 / A closing fence is bare and at least as long as its opener.
@@ -131,9 +132,34 @@ const sameBlock=(a:Block,b:Block)=>a.kind===b.kind&&a.text===b.text&&a.lang===b.
 export function reuseBlocks(previous:readonly Block[],next:Block[]):Block[]{
  return next.map((block,i)=>previous[i]&&sameBlock(previous[i],block)?previous[i]:block);
 }
-export const parseBlocks=blocks;
+export const parseBlocks=(text:string)=>blocks(text);
+
+export function createBlockParser(){
+ let previous:Block[]=[],lastText="";
+ let keep=0,offset=0;
+ return (text:string)=>{
+  if(text===lastText)return previous;
+  // A replacement can remove a block boundary even when the prefix is intact.
+  if(!text.startsWith(lastText)){keep=0;offset=0;}
+  lastText=text;
+  const starts:number[]=[];
+  const tail=text.slice(offset);
+  const parsed=blocks(tail,starts);
+  previous=previous.slice(0,keep).concat(reuseBlocks(previous.slice(keep),parsed));
+  // A partial table rule can absorb the previous paragraph. Revisit both blocks.
+  if(starts.length>2){
+   const lines=starts[starts.length-2];
+   const breaks=/\r\n?|\n/g;
+   for(let i=0;i<lines;i++)breaks.exec(tail);
+   offset+=breaks.lastIndex;
+   keep+=starts.length-2;
+  }
+  return previous;
+ };
+}
 /** Raw HTML is always a text node; never use innerHTML for model/user output. */
 export function Markdown(props:{text:string}){
- const list=createMemo<Block[]>(previous=>reuseBlocks(previous,blocks(props.text)),[]);
+ const parse=createBlockParser();
+ const list=createMemo(()=>parse(props.text));
  return <div class="markdown-body"><For each={list()}>{render}</For></div>;
 }

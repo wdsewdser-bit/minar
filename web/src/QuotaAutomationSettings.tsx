@@ -30,9 +30,9 @@ export function createQuotaDraft(load: () => (() => Promise<QuotaAutomationConfi
   return { ...state, dirtyLabels };
 }
 
-export function QuotaAutomationSettings(props: { state: ReturnType<typeof createQuotaDraft>; saving: boolean }) {
+export function QuotaAutomationSettings(props: { state: ReturnType<typeof createQuotaDraft>; onSave: () => void; saving: boolean }) {
   const s = props.state;
-  const { draft: config, busy, error, saved, save } = s;
+  const { draft: config, busy, error, saved } = s;
   const disabled = () => props.saving || busy() || !s.canSave();
   onMount(() => void s.load());
 
@@ -48,7 +48,7 @@ export function QuotaAutomationSettings(props: { state: ReturnType<typeof create
           <div class="row-l"><div>额度使用阈值（%）</div><div class="row-d">默认 90%，同时适用于 5 小时和周额度。</div></div>
           <input type="number" min="1" max="100" step="1" class="num" aria-label="额度使用阈值（%）" value={draft().threshold} disabled={disabled()} onInput={e => s.edit({ threshold: e.currentTarget.value })} />
         </div>
-        <div class="row"><span class="muted">{saved() ? "已保存" : s.dirty() ? "有未保存的额度改动" : "保存后生效"}</span><span class="spacer" /><button type="button" class="btn-primary btn-sm" disabled={disabled() || !s.dirty()} onClick={() => void save()}>{busy() ? "保存中…" : "保存额度设置"}</button></div>
+        <div class="row"><span class="muted">{saved() ? "已保存" : s.dirty() ? "有未保存的额度改动" : "保存后生效"}</span><span class="spacer" /><button type="button" class="btn-primary btn-sm" disabled={disabled() || !s.dirty()} onClick={() => props.onSave()}>{busy() ? "保存中…" : "保存额度设置"}</button></div>
       </div>}
     </Show>
     <Show when={error()}><p class="inline-alert" role="alert">{error()}</p></Show>

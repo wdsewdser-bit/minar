@@ -12,6 +12,8 @@ export interface HarnessFeatures {
   enable_browser: boolean;
   enable_chat_image_preview: boolean;
   enable_turn_quota: boolean;
+  enable_subagents: boolean;
+  enable_mistake_notes: boolean;
   enable_prefetch: boolean;
   enable_rationale: boolean;
   enable_rewind_squash: boolean;

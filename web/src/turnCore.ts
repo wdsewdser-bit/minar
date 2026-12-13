@@ -178,7 +178,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
 
   if (e.type === "run.started" && e.run_id && !st.runStarts.has(e.run_id)) {
-    st.runStarts = new Map(st.runStarts);
     st.runStarts.set(e.run_id, e.seq);
   }
 
@@ -190,7 +189,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     const runOwner = ids.map((i) => st.runIdsInputs.get(i)).find(Boolean) ?? st.runIdsOwner;
     const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : "");
     if (runOwner && runId) {
-      st.runIdsByUserTurn = new Map(st.runIdsByUserTurn);
       st.runIdsByUserTurn.set(runOwner, runId);
     }
   }
@@ -205,48 +203,38 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       // its current tool batch, not at its end. The run.started branch below clears the label.
       const id = String(d.message_id ?? inputId);
       st.deliveryByInput.set(inputId, id);
-      st.inputDelivery = new Map(st.inputDelivery);
       st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后处理" });
     } else if (e.type === "input.enqueued" && inputId) {
       const id = String(d.message_id ?? inputId);
       st.deliveryByInput.set(inputId, id);
       if (d.requested_delivery === "steer") {
-        st.inputDelivery = new Map(st.inputDelivery);
         st.inputDelivery.set(id, { label: "插话 · 打断当前输出后送达，运行中的工具转入后台" });
       } else if (d.requested_delivery === "queue") {
-        st.inputDelivery = new Map(st.inputDelivery);
         st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后送达",
           ...(d.cancelable_before_dispatch === true ? { cancelInputId: inputId } : {}) });
       }
     } else if (e.type === "run.started" && Array.isArray(d.input_ids)) {
-      let cloned = false;
       for (const input of d.input_ids) {
         const id = st.deliveryByInput.get(String(input));
         if (id && st.inputDelivery.has(id)) {
-          if (!cloned) { st.inputDelivery = new Map(st.inputDelivery); cloned = true; }
           st.inputDelivery.delete(id);
         }
       }
     } else if (e.type === "input.dispatching") {
       const id = st.deliveryByInput.get(inputId);
       if (id && st.inputDelivery.get(id)?.cancelInputId) {
-        st.inputDelivery = new Map(st.inputDelivery);
         st.inputDelivery.set(id, { label: "正在投递 · 不可撤回" });
       }
     } else if (e.type === "input.delivered" || e.type === "input.uncertain" || e.type === "input.cancelled") {
       const id = st.deliveryByInput.get(inputId) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
       if (id) {
         if (e.type === "input.cancelled") {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.set(id, { label: d.reason === "user_cancelled_before_delivery" ? INPUT_WITHDRAWN_LABEL : "未投递" });
         } else if (e.type === "input.uncertain") {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.set(id, { label: "投递未确认 · 不会自动重发", runId: e.run_id });
         } else if (d.effective_at === "next_step") {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.set(id, { label: "已注入当前回合", runId: e.run_id });
         } else if (st.inputDelivery.has(id)) {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.delete(id);
         }
       }
@@ -258,7 +246,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     if (runId) {
       const usage = parseTurnUsage(e.data);
       if (usage) {
-        st.turnUsages = new Map(st.turnUsages);
         st.turnUsages.set(runId, usage);
       }
     }
@@ -281,7 +268,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     st.openRun = explicitRun;
     st.continuation = st.textPart = undefined;
     if (st.openRun && runOwner) {
-      st.runOwners = new Map(st.runOwners);
       st.runOwners.set(st.openRun, runOwner);
     }
     return;
@@ -291,7 +277,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
   if (e.type === "job.changed" && d.background === true) {
     if (typeof d.call_id === "string") {
-      st.backgroundCalls = new Map(st.backgroundCalls);
       st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
     }
     if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
@@ -332,28 +317,23 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
   if (who) {
     const prev = st.byOwner.get(who);
-    const next = prev ? [...prev, e] : [e];
-    st.byOwner = new Map(st.byOwner);
-    st.byOwner.set(who, next);
+    if (prev) prev.push(e);
+    else st.byOwner.set(who, [e]);
   }
   if (anchor) {
     const prev = st.byAnchor.get(anchor);
-    const next = prev ? [...prev, e] : [e];
-    st.byAnchor = new Map(st.byAnchor);
-    st.byAnchor.set(anchor, next);
+    if (prev) prev.push(e);
+    else st.byAnchor.set(anchor, [e]);
   }
   if (e.type === "message.part") {
     const mid = String(d.message_id ?? "");
     if (!st.partMessageIds.has(mid)) {
-      st.partMessageIds = new Set(st.partMessageIds);
       st.partMessageIds.add(mid);
     }
     if (who && !st.partTurns.has(who)) {
-      st.partTurns = new Set(st.partTurns);
       st.partTurns.add(who);
     }
     if (anchor && typeof d.message_id === "string" && !st.firstPartAnchor.has(d.message_id)) {
-      st.firstPartAnchor = new Map(st.firstPartAnchor);
       st.firstPartAnchor.set(d.message_id, anchor);
     }
   }
