@@ -19,10 +19,9 @@ import {
 } from "../src/settingsCore.ts";
 import {
   createInitialState,
-  missingSessionIds,
+
   reduceState,
-  directorySessionIds,
-  sessionDirectoryId,
+
   backendNotices,
   backgroundJobsFromEvents,
 } from "../src/stateCore.ts";
@@ -1443,19 +1442,25 @@ test("19. rejected baseline subscribe resets phase instead of sticking at baseli
   assert.equal((client as any).subscribePhase, "idle");
 });
 
-test("20. burst of new sessions coalesces into one in-flight subscribe", async () => {
-  const { client, ws } = await connectedClient();
-  const a = client.addSessions(["s-a"]);
-  const b = client.addSessions(["s-b"]);
-  assert.equal(client.isSessionTracked("s-b"), true);
-  await Promise.resolve(); await Promise.resolve();
-  const subs = ws.sent.slice(1).map((s: string) => JSON.parse(s)).filter((m: any) => m.method === "event.subscribe");
-  assert.equal(subs.length, 1);
-  assert.deepEqual(subs[0].params.session_ids, ["s-a", "s-b"]);
-  ws.receiveJson({ jsonrpc: "2.0", id: subs[0].id, result: { subscription_key: "k", mode: "baseline", cut_gseq: "1" } });
-  await Promise.all([a, b]);
-  const after = ws.sent.slice(1).map((s: string) => JSON.parse(s)).filter((m: any) => m.method === "event.subscribe");
-  assert.equal(after.length, 1);
+test("a failed event or watermark application never acknowledges its cursor", () => {
+  let fail = true;
+  const client = new HarnessRpcClient({ url: "ws://localhost", onNotification() {
+    if (fail) throw new Error("reducer failed");
+  }});
+  const cursor = { subscription_key: "k", log_epoch: "e", gseq: "1" };
+  client.appliedCursor = cursor;
+  (client as any).subscribePhase = "live";
+  const event = JSON.stringify({method:"event",params:makeEvent("2","1","run.started",{})});
+  const watermark = JSON.stringify({method:"subscription.watermark",params:{...cursor,gseq:"3"}});
+  for (const raw of [event, watermark]) {
+    assert.throws(() => client.handleRawMessage(raw), /reducer failed/);
+    assert.deepEqual(client.appliedCursor, cursor);
+  }
+  fail = false;
+  client.handleRawMessage(event);
+  assert.equal(client.appliedCursor.gseq, "2");
+  client.handleRawMessage(watermark);
+  assert.equal(client.appliedCursor.gseq, "3");
 });
 
 test("21. 4401 revocation never reconnects and surfaces SESSION_REVOKED", async () => {
@@ -1587,34 +1592,6 @@ test("23. handshake failure probes /auth/session and stops after 401 but retries
   }
 });
 
-test("24. session directory events and reconnect reconciliation yield the missing ids", () => {
-  const listed = makeEvent("9", "1", "session.listed", { session_id: "s-new", title: "desk" });
-  listed.stream_id = "global";
-  assert.equal(sessionDirectoryId(listed), "s-new");
-  const created = makeEvent("10", "1", "session.created", { session_id: "s-new" });
-  assert.equal(sessionDirectoryId(created), "s-new");
-  const other = makeEvent("11", "2", "message.started", { message_id: "m" });
-  other.stream_id = "s-a";
-  assert.equal(sessionDirectoryId(other), "s-a");
-  const globalOther = makeEvent("12", "3", "device.changed", { device_id: "d" });
-  globalOther.stream_id = "global";
-  assert.equal(sessionDirectoryId(globalOther), null);
-  assert.deepEqual(missingSessionIds(["s-a", "s-b", "s-b", "global", ""], (id) => id === "s-a"), ["s-b"]);
-  assert.deepEqual(missingSessionIds([], () => false), []);
-});
-
-test("25. directory events captured inside a baseline timeline still trigger discovery", () => {
-  // 列举后、baseline 切点前电脑新建会话 B：global session.listed(B) 落进 baseline / B created between list and cut.
-  const listed = makeEvent("20", "1", "session.listed", { session_id: "s-b", title: "desk" });
-  listed.stream_id = "global";
-  const dup = makeEvent("21", "2", "session.created", { session_id: "s-b" });
-  const tracked = makeEvent("22", "3", "session.listed", { session_id: "s-a" });
-  tracked.stream_id = "global";
-  const plain = makeEvent("23", "4", "message.started", { message_id: "m" });
-  plain.stream_id = "s-c";
-  const ids = directorySessionIds([listed, dup, tracked, plain], (id) => id === "s-a");
-  assert.deepEqual(ids, ["s-b"]);
-});
 
 test("W16d expired pair/local hashchange keeps exactly one initialized socket",async()=>{
  const {watchLoginFragments}=await import("../src/pairingCore.ts");

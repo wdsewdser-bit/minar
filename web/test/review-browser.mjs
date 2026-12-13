@@ -93,6 +93,40 @@ browserChecks: try {
   }
 
   await js(button("放弃") + ".click()");
+  await fill(context, "invalid");
+  await js(button("保存") + ".click()");
+  assert.ok(await js('document.querySelector(".settings-window [role=alert]").textContent.length > 0'));
+  assert.ok(await js('document.querySelector(".savebar").textContent.includes("全局默认上下文上限")'));
+  assert.deepEqual(await js("probe.saves"), [128000]);
+  await js(button("放弃") + ".click()");
+  await js(button("设备与配对") + ".click()");
+  await until(() => js('!!' + button("生成配对码")));
+  assert.equal(await js("probe.pairRequests"), 0);
+  await js(button("生成配对码") + ".click()");
+  assert.equal(await js("probe.pairRequests"), 1);
+  await js(button("功能开关") + ".click()");
+  await js(button("设备与配对") + ".click()");
+  assert.equal(await js("probe.pairRequests"), 1);
+  await js(button("功能开关") + ".click()");
+  console.log("invalid context shows an alert and opening devices never creates a pair code");
+  await js(button("自动化") + ".click()");
+  await fill("决策 API 新密钥", "mock-key");
+  await js(button("保存") + ".click()");
+  await until(() => js('document.querySelector(".savebar").textContent.includes("保存失败")'));
+  assert.equal(await value("决策 API 新密钥"), "mock-key");
+  await js(button("保存") + ".click()");
+  await until(() => js("probe.keyAttempts === 2 && !probe.dirty"));
+  assert.equal(await value("决策 API 新密钥"), "");
+  await js(button("MCP 服务器") + ".click()");
+  await until(() => js("!!" + button("添加 Anode 默认示例")));
+  await js(button("添加 Anode 默认示例") + ".click()");
+  await js(field("启用 MCP 服务器 anode") + ".click()");
+  assert.equal(await js("probe.mcpWrites"), 0);
+  await js(button("功能开关") + ".click()");
+  assert.equal(await js("probe.dirty"), true);
+  await js(button("保存") + ".click()");
+  await until(() => js("probe.mcpWrites === 1 && !probe.dirty"));
+  console.log("decision key retained through failure; MCP draft survives navigation and saves once");
   await fill("主会话次数上限", "8");
   await fill("额度使用阈值（%）", "55");
   await js(button("通用") + ".click()");
@@ -119,6 +153,22 @@ browserChecks: try {
   await until(() => js("probe.tierWrites.length === 1 && !probe.dirty"));
   assert.deepEqual(await js("probe.tierWrites.map(({scope,id,tier})=>[scope,id,tier])"), [["project", "workspace-1", "low"]]);
   console.log("project tier scope is disabled without a workspace and submits the active workspace ID");
+
+  await js(field("管理可用模型") + ".click()");
+  await until(() => js("!!" + field("启用 mock-model")));
+  await js(field("启用 mock-model") + ".click()");
+  await fill("mock-model 上下文上限", "32k");
+  await js(field("mock-model 上下文上限") + '.dispatchEvent(new FocusEvent("blur"))');
+  await js(field("管理可用模型") + ".click()");
+  await js(button("供应商与账户") + ".click()");
+  await js(select('[aria-label="ChatGPT 订阅登录"] input[type=checkbox]') + ".click()");
+  assert.deepEqual(await js("[probe.modelWrites,probe.rotationWrites]"), [[], []]);
+  await js(button("功能开关") + ".click()");
+  await js(button("保存") + ".click()");
+  await until(() => js("!probe.dirty"));
+  assert.deepEqual(await js("probe.modelWrites"), [["mock", "mock-model", false], ["mock", "mock-model", 32000]]);
+  assert.deepEqual(await js("probe.rotationWrites"), [{enabled:false}]);
+  console.log("model and subscription changes wait for a single Save");
 
   await setMode("modal");
   await js('document.querySelector("#background").focus(); document.querySelector("#background").click()');

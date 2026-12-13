@@ -107,6 +107,7 @@ test("streamed thinking retains its open fold and scroll through replay and comp
       return result.result.value;
     };
     await until(() => evaluate("typeof window.replayThinkingScroll === 'function'").catch(() => false), "stream replay fixture");
+    assert.deepEqual(await evaluate("window.replayTurnClocks()"), { turns: 41, running: 1, idle: 0 });
     const report = await evaluate("window.replayThinkingScroll()");
     t.diagnostic(JSON.stringify(report));
     assert.deepEqual(report.map((r: { step: string; marks: { open: boolean; top: number }[] }) => [r.step, ...r.marks.map(m => [m.open, m.top])]), [

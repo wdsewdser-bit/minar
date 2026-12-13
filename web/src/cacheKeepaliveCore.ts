@@ -15,6 +15,40 @@ export interface CacheKeepaliveConfig {
   provider_max_idle_keepalives: Record<string, number>;
   model_max_idle_keepalives: Record<string, Record<string, number>>;
 }
+// Only replay changes relative to the loaded form. Unedited provider/model keys
+// may have changed in another settings client since the draft was opened.
+type Overrides = Record<string, number>;
+function applyOverrides(latest: Overrides = {}, before: Overrides = {}, draft: Overrides = {}) {
+  const next = { ...latest };
+  for (const key of Object.keys(before)) if (!(key in draft)) delete next[key];
+  for (const [key, value] of Object.entries(draft)) if (before[key] !== value) next[key] = value;
+  return next;
+}
+
+export function mergeKeepalive(latest: CacheKeepaliveConfig, before: CacheKeepaliveConfig, draft: CacheKeepaliveConfig, json?: string) {
+  const next = { ...latest };
+  if (before.enabled !== draft.enabled) next.enabled = draft.enabled;
+  for (const key of ["max_idle_keepalives", "subagent_max_idle_keepalives"] as const) {
+    if (draft[key] !== before[key]) next[key] = draft[key];
+  }
+  if (json === undefined) return next;
+  const overrides: Partial<CacheKeepaliveConfig> = JSON.parse(json);
+  if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) throw new Error("覆盖配置应为 JSON 对象");
+  for (const key of ["providers", "provider_keepalive_intervals", "provider_max_idle_keepalives"] as const) {
+    next[key] = applyOverrides(latest[key], before[key], overrides[key]);
+  }
+  for (const key of ["models", "model_keepalive_intervals", "model_max_idle_keepalives"] as const) {
+    const models = { ...latest[key] };
+    for (const provider of Object.keys({ ...before[key], ...overrides[key] })) {
+      const values = applyOverrides(models[provider], before[key]?.[provider], overrides[key]?.[provider]);
+      if (Object.keys(values).length) models[provider] = values;
+      else delete models[provider];
+    }
+    next[key] = models;
+  }
+  return next;
+}
+
 export interface CacheKeepaliveStatus { cache_metrics_note?:string; state?: string; reason?: string | null; ttl_secs?: number; ttl_source?: string; interval_secs?: number; interval_source?: string; count?: number; max_idle_keepalives?: number; next_at_ms?: number | null; background_active?: boolean }
 
 /** 与后端一致的自动保活阈值计算 / Auto keepalive threshold matching backend threshold_secs. */

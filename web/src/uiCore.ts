@@ -71,13 +71,17 @@ export function groupLedger<T extends ChildNote>(notes: T[]): LedgerTask<T>[] {
  * 折叠行的展开状态按稳定 id 保存，事件流重建节点后仍保持 / Fold open-state keyed by stable id,
  * so rows rebuilt by streaming events keep what the user expanded.
  */
-const [openFolds, setOpenFolds] = createSignal<Record<string, boolean>>({});
+const folds = new Map<string, ReturnType<typeof createSignal<boolean | undefined>>>();
+function fold(id: string) {
+  let signal = folds.get(id);
+  if (!signal) folds.set(id, signal = createSignal<boolean | undefined>(undefined));
+  return signal;
+}
 export function isFoldOpen(id: string, fallback = false): boolean {
-  const value = openFolds()[id];
-  return value === undefined ? fallback : value;
+  return fold(id)[0]() ?? fallback;
 }
 export function setFoldOpen(id: string, open: boolean): void {
-  setOpenFolds((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
+  fold(id)[1](open);
 }
 
 /** Shared click-popover behavior, independent of rendering or viewport geometry. */

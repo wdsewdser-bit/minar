@@ -1,6 +1,8 @@
+import { createLogMemo } from "./state.tsx";
+import { visibleTimer } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
@@ -100,12 +102,12 @@ const EMPTY_EVENTS: DurableEvent[] = [];
 const EMPTY_MESSAGES: TimelineMessage[] = [];
 
 export function MessageList(props: MessageListProps) {
-  const events = createMemo(() => props.session?.events ?? EMPTY_EVENTS);
+  const events = createLogMemo(() => props.session?.events ?? EMPTY_EVENTS);
   const rawMessages = createMemo(() => props.session?.messages ?? EMPTY_MESSAGES);
   const activeRunId = createMemo(() => props.session?.activeRunId ?? null);
   const pinnedItems = createMemo(() => props.session?.pinnedItems);
   const projection = createMemo(() => getSessionTimelineProjection(events()));
-  const inputRunIds = createMemo(() => projection().runIdsByUserTurn);
+  const inputRunIds = () => projection().runIdsByUserTurn;
   const messages = createMemo(() => {
     const dismissed = projection().dismissedQuotaMessages;
     const visible = dismissed.size ? rawMessages().filter((m) => m.role !== "system_notification" || !dismissed.has(m.message_id)) : rawMessages();
@@ -145,7 +147,7 @@ export function MessageList(props: MessageListProps) {
     return runId && sessionId && open ? () => open(sessionId, runId) : undefined;
   };
   /** 有持久分块的回合：正文由分块按 seq 穿插渲染，聚合消息只留页脚 / Turns rendered from durable parts. */
-  const partTurns = createMemo(() => projection().partTurns);
+  const partTurns = () => projection().partTurns;
   const footers = createMemo(() => {
     const map = new Map<string, string>();
     const ownerMap = owners();
@@ -153,7 +155,7 @@ export function MessageList(props: MessageListProps) {
     for (const m of messages()) { const o = ownerMap.get(m.message_id); if (o && pTurns.has(o) && m.role === "assistant") map.set(o, m.message_id); }
     return new Set(map.values());
   });
-  const partMessageIds = createMemo(() => projection().partMessageIds);
+  const partMessageIds = () => projection().partMessageIds;
   const pending = createMemo(() => pendingTurnTails(projection(), props.live));
   const ids = createMemo(() => {
     const ownerMap = owners();
@@ -169,7 +171,7 @@ export function MessageList(props: MessageListProps) {
     const partIds = partMessageIds();
     return new Map(props.live.filter((b) => !partIds.has(b.message_id)).map((b) => [b.message_id, b]));
   });
-  const inputDelivery = createMemo(() => projection().inputDelivery);
+  const inputDelivery = () => projection().inputDelivery;
   const lastInput = createMemo(() => {
     const list = messages();
     const delivery = inputDelivery();
@@ -186,7 +188,7 @@ export function MessageList(props: MessageListProps) {
     return turnsMap;
   });
   const pinned = createMemo(() => new Set((pinnedItems() ?? []).filter((p) => p.target_kind === "message").map((p) => p.target_id)));
-  const turnUsages = createMemo(() => projection().turnUsages);
+  const turnUsages = () => projection().turnUsages;
   const turnQuotas = createMemo(() => props.showTurnQuota === false ? new Map<string, string[]>() : turnQuotaByRun(events(), props.turnQuotaReadings));
   const notices = createMemo(() => backendNotices(events()));
   const lastAssistantByRun = createMemo(() => {
@@ -307,7 +309,7 @@ export function MessageList(props: MessageListProps) {
         </For>
         <For each={[...live().keys()]}>
           {(id) => <Show when={live().get(id)}>{(block) => (
-            <article class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} aria-live="polite" title={`流式块 rev ${block().rev}`}>
+            <article class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} title={`流式块 rev ${block().rev}`}>
               <span class="sr-only">{roleLabel(block().role)}：</span>
               <Thinking reasoning={block().reasoning} live foldId={thinkingFoldId(id)} scrollPositions={thinkingScroll} />
               <div class="msg-body"><Markdown text={block().text} /></div>
@@ -317,10 +319,10 @@ export function MessageList(props: MessageListProps) {
       </Show>
       <Show when={props.waiting}>
         {(w) => (
-          <div class="run-status" role="status">
+          <div class="run-status">
             {/* 活动在前，计时退后 / Activity leads; timings recede. */}
             <span class="act-dot is-running" aria-hidden="true" />
-            <span class="run-activity">{w().activity ?? "思考中"}{w().phase ? ` · ${zhOnly(w().phase!)}` : ""}</span>
+            <span role="status" class="run-activity">{w().activity ?? "思考中"}{w().phase ? ` · ${zhOnly(w().phase!)}` : ""}</span>
             <span class="run-elapsed">回合已运行 {formatElapsed(w().seconds)}</span>
             <Show when={typeof w().lastOutputSeconds === "number"}><span class="t run-last">最后输出 {w().lastOutputSeconds} 秒前</span></Show>
           </div>
@@ -483,17 +485,17 @@ function TurnBody(props: { events: DurableEvent[]; pending?: import("./turnCore.
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
-    if (!props.running && props.idle) return;
+    if (!props.running) return;
     setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id));
+    const id = visibleTimer(() => setNow(Date.now()), 500); onCleanup(() => id());
   });
-  const events = createMemo(() => props.events);
+  const events = createLogMemo(() => props.events);
   const pending = createMemo(() => props.pending);
   const scanTurnAux = createTurnAuxScanner(PRE_TYPES);
   const turnAux = createMemo(() => scanTurnAux(events()));
   const pre = createMemo(() => turnAux().pre);
   const parts = createMemo(() => turnAux().parts);
-  const callData = createMemo(() => turnAux().callData);
+  const callData = () => turnAux().callData;
   const liveFoldParts = new Map<string, string>();
   const liveGroupKeys = new Map<string, string>();
   const seenOutside = new Set<string>();

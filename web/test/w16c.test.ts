@@ -80,7 +80,8 @@ test("unpaired and offline UI gates actions and prominently exposes pairing and 
   assert.ok(devices.includes('if (!info?.phone_entry_ready || !info.pair_url) return ""'));
   assert.match(devices, /手机入口未就绪：未开启 LAN/);
   assert.match(app, /role="alert"/);
-  assert.ok(devices.includes("if (!untrack(pair)) void untrack(handleCreate)"));
+  assert.doesNotMatch(devices, /untrack\(handleCreate\)|void handleCreate\(\)/);
+  assert.match(devices, /onClick=\{handleCreate\}/);
   assert.ok(css.includes("font-size: clamp(32px, 7vw, 48px)"));
 });
 

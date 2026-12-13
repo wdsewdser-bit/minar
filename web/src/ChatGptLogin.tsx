@@ -1,7 +1,9 @@
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { visibleTimer } from "./visibility.ts";
+import type { FieldDrafts } from "./settingsDraft.ts";
+import { For, Show, createEffect, createSignal, onCleanup, on } from "solid-js";
 import { chatGptAuthorizationUrl, chatGptWindowLabel, type ChatGptAccount } from "./chatgptCore.ts";
 export type ChatGptAction = (method: string, params?: Record<string, unknown>, refreshOnComplete?: boolean) => Promise<Record<string, unknown>>;
-export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean }) {
+export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean; fields: FieldDrafts; saving: boolean }) {
   const [busy, setBusy] = createSignal(false);
   const [autoRotate, setAutoRotate] = createSignal(true);
   const [fastMode, setFastMode] = createSignal("team_only");
@@ -9,9 +11,9 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
   const [message, setMessage] = createSignal("");
   const [url, setUrl] = createSignal("");
   const [code, setCode] = createSignal("");
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: (() => void) | undefined;
   let disposed = false;
-  const stop = () => { clearTimeout(timer); timer = undefined; };
+  const stop = () => { timer?.(); timer = undefined; };
   onCleanup(() => { disposed = true; stop(); });
   const status = async () => {
     const value = await props.action("chatgpt.status", undefined, !!url());
@@ -21,14 +23,17 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     setFastMode(typeof value.fast_mode === "string" ? value.fast_mode : "team_only");
     const state = String(value.login_state ?? "idle");
     setMessage(state === "complete" ? "ChatGPT 已登录；模型从订阅端点获取。" : state.startsWith("pending_") ? "等待浏览器授权…" : state === "idle" ? (value.logged_in ? "ChatGPT 已登录" : "尚未登录") : state);
-    if (state.startsWith("pending_")) timer = setTimeout(() => void status().catch(fail), 2000);
+    if (state.startsWith("pending_")) timer = visibleTimer(() => void status().catch(fail), 2000, true);
     else {
       setUrl(""); setCode("");
-      if (value.logged_in) timer = setTimeout(() => void status().catch(fail), 15000);
+      if (value.logged_in) timer = visibleTimer(() => void status().catch(fail), 15000, true);
     }
   };
   const fail = (error: unknown) => { if (!disposed) { stop(); setMessage(error instanceof Error ? error.message : "ChatGPT 操作失败"); } };
-  onMount(() => { if (props.canManage) void status().catch(fail); });
+  createEffect(on(() => props.saving, saving => {
+    stop();
+    if (!saving && props.canManage) void status().catch(fail);
+  }));
   const run = async (method: "browser" | "device" | "import" | "switch" | "delete", key?: string) => {
     if (busy() || !props.canManage) return;
     setBusy(true); stop(); setUrl(""); setCode(""); setMessage("");
@@ -46,23 +51,27 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean 
     } catch (error) { fail(error); }
     finally { if (!disposed) setBusy(false); }
   };
-  const changeSetting = async (method: string, params: Record<string, unknown>) => {
-    setBusy(true); stop();
-    try {
-      await props.action(method, params);
-      await status();
-    } catch (error) { fail(error); }
-    finally { if (!disposed) setBusy(false); }
+  // The save can run after the section has unmounted. Capture the RPC callback
+  // instead of reading a disposed <Show> accessor at submission time.
+  const editRotation = (enabled: boolean) => {
+    const action = props.action;
+    props.fields.edit("rotate", "ChatGPT 自动轮换", autoRotate(), enabled,
+      () => action("chatgpt.set_auto_rotate", { enabled }));
+  };
+  const editFast = (mode: string) => {
+    const action = props.action;
+    props.fields.edit("fast", "ChatGPT Fast", fastMode(), mode,
+      () => action("chatgpt.set_fast_mode", { mode }));
   };
   return <section class="settings-group" aria-label="ChatGPT 订阅登录">
     <h3 class="group-h">ChatGPT Plus / Pro</h3>
     <p class="muted">直接使用本人的订阅，不经过 CLI 或 CPA。非公开接口可能失效；届时请手动改用 CPA 或 API key。</p>
     <p role="status">{message()}</p>
     <Show when={props.canManage} fallback={<p>需要 manage 权限才能登录或管理账户。</p>}>
-      <label class="row"><span>自动轮换</span><input type="checkbox" checked={autoRotate()} disabled={busy()} onChange={event => { const enabled = event.currentTarget.checked; event.currentTarget.checked = autoRotate(); void changeSetting("chatgpt.set_auto_rotate", { enabled }); }} /></label>
+      <label class="row"><span>自动轮换</span><input type="checkbox" checked={props.fields.read("rotate", autoRotate())} disabled={busy() || props.saving} onChange={event => editRotation(event.currentTarget.checked)} /></label>
       <label class="row">
         <div class="row-l"><div>Fast</div><div class="row-d">Fast 约 1.5 倍速，约 2 倍消耗；Team 空间本月使用 Fast 不额外消耗额度，Plus 个人空间会额外消耗。</div></div>
-        <select value={fastMode()} disabled={busy()} onChange={event => { const mode = event.currentTarget.value; event.currentTarget.value = fastMode(); void changeSetting("chatgpt.set_fast_mode", { mode }); }}>
+        <select value={props.fields.read("fast", fastMode())} disabled={busy() || props.saving} onChange={event => editFast(event.currentTarget.value)}>
           <option value="off">关</option><option value="team_only">仅 Team 号</option><option value="all">所有号</option>
         </select>
       </label>
