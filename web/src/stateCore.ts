@@ -38,10 +38,18 @@ export function blockerSummary(reason: unknown): string | undefined {
   return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
 }
 
+export function safetyBlockReason(reason: unknown): string | undefined {
+  const prefix = "safety_block: ";
+  return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
+}
+
+/** 自动重试提示 / Automatic safety-retry warnings shown in the turn, not in the alert bar. */
+export const SAFETY_RETRY_CODES: ReadonlySet<string> = new Set(["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+
 function markRunResult(messages: TimelineMessage[], runId: string | undefined, status: string, reason?: string): TimelineMessage[] {
   if (runId === undefined) return messages;
   const hasReply = messages.some(m => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
-  if (status === "failed" && blockerSummary(reason)) {
+  if (status === "failed" && (blockerSummary(reason) || safetyBlockReason(reason))) {
     return messages.map(m => m.run_id === runId ? { ...m, status: undefined, failureReason: undefined } : m);
   }
   const failed = status === "failed" || status === "uncertain";
@@ -254,7 +262,7 @@ export function compareDecimal(a: string, b: string): number {
 }
 
 /** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
-export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING"]);
+export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING", "SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
 
 const backendNoticesCache: AppendCacheEntry<{
   fixed: string[];
@@ -273,7 +281,7 @@ function eventFixedNotice(event: DurableEvent): string | null {
     return String(data.message ?? data.code ?? "Provider warning");
   }
   if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
-    return data.status === "failed" && blockerSummary(data.reason) ? null : String(data.reason ?? "Backend request failed");
+    return data.status === "failed" && (blockerSummary(data.reason) || safetyBlockReason(data.reason)) ? null : String(data.reason ?? "Backend request failed");
   }
   return null;
 }

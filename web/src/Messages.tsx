@@ -96,7 +96,7 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
 import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isQuotaWrapFinish, isWindowSwitch, orderMessagesByRun, pendingTurnTails, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
-import { blockerSummary, createTurnAuxScanner } from "./stateCore.ts";
+import { blockerSummary, createTurnAuxScanner, safetyBlockReason, SAFETY_RETRY_CODES } from "./stateCore.ts";
 import { zhOnly } from "./prefs.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSummary } from "./types.ts";
@@ -682,6 +682,9 @@ function TurnBody(props: { truncation?: import("./truncationCore.ts").Truncation
   });
   const rest = createMemo(() => events().filter((e) => !PRE_TYPES(e.type)));
   const blocker = createMemo(() => blockerSummary(events().find(e => e.type === "run.finished" && e.data.status === "failed")?.data.reason));
+  const safetyBlock = createMemo(() => safetyBlockReason(events().find(e => e.type === "run.finished" && e.data.status === "failed")?.data.reason));
+  const safetyNotes = createMemo(() => events().filter(e => e.type === "provider.warning" && SAFETY_RETRY_CODES.has(String(e.data.code ?? "")))
+    .map(e => String(e.data.message ?? "").split(" / ")[0]));
   const quotaPausedRuns = createMemo(() => [...new Set(events().filter(isQuotaWrapFinish)
     .map(e => e.run_id ?? String(e.data.run_id ?? "")))].filter(Boolean));
   return (
@@ -745,6 +748,8 @@ function TurnBody(props: { truncation?: import("./truncationCore.ts").Truncation
       <For each={quotaPausedRuns()}>
         {() => <div class="inline-note" role="status">旧回合已因额度收尾</div>}
       </For>
+      <For each={safetyNotes()}>{(note) => <div class="inline-note" role="status">{note}</div>}</For>
+      <Show when={safetyBlock()}>{(reason) => <div class="inline-note" role="status">模型确认拦截：{reason()}</div>}</Show>
       <Show when={blocker()}>{(summary) => <div class="inline-note" role="status">需要人工介入：{summary()}</div>}</Show>
       <Show when={!props.running && props.truncation}>{(info) => <TruncatedNotice reason={info().reason} onContinue={props.onContinue} busy={props.continueBusy} />}</Show>
       <Show when={props.fallbackUsage || props.fallbackQuota || props.onShowReceipt}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} onShowReceipt={props.onShowReceipt} /></Show>

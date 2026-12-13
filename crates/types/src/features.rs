@@ -569,7 +569,7 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
 }
 
 pub fn apply_rationale_schema(tool: &mut Value) {
-    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker")) { return; }
+    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker" | "report_safety_block")) { return; }
     let params = &mut tool["parameters"];
     params["properties"]["rationale"] = json!({
         "type": "string",
@@ -600,7 +600,7 @@ pub fn bridge_tool_definitions(
     tools.retain(|tool| {
         let name = tool["name"].as_str().expect("tool name");
         if readonly {
-            name == "report_blocker" || readonly_tool_allowed(name, allow_session_logs)
+            matches!(name, "report_blocker" | "report_safety_block") || readonly_tool_allowed(name, allow_session_logs)
         } else {
             !matches!(name, "effort" | "history") && !(name == "subagent" && disable_subagent)
         }
@@ -869,6 +869,21 @@ fn session_logs_tool_schema() -> Value {
     })
 }
 
+fn report_safety_block_tool_schema() -> Value {
+    json!({
+        "name": "report_safety_block",
+        "description": "Call only after a safety-classifier block notice, when you judge the blocked action really should not be done: state why and end the turn. If the block was a false positive, do not call this; just continue the original work.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": { "type": "string", "description": "Why the blocked action should not be done." }
+            },
+            "required": ["reason"],
+            "additionalProperties": false
+        }
+    })
+}
+
 fn report_blocker_tool_schema() -> Value {
     json!({
         "name": "report_blocker",
@@ -895,7 +910,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                 run_code_tool_schema(),
                 effort_tool_schema(),
                 subagent_tool_schema(),
-                report_blocker_tool_schema()
+                report_blocker_tool_schema(),
+                report_safety_block_tool_schema()
             ]
         }),
         ToolSurfaceMode::ClassicTools => json!({
@@ -1005,7 +1021,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                         "additionalProperties": false
                     }
                 },
-                report_blocker_tool_schema()
+                report_blocker_tool_schema(),
+                report_safety_block_tool_schema()
             ]
         }),
     }

@@ -826,9 +826,9 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .map(|t| t["name"].as_str().unwrap())
                                 .collect();
                             let expected: BTreeSet<_> = if enabled {
-                                vec!["effort", "job", "report", "report_blocker", "run_code", "subagent"]
+                                vec!["effort", "job", "report", "report_blocker", "report_safety_block", "run_code", "subagent"]
                             } else {
-                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "report", "report_blocker", "subagent", "write"]
+                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "report", "report_blocker", "report_safety_block", "subagent", "write"]
                             }
                             .into_iter()
                             .collect();

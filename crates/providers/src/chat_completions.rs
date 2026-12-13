@@ -708,7 +708,7 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
                 if !self.emitted_finished {
                     self.emitted_finished = true;
                     out.push(ModelEvent::Finished {
-                        finish_reason: map_chat_finish_reason(self.finish_reason.as_deref()),
+                        finish_reason: if self.refusal.values().any(|r| !r.is_empty()) && matches!(self.finish_reason.as_deref(), Some("stop") | None) { "refusal".to_owned() } else { map_chat_finish_reason(self.finish_reason.as_deref()) },
                         native_finish_reason: self.finish_reason.clone(),
                     });
                 }

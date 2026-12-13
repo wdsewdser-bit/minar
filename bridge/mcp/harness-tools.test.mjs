@@ -47,6 +47,14 @@ test('report_blocker requires summary and has an optional blocker kind', () => {
   assert.equal(blocker.inputSchema.additionalProperties, false);
 });
 
+test('report_safety_block requires a reason', () => {
+  const tool = baseline.result.tools.find(t => t.name === 'report_safety_block');
+  assert.ok(tool);
+  assert.deepEqual(tool.inputSchema.required, ['reason']);
+  assert.equal(tool.inputSchema.properties.reason.type, 'string');
+  assert.equal(tool.inputSchema.additionalProperties, false);
+});
+
 async function catalogServer(handler) {
   const server = http.createServer((req, res) => {
     const { status = 200, body } = handler(req);
@@ -246,7 +254,7 @@ test('tools/list exposes browser plus classic tools when env vars are set and to
   try {
     const list = await client.call('tools/list');
     const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'report_blocker', 'browser', 'run_code', 'report']);
+    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'report_blocker', 'report_safety_block', 'browser', 'run_code', 'report']);
 
     const readRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(readRes.result.isError, false);
