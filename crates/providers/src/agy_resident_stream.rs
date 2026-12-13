@@ -375,6 +375,8 @@ pub(super) async fn run_resident_turn_attempt(
             .max(std::time::Duration::from_millis(10)),
     );
     let tool_generation = mcp.as_ref().map(|m| m.tool_activity.generation());
+    let activity = mcp.as_ref().map(|m| m.tool_activity.clone()).unwrap_or_default();
+    let mut idle = tokio::time::Instant::now() + config.idle_timeout;
     loop {
         let line = tokio::select! { biased;
             _ = lifetime.cancelled() => None,
@@ -384,9 +386,15 @@ pub(super) async fn run_resident_turn_attempt(
                 match result { Ok(Ok(())) => { wrote = true; continue; }, other => { retire(); return FailedAfterDispatch(format!("AGY resident stdin write: {other:?}")); } }
             },
             _ = &mut acknowledgment, if !accepted => { retire(); return FailedAfterDispatch("AGY did not acknowledge the input frame".into()); },
+            _ = activity.idle_until(idle, config.idle_timeout), if accepted => {
+                retire();
+                return FailedAfterDispatch("AGY resident idle after acknowledgment; no result".into());
+            },
             line = ready.process.stdout.recv() => Some(line),
             _ = tick.tick(), if baseline.is_some() => {
+                let previous = transcript.steps.len();
                 emit_thoughts(config, &mut transcript, &mut baseline, generation, &ready.cid, prompt, &mut emitted_thought, events);
+                if transcript.steps.len() > previous { idle = tokio::time::Instant::now() + config.idle_timeout; }
                 continue;
             },
         };
@@ -435,6 +443,7 @@ pub(super) async fn run_resident_turn_attempt(
                 "AGY emitted a frame for an unexpected conversation".into(),
             );
         }
+        idle = tokio::time::Instant::now() + config.idle_timeout;
         if body["step_type"] == "user_input" {
             accepted = true;
         }

@@ -1,0 +1,26 @@
+{
+  "version": "1.0",
+  "operations": [
+    "ping",
+    "initialize",
+    "start",
+    "hot_arm",
+    "hot_park_wait",
+    "hot_fence",
+    "hot_release",
+    "hot_terminate",
+    "usage",
+    "status",
+    "capabilities",
+    "cache_baseline",
+    "restore_cache_baseline",
+    "cache_keepalive",
+    "send_turn",
+    "rewind",
+    "steer",
+    "interrupt",
+    "strip_tail",
+    "shutdown",
+    "stop"
+  ]
+}

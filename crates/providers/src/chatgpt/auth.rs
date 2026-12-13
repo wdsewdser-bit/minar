@@ -107,13 +107,14 @@ pub(super) struct AccessCredential {
     pub generation: u64,
     pub authorization_epoch: u64,
 }
+#[derive(Clone)]
 pub struct AuthManager {
     enabled: bool,
     issuer: String,
     account: String,
     keyring: Arc<dyn TokenKeyring>,
     transport: Arc<dyn OAuthTransport>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
 }
 impl AuthManager {
     pub fn new(
@@ -132,7 +133,7 @@ impl AuthManager {
             account,
             keyring,
             transport,
-            state: Mutex::new(State::default()),
+            state: Arc::new(Mutex::new(State::default())),
         })
     }
     /// 只在用户显式完成授权后安装凭据；不会隐式重新登录。
@@ -146,7 +147,7 @@ impl AuthManager {
             return Err(AuthError::Disabled);
         }
         let request = attempt.finish(callback)?;
-        let mut state = self.state.lock().await;
+        let mut state = self.state.clone().lock_owned().await;
         let tokens =
             tokio::time::timeout(Duration::from_secs(30), self.transport.exchange(request))
                 .await
@@ -166,7 +167,7 @@ impl AuthManager {
         &self.account
     }
     pub async fn invalidate(&self) {
-        let mut state = self.state.lock().await;
+        let mut state = self.state.clone().lock_owned().await;
         state.authorization_epoch += 1;
         state.cached = None;
         state.terminal = Some(AuthError::LoginRequired);
@@ -183,7 +184,7 @@ impl AuthManager {
         }
         // 锁跨刷新持有：等待者复用同一结果，轮换 refresh token 先落密钥库。
         // Hold the lock across refresh: waiters share the result; persist rotated refresh tokens first.
-        let mut state = self.state.lock().await;
+        let mut state = self.state.clone().lock_owned().await;
         if let Some(e) = &state.terminal {
             return Err(e.clone());
         }
@@ -207,7 +208,7 @@ impl AuthManager {
                 authorization_epoch: state.authorization_epoch,
             });
         }
-        self.refresh_locked(&mut state, tokens, now_secs).await
+        self.refresh_locked(state, tokens, now_secs).await
     }
     /// 同授权内复用已刷新的凭据；显式重新授权后不重放旧请求。
     /// Reuse refreshed credentials within the same authorization; never replay across explicit reauthorization.
@@ -217,7 +218,7 @@ impl AuthManager {
         authorization_epoch: u64,
         now_secs: u64,
     ) -> Result<Option<AccessCredential>, AuthError> {
-        let mut state = self.state.lock().await;
+        let state = self.state.clone().lock_owned().await;
         if state.authorization_epoch != authorization_epoch {
             return Ok(None);
         }
@@ -236,21 +237,42 @@ impl AuthManager {
                 authorization_epoch: state.authorization_epoch,
             }));
         }
-        self.refresh_locked(&mut state, tokens, now_secs)
+        self.refresh_locked(state, tokens, now_secs)
             .await
             .map(Some)
     }
     async fn refresh_locked(
         &self,
-        state: &mut State,
+        mut state: tokio::sync::OwnedMutexGuard<State>,
         tokens: TokenSet,
         now_secs: u64,
     ) -> Result<AccessCredential, AuthError> {
-        // 取消/超时可能已消耗轮换令牌，保留显式不确定错误，不重放。
-        // Cancellation/timeout may consume a rotated token; retain an explicit uncertain error, never replay.
-        state.terminal = Some(AuthError::RefreshUncertain);
-        let refreshed =
-            tokio::time::timeout(Duration::from_secs(30), self.transport.refresh(tokens)).await;
+        // A different process may already have rotated this credential.
+        let disk = self.keyring.load()?.ok_or(AuthError::LoginRequired)?;
+        self.validate_identity(&disk)?;
+        if !valid_secret(&disk.refresh_token) || !valid_secret(&disk.access_token) {
+            return Err(AuthError::InvalidTokens);
+        }
+        if disk.access_token != tokens.access_token && disk.expires_at_secs > now_secs.saturating_add(30) {
+            state.generation += 1;
+            state.cached = Some(disk.clone());
+            return Ok(AccessCredential { token: disk.access_token, generation: state.generation, authorization_epoch: state.authorization_epoch });
+        }
+        // The refresh owns the lock through persistence even if its waiter stops.
+        let manager = self.clone();
+        // The guard returns to this task so waiters wake only after the caller proceeds.
+        let (state, result) = tokio::spawn(async move {
+            let result = manager.commit_refresh(&mut state, disk, now_secs).await;
+            (state, result)
+        })
+        .await
+        .map_err(|_| AuthError::RefreshUncertain)?;
+        drop(state);
+        result
+    }
+
+    async fn commit_refresh(&self, state: &mut State, tokens: TokenSet, now_secs: u64) -> Result<AccessCredential, AuthError> {
+        let refreshed = tokio::time::timeout(Duration::from_secs(30), self.transport.refresh(tokens)).await;
         let next = match refreshed {
             Ok(Ok(t)) => t,
             Ok(Err(AuthError::Temporary)) => {
@@ -262,7 +284,7 @@ impl AuthManager {
                 state.terminal = Some(e.clone());
                 return Err(e);
             }
-            Err(_) => return Err(AuthError::RefreshUncertain),
+            Err(_) => { state.terminal = Some(AuthError::RefreshUncertain); return Err(AuthError::RefreshUncertain); }
         };
         if let Err(e) = self.validate(&next, now_secs) {
             state.terminal = Some(e.clone());

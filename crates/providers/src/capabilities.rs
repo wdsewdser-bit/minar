@@ -30,8 +30,45 @@ pub(crate) fn supports_openai_responses_developer_prefix(model_id: &str) -> bool
 pub const DEEPSEEK_FREE_POOL_MODELS: &[&str] = &["ds4.1f", "ds4.1-flash"];
 
 /// Claude 订阅桥接回退与已知可用补充清单（单一来源）/ Claude fallback and known-available lists.
-pub const CLAUDE_FALLBACK: &[&str] = &["claude-fable-5-1", "claude-opus-5-5", "claude-haiku-5-5"];
-pub const CLAUDE_KNOWN_AVAILABLE: &[&str] = &["claude-fable-5-2"];
+#[derive(Deserialize)]
+struct ClaudeModel {
+    id: String,
+    context: u64,
+    output: u64,
+    thinking: AnthropicThinkingMode,
+    prices: Option<[f64; 2]>,
+    #[serde(default)] aliases: Vec<String>,
+    #[serde(default)] fallback: bool,
+    #[serde(default)] supplemental: bool,
+    native_alias: Option<String>,
+}
+
+static MODEL_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Call before constructing the first capability table, including with --data-dir.
+pub fn set_model_data_dir(dir: &std::path::Path) {
+    let _ = MODEL_DIR.set(dir.to_owned());
+}
+
+static CLAUDE_MODELS: std::sync::LazyLock<Vec<ClaudeModel>> = std::sync::LazyLock::new(|| {
+    let home = std::env::var_os("HARNESS_HOME").map(std::path::PathBuf::from).or_else(||
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| std::path::PathBuf::from(h).join(".harness")));
+    if let Some(dir) = MODEL_DIR.get().cloned().or_else(|| home.map(|p| p.join("data"))) {
+        let path = dir.join("claude-models.json");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            match serde_json::from_str::<Vec<ClaudeModel>>(&raw) {
+                Ok(rows) if !rows.is_empty() => return rows,
+                _ => eprintln!("Invalid claude-models.json; using bundled catalog"),
+            }
+        }
+    }
+    serde_json::from_str(include_str!("claude-models.json")).expect("bundled Claude models")
+});
+
+pub static CLAUDE_FALLBACK: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(||
+    CLAUDE_MODELS.iter().filter(|m| m.fallback).map(|m| m.id.as_str()).collect());
+pub static CLAUDE_KNOWN_AVAILABLE: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(||
+    CLAUDE_MODELS.iter().filter(|m| m.supplemental).map(|m| m.id.as_str()).collect());
 
 /// 模型能力条目来源（优先级：Override > Dynamic > Builtin）/ Provenance layer for capability entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -398,6 +435,13 @@ pub struct CapabilityTable {
     entries: Vec<ModelCapabilityEntry>,
 }
 
+#[test]
+fn configured_claude_alias_requires_no_code_change() {
+    let rows: Vec<ClaudeModel> = serde_json::from_str(r#"[{"id":"claude-new","aliases":["new"],"context":65536,"output":4096,"thinking":{"kind":"none"}}]"#).unwrap();
+    let table = CapabilityTable::with_claude_models(ChannelTtlConfig::default(), &rows);
+    assert_eq!(table.normalize_claude_model("new"), "claude-new");
+}
+
 impl Default for CapabilityTable {
     fn default() -> Self {
         Self::new(ChannelTtlConfig::default())
@@ -408,63 +452,20 @@ impl CapabilityTable {
     /// 按每通道缓存 TTL 配置构建内置默认能力表（单一来源）。
     /// Construct the default unified capability table with per-channel cache TTL settings.
     pub fn new(ttl: ChannelTtlConfig) -> Self {
+        Self::with_claude_models(ttl, &CLAUDE_MODELS)
+    }
+
+    fn with_claude_models(ttl: ChannelTtlConfig, models: &[ClaudeModel]) -> Self {
         let mut entries = Vec::new();
 
-        // 1. Anthropic 原生 API 模型（保持 4 条以兼容按通道更新计数）
-        let anthropic_models = [
-            (
-                "claude-fable-5-2",
-                "claude/fable",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                None,
-                vec!["fable".to_owned()],
-            ),
-            (
-                "claude-opus-5-5",
-                "claude/opus",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                Some(TokenPrices::from_io(15.0, 75.0)),
-                vec!["opus".to_owned()],
-            ),
-            (
-                "claude-sonnet-5-5",
-                "claude/sonnet",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::BetweenTools,
-                    max_effort: AnthropicMaxEffort::High,
-                },
-                Some(TokenPrices::from_io(3.0, 15.0)),
-                vec!["sonnet".to_owned()],
-            ),
-            (
-                "claude-haiku-5-5",
-                "claude/haiku",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Disabled,
-                    max_effort: AnthropicMaxEffort::High,
-                },
-                Some(TokenPrices::from_io(1.0, 5.0)),
-                vec!["haiku".to_owned()],
-            ),
-        ];
-
-        for (model_id, alias, context_window, max_output_tokens, thinking_mode, prices, model_aliases) in
-            anthropic_models
-        {
+        // Native API models and subscription aliases share the same capability rows.
+        for model in models {
+            let Some(alias) = model.native_alias.as_deref() else { continue; };
+            let model_id = model.id.as_str();
+            let (context_window, max_output_tokens) = (model.context, model.output);
+            let thinking_mode = model.thinking;
+            let prices = model.prices.map(|[input, output]| TokenPrices::from_io(input, output));
+            let model_aliases = model.aliases.clone();
             let mut caps = RequestCapabilities::native_api(ttl.anthropic_cache_ttl_secs);
             caps.lossless_thinking_switch = false;
             let mode = ProviderThinkingMode::Anthropic(thinking_mode);
@@ -491,155 +492,12 @@ impl CapabilityTable {
         }
 
         // 2. Claude 订阅桥接模型（TTL 3600s）
-        let claude_bridge_models = [
-            (
-                "claude-fable-5",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                None,
-                vec![],
-            ),
-            (
-                "claude-fable-5-1",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                None,
-                vec![],
-            ),
-            (
-                "claude-fable-5-2",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                None,
-                vec!["fable".to_owned()],
-            ),
-            (
-                "claude-opus-4-6",
-                1_000_000_u64,
-                32_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::MaxOnly,
-                },
-                Some(TokenPrices::from_io(15.0, 75.0)),
-                vec![],
-            ),
-            (
-                "claude-opus-4-7",
-                1_000_000_u64,
-                32_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                Some(TokenPrices::from_io(15.0, 75.0)),
-                vec![],
-            ),
-            (
-                "claude-opus-4-8",
-                1_000_000_u64,
-                32_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                Some(TokenPrices::from_io(15.0, 75.0)),
-                vec![],
-            ),
-            (
-                "claude-opus-5",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                Some(TokenPrices::from_io(15.0, 75.0)),
-                vec![],
-            ),
-            (
-                "claude-opus-5-5",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
-                },
-                Some(TokenPrices::from_io(15.0, 75.0)),
-                vec!["opus".to_owned()],
-            ),
-            (
-                "claude-sonnet-4-6",
-                1_000_000_u64,
-                64_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::BetweenTools,
-                    max_effort: AnthropicMaxEffort::High,
-                },
-                Some(TokenPrices::from_io(3.0, 15.0)),
-                vec![],
-            ),
-            (
-                "claude-sonnet-5",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::BetweenTools,
-                    max_effort: AnthropicMaxEffort::High,
-                },
-                Some(TokenPrices::from_io(3.0, 15.0)),
-                vec![],
-            ),
-            (
-                "claude-sonnet-5-5",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::BetweenTools,
-                    max_effort: AnthropicMaxEffort::High,
-                },
-                Some(TokenPrices::from_io(3.0, 15.0)),
-                vec!["sonnet".to_owned()],
-            ),
-            (
-                "claude-haiku-4-5",
-                200_000_u64,
-                16_384_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Disabled,
-                    max_effort: AnthropicMaxEffort::High,
-                },
-                Some(TokenPrices::from_io(1.0, 5.0)),
-                vec![],
-            ),
-            (
-                "claude-haiku-5-5",
-                1_000_000_u64,
-                128_000_u64,
-                AnthropicThinkingMode::Adaptive {
-                    off_behavior: AnthropicOffBehavior::Disabled,
-                    max_effort: AnthropicMaxEffort::High,
-                },
-                Some(TokenPrices::from_io(1.0, 5.0)),
-                vec!["haiku".to_owned()],
-            ),
-        ];
-
-        for (model_id, context_window, max_output_tokens, thinking_mode, prices, model_aliases) in
-            claude_bridge_models
-        {
+        for model in models {
+            let model_id = model.id.as_str();
+            let (context_window, max_output_tokens) = (model.context, model.output);
+            let thinking_mode = model.thinking;
+            let prices = model.prices.map(|[input, output]| TokenPrices::from_io(input, output));
+            let model_aliases = model.aliases.clone();
             let mode = ProviderThinkingMode::Anthropic(thinking_mode);
             let supported = levels_from_thinking_mode(mode);
             let default_thinking = default_thinking_for(&supported, ThinkingLevel::Medium);

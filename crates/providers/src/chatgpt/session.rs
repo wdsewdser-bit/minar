@@ -426,7 +426,7 @@ impl ChatGptSession {
     /// metadata round trip. The actual send still authenticates normally.
     pub async fn local_account_ready(&self) -> bool {
         let _op = self.operation.lock().await;
-        self.load().is_ok() && self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire))
+        self.load().is_ok() && (self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire)) || self.can_rotate_to_another_account())
     }
 
     pub async fn status(&self) -> Result<Value, AuthError> {
@@ -454,7 +454,14 @@ impl ChatGptSession {
     }
 
     pub async fn discover(&self) -> Result<Vec<String>, AuthError> {
-        self.discover_with(Self::fetch_models).await
+        loop {
+            let result = self.discover_with(Self::fetch_models).await;
+            if let Err(ref error) = result {
+                let account = self.active()?;
+                if !account.needs_login.load(Ordering::Acquire) || !matches!(error, AuthError::LoginRequired | AuthError::RefreshUncertain)
+                    || !matches!(self.replacement_for(&account).await, Ok(Some(_))) { return result; }
+            } else { return result; }
+        }
     }
 
     async fn fetch_models(account: Account) -> Result<Value, AuthError> {
@@ -707,9 +714,11 @@ impl ChatGptSession {
         let Some(current) = accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &bound.auth)) else {
             return Err(provider_error(AuthError::LoginRequired));
         };
-        // An authentication failure is not permission to retry with a different identity.
-        if current.needs_login.load(Ordering::Acquire) || current.eligible(now) { return Ok(None); }
+        if current.eligible(now) { return Ok(None); }
         let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
+        if current.needs_login.load(Ordering::Acquire) {
+            eprintln!("[chatgpt] 当前账号需要重新登录，已跳过并切换至可用账号");
+        }
         if accounts.active.as_ref() == Some(&bound.record.key) {
             let mut index = accounts.index();
             index.active = Some(next.record.key.clone());
@@ -1099,29 +1108,27 @@ impl RequestProvider for SessionProvider {
                 session.apply_service_tier(&mut r, &account)?;
             }
             let mut replay_wire = r.clone();
-            let result = match provider.start(r.clone(), c.clone()).await {
-                Err(error) => {
-                    if matches!(error, ProviderError::AuthRequired { .. }) {
-                        account.needs_login.store(true, Ordering::Release);
-                    }
-                    if persistent { return Err(error); }
-                    let Some(next) = session.on_exhausted(&account, &error, true).await? else { return Err(error); };
-                    provider = Arc::new(session.adapter_for(&next, resolver).map_err(provider_error)?);
-                    account = next;
-                    session.apply_service_tier(&mut r, &account)?;
-                    replay_wire = r.clone();
-                    match provider.start(r, c).await {
-                        Err(error) => {
-                            if matches!(error, ProviderError::AuthRequired { .. }) {
-                                account.needs_login.store(true, Ordering::Release);
-                            }
-                            session.on_exhausted(&account, &error, false).await?;
-                            return Err(error);
-                        }
-                        ok => ok,
-                    }
-                }
-                ok => ok,
+            let mut quota_retried = false;
+            let result = loop {
+                let error = match provider.start(r.clone(), c.clone()).await {
+                    Ok(stream) => break Ok(stream),
+                    Err(error) => error,
+                };
+                let login = matches!(error, ProviderError::AuthRequired { .. });
+                if login { account.needs_login.store(true, Ordering::Release); }
+                if persistent { return Err(error); }
+                let next = if login {
+                    session.replacement_for(&account).await?
+                } else {
+                    let next = session.on_exhausted(&account, &error, !quota_retried).await?;
+                    quota_retried = true;
+                    next
+                };
+                let Some(next) = next else { return Err(error); };
+                provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
+                account = next;
+                session.apply_service_tier(&mut r, &account)?;
+                replay_wire = r.clone();
             };
             if !persistent && account.record.cooldown.is_some_and(|c| c.estimated) {
                 // Clear only this account's expired estimate, never a newer concurrent rejection.

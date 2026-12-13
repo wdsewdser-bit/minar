@@ -143,7 +143,7 @@ pub use crate::capabilities::{CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE};
 pub fn merge_claude_models(mut discovered:Vec<String>)->(Vec<String>,Vec<String>) {
     let mut supplemental=Vec::new();
     let mut seen=std::collections::BTreeSet::new();discovered.retain(|id|seen.insert(id.clone()));
-    for id in CLAUDE_KNOWN_AVAILABLE {if seen.insert((*id).to_owned()){discovered.push((*id).to_owned());supplemental.push((*id).to_owned());}}
+    for id in CLAUDE_KNOWN_AVAILABLE.iter() {if seen.insert((*id).to_owned()){discovered.push((*id).to_owned());supplemental.push((*id).to_owned());}}
     (discovered,supplemental)
 }
 pub fn discovered_claude_models(raw:&Value)->Vec<String> {
@@ -156,7 +156,7 @@ pub fn discovered_claude_models(raw:&Value)->Vec<String> {
     models
 }
 async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<String>,Value),String> {
-    let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
+    let script=crate::claude_bridge::default_claude_bridge_script().unwrap_or_else(|| "bridge/claude/main.mjs".into()).with_file_name("models.mjs");
     let mut command=harness_process::command("node");
     command.arg(script).env("HARNESS_CLAUDE_CHANNEL", channel.as_str());
     // Subscription discovery must not inherit the caller's unrelated native API overrides.
@@ -307,12 +307,12 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
         return result;
     }
     if p.kind.starts_with("claude") && channel == crate::ClaudeChannel::InteractiveCli {
-        let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
+        let script=crate::claude_bridge::default_claude_bridge_script().unwrap_or_else(|| "bridge/claude/main.mjs".into()).with_file_name("models.mjs");
         let mut command=harness_process::command("node");
         command.arg(script).arg("--interactive-status").env("HARNESS_CLAUDE_CHANNEL",channel.as_str());
         let status=probe_cli(command, Duration::from_secs(12)).await.ok().filter(|o|o.status.success()).and_then(|o|serde_json::from_slice::<Value>(&o.stdout).ok()).unwrap_or(Value::Null);
         let available=status["available"]==true;
-        result["models"]=json!(CLAUDE_FALLBACK);
+        result["models"]=json!(&*CLAUDE_FALLBACK);
         result["models_error"]=json!("交互式 CLI 不支持动态模型发现；显示静态清单，未调用 SDK");
         result["available"]=json!(available);
         result["key_set"]=json!(available);
@@ -329,7 +329,7 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
                     result["account"]=status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
                     match claude_models(channel).await {
                         Ok((models,capabilities))=>{result["models"]=json!(models);result["thinking_capabilities"]=capabilities;result["models_source"]=json!("sdk");}
-                        Err(reason)=>{result["models"]=json!(CLAUDE_FALLBACK);result["models_source"]=json!("fallback");result["models_error"]=json!(format!("回退列表：{reason}"));}
+                        Err(reason)=>{result["models"]=json!(&*CLAUDE_FALLBACK);result["models_source"]=json!("fallback");result["models_error"]=json!(format!("回退列表：{reason}"));}
                     }
                 let (models,supplemental)=merge_claude_models(serde_json::from_value(result["models"].clone()).unwrap_or_default());
                 result["models"]=json!(models);result["models_supplemental"]=json!(supplemental);

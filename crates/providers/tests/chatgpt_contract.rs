@@ -398,6 +398,34 @@ async fn explicit_authorization_validates_before_exchange_and_saves_only_to_keyr
     assert_eq!(k.writes.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
+async fn stopped_waiter_does_not_abandon_successful_refresh() {
+    let t = Arc::new(OAuthFake::new(Ok(token(1000))));
+    let k = memory(Some(token(99)));
+    let a = manager(true, k.clone(), t.clone());
+    let waiter = a.clone();
+    let task = tokio::spawn(async move { waiter.access_token(100).await });
+    t.started.notified().await;
+    task.abort();
+    let _ = task.await;
+    assert!(a.access_token(100).await.is_ok());
+    assert_eq!(k.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn refresh_reloads_another_process_rotation() {
+    let t = Arc::new(OAuthFake::new(Ok(token(1000))));
+    let k = memory(Some(token(200)));
+    let a = manager(true, k.clone(), t.clone());
+    assert!(a.access_token(100).await.is_ok());
+    let mut rotated = token(1000);
+    rotated.access_token = "rotated".into();
+    *k.tokens.lock().unwrap() = Some(rotated);
+    assert_eq!(a.access_token(190).await.unwrap(), "rotated");
+    assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn cancelled_refresh_is_not_replayed_with_old_rotating_credentials() {
     let mut f = OAuthFake::new(Ok(token(1000)));
     f.delay = std::time::Duration::from_secs(90);

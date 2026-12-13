@@ -129,6 +129,7 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     if port == 0 {
         return Err("serve requires a nonzero port".into());
     }
+    harness_providers::capabilities::set_model_data_dir(&data);
     let _keeper_owner = match keeper_ipc.as_deref() {
         Some(endpoint) if managed.is_none() => Some(hot::register_cold_brain(endpoint).await?),
         _ => None,
