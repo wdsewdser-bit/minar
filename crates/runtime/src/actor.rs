@@ -4398,8 +4398,16 @@ where
 
         // 只读探查保护与空闲边界 Squash 裁决；非 Succeeded 回合不触发只读拒绝对话，也不 Squash。
         let squash_decision = if status == RunStatus::Succeeded && turn.end_reason.is_none() {
+            // Automatic compression belongs to the window controller. Explicit
+            // transaction cuts remain available; without a tower, keep legacy squash.
+            let mut features = self.features.clone();
+            if !turn.explicit_squash_requested && features.enable_skeletal_handoff
+                && self.tower_engine.as_ref().is_some_and(|t| t.config().auto_handoff_on_force)
+            {
+                features.enable_rewind_squash = false;
+            }
             evaluate_idle_squash_policy(&IdleSquashContext {
-                features: self.features.clone(),
+                features,
                 capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
                 has_tx_start_checkpoint: turn.request.has_tx_start_checkpoint,
                 applied_file_changes: turn.applied_file_changes,

@@ -48,7 +48,7 @@ impl Account {
     }
 
     fn cooldown(&self, now: i64) -> Option<Cooldown> {
-        self.record.cooldown.filter(|c| c.until > now)
+        self.record.cooldown.filter(|c| c.until > now) // expired estimates only inform backoff
     }
     fn usage_pressure(&self, now: i64) -> Option<f64> {
         let quota = self.quota.lock().unwrap();
@@ -70,6 +70,16 @@ impl Account {
             .filter_map(|w| Some((w.used_percent, w.reset_at_ms.filter(|at| *at > now)?)));
         windows().filter(|(used, _)| *used >= 100.0).map(|(_, at)| at).max()
             .or_else(|| windows().max_by(|a,b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
+    }
+}
+
+impl Cooldown {
+    fn from_reset(now: i64, reset: Option<i64>, previous: Option<Self>) -> Self {
+        let attempts = if reset.is_some() { 0 } else {
+            previous.filter(|c| c.estimated).map_or(1, |c| c.attempts.saturating_add(1))
+        };
+        Self { until: reset.unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(attempts))),
+            estimated: reset.is_none(), attempts }
     }
 }
 
@@ -103,7 +113,7 @@ impl Accounts {
             .filter_map(|a| a.cooldown(now).or_else(|| {
                 a.usage_pressure(now).filter(|used| *used >= 100.0)?;
                 let reset = a.quota_reset(now);
-                Some(Cooldown { until: reset.unwrap_or(now + 300_000), estimated: reset.is_none() })
+                Some(Cooldown::from_reset(now, reset, a.record.cooldown))
             })).min_by_key(|c| c.until)
         else { return provider_error(AuthError::LoginRequired); };
         let at = chrono::DateTime::from_timestamp_millis(recovery.until).map(|t| t.to_rfc3339()).unwrap_or_else(|| recovery.until.to_string());
@@ -722,7 +732,7 @@ impl ChatGptSession {
         let reset = crate::quota_reset_from_message(message, now)
             .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
             .or_else(|| failed.quota_reset(now));
-        let cooldown = Cooldown { until: reset.unwrap_or(now + 300_000), estimated: reset.is_none() };
+        let cooldown = Cooldown::from_reset(now, reset, accounts.entries[position].record.cooldown);
         let mut index = accounts.index();
         index.accounts[position].cooldown = Some(cooldown);
         let next = accounts.alternate(failed, now).cloned();
@@ -1113,6 +1123,17 @@ impl RequestProvider for SessionProvider {
                 }
                 ok => ok,
             };
+            if !persistent && account.record.cooldown.is_some_and(|c| c.estimated) {
+                // Clear only this account's expired estimate, never a newer concurrent rejection.
+                let _op = session.operation.lock().await;
+                let mut accounts = session.accounts.lock().unwrap();
+                if let Some(i) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &account.auth)
+                    && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms())) {
+                    let mut index = accounts.index();
+                    index.accounts[i].cooldown = None;
+                    if session.storage.store_index(&index).is_ok() { accounts.entries[i].record.cooldown = None; }
+                }
+            }
             account.needs_login.store(false, Ordering::Release);
             let account_ref = metering_account_ref(&account.record.key);
             if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_,_)| k == &key) {

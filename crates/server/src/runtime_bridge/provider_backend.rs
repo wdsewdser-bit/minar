@@ -1102,7 +1102,9 @@ impl ProviderRegistry {
                         || (resume_ref.is_none()
                             && claude.claude_session_id(&session_id).is_none()),
                 )?;
-                opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip);
+                // Idle transcript stripping must not rewrite a window owned by handoff or squash.
+                opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip
+                    && !f.enable_skeletal_handoff && !f.enable_rewind_squash);
                 if let Some(window) = &window {
                     let live_native = claude.claude_session_id(&session_id);
                     let native = (!reset && pending_rewind.is_none()).then(|| live_native.as_deref().or(resume_ref.as_deref())).flatten();

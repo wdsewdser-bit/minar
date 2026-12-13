@@ -191,6 +191,9 @@ pub struct TowerEngine {
     config: ContextAssemblyConfig,
     base_config: ContextAssemblyConfig,
     local_data_bytes: u64,
+    // Retain standing layers and the matching tool catalog together. The canonical
+    // request restores this cache after restart without a second copy in snapshots.
+    epoch_prefix: Option<(u64, Vec<String>, serde_json::Value)>,
     delegation_tools_schema: Option<serde_json::Value>,
     state: TowerStateSnapshot,
 }
@@ -201,13 +204,14 @@ impl TowerEngine {
             base_config: config.clone(),
             config,
             local_data_bytes: 0,
+            epoch_prefix: None,
             delegation_tools_schema: None,
             state: TowerStateSnapshot::default(),
         }
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
-        Self { base_config: config.clone(), config, local_data_bytes: 0, state, delegation_tools_schema: None }
+        Self { base_config: config.clone(), config, local_data_bytes: 0, state, epoch_prefix: None, delegation_tools_schema: None }
     }
 
     /// 每次路由后更新容量，离开 AGY 时恢复原配置 / Refresh after routing; restore base policy when leaving AGY.
@@ -263,6 +267,8 @@ impl TowerEngine {
                 || s.contains("写清为什么执行这一步、已排除的方案和预期结果")
         }) || value["tools_schema"].to_string().contains("alternatives already ruled out") {
             self.state.legacy_prompt_prefix=Some((self.state.epoch_no,layers,value["tools_schema"].clone()));
+        } else if value["tools_schema"].is_object() && self.epoch_prefix.is_none() {
+            self.epoch_prefix = Some((self.state.epoch_no, layers, value["tools_schema"].clone()));
         }
     }
 
@@ -356,9 +362,17 @@ impl TowerEngine {
         }
         if let Some((_, layers, schema)) = &self.state.legacy_prompt_prefix {
             harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers.clone(), schema.clone());
+        } else if let Some((_, layers, _)) = self.epoch_prefix.as_ref().filter(|p| p.0 == self.state.epoch_no) {
+            // Layers stay byte-stable within an epoch; the tool catalog must follow live
+            // MCP changes (reconnect adding a tool has to reach the model immediately).
+            let schema = assembled.tools_schema.clone();
+            harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers.clone(), schema);
         } else if let Some(schema) = &self.delegation_tools_schema {
             let layers = assembled.system_layers.clone();
             harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers, schema.clone());
+        }
+        if self.state.legacy_prompt_prefix.is_none() && self.epoch_prefix.as_ref().is_none_or(|p| p.0 != self.state.epoch_no) {
+            self.epoch_prefix = Some((self.state.epoch_no, assembled.system_layers.clone(), assembled.tools_schema.clone()));
         }
         self.state.last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
         self.state.last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
