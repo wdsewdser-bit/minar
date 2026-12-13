@@ -3,6 +3,7 @@ import { sessionGroupPref, setSessionGroupPref, type SessionGroupPref } from "./
 import { shortWorkspaceLabel } from "./state.tsx";
 import type { SessionView } from "./types.ts";
 import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
+import { sessionSortAtMs } from "./stateCore.ts";
 import { Dialog, Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 
 export interface SessionPanelProps {
@@ -48,7 +49,7 @@ export function SessionPanel(props: SessionPanelProps) {
   });
   const byId = createMemo(() => new Map(list().map((s) => [s.session_id, s])));
   const ids = createMemo(() => list().map((s) => s.session_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
-  const groupOf = (id: string) => sessionGroupPref() === "project" ? projectOf(byId().get(id)) : activityGroup(byId().get(id)?.lastActivityAtMs, props.nowMs);
+  const groupOf = (id: string) => sessionGroupPref() === "project" ? projectOf(byId().get(id)) : activityGroup(sessionSortAtMs(byId().get(id)), props.nowMs);
   const emptyText = () =>
     query().trim() ? `没有匹配“${query().trim()}”的会话` : archivedView() ? "没有已归档的会话" : "还没有会话，点上方“新建会话”开始";
 

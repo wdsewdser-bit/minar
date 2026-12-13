@@ -299,6 +299,8 @@ export interface SessionDirectoryItem {
   created_at_ms?: number;
   updated_at_ms?: number;
   last_active_at_ms?: number;
+  /** 用户最后一次发消息的时间 / When the user last sent a message. */
+  last_user_at_ms?: number | null;
   last_event_gseq?: string;
   active_run_id?: string | null;
 }
@@ -395,6 +397,8 @@ export interface SessionView {
   workspacePath?: string;
   archived?: boolean;
   lastActivityAtMs?: number;
+  /** 用户最后一次发消息的时间，侧栏按它排序 / Last user message time; drives sidebar order. */
+  lastUserAtMs?: number;
   lastEventGseq?: string;
   session_id: string;
   title: string;

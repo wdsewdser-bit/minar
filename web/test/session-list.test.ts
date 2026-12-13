@@ -322,3 +322,22 @@ test("session.directory_synced and session.created store workspaces and session 
   assert.equal(state.sessions.s2.workspaceId, "D:/Other");
   assert.equal(state.sessions.s2.workspacePath, "D:/Other");
 });
+
+test("sidebar order follows the user's last message, not assistant streaming", () => {
+  let state = reduceState(createInitialState(), { type: "session.directory_synced", items: [
+    { session_id: "a", seq: "1", last_event_gseq: "1", last_active_at_ms: 100, last_user_at_ms: 100 },
+    { session_id: "b", seq: "2", last_event_gseq: "2", last_active_at_ms: 200, last_user_at_ms: 200 },
+  ] });
+  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["b", "a"]);
+  // 助手在 a 里流式输出：顺序不变 / Assistant output in a must not move it up.
+  state = reduceState(state, { type: "event.received", event: makeEvt(3, "a", "message.started", 900, { message_id: "m1", role: "assistant" }) } as never);
+  assert.equal(state.sessions.a.lastActivityAtMs, 900);
+  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["b", "a"]);
+  // 系统通知不算用户发言 / System notifications do not count.
+  state = reduceState(state, { type: "event.received", event: makeEvt(4, "a", "input.enqueued", 950, { input_id: "n", role: "system_notification" }) } as never);
+  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["b", "a"]);
+  // 用户在 a 发消息：a 置顶 / A user message moves a to the top.
+  state = reduceState(state, { type: "event.received", event: makeEvt(5, "a", "input.enqueued", 1000, { input_id: "u", message_id: "u" }) } as never);
+  assert.equal(state.sessions.a.lastUserAtMs, 1000);
+  assert.deepEqual(sortSessions(Object.values(state.sessions)).map((s) => s.session_id), ["a", "b"]);
+});

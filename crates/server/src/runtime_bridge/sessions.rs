@@ -14,7 +14,9 @@ pub(super) const SESSION_LIST_SQL: &str = "SELECT s.id, s.workspace_id, w.path_d
                                  s.updated_at_ms) AS last_active_at_ms,
                         COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq,
                         (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id,
-                        COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra
+                        COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra,
+                        (SELECT MAX(e.at_ms) FROM event e WHERE e.stream_id = s.id AND e.type='input.enqueued'
+                           AND COALESCE(json_extract(e.payload_json,'$.role'),'user')='user') AS last_user_at_ms
                  FROM session s
                  JOIN stream st ON st.id = s.id
                  LEFT JOIN workspace w ON w.id = s.workspace_id
@@ -23,6 +25,7 @@ pub(super) const SESSION_LIST_SQL: &str = "SELECT s.id, s.workspace_id, w.path_d
                    AND (?2 IS NULL OR (?2 = 1 AND s.state = 'archived') OR (?2 = 0 AND s.state <> 'archived'))
                    AND (?4 IS NULL OR last_event_gseq > ?4)
                  ORDER BY CASE WHEN ?4 IS NOT NULL THEN last_event_gseq END ASC,
+                           COALESCE(last_user_at_ms, s.created_at_ms) DESC,
                            last_active_at_ms DESC, last_event_gseq DESC, s.id DESC
                  LIMIT ?3";
 pub(super) const WORKSPACE_LIST_SQL: &str = "SELECT w.id, w.path_display, w.created_at_ms,
@@ -415,6 +418,8 @@ impl RuntimeService {
                     "last_event_gseq": last_event_gseq.to_string(),
                     "active_run_id": r.get::<_, Option<String>>(14)?,
                     "ultra": r.get::<_, bool>(15)?,
+                    // 侧栏按用户最后发言排序，助手输出不改变顺序 / Sidebar order follows the user's last message.
+                    "last_user_at_ms": r.get::<_, Option<i64>>(16)?,
                 }));
             }
 

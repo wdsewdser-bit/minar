@@ -346,10 +346,20 @@ export function createEmptySession(sessionId: string, title?: string): SessionVi
 }
 
 
-/** 按上次活跃时间倒序排列会话，同毫秒按事件 gseq 倒序 / Sort sessions by last activity descending. */
+/**
+ * 侧栏排序时间：用户最后发消息的时间；没发过消息时退回最近活跃时间。
+ * 助手的流式输出不改变顺序，多个会话同时运行时不会来回跳。
+ * Sidebar sort time: the user's last message, falling back to last activity, so assistant
+ * streaming in several running sessions does not reshuffle the list.
+ */
+export function sessionSortAtMs(s: Pick<SessionView, "lastUserAtMs" | "lastActivityAtMs"> | undefined): number | undefined {
+  return s?.lastUserAtMs ?? s?.lastActivityAtMs;
+}
+
+/** 按用户最后发消息时间倒序排列会话，同毫秒按事件 gseq 倒序 / Sort sessions by last user message descending. */
 export function sortSessions(sessions: SessionView[]): SessionView[] {
   return [...sessions].sort((a, b) => {
-    const timeDiff = (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
+    const timeDiff = (sessionSortAtMs(b) ?? 0) - (sessionSortAtMs(a) ?? 0);
     if (timeDiff !== 0) return timeDiff;
     const gseqDiff = compareDecimal(b.lastEventGseq ?? "0", a.lastEventGseq ?? "0");
     if (gseqDiff !== 0) return gseqDiff;
@@ -683,6 +693,10 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
     ...session,
     events,
     lastActivityAtMs: Math.max(session.lastActivityAtMs??0,evt.at_ms),
+    lastUserAtMs:
+      evt.type === "input.enqueued" && (evt.data?.role ?? "user") === "user"
+        ? Math.max(session.lastUserAtMs ?? 0, evt.at_ms)
+        : session.lastUserAtMs,
     lastEventGseq:
       compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0
         ? evt.gseq
@@ -1360,6 +1374,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           prev.lastActivityAtMs ?? 0,
           item.last_active_at_ms ?? item.updated_at_ms ?? 0,
         );
+        const lastUserAtMs = Math.max(prev.lastUserAtMs ?? 0, item.last_user_at_ms ?? 0);
         const lastEventGseq =
           item.last_event_gseq &&
           compareDecimal(item.last_event_gseq, prev.lastEventGseq ?? "0") > 0
@@ -1387,6 +1402,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
                 ? true
                 : prev.archived,
           lastActivityAtMs: lastActivityAtMs > 0 ? lastActivityAtMs : prev.lastActivityAtMs,
+          lastUserAtMs: lastUserAtMs > 0 ? lastUserAtMs : prev.lastUserAtMs,
           lastEventGseq,
           lastSeq,
         };
