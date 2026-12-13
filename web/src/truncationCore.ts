@@ -6,7 +6,7 @@ import type { DurableEvent } from "./types.ts";
 
 /** 表示“输出到上限被截断”的结束原因 / Finish reasons that mean the answer hit an output limit. */
 const TRUNCATED_REASONS = new Set(["max_tokens", "max_output_tokens", "length", "truncated", "output_limit", "token_limit", "max_turn_tokens"]);
-const REASON_FIELDS = ["stop_reason", "finish_reason", "truncation_reason"] as const;
+const REASON_FIELDS = ["truncation", "reason", "stop_reason", "finish_reason", "truncation_reason"] as const;
 
 export const CONTINUE_TEXT = "继续";
 
