@@ -91,15 +91,15 @@ impl Record {
         for saved in std::iter::once(&self.group).chain(&self.members) {
             if let Some(current) = live.iter().find(|m| m.pid == saved.pid) {
                 if current.start != saved.start {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "background process start time differs from registration"));
+                    // A reused leader identifies a different group. Other PIDs can churn.
+                    if saved.pid == pgid { return Ok(false); }
+                    continue;
                 }
                 verified = true;
             }
         }
-        if !verified {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "background group has no verifiable registered member"));
-        }
-        Ok(true)
+        // Never signal an unrelated group. A successful scan with no match is stale.
+        Ok(verified)
     }
 }
 

@@ -260,7 +260,11 @@ fn resolve_workspace_path_impl(
 
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        if is_reparse_or_symlink(&meta) {
+                        #[cfg(windows)]
+                        let junction = is_directory_link(&cur, &meta);
+                        #[cfg(not(windows))]
+                        let junction = false;
+                        if junction || is_reparse_or_symlink(&meta) {
                             symlink_hops += 1;
                             if symlink_hops > MAX_SYMLINK_HOPS {
                                 return Err(ToolsError::PathEscape {
@@ -339,19 +343,16 @@ fn resolve_workspace_path_impl(
         key,
     })
 }
+#[cfg(windows)]
+fn is_directory_link(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // A junction has a link target; cloud placeholders do not.
+    meta.is_dir() && meta.file_attributes() & 0x400 != 0 && fs::read_link(path).is_ok()
+}
+
 pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+    // Directory junctions are handled separately; a reparse attribute alone is not a link.
+    meta.file_type().is_symlink()
 }
 
 fn verify_existing_ancestor(
@@ -485,6 +486,20 @@ impl HashReader {
         Ok(BufReader::new(Self { file: fs::File::open(path)?, hash: blake3::Hasher::new(), bytes: 0 }))
     }
 }
+// Only a non-UTF-8 file needs a second pass. Rewind the same handle, retaining
+// the hash of the original bytes, not the transcoded text used for line numbers.
+fn decode_again(reader: &mut BufReader<HashReader>) -> Result<io::Cursor<Vec<u8>>, ToolsError> {
+    use std::io::Seek;
+    let inner = reader.get_mut();
+    inner.file.rewind()?;
+    inner.hash.reset();
+    inner.bytes = 0;
+    let mut bytes = Vec::new();
+    inner.read_to_end(&mut bytes)?;
+    let (text, _) = crate::text_codec::decode(&bytes)?;
+    Ok(io::Cursor::new(text.into_bytes()))
+}
+
 impl Read for HashReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.file.read(buf)?;
@@ -525,29 +540,48 @@ pub fn read_file_with_cancel(
         return Err(ToolsError::InvalidArgument(format!("end line ({end}) must be >= start line ({start})")));
     }
     let mut reader = HashReader::open(&wp.abs)?;
+    let mut decoded = None;
     let mut total_lines = 0;
     let mut raw = Vec::new();
-    let mut content = String::new();
-    let mut numbered_content = String::new();
+    // Bound both renderings during the scan, without shortening the digest or line count.
+    // read_many charges the full serialized result against its shared 1 MiB limit.
+    const LIMIT: usize = 1024 * 1024;
+    let mut content = crate::output_limit::Capture::default();
+    let mut numbered_content = crate::output_limit::Capture::default();
     let mut outline = Vec::new();
     let mut numbered = false;
-    while reader.read_until(b'\n', &mut raw)? != 0 {
+    loop {
+        let input: &mut dyn BufRead = match &mut decoded {
+            Some(text) => text,
+            None => &mut reader,
+        };
+        if input.read_until(b'\n', &mut raw)? == 0 { break; }
         total_lines += 1;
         if total_lines & 0xff == 0 {
             check_cancelled(cancel, "read cancelled during line scan")?;
         }
-        let line = std::str::from_utf8(&raw).map_err(|_|
-            ToolsError::InvalidArgument(format!("file {} is not valid UTF-8", wp.display)))?;
-        if opts.outline_only {
-            if is_outline_symbol(line.trim()) {
-                outline.push(OutlineEntry { line: total_lines, text: strip_line_ending(line).to_owned() });
-            }
-        } else if (start..=end).contains(&total_lines) {
-            use std::fmt::Write as _;
-            content.push_str(line);
-            if numbered { numbered_content.push('\n'); }
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            decoded = Some(decode_again(&mut reader)?);
+            raw.clear();
+            total_lines = 0;
+            content = Default::default();
+            numbered_content = Default::default();
+            numbered = false;
+            outline.clear();
+            continue;
+        };
+        let selected = if opts.outline_only { is_outline_symbol(line.trim()) } else { (start..=end).contains(&total_lines) };
+        if selected {
+            let body = strip_line_ending(line);
+            if numbered { numbered_content.push(b"\n", LIMIT); }
             numbered = true;
-            let _ = write!(numbered_content, "{total_lines}: {}", strip_line_ending(line));
+            numbered_content.push(format!("{total_lines}: ").as_bytes(), LIMIT);
+            numbered_content.push(body.as_bytes(), LIMIT);
+            if !opts.outline_only {
+                content.push(line.as_bytes(), LIMIT);
+            } else if !numbered_content.truncated() {
+                outline.push(OutlineEntry { line: total_lines, text: body.to_owned() });
+            }
         }
         raw.clear();
     }
@@ -556,9 +590,9 @@ pub fn read_file_with_cancel(
         return Err(ToolsError::InvalidArgument(format!(
             "start line ({start}) is past EOF ({} has {total_lines} lines)", wp.display)));
     }
-    if opts.outline_only {
-        numbered_content = outline.iter().map(|o| format!("{}: {}", o.line, o.text)).collect::<Vec<_>>().join("\n");
-    }
+    if numbered_content.truncated() { outline.clear(); }
+    let content = String::from_utf8_lossy(&content.finish(LIMIT).0).into_owned();
+    let numbered_content = String::from_utf8_lossy(&numbered_content.finish(LIMIT).0).into_owned();
     let reader = reader.into_inner();
     let blake3 = reader.hash.finalize().to_hex().to_string();
     Ok(ReadResult {
@@ -787,6 +821,7 @@ pub fn grep_workspace_with_cancel(
             if !explicit_file && meta.len() > MAX_GREP_FILE_BYTES { return Ok(Err("file exceeds recursive grep size limit")); }
             let Ok(mut reader) = HashReader::open(&abs_path) else { return Ok(Err("file unreadable")); };
             let mut raw = Vec::new();
+            let mut decoded = None;
             let mut before = std::collections::VecDeque::new();
             let mut found: Vec<GrepMatch> = Vec::new();
             // Indices of matches that still need trailing context.
@@ -795,7 +830,11 @@ pub fn grep_workspace_with_cancel(
             let mut more = false;
             loop {
                 check_cancelled(cancel, "grep cancelled during line scan")?;
-                let mut bounded = (&mut reader).take(MAX_GREP_FILE_BYTES + 1);
+                let input: &mut dyn BufRead = match &mut decoded {
+                    Some(text) => text,
+                    None => &mut reader,
+                };
+                let mut bounded = input.take(MAX_GREP_FILE_BYTES + 1);
                 match bounded.read_until(b'\n', &mut raw) {
                     Ok(0) => break,
                     Ok(_) if raw.len() as u64 > MAX_GREP_FILE_BYTES => return Ok(Err("line exceeds grep size limit")),
@@ -803,7 +842,20 @@ pub fn grep_workspace_with_cancel(
                     _ => {}
                 }
                 line += 1;
-                let Ok(text) = std::str::from_utf8(&raw) else { return Ok(Err("not UTF-8 text")); };
+                let Ok(text) = std::str::from_utf8(&raw) else {
+                    if raw.contains(&0) && !(line == 1 && (raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]))) {
+                        return Ok(Err("binary file"));
+                    }
+                    let Ok(text) = decode_again(&mut reader) else { return Ok(Err("unknown text encoding")); };
+                    decoded = Some(text);
+                    raw.clear();
+                    before.clear();
+                    found.clear();
+                    pending.clear();
+                    line = 0;
+                    more = false;
+                    continue;
+                };
                 if raw.contains(&0) { return Ok(Err("binary file")); }
                 let text = strip_line_ending(text);
                 while pending.front().is_some_and(|&i| line - found[i].line > opts.context_lines) {
@@ -904,6 +956,8 @@ fn collect_files_with_cancel(
                 return false;
             }
             if entry_meta.is_dir() {
+                #[cfg(windows)]
+                if is_directory_link(entry.path(), &entry_meta) { return false; }
                 if let Some(name) = entry.file_name().to_str() {
                     if matches!(name, ".git" | "target" | "node_modules" | ".venv") {
                         return false;
@@ -1006,9 +1060,7 @@ pub fn resolve_edit_args(
     }
     let bytes = fs::read(&wp.abs)?;
     let (_, rev_short) = compute_blake3(&bytes);
-    let text = String::from_utf8(bytes).map_err(|_| {
-        ToolsError::InvalidArgument(format!("file {} is not valid UTF-8", wp.display))
-    })?;
+    let (text, _) = crate::text_codec::decode(&bytes)?;
     let mut hunks = Vec::with_capacity(raw.len());
     for h in raw {
         if !is_string_hunk(&h) {
@@ -1073,9 +1125,8 @@ pub fn prepare_edit(
     }
     let before_bytes = fs::read(&wp.abs)?;
     let (before_blake3, before_rev_short) = compute_blake3(&before_bytes);
-    let before_text = String::from_utf8(before_bytes.clone()).map_err(|_| {
-        ToolsError::InvalidArgument(format!("file {} is not valid UTF-8", wp.display))
-    })?;
+    let (before_text, encoding) = crate::text_codec::decode(&before_bytes)?;
+    let crlf = before_text.contains("\r\n") && before_text.matches("\r\n").count() == before_text.matches('\n').count();
     let lines = split_lines_preserve_ending(&before_text);
     let total_lines = lines.len();
 
@@ -1178,7 +1229,8 @@ pub fn prepare_edit(
         let (match_count, _) = anchor_matches(&range_text, &hunk.old_anchor);
 
         let updated_slice = if match_count == 1 {
-            range_text.replacen(&hunk.old_anchor, &hunk.new_text, 1)
+            let new_text = if crlf { hunk.new_text.replace("\r\n", "\n").replace('\n', "\r\n") } else { hunk.new_text.clone() };
+            range_text.replacen(&hunk.old_anchor, &new_text, 1)
         } else if match_count == 0 {
             if let Some(fallback_slice) =
                 replace_anchor_with_eol_fallback(&range_text, &hunk.old_anchor, &hunk.new_text)
@@ -1221,7 +1273,7 @@ pub fn prepare_edit(
         out_text.push_str(line);
     }
 
-    let after_bytes = out_text.as_bytes().to_vec();
+    let after_bytes = encoding.encode(&out_text)?;
     let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
     let unified_diff = build_unified_diff(&wp.display, &before_text, &out_text);
 
@@ -1276,11 +1328,13 @@ pub fn prepare_write(
     if opts.expected_rev.as_deref().is_some_and(|s| s.trim().is_empty()) {
         opts.expected_rev = None;
     }
+    let mut encoding = crate::text_codec::Encoding::Utf8;
     let (operation, before_bytes, before_blake3, before_rev_short, before_text) = if wp.abs.exists()
     {
         let raw = fs::read(&wp.abs)?;
         let (full, short) = compute_blake3(&raw);
-        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (text, detected) = crate::text_codec::decode(&raw)?;
+        encoding = detected;
         let lines = split_lines_preserve_ending(&text);
         let total_lines = lines.len();
 
@@ -1372,7 +1426,9 @@ pub fn prepare_write(
         (ChangeOperation::Create, None, None, None, String::new())
     };
 
-    let after_bytes = content.as_bytes().to_vec();
+    let normalized = crate::text_codec::match_eol(&before_text, content);
+    let content = normalized.as_str();
+    let after_bytes = encoding.encode(content)?;
     let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
     let unified_diff = build_unified_diff(&wp.display, &before_text, content);
 

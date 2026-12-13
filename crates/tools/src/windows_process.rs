@@ -37,19 +37,34 @@ pub struct DecodedOutput {
 /// 将任意原始字节安全解码为 UTF-8（遇到非 UTF-8 字节使用 U+FFFD 替换并标记 lossy=true，绝不报错崩溃）。
 /// Decode arbitrary raw bytes into UTF-8 safely (replaces invalid sequences with U+FFFD and flags lossy=true).
 pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
+    // Detached cmd can keep its original OEM page even after chcp. Only try
+    // OEM on a line without any valid multibyte UTF-8, never on a whole stream.
     #[cfg(windows)]
     if std::str::from_utf8(raw).is_err() {
         use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
-        if let Ok(len) = i32::try_from(raw.len()) {
-            // Detached cmd.exe can retain the OEM page even after chcp; decode strictly, never guess invalid bytes.
-            let n = unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, raw.as_ptr(), len, std::ptr::null_mut(), 0) };
-            if n > 0 {
-                let mut wide = vec![0u16; n as usize];
-                if unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, raw.as_ptr(), len, wide.as_mut_ptr(), n) } == n {
-                    if let Ok(text) = String::from_utf16(&wide) { return DecodedOutput { text, lossy: false, raw: raw.to_vec() }; }
+        let mut text = String::new();
+        let mut lossy = false;
+        for line in raw.split_inclusive(|b| *b == b'\n') {
+            if let Ok(valid) = std::str::from_utf8(line) {
+                text.push_str(valid);
+                continue;
+            }
+            if line.utf8_chunks().all(|chunk| chunk.valid().is_ascii()) {
+                if let Ok(len) = i32::try_from(line.len()) {
+                    let mut wide = vec![0; line.len()];
+                    let n = unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, line.as_ptr(), len, wide.as_mut_ptr(), len) };
+                    if n > 0 {
+                        if let Ok(valid) = String::from_utf16(&wide[..n as usize]) {
+                            text.push_str(&valid);
+                            continue;
+                        }
+                    }
                 }
             }
+            text.push_str(&String::from_utf8_lossy(line));
+            lossy = true;
         }
+        return DecodedOutput { text, lossy, raw: raw.to_vec() };
     }
     match std::str::from_utf8(raw) {
         Ok(valid) => DecodedOutput {
@@ -63,6 +78,14 @@ pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
             raw: raw.to_vec(),
         },
     }
+}
+
+#[test]
+fn bad_byte_keeps_utf8_around_it() {
+    let raw = ["中文".as_bytes(), &[0xff], "结尾".as_bytes()].concat();
+    let decoded = decode_raw_output(&raw);
+    assert!(decoded.lossy);
+    assert_eq!(decoded.text, "中文�结尾");
 }
 
 /// 可注入的 Windows Job Object 加入接口（用于测试模拟父 Job 限制导致加入失败时的降级路径）。
@@ -181,9 +204,8 @@ pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
     cancelled: &AtomicBool,
     handle_slot: &Mutex<Option<usize>>,
     progress: Option<crate::jobs::JobOutputTail>,
-) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut truncated = false;
+    capture: &Mutex<crate::output_limit::Capture>,
+) {
     let mut buf = [0u8; 8192];
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -193,16 +215,7 @@ pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
             Ok(0) => break,
             Ok(n) => {
                 if let Some(tail) = &progress { tail.push(&buf[..n]); }
-                if out.len() < max_bytes {
-                    let remaining = max_bytes - out.len();
-                    let take = n.min(remaining);
-                    out.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
-                    truncated = true;
-                }
+                capture.lock().unwrap().push(&buf[..n], max_bytes);
             }
             Err(_) => break,
         }
@@ -213,7 +226,6 @@ pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
         *guard = None;
     }
     drop(pipe);
-    (out, truncated)
 }
 
 #[cfg(windows)]
@@ -718,7 +730,9 @@ mod win_impl {
     /// 构造可取消的管道读取任务（支持通过 CancelIoEx 唤醒阻塞 ReadFile）。
     /// Spawn a cancellable pipe reader supporting CancelIoEx wakeup.
     pub(crate) struct PipeReaderHandle {
-        pub(crate) rx: mpsc::Receiver<(Vec<u8>, bool)>,
+        pub(crate) rx: mpsc::Receiver<()>,
+        capture: Arc<Mutex<crate::output_limit::Capture>>,
+        cap: usize,
         pub(crate) join: Option<JoinHandle<()>>,
         pub(crate) cancelled: Arc<AtomicBool>,
         pub(crate) handle_slot: Arc<Mutex<Option<usize>>>,
@@ -736,19 +750,21 @@ mod win_impl {
             let handle_slot = Arc::new(Mutex::new(Some(raw)));
             let (tx, rx) = mpsc::sync_channel(1);
 
+            let capture = Arc::new(Mutex::new(crate::output_limit::Capture::default()));
+            let sink = capture.clone();
             let c_flag = Arc::clone(&cancelled);
             let slot = Arc::clone(&handle_slot);
             let join = std::thread::spawn(move || {
                 let res = if poll {
-                    read_pipe_bounded_with_cancel(PollPipe(pipe, c_flag.clone()), max_bytes, &c_flag, &slot, progress)
+                    read_pipe_bounded_with_cancel(PollPipe(pipe, c_flag.clone()), max_bytes, &c_flag, &slot, progress, &sink)
                 } else {
-                    read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot, progress)
+                    read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot, progress, &sink)
                 };
                 let _ = tx.send(res);
             });
 
             Self {
-                rx,
+                rx, capture, cap: max_bytes,
                 join: Some(join),
                 cancelled,
                 handle_slot,
@@ -766,24 +782,28 @@ mod win_impl {
             }
         }
 
+        fn snapshot(&self) -> (Vec<u8>, bool) {
+            std::mem::take(&mut *self.capture.lock().unwrap()).finish(self.cap)
+        }
+
         pub(crate) fn collect_until(
             mut self,
             deadline: Instant,
         ) -> Result<(Vec<u8>, bool), Self> {
             let rem = deadline.saturating_duration_since(Instant::now());
-            if let Ok(res) = self.rx.recv_timeout(rem) {
+            if let Ok(()) = self.rx.recv_timeout(rem) {
                 if let Some(j) = self.join.take() {
                     let _ = j.join();
                 }
-                return Ok(res);
+                return Ok(self.snapshot());
             }
             // 到期仍未结束，主动取消 I/O 并给极短宽限等待读线程退出 / Cancel I/O on deadline and grant short grace.
             self.cancel_io();
-            if let Ok(res) = self.rx.recv_timeout(Duration::from_millis(60)) {
+            if let Ok(()) = self.rx.recv_timeout(Duration::from_millis(60)) {
                 if let Some(j) = self.join.take() {
                     let _ = j.join();
                 }
-                return Ok(res);
+                return Ok(self.snapshot());
             }
             Err(self)
         }
@@ -1248,7 +1268,7 @@ mod win_impl {
                 Err(pending) => {
                     cleanup_incomplete = true;
                     reaper_needed = true;
-                    (Vec::new(), false, Some(pending))
+                    (pending.snapshot().0, true, Some(pending))
                 }
             },
             None => (Vec::new(), false, None),
@@ -1259,7 +1279,7 @@ mod win_impl {
                 Err(pending) => {
                     cleanup_incomplete = true;
                     reaper_needed = true;
-                    (Vec::new(), false, Some(pending))
+                    (pending.snapshot().0, true, Some(pending))
                 }
             },
             None => (Vec::new(), false, None),
@@ -1681,7 +1701,9 @@ mod unix_impl {
         let cancelled = Arc::new(AtomicBool::new(false));
         let slot_out = Arc::new(Mutex::new(None));
         let slot_err = Arc::new(Mutex::new(None));
+        let out_capture = Arc::new(Mutex::new(crate::output_limit::Capture::default()));
         let stdout_handle = child.stdout.take().map(|pipe| {
+            let sink = out_capture.clone();
             let c = Arc::clone(&cancelled);
             let s = Arc::clone(&slot_out);
             let progress = cancel.job_output.clone();
@@ -1689,13 +1711,15 @@ mod unix_impl {
             std::thread::spawn(move || {
                 #[cfg(target_os = "linux")]
                 if background {
-                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress);
+                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress, &sink);
                 }
                 let _ = background;
-                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress)
+                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress, &sink)
             })
         });
+        let err_capture = Arc::new(Mutex::new(crate::output_limit::Capture::default()));
         let stderr_handle = child.stderr.take().map(|pipe| {
+            let sink = err_capture.clone();
             let c = Arc::clone(&cancelled);
             let s = Arc::clone(&slot_err);
             let progress = cancel.job_output.clone();
@@ -1703,10 +1727,10 @@ mod unix_impl {
             std::thread::spawn(move || {
                 #[cfg(target_os = "linux")]
                 if background {
-                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress);
+                    return read_pipe_bounded_with_cancel(CancellablePipe(pipe, &c), max_bytes, &c, &s, progress, &sink);
                 }
                 let _ = background;
-                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress)
+                read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress, &sink)
             })
         });
 
@@ -1750,17 +1774,17 @@ mod unix_impl {
             }
         }
 
-        let mut collect = |reader: Option<JoinHandle<_>>| {
-            reader.map_or_else(Default::default, |reader| {
-                join_until(reader, cleanup_deadline).unwrap_or_else(|| {
-                    cleanup_incomplete = true;
-                    cancelled.store(true, Ordering::Release);
-                    (Vec::new(), false)
-                })
-            })
+        let mut collect = |reader: Option<JoinHandle<()>>, capture: Arc<Mutex<crate::output_limit::Capture>>| {
+            let pending = reader.is_some_and(|r| join_until(r, cleanup_deadline).is_none());
+            if pending {
+                cleanup_incomplete = true;
+                cancelled.store(true, Ordering::Release);
+            }
+            let (data, truncated) = std::mem::take(&mut *capture.lock().unwrap()).finish(max_bytes);
+            (data, truncated || pending)
         };
-        let (raw_stdout, stdout_truncated) = collect(stdout_handle);
-        let (raw_stderr, stderr_truncated) = collect(stderr_handle);
+        let (raw_stdout, stdout_truncated) = collect(stdout_handle, out_capture);
+        let (raw_stderr, stderr_truncated) = collect(stderr_handle, err_capture);
         let mut warnings = Vec::new();
         if keeping {
             #[cfg(target_os = "linux")]

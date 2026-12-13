@@ -327,7 +327,8 @@ pub(crate) struct AutoHandoff {
 pub(crate) const AUTO_WAKE_VALID: &str = "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state IN ('idle','running'))
              AND NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1)
              AND EXISTS(SELECT 1 FROM meta WHERE key='claude_window:'||?1 AND json_extract(value_json,'$.native')=?2)
-             AND NOT EXISTS(SELECT 1 FROM job WHERE session_id=?1 AND state IN ('queued','running'))
+             AND NOT EXISTS(SELECT 1 FROM job WHERE session_id=?1 AND state IN ('queued','running')
+                 AND json_type(spec_json,'$.bridge_background') IS NOT 'true')
              AND NOT EXISTS(SELECT 1 FROM event p WHERE p.stream_id=?1 AND p.type='permission.requested'
                  AND NOT EXISTS(SELECT 1 FROM event r WHERE r.stream_id=?1 AND r.seq>p.seq AND r.type='permission.resolved'
                     AND json_extract(r.payload_json,'$.permission_id')=json_extract(p.payload_json,'$.permission_id')))
@@ -1457,7 +1458,7 @@ impl WindowTurn {
             return Ok(if ledger_rejected { json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}) }
                 else { json!({"switch":false}) });
         }
-        if automatic && (reg.tool_runner.has_background_work() || !self.store.read_with(|db| {
+        if automatic && (!self.store.read_with(|db| {
             let wake = self.after_turn.as_ref().expect("automatic wake");
             Ok(db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, Some(&self.run)), |row| row.get::<_, bool>(0))?)
         }).map_err(|e| e.to_string())?) {
@@ -1639,7 +1640,7 @@ impl WindowTurn {
             return Err("Run has active or cancelled tools/jobs".into());
         }
         if let Some(wake) = &self.after_turn {
-            if pending.old == wake.native && (reg.tool_runner.has_background_work() || !self.store.read_with(|db| {
+            if pending.old == wake.native && (!self.store.read_with(|db| {
                 Ok(db.query_row(AUTO_WAKE_VALID, wake.guard_params(&self.session, Some(&self.run)), |row| row.get::<_, bool>(0))?)
             }).map_err(|e| e.to_string())?) {
                 return Err("Automatic handoff is no longer safe".into());
@@ -1740,10 +1741,7 @@ fn force_plan(reached: bool, hard: bool, asked: bool, under_rate_limit: bool) ->
 fn unsafe_boundary(reg: &SessionMcpRegistration) -> bool {
     reg.turn_cancel.lock().expect("turn_cancel").is_cancelled()
         || reg.activity.is_active()
-        || reg
-            .tool_runner
-            .bridge_job_registry()
-            .is_some_and(|registry| !registry.bridge_jobs_after(None).is_empty())
+        || reg.tool_runner.blocks_window_handoff()
 }
 
 fn required<'a>(args: &'a Value, key: &str, max: usize) -> Result<&'a str, String> {

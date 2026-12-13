@@ -107,6 +107,19 @@ pub fn project_tool_result_with_context<'a>(
         Cow::Borrowed(_) => project_tool_result(tool_name, raw_value),
         owned => owned,
     };
+    let base = if matches!(tool_name, "bash" | "h.bash") && raw_value["status"] == "failed" && raw_value["error_context"].is_object()
+        && raw_value["exit_code"].as_i64().is_some_and(|code| code != 0) {
+        // Keep original streams once. output and error_context are extracts of them.
+        let mut value = base.into_owned();
+        if let Some(map) = value.as_object_mut() {
+            if map.get("stdout").and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+                || map.get("stderr").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                map.remove("output");
+                map.remove("error_context");
+            }
+        }
+        Cow::Owned(value)
+    } else { base };
     let after_hint = strip_unreachable_evidence_hint(tool_name, features, base);
     let after_bundle = if features.trace_bundling {
         project_trace_bundle(tool_name, raw_value, after_hint, workspace_root)
@@ -464,6 +477,17 @@ mod tests {
                 assert_eq!(project_tool_result(name, &raw).as_ref(), &expected);
             }
         }
+    }
+
+    #[test]
+    fn failed_bash_with_rendered_context_reaches_model_once() {
+        let mut raw = bash_fixture();
+        raw["status"] = json!("failed");
+        raw["exit_code"] = json!(2);
+        raw["error_context"] = json!({"rendered":raw["output"]});
+        let projected = project_tool_result_with_features("bash", &raw, &HarnessFeatures::vanilla_classic());
+        assert_eq!(projected.to_string().matches("lint notice").count(), 1);
+        assert!(raw["error_context"].is_object());
     }
 
     #[test]

@@ -126,6 +126,8 @@ pub struct ErrorExtract {
 /// h.bash 返回结构 / Return payload of h.bash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BashResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_changes: Vec<crate::receipt_facts::FileChangeFact>,
     pub job_id: JobId,
     pub status: ExecStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -674,6 +676,7 @@ fn render_bash(
     if owns_job { jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err); }
 
     BashResult {
+        file_changes: Vec::new(),
         job_id,
         status,
         exit_code: outcome.exit_code,

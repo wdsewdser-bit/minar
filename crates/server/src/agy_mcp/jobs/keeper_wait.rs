@@ -74,7 +74,7 @@ pub(super) async fn control(
     };
     let wait = saved.unwrap_or_else(|| KeeperJobWait {
         job_id: id.to_owned(),
-        deadline_ms: args["wait_ms"].as_i64().map(|n| crate::auth::now_ms() + n),
+        deadline_ms: Some(crate::auth::now_ms() + args["wait_ms"].as_i64().unwrap_or(super::DEFAULT_JOB_WAIT_MS as i64)),
         finished: None,
     });
     observe(

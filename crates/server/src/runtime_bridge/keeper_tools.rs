@@ -213,10 +213,9 @@ impl RuntimeService {
 
 impl SessionToolRunner {
     fn adopt_keeper_bash(&self, saved: KeeperBashHandoff) -> std::result::Result<(), String> {
-        // The original invocation held this slot through completion. Reserve it
-        // before opening tool admission, including for an otherwise idle session.
+        // Restored background commands share only the background shell queue.
         let execution = self
-            .execution_slot
+            .background_shell
             .clone()
             .try_lock_owned()
             .map_err(|e| e.to_string())?;
@@ -224,8 +223,6 @@ impl SessionToolRunner {
         let runner = self.clone();
         tokio::task::spawn_blocking(move || {
             let _execution = execution;
-            let write_lock = runner.gateway.lock().expect("gateway").write_lock();
-            let _write = write_lock.lock().expect("workspace write lock");
             let (state, exit, output, payload) = match job.collect(&runner.jobs, &runner.store) {
                 Ok(mut result) => {
                     runner

@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 const FRONT_RUN_CODE_MS: u64 = 600_000;
 const MAX_FOREGROUND_WAIT_MS: u64 = 600_000;
+const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
 const MAX_JOB_WAIT_MS: u64 = 600_000;
 const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
@@ -77,7 +78,7 @@ pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
 }
 
 pub(crate) fn job_schema() -> Value {
-    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait. Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
+    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait (default 30000 ms). Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
 }
 
 pub(crate) fn failure(msg: &str) -> ToolExecResult {
@@ -101,7 +102,19 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
     data["output"] = if action == "wait" {
         json!(data["output_refs"][0]["blake3"].as_str().and_then(|hash| store.get_blob(hash).ok().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()))
     } else { Value::Null };
+    if let Some(output) = data["output"].as_str() {
+        data["output"] = json!(job_model_output(output));
+    }
     ToolExecResult::ok_readonly(data.to_string())
+}
+
+fn job_model_output(text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        if value.get("stdout").is_some() && value.get("stderr").is_some() {
+            return harness_tools::output_limit::bash_model_output(text);
+        }
+    }
+    text.to_owned()
 }
 
 /// The model now knows how this job ended, so its finished-job notice must not cut the running turn short.
@@ -140,7 +153,7 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
             return failure("wait_ms is only valid for wait and must be between 1 and 600000");
         };
         Some(Instant::now() + Duration::from_millis(ms))
-    } else { None };
+    } else { (action == "wait").then(|| Instant::now() + Duration::from_millis(DEFAULT_JOB_WAIT_MS)) };
     if id.as_str().starts_with("notif-daemon-") && jobs.supports_keeper_jobs() {
         return keeper_wait::control(store, sid, jobs, args, cancel, input, call).await;
     }
@@ -175,7 +188,7 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
             return match jobs.result(&id) {
                 Some((record, output)) => {
                     result_was_read(store, sid, &id);
-                    ToolExecResult::ok_readonly(json!({"job":record,"output":output}).to_string())
+                    ToolExecResult::ok_readonly(json!({"job":record,"output":output.as_deref().map(job_model_output)}).to_string())
                 }
                 None => durable_control(store, sid, &id, action),
             };

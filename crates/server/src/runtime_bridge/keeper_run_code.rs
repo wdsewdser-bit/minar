@@ -190,7 +190,7 @@ impl SessionToolRunner {
         handoff: RunCodeHandoff,
     ) -> std::result::Result<(), String> {
         let execution = self
-            .execution_slot
+            .script_lane
             .clone()
             .try_lock_owned()
             .map_err(|e| e.to_string())?;
@@ -546,7 +546,7 @@ impl Guest {
             };
             let result = {
                 let write = host.gateway.lock().unwrap().write_lock();
-                let _write = write.lock().unwrap();
+                drop(write.lock().unwrap());
                 callback.run_shell(host, Some(batch), shell, inner)
             };
             let result = host.observe_resumed_bash(&req.name, &req.args, result);
@@ -692,6 +692,7 @@ impl BashCallback<'_> {
             inner,
             background,
         )?;
+        drop(_write);
         self.run_shell(host, batch, shell, inner)
     }
 

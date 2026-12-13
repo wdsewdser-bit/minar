@@ -260,15 +260,27 @@ pub fn is_generated_or_env_artifact(path: &str) -> bool {
 
 /// 采集工作区源码树快照（跳过生成物与缓存目录）/ Capture workspace source snapshot.
 pub fn capture_workspace_snapshot(root: &Path) -> Result<WorkspaceTreeSnapshot, ToolsError> {
-    let mut files = BTreeMap::new();
-    collect_snapshot_dir(root, root, &mut files)?;
-    Ok(WorkspaceTreeSnapshot::from_files(files))
+    WorkspaceScan::default().snapshot(root)
+}
+
+/// Reuse unchanged files only within a single before/after comparison.
+#[derive(Default)]
+pub struct WorkspaceScan {
+    hashes: BTreeMap<String, (u64, std::time::SystemTime, Option<std::time::SystemTime>, String)>,
+}
+impl WorkspaceScan {
+    pub fn snapshot(&mut self, root: &Path) -> Result<WorkspaceTreeSnapshot, ToolsError> {
+        let mut files = BTreeMap::new();
+        collect_snapshot_dir(root, root, &mut files, self)?;
+        Ok(WorkspaceTreeSnapshot::from_files(files))
+    }
 }
 
 fn collect_snapshot_dir(
     root: &Path,
     dir: &Path,
     files: &mut BTreeMap<String, String>,
+    scan: &mut WorkspaceScan,
 ) -> Result<(), ToolsError> {
     let entries = fs::read_dir(dir)?;
     for entry in entries {
@@ -284,10 +296,21 @@ fn collect_snapshot_dir(
         }
         let meta = entry.metadata()?;
         if meta.is_dir() {
-            collect_snapshot_dir(root, &path, files)?;
+            collect_snapshot_dir(root, &path, files, scan)?;
         } else if meta.is_file() {
-            let bytes = fs::read(&path)?;
-            files.insert(rel, compute_blake3(&bytes).0);
+            let changed = meta.modified().ok();
+            let created = meta.created().ok();
+            if let Some((size, stamp, birth, hash)) = scan.hashes.get(&rel) {
+                if *size == meta.len() && Some(*stamp) == changed && *birth == created {
+                    files.insert(rel, hash.clone());
+                    continue;
+                }
+            }
+            let hash = compute_blake3(&fs::read(&path)?).0;
+            if let Some(stamp) = changed {
+                scan.hashes.insert(rel.clone(), (meta.len(), stamp, created, hash.clone()));
+            }
+            files.insert(rel, hash);
         }
     }
     Ok(())
@@ -1070,6 +1093,7 @@ pub fn project_receipt_facts_for_tool<'a>(
     if !matches!(
         tool_name,
         "bash" | "h.bash" | "verify_targets" | "h.verify_targets" | "patch_proof" | "h.patch_proof"
+            | "edit" | "h.edit" | "write" | "h.write"
     ) {
         return current;
     }
@@ -1097,11 +1121,18 @@ pub fn project_receipt_facts_for_tool<'a>(
         workspace_before: None,
         workspace_after: None,
     });
+    let mut facts = facts;
+    if matches!(tool_name, "bash" | "h.bash") {
+        if let Some(changes) = raw_value.get("file_changes") {
+            facts.file_changes = serde_json::from_value(changes.clone()).unwrap_or_default();
+        }
+    }
     let Ok(facts_val) = serde_json::to_value(&facts) else {
         return current;
     };
     let mut owned = current.into_owned();
     if let Some(obj) = owned.as_object_mut() {
+        obj.remove("file_changes");
         obj.insert("receipt_facts".to_owned(), facts_val);
     }
     Cow::Owned(owned)

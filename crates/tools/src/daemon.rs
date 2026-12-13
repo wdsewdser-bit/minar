@@ -449,9 +449,8 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
     }
     #[cfg(not(windows))]
     {
-        let _ = rt.monitor_done_rx.take();
         if let Some(j) = rt.monitor_thread.take() {
-            let _ = j.join();
+            deadline_overrun |= crate::windows_process::join_until(j, deadline).is_none();
         }
     }
 
@@ -481,7 +480,10 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
         }
         #[cfg(not(windows))]
         {
-            let _ = child.wait();
+            if crate::windows_process::bounded_wait_child(&mut child, deadline).is_none() {
+                deadline_overrun = true;
+                crate::windows_process::spawn_reaper_thread(Some(child), rt.job.take(), None, None, rt.root_pid);
+            }
         }
     }
 
@@ -517,12 +519,12 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
     {
         if let Some(mut t) = rt.stdout_task.take() {
             if let Some(j) = t.join.take() {
-                let _ = j.join();
+                deadline_overrun |= crate::windows_process::join_until(j, deadline).is_none();
             }
         }
         if let Some(mut t) = rt.stderr_task.take() {
             if let Some(j) = t.join.take() {
-                let _ = j.join();
+                deadline_overrun |= crate::windows_process::join_until(j, deadline).is_none();
             }
         }
     }
@@ -868,6 +870,22 @@ impl DaemonManager {
                 let command = build_shell_command(cmd_str, &cwd, opts.shell)?;
                 let status = owner.start_daemon(id, cmd_str, &opts, command)?;
                 self.shared.emit_daemon_changed(&status);
+                let shared = Arc::downgrade(&self.shared);
+                let launched = status.clone();
+                let name = id.to_owned();
+                // Persistent children must retain a file (not a pipe to this process)
+                // across a server restart. Keep the on-disk tail while supervised.
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let Some(shared) = shared.upgrade() else { return; };
+                    let Ok(Some((current, path))) = owner.daemon(&name, false) else { return; };
+                    if current.started_at_ms != launched.started_at_ms { return; }
+                    let _ = trim_persistent_log(&path);
+                    if current.state != DaemonState::Running {
+                        shared.emit_daemon_changed(&current);
+                        return;
+                    }
+                });
                 return Ok(status);
             }
             if !owner.discard_stopped_daemon(id)? {
@@ -1088,8 +1106,33 @@ impl DaemonManager {
             }
         };
         #[cfg(not(windows))]
-        let (monitor_done_rx, monitor_thread): (Option<mpsc::Receiver<()>>, Option<JoinHandle<()>>) =
-            (None, None);
+        let (ready_tx, monitor_done_rx, monitor_thread) = {
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+            let shared = self.shared.clone();
+            let name = id.to_owned();
+            let handle = std::thread::spawn(move || {
+                if ready_rx.recv().is_err() { return; }
+                loop {
+                    // stop takes runtime out of the registry before waiting for us.
+                    let exit = {
+                        let mut registry = shared.registry.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(DaemonSlot::Managed(entry)) = registry.slots.get_mut(&name) else { return; };
+                        if entry.generation != generation { return; }
+                        let Some(child) = entry.runtime.as_mut().and_then(|rt| rt.child.as_mut()) else { return; };
+                        child.try_wait()
+                    };
+                    match exit {
+                        Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                        Ok(Some(status)) => {
+                            on_daemon_process_exited(&shared, &name, generation, status.code().unwrap_or(-1));
+                            return;
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+            (Some(ready_tx), None, Some(handle))
+        };
 
         let status = DaemonStatus {
             job_id: None,
@@ -1138,7 +1181,6 @@ impl DaemonManager {
         }
 
         self.shared.emit_daemon_changed(&status);
-        #[cfg(windows)]
         if let Some(tx) = ready_tx {
             let _ = tx.send(());
         }
@@ -1352,7 +1394,7 @@ impl DaemonManager {
         out
     }
 
-    fn list_session_daemons(&self) -> Vec<DaemonStatus> {
+    pub fn list_session_daemons(&self) -> Vec<DaemonStatus> {
         if let Some(keeper) = self.keeper.get() { return keeper.list(); }
         let inner = self
             .shared
@@ -1490,6 +1532,20 @@ fn on_daemon_process_exited(
     if let Some((status, notification_id)) = final_status {
         shared.complete_daemon(&status, &notification_id);
     }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn trim_persistent_log(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    if std::fs::metadata(path)?.len() <= LIMIT { return Ok(()); }
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut tail = vec![0; 128 * 1024];
+    file.seek(SeekFrom::End(-(tail.len() as i64)))?;
+    file.read_exact(&mut tail)?;
+    file.rewind()?;
+    file.write_all(&tail)?;
+    file.set_len(tail.len() as u64)
 }
 
 impl Drop for DaemonManager {

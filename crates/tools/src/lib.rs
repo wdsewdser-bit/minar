@@ -5,6 +5,8 @@ pub mod browser;
 pub mod daemon;
 pub mod exec;
 pub mod files;
+mod text_codec;
+pub mod output_limit;
 mod image_reads;
 mod attachment_reads;
 mod background;
