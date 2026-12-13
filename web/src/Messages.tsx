@@ -2,7 +2,7 @@ import { createLogMemo } from "./state.tsx";
 import { visibleTimer } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
@@ -891,13 +891,14 @@ function MessageItem(props: {
           <span class="msg-foot-meta"><Show when={m().actualModel}><span title="实际响应的模型">{m().actualModel}</span></Show><MessageTime at={m().at_ms} /><Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show></span>
         </Show>
         <div class="hover-ops" role="toolbar" aria-label="消息操作">
-          <For each={actions()}>
+          {/* actions() 每次重算都是新对象；按位置复用按钮，流式输出时不再整排重建 / Reuse buttons by position so streaming does not rebuild them. */}
+          <Index each={actions()}>
             {(a) => (
-              <button type="button" class="op" disabled={a.disabled} title={a.hint ?? a.label} onClick={a.onSelect}>
-                <Icon name={a.icon!} size={14} /><span>{a.label.replace("…", "")}</span>
+              <button type="button" class="op" disabled={a().disabled} title={a().hint ?? a().label} onClick={() => a().onSelect?.()}>
+                <Icon name={a().icon!} size={14} /><span>{a().label.replace("…", "")}</span>
               </button>
             )}
-          </For>
+          </Index>
         </div>
         <MoreMenu ariaLabel="消息操作" triggerClass="icon-btn more-btn touch-ops" placement={isUser() ? "bottom-end" : "bottom-start"} items={actions()} />
       </div>

@@ -1170,11 +1170,12 @@ export function App() {
     if (!subagentListOpen()) void refreshSubagents(sid);
   });
 
+  // 每个事件（含流式增量）都会重算；内容没变就沿用旧数组，子代理行不再每帧重写 / Keep the old array when nothing changed so rows are not rewritten every frame.
   const activeSubagents = createMemo(() => {
     const sid = activeSessionId();
     if (!sid) return [] as SubagentItem[];
     return mergeSubagentItems(subagentsBySession()[sid] ?? [], activeEvents(), !activeRunId());
-  });
+  }, [] as SubagentItem[], { equals: sameSubagentItems });
 
   const subagentGroups = createMemo(() => splitSubagents(activeSubagents()));
   // 用户手动展开/收起“已结束”分组后记住选择，列表更新时不再被默认值覆盖 / Remember the user's toggle so list updates don't reset it.
@@ -2517,3 +2518,8 @@ export function App() {
 }
 
 export default App;
+
+/** 子代理列表结构相等（条目少，逐项比较序列化结果）/ Structural equality for the small subagent list. */
+function sameSubagentItems(a: readonly SubagentItem[], b: readonly SubagentItem[]): boolean {
+  return a.length === b.length && a.every((item, i) => item === b[i] || JSON.stringify(item) === JSON.stringify(b[i]));
+}
