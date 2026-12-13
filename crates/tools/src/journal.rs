@@ -213,6 +213,10 @@ impl ChangeJournal {
         }
     }
 
+    pub(crate) fn fork_empty(&self) -> Self {
+        Self { store: self.store.clone(), session_ctx: self.session_ctx.clone(), entries: Vec::new() }
+    }
+
     /// 创建绑定指定会话上下文的变更日志 / Create a journal bound to an existing workspace/session.
     pub fn with_session(store: Store, workspace_id: WorkspaceId, session_id: SessionId) -> Self {
         Self {

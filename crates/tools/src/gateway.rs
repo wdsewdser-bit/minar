@@ -271,6 +271,30 @@ impl ToolGateway {
         }
     }
 
+    /// A keeper owns its Node exchange and batch, including journal indices. Keep
+    /// the session's durable audit context, services and per-mutation write lease.
+    pub fn fork_for_keeper(&self, features: HarnessFeatures) -> Self {
+        Self {
+            workspace_root: self.workspace_root.clone(),
+            store: self.store.clone(),
+            features,
+            journal: self.journal.fork_empty(),
+            checker: self.checker.clone(),
+            write_lock: self.write_lock.clone(),
+            active_batch: None,
+            jobs: self.jobs.clone(),
+            daemons: self.daemons.clone(),
+            attachment_session: self.attachment_session.clone(),
+            fallback_attachment_session: self.fallback_attachment_session.clone(),
+            browser: self.browser.clone(),
+            baseline_failures: self.baseline_failures.clone(),
+            pytest_bin: self.pytest_bin.clone(),
+            last_verify_result: self.last_verify_result.clone(),
+            evidence_max_handle_bytes: self.evidence_max_handle_bytes,
+            evidence_max_session_bytes: self.evidence_max_session_bytes,
+        }
+    }
+
     /// 绑定已存在的 workspace/session 审计上下文 / Attach an existing store workspace/session context.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
         self.attachment_session=Some(session_id.to_string());

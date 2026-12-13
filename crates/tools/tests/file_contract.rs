@@ -2848,6 +2848,33 @@ fn backslash_path_cjk_crlf_and_bom_round_trip() {
 }
 
 #[test]
+fn keeper_run_code_restores_beside_live_batch_and_shares_write_lease() {
+    let fx = TestFixture::new();
+    let mut front = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let foreground = front.begin_batch(BatchOptions::default()).unwrap();
+    front.write("front.txt", "foreground", WriteOptions::default()).unwrap();
+    let mut keeper = front.fork_for_keeper(front.features().clone());
+    let restored = foreground + 1;
+    keeper.restore_hot_empty_batch(restored, (
+        harness_types::JobId::new("keeper-job"), harness_types::RunId::new("keeper-run"),
+    )).unwrap();
+    assert_eq!(keeper.hot_empty_batch(), Some(restored));
+    let lease = front.try_acquire_write_lease().unwrap();
+    let err = keeper.write("keeper.txt", "background", WriteOptions::default()).unwrap_err();
+    assert_eq!(err.rejection_code(), Some(RejectionCode::WorkspaceLocked));
+    drop(lease);
+    keeper.write("keeper.txt", "background", WriteOptions::default()).unwrap();
+    let report = keeper.commit_batch().unwrap();
+    assert_eq!(report.batch_id, restored);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].path, "keeper.txt");
+    let report = front.commit_batch().unwrap();
+    assert_eq!(report.batch_id, foreground);
+    assert_eq!(report.changes.len(), 1);
+    assert_eq!(report.changes[0].path, "front.txt");
+}
+
+#[test]
 fn hot_run_code_handoff_requires_an_empty_non_squash_batch() {
     let fx = TestFixture::new();
     let store = fx.open_store();
