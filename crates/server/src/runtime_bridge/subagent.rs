@@ -1717,7 +1717,7 @@ output,
                                 child_finished_at,
                             );
                         }
-                        let blocker = outcome.as_ref().err().filter(|reason| reason.starts_with(harness_runtime::RUN_FINISHED_REASON_BLOCKER_PREFIX));
+                        let blocker = outcome.as_ref().err().filter(|reason| reason.starts_with(harness_runtime::RUN_FINISHED_REASON_BLOCKER_PREFIX) || reason.starts_with(harness_runtime::RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX));
                         if let Some(err_msg) = outcome.as_ref().err().filter(|_| blocker.is_none()) {
                             let _ = append_internal_event(
                                 &self.dispatcher,
@@ -2136,10 +2136,10 @@ output,
             let mut blocker = None;
             for (_, _, result) in registry.agy_mcp().take_completed(&child_id) {
                 *total_changes += result.applied_file_changes;
-                if blocker.is_none() { blocker = result.reported_blocker().map(str::to_owned); }
+                if blocker.is_none() { blocker = result.reported_stop().map(|(_, _, reason)| reason); }
             }
-            if let Some(summary) = blocker {
-                return Err(format!("{}{summary}", harness_runtime::RUN_FINISHED_REASON_BLOCKER_PREFIX));
+            if let Some(reason) = blocker {
+                return Err(reason);
             }
             if let Some(error) = stream_error { return Err(error.to_string()); }
             if text.is_empty() {

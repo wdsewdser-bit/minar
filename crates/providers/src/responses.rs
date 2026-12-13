@@ -977,6 +977,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     ("response.incomplete", Some("max_output_tokens")) => "length".to_owned(),
                     ("response.incomplete", Some(r)) => r.to_owned(),
                     ("response.incomplete", None) => "incomplete".to_owned(),
+                    _ if self.refusals.values().any(|r| !r.is_empty()) => "refusal".to_owned(),
                     _ => "stop".to_owned(),
                 };
                 out.push(ModelEvent::Finished {

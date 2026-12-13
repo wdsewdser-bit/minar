@@ -1185,6 +1185,8 @@ impl SessionActorHandle {
             clock: config.clock,
             shutdown_status: shutdown_status_tx,
             pending_turns: VecDeque::new(),
+            safety_retry_count: 0,
+            active_turn_resumed_by_safety_retry: false,
             preparing: None,
             active_turn: None,
             hot_cache_preserved: true,
@@ -1891,6 +1893,9 @@ struct SessionActor<B, T> {
     clock: Arc<dyn Clock>,
     shutdown_status: watch::Sender<Option<Result<(), RuntimeError>>>,
     pending_turns: VecDeque<QueuedTurn>,
+    /// Session-level count of consecutive safety-block retries; reset by each user (non-notification) turn.
+    safety_retry_count: u32,
+    active_turn_resumed_by_safety_retry: bool,
     preparing: Option<(QueuedTurn, oneshot::Receiver<TurnRequest>)>,
     active_turn: Option<ActiveTurn>,
     hot_cache_preserved: bool,
@@ -2951,6 +2956,7 @@ where
         let cancel = CancellationToken::new();
         let notified_changes = queued.request.job_notification_meta.as_ref().and_then(|value| value["applied_file_changes"].as_u64()).unwrap_or(0) as usize;
         let explicit_squash = queued.request.explicit_squash_requested;
+        if queued.request.job_notification_meta.is_none() { self.safety_retry_count = 0; }
         let mut turn = ActiveTurn {
             fence: FenceSlot::default(),
             native_arm: None,
@@ -2963,7 +2969,7 @@ where
             end_reason: None,
             truncation: None,
             auto_continues: 0,
-            safety_retries: 0,
+            safety_retries: self.safety_retry_count,
             cancel_deadline: None,
             closed_for_steer: false,
             dispatching: None,
@@ -3633,6 +3639,14 @@ where
                             self.finish_turn(turn, RunStatus::Cancelled, None);
                             return;
                         }
+                        if is_safety_block_error(&msg) {
+                            self.safety_retry_or_stop(&mut turn, "", &[]);
+                            if self.active_turn_resumed_by_safety_retry {
+                                self.active_turn_resumed_by_safety_retry = false;
+                                self.active_turn = Some(turn);
+                                return;
+                            }
+                        }
                         if turn.slump_borrowed {
                             turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_FALLBACK".into(), message:format!("中档借调失败，已恢复原档{}；原因：{msg}", if safe_to_retry { "并继续本次请求" } else { "；已有工具执行，不自动重放，请继续对话" }) });
                             if safe_to_retry && !turn.slump_fallback_used {
@@ -4148,6 +4162,41 @@ where
         escalation_record
     }
 
+    /// Queue an automatic retry after a safety-classifier block. Returns via the flag when the turn should continue.
+    fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, text: &str, native_items: &[harness_types::NativeItem]) {
+        self.active_turn_resumed_by_safety_retry = false;
+        if turn.cancel.is_cancelled() || !self.pending_turns.is_empty() { return; }
+        if turn.safety_retries < MAX_SAFETY_RETRIES {
+            turn.safety_retries += 1;
+            self.safety_retry_count = turn.safety_retries;
+            let k = turn.safety_retries;
+            if !text.is_empty() {
+                if let Some(active) = turn.last_executed_target.clone() {
+                    let mut assistant_msg = self.make_message(
+                        Role::Assistant,
+                        vec![Block::Text { text: text.to_owned() }],
+                        Provenance::Model { provider_id: active.provider_id, model_id: active.model_id, tier: active.tier },
+                    );
+                    assistant_msg.native_items = native_items.to_vec();
+                    turn.messages.push(assistant_msg);
+                }
+            }
+            turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                source: "safety_block".into(), text: SAFETY_BLOCK_NOTICE.into(),
+            }], Provenance::CoreSynthetic));
+            let message = format!("回复被安全分类器拦截，正在自动重试（第 {k} 次） / Reply blocked by the safety classifier; retrying automatically (attempt {k})");
+            turn.events.push(PersistentEvent::ProviderWarning { code: SAFETY_RETRY_CODE.into(), message: message.clone() });
+            turn.warnings.push(EphemeralNotification::ServerWarning { code: SAFETY_RETRY_CODE.into(), message });
+            self.before_next_step(turn);
+            self.active_turn_resumed_by_safety_retry = true;
+            return;
+        }
+        let n = turn.safety_retries + 1;
+        let message = format!("连续被拦截 {n} 次，已停止自动重试 / Blocked {n} times in a row; automatic retry stopped");
+        turn.events.push(PersistentEvent::ProviderWarning { code: SAFETY_RETRY_EXHAUSTED_CODE.into(), message: message.clone() });
+        turn.warnings.push(EphemeralNotification::ServerWarning { code: SAFETY_RETRY_EXHAUSTED_CODE.into(), message });
+    }
+
     fn finish_native_blocker(&mut self, mut turn: ActiveTurn, (source, text, reason): (&'static str, String, String)) {
         turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
             source: source.into(), text,
@@ -4192,39 +4241,13 @@ where
         if output.safety_blocked {
             // The blocked part must not run: drop any tool calls and keep only the visible text.
             output.tool_calls.clear();
-            if !turn.cancel.is_cancelled() && self.pending_turns.is_empty() {
-                if turn.safety_retries < MAX_SAFETY_RETRIES {
-                    turn.safety_retries += 1;
-                    let k = turn.safety_retries;
-                    let active = turn.last_executed_target.as_ref().expect("executed target").clone();
-                    if !output.text.is_empty() {
-                        let mut assistant_msg = self.make_message(
-                            Role::Assistant,
-                            vec![Block::Text { text: output.text.clone() }],
-                            Provenance::Model { provider_id: active.provider_id, model_id: active.model_id, tier: active.tier },
-                        );
-                        assistant_msg.native_items = output.native_items.clone();
-                        turn.messages.push(assistant_msg);
-                    }
-                    turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
-                        source: "safety_block".into(), text: SAFETY_BLOCK_NOTICE.into(),
-                    }], Provenance::CoreSynthetic));
-                    turn.events.push(PersistentEvent::ProviderWarning {
-                        code: SAFETY_RETRY_CODE.into(),
-                        message: format!("回复被安全分类器拦截，正在自动重试（第 {k} 次） / Reply blocked by the safety classifier; retrying automatically (attempt {k})"),
-                    });
-                    self.before_next_step(&mut turn);
-                    self.active_turn = Some(turn);
-                    return;
-                }
-                let n = turn.safety_retries + 1;
-                turn.events.push(PersistentEvent::ProviderWarning {
-                    code: SAFETY_RETRY_EXHAUSTED_CODE.into(),
-                    message: format!("连续被拦截 {n} 次，已停止自动重试 / Blocked {n} times in a row; automatic retry stopped"),
-                });
+            self.safety_retry_or_stop(&mut turn, &output.text, &output.native_items);
+            if self.active_turn_resumed_by_safety_retry {
+                self.active_turn_resumed_by_safety_retry = false;
+                self.active_turn = Some(turn);
+                return;
             }
         }
-
         if output.tool_calls.is_empty() {
             if let Some(reason) = output.truncated.clone() {
                 if self.auto_continue_on_truncation && turn.auto_continues < MAX_AUTO_CONTINUES
@@ -4630,6 +4653,10 @@ where
             usage: None,
             truncation: if status == RunStatus::Succeeded { turn.truncation.clone() } else { None },
         };
+        if error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX)) {
+            // The model confirmed the block: later non-user turns of this session must not auto-retry.
+            self.safety_retry_count = MAX_SAFETY_RETRIES;
+        }
         let reported_blocker = status == RunStatus::Failed
             && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX) || reason.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX));
         let notification_turn = !turn.request.job_notification_ids.is_empty();
@@ -6162,6 +6189,13 @@ async fn execute_backend_step<B: RuntimeBackend>(
 const SAFETY_RETRY_CODE: &str = "SAFETY_BLOCK_RETRY";
 const SAFETY_RETRY_EXHAUSTED_CODE: &str = "SAFETY_BLOCK_RETRY_EXHAUSTED";
 const SAFETY_BLOCK_NOTICE: &str = "上一次回复被提供方的安全分类器拦截，被拦部分没有执行。请自行判断是否误判：如果是误判，直接继续原来的工作（不要调用 report_safety_block）；如果确实不该做，调用 report_safety_block 说明原因并停止。\n\nYour previous reply was blocked by the provider's safety classifier and the blocked part was not executed. Judge for yourself whether this was a false positive: if so, simply continue the original work (do not call report_safety_block); if it really should not be done, call report_safety_block with the reason and stop.";
+
+/// A failed request whose error text is the provider's safety-classifier block
+/// (Claude Code CLI bridge: "API Error: ... safeguards flagged this message (https://www.anthropic.com/legal/aup)").
+fn is_safety_block_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("safeguards flagged") || m.contains("anthropic.com/legal/aup")
+}
 
 /// A provider stop that means the safety classifier blocked the reply
 /// (Anthropic stop_reason "refusal"; OpenAI finish_reason / incomplete_details.reason "content_filter").

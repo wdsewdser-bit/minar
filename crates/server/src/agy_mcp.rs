@@ -697,7 +697,7 @@ async fn execute_mcp_tool(
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
-        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| !matches!(req.tool.as_str(), "run_code" | "report_blocker") && !readonly_tool_allowed(&req.tool, logs)))
+        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| !matches!(req.tool.as_str(), "run_code" | "report_blocker" | "report_safety_block") && !readonly_tool_allowed(&req.tool, logs)))
         || ((reg.disable_subagent || reg.subagents_off) && req.tool == "subagent")
         // 子代理也可调用 report / Subagents may call report as well.
     {
@@ -792,7 +792,7 @@ async fn execute_mcp_tool(
     }
     if !was_special {
         reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
-        if exec_res.reported_blocker().is_some() {
+        if exec_res.reported_stop().is_some() {
             if let Some(turn) = &reg.turn_jobs {
                 if let Some(control) = turn.input_control.as_ref().filter(|_| !reg.is_subagent) {
                     // The Claude SDK reads this after receiving the tool results and yields at the batch boundary.
