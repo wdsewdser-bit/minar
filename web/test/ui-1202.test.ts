@@ -114,6 +114,45 @@ test("a reported blocker is an inline status, not a send error", () => {
   assert.doesNotMatch(html, /发送失败|后续步骤失败|needs_human/);
 });
 
+test("safety-block retries and a model-confirmed block are inline timeline notes", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "Do it" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("message.finalized", { message_id: "u1", role: "user", text: "Do it" }, "r1"),
+    ev("provider.warning", { code: "SAFETY_BLOCK_RETRY", message: "回复被安全分类器拦截，正在自动重试（第 1 次） / Reply blocked" }, "r1"),
+    ev("provider.warning", { code: "SAFETY_BLOCK_RETRY", message: "回复被安全分类器拦截，正在自动重试（第 2 次） / Reply blocked" }, "r1"),
+    ev("run.finished", { status: "failed", reason: "safety_block: 请求涉及窃取凭据。" }, "r1"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const session = state.sessions.s;
+  const html = strip(renderToString(() => MessageList({ session, live: [], noProvider: false, waiting: null,
+    unsupported: () => false, onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
+  assert.match(html, /回复被安全分类器拦截，正在自动重试（第 1 次）/);
+  assert.match(html, /回复被安全分类器拦截，正在自动重试（第 2 次）/);
+  assert.match(html, /class="inline-note" role="status">模型确认拦截：请求涉及窃取凭据。/);
+  assert.doesNotMatch(html, /发送失败|后续步骤失败|safety_block/);
+});
+
+test("exhausted safety retries show the stop notice", () => {
+  n = 0;
+  const events = [
+    ev("input.enqueued", { message_id: "u1", input_id: "i1", text: "Do it" }),
+    ev("run.started", { input_ids: ["i1"] }, "r1"),
+    ev("message.finalized", { message_id: "u1", role: "user", text: "Do it" }, "r1"),
+    ev("provider.warning", { code: "SAFETY_BLOCK_RETRY_EXHAUSTED", message: "连续被拦截 4 次，已停止自动重试 / Blocked 4 times" }, "r1"),
+    ev("run.finished", { status: "succeeded", reason: "succeeded" }, "r1"),
+  ];
+  let state = createInitialState();
+  for (const event of events) state = reduceState(state, { type: "event.received", event });
+  const session = state.sessions.s;
+  const html = strip(renderToString(() => MessageList({ session, live: [], noProvider: false, waiting: null,
+    unsupported: () => false, onConfigure() {}, onPin() {}, onRevert() {}, onLoadFull() {}, onSkipPrefetch: async () => {}, onFeedback() {} })));
+  assert.match(html, /连续被拦截 4 次，已停止自动重试/);
+  assert.doesNotMatch(html, /Blocked 4 times/);
+});
+
 test("late-finalized message of the previous run stays above the next turn", () => {
   n = 0;
   const events = [

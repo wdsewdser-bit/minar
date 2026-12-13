@@ -77,6 +77,8 @@ use crate::tower::{
 /// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
 /// Upper bound for automatic continuations of a truncated reply within one turn.
 const MAX_AUTO_CONTINUES: u32 = 3;
+/// Consecutive automatic retries after a provider safety-classifier block, per user message (turn).
+pub const MAX_SAFETY_RETRIES: u32 = 3;
 /// How long a cancelled turn may take to wind down before the actor force-finishes it.
 const CANCEL_GRACE: Duration = Duration::from_secs(30);
 pub const RUN_FINISHED_REASON_TRUNCATED: &str = "truncated";
@@ -91,6 +93,8 @@ pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
 pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
 /// Prefix for a model-reported blocker in the durable run.finished reason.
 pub const RUN_FINISHED_REASON_BLOCKER_PREFIX: &str = "needs_human: ";
+/// Prefix for a model-confirmed safety block (report_safety_block) in the durable run.finished reason.
+pub const RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX: &str = "safety_block: ";
 /// 默认排队回合上限（防止无界队列内存增长）/ Default bounded queue capacity for pending turns.
 pub const DEFAULT_MAX_PENDING_TURNS: usize = 64;
 /// 关闭时等待已 abort 的步骤/工具任务退出的上限 / Bounded wait for aborted step/tool tasks.
@@ -246,6 +250,18 @@ impl ToolExecResult {
     pub fn reported_blocker(&self) -> Option<&str> {
         self.harness_notes.iter().find_map(|(source, text)| {
             (!self.is_error && source == "report_blocker").then_some(text.as_str())
+        })
+    }
+
+    /// A successful report_blocker / report_safety_block result: (tool name, text, durable run.finished reason).
+    pub fn reported_stop(&self) -> Option<(&'static str, String, String)> {
+        self.harness_notes.iter().find_map(|(source, text)| {
+            if self.is_error { return None; }
+            match source.as_str() {
+                "report_blocker" => Some(("report_blocker", text.clone(), format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{text}"))),
+                "report_safety_block" => Some(("report_safety_block", text.clone(), format!("{RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX}{text}"))),
+                _ => None,
+            }
         })
     }
 
@@ -1632,6 +1648,9 @@ struct StepModelOutput {
     /// Set when the provider stopped because it hit an output limit (max_tokens / length).
     #[serde(default)]
     truncated: Option<String>,
+    /// Set when the provider's safety classifier stopped the reply (refusal / content_filter).
+    #[serde(default)]
+    safety_blocked: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1752,6 +1771,7 @@ macro_rules! active_turn {
             end_reason: Option<&'static str>,
             truncation: Option<String>,
             auto_continues: u32,
+            safety_retries: u32,
             cancel_deadline: Option<tokio::time::Instant>,
             dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
             reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
@@ -1777,7 +1797,7 @@ macro_rules! active_turn {
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
                 ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample,
-                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None, truncation: None, auto_continues: 0, cancel_deadline: None }
+                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None, truncation: None, auto_continues: 0, safety_retries: 0, cancel_deadline: None }
             }
         }
     }
@@ -2943,6 +2963,7 @@ where
             end_reason: None,
             truncation: None,
             auto_continues: 0,
+            safety_retries: 0,
             cancel_deadline: None,
             closed_for_steer: false,
             dispatching: None,
@@ -3596,7 +3617,7 @@ where
                     Err(err) => {
                         let msg = err.to_string();
                         let completed = self.backend.take_completed_tools(&self.session_id);
-                        let blocker = completed.iter().find_map(|(_, _, result)| result.reported_blocker().map(str::to_owned));
+                        let blocker = completed.iter().find_map(|(_, _, result)| result.reported_stop());
                         let safe_to_retry = completed.is_empty() && turn.tool_outputs.is_empty() && turn.applied_file_changes == 0 && turn.steps_executed == 1;
                         for (call,name,mut result) in completed {
                             self.archive_tool_images(&mut turn,call,&name,&result);
@@ -3604,8 +3625,8 @@ where
                             if let Some(status) = result.preflight_status { turn.preflight_status = Some(status); }
                             self.observe_tool_slump(&mut turn,&name,&mut result);
                         }
-                        if let Some(summary) = blocker {
-                            self.finish_native_blocker(turn, summary);
+                        if let Some(stop) = blocker {
+                            self.finish_native_blocker(turn, stop);
                             return;
                         }
                         if matches!(err, ProviderError::Cancelled) {
@@ -4127,18 +4148,18 @@ where
         escalation_record
     }
 
-    fn finish_native_blocker(&mut self, mut turn: ActiveTurn, summary: String) {
+    fn finish_native_blocker(&mut self, mut turn: ActiveTurn, (source, text, reason): (&'static str, String, String)) {
         turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
-            source: "report_blocker".into(), text: summary.clone(),
+            source: source.into(), text,
         }], Provenance::CoreSynthetic));
-        self.finish_turn(turn, RunStatus::Failed, Some(format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}")));
+        self.finish_turn(turn, RunStatus::Failed, Some(reason));
     }
 
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
         let mut blocker = None;
         let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
         for (call, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
-            if blocker.is_none() { blocker = res.reported_blocker().map(str::to_owned); }
+            if blocker.is_none() { blocker = res.reported_stop(); }
             self.archive_tool_images(&mut turn,call,&name,&res);
             turn.applied_file_changes += res.applied_file_changes;
             turn.explicit_squash_requested |= res.squash_requested;
@@ -4162,9 +4183,46 @@ where
             turn.assistant_text.push_str(&output.text);
         }
 
-        if let Some(summary) = blocker {
-            self.finish_native_blocker(turn, summary);
+        if let Some(stop) = blocker {
+            self.finish_native_blocker(turn, stop);
             return;
+        }
+
+        let mut output = output;
+        if output.safety_blocked {
+            // The blocked part must not run: drop any tool calls and keep only the visible text.
+            output.tool_calls.clear();
+            if !turn.cancel.is_cancelled() && self.pending_turns.is_empty() {
+                if turn.safety_retries < MAX_SAFETY_RETRIES {
+                    turn.safety_retries += 1;
+                    let k = turn.safety_retries;
+                    let active = turn.last_executed_target.as_ref().expect("executed target").clone();
+                    if !output.text.is_empty() {
+                        let mut assistant_msg = self.make_message(
+                            Role::Assistant,
+                            vec![Block::Text { text: output.text.clone() }],
+                            Provenance::Model { provider_id: active.provider_id, model_id: active.model_id, tier: active.tier },
+                        );
+                        assistant_msg.native_items = output.native_items.clone();
+                        turn.messages.push(assistant_msg);
+                    }
+                    turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                        source: "safety_block".into(), text: SAFETY_BLOCK_NOTICE.into(),
+                    }], Provenance::CoreSynthetic));
+                    turn.events.push(PersistentEvent::ProviderWarning {
+                        code: SAFETY_RETRY_CODE.into(),
+                        message: format!("回复被安全分类器拦截，正在自动重试（第 {k} 次） / Reply blocked by the safety classifier; retrying automatically (attempt {k})"),
+                    });
+                    self.before_next_step(&mut turn);
+                    self.active_turn = Some(turn);
+                    return;
+                }
+                let n = turn.safety_retries + 1;
+                turn.events.push(PersistentEvent::ProviderWarning {
+                    code: SAFETY_RETRY_EXHAUSTED_CODE.into(),
+                    message: format!("连续被拦截 {n} 次，已停止自动重试 / Blocked {n} times in a row; automatic retry stopped"),
+                });
+            }
         }
 
         if output.tool_calls.is_empty() {
@@ -4383,7 +4441,7 @@ where
                         }
                         Err(error) => ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(format!("TOOL_ABORTED: {error}")) },
                     };
-                    let stop_reason = panicked.or_else(|| res.reported_blocker().map(|summary| format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}")))
+                    let stop_reason = panicked.or_else(|| res.reported_stop().map(|(_, _, reason)| reason))
                         .or_else(|| ToolFailureStreak::observe(&mut streak, &tc, &res));
                     executed.push((tc, res));
                     if stop_reason.is_some() {
@@ -4573,7 +4631,7 @@ where
             truncation: if status == RunStatus::Succeeded { turn.truncation.clone() } else { None },
         };
         let reported_blocker = status == RunStatus::Failed
-            && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX));
+            && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX) || reason.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX));
         let notification_turn = !turn.request.job_notification_ids.is_empty();
         let lead_member_wake = self.is_lead_member_wake(&turn.request);
         let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
@@ -6101,6 +6159,16 @@ async fn execute_backend_step<B: RuntimeBackend>(
         cache_observations, fence, StepModelOutput::default(), false).await
 }
 
+const SAFETY_RETRY_CODE: &str = "SAFETY_BLOCK_RETRY";
+const SAFETY_RETRY_EXHAUSTED_CODE: &str = "SAFETY_BLOCK_RETRY_EXHAUSTED";
+const SAFETY_BLOCK_NOTICE: &str = "上一次回复被提供方的安全分类器拦截，被拦部分没有执行。请自行判断是否误判：如果是误判，直接继续原来的工作（不要调用 report_safety_block）；如果确实不该做，调用 report_safety_block 说明原因并停止。\n\nYour previous reply was blocked by the provider's safety classifier and the blocked part was not executed. Judge for yourself whether this was a false positive: if so, simply continue the original work (do not call report_safety_block); if it really should not be done, call report_safety_block with the reason and stop.";
+
+/// A provider stop that means the safety classifier blocked the reply
+/// (Anthropic stop_reason "refusal"; OpenAI finish_reason / incomplete_details.reason "content_filter").
+fn is_safety_block(finish_reason: &str, native: Option<&str>) -> bool {
+    [finish_reason, native.unwrap_or("")].iter().any(|raw| matches!(raw.to_ascii_lowercase().as_str(), "refusal" | "content_filter"))
+}
+
 /// Maps a provider stop/finish reason that means "output limit hit" to a stable label.
 fn truncation_reason(finish_reason: &str, native: Option<&str>) -> Option<String> {
     for raw in [finish_reason, native.unwrap_or("")] {
@@ -6124,7 +6192,7 @@ async fn collect_step(
 
     let StepModelOutput { mut text, mut final_window_text_start, mut reasoning_text, mut native_items,
         mut tool_calls, mut last_usage, mut observed_request_usage, mut finished_normally,
-        mut batch_boundary_end, mut truncated } = initial;
+        mut batch_boundary_end, mut truncated, mut safety_blocked } = initial;
 
     loop {
         let next_item = tokio::select! {
@@ -6148,7 +6216,7 @@ async fn collect_step(
                         output: StepModelOutput { text: text.clone(), final_window_text_start,
                             reasoning_text: reasoning_text.clone(), native_items: native_items.clone(),
                             tool_calls: tool_calls.clone(), last_usage: last_usage.clone(),
-                            observed_request_usage, finished_normally, batch_boundary_end, truncated: truncated.clone() },
+                            observed_request_usage, finished_normally, batch_boundary_end, truncated: truncated.clone(), safety_blocked },
                         meter_usage: meter.usage.clone(), partial: meter.usage_is_partial,
                         actual_model: meter.actual_model.clone(), has_usage_checkpoints };
                     let wake = fence.park(deploy_id, snapshot);
@@ -6277,6 +6345,7 @@ async fn collect_step(
                 batch_boundary_end = native_finish_reason.as_deref() == Some("harness_batch_boundary_end");
                 finished_normally = matches!(finish_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
                 truncated = truncation_reason(&finish_reason, native_finish_reason.as_deref());
+                safety_blocked = is_safety_block(&finish_reason, native_finish_reason.as_deref());
                 break;
             }
             None => break,
@@ -6298,6 +6367,7 @@ async fn collect_step(
         finished_normally,
         batch_boundary_end,
         truncated,
+        safety_blocked,
     })
 }
 

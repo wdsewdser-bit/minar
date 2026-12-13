@@ -371,6 +371,10 @@ impl ToolRunner for SessionToolRunner {
             let result = report_blocker(&input);
             return Box::pin(async move { result });
         }
+        if name == "report_safety_block" {
+            let result = report_safety_block(&input);
+            return Box::pin(async move { result });
+        }
         let evidence = self.api_child.as_ref().filter(|child| child.claude.is_some() && name != "report")
             .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
@@ -401,7 +405,7 @@ impl SessionToolRunner {
     fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
         cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
-        if name == "report_blocker" {
+        if matches!(name.as_str(), "report_blocker" | "report_safety_block") {
             return self.execute(call_id, name, input, cancel);
         }
         if matches!(name.as_str(), "subagent" | "team") && !self.features.lock().expect("features").enable_subagents {
@@ -1676,6 +1680,20 @@ async fn execute_mcp_tool(
     }
 }
 
+fn report_safety_block(input: &Value) -> ToolExecResult {
+    let invalid = |message: &str| ToolExecResult {
+        is_error: true,
+        ..ToolExecResult::ok_readonly(format!("INVALID_ARGUMENT: {message}"))
+    };
+    let Some(reason) = input["reason"].as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+        return invalid("report_safety_block requires a non-empty reason");
+    };
+    if input.as_object().is_some_and(|fields| fields.keys().any(|key| key != "reason")) {
+        return invalid("report_safety_block accepts only reason");
+    }
+    ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", reason)
+}
+
 fn report_blocker(input: &Value) -> ToolExecResult {
     let invalid = |message: &str| ToolExecResult {
         is_error: true,
@@ -1708,6 +1726,22 @@ fn report_blocker_validates_summary_and_kind() {
         assert_eq!(result.output, "ok");
         assert_eq!(result.reported_blocker(), Some("Blocked"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn report_safety_block_validates_reason() {
+    for input in [json!({}), json!({"reason": 42}), json!({"reason": "  "}), json!({"reason": "x", "extra": 1})] {
+        let result = report_safety_block(&input);
+        assert!(result.is_error && result.output.starts_with("INVALID_ARGUMENT:"));
+        assert!(result.reported_stop().is_none());
+    }
+    let result = report_safety_block(&json!({"reason": " Credential theft "}));
+    assert!(!result.is_error);
+    assert_eq!(result.output, "ok");
+    let (source, text, reason) = result.reported_stop().unwrap();
+    assert_eq!((source, text.as_str(), reason.as_str()), ("report_safety_block", "Credential theft", "safety_block: Credential theft"));
+    assert!(result.reported_blocker().is_none());
 }
 
 fn tool_error_code(err: &harness_tools::ToolsError) -> String {

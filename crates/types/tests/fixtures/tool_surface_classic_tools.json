@@ -394,6 +394,23 @@
         ],
         "type": "object"
       }
+    },
+    {
+      "description": "Call only after a safety-classifier block notice, when you judge the blocked action really should not be done: state why and end the turn. If the block was a false positive, do not call this; just continue the original work.",
+      "name": "report_safety_block",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "description": "Why the blocked action should not be done.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      }
     }
   ]
 }

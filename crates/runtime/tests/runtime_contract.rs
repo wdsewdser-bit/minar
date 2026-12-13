@@ -4253,3 +4253,76 @@ async fn auto_continue_resumes_a_truncated_reply_only_when_enabled() {
     assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { truncation: None, .. })));
     assert_eq!(backend.recorded_requests().len(), 2);
 }
+
+
+fn refusal_script(text: &str, native: &str, call: Option<&str>) -> FakeStepScript {
+    let mut events = vec![Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() })];
+    if let Some(name) = call {
+        events.push(Ok(harness_types::ModelEvent::ToolCall { call_id: CallId::new("blocked-call"), name: name.into(), input: json!({"path": "x"}) }));
+    }
+    events.push(Ok(harness_types::ModelEvent::Finished { finish_reason: native.to_string(), native_finish_reason: Some(native.to_string()) }));
+    FakeStepScript { events, delay: None, on_start: None, wait_for_release: None }
+}
+
+fn warning_codes(events: &[PersistentEvent]) -> Vec<String> {
+    events.iter().filter_map(|e| match e { PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()), _ => None }).collect()
+}
+
+#[tokio::test]
+async fn safety_block_retries_without_running_blocked_tools_and_the_model_continues() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts([refusal_script("partial ", "refusal", Some("read")), FakeStepScript::text("continued")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(outcome.assistant_text.contains("continued"), "{}", outcome.assistant_text);
+    assert!(tools.executed_calls().is_empty(), "blocked tool call must not run");
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("第 1 次"))));
+    let second = format!("{:?}", backend.recorded_requests()[1]);
+    assert!(second.contains("report_safety_block"), "retry notice must reach the model");
+}
+
+#[tokio::test]
+async fn safety_block_then_report_safety_block_stops_retrying() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let reason = "The request asks for credential theft.";
+    backend.push_scripts([
+        refusal_script("", "content_filter", None),
+        FakeStepScript::tool_calls(vec![(CallId::new("sb"), "report_safety_block".into(), json!({"reason": reason}))]),
+        FakeStepScript::text("must not run"),
+    ]);
+    tools.push_results([ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", reason)]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    let expected = format!("safety_block: {reason}");
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
+}
+
+#[tokio::test]
+async fn consecutive_safety_blocks_stop_after_the_retry_limit_and_reset_on_a_new_message() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let limit = harness_runtime::MAX_SAFETY_RETRIES as usize;
+    let mut scripts: Vec<FakeStepScript> = (0..=limit).map(|_| refusal_script("", "refusal", Some("read"))).collect();
+    scripts.push(refusal_script("", "refusal", None)); // first block of the next user message
+    scripts.push(FakeStepScript::text("fresh"));
+    backend.push_scripts(scripts);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(backend.recorded_requests().len(), limit + 1);
+    let codes = warning_codes(&outcome.events);
+    assert_eq!(codes.iter().filter(|c| *c == "SAFETY_BLOCK_RETRY").count(), limit);
+    assert_eq!(codes.last().map(String::as_str), Some("SAFETY_BLOCK_RETRY_EXHAUSTED"));
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains(&format!("连续被拦截 {} 次，已停止自动重试", limit + 1)))));
+    assert!(tools.executed_calls().is_empty());
+    let next = actor.submit_turn(TurnRequest::new("again")).await.unwrap();
+    assert_eq!(next.assistant_text, "fresh");
+    assert_eq!(warning_codes(&next.events), vec!["SAFETY_BLOCK_RETRY"]);
+}

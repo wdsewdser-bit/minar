@@ -26,7 +26,7 @@ use harness_providers::tool_activity::ToolActivity;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code", "report",
-    "evidence_slice", "verify_targets", "patch_proof", "report_blocker",
+    "evidence_slice", "verify_targets", "patch_proof", "report_blocker", "report_safety_block",
 ];
 
 pub(crate) mod window;
@@ -867,6 +867,9 @@ mod tests {
                 if name == "report_blocker" {
                     return ToolExecResult::ok_readonly("ok").with_harness_note("report_blocker", input["summary"].as_str().unwrap());
                 }
+                if name == "report_safety_block" {
+                    return ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", input["reason"].as_str().unwrap());
+                }
                 ToolExecResult {
                     images: Vec::new(),
                     output: json!({"call_id": call_id.as_str(), "tool": name, "input": input}).to_string(),
@@ -1313,13 +1316,13 @@ mod tests {
         let Json(filtered) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
         let tools = filtered["tools"].as_array().unwrap();
         // Compact mode does not expose legacy workspace tools.
-        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["report_blocker", "run_code", "report"]);
+        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["report_blocker", "report_safety_block", "run_code", "report"]);
         let mut classic_features = harness_types::HarnessFeatures::ultra_saver();
         classic_features.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
         let classic = srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
         assert_eq!(classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "edit", "write", "grep", "bash", "glob", "report_blocker", "run_code", "report"]);
-        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker"))) {
+            ["read", "edit", "write", "grep", "bash", "glob", "report_blocker", "report_safety_block", "run_code", "report"]);
+        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker" | "report_safety_block"))) {
             assert!(tool["inputSchema"]["properties"]["rationale"]["minLength"].is_null());
             assert_eq!(tool["inputSchema"]["properties"]["rationale"]["type"], "string");
             assert!(!tool["inputSchema"]["required"].as_array().is_some_and(|fields| fields.contains(&json!("rationale"))));
@@ -1336,7 +1339,7 @@ mod tests {
         let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), auth(&readonly)).await.unwrap();
         let tools = catalog["tools"].as_array().unwrap();
         assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "grep", "glob", "report_blocker", "run_code"]);
+            ["read", "grep", "glob", "report_blocker", "report_safety_block", "run_code"]);
         assert!(!tools.last().unwrap()["description"].as_str().unwrap().contains("h.session_logs"));
     }
 

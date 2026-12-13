@@ -189,7 +189,7 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
     if let Some(tools) = schema["tools"].as_array_mut() {
         tools.retain(|t| {
             t["name"].as_str().is_some_and(|n| {
-                (matches!(n, "report" | "report_blocker") || is_supported_gateway_tool(n)) && !matches!(n, "subagent" | "effort")
+                (matches!(n, "report" | "report_blocker" | "report_safety_block") || is_supported_gateway_tool(n)) && !matches!(n, "subagent" | "effort")
             })
         });
         if !tools.iter().any(|t| t["name"] == "run_code") {
