@@ -188,6 +188,7 @@ struct LiveBridgeStream {
     run_id: String,
     has_context_snapshot: bool,
     hot_durable: bool,
+    part_failure: Option<Arc<Mutex<Option<String>>>>,
     pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
     stream_open: Arc<AtomicBool>,
 }

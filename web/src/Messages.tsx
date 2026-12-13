@@ -9,7 +9,7 @@ import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, cleanRationale, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
 import { formatElapsed } from "./runStatusCore.ts";
-import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isQuotaWrapFinish, isWindowSwitch, orderMessagesByRun, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
+import { callInBackground, callRunEnded, formatTurnUsage, getSessionTimelineProjection, isQuotaWrapFinish, isWindowSwitch, orderMessagesByRun, pendingTurnTails, resolveGroupFoldKey, turnFlow, turnQuotaByRun, windowSwitchDetail, TURN_QUOTA_HINT, type FlowSegment, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { blockerSummary, createTurnAuxScanner } from "./stateCore.ts";
@@ -154,6 +154,7 @@ export function MessageList(props: MessageListProps) {
     return new Set(map.values());
   });
   const partMessageIds = createMemo(() => projection().partMessageIds);
+  const pending = createMemo(() => pendingTurnTails(projection(), props.live));
   const ids = createMemo(() => {
     const ownerMap = owners();
     const pTurns = partTurns();
@@ -272,6 +273,7 @@ export function MessageList(props: MessageListProps) {
                   <Show when={isTurnInput(msg())}>
                     <TurnBody
                       events={turns().byAnchor.get(id) ?? EMPTY_EVENTS}
+                      pending={pending().get(id)}
                       thinkingScroll={thinkingScroll}
                       thinkingFoldId={(messageId) => {
                         const first = turns().firstPartAnchor.get(messageId);
@@ -477,7 +479,7 @@ function ToolGroup(props: {
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { events: DurableEvent[]; pending?: import("./turnCore.ts").TurnFlowOptions["pending"]; running: boolean; idle?: boolean; runEnded?: (callId: string) => boolean; inBackground?: (callId: string) => boolean; thinkingScroll: Map<string, number>; thinkingFoldId: (messageId: string) => string; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onShowReceipt?: () => void; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
@@ -486,6 +488,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
     const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id));
   });
   const events = createMemo(() => props.events);
+  const pending = createMemo(() => props.pending);
   const scanTurnAux = createTurnAuxScanner(PRE_TYPES);
   const turnAux = createMemo(() => scanTurnAux(events()));
   const pre = createMemo(() => turnAux().pre);
@@ -513,7 +516,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
       if (isFoldOpen(fid)) pinnedOutside.add(fid);
     }
     const evs = events();
-    const base = turnFlow(evs, { liveTail: props.running });
+    const base = turnFlow(evs, { liveTail: props.running, pending: pending() });
     const allKeys = new Set<string>();
     for (const seg of base) {
       if (seg.kind === "group") {
@@ -528,7 +531,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
       }
     }
     const segments = pinnedOutside.size === 0 ? base : turnFlow(evs, {
-      liveTail: props.running,
+      liveTail: props.running, pending: pending(),
       isPinnedOutside: (seg) => pinnedOutside.has(childFoldId(seg, allKeys)),
     });
     return new Map(segments.map((seg) => {

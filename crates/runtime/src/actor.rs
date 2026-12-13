@@ -4661,6 +4661,7 @@ where
                         }
                     }
                     Err(err) => {
+                        eprintln!("store turn commit failed for {}/{}: {err}", self.session_id, turn.run_id);
                         if notification_turn {
                             // No queued user turn may seal ahead of an uncommitted wake.
                             // The durable notice remains pending for recovery.

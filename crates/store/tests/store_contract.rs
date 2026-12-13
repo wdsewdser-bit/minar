@@ -939,6 +939,24 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
         })
         .expect("create session B");
 
+    // Same output bytes cannot confer provenance on a different session's JSON metadata.
+    let shared = store.put_blob(b"same output", "text/plain").unwrap();
+    let other_meta = store.put_blob(&serde_json::to_vec(&json!({
+        "output_ref": shared, "truncated": true,
+    })).unwrap(), "application/json").unwrap();
+    for (suffix, session, refs) in [("a", &sess_a, json!([shared])), ("b", &sess_b, json!([shared, other_meta]))] {
+        store.append_event_idempotent(IdempotentCommand {
+            device_id: dev.clone(), command_id: CommandId::new(format!("cmd-shared-{suffix}")),
+            method: "job.changed".into(), params_hash: format!("shared-{suffix}"), expected_seq: None, created_at_ms: 1006,
+        }, AppendEventRequest {
+            event_id: EventId::new(format!("ev-shared-{suffix}")), stream_id: StreamId::new(session.as_str()),
+            event_type: "job.changed".into(), event_version: 1, at_ms: 1006, operation_id: None, run_id: None,
+            payload_json: json!({"output_refs":refs}),
+        }).unwrap();
+    }
+    assert!(!store.read_evidence_slice(sess_a.as_str(), &shared.blake3, 0, None).unwrap().truncated);
+    assert!(store.read_evidence_slice(sess_b.as_str(), &shared.blake3, 0, None).unwrap().truncated);
+
     // 1. Exact range, multi-byte UTF-8 boundary, and truncated=false via output_meta
     let utf8_body = "prefix:你好世界🚀suffix";
     let body_ref = store

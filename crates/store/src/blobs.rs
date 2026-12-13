@@ -712,7 +712,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
         Ok(n) => n,
         Err(_) => return Ok(unavailable(record.blob_ref.media_type)),
     };
-    let bytes: Vec<u8> = match record.storage {
+    let (bytes, base) = match record.storage {
         BlobStorageKind::Evicted => {
             return Ok(unavailable(record.blob_ref.media_type));
         }
@@ -721,12 +721,9 @@ pub fn read_evidence_slice_by_handle_in_tx(
                 return Ok(unavailable(record.blob_ref.media_type));
             };
             let path = root_dir.join(rel);
-            if !path.exists() || !is_valid_disk_blob(&path, expected_len, &blob_hash) {
-                return Ok(unavailable(record.blob_ref.media_type));
-            }
-            match fs::read(&path) {
-                Ok(b) => b,
-                Err(_) => return Ok(unavailable(record.blob_ref.media_type)),
+            match evidence_window(&path, expected_len, &blob_hash, req.anchor, req.offset) {
+                Ok(Some(window)) => window,
+                _ => return Ok(unavailable(record.blob_ref.media_type)),
             }
         }
         BlobStorageKind::Inline => {
@@ -744,12 +741,12 @@ pub fn read_evidence_slice_by_handle_in_tx(
             if data.len() != expected_len || blake3::hash(&data).to_hex().as_str() != blob_hash {
                 return Ok(unavailable(record.blob_ref.media_type));
             }
-            data
+            (data, 0)
         }
     };
 
     // 4. Offset bounds check.
-    let total_len = bytes.len();
+    let total_len = expected_len;
     if (total_len == 0 && req.offset > 0) || (total_len > 0 && req.offset >= total_len) {
         return Err(StoreError::InvalidArgument(format!(
             "OUT_OF_BOUNDS: evidence_slice offset {} is out of bounds (captured_bytes: {total_len})",
@@ -764,8 +761,17 @@ pub fn read_evidence_slice_by_handle_in_tx(
     let clipped = requested_limit > effective_limit;
 
     // 6. UTF-8 boundary safe anchored slicing.
-    let (slice_start, slice_end, text, has_more, next_offset) =
-        slice_utf8_safe_anchored(&bytes, req.anchor, req.offset, effective_limit);
+    let local_offset = match req.anchor {
+        EvidenceAnchor::Head => req.offset - base,
+        EvidenceAnchor::Tail => req.offset - (total_len - base - bytes.len()),
+    };
+    let (start, end, text, _, _) = slice_utf8_safe_anchored(&bytes, req.anchor, local_offset, effective_limit);
+    let (slice_start, slice_end) = (base + start, base + end);
+    let next_offset = match req.anchor {
+        EvidenceAnchor::Head => slice_end,
+        EvidenceAnchor::Tail => total_len - slice_start,
+    };
+    let has_more = next_offset < total_len;
     let bytes_read = slice_end.saturating_sub(slice_start);
     // Remaining quota smaller than the next UTF-8 character would otherwise yield the same
     // empty page forever without ever reaching QUOTA_EXCEEDED.
@@ -998,7 +1004,7 @@ fn read_evidence_slice_core(
     let expected_len = usize::try_from(record.blob_ref.bytes).map_err(|_| {
         StoreError::InvalidArgument(format!("blob byte_len overflow for {blob_hash}"))
     })?;
-    let bytes: Vec<u8> = match record.storage {
+    let (bytes, base) = match record.storage {
         BlobStorageKind::Evicted => {
             return Err(StoreError::NotFound {
                 entity: "blob",
@@ -1016,12 +1022,10 @@ fn read_evidence_slice_core(
                     id: blob_hash.to_owned(),
                 });
             }
-            if !is_valid_disk_blob(&path, expected_len, blob_hash) {
-                return Err(StoreError::InvalidArgument(format!(
-                    "EVIDENCE_BLOB_CORRUPTED: disk blob '{blob_hash}' failed integrity check (is_valid_disk_blob=false)"
-                )));
-            }
-            fs::read(&path)?
+            evidence_window(&path, expected_len, blob_hash, EvidenceAnchor::Head, offset)?
+                .ok_or_else(|| StoreError::InvalidArgument(format!(
+                    "EVIDENCE_BLOB_CORRUPTED: disk blob '{blob_hash}' failed integrity check"
+                )))?
         }
         BlobStorageKind::Inline => {
             let inline_data: Option<Vec<u8>> = conn
@@ -1043,11 +1047,11 @@ fn read_evidence_slice_core(
                     "EVIDENCE_BLOB_CORRUPTED: inline blob '{blob_hash}' failed integrity check"
                 )));
             }
-            data
+            (data, 0)
         }
     };
 
-    let total_len = bytes.len();
+    let total_len = expected_len;
     if (total_len == 0 && offset > 0) || (total_len > 0 && offset >= total_len) {
         return Err(StoreError::InvalidArgument(format!(
             "OUT_OF_BOUNDS: evidence_slice offset {offset} is out of bounds (total_len: {total_len})"
@@ -1062,7 +1066,9 @@ fn read_evidence_slice_core(
     };
     let clipped = requested_limit > effective_limit;
 
-    let (actual_offset, text, len, eof) = slice_utf8_safe(&bytes, offset, effective_limit);
+    let (start, text, len, _) = slice_utf8_safe(&bytes, offset - base, effective_limit);
+    let actual_offset = base + start;
+    let eof = actual_offset + len == total_len;
     if len == 0 && !eof && effective_limit > 0 && effective_limit < capped_limit {
         return Err(StoreError::InvalidArgument(
             "QUOTA_EXCEEDED: evidence_slice remaining read quota is smaller than the next UTF-8 character"
@@ -1083,6 +1089,93 @@ fn read_evidence_slice_core(
         content_type: record.blob_ref.media_type,
         clipped,
     })
+}
+
+// Files are content-addressed. Cache only page digests derived from a verified
+// file, never access decisions or evidence bytes. Recheck the pages we serve
+// even if a same-length overwrite did not advance the filesystem timestamp.
+fn evidence_window(
+    path: &Path, len: usize, hash: &str, anchor: EvidenceAnchor, offset: usize,
+) -> std::io::Result<Option<(Vec<u8>, usize)>> {
+    use std::collections::VecDeque;
+    use std::io::{Read, Seek, SeekFrom};
+    use std::sync::{Arc, Mutex};
+    const PAGE: usize = 16 * 1024;
+    type Key = (PathBuf, String, usize, SystemTime);
+    type Pages = Arc<Vec<blake3::Hash>>;
+    static VERIFIED: Mutex<VecDeque<(Key, Pages)>> = Mutex::new(VecDeque::new());
+
+    let mut file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() != len as u64 { return Ok(None); }
+    let key = meta.modified().ok().map(|time| (path.to_owned(), hash.to_owned(), len, time));
+    let cached = key.as_ref().and_then(|key| {
+        let cache = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+        cache.iter().find(|(k, _)| k == key).map(|(_, pages)| Arc::clone(pages))
+    });
+    let pages = if let Some(pages) = cached {
+        pages
+    } else {
+        let mut hasher = blake3::Hasher::new();
+        let mut digests = Vec::new();
+        let mut buf = vec![0; PAGE];
+        for start in (0..len).step_by(PAGE) {
+            let chunk = &mut buf[..PAGE.min(len - start)];
+            file.read_exact(chunk)?;
+            hasher.update(chunk);
+            digests.push(blake3::hash(chunk));
+        }
+        if hasher.finalize().to_hex().as_str() != hash { return Ok(None); }
+        let pages = Arc::new(digests);
+        if let Some(key) = key {
+            let mut cache = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+            cache.truncate(15);
+            cache.push_front((key, Arc::clone(&pages)));
+        }
+        pages
+    };
+    // Include enough bytes on both sides to snap UTF-8 boundaries.
+    let (lo, hi) = match anchor {
+        EvidenceAnchor::Head => (offset.min(len), offset.saturating_add(MAX_EVIDENCE_SLICE_BYTES)),
+        EvidenceAnchor::Tail => {
+            let end = len.saturating_sub(offset);
+            (end.saturating_sub(MAX_EVIDENCE_SLICE_BYTES), end)
+        }
+    };
+    let first = lo.saturating_sub(4) / PAGE;
+    let base = first * PAGE;
+    let end = hi.saturating_add(4).min(len).div_ceil(PAGE).saturating_mul(PAGE).min(len);
+    file.seek(SeekFrom::Start(base as u64))?;
+    let mut bytes = vec![0; end - base];
+    file.read_exact(&mut bytes)?;
+    for (i, chunk) in bytes.chunks(PAGE).enumerate() {
+        if blake3::hash(chunk) != pages[first + i] { return Ok(None); }
+    }
+    Ok(Some((bytes, base)))
+}
+
+#[test]
+fn evidence_windows_keep_absolute_offsets_and_check_cached_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("evidence");
+    let text = "甲😀乙".repeat(14_000);
+    let hash = blake3::hash(text.as_bytes()).to_hex().to_string();
+    fs::write(&path, &text).unwrap();
+    for offset in [0, 16_384, 54_322, 100_000, text.len() - 1] {
+        for anchor in [EvidenceAnchor::Head, EvidenceAnchor::Tail] {
+            let (window, base) = evidence_window(&path, text.len(), &hash, anchor, offset).unwrap().unwrap();
+            assert!(window.len() < text.len());
+            let local = match anchor {
+                EvidenceAnchor::Head => offset - base,
+                EvidenceAnchor::Tail => offset - (text.len() - base - window.len()),
+            };
+            let (s,e,t,_,_) = slice_utf8_safe_anchored(&window,anchor,local,8192);
+            let (a,b,expected,_,_) = slice_utf8_safe_anchored(text.as_bytes(),anchor,offset,8192);
+            assert_eq!((s + base,e + base,t), (a,b,expected));
+        }
+    }
+    fs::write(&path, vec![b'x'; text.len()]).unwrap();
+    assert!(evidence_window(&path, text.len(), &hash, EvidenceAnchor::Head, 0).unwrap().is_none());
 }
 
 fn slice_utf8_safe(
@@ -1227,23 +1320,7 @@ fn resolve_evidence_truncated(
             }
         }
     }
-    {
-        let mut stmt = conn.prepare(
-            "SELECT hash FROM blob WHERE media_type = 'application/json' AND hash != ?1 ORDER BY created_at_ms DESC LIMIT 32",
-        )?;
-        let hashes: Vec<String> = stmt
-            .query_map(params![target_hash], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for cand_hash in hashes {
-            if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
-                if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false) {
-                        return Ok(trunc);
-                    }
-                }
-            }
-        }
-    }
+    // Unlinked JSON blobs have no session provenance, even for identical output bytes.
     Ok(false)
 }
 

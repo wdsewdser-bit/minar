@@ -87,8 +87,17 @@ impl RuntimeService {
             Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
         })?;
         for (sid, body) in pending {
-            let body: Value = serde_json::from_str(&body)?;
-            let id = body["input_id"].as_str().ok_or_else(Error::invalid)?;
+            let body = match serde_json::from_str::<Value>(&body) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("skipping malformed pending input in session {sid}: {error}");
+                    continue;
+                }
+            };
+            let Some(id) = body["input_id"].as_str().filter(|id| !id.trim().is_empty()) else {
+                eprintln!("skipping pending input without a valid input_id in session {sid}");
+                continue;
+            };
             let restore = || -> Result<()> {
                 let hash = body["content_ref"]["blake3"].as_str().ok_or_else(Error::invalid)?;
                 let bytes = self.store.get_blob(hash)?.ok_or_else(Error::not_found)?;
@@ -120,7 +129,7 @@ impl RuntimeService {
         let memory_session = session.clone();
         self.dispatcher.commit(move |store| store.write_with(move |tx, _| {
             let now = auth::now_ms();
-            let reason = "宿主重启中断，可重试";
+            let reason = if scoped { "用户停止" } else { "宿主重启中断，可重试" };
             let mut events: Vec<(String, String, Option<String>, Value, String)> = Vec::new();
             {
                 let mut q = tx.prepare(if scoped { SESSION_OPEN_PERMISSIONS_SQL } else { ALL_OPEN_PERMISSIONS_SQL })?;

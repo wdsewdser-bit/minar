@@ -2,11 +2,37 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createInitialState, needsPartBaseline, reduceState } from "../src/stateCore.ts";
 import type { DurableEvent } from "../src/types.ts";
+import { getSessionTimelineProjection, pendingTurnTails, turnFlow } from "../src/turnCore.ts";
 
 const part = (gseq: number, text: string, from?: number) => ({
   event_id: "e" + gseq, stream_id: "s", seq: String(gseq), gseq: String(gseq), type: "message.part", event_version: 1, at_ms: gseq,
   data: { message_id: "m", step_id: "x", kind: "text", text, ...(from ? { coalesced_from_gseq: String(from) } : {}) },
 }) as DurableEvent;
+
+test("live suffix stays visible across a batch, then yields to the identical durable timeline", () => {
+  const events: DurableEvent[] = [
+    { ...part(1, ""), type: "input.enqueued", data: { message_id: "u", input_id: "i" } },
+    { ...part(2, ""), type: "run.started", run_id: "r", data: { input_ids: ["i"] } },
+    part(3, "先🦀 "),
+  ];
+  const render = (rows: DurableEvent[], text: string, reasoning = "") => {
+    const p = getSessionTimelineProjection(rows);
+    const pending = pendingTurnTails(p, [{ session_id: "s", message_id: "m", rev: "4", text, reasoning }]).get("u");
+    return turnFlow(p.byAnchor.get("u")!, { liveTail: true, pending }).map(s => "text" in s ? s.text : s.kind);
+  };
+  assert.deepEqual(render(events, "先🦀 后"), ["先🦀 后"]);
+  assert.deepEqual(render(events, "先🦀 "), ["先🦀"]); // no writes to the projection cache
+  const tool: DurableEvent = { ...part(5, ""), type: "tool.state", data: { call_id: "tool", name: "read" } };
+  const next = [...events, part(4, "后"), tool];
+  const expected = ["先🦀 后", "tool", "思考", "新步骤"];
+  assert.deepEqual(render(next, "先🦀 后\n新步骤", "思考"), expected);
+  const step = (seq: number, kind: string, text: string) => ({ ...part(seq, text), data: { message_id: "m", step_id: "y", kind, text } });
+  const reasoning = [...next, step(6, "reasoning", "思考")];
+  assert.deepEqual(render(reasoning, "先🦀 后\n新步骤", "思考"), expected);
+  const committed = [...reasoning, step(7, "text", "新")];
+  assert.deepEqual(render(committed, "先🦀 后\n新步骤", "思考"), expected);
+  assert.deepEqual(render([...committed, step(8, "text", "步骤")], "先🦀 后\n新步骤", "思考"), expected);
+});
 
 test("合并分块替换已收到的旧分块 / a coalesced part replaces held deltas", () => {
   let state = createInitialState();
