@@ -25,7 +25,7 @@ use crate::exec::{build_shell_command, resolve_workspace_cwd, BashShell};
 use crate::files::compute_blake3;
 use crate::jobs::now_unix_ms;
 use crate::windows_process::{
-    decode_raw_output, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
+    decode_raw_output, spawn_tree_with_hooks, JobObject,
     ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 use crate::ToolsError;
@@ -40,8 +40,7 @@ use std::os::windows::io::AsRawHandle;
 
 #[cfg(windows)]
 use crate::windows_process::{
-    bounded_wait_child, open_process_sync_handle, spawn_reaper_thread, wait_process_or_stop_event,
-    WinEvent,
+    open_process_sync_handle, wait_process_or_stop_event, WinEvent,
 };
 
 static DAEMON_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -454,36 +453,14 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> Tea
         }
     }
 
-    if let Some(job) = rt.job.as_ref() {
-        let _ = job.terminate(exit_code_for_job);
-        if !job.wait_until_empty_deadline(deadline) {
-            deadline_overrun = true;
-        }
-    } else if !terminate_process_tree_toolhelp(rt.root_pid, exit_code_for_job, deadline) {
+    if !crate::process_guard::terminate_tree(rt.job.as_deref(), rt.root_pid, exit_code_for_job, deadline) {
         deadline_overrun = true;
     }
 
     if let Some(mut child) = rt.child.take() {
-        let _ = child.kill();
-        #[cfg(windows)]
-        {
-            if bounded_wait_child(&mut child, deadline).is_none() {
-                deadline_overrun = true;
-                spawn_reaper_thread(
-                    Some(child),
-                    rt.job.take(),
-                    None,
-                    None,
-                    rt.root_pid,
-                );
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            if crate::windows_process::bounded_wait_child(&mut child, deadline).is_none() {
-                deadline_overrun = true;
-                crate::windows_process::spawn_reaper_thread(Some(child), rt.job.take(), None, None, rt.root_pid);
-            }
+        if !crate::process_guard::kill_child_bounded(&mut child, deadline) {
+            deadline_overrun = true;
+            crate::windows_process::spawn_reaper_thread(Some(child), rt.job.take(), None, None, rt.root_pid);
         }
     }
 
@@ -880,7 +857,7 @@ impl DaemonManager {
                     let Some(shared) = shared.upgrade() else { return; };
                     let Ok(Some((current, path))) = owner.daemon(&name, false) else { return; };
                     if current.started_at_ms != launched.started_at_ms { return; }
-                    let _ = trim_persistent_log(&path);
+                    let _ = crate::process_guard::trim_log_tail(&path, 8 * 1024 * 1024, 128 * 1024);
                     if current.state != DaemonState::Running {
                         shared.emit_daemon_changed(&current);
                         return;
@@ -1532,20 +1509,6 @@ fn on_daemon_process_exited(
     if let Some((status, notification_id)) = final_status {
         shared.complete_daemon(&status, &notification_id);
     }
-}
-
-#[cfg(any(windows, target_os = "linux"))]
-fn trim_persistent_log(path: &std::path::Path) -> std::io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
-    const LIMIT: u64 = 8 * 1024 * 1024;
-    if std::fs::metadata(path)?.len() <= LIMIT { return Ok(()); }
-    let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
-    let mut tail = vec![0; 128 * 1024];
-    file.seek(SeekFrom::End(-(tail.len() as i64)))?;
-    file.read_exact(&mut tail)?;
-    file.rewind()?;
-    file.write_all(&tail)?;
-    file.set_len(tail.len() as u64)
 }
 
 impl Drop for DaemonManager {

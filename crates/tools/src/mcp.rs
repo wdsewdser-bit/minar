@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ExitStatus, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -19,7 +19,7 @@ use tokio::sync::{oneshot, Notify};
 use crate::jobs::CancelToken;
 
 use crate::windows_process::{
-    spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject, ProcessControlHooks,
+    spawn_tree_with_hooks, JobObject, ProcessControlHooks,
     SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
 };
 
@@ -413,19 +413,13 @@ impl LiveStdioConnection {
         }
         let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
         let job = self.job.lock().expect("job").take();
-        let had_job = job.is_some();
-        if let Some(job) = job {
-            let _ = job.terminate(1);
-            let _ = job.wait_until_empty_deadline(deadline);
+        let mut child = self.child.lock().expect("child").take();
+        // Without a Job the tree walk must run while the child handle still pins the PID.
+        if job.is_some() || child.is_some() {
+            crate::process_guard::terminate_tree(job.as_deref(), self.pid, 1, deadline);
         }
-        if let Some(mut child) = self.child.lock().expect("child").take() {
-            if !had_job {
-                // 降级模式（无 Job）：趁仍持有子进程句柄、PID 不可能被复用时按 ToolHelp 清理整棵树。
-                // Degraded mode: walk the tree while the child handle still pins its PID.
-                let _ = terminate_process_tree_toolhelp(self.pid, 1, deadline);
-            }
-            let _ = child.kill();
-            let _ = bounded_wait(&mut child, deadline);
+        if let Some(child) = child.as_mut() {
+            crate::process_guard::kill_child_bounded(child, deadline);
         }
         let threads = std::mem::take(&mut *self.threads.lock().expect("threads"));
         for handle in threads {
@@ -437,22 +431,6 @@ impl LiveStdioConnection {
 impl Drop for LiveStdioConnection {
     fn drop(&mut self) {
         self.teardown();
-    }
-}
-
-fn bounded_wait(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                let rem = deadline.saturating_duration_since(Instant::now());
-                std::thread::sleep(rem.min(Duration::from_millis(15)));
-            }
-            Err(_) => return None,
-        }
     }
 }
 

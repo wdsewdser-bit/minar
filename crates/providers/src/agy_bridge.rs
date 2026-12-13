@@ -1369,25 +1369,8 @@ impl AgyStreamParser {
     }
 }
 
-/// 进程树终止（Windows `taskkill /T /F`，非 Windows `SIGTERM`）/ Kill process tree.
-pub fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = harness_process::command("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = harness_process::command("kill")
-            .args(["-TERM", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
+/// 进程树终止 / Kill process tree（共享实现在 harness-process）。
+pub use harness_process::kill_process_tree;
 
 /// 抽象进程执行接口，便于单元测试注入假 `agy` 进程与 `/usage` 输出。
 pub trait AgyCommandRunner: Send + Sync + 'static {
