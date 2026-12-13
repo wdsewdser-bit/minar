@@ -1392,6 +1392,15 @@ export class ClaudeBridgeSession {
       candidate = { ...plan, automatic: true };
       this.activeTurn.windowTransition = true;
       next = fresh(candidate);
+    } else if (p.contextHandoff.safety_switch && p.sessionId && active()) {
+      // The provider's safety classifier rejected this window's context; retrying in it cannot succeed.
+      // Never fall back to the old window: a failed switch must surface as an error.
+      const plan = await window.call('prepare_safety', { native: p.sessionId });
+      if (!active()) return;
+      if (!plan.switch) throw new BridgeError('SAFETY_HANDOFF_UNAVAILABLE', 'Could not open a new window after a safety block; the old window was not resumed.');
+      candidate = { ...plan, safety: true };
+      this.activeTurn.windowTransition = true;
+      next = fresh(candidate);
     } else if (p.contextHandoff.on_resume && p.sessionId && !p.resumeSessionAt && active()) {
       // A resumed child whose old window is already past the force line switches before its first request.
       // Hosts may supply the stored request size for this resume; only legacy/missing usage needs the transcript.

@@ -1486,7 +1486,19 @@ impl WindowTurn {
             required(args, "native", 100)?
         };
         let resume = args["op"] == "prepare_resume";
+        // The provider's safety classifier rejected the old window's context: switch unconditionally,
+        // skipping the budget, level and ledger-freshness gates (the old window can no longer be used).
+        let safety = args["op"] == "prepare_safety";
         let mut state = self.state.lock().await;
+        if safety {
+            if state.pending.is_some() {
+                return Ok(json!({"switch":false}));
+            }
+            if state.window.native != old {
+                state.window = Window { native: old.into(), ..Window::default() };
+            }
+            self.persist(&state.window)?;
+        }
         if resume {
             // A resumed child can carry an old window already past the force line (its budget ran out,
             // the limit was lowered, or it predates rollover). Switch before the first request so that
@@ -1510,7 +1522,7 @@ impl WindowTurn {
             return Ok(json!({"switch":false}));
         }
         // A request belongs to one tool batch. Don't silently switch on a later batch.
-        let explicit = !automatic && !resume && std::mem::take(&mut state.requested);
+        let explicit = !automatic && !resume && !safety && std::mem::take(&mut state.requested);
         let ledger_rejected = explicit && state.batch_ledger_failed;
         if explicit { state.model_requested = false; }
         if unsafe_boundary(reg) {
@@ -1526,14 +1538,14 @@ impl WindowTurn {
         }).map_err(|e| e.to_string())?) {
             return Ok(json!({"switch":false}));
         }
-        let hard = !automatic && !resume && state.window.tokens >= self.limit;
+        let hard = !automatic && !resume && !safety && state.window.tokens >= self.limit;
         if hard && state.failed_hard_native.as_deref() == Some(old) {
             return Ok(json!({"switch":false}));
         }
         let level = self.level(state.window.tokens);
         let rejected = if explicit && !ledger_rejected { self.voluntary(&state.window, true)? } else { None };
         let requested = automatic || (explicit && !ledger_rejected && rejected.is_none());
-        if let Some(limit) = self.rollover_budget {
+        if let Some(limit) = self.rollover_budget.filter(|_| !safety) {
             if self.child_must_stop(&state) {
                 if level == 3 {
                     // 停滞判定前先给一次记账机会 / Let a stalled window record its progress before judging it.
@@ -1556,7 +1568,7 @@ impl WindowTurn {
                 return Ok(json!({"switch":false}));
             }
         }
-        let forced = hard || resume;
+        let forced = hard || resume || safety;
         if ledger_rejected && !forced {
             return Ok(json!({"switch":false,"ledger_rejected":LEDGER_BATCH_FAILED}));
         }
@@ -1760,7 +1772,7 @@ impl WindowTurn {
     async fn control(&self, reg: &SessionMcpRegistration, args: Value) -> Result<Value, String> {
         match args["op"].as_str() {
             Some("observe") => self.observe(&args).await,
-            Some("prepare" | "prepare_auto" | "prepare_resume") => self.prepare(reg, &args).await,
+            Some("prepare" | "prepare_auto" | "prepare_resume" | "prepare_safety") => self.prepare(reg, &args).await,
             Some("commit") => self.commit(reg, &args).await,
             Some("complete") => {
                 self.state.lock().await.terminal_normal = args["normal"] == true;
