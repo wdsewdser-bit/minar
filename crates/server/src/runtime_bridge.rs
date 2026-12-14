@@ -129,6 +129,7 @@ use session_settings::thinking_to_str;
 use session_settings::tier_to_str;
 mod metering;
 mod usage_receipt;
+pub(crate) mod ledger_nudge;
 mod turns;
 mod pending_input;
 pub(crate) mod turn_quota;

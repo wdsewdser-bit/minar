@@ -823,6 +823,20 @@ impl ProviderRegistry {
             }
             if dispatch.is_some() && (matches!(entry.kind.as_str(), "claude-bridge" | "claude") || (entry.kind == "agy" && !agy_gateway_enabled)) {
                 if let Some(dispatch) = &dispatch { dispatch.remove_planned_messages(&mut request.messages); }
+            } else if dispatch.is_some() {
+                // A user reply selected at an API tool boundary skips normal turn preparation.
+                // Add the hint to this wire request only, not the durable user message.
+                if let Some(store) = resume_store.as_ref() {
+                    if let Ok(Some(text)) = ledger_nudge::reminder(store, &session_id, false) {
+                        request.messages.push(Message {
+                            id: harness_types::MessageId::new(format!("ledger-{run_id_ev}-{step_id}")),
+                            seq: request.messages.last().map_or(1, |m| m.seq + 1), role: Role::User,
+                            blocks: vec![Block::HarnessNote { source: "ledger".into(), text }],
+                            source: Provenance::CoreSynthetic, extracted_notes: vec![], skeletal_summary: String::new(),
+                            canonical_bytes_ref: None, is_pinned: false, complete: true, native_items: vec![],
+                        });
+                    }
+                }
             }
             if auto_handoff.is_some() && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
