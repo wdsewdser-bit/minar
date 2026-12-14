@@ -303,7 +303,7 @@ export interface RpcClientOptions {
   onInitialized?: (init: InitializeResult) => void;
   onReconnect?: () => Promise<void>;
   onRecoveryPaused?: () => void;
-  onNotification?: (note: RpcNotification, cursor?: Cursor | null) => void;
+  onNotification?: (note: RpcNotification) => void;
   onCapabilityUnsupported?: (method: string, err: RpcError) => void;
   /** 握手失败后的会话探测；默认请求 /auth/session / Session probe used when the handshake never opens. */
   authProbe?: () => Promise<AuthProbeResult>;
@@ -922,7 +922,7 @@ export class HarnessRpcClient {
   /** The reducer receives the exact resume point we will publish, including
    * the old point during partial resume. A thrown dispatch never acknowledges. */
   private deliverTimeline(note: RpcNotification, cursor: Cursor | null): void {
-    this.opts.onNotification?.(note, cursor);
+    this.opts.onNotification?.(note);
     if (!this.timelineBaselineRequested) this.appliedCursor = cursor;
   }
 

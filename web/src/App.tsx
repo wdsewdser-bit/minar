@@ -5,7 +5,7 @@ import { createRevert } from "./appRevert.tsx";
 import { createLedgerReader } from "./appLedger.ts";
 import { createApprovalBadge } from "./appApproval.ts";
 import { createLogMemo } from "./state.tsx";
-import { visibleTimer } from "./visibility.ts";
+import { visibleClock, visibleTimer } from "./visibility.ts";
 import { backgroundJobsFromEvents } from "./stateCore.ts";
 import { ComposerDrafts, type SubmittedDraft } from "./composerDraftCore.ts";
 import { randomUuid } from "./uuid.ts";
@@ -48,7 +48,7 @@ import { SessionConstraintCard } from "./SessionConstraintCard.tsx";
 import { FirstSession } from "./firstSessionCore.ts";
 import { constraintPatch } from "./sessionConstraintCore.ts";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
-import { applyTheme, notifyPref, setSidebarCollapsed, sidebarCollapsed, themePref, zhOnly, zhReason } from "./prefs.ts";
+import { applyTheme, notifyPref, setSidebarCollapsed, sidebarCollapsed, zhOnly, zhReason } from "./prefs.ts";
 import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
 import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
@@ -110,6 +110,13 @@ import type {
   TierBindingInfo,
 } from "./types.ts";
 
+
+export function SidebarFrame(props: { authSession: () => AuthSessionInfo | null; ready: () => boolean; children: import("solid-js").JSX.Element }) {
+  const { authSession, ready } = props;
+  return <fieldset class="auth-controls" disabled={!authSession()} data-region="sidebar" data-offline={authSession() && !ready() ? "" : undefined} title={!authSession() ? "先配对或等待重新连接" : ""}>
+    {props.children}
+  </fieldset>;
+}
 
 export function App() {
   createEffect(() => setChatImagePreviewOn(state().features.enable_chat_image_preview !== false));
@@ -252,10 +259,18 @@ export function App() {
     const onShortcut = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.isComposing) return;
       const key = e.key.toLowerCase();
-      if (e.shiftKey ? !["o", "f"].includes(key) : !["k", "b", "j"].includes(key)) return;
+      if (e.shiftKey ? !["o", "f"].includes(key) : !["k", "b", "j", "f"].includes(key)) return;
       if (showLogin() || hasActiveModal() || createModalOpen()) return;
       if (key === "f") {
-        if (view() === "chat" && ready() && historySearchAvailable()) {
+        if (!e.shiftKey && view() === "chat" && activeSessionId()) {
+          e.preventDefault();
+          setFinding(true);
+          queueMicrotask(() => {
+            const input = timelineContent()?.querySelector<HTMLInputElement>(".session-find input");
+            input?.focus({ preventScroll: true });
+            input?.select();
+          });
+        } else if (e.shiftKey && view() === "chat" && ready() && historySearchAvailable()) {
           e.preventDefault(); openHistorySearch();
         }
         return;
@@ -444,14 +459,14 @@ export function App() {
         advertisedMethods: init.capabilities.methods ?? [],
       });
     },
-    onNotification: (note, cursor) => {
+    onNotification: (note) => {
       switch (note.type) {
         case "baseline.commit":
           for (const evt of note.baseline.timeline) {
             if (evt.type === "session.deleted" && typeof evt.data.session_id === "string") composerDrafts.forget(evt.data.session_id);
           }
           reconcileUnconfirmedSends(note.baseline.timeline);
-          dispatch({ ...note, cursor, keepHome: keepHome() });
+          dispatch({ ...note, keepHome: keepHome() });
           scheduleDirectoryRefresh(note.baseline.cutGseq);
           break;
         case "event": {
@@ -484,7 +499,7 @@ export function App() {
           reconcileUnconfirmedSends([note.event]);
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
-          dispatch({ type: "event.received", event: note.event, cursor, keepHome: keepHome() });
+          dispatch({ type: "event.received", event: note.event, keepHome: keepHome() });
           if (boardChanged(note.event.type) && note.event.stream_id === state().activeSessionId && boardPanelOpen()) {
             void refreshSubagents(note.event.stream_id, true);
           }
@@ -506,7 +521,6 @@ export function App() {
           break;
         case "watermark":
         case "resume.synced":
-          if (cursor) dispatch({ type: "watermark.update", cursor });
           scheduleDirectoryRefresh(note.gseq);
           break;
         case "server.warning":
@@ -706,8 +720,8 @@ export function App() {
   onMount(async () => {
     let usageBusy = false;
     let lastUsagePoll=0;
+    onCleanup(visibleClock(() => setNowMs(Date.now()), 1000));
     const timer = visibleTimer(() => {
-      setNowMs(Date.now());
       if (client.isConnected && (usageRefreshPending() || Date.now()-lastUsagePoll>15000) && !usageBusy) {
         usageBusy = true;lastUsagePoll=Date.now();
         // RPC 只读快照；后台刷新中才轮询，不制造并行探针 / Poll snapshots only while refreshing; never spawn parallel probes.
@@ -1241,7 +1255,7 @@ export function App() {
   createEffect(() => {
     if (!subagentTimerNeeded()) return;
     setSubagentListNow(Date.now());
-    const id = visibleTimer(() => setSubagentListNow(Date.now()), 1000);
+    const id = visibleClock(() => setSubagentListNow(Date.now()), 1000);
     onCleanup(() => id());
   });
 
@@ -1534,6 +1548,8 @@ export function App() {
       method,
     );
 
+  const [finding, setFinding] = createSignal(false);
+  createEffect(on([activeSessionId, view], () => setFinding(false)));
   const [historySearchSession, setHistorySearchSession] = createSignal<string | null>(null);
   const historySearchAvailable = () => !!activeSessionId() && !isUnsupported("history.search");
   const openHistorySearch = () => {
@@ -1579,7 +1595,7 @@ export function App() {
   onMount(() => {
     applyTheme();
     const media = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: light)") : null;
-    const onScheme = () => { if (themePref() === "system") applyTheme("system"); };
+    const onScheme = () => applyTheme();
     media?.addEventListener("change", onScheme);
     const beforeUnload = (e: BeforeUnloadEvent) => { if (settingsDirty()) { e.preventDefault(); e.returnValue = ""; } };
     window.addEventListener("beforeunload", beforeUnload);
@@ -1982,7 +1998,7 @@ export function App() {
     >
       <div class={`app view-${view()}${panelView() && view() === "chat" ? " panel-open" : ""}${view() === "chat" && sidebarCollapsed() ? " side-collapsed" : ""}`}>
         {/* 断线时已加载的会话照样能翻：只有未登录才整栏禁用，需要连接的操作各自判断 / Offline keeps loaded history browsable; only actions that need the connection are gated. */}
-        <fieldset class="auth-controls" disabled={!authSession()} data-region="sidebar" data-offline={authSession() && !ready() ? "" : undefined} title={!authSession() ? "先配对或等待重新连接" : ""}>
+        <SidebarFrame authSession={authSession} ready={ready}>
           <aside class="sidebar" aria-label="会话侧栏">
             <div class="brand">
               <span class="logo" aria-hidden="true">M</span>
@@ -2004,7 +2020,7 @@ export function App() {
               {globalActions()}
             </Show>
           </aside>
-        </fieldset>
+        </SidebarFrame>
 
         <fieldset class="auth-controls" data-region="main">
           <header class="topbar">
@@ -2173,7 +2189,7 @@ export function App() {
                   const top = e.currentTarget.scrollTop;
                   const movingUp = top < lastTimelineScrollTop;
                   lastTimelineScrollTop = top;
-                  if (movingUp && top < 96) void loadOlderHistory();
+                  if (!finding() && movingUp && top < 96) void loadOlderHistory();
                 }}>
                   <div class="timeline-content col" ref={setTimelineContent}>
                     <Show when={backgroundJobs().length > 0}>
@@ -2191,6 +2207,7 @@ export function App() {
                     <ChildSessionOpener.Provider value={openSubagent}>
                     <SubagentLive.Provider value={subagentLive}>
                     <MessageList
+                      finding={finding()} onCloseFind={() => setFinding(false)}
                       session={activeSession()}
                       home={<div class="home">
                         <p class="home-title">今天做点什么？</p>

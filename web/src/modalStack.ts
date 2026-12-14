@@ -3,16 +3,16 @@ import { trapFocusTarget } from "./uiCore.ts";
 import { createModalHistory } from "./modalHistory.ts";
 import { randomUuid } from "./uuid.ts";
 
-let modalHistory: ReturnType<typeof createModalHistory> | undefined;
-/** 浏览器里第一次打开弹层时才接上历史 / Wire history lazily on the first modal in a browser. */
+// Listen from startup, even if no new modal is opened after reload.
+function connectHistory() {
+  if (typeof window === "undefined" || !window.history?.pushState) return;
+  const history = createModalHistory({ history: window.history, token: randomUuid() });
+  window.addEventListener("popstate", event => history.popstate(event.state));
+  return history;
+}
+const modalHistory = connectHistory();
 function historyLayer(close: () => void, busy?: () => boolean): () => void {
-  if (typeof window === "undefined" || !window.history?.pushState) return () => {};
-  if (!modalHistory) {
-    const created = createModalHistory({ history: window.history, token: randomUuid() });
-    modalHistory = created;
-    window.addEventListener("popstate", (event) => created.popstate(event.state));
-  }
-  return modalHistory.open(close, busy);
+  return modalHistory?.open(close, busy) ?? (() => {});
 }
 
 interface ModalOptions {

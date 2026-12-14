@@ -13,8 +13,11 @@ export function createApprovalBadge({ client, ready, approvalInboxSupported, app
   // Other sessions are not subscribed. Reread the authoritative inbox only on
   // visible pages, not on every token; skip while the inbox has its own reader.
   createEffect(() => {
-    setPendingBadge("");
-    if (!ready() || !approvalInboxSupported() || approvalInboxOpen()) return;
+    if (!ready() || !approvalInboxSupported()) {
+      setPendingBadge("");
+      return;
+    }
+    if (approvalInboxOpen()) return;
     currentApprovalCount();
     let disposed = false, busy = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -36,7 +39,6 @@ export function createApprovalBadge({ client, ready, approvalInboxSupported, app
     };
     const visible = () => {
       clearTimeout(timer);
-      setPendingBadge("");
       if (!document.hidden) void refresh();
     };
     timer = setTimeout(refresh, 250);
