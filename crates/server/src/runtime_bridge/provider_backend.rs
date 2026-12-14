@@ -357,6 +357,12 @@ impl RuntimeBackend for SessionBackend {
     fn context_window_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         self.registry.model_window(provider.as_str(), model)
     }
+    fn max_output_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
+        let entry = self.registry.get_provider(provider.as_str())?;
+        // Claude 通道由 SDK 自己管理输出上限 / The Claude bridge manages its own output limit.
+        if entry.kind.starts_with("claude") { return None; }
+        self.registry.capability_table().resolve(provider.as_str(), &entry.kind, model).map(|cap| cap.max_output_tokens)
+    }
     fn take_completed_tools(&self, session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
         self.registry.agy_mcp.take_completed(session.as_str())
     }
