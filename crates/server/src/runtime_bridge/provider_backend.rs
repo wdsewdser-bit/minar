@@ -116,7 +116,11 @@ impl RuntimeBackend for SessionBackend {
         if self.api_child.is_none() { self.registry.invalidate_keeper(session.as_str()); }
     }
     fn arm_safety_window_switch(&self, session: &SessionId) -> bool {
-        if self.api_child.is_some() { return false; }
+        if self.api_child.as_ref().is_some_and(|child| child.claude.is_none())
+            || self.registry.claude_bridge().is_none_or(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli)
+        {
+            return false;
+        }
         self.registry.safety_window_switch.lock().expect("safety_window_switch").insert(session.as_str().to_owned());
         true
     }
@@ -697,7 +701,7 @@ impl ProviderRegistry {
         let provider = self.provider_registration(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
-        let safety_window_switch = Arc::clone(&self.safety_window_switch);
+        let safety_switch = self.safety_window_switch.lock().expect("safety_window_switch").remove(request.session_id.as_str());
         let agy_bridge = self.agy_bridge();
         let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
         let gw_sidecar = self.agy_gateway_sidecar.clone();
@@ -876,7 +880,7 @@ impl ProviderRegistry {
                     }
                 }
             }
-            if auto_handoff.is_some() && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
+            if (auto_handoff.is_some() || safety_switch) && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
             }
             if !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
@@ -1182,11 +1186,15 @@ impl ProviderRegistry {
                 // Idle transcript stripping must not rewrite a window owned by handoff or squash.
                 opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip
                     && !f.enable_skeletal_handoff && !f.enable_rewind_squash);
+                let live_native = claude.claude_session_id(&session_id);
+                let native = (!reset && pending_rewind.is_none()).then(|| live_native.as_deref().or(resume_ref.as_deref())).flatten();
+                // Never fall back to sending a safety retry in the blocked native window.
+                if safety_switch && (window.is_none() || native.is_none()) {
+                    return Err(ProviderError::Protocol { message: "安全拦截后无法切换新窗口，已停止重试 / Safety handoff unavailable; retry stopped".into() });
+                }
                 if let Some(window) = &window {
-                    let live_native = claude.claude_session_id(&session_id);
-                    let native = (!reset && pending_rewind.is_none()).then(|| live_native.as_deref().or(resume_ref.as_deref())).flatten();
                     let mut handoff_options = window.bridge_options(&mcp_env.endpoint, native).await;
-                    if safety_window_switch.lock().expect("safety_window_switch").remove(session_id.as_str()) && native.is_some() {
+                    if safety_switch {
                         handoff_options["safety_switch"] = serde_json::json!(true);
                     }
                     opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(handoff_options));
