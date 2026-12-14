@@ -37,6 +37,21 @@ export async function runSaveItems(items: SaveItem[]): Promise<SaveResult[]> {
   return results;
 }
 
+/** Only clear the submitted credential, and only after the server accepts it. */
+export async function saveWithSecret<T>(secret: string, save: (key?: string) => Promise<T>,
+  update: (fn: (current: string) => string) => void): Promise<T> {
+  const result = await save(secret.trim() ? secret : undefined);
+  update(current => current === secret ? "" : current);
+  return result;
+}
+
+/** Explicit save-and-check forms report the same result beside the form. */
+export async function saveSetting(key: string, run: SaveItem["run"]): Promise<string> {
+  const [result] = await runSaveItems([{ key, label: key, run }]);
+  if (!result.ok) throw new Error(result.message);
+  return result.message;
+}
+
 export interface SaveSummary {
   tone: "ok" | "partial" | "error" | "idle";
   text: string;

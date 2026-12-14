@@ -12,6 +12,8 @@ export interface HarnessFeatures {
   enable_browser: boolean;
   enable_chat_image_preview: boolean;
   enable_turn_quota: boolean;
+  enable_subagents: boolean;
+  enable_mistake_notes: boolean;
   enable_prefetch: boolean;
   enable_rationale: boolean;
   enable_rewind_squash: boolean;
@@ -297,6 +299,8 @@ export interface SessionDirectoryItem {
   created_at_ms?: number;
   updated_at_ms?: number;
   last_active_at_ms?: number;
+  /** 用户最后一次发消息的时间 / When the user last sent a message. */
+  last_user_at_ms?: number | null;
   last_event_gseq?: string;
   active_run_id?: string | null;
 }
@@ -326,6 +330,12 @@ export interface SubagentItem {
   timed_out?: boolean;
   partial?: boolean;
   error?: string;
+  /** 服务端整理好的可读失败原因（failed / interrupted / paused 才有）/ Readable failure reason from session.subagents. */
+  failure_reason?: string | null;
+  /** 已完成、结果还没送进主会话（主会话回合结束后才送达）/ Finished but the result has not been delivered to the parent yet. */
+  result_pending?: boolean;
+  /** 能否续跑（服务端判断；网页暂无续跑接口）/ Whether the child could be resumed (no web RPC yet). */
+  resumable?: boolean;
   /** 子代理最近一条汇报（服务端从子会话取）/ Latest report of the child, computed by the server. */
   latest_report?: LatestReport | null;
 }
@@ -387,6 +397,8 @@ export interface SessionView {
   workspacePath?: string;
   archived?: boolean;
   lastActivityAtMs?: number;
+  /** 用户最后一次发消息的时间，侧栏按它排序 / Last user message time; drives sidebar order. */
+  lastUserAtMs?: number;
   lastEventGseq?: string;
   session_id: string;
   title: string;

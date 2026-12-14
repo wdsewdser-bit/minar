@@ -256,10 +256,29 @@ impl Driver {
         }
     }
     pub async fn receive(&mut self) -> Result<()> {
-        let notification = self.rpc.events.recv().await.ok_or_else(|| {
-            Error::client("Connection lost; exit/reopen to recover authoritative history")
-        })?;
-        self.apply(notification).await
+        match self.rpc.events.recv().await {
+            Some(notification) => self.apply(notification).await,
+            None => self.reconnect().await,
+        }
+    }
+    async fn reconnect(&mut self) -> Result<()> {
+        self.state.connected = false;
+        let replacement = self.rpc.endpoint().reconnect(async |rpc| {
+            Self::new(rpc, self.state.selected.clone(), Some(self.cwd.clone())).await
+        }).await?;
+        self.rpc = replacement.rpc;
+        self.subscribed = replacement.subscribed;
+        self.live_blocks = replacement.live_blocks;
+        // Rebuild the projection from the baseline, keeping drafts and local UI state.
+        self.state.sessions = replacement.state.sessions;
+        self.state.order = replacement.state.order;
+        self.state.selected = replacement.state.selected;
+        self.state.seen.clear();
+        self.state.approval_focus = None;
+        self.state.synced = false;
+        self.state.connected = true;
+        self.state.notice = "Reconnected; loading history".into();
+        Ok(())
     }
     async fn apply(&mut self, notification: Value) -> Result<()> {
         let params = &notification["params"];
@@ -520,7 +539,7 @@ pub(super) async fn terminal(
             biased;
             _=tokio::signal::ctrl_c()=>{if driver.interrupt().await?{return Ok(130);}},
             incoming=driver.rpc.events.recv(),if driver.state.connected=>{
-                match incoming{Some(value)=>if let Err(error)=driver.apply(value).await{driver.state.notice=error.to_string();},None=>{driver.state.connected=false;driver.state.notice="Connection lost; Ctrl+Q exits; reopen to restore".into();}}
+                match incoming{Some(value)=>if let Err(error)=driver.apply(value).await{driver.state.notice=error.to_string();},None=>{driver.reconnect().await?;}}
             }
             event=events.next()=>match event{
                 Some(Ok(Event::Key(key)))=>match driver.handle_key(key).await{Ok(true)=>return Ok(if driver.exiting_by_interrupt{130}else{0}),Ok(false)=>{},Err(error)=>driver.state.notice=error.to_string()},

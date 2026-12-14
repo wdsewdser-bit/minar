@@ -19,6 +19,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
@@ -42,31 +44,42 @@ jobs:
 
   rust:
     runs-on: windows-latest
+    env:
+      # Never inherit the workstation-only D:/harness-target from .cargo/config.toml.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      HARNESS_LIVE_SMOKE: '0'
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: SQLite snapshot, cold rollback and staged build guards (isolated fixtures)
-        run: node --test scripts/deploy-snapshot.test.mjs scripts/deploy-rollback.test.mjs scripts/deploy-release.test.mjs
-      - name: Keep build artifacts in runner temp
-        run: '"CARGO_TARGET_DIR=$env:RUNNER_TEMP/minar-target" >> $env:GITHUB_ENV'
-      - run: cargo check --locked --workspace --all-targets
-      - name: Protocol, context and storage tests
-        run: cargo test --locked -p harness-types -p harness-context -p harness-store
+          cache: npm
+          cache-dependency-path: bridge/claude/package-lock.json
+      - uses: Swatinem/rust-cache@v2
       - name: Install locked SDK for server loopback fixtures
         run: npm ci --prefix bridge/claude --no-audit --no-fund
-      - name: Tools and server unit tests (isolated fixtures, no live providers)
-        run: cargo test --locked -p harness-tools -p harness-server --lib -- --test-threads=2
+      # PowerShell fixtures use Windows and temporary homes. No live deploy or cleanup.
+      - name: Script fixtures, run-code runner and gateway protocol
+        shell: pwsh
+        # The runner's default TEMP is an 8.3 short path (RUNNER~1); tests compare realpaths.
         env:
-          HARNESS_LIVE_SMOKE: '0'
-          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
-      - name: Runtime handoff and rewind contracts (scripted providers)
-        run: cargo test --locked -p harness-runtime --test model_managed_window --test rewind_tower_contract
-      - name: Native verification wire contract (scripted Anthropic, no network)
-        run: cargo test --locked -p harness-providers --test recorded_streams offline_verification_wire_preserves_verdicts_and_call_ids
-      - name: Staged CLI build identity
-        run: cargo test --locked -p harness-cli --test release_build_identity
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $tests = (Get-ChildItem scripts/*.test.mjs).FullName
+          node --test @tests runners/run-code/test/runner.test.mjs sidecars/agy-gateway/protocol.test.mjs
+      - run: cargo check --locked --workspace --all-targets
+      # Includes harness-process, CLI/keeper, server, providers and integration targets.
+      # Keep #[ignore] opt-in: paid live providers, local AGY sidecar, WG/phone,
+      # browser/IPC deployment rehearsals and large timing fixtures need dedicated hosts.
+      # Do not run sidecars/agy-gateway/smoke.mjs (requires a logged-in local gateway).
+      - name: Offline workspace unit and integration tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --locked --workspace -- --test-threads=2
 
   bridge:
     runs-on: ubuntu-latest
@@ -78,6 +91,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: bridge/claude/package-lock.json
       - name: Offline benchmark fixtures and route worksheet
         run: node --test ../scratch/bench/*.test.mjs
       - run: npm ci --prefix claude --no-audit --no-fund

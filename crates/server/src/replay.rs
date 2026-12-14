@@ -62,16 +62,42 @@ pub(crate) struct BaselineResume {
     pub checkpoint: Option<BaselineCheckpoint>,
 }
 
-enum LiveBase {
-    SnapshotOnly(String),
-    Delta(Arc<LiveBlock>),
+// Only a frozen page needs to retain a whole block. After it is sent, the
+// revision and two UTF-8 byte boundaries are sufficient for append deltas.
+struct LiveBase {
+    rev: String,
+    text: usize,
+    reasoning: usize,
 }
-impl LiveBase {
-    fn rev(&self) -> &str {
-        match self {
-            Self::SnapshotOnly(rev) => rev,
-            Self::Delta(block) => &block.rev,
-        }
+
+#[derive(Clone)]
+struct LiveFrame {
+    block: LiveBlock,
+    append_since: u64,
+    encoded: usize,
+}
+
+impl std::ops::Deref for LiveFrame {
+    type Target = LiveBlock;
+    fn deref(&self) -> &LiveBlock { &self.block }
+}
+
+impl LiveFrame {
+    fn delta(&self, base: &LiveBase) -> Option<harness_types::events::LiveBlockDelta> {
+        use harness_types::events::{LiveBlockDelta, LiveFieldChange};
+        let rev = decimal(&base.rev).ok()?;
+        if rev >= decimal(&self.rev).ok()? { return None; }
+        let field = |value: &str, offset: usize| {
+            if rev < self.append_since {
+                return Some(LiveFieldChange::Replace(value.to_owned()));
+            }
+            value.get(offset..).filter(|s| !s.is_empty()).map(|s| LiveFieldChange::Append(s.to_owned()))
+        };
+        Some(LiveBlockDelta {
+            session_id: self.session_id.clone(), message_id: self.message_id.clone(),
+            base_rev: base.rev.clone(), rev: self.rev.clone(),
+            text: field(&self.text, base.text), reasoning: field(&self.reasoning, base.reasoning),
+        })
     }
 }
 // A single bounded sequential read. Offsets on the wire remain Unicode
@@ -88,7 +114,8 @@ struct ContentCursor {
 }
 
 struct State {
-    live: BTreeMap<String, Arc<LiveBlock>>,
+    live: BTreeMap<String, Arc<LiveFrame>>,
+    cut: Option<(u64, std::time::Instant, u64, u64)>,
 }
 #[derive(Clone)]
 pub struct Dispatcher {
@@ -162,7 +189,7 @@ struct Pending {
     exact_page: bool,
     window: Option<(u64, u64)>,
     events_done: bool,
-    live: VecDeque<Arc<LiveBlock>>,
+    live: VecDeque<Arc<LiveFrame>>,
     part: u64,
     empty_baseline: bool,
     continued_baseline: bool,
@@ -241,14 +268,10 @@ impl Subscription {
     fn sees_live(&self, b: &LiveBlock) -> bool {
         self.sessions.contains(&b.session_id)
     }
-    fn remember_live(&mut self, block: Arc<LiveBlock>) {
-        let id = block.message_id.clone();
-        let base = if self.live_deltas {
-            LiveBase::Delta(block)
-        } else {
-            LiveBase::SnapshotOnly(block.rev.clone())
-        };
-        self.live_bases.insert(id, base);
+    fn remember_live(&mut self, frame: Arc<LiveFrame>) {
+        self.live_bases.insert(frame.message_id.clone(), LiveBase {
+            rev: frame.rev.clone(), text: frame.text.len(), reasoning: frame.reasoning.len(),
+        });
     }
     pub fn replay_pending(&self) -> bool {
         self.pending.is_some()
@@ -288,6 +311,7 @@ impl Dispatcher {
             content_cursor: Arc::default(),
             state: Arc::new(Mutex::new(State {
                 live: BTreeMap::new(),
+                cut: None,
             })),
             log_epoch,
             baseline_signing_key: blake3::derive_key("minar baseline resume v1", random_secret()?.as_bytes()),
@@ -300,7 +324,60 @@ impl Dispatcher {
     pub(crate) fn notify_change(&self) {
         self.changes.send_modify(|v| *v = v.wrapping_add(1));
     }
-    /// 活块和持久完成提交使用同一闸门 / Live updates and durable finalization use the same gate.
+    pub(crate) fn replay_version(&self) -> (u64, u64) {
+        (self.store.write_generation(), *self.changes.borrow())
+    }
+
+    pub(crate) fn enqueue_stream_part(
+        &self,
+        op: impl Fn(&rusqlite::Transaction<'_>) -> std::result::Result<(), harness_store::StoreError> + Send + 'static,
+        done: impl FnOnce(std::result::Result<(), harness_store::StoreError>) + Send + 'static,
+    ) -> Result<()> {
+        // Do not capture a Store handle in its own writer callback.
+        let changes = self.changes.clone();
+        self.store.enqueue_stream_write(op, move |result| {
+            done(result);
+            changes.send_modify(|v| *v = v.wrapping_add(1));
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_stream_parts(&self) -> Result<()> {
+        Ok(self.store.flush_stream_parts()?)
+    }
+
+    // Only the bridge calls this with append-only, consecutive turn state.
+    // A reader still holding a frozen page gets its own immutable revision.
+    pub(crate) fn append_live(
+        &self, session: &str, id: &str, rev: u64, text: &str, reasoning: &str,
+    ) -> Result<()> {
+        let mut state = self.state.lock().expect("dispatcher");
+        if let Some(frame) = state.live.get_mut(id) {
+            if frame.session_id != session || decimal(&frame.rev)?.checked_add(1) != Some(rev) {
+                return Err(Error::invalid());
+            }
+            let added = text.get(frame.text.len()..).ok_or_else(Error::invalid)?;
+            let thought = reasoning.get(frame.reasoning.len()..).ok_or_else(Error::invalid)?;
+            let next = rev.to_string();
+            let encoded = frame.encoded - frame.rev.len() + next.len()
+                + serde_json::to_vec(added)?.len() + serde_json::to_vec(thought)?.len() - 4;
+            if encoded > ROW_BYTES { return Err(budget()); }
+            let frame = Arc::make_mut(frame);
+            frame.block.text.push_str(added);
+            frame.block.reasoning.push_str(thought);
+            frame.block.rev = next;
+            frame.encoded = encoded;
+            drop(state);
+            self.notify_change();
+            return Ok(());
+        }
+        drop(state);
+        self.set_live(LiveBlock {
+            session_id: session.to_owned(), message_id: id.to_owned(), rev: rev.to_string(),
+            text: text.to_owned(), reasoning: reasoning.to_owned(),
+        })
+    }
+
     pub fn set_live(&self, block: LiveBlock) -> Result<()> {
         if block.message_id.is_empty()
             || block.session_id.is_empty()
@@ -308,19 +385,15 @@ impl Dispatcher {
         {
             return Err(Error::invalid());
         }
-        let raw_len = block.session_id.len()
-            + block.message_id.len()
-            + block.rev.len()
-            + block.text.len()
-            + block.reasoning.len();
-        if raw_len.saturating_mul(6).saturating_add(256) > ROW_BYTES
-            && serde_json::to_vec(&block)?.len() > ROW_BYTES
-        {
-            return Err(budget());
-        }
+        let encoded = serde_json::to_vec(&block)?.len();
+        if encoded > ROW_BYTES { return Err(budget()); }
         let rev = decimal(&block.rev)?;
+        let mut append_since = rev;
         let mut state = self.state.lock().expect("dispatcher");
         if let Some(old) = state.live.get(&block.message_id) {
+            if block.text.starts_with(&old.text) && block.reasoning.starts_with(&old.reasoning) {
+                append_since = old.append_since;
+            }
             if old.session_id != block.session_id || decimal(&old.rev)? >= rev {
                 return Err(Error::invalid());
             }
@@ -335,7 +408,7 @@ impl Dispatcher {
         if finalized {
             return Err(Error::invalid());
         }
-        state.live.insert(block.message_id.clone(), Arc::new(block));
+        state.live.insert(block.message_id.clone(), Arc::new(LiveFrame { block, append_since, encoded }));
         drop(state);
         self.notify_change();
         Ok(())
@@ -367,10 +440,9 @@ impl Dispatcher {
     }
 
     pub fn commit<T>(&self, operation: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let mut state = self.state.lock().expect("dispatcher");
+        // The writer FIFO serializes transactions. A cut independently checks
+        // finalizations in its own SQLite snapshot before freezing live frames.
         let result = operation(&self.store)?;
-        self.cut(&mut state)?;
-        drop(state);
         self.notify_change();
         Ok(result)
     }
@@ -414,6 +486,13 @@ impl Dispatcher {
         Ok(())
     }
     fn cut(&self, state: &mut State) -> Result<(u64, u64)> {
+        let generation = self.store.write_generation();
+        if let Some((version, at, high, floor)) = state.cut {
+            // Also refresh occasionally for writers on independent connections.
+            if version == generation && at.elapsed() < std::time::Duration::from_secs(2) {
+                return Ok((high, floor));
+            }
+        }
         let active: Vec<_> = state
             .live
             .values()
@@ -442,17 +521,18 @@ impl Dispatcher {
         for id in retired {
             state.live.remove(&id);
         }
+        state.cut = Some((generation, std::time::Instant::now(), h, floor));
         Ok((h, floor))
     }
     fn freeze_live(
         state: &State,
         subscription: &Subscription,
         changed: bool,
-    ) -> Result<VecDeque<Arc<LiveBlock>>> {
+    ) -> Result<VecDeque<Arc<LiveFrame>>> {
         let mut out = VecDeque::new();
         for b in state.live.values().filter(|b| subscription.sees_live(b)) {
             if changed
-                && subscription.live_bases.get(&b.message_id).map(LiveBase::rev) == Some(b.rev.as_str())
+                && subscription.live_bases.get(&b.message_id).map(|base| base.rev.as_str()) == Some(b.rev.as_str())
             {
                 continue;
             }
@@ -521,6 +601,7 @@ impl Dispatcher {
             metrics: ReplayMetrics::default(),
         };
         let mut state = self.state.lock().expect("dispatcher");
+        state.cut = None; // A new subscription always takes a fresh durable cut.
         let (h, floor) = self.cut(&mut state)?;
         // 先验证切点/游标，验证通过前不读取任何事件正文 / Validate cut/cursor before reading any event bodies.
         let (mode, after) = match request.mode.as_str() {
@@ -1007,7 +1088,7 @@ impl Dispatcher {
             let checkpointable = sub.baseline_resumable && !events.is_empty();
             if pending.events_done && !checkpointable {
                 while let Some(block) = pending.live.front() {
-                    let value = serde_json::to_value(block.as_ref())?;
+                    let value = serde_json::to_value(&block.block)?;
                     let n = serde_json::to_vec(&value)?.len();
                     if size + n > PAGE_BYTES {
                         break;
@@ -1045,16 +1126,13 @@ impl Dispatcher {
             }
             if pending.events_done {
                 while let Some(block) = pending.live.front() {
-                    let delta = match sub.live_bases.get(&block.message_id) {
-                        Some(LiveBase::Delta(base)) if pending.mode == Mode::Tail => {
-                            block.delta_from(base)
-                        }
-                        _ => None,
-                    };
+                    let delta = if sub.live_deltas && pending.mode == Mode::Tail {
+                        sub.live_bases.get(&block.message_id).and_then(|base| block.delta(base))
+                    } else { None };
                     let message = if let Some(delta) = delta {
                         notify("stream.delta", serde_json::to_value(delta)?)
                     } else {
-                        notify("stream.snapshot", serde_json::to_value(block.as_ref())?)
+                        notify("stream.snapshot", serde_json::to_value(&block.block)?)
                     };
                     let n = message.to_string().len();
                     if bytes + n > BATCH_BYTES - 1024 {

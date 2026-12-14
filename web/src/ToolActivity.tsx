@@ -1,3 +1,4 @@
+import { visibleTimer } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import { formatDurationMs, subagentEventState } from "./subagentCore.ts";
 import { AgentAvatar } from "./AgentAvatar.tsx";
@@ -372,6 +373,6 @@ export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(call
   const [now,setNow]=createSignal(Date.now());
   // 只有仍在进行的工具需要走表 / Only unfinished tools need the clock.
   const ticking=createMemo(()=>list().some(tool=>(tool.state??"running")==="running"&&!tool.final));
-  createEffect(()=>{if(!ticking())return;setNow(Date.now());const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
+  createEffect(()=>{if(!ticking())return;setNow(Date.now());const id=visibleTimer(()=>setNow(Date.now()),250);onCleanup(()=>id());});
   return <section class="tool-activity" aria-label="工具调用"><For each={list()}>{tool=>tool.name==="report"?<ReportLine text={reportToolText(tool)} images={reportToolImages(tool)}/>:<ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
 }

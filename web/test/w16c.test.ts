@@ -71,7 +71,9 @@ test("unpaired and offline UI gates actions and prominently exposes pairing and 
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   const devices = readFileSync(new URL("../src/Devices.tsx", import.meta.url), "utf8");
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
-  assert.equal(app.split('<fieldset class="auth-controls" disabled={!ready()}').length - 1, 2);
+  // 设置区仍随连接禁用；侧栏只在未登录时禁用，断线时已加载的会话照样能翻（第三轮界面）。
+  assert.equal(app.split('<fieldset class="auth-controls" disabled={!ready()}').length - 1, 1);
+  assert.ok(app.includes('<fieldset class="auth-controls" disabled={!authSession()} data-region="sidebar"'));
   assert.ok(app.includes("连接到 Minar"));
   assert.ok(app.includes("watchLoginFragments(window, pairWith, async () =>"));
   assert.ok(app.includes('setPairError("链接已失效'));
@@ -80,7 +82,8 @@ test("unpaired and offline UI gates actions and prominently exposes pairing and 
   assert.ok(devices.includes('if (!info?.phone_entry_ready || !info.pair_url) return ""'));
   assert.match(devices, /手机入口未就绪：未开启 LAN/);
   assert.match(app, /role="alert"/);
-  assert.ok(devices.includes("if (!untrack(pair)) void untrack(handleCreate)"));
+  assert.doesNotMatch(devices, /untrack\(handleCreate\)|void handleCreate\(\)/);
+  assert.match(devices, /onClick=\{handleCreate\}/);
   assert.ok(css.includes("font-size: clamp(32px, 7vw, 48px)"));
 });
 

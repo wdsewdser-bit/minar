@@ -47,11 +47,8 @@ async fn approve(
                         json!({"domain":domain,"tool":"browser"}),
                     )
                     .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
-                let decision = tokio::select! {
-                    _=cancel.cancelled()=>{permissions.resolve_cancelled(&id);return Err(ToolsError::Cancelled("browser permission cancelled".into()));}
-                    _=permissions.wait_until_deadline(deadline)=>{permissions.resolve_timeout(&id);PermissionDecisionKind::Reject}
-                    res=rx=>res.unwrap_or(PermissionDecisionKind::Reject)
-                };
+                let decision = permissions.await_decision(&id, rx, deadline, cancel, None).await
+                    .map_err(|_| ToolsError::Cancelled("browser permission cancelled".into()))?;
                 if decision == PermissionDecisionKind::Reject {
                     return Err(ToolsError::PermissionDenied(format!(
                         "Browser domain rejected: {domain}"
@@ -296,6 +293,7 @@ mod tests {
         let _shutdown = BrowserShutdown(service.clone());
         runner.browser = service.session(true);
         let mut host = SessionRunCodeHost {
+            child_runner: None,
             job_execution: None,
             pinned_policy: None,
             readonly_tool_access: None,

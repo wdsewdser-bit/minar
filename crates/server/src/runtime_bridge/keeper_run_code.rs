@@ -189,11 +189,6 @@ impl SessionToolRunner {
         processes: Arc<dyn KeeperProcesses>,
         handoff: RunCodeHandoff,
     ) -> std::result::Result<(), String> {
-        let execution = self
-            .execution_slot
-            .clone()
-            .try_lock_owned()
-            .map_err(|e| e.to_string())?;
         let cfg = handoff.cfg.clone();
         let token = self.jobs.restore_keeper_run_code(&cfg.job);
         let cancelled = CancellationToken::new();
@@ -202,7 +197,6 @@ impl SessionToolRunner {
         let runner = self.clone();
         let tokio = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            let _execution = execution;
             let joined = runner.run_keeper_program(
                 processes.as_ref(),
                 &cfg,
@@ -283,16 +277,13 @@ impl SessionToolRunner {
         });
         let mut pending = resumed;
         let result = (|| {
-            {
-                let mut gw = self.gateway.lock().unwrap();
-                gw.set_features(cfg.features.clone());
-                if let Some((batch, _, _)) = &pending {
-                    gw.restore_hot_empty_batch(*batch, origin)?;
-                } else {
-                    let mut opts = BatchOptions::with_two_tier();
-                    opts.squash_transaction = cfg.squash;
-                    gw.begin_batch_with_origin(opts, Some(origin))?;
-                }
+            let mut gw = self.gateway.lock().unwrap().fork_for_keeper(cfg.features.clone());
+            if let Some((batch, _, _)) = &pending {
+                gw.restore_hot_empty_batch(*batch, origin)?;
+            } else {
+                let mut opts = BatchOptions::with_two_tier();
+                opts.squash_transaction = cfg.squash;
+                gw.begin_batch_with_origin(opts, Some(origin))?;
             }
             let saved = saved.unwrap_or_else(|| HostSnapshot {
                 images: vec![],
@@ -301,6 +292,7 @@ impl SessionToolRunner {
                 summary: Default::default(),
             });
             let mut host = SessionRunCodeHost {
+                child_runner: self.child_wait_runner(self.features.lock().expect("features").enable_subagents),
                 readonly_tool_access: self.readonly_tool_access,
                 managed_timeout_ms: Some(cfg.timeout_ms),
                 images: saved.images,
@@ -311,7 +303,7 @@ impl SessionToolRunner {
                 job_execution: None, // Explicit jobs never use the foreground-steer path.
                 pinned_policy: Some(cfg.policy.clone()),
                 permissions: self.permissions.clone(),
-                gateway: self.gateway.clone(),
+                gateway: Arc::new(Mutex::new(gw)),
                 browser: self.browser.clone(),
                 store: self.store.clone(),
                 tokio_handle: tokio,
@@ -332,7 +324,7 @@ impl SessionToolRunner {
                 pending.take(),
             );
             let report = {
-                let mut gw = self.gateway.lock().unwrap();
+                let mut gw = host.gateway.lock().unwrap();
                 match gw.commit_batch() {
                     Ok(report) => report,
                     Err(e) => {
@@ -545,7 +537,7 @@ impl Guest {
             };
             let result = {
                 let write = host.gateway.lock().unwrap().write_lock();
-                let _write = write.lock().unwrap();
+                drop(write.lock().unwrap());
                 callback.run_shell(host, Some(batch), shell, inner)
             };
             let result = host.observe_resumed_bash(&req.name, &req.args, result);
@@ -691,6 +683,7 @@ impl BashCallback<'_> {
             inner,
             background,
         )?;
+        drop(_write);
         self.run_shell(host, batch, shell, inner)
     }
 
@@ -701,8 +694,11 @@ impl BashCallback<'_> {
         mut shell: KeeperBash,
         inner: &CancelToken,
     ) -> std::result::Result<Value, ToolsError> {
-        if let Some(batch) = batch {
-            *self.runner.keeper_run_code.lock().unwrap() = Some(ParkedBash {
+        // Only one hot handoff slot per session. Concurrent keepers must not
+        // overwrite a parked callback; the others poll locally and block handoff.
+        let mut slot = self.runner.keeper_run_code.lock().unwrap();
+        if let Some(batch) = batch.filter(|_| slot.is_none()) {
+            *slot = Some(ParkedBash {
                 handoff: RunCodeHandoff {
                     cfg: self.cfg.clone(),
                     guest: self.guest.clone(),
@@ -713,6 +709,7 @@ impl BashCallback<'_> {
                 },
                 paused: false,
             });
+            drop(slot);
             loop {
                 let progress = {
                     let mut slot = self.runner.keeper_run_code.lock().unwrap();
@@ -736,6 +733,7 @@ impl BashCallback<'_> {
                 }
             }
         }
+        drop(slot);
         loop {
             match self.poll(&mut shell, inner) {
                 Ok((progress, None)) => {

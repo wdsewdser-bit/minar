@@ -7,12 +7,15 @@
       - D:\harness-target\debug\incremental and release\incremental
       - All entries inside D:\harness-tmp
       - Old 12-hex release directories in D:\harness-releases, keeping the version currently
-        running on -Port (via ExecutablePath) and the latest 2 releases.
+        running on -Port, deployment and keeper references, and the latest -KeepLatest releases.
     Supports -WhatIf / -Confirm via SupportsShouldProcess.
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [switch]$Clean,
+    [switch]$ReleasesOnly,
+    [ValidateRange(0,10000)][int]$KeepLatest = 2,
+    [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
     [double]$WarnThresholdGB = 15,
     [ValidateRange(1, 65535)][int]$Port = 8787,
     [string]$TargetDir = 'D:\harness-target',
@@ -89,9 +92,72 @@ function Get-ProtectedReleaseDirs([int]$ListenPort) {
         $dir = [IO.Path]::GetFullPath((Split-Path $proc.ExecutablePath -Parent)).TrimEnd('\', '/')
         [void]$protected.Add($dir)
     }
-    return $protected
+    return ,$protected
 }
 
+function Add-ReleaseReference($References, [string]$Path, [string]$Role) {
+    if (!$Path) { return }
+    $key = [IO.Path]::GetFullPath($Path).TrimEnd('\','/')
+    if (!$References.ContainsKey($key)) { $References[$key] = @() }
+    if ($References[$key] -notcontains $Role) { $References[$key] += $Role }
+}
+
+function Add-RecordedReleases($References, $Record, [string]$Source) {
+    foreach ($field in @('current','previous','keeper')) {
+        if (!$Record.PSObject.Properties[$field] -or !$Record.$field) { continue }
+        $desc = $Record.$field
+        $role = if ($field -eq 'previous') { 'rollback' } else { $field }
+        if ($desc.PSObject.Properties['release']) {
+            Add-ReleaseReference $References $desc.release "$Source $role"
+        }
+        if ($desc.PSObject.Properties['exe'] -and $desc.exe) {
+            Add-ReleaseReference $References (Split-Path -Parent $desc.exe) "$Source $role"
+        }
+    }
+    foreach ($field in @('brain_release','last_brain_release','previous_brain_release')) {
+        if ($Record.PSObject.Properties[$field]) { Add-ReleaseReference $References $Record.$field "$Source $field" }
+    }
+}
+
+function Get-ReleasePlan($Releases, $References, [int]$Keep) {
+    $index = 0
+    foreach ($rel in @($Releases | Sort-Object CreationTimeUtc,Name -Descending)) {
+        $full = [IO.Path]::GetFullPath($rel.FullName).TrimEnd('\','/')
+        $reasons = @()
+        if ($References.ContainsKey($full)) { $reasons += $References[$full] }
+        if ($index++ -lt $Keep) { $reasons += "latest $Keep" }
+        if ($rel.Attributes -band [IO.FileAttributes]::ReparsePoint) { $reasons += 'link' }
+        [pscustomobject]@{Path=$full; Eligible=($reasons.Count -eq 0); Reasons=($reasons -join ', ')}
+    }
+}
+
+function Get-ReleaseReferences {
+    $refs = @{}
+    foreach ($path in (Get-ProtectedReleaseDirs $Port)) { Add-ReleaseReference $refs $path "listener $Port" }
+    # Homes may host more than one port, all sharing the same release root.
+    if (Test-Path -LiteralPath $HarnessHome) {
+        foreach ($file in (Get-ChildItem -LiteralPath $HarnessHome -File -Filter 'deploy-state-*.json')) {
+            $state = Get-Content -Raw -Encoding UTF8 -LiteralPath $file.FullName | ConvertFrom-Json
+            Add-RecordedReleases $refs $state $file.BaseName
+            if (!$state.PSObject.Properties['keeper'] -or !$state.keeper) { continue }
+            $k = $state.keeper
+            Add-RecordedReleases $refs $k 'keeper'
+            $proc = Get-Process -Id $k.id -ErrorAction SilentlyContinue
+            if (!$proc) { continue }
+            if ($proc.Path -ine $k.exe -or $proc.StartTime.ToUniversalTime().Ticks -ne $k.ticks) {
+                throw 'Keeper identity mismatch; refusing release cleanup'
+            }
+            $status = & $proc.Path keeper status $k.endpoint | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or !$status.ok -or $status.keeper_pid -ne $k.id -or $status.deployment_in_progress) {
+                throw 'Keeper unavailable or switching; refusing release cleanup'
+            }
+            Add-RecordedReleases $refs $status 'keeper'
+        }
+    }
+    return $refs
+}
+
+if (!$ReleasesOnly) {
 $drive = [IO.DriveInfo]::new('D')
 $freeGB = $drive.AvailableFreeSpace / 1GB
 $totalGB = $drive.TotalSize / 1GB
@@ -135,28 +201,23 @@ if (Test-Path -LiteralPath $TmpDir) {
     }
 }
 
-# 3. harness-releases: keep currently running on $Port + latest 2 releases
+}
+
+# 3. Only 12-hex staged releases. Serialize planning and deletion with deploy.ps1.
 if (Test-Path -LiteralPath $ReleasesDir) {
-    $protectedDirs = Get-ProtectedReleaseDirs $Port
-    $releases = @(Get-ChildItem -LiteralPath $ReleasesDir -Directory -Force |
-        Where-Object { $_.Name -match '^[a-f0-9]{12}$' } |
-        Sort-Object CreationTimeUtc -Descending)
-    $keepLatest = 2
-    for ($i = 0; $i -lt $releases.Count; $i++) {
-        $rel = $releases[$i]
-        $full = [IO.Path]::GetFullPath($rel.FullName).TrimEnd('\', '/')
-        $isLatest = $i -lt $keepLatest
-        $isRunning = $protectedDirs.Contains($full)
-        if ($isLatest -or $isRunning) {
-            $reasons = @()
-            if ($isRunning) { $reasons += "running on port $Port" }
-            if ($isLatest) { $reasons += "latest $keepLatest" }
-            Write-Host "Keep release: $full ($($reasons -join ', '))"
-            continue
+    $lock = $null
+    try {
+        if ($Clean -and !$WhatIfPreference) {
+            $lock = [IO.File]::Open((Join-Path $ReleasesDir '.deploy.lock'), 'OpenOrCreate','ReadWrite','None')
         }
-        $sz = Format-Bytes (Get-DirectorySizeBytes $full)
-        if ($PSCmdlet.ShouldProcess($full, "Remove old release ($sz)")) {
-            try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($full) — $($_.Exception.Message)" }
+        $refs = Get-ReleaseReferences
+        $releases = @(Get-ChildItem -LiteralPath $ReleasesDir -Directory -Force | Where-Object Name -match '^[a-f0-9]{12}$')
+        foreach ($item in (Get-ReleasePlan $releases $refs $KeepLatest)) {
+            if (!$item.Eligible) { Write-Host "Keep release: $($item.Path) ($($item.Reasons))"; continue }
+            Write-Host "Eligible: $($item.Path)"
+            if ($Clean -and $PSCmdlet.ShouldProcess($item.Path, 'Remove old release')) {
+                Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
+            }
         }
-    }
+    } finally { if ($lock) { $lock.Dispose() } }
 }

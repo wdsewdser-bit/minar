@@ -27,7 +27,13 @@ try {
            END)
       ) AS pending_inputs
   `).get();
-  console.log(JSON.stringify(counts));
+  // Name who blocks: a diagnostic only, so a schema without these columns must not fail the probe.
+  let blockers = [];
+  try {
+    blockers = db.prepare(`SELECT j.session_id, j.id, j.kind FROM job j WHERE j.state='running' ORDER BY j.id LIMIT 5`).all()
+      .map(r => ({ session_id: r.session_id, job_id: r.id, kind: r.kind }));
+  } catch { /* diagnostic only */ }
+  console.log(JSON.stringify({ ...counts, blockers }));
 } finally {
   db.close();
 }

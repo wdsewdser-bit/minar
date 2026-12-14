@@ -30,6 +30,7 @@ impl ProviderRegistry {
             providers: Mutex::new(BTreeMap::new()),
             dispatcher,
             run_live_states: Arc::new(Mutex::new(HashMap::new())),
+            safety_window_switch: Arc::new(Mutex::new(std::collections::HashSet::new())),
             agy_bridge: Mutex::new(None),
             agy_gateway_config: Mutex::new(
                 harness_providers::GeminiNativeConfig::agy_gateway_from_env(),

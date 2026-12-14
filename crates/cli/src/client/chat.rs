@@ -146,12 +146,30 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
                 } else { eprintln!("Ctrl+C again exits (queued input will be stopped when it starts)."); }
             }
             notification=rpc.events.recv() => {
-                let notification=notification.ok_or_else(||Error::client("Session connection closed; reconnect explicitly to recover history"))?;
+                let Some(notification) = notification else {
+                    eprintln!("Session disconnected; reconnecting...");
+                    *rpc = rpc.endpoint().reconnect(async |mut replacement| {
+                        replacement.start_subscription(sid, None).await?;
+                        Ok(replacement)
+                    }).await?;
+                    baseline = true;
+                    view.live_blocks = LiveBlocks::default();
+                    view.approvals.clear();
+                    view.output.run = None;
+                    continue;
+                };
                 let params=&notification["params"];
                 match notification["method"].as_str().unwrap_or("") {
                     "subscription.snapshot" => {
                         for event in params["timeline"].as_array().into_iter().flatten() {
                             view.event(rpc,sid,event,true).await?;
+                            if let Some(wanted) = &pending_input {
+                                let data = &event["data"];
+                                if (event["type"] == "run.started" && data["input_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id == wanted)))
+                                    || (matches!(event["type"].as_str(), Some("input.delivered" | "input.cancelled" | "input.uncertain" | "input.rejected")) && data["input_id"] == *wanted) {
+                                    pending_input = None;
+                                }
+                            }
                         }
                         for block in params["live_blocks"].as_array().into_iter().flatten() { view.live(block, false)?; }
                     }

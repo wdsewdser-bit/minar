@@ -3,6 +3,7 @@ import { sessionGroupPref, setSessionGroupPref, type SessionGroupPref } from "./
 import { shortWorkspaceLabel } from "./state.tsx";
 import type { SessionView } from "./types.ts";
 import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
+import { sessionSortAtMs } from "./stateCore.ts";
 import { Dialog, Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 
 export interface SessionPanelProps {
@@ -10,6 +11,8 @@ export interface SessionPanelProps {
   activeSessionId: string | null;
   nowMs: number;
   creating: boolean;
+  /** 断线：列表照常可翻，新建、改名、归档、删除这些要连接的操作禁用 / Offline: browsing works; mutations are disabled. */
+  offline?: boolean;
   createUnsupported: boolean;
   canManage: boolean;
   archivingId: string | null;
@@ -28,9 +31,14 @@ export interface SessionPanelProps {
  * Session list: new, search, grouping by time or project; archived sessions sit behind one row at the end.
  * 行按 session_id 渲染，流式事件更新时不重建节点，菜单不会被关掉 / Rows are keyed by id.
  */
+const OFFLINE_HINT = "连接已断开：已加载的会话仍可浏览，恢复连接后再操作";
 const GROUPS: readonly (readonly [SessionGroupPref, string])[] = [["time", "按时间"], ["project", "按项目"]];
 const projectOf = (s: SessionView | undefined) =>
   s?.workspaceId && s.workspaceId !== "default" ? shortWorkspaceLabel(s.workspacePath ?? s.workspaceId) : "默认目录";
+
+const META_ATTN = "等你批准";
+const META_RUN = "运行中";
+const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META_RUN ? "run" : undefined);
 
 export function SessionPanel(props: SessionPanelProps) {
   const [query, setQuery] = createSignal("");
@@ -45,18 +53,18 @@ export function SessionPanel(props: SessionPanelProps) {
   });
   const byId = createMemo(() => new Map(list().map((s) => [s.session_id, s])));
   const ids = createMemo(() => list().map((s) => s.session_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
-  const groupOf = (id: string) => sessionGroupPref() === "project" ? projectOf(byId().get(id)) : activityGroup(byId().get(id)?.lastActivityAtMs, props.nowMs);
+  const groupOf = (id: string) => sessionGroupPref() === "project" ? projectOf(byId().get(id)) : activityGroup(sessionSortAtMs(byId().get(id)), props.nowMs);
   const emptyText = () =>
     query().trim() ? `没有匹配“${query().trim()}”的会话` : archivedView() ? "没有已归档的会话" : "还没有会话，点上方“新建会话”开始";
 
   const menuFor = (s: SessionView): MenuItem[] => {
     const items: MenuItem[] = [
-      { label: "重命名", icon: "edit", onSelect: () => props.onRename(s) },
+      { label: "重命名", icon: "edit", disabled: props.offline, hint: props.offline ? OFFLINE_HINT : undefined, onSelect: () => props.onRename(s) },
       {
         label: s.archived ? "取消归档" : "归档",
         icon: "archive",
-        disabled: props.archivingId === s.session_id || (!s.archived && !!s.activeRunId),
-        hint: !s.archived && s.activeRunId ? "运行中的会话请先停止再归档" : undefined,
+        disabled: props.offline || props.archivingId === s.session_id || (!s.archived && !!s.activeRunId),
+        hint: props.offline ? OFFLINE_HINT : !s.archived && s.activeRunId ? "运行中的会话请先停止再归档" : undefined,
         onSelect: () => props.onArchive(s, !s.archived),
       },
     ];
@@ -65,8 +73,8 @@ export function SessionPanel(props: SessionPanelProps) {
         label: "删除…",
         icon: "trash",
         danger: true,
-        disabled: props.deleting || !!s.activeRunId,
-        hint: s.activeRunId ? "运行中的会话请先停止再删除" : undefined,
+        disabled: props.offline || props.deleting || !!s.activeRunId,
+        hint: props.offline ? OFFLINE_HINT : s.activeRunId ? "运行中的会话请先停止再删除" : undefined,
         onSelect: () => props.onDelete(s),
       });
     }
@@ -75,14 +83,15 @@ export function SessionPanel(props: SessionPanelProps) {
   /** 状态点：琥珀 = 等你批准，青 = 运行中，空心 = 其余 / Amber waits on you, teal is running, hollow otherwise. */
   const dot = (s: SessionView): [string, string] =>
     s.pendingPermissions.length > 0 ? ["s-dot attn", "等你批准"] : s.activeRunId ? ["s-dot run-dot", "运行中"] : ["s-dot", ""];
-  const meta = (s: SessionView) => {
-    const parts: JSX.Element[] = [];
-    if (s.pendingPermissions.length > 0) parts.push(<span class="attn">等你批准</span>);
-    else if (s.activeRunId) parts.push(<span class="run">运行中</span>);
+  // 固定结构：状态一个 span，其余合成一段文本；值不变时 Solid 不动 DOM，流式期间会话对象频繁更新也不重建。
+  // Fixed shape: one status span plus one joined text node, so unchanged values leave the DOM alone while streaming.
+  const metaStatus = (s: SessionView) => (s.pendingPermissions.length > 0 ? META_ATTN : s.activeRunId ? META_RUN : "");
+  const metaRest = (s: SessionView) => {
+    const parts: string[] = [];
     if (s.archived) parts.push("已归档");
     if (sessionGroupPref() !== "project" && s.workspaceId && s.workspaceId !== "default") parts.push(projectOf(s));
     if (s.subagentCount) parts.push(`${s.subagentCount} 个子代理`);
-    return parts;
+    return parts.join(" · ");
   };
 
   return (
@@ -90,8 +99,8 @@ export function SessionPanel(props: SessionPanelProps) {
       <button
         type="button"
         class="new-session"
-        disabled={props.creating || props.createUnsupported}
-        title={props.createUnsupported ? "当前服务不支持新建会话（session.create 不可用）" : "新建会话（Ctrl+Shift+O）"}
+        disabled={props.offline || props.creating || props.createUnsupported}
+        title={props.offline ? OFFLINE_HINT : props.createUnsupported ? "当前服务不支持新建会话（session.create 不可用）" : "新建会话（Ctrl+Shift+O）"}
         onClick={props.onCreate}
       >
         <Icon name="plus" />
@@ -136,8 +145,8 @@ export function SessionPanel(props: SessionPanelProps) {
                         <span class={dot(sess())[0]} role={dot(sess())[1] ? "img" : undefined} aria-label={dot(sess())[1] || undefined} />
                         <span class="session-title">{sess().title || "未命名会话"}</span>
                         <span class="session-when">{relativeTime(sess().lastActivityAtMs, props.nowMs)}</span>
-                        <Show when={meta(sess()).length > 0}>
-                          <span class="session-meta"><For each={meta(sess())}>{(part, n) => <>{n() > 0 ? " · " : ""}{part}</>}</For></span>
+                        <Show when={metaStatus(sess()) || metaRest(sess())}>
+                          <span class="session-meta"><Show when={metaStatus(sess())}>{(st) => <span class={metaClass(st())}>{st()}</span>}</Show>{metaStatus(sess()) && metaRest(sess()) ? " · " : ""}{metaRest(sess())}</span>
                         </Show>
                       </button>
                       <MoreMenu ariaLabel={`会话操作：${sess().title || "未命名会话"}`} triggerClass="icon-btn more-btn row-more" items={menuFor(sess())} />

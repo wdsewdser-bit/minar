@@ -9,7 +9,7 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
         if classic {
             // Filter out unwired classic tools (such as history).
             tools.retain(|tool| tool["name"].as_str().is_some_and(|name| {
-                matches!(name, "effort" | "subagent" | "report" | "report_blocker") || is_supported_gateway_tool(name)
+                matches!(name, "effort" | "subagent" | "report" | "report_blocker" | "report_safety_block") || is_supported_gateway_tool(name)
                     || harness_tools::mcp::is_mcp_tool_name(name)
             }));
         }
@@ -92,6 +92,11 @@ impl RuntimeBackend for SessionBackend {
     }
     fn cache_keepalive_invalidate(&self, session: &SessionId) {
         if self.api_child.is_none() { self.registry.invalidate_keeper(session.as_str()); }
+    }
+    fn arm_safety_window_switch(&self, session: &SessionId) -> bool {
+        if self.api_child.is_some() { return false; }
+        self.registry.safety_window_switch.lock().expect("safety_window_switch").insert(session.as_str().to_owned());
+        true
     }
     fn early_stop_enabled(&self) -> bool {
         self.api_child.is_none() && self.registry.decision.config().early_stop
@@ -258,12 +263,25 @@ impl RuntimeBackend for SessionBackend {
                 let mode = decision.advice.mode;
                 let model = target.model_id.clone();
                 let provider = target.provider_id.as_str().to_owned();
-                let _=store.write_with(move|tx,_| {
+                let written = store.write_with(move|tx,_| {
+                    let previous: Option<String> = tx.query_row("SELECT baseline_tier FROM session WHERE id=?1",[&sid],|r|r.get(0)).ok();
                     tx.execute("UPDATE session SET baseline_tier=?1,active_tier=?1,current_thinking=COALESCE(?2,current_thinking),settings_json=json_set(settings_json,'$.tier',?1,'$.thinking',COALESCE(?2,json_extract(settings_json,'$.thinking'))) WHERE id=?3",(selected.as_str(),effort.as_str(),&sid))?;
                     tx.execute("UPDATE session SET model_id=?1,backend_id=?2 WHERE id=?3",(&model,&provider,&sid))?;
                     if mode==harness_types::auto_tier::AutoTierMode::Tier {tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.explicit_model',NULL) WHERE id=?1",[&sid])?;}
-                    Ok(())
+                    Ok(previous)
                 });
+                // Overwriting the persisted baseline must be visible in the decision event, and a failed write must not be silent.
+                match written {
+                    Ok(previous) => {
+                        let now = payload["selected"].as_str().map(str::to_owned);
+                        payload["previous_baseline_tier"] = json!(previous);
+                        payload["baseline_overwritten"] = json!(previous.is_some() && previous != now);
+                    }
+                    Err(error) => {
+                        payload["baseline_write_error"] = json!(error.to_string());
+                        eprintln!("tier decision could not persist the baseline for session {}: {error}", session.as_str());
+                    }
+                }
             }
         }
         append_observed_event(
@@ -584,12 +602,10 @@ impl ProviderRegistry {
                 let mut replacement = None;
                 message.native_items.retain(|item| {
                     if item.kind != "job_notification" || item.payload["kind"] != "quota.wrap" { return true; }
-                    if quota_automation::stale_chatgpt_wrap(self, &item.payload) {
-                        replacement = Some("【Harness】已切换 ChatGPT 订阅账号。旧账号的额度收尾指令已撤销；请从当前进度继续原任务，无需等待旧账号重置。");
-                        false
-                    } else if !persistent && item.payload["quota_account"].as_str().is_some_and(|account|
-                        quota_automation::chatgpt_has_quota_alternate(self, "chatgpt", account)) {
-                        replacement = Some("【Harness】ChatGPT 有可用备用账号。此条额度提醒不要求收尾，请继续原任务。");
+                    if quota_automation::stale_chatgpt_wrap(self, &item.payload) ||
+                    (!persistent && item.payload["quota_account"].as_str().is_some_and(|account|
+                        quota_automation::chatgpt_has_quota_alternate(self, "chatgpt", account))) {
+                        replacement = Some("【Harness】如已切换 ChatGPT 订阅账号或有可用备用账号，旧账号的额度收尾指令已撤销；请从当前进度继续原任务，无需等待旧账号重置。");
                         false
                     } else { true }
                 });
@@ -643,6 +659,7 @@ impl ProviderRegistry {
         let provider = self.provider_registration(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
+        let safety_window_switch = Arc::clone(&self.safety_window_switch);
         let agy_bridge = self.agy_bridge();
         let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
         let gw_sidecar = self.agy_gateway_sidecar.clone();
@@ -1048,15 +1065,23 @@ impl ProviderRegistry {
                 {
                     claude.close_session(&session_id);
                     reset = true;
-                    let public_context = request
-                        .messages
+                    // The prior conversation travels as ordinary prompt text of the fresh native session,
+                    // not as a system layer: the system prefix stays stable and the history becomes
+                    // normal, cacheable session history. The current user message is not repeated.
+                    let history_end = request.messages.iter().rposition(|m| m.role == Role::User).map_or(request.messages.len(), |mut first| {
+                        while first > 0 && request.messages[first - 1].role == Role::User { first -= 1; }
+                        first
+                    });
+                    let public_context = request.messages[..history_end]
                         .iter()
                         .map(|m| format!("{:?}: {}", m.role, message_text(m)))
                         .collect::<Vec<_>>()
                         .join("\n");
-                    request.system_layers.push(format!(
-                        "Accepted public conversation for the selected model:\n{public_context}"
-                    ));
+                    if !public_context.is_empty() {
+                        user_prompt = format!(
+                            "[Accepted public conversation so far, for context only]\n{public_context}\n\n[Current request]\n{user_prompt}"
+                        );
+                    }
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -1102,11 +1127,17 @@ impl ProviderRegistry {
                         || (resume_ref.is_none()
                             && claude.claude_session_id(&session_id).is_none()),
                 )?;
-                opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip);
+                // Idle transcript stripping must not rewrite a window owned by handoff or squash.
+                opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip
+                    && !f.enable_skeletal_handoff && !f.enable_rewind_squash);
                 if let Some(window) = &window {
                     let live_native = claude.claude_session_id(&session_id);
                     let native = (!reset && pending_rewind.is_none()).then(|| live_native.as_deref().or(resume_ref.as_deref())).flatten();
-                    opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(window.bridge_options(&mcp_env.endpoint, native).await));
+                    let mut handoff_options = window.bridge_options(&mcp_env.endpoint, native).await;
+                    if safety_window_switch.lock().expect("safety_window_switch").remove(session_id.as_str()) && native.is_some() {
+                        handoff_options["safety_switch"] = serde_json::json!(true);
+                    }
+                    opts.context_handoff = Some(harness_providers::claude_bridge::ClaudeContextHandoff(handoff_options));
                 }
                 opts.input_boundary_endpoint = input_boundary_endpoint;
                 opts.team_updates_endpoint = team_updates_endpoint;
@@ -1169,6 +1200,7 @@ impl ProviderRegistry {
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
                     hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1277,6 +1309,7 @@ impl ProviderRegistry {
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
                     hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1509,6 +1542,7 @@ impl ProviderRegistry {
                     run_id: run_id_ev.clone(),
                     has_context_snapshot: false,
                     hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                     stream_open: Arc::new(AtomicBool::new(true)),
                 });
@@ -1649,6 +1683,7 @@ impl ProviderRegistry {
                 run_id: run_id_ev.clone(),
                 has_context_snapshot: false,
                 hot_durable: true,
+                    part_failure: None,
                     pending_event: None,
                 stream_open: Arc::new(AtomicBool::new(true)),
             });

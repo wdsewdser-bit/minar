@@ -550,6 +550,13 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
 #[test]
 #[cfg(windows)]
 fn chinese_output_is_utf8_in_cmd_powershell_and_python_pipes() {
+    // Console echo of CJK text through cmd/PowerShell depends on the OEM code page; the
+    // supported deployment is a Simplified Chinese (936) locale. Skip on other locales (CI runners).
+    let chcp = std::process::Command::new("chcp.com").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if !chcp.contains("936") {
+        eprintln!("skipping: OEM code page is not 936 ({})", chcp.trim());
+        return;
+    }
     let fx = TestFixture::new();
     let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::vanilla_classic());
     for (shell, cmd) in [(BashShell::Cmd, "echo 中文验收"), (BashShell::PowerShell, "Write-Output 中文验收"), (BashShell::Cmd, r#"python -c "import sys; print('中文验收'); print('中文错误', file=sys.stderr)""#)] {
@@ -637,7 +644,10 @@ exit 0
         )
         .expect("non-UTF-8 command output must succeed without panicking");
     assert_eq!(non_utf8_res.status, ExecStatus::Succeeded);
-    assert!(non_utf8_res.stdout_lossy);
+    // On a 936 locale 0xFF is never valid, so decoding is lossy. Single-byte OEM pages
+    // (e.g. 437 on CI) decode every byte losslessly; lossy must then match U+FFFD presence.
+    assert_eq!(non_utf8_res.stdout_lossy, non_utf8_res.stdout.contains('\u{FFFD}'));
+    if cfg!(not(windows)) { assert!(non_utf8_res.stdout_lossy); }
     // 0xC0 0xAF is valid OEM Chinese on this Windows locale; lossless transcoding is not corruption.
     assert_eq!(non_utf8_res.stderr_lossy, non_utf8_res.stderr.contains('\u{FFFD}'));
     assert_eq!(
@@ -648,7 +658,8 @@ exit 0
         non_utf8_res.raw_stderr,
         vec![0xC0, 0xAF, b'e', b'r', b'r', b'\n']
     );
-    assert!(non_utf8_res.stdout.contains('\u{FFFD}'));
+    // Lossy decoding shows U+FFFD; a single-byte OEM page decodes 0xFF.. as real characters.
+    assert_eq!(non_utf8_res.stdout.contains('\u{FFFD}'), non_utf8_res.stdout_lossy);
     assert!(non_utf8_res.stdout.contains("ok"));
     assert!(non_utf8_res.stderr.contains("err"));
 

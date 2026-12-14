@@ -92,7 +92,25 @@ const STATE_LABELS: Record<string, string> = {
   cancelled: "已取消",
   interrupted: "已中断",
   paused: "被中断（未完成）",
+  pending_delivery: "结果待送达",
 };
+
+/** 列表和详情显示的状态：完成但结果还没送进主会话时单列一档 / Display state; a finished child whose result is still queued gets its own state. */
+export function subagentDisplayState(item: { state: string; result_pending?: boolean } | undefined, fallback = "running"): string {
+  const state = item?.state ?? fallback;
+  return item?.result_pending === true && state === "completed" ? "pending_delivery" : state;
+}
+
+/** 给人看的失败原因：优先用服务端整理的 failure_reason，再退回原始 error / Readable failure reason. */
+export function subagentFailureText(item: { state?: string; failure_reason?: string | null; error?: string } | undefined): string | undefined {
+  if (!item) return undefined;
+  const reason = typeof item.failure_reason === "string" && item.failure_reason.trim() ? item.failure_reason.trim() : undefined;
+  const error = typeof item.error === "string" && item.error.trim() ? item.error.trim() : undefined;
+  return reason ?? error;
+}
+
+/** 没有“现在送达”接口时按钮给的说明 / What the deliver button says while no delivery RPC exists. */
+export const DELIVER_AFTER_TURN_HINT = "结果会在主会话结束当前回合后送达；想马上用到，可以停止或结束当前回合。";
 
 export function subagentStateLabel(state: string | undefined): string {
   return STATE_LABELS[state ?? "running"] ?? (state || "运行中");

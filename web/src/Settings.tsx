@@ -2,13 +2,14 @@ import { For, Show, createEffect, createMemo, createResource, createSignal, onCl
 import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
-import { ClaudeChannelSettings, type ClaudeChannel } from "./ClaudeChannelSettings.tsx";
+import { ClaudeChannelSettings, createChannelDraft, type ClaudeChannel } from "./ClaudeChannelSettings.tsx";
 import { CacheKeepaliveSettings, createKeepaliveDraft } from "./CacheKeepaliveSettings.tsx";
 import { QuotaAutomationSettings, createQuotaDraft, type QuotaAutomationConfig } from "./QuotaAutomationSettings.tsx";
-import { McpSettings } from "./McpSettings.tsx";
+import { McpSettings, createMcpDraft } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { ProvidersSection } from "./Providers.tsx";
+import { createFieldDrafts } from "./settingsDraft.ts";
 import { ModelPoolDropdown } from "./ModelPool.tsx";
 import { Devices, type DevicesProps } from "./Devices.tsx";
 import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisionCore.ts";
@@ -31,35 +32,43 @@ import {
 } from "./settingsCore.ts";
 import {
   featureSaveRequest,
-  runSaveItems,
+  runSaveItems, saveWithSecret, saveSetting,
   sameBinding,
   summarizeSave,
   type SaveItem,
   type SaveResult,
 } from "./settingsSave.ts";
 import { parseContextWindowInput } from "./turnCore.ts";
-import type { FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget, UltraDefaultTiers } from "./types.ts";
+import type { FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, Tier, TierBindingInfo, TierBindingTarget, UltraDefaultTiers } from "./types.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
-export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance";
+export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
+/**
+ * 两层：基础层只放预设、模型、服务商、设备和外观；其余进“高级”。分区 id 不变，深链（openSettings("tiers") 等）照旧可用 /
+ * Two tiers: the basic tier holds presets, models, providers, devices and appearance; everything else is advanced.
+ */
 export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
-  ["features", "功能开关"],
+  ["features", "预设"],
   ["tiers", "模型与档位"],
-  ["decision", "自动化"],
   ["providers", "供应商与账户"],
-  ["mcp", "MCP 服务器"],
   ["devices", "设备与配对"],
-  ["appearance", "通用"],
+  ["appearance", "外观与通用"],
+  ["advanced", "功能与实验"],
+  ["decision", "自动化"],
+  ["mcp", "MCP 服务器"],
 ];
+export const ADVANCED_SECTIONS: ReadonlySet<SettingsSection> = new Set<SettingsSection>(["advanced", "decision", "mcp"]);
+export const isAdvancedSection = (section: SettingsSection) => ADVANCED_SECTIONS.has(section);
 
 const SECTION_DESC: Record<SettingsSection, string> = {
-  features: "选择一套预设，再按需要调整功能开关。",
+  features: "选择一套预设；单项开关、上下文上限和实验功能在“高级 · 功能与实验”。",
+  advanced: "按需要单独调整功能开关、上下文上限、保活和实验功能。",
   tiers: "管理可用模型、档位绑定和 Ultra 角色的默认档位。",
   decision: "设置自动选档、提前停止后的续跑和回答前的代码预取。",
   providers: "连接模型供应商，管理订阅登录和本机凭据。",
   mcp: "连接外部 MCP 服务器，让助手使用它们提供的工具。",
   devices: "查看当前连接、为手机配对或撤销已配对设备。",
-  appearance: "调整这台设备的浏览器偏好，改动立即生效。",
+  appearance: "调整这台设备的浏览器偏好，保存后生效。",
 };
 
 export function SettingsNav(props: { section: SettingsSection; onSection: (section: SettingsSection) => void; mobile?: boolean }) {
@@ -79,11 +88,12 @@ export function SettingsNav(props: { section: SettingsSection; onSection: (secti
         });
       }}
     >
-      <For each={SETTINGS_SECTIONS}>{([id, label]) => (
-        <button type="button" data-section={id} class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
+      <For each={SETTINGS_SECTIONS}>{([id, label]) => (<>
+        <Show when={id === "advanced"}><span class="nav-group-label" role="presentation">高级</span></Show>
+        <button type="button" data-section={id} data-nav-tier={isAdvancedSection(id) ? "advanced" : "basic"} class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
           {label}
         </button>
-      )}</For>
+      </>)}</For>
     </nav>
   );
 }
@@ -180,49 +190,36 @@ export interface SettingsProps {
   onSaveTier: (scope: "machine" | "project", binding: TierBindingInfo, workspaceId?: string) => Promise<void>;
   onSaveFeatures: (req: { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> }, next: HarnessFeatures) => Promise<void>;
   onDirtyChange?: (dirty: boolean) => void;
-  onMcpDirtyChange?: (dirty: boolean) => void;
   devices: DevicesProps & { canManage: boolean; deviceId?: string; scopes: string[] };
   localDrafts?: { enabled: boolean; set: (enabled: boolean) => void };
   logout?: JSX.Element;
 }
 
-/**
- * Settings drafts survive section switches except for MCP, which has its own save flow.
- */
+/** Drafts are collected into one explicit save, with per-item retry. */
 export function Settings(props: SettingsProps) {
   const [sessionFlags, { mutate: setSessionFlags, refetch: refreshSessionFlags }] = createResource(
-    () => props.section === "features" && props.loadSessionExperiment && props.sessionExperiment?.id,
+    () => props.section === "advanced" && props.loadSessionExperiment && props.sessionExperiment?.id,
     async (id) => {
       try { return { id, flags: await props.loadSessionExperiment!(id), error: false }; }
       catch { return { id, flags: undefined, error: true }; }
     },
   );
-  const [sessionExperimentSaving, setSessionExperimentSaving] = createSignal(false);
-  const [sessionExperimentError, setSessionExperimentError] = createSignal("");
+  const [experiment, setExperiment] = createSignal<SessionExperimentFlags>({});
+  const experimentSession = createMemo(() => props.sessionExperiment?.id);
+  createEffect(() => { experimentSession(); setExperiment({}); });
   const currentSessionFlags = () => {
     const value = sessionFlags();
-    return !sessionFlags.loading && value?.id === props.sessionExperiment?.id ? value?.flags : undefined;
+    return !sessionFlags.loading && value?.id === props.sessionExperiment?.id && value?.flags
+      ? { ...value.flags, ...experiment() } : undefined;
   };
-  const changeSessionExperiment = async (patch: SessionExperimentFlags) => {
-    const session = props.sessionExperiment;
-    const previous = currentSessionFlags();
-    if (!session?.editable || !previous || sessionExperimentSaving() || !props.saveSessionExperiment) return;
-    setSessionExperimentSaving(true);
-    setSessionExperimentError("");
-    setSessionFlags({ id: session.id, flags: { ...previous, ...patch }, error: false });
-    try {
-      await props.saveSessionExperiment(session.id, patch);
-    } catch {
-      if (props.sessionExperiment?.id === session.id) {
-        setSessionFlags({ id: session.id, flags: previous, error: false });
-        setSessionExperimentError("保存失败，设置没有更改。");
-        void refreshSessionFlags();
-      }
-    } finally {
-      setSessionExperimentSaving(false);
+  const changeSessionExperiment = (patch: SessionExperimentFlags) => {
+    const next = { ...experiment(), ...patch };
+    const saved = sessionFlags()?.flags;
+    for (const key of Object.keys(next) as (keyof SessionExperimentFlags)[]) {
+      if (next[key] === (saved?.[key] ?? (key === "enable_subagents"))) delete next[key];
     }
+    setExperiment(next);
   };
-  createEffect(() => { props.sessionExperiment?.id; setSessionExperimentError(""); });
   const [selectedScope, setScope] = createSignal<"machine" | "project">("machine");
   const scope = () => props.workspaceId ? selectedScope() : "machine";
   const [savedProjectTiers, setSavedProjectTiers] = createSignal<Record<string, Partial<Record<Tier, TierBindingInfo>>>>({});
@@ -319,10 +316,18 @@ export function Settings(props: SettingsProps) {
     return parsed;
   });
   const globalWindowDirty = createMemo(() => globalWindowParsed() !== null);
+  const fields = createFieldDrafts();
   const keepalive = createKeepaliveDraft(() => props.loadCacheKeepalive, () => props.saveCacheKeepalive);
   const quota = createQuotaDraft(() => props.loadQuotaAutomation, () => props.saveQuotaAutomation);
-  const automationBusy = () => keepalive.busy() || quota.busy();
-  const [mcpDirty, setMcpDirty] = createSignal(false);
+  const channel = createChannelDraft(() => props.loadClaudeChannel?.(), value => props.saveClaudeChannel!(value));
+  const mcp = createMcpDraft({
+    get load() { return props.loadMcp; },
+    get save() { return props.saveMcp; },
+    get reconnect() { return props.reconnectMcp; },
+    get canManage() { return props.devices.canManage; },
+    get saving() { return saving(); },
+  });
+  const automationBusy = () => keepalive.busy() || quota.busy() || (mcp.dirty() && mcp.pending());
   const decisionLabels = createMemo(() => {
     const d = decisionDraft(), s = decisionSaved();
     if (!d || !s) return [];
@@ -339,6 +344,8 @@ export function Settings(props: SettingsProps) {
     if (req.kind === "preset") return [`预设：${PRESET_META.find(p => p.id === req.preset)?.zh ?? "功能预设"}`];
     return [
       ...FEATURE_FLAGS_META.filter(f => f.key in req.patch).map(f => f.zh),
+      ...("enable_subagents" in req.patch ? ["允许子代理"] : []),
+      ...("enable_mistake_notes" in req.patch ? ["自动记错"] : []),
       ...("anti_slump_mode" in req.patch ? ["防滑坡模式"] : []),
       ...("tool_surface_mode" in req.patch ? ["工具面模式"] : []),
     ];
@@ -353,22 +360,30 @@ export function Settings(props: SettingsProps) {
       ...(JSON.stringify(current.fallback ?? null) !== JSON.stringify(saved.fallback ?? null) ? [`${label} 备选模型`] : []),
     ];
   };
+  const savedAppearance = () => ({ theme: themePref(), accent: accentPref(), time: showTimePref(),
+    notify: notifyPref(), local: props.localDrafts?.enabled ?? false });
+  type Appearance = ReturnType<typeof savedAppearance>;
+  const [appearanceDraft, setAppearanceDraft] = createSignal<Appearance>();
+  const appearance = () => appearanceDraft() ?? savedAppearance();
+  const editAppearance = (patch: Partial<Appearance>) => setAppearanceDraft({ ...appearance(), ...patch });
+  const appearanceDirty = () => JSON.stringify(appearance()) !== JSON.stringify(savedAppearance());
   const dirtyLabels = createMemo(() => [
+    ...(appearanceDirty() ? ["外观与通知"] : []),
+    ...fields.items().map(item => item.label),
     ...decisionLabels(),
     ...(ultraDirty() ? ultraLabels() : []),
     ...dirtyTiers().flatMap((t) => { const names = tierLabels(t, scopeLabel()); return names.length ? names : [`${TIER_LABELS[t].zh}（${scopeLabel()}）`]; }),
     ...featureLabels(),
     ...(globalWindowDirty() ? ["全局默认上下文上限"] : []),
+    ...(channel.dirty() ? ["Claude 通道"] : []),
+    ...(mcp.dirty() ? ["MCP 服务器"] : []),
+    ...(Object.keys(experiment()).length ? ["会话实验功能"] : []),
     ...keepalive.dirtyLabels(),
     ...quota.dirtyLabels(),
   ]);
   const [savingLabels, setSavingLabels] = createSignal<string[]>([]);
   const savebarVisible = () => dirtyLabels().length > 0 || saving() || results().length > 0;
-  createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0 || mcpDirty()));
-  const updateMcpDirty = (dirty: boolean) => {
-    setMcpDirty(dirty);
-    props.onMcpDirtyChange?.(dirty);
-  };
+  createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0));
   createEffect(() => {
     if (summary().tone !== "ok" || !results().length) return;
     const timer = setTimeout(() => setResults([]), 10000);
@@ -376,6 +391,11 @@ export function Settings(props: SettingsProps) {
   });
 
   const discard = () => {
+    setAppearanceDraft(undefined);
+    fields.discard();
+    channel.discard();
+    setExperiment({});
+    mcp.discard();
     keepalive.discard();
     quota.discard();
     setTierDrafts({});
@@ -415,6 +435,15 @@ export function Settings(props: SettingsProps) {
   const save = async () => {
     if (saving() || automationBusy()) return;
     const items: SaveItem[] = [];
+    const prefs = appearanceDraft();
+    if (prefs && appearanceDirty()) items.push({ key: "appearance", label: "外观与通知", run: async () => {
+      if (prefs.theme !== themePref()) setThemePref(prefs.theme);
+      if (prefs.accent !== accentPref()) setAccentPref(prefs.accent);
+      if (prefs.time !== showTimePref()) setShowTimePref(prefs.time);
+      if (props.localDrafts && prefs.local !== props.localDrafts.enabled) props.localDrafts.set(prefs.local);
+      if (prefs.notify !== notifyPref()) await onToggleNotify(prefs.notify);
+      setAppearanceDraft(current => current === prefs ? undefined : current);
+    }});
     if (decisionDirty() && props.saveDecision) {
       const draft = decisionDraft()!;
       const secret = decisionKey();
@@ -422,12 +451,11 @@ export function Settings(props: SettingsProps) {
         key: "decision",
         label: decisionLabels().join("、"),
         run: async () => {
-          setDecisionKey(current => current === secret ? "" : current);
-          const s = await props.saveDecision!(decisionPatch(draft), secret.trim() ? secret : undefined);
+          const s = await saveWithSecret(secret, key => props.saveDecision!(decisionPatch(draft), key), setDecisionKey);
           setDecisionSaved(s);
           setDecisionDraft(current => current === draft ? { ...s } : current);
         },
-        describeError: () => "保存失败，请检查连接或改用环境变量引用（已清空输入的密钥，需重新填写）",
+        describeError: () => "保存失败，请检查连接或改用环境变量引用",
       });
     }
     const targetScope = scope();
@@ -473,9 +501,10 @@ export function Settings(props: SettingsProps) {
     }
     const gwParsed = globalWindowParsed();
     const submittedWindowInput = globalWindowInput();
-    if (gwParsed && props.onSaveGlobalContextWindow) {
+    if (gwParsed) {
       if (!gwParsed.ok) {
         setGlobalWindowError(gwParsed.error);
+        setResults([{ key: "global_context_window", label: "全局默认上下文上限", ok: false, message: gwParsed.error }]);
         return;
       }
       setGlobalWindowError("");
@@ -483,11 +512,25 @@ export function Settings(props: SettingsProps) {
         key: "global_context_window",
         label: "全局默认上下文上限",
         run: async () => {
-          await props.onSaveGlobalContextWindow!(gwParsed.value);
+          if (!props.onSaveGlobalContextWindow) throw new Error("当前连接无法保存上下文上限");
+          await props.onSaveGlobalContextWindow(gwParsed.value);
           setGlobalWindowInput(current => current === submittedWindowInput ? null : current);
         },
       });
     }
+    const patch = experiment();
+    const session = props.sessionExperiment;
+    if (session && Object.keys(patch).length) items.push({ key: "session", label: "会话实验功能", run: async () => {
+      if (!session.editable || !props.saveSessionExperiment) throw new Error("当前会话无法保存设置");
+      await props.saveSessionExperiment(session.id, patch);
+      if (session.id !== props.sessionExperiment?.id) return;
+      setSessionFlags(value => value?.id === session.id ? { ...value, flags: { ...value.flags, ...patch } } : value);
+      setExperiment({});
+    }});
+    items.push(...fields.items());
+    const channelItem = channel.saveItem();
+    if (channelItem) items.push(channelItem);
+    if (mcp.dirty()) items.push(mcp.saveItem());
     for (const state of [keepalive, quota]) {
       const item = state.saveItem();
       if (item) items.push({ ...item, label: state.dirtyLabels().join("、") || item.label });
@@ -555,6 +598,11 @@ export function Settings(props: SettingsProps) {
                 </For>
               </div>
               <Show when={presetDraft() && featureReq()?.kind === "preset"}><p class="muted">已在草稿里应用预设“{PRESET_META.find((p) => p.id === presetDraft())?.zh}”，保存后生效。</p></Show>
+              <p class="row-d settings-more">需要单独调整某一项？<button type="button" class="btn-link" onClick={() => props.onSection("advanced")}>打开高级 · 功能与实验</button></p>
+            </Show>
+
+            <Show when={props.section === "advanced"}>
+              <Show when={featuresUnavailable()}><p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p></Show>
               <h3 class="group-h">常用功能</h3>
               <div class="settings-group">
                 <For each={FEATURE_FLAGS_META.filter((f) => f.group === "core")}>
@@ -594,7 +642,7 @@ export function Settings(props: SettingsProps) {
                         setGlobalWindowError(p.ok ? "" : p.error);
                       }}
                     />
-                    <Show when={globalWindowError()}><div class="inline-alert">{globalWindowError()}</div></Show>
+                    <Show when={globalWindowError()}><div class="inline-alert" role="alert">{globalWindowError()}</div></Show>
                   </div>
                 </div>
               </div>
@@ -607,13 +655,13 @@ export function Settings(props: SettingsProps) {
                         仅「{session().title}」。Claude SDK 执行模型验证修正后自行写笔记，只在同一次运行换窗时保留。需要开启 Claude 回合内换窗和长对话历史压缩。可以和子代理同时开启，但不会直接记入子代理的报告。保存后下次运行生效。
                       </div></div>
                       <Toggle label="自动记错" checked={currentSessionFlags()?.enable_mistake_notes === true}
-                        disabled={featuresUnavailable() || !session().editable || sessionExperimentSaving() || !currentSessionFlags()}
+                        disabled={featuresUnavailable() || !session().editable || saving() || !currentSessionFlags()}
                         onChange={v => void changeSessionExperiment({ enable_mistake_notes: v })} />
                     </div>
                     <div class="row">
                       <div class="row-l"><div>允许子代理</div><div class="row-d">只影响这个会话。可与自动记错同时开启。</div></div>
                       <Toggle label="当前会话允许子代理" checked={Boolean(currentSessionFlags() && currentSessionFlags()?.enable_subagents !== false)}
-                        disabled={featuresUnavailable() || !session().editable || sessionExperimentSaving() || !currentSessionFlags()}
+                        disabled={featuresUnavailable() || !session().editable || saving() || !currentSessionFlags()}
                         onChange={v => void changeSessionExperiment({ enable_subagents: v })} />
                     </div>
                     <Show when={currentSessionFlags()?.enable_skeletal_handoff === false || currentSessionFlags()?.enable_claude_in_turn_handoff === false}>
@@ -621,7 +669,7 @@ export function Settings(props: SettingsProps) {
                     </Show>
                     <Show when={sessionFlags.loading}><p class="row-d" role="status">正在读取会话设置…</p></Show>
                     <Show when={sessionFlags()?.error}><p class="inline-alert">未能读取会话设置。<button type="button" onClick={() => void refreshSessionFlags()}>重试</button></p></Show>
-                    <Show when={sessionExperimentError()}><p class="inline-alert" role="alert">{sessionExperimentError()}</p></Show>
+
                   </>
                 }</Show>
               </div>
@@ -636,8 +684,8 @@ export function Settings(props: SettingsProps) {
                   )}
                 </For>
               </div>
-              <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings state={keepalive} saving={saving()} /></Show>
-              <Show when={props.loadQuotaAutomation}><QuotaAutomationSettings state={quota} saving={saving()} /></Show>
+              <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings onSave={() => void save()} state={keepalive} saving={saving()} /></Show>
+              <Show when={props.loadQuotaAutomation}><QuotaAutomationSettings onSave={() => void save()} state={quota} saving={saving()} /></Show>
               <details class="advanced">
                 <summary>高级：内部标志名</summary>
                 <dl class="facts mono">
@@ -653,7 +701,7 @@ export function Settings(props: SettingsProps) {
               <Show when={props.listModels && props.setModelEnabled}>
                 <h3 class="group-h">模型池</h3>
                 <div class="row">
-                  <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} loadCacheKeepalive={props.loadCacheKeepalive} saveCacheKeepalive={props.saveCacheKeepalive} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
+                  <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} keepalive={keepalive} fields={fields} saving={saving()} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
                 </div>
               </Show>
 
@@ -748,15 +796,15 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "providers"}>
-              <Show when={props.chatgptAction}>{(action) => <ChatGptLogin action={action()} canManage={props.devices.canManage} />}</Show>
-              <Show when={props.loadClaudeChannel && props.saveClaudeChannel}><ClaudeChannelSettings load={props.loadClaudeChannel!} save={props.saveClaudeChannel!} canManage={props.devices.canManage}/></Show>
+              <Show when={props.chatgptAction}>{(action) => <ChatGptLogin fields={fields} saving={saving()} action={action()} canManage={props.devices.canManage} />}</Show>
+              <Show when={props.loadClaudeChannel && props.saveClaudeChannel}><ClaudeChannelSettings state={channel} saving={saving()} canManage={props.devices.canManage}/></Show>
               <h3 class="group-h">供应商</h3>
-              <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={props.onSaveProvider} onDelete={props.deleteProvider} />
+              <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={provider => saveSetting("provider", () => props.onSaveProvider(provider))} onDelete={props.deleteProvider} />
             </Show>
 
             <Show when={props.section === "mcp"}>
               <Show when={props.devices.canManage} fallback={<p class="muted">查看和编辑 MCP 配置需要管理权限。</p>}>
-                <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} onDirtyChange={updateMcpDirty} />
+                <McpSettings model={mcp} onSave={() => void save()} load={props.loadMcp} canManage={props.devices.canManage} />
               </Show>
             </Show>
 
@@ -782,7 +830,7 @@ export function Settings(props: SettingsProps) {
                   <div class="row-l"><div>主题</div><div class="row-d">深色、浅色，或跟随系统设置。</div></div>
                   <div class="segmented" role="radiogroup" aria-label="主题">
                     <For each={[["dark", "深色"], ["light", "浅色"], ["system", "跟随系统"]] as Array<[ThemePref, string]>}>
-                      {([id, label]) => <button type="button" role="radio" aria-checked={themePref() === id} class={themePref() === id ? "on" : ""} onClick={() => setThemePref(id)}>{label}</button>}
+                      {([id, label]) => <button type="button" role="radio" aria-checked={appearance().theme === id} class={appearance().theme === id ? "on" : ""} onClick={() => editAppearance({ theme: id })}>{label}</button>}
                     </For>
                   </div>
                 </div>
@@ -791,7 +839,7 @@ export function Settings(props: SettingsProps) {
                   <div class="settings-accents" role="radiogroup" aria-label="强调色">
                     <For each={ACCENTS}>{([id, label]) => (
                       <label data-swatch={id}>
-                        <input type="radio" name="settings-accent" value={id} checked={accentPref() === id} onChange={() => setAccentPref(id)} />
+                        <input type="radio" name="settings-accent" value={id} checked={appearance().accent === id} onChange={() => editAppearance({ accent: id })} />
                         <span class="settings-swatch" aria-hidden="true" />
                         <span>{label}</span>
                       </label>
@@ -801,18 +849,18 @@ export function Settings(props: SettingsProps) {
               </div>
               <h3 class="group-h">消息与通知</h3>
               <div class="settings-group">
-                <Show when={props.localDrafts}>{local =>
+                <Show when={props.localDrafts}>
                   <div class="row">
                     <div class="row-l">
                       <div>本机保存文字草稿</div>
                       <div class="row-d">仅在此浏览器明文保存最近 12 个会话的草稿，7 天内可恢复。每条最多 32,000 字符；不存附件、首页或发送待确认的内容。关闭或注销时清除。共用电脑不建议开启。</div>
                     </div>
-                    <Toggle label="本机保存文字草稿" checked={local().enabled} onChange={enabled => local().set(enabled)} />
+                    <Toggle label="本机保存文字草稿" checked={appearance().local} onChange={local => editAppearance({ local })} />
                   </div>
-                }</Show>
+                </Show>
                 <div class="row">
                   <div class="row-l"><div>消息时间</div><div class="row-d">在每条消息旁显示发送时间，按本机时区</div></div>
-                  <Toggle label="消息时间" checked={showTimePref()} onChange={setShowTimePref} />
+                  <Toggle label="消息时间" checked={appearance().time} onChange={time => editAppearance({ time })} />
                 </div>
                 <div class="row">
                   <div class="row-l">
@@ -825,7 +873,7 @@ export function Settings(props: SettingsProps) {
                       <div class="row-d">当前浏览器环境不支持桌面通知。</div>
                     </Show>
                   </div>
-                  <Toggle label="完成通知" checked={notifyPref()} onChange={(v) => void onToggleNotify(v)} />
+                  <Toggle label="完成通知" checked={appearance().notify} onChange={notify => editAppearance({ notify })} />
                 </div>
               </div>
             </Show>

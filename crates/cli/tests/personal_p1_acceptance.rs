@@ -826,9 +826,9 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .map(|t| t["name"].as_str().unwrap())
                                 .collect();
                             let expected: BTreeSet<_> = if enabled {
-                                vec!["effort", "job", "report", "report_blocker", "run_code", "subagent"]
+                                vec!["effort", "job", "report", "report_blocker", "report_safety_block", "run_code", "subagent"]
                             } else {
-                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "report", "report_blocker", "subagent", "write"]
+                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "report", "report_blocker", "report_safety_block", "subagent", "write"]
                             }
                             .into_iter()
                             .collect();
@@ -847,7 +847,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                     "enable_prefetch" => {
                         h.provider.prefetch_scripts.lock().unwrap().push_back(RecordedScript{chunks:vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"slice.txt","start_line":1,"end_line":1,"reason":"test source"}]}"#.into()},ModelEvent::Finished{finish_reason:"stop".into(),native_finish_reason:None}],delay_per_chunk:Duration::from_millis(1)});
                         let (events, requests) =
-                            behavior_turn(&h, &mut ws, &sid, "read slice.txt", vec![], "ok").await;
+                            behavior_turn(&h, &mut ws, &sid, "read slice.txt:1", vec![], "ok").await;
                         let prefetch = events
                             .iter()
                             .find(|e| e["params"]["type"] == "prefetch.completed")
@@ -861,11 +861,12 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .iter()
                                 .filter(|r| r.run_id.as_str() == "prefetch")
                                 .count(),
-                            usize::from(enabled)
+                            0usize,
+                            "explicit path:line requests are located locally without a prefetch model call"
                         );
                         let main=requests.last().unwrap();
                         assert!(!main.system_layers.join("\n").contains("PREFETCH_SOURCE_SENTINEL"), "prefetch may not rewrite the system prefix");
-                        assert_eq!(main.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|matches!(b,harness_types::Block::PrefetchedContext{slices} if slices.iter().any(|s|s.verbatim_lines.contains("PREFETCH_SOURCE_SENTINEL"))))), enabled);
+                        assert_eq!(main.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|match b { harness_types::Block::PrefetchedContext{slices} => slices.iter().any(|s|s.verbatim_lines.contains("PREFETCH_SOURCE_SENTINEL")), harness_types::Block::HarnessNote{source,text} => source=="harness_runtime" && text.contains("PREFETCH_SOURCE_SENTINEL"), _ => false })), enabled);
                         h.provider.prefetch_scripts.lock().unwrap().clear();
                     }
                     "enable_inline_notes" => {

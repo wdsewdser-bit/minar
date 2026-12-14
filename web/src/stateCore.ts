@@ -38,10 +38,18 @@ export function blockerSummary(reason: unknown): string | undefined {
   return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
 }
 
+export function safetyBlockReason(reason: unknown): string | undefined {
+  const prefix = "safety_block: ";
+  return typeof reason === "string" && reason.startsWith(prefix) ? reason.slice(prefix.length) || undefined : undefined;
+}
+
+/** 自动重试提示 / Automatic safety-retry warnings shown in the turn, not in the alert bar. */
+export const SAFETY_RETRY_CODES: ReadonlySet<string> = new Set(["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+
 function markRunResult(messages: TimelineMessage[], runId: string | undefined, status: string, reason?: string): TimelineMessage[] {
   if (runId === undefined) return messages;
   const hasReply = messages.some(m => m.run_id === runId && m.role === "assistant" && m.text.trim().length > 0);
-  if (status === "failed" && blockerSummary(reason)) {
+  if (status === "failed" && (blockerSummary(reason) || safetyBlockReason(reason))) {
     return messages.map(m => m.run_id === runId ? { ...m, status: undefined, failureReason: undefined } : m);
   }
   const failed = status === "failed" || status === "uncertain";
@@ -95,7 +103,6 @@ export function createTurnAuxScanner(isPre: (type: string) => boolean) {
       turnFirstRestAt = undefined;
     }
     let preChanged = !isAppend;
-    let callChanged = !isAppend;
     for (let i = start; i < list.length; i++) {
       const e = list[i];
       if (isPre(e.type)) {
@@ -107,7 +114,6 @@ export function createTurnAuxScanner(isPre: (type: string) => boolean) {
       if (!turnHasParts && e.type === "message.part") turnHasParts = true;
       const cid = e.data?.call_id;
       if (typeof cid === "string" && (e.type === "tool.state" || e.type.startsWith("subagent."))) {
-        if (!callChanged) { turnCallData = new Map(turnCallData); callChanged = true; }
         const prev = turnCallData.get(cid);
         turnCallData.set(cid, prev ? [...prev, e] : [e]);
       }
@@ -256,7 +262,7 @@ export function compareDecimal(a: string, b: string): number {
 }
 
 /** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
-export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING"]);
+export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING", "SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
 
 const backendNoticesCache: AppendCacheEntry<{
   fixed: string[];
@@ -275,7 +281,7 @@ function eventFixedNotice(event: DurableEvent): string | null {
     return String(data.message ?? data.code ?? "Provider warning");
   }
   if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
-    return data.status === "failed" && blockerSummary(data.reason) ? null : String(data.reason ?? "Backend request failed");
+    return data.status === "failed" && (blockerSummary(data.reason) || safetyBlockReason(data.reason)) ? null : String(data.reason ?? "Backend request failed");
   }
   return null;
 }
@@ -291,8 +297,9 @@ export function backendNotices(events: DurableEvent[]): string[] {
       let dirty = false;
       const notice = eventFixedNotice(event);
       if (notice !== null) {
-        st.fixed.push(notice);
-        dirty = true;
+        const fixed = pushNotice(st.fixed, notice);
+        dirty = fixed !== st.fixed;
+        st.fixed = fixed;
       }
       if (event.type === "context.bridge_auto_handoff_planned") {
         st.pendingAutoHandoff = event;
@@ -346,54 +353,21 @@ export function createEmptySession(sessionId: string, title?: string): SessionVi
   };
 }
 
-/**
- * 目录事件 → 需要补订阅的会话 id。
- * session.created 只落在会话自己的 stream；服务端也会在 global 写一条 session.listed，
- * 让其他设备（手机）知道有新会话。
- * Directory event to a session id: session.created only lands on the session stream, while the
- * server also writes session.listed on the global stream so other devices learn about it.
- */
-export function sessionDirectoryId(event: DurableEvent): string | null {
-  const fromData = typeof event.data?.session_id === "string" ? event.data.session_id : "";
-  if (event.type === "session.listed") {
-    return fromData && fromData !== "global" ? fromData : null;
-  }
-  if (event.type === "session.created") {
-    const id = fromData || event.stream_id;
-    return id && id !== "global" ? id : null;
-  }
-  return event.stream_id && event.stream_id !== "global" ? event.stream_id : null;
-}
 
 /**
- * 从一批事件里取出目录事件（session.listed / session.created）带出的、尚未订阅的会话 id，去重并保持顺序。
- * baseline 的 timeline 也要走这里：目录事件若落在 baseline 切点之前，游标会越过它，不会在 tail 中再出现。
- * Untracked session ids announced by directory events in a batch (deduped, in order). Baseline timelines must go
- * through this too: a directory event captured by the baseline is skipped by the cursor and never re-sent in the tail.
+ * 侧栏排序时间：用户最后发消息的时间；没发过消息时退回最近活跃时间。
+ * 助手的流式输出不改变顺序，多个会话同时运行时不会来回跳。
+ * Sidebar sort time: the user's last message, falling back to last activity, so assistant
+ * streaming in several running sessions does not reshuffle the list.
  */
-export function directorySessionIds(
-  events: DurableEvent[],
-  isTracked: (id: string) => boolean,
-): string[] {
-  const deleted = new Set<string>();
-  for (const ev of events) {
-    if (ev.type === "session.deleted" && typeof ev.data?.session_id === "string") {
-      deleted.add(ev.data.session_id);
-    }
-  }
-  const out: string[] = [];
-  for (const ev of events) {
-    if (ev.type !== "session.listed" && ev.type !== "session.created") continue;
-    const id = sessionDirectoryId(ev);
-    if (id && !deleted.has(id) && !isTracked(id) && !out.includes(id)) out.push(id);
-  }
-  return out;
+export function sessionSortAtMs(s: Pick<SessionView, "lastUserAtMs" | "lastActivityAtMs"> | undefined): number | undefined {
+  return s?.lastUserAtMs ?? s?.lastActivityAtMs;
 }
 
-/** 按上次活跃时间倒序排列会话，同毫秒按事件 gseq 倒序 / Sort sessions by last activity descending. */
+/** 按用户最后发消息时间倒序排列会话，同毫秒按事件 gseq 倒序 / Sort sessions by last user message descending. */
 export function sortSessions(sessions: SessionView[]): SessionView[] {
   return [...sessions].sort((a, b) => {
-    const timeDiff = (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
+    const timeDiff = (sessionSortAtMs(b) ?? 0) - (sessionSortAtMs(a) ?? 0);
     if (timeDiff !== 0) return timeDiff;
     const gseqDiff = compareDecimal(b.lastEventGseq ?? "0", a.lastEventGseq ?? "0");
     if (gseqDiff !== 0) return gseqDiff;
@@ -465,20 +439,6 @@ export function buildCreateSessionParams(opts: {
   };
 }
 
-/** session.list 里还没订阅的会话 id，保持服务端顺序 / Listed session ids that are not tracked yet, in server order. */
-export function missingSessionIds(
-  listed: string[],
-  isTracked: (id: string) => boolean,
-): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const id of listed) {
-    if (!id || id === "global" || seen.has(id) || isTracked(id)) continue;
-    seen.add(id);
-    out.push(id);
-  }
-  return out;
-}
 
 export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
   return {
@@ -536,8 +496,8 @@ export type StateAction =
       device: { id: string; scopes: DeviceScope[] };
       advertisedMethods: string[];
     }
-  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string; keepHome?: boolean }
-  | { type: "event.received"; event: DurableEvent; keepHome?: boolean }
+  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string; keepHome?: boolean; cursor?: Cursor | null }
+  | { type: "event.received"; event: DurableEvent; keepHome?: boolean; cursor?: Cursor | null }
   | { type: "session.history_prepended"; sessionId: string; before: string; events: DurableEvent[]; earlier?: string }
   | { type: "tool.content.loaded"; sessionId: string; seq: string; fields: Record<string, unknown> }
   | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string; field?: "text" | "reasoning" }
@@ -571,7 +531,8 @@ export type StateAction =
 
 function insertSortedEvent(events: DurableEvent[], evt: DurableEvent): DurableEvent[] {
   if (events.length === 0 || compareDecimal(events[events.length - 1].gseq, evt.gseq) <= 0) {
-    return [...events, evt];
+    events.push(evt);
+    return events;
   }
   const next = [...events, evt];
   next.sort((a, b) => compareDecimal(a.gseq, b.gseq));
@@ -720,17 +681,34 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     if (replace.size) held = held.filter(e => !replace.has(e));
   }
 
+  // The log and its dedupe indexes are owned by the reducer. Appending keeps
+  // their identity; replacements and out-of-order inserts get a new log.
+  const size = held.length;
+  const events = insertSortedEvent(held, evt);
+  try {
+    const next = projectEvent(session, events, evt);
+    session.seenGseqs[evt.gseq] = true;
+    session.seenEventIds[evt.event_id] = true;
+    return next;
+  } catch (error) {
+    if (events === held) held.length = size;
+    throw error;
+  }
+}
+
+function projectEvent(session: SessionView, events: DurableEvent[], evt: DurableEvent): SessionView {
   let next: SessionView = {
     ...session,
-    events: insertSortedEvent(held, evt),
+    events,
     lastActivityAtMs: Math.max(session.lastActivityAtMs??0,evt.at_ms),
+    lastUserAtMs:
+      evt.type === "input.enqueued" && (evt.data?.role ?? "user") === "user"
+        ? Math.max(session.lastUserAtMs ?? 0, evt.at_ms)
+        : session.lastUserAtMs,
     lastEventGseq:
       compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0
         ? evt.gseq
         : session.lastEventGseq,
-    // 去重表只增不减，原地追加；逐事件整份拷贝在长回合里是平方级开销 / Append-only dedupe maps are updated in place; copying them per event is quadratic.
-    seenGseqs: Object.assign(session.seenGseqs, { [evt.gseq]: true }),
-    seenEventIds: Object.assign(session.seenEventIds, { [evt.event_id]: true }),
     lastSeq:
       compareDecimal(evt.seq, session.lastSeq) > 0 ? evt.seq : session.lastSeq,
   };
@@ -1180,7 +1158,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         quotaBuckets: nextQuotaBuckets,
         cacheTtlRemainingMs: nextCacheTtlRemainingMs,
         cacheTtlObservedAtMs: nextCacheTtlObservedAtMs,
-        cursor: {
+        cursor: action.cursor ?? {
           subscription_key: baseline.subscriptionKey,
           log_epoch: logEpoch,
           gseq: baseline.cutGseq,
@@ -1223,6 +1201,11 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     }
     case "event.received": {
       const evt = action.event;
+      // Direct/offline callers advance from state; an RPC replay supplies its
+      // own barrier so that a disconnect mid-resume replays the whole batch.
+      const nextCursor = action.cursor !== undefined ? action.cursor :
+        state.cursor && compareDecimal(evt.gseq, state.cursor.gseq) > 0
+          ? { ...state.cursor, gseq: evt.gseq } : state.cursor;
       let nextState = state;
 
       // Global quota update
@@ -1249,10 +1232,6 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
       const sid = evt.stream_id || "global";
       if (sid === "global") {
-        const nextCursor =
-          nextState.cursor && compareDecimal(evt.gseq, nextState.cursor.gseq) > 0
-            ? { ...nextState.cursor, gseq: evt.gseq }
-            : nextState.cursor;
         if (evt.type === "session.deleted" && typeof evt.data?.session_id === "string") {
           const delId = evt.data.session_id;
           const remaining = { ...nextState.sessions };
@@ -1270,10 +1249,6 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
       const existing = nextState.sessions[sid] ?? createEmptySession(sid);
       const updatedSession = applyEventToSession(existing, evt);
-      const nextCursor =
-        nextState.cursor && compareDecimal(evt.gseq, nextState.cursor.gseq) > 0
-          ? { ...nextState.cursor, gseq: evt.gseq }
-          : nextState.cursor;
 
       return {
         ...nextState,
@@ -1407,6 +1382,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           prev.lastActivityAtMs ?? 0,
           item.last_active_at_ms ?? item.updated_at_ms ?? 0,
         );
+        const lastUserAtMs = Math.max(prev.lastUserAtMs ?? 0, item.last_user_at_ms ?? 0);
         const lastEventGseq =
           item.last_event_gseq &&
           compareDecimal(item.last_event_gseq, prev.lastEventGseq ?? "0") > 0
@@ -1434,6 +1410,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
                 ? true
                 : prev.archived,
           lastActivityAtMs: lastActivityAtMs > 0 ? lastActivityAtMs : prev.lastActivityAtMs,
+          lastUserAtMs: lastUserAtMs > 0 ? lastUserAtMs : prev.lastUserAtMs,
           lastEventGseq,
           lastSeq,
         };

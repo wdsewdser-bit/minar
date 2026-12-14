@@ -125,6 +125,8 @@ pub(super) struct HSummaryTracker {
     // This host-only observer is scoped to the same run_code batch as the summary.
     #[serde(skip)]
     receipt_job: Option<team_receipts::ReceiptJob>,
+    #[serde(default)]
+    pub(super) child_changes: usize,
     summary: HSummary,
     /// (normalized_path, rev) -> [(start_line, end_line)].
     #[serde(with = "ranges")]
@@ -465,6 +467,21 @@ impl SessionRunCodeHost {
             }
             return Ok(values);
         }
+        if name == "subagent_wait" {
+            let runner = self.child_runner.as_ref().ok_or_else(|| ToolsError::PermissionDenied("subagents disabled".into()))?;
+            let mut input = args;
+            input["action"] = json!("wait");
+            let wait = self.async_cancel.child_token();
+            let hook_id = cancel.as_ref().and_then(|c| {
+                let wait = wait.clone();
+                c.register_abort_hook(move || wait.cancel())
+            });
+            let _guard = RpcCancelHookGuard { cancel, hook_id };
+            let (value, changes) = self.tokio_handle.block_on(runner.child_results(&input, &wait))
+                .map_err(ToolsError::InvalidArgument)?;
+            self.h_summary.child_changes += changes;
+            return Ok(value);
+        }
         if name == "session_logs" {
             if self.readonly_tool_access != Some(true) {
                 return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: session_logs is not enabled for this session".to_owned()));
@@ -526,8 +543,8 @@ impl SessionRunCodeHost {
         if is_mutating_tool(tool) {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
-            let always = !detached && (self.permissions.has_always_rule(&self.permission_session, tool)
-                || self.permissions.has_always_rule(&self.permission_session, action));
+            let resources = super::permissions::approval_resources(&args);
+            let always = !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
             let policy = if detached { self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into()) }
                 else { self.policy.lock().expect("policy").clone() };
             if policy != "auto_approve"
@@ -544,12 +561,6 @@ impl SessionRunCodeHost {
                     )));
                 }
 
-                let resources = args
-                    .get("path")
-                    .or_else(|| args.get("cmd"))
-                    .cloned()
-                    .map(|v| json!([v]))
-                    .unwrap_or_else(|| json!([]));
                 let (perm_id, rx, deadline) = self
                     .permissions
                     .request_permission_details(
@@ -578,25 +589,13 @@ impl SessionRunCodeHost {
                 let permissions = Arc::clone(&self.permissions);
                 let async_cancel = self.async_cancel.clone();
                 let decision = self.tokio_handle.block_on(async move {
-                    tokio::select! {
-                        _ = async_cancel.cancelled() => {
-                            permissions.resolve_cancelled(&perm_id);
-                            Err(ToolsError::Cancelled(
-                                "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
-                            ))
-                        }
-                        _ = rpc_async_cancel.cancelled() => {
-                            permissions.resolve_cancelled(&perm_id);
-                            Err(ToolsError::Cancelled(
-                                "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned(),
-                            ))
-                        }
-                        _ = permissions.wait_until_deadline(deadline) => {
-                            permissions.resolve_timeout(&perm_id);
-                            Ok(PermissionDecisionKind::Reject)
-                        }
-                        res = rx => Ok(res.unwrap_or(PermissionDecisionKind::Reject)),
-                    }
+                    permissions.await_decision(&perm_id, rx, deadline, &async_cancel, Some(&rpc_async_cancel)).await.map_err(|extra| {
+                        ToolsError::Cancelled(if extra {
+                            "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned()
+                        } else {
+                            "CANCELLED: tool call cancelled while awaiting permission".to_owned()
+                        })
+                    })
                 })?;
 
                 if decision == PermissionDecisionKind::Reject {
@@ -640,6 +639,12 @@ impl SessionRunCodeHost {
                     Ok((serde_json::to_value(output)?, Vec::new()))
                 });
                 (feat, root, result)
+            } else if matches!(tool.strip_prefix("h.").unwrap_or(tool), "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs") {
+                let (feat, root, execute) = {
+                    let gw = self.gateway.lock().expect("gateway");
+                    (gw.features().clone(), gw.workspace_root().to_owned(), gw.independent_call(tool, args, cancel))
+                };
+                (feat, root, execute().map(|val| (val, Vec::new())))
             } else if matches!(tool, "verify_targets" | "h.verify_targets") {
                 let (feat, root) = {
                     let gw = self.gateway.lock().expect("gateway");
@@ -658,6 +663,11 @@ impl SessionRunCodeHost {
                 if let (Some(job), Ok((value, _))) = (&self.h_summary.receipt_job, &result) {
                     if is_file_write_tool(tool) && value["after_blake3"].as_str().is_some()
                         && value["after_blake3"] != value["before_blake3"] {
+                        job.record_write()?;
+                    }
+                    if tool == "h.apply_patch" && value.as_array().is_some_and(|files| {
+                        files.iter().any(|f| f["after_blake3"] != f["before_blake3"])
+                    }) {
                         job.record_write()?;
                     }
                 }
@@ -884,6 +894,16 @@ pub(super) fn format_run_code_failure_json(
 /// Preserve the top-level diagnostics consumed by clients. Keep distinct
 /// preflight diagnostics and every other field (including squash status).
 pub(super) fn dedup_preflight_diagnostics(obj: &mut serde_json::Map<String, Value>) {
+    // A skipped status is already explicit. Keep actionable diagnostics and the raw event.
+    if obj.get("preflight").and_then(|p| p.get("status")).and_then(Value::as_str) == Some("skipped") {
+        for key in ["diagnostics", "preflight"] {
+            let Some(value) = obj.get_mut(key) else { continue; };
+            let diagnostics = if key == "preflight" { value.get_mut("diagnostics") } else { Some(value) };
+            if let Some(items) = diagnostics.and_then(Value::as_array_mut) {
+                items.retain(|d| !d["message"].as_str().is_some_and(|m| m.starts_with("PRECHECK_SKIPPED:")));
+            }
+        }
+    }
     if obj.get("diagnostics").is_some_and(|d| {
         d.is_array() && obj.get("preflight").and_then(|p| p.get("diagnostics")) == Some(d)
     }) {
@@ -903,19 +923,32 @@ pub(super) fn output_cap(input: &Value) -> usize {
         .map_or(DEFAULT_OUTPUT_CHARS, |n| n.clamp(1_000, 50_000) as usize)
 }
 
-/// 模型视图超限时，把 logs 与返回值合成文本：保留头 70% 尾 30%（尽量按行），全文存证据句柄。
-/// When logs plus value exceed the cap, keep head 70% / tail 30% and save the full text under a handle.
+/// Bound the entire serialized model response. Keep structural fields where possible
+/// and save the full omitted body (including oversized metadata) under a handle.
 pub(super) fn cap_model_output(
     store: &harness_store::Store,
     session_id: &str,
     out: String,
     cap: usize,
 ) -> String {
+    let out = if out.contains("error_context") {
+        // The JS program keeps the raw BashResult. Only its direct return is a model view.
+        if let Ok(mut response) = serde_json::from_str::<Value>(&out) {
+            if let Some(bash) = response.get_mut("value").and_then(Value::as_object_mut) {
+                if bash.get("status").is_some_and(|s| s == "failed") && bash.contains_key("job_id")
+                    && bash.contains_key("stderr") && bash.contains_key("stdout") && bash.contains_key("error_context") {
+                    bash.remove("error_context");
+                    bash.remove("output");
+                }
+            }
+            response.to_string()
+        } else { out }
+    } else { out };
     if out.chars().count() <= cap {
         return out;
     }
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&out) else {
-        return out;
+        return harness_tools::output_limit::clip(&out, cap);
     };
     let mut parts = Vec::new();
     if let Some(Value::Array(logs)) = obj.remove("logs") {
@@ -929,23 +962,39 @@ pub(super) fn cap_model_output(
             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
         )),
     }
+    // Charge every field, including diagnostics, stacks, diffs and receipts.
+    let mut overhead = Value::Object(obj.clone()).to_string().chars().count();
+    if overhead > cap / 2 {
+        let mut overflow = serde_json::Map::new();
+        let mut used = 0;
+        for key in ["ok", "receipt", "rejection_code", "applied_writes_retained", "applied_changes", "error"] {
+            if let Some(value) = obj.remove(key) {
+                let cost = value.to_string().chars().count() + key.len() + 4;
+                if used + cost <= cap * 3 / 4 {
+                    used += cost;
+                    overflow.insert(key.into(), value);
+                } else {
+                    // A large JS stack must not hide the actionable error code and message.
+                    if key == "error" && value.is_object() && used + 130 < cap * 3 / 4 {
+                        let message = value["message"].as_str().unwrap_or_default();
+                        let short = json!({"code":value["code"], "message":harness_tools::output_limit::clip(message, (cap * 3 / 4 - used - 96).min(450))});
+                        let cost = short.to_string().chars().count() + 9;
+                        if used + cost <= cap * 3 / 4 {
+                            used += cost;
+                            overflow.insert(key.into(), short);
+                        }
+                    }
+                    obj.insert(key.into(), value);
+                }
+            }
+        }
+        std::mem::swap(&mut obj, &mut overflow);
+        if !overflow.is_empty() { parts.push(Value::Object(overflow).to_string()); }
+        overhead = used;
+    }
     let full = parts.join("\n");
     let total = full.chars().count();
-    if total <= cap {
-        return out;
-    }
-    let byte_at = |n: usize| full.char_indices().nth(n).map_or(full.len(), |(i, _)| i);
-    let head_chars = cap * 7 / 10;
-    let mut head_end = byte_at(head_chars);
-    // 行边界只在保住至少一半预算时使用 / Snap to a line only if it keeps at least half the budget.
-    if let Some(i) = full[..head_end].rfind('\n').filter(|i| *i >= head_end / 2) {
-        head_end = i + 1;
-    }
-    let mut tail_start = byte_at(total - (cap - head_chars));
-    let tail_len = full.len() - tail_start;
-    if let Some(i) = full[tail_start..].find('\n').filter(|i| *i < tail_len / 2) {
-        tail_start += i + 1;
-    }
+    let mut budget = cap.saturating_sub(overhead + 220).min(total);
     let handle = store.put_blob(full.as_bytes(), "text/plain; charset=utf-8").and_then(|blob| {
         store.issue_evidence_handle(
             session_id,
@@ -961,20 +1010,21 @@ pub(super) fn cap_model_output(
             },
         )
     });
-    let how = match handle {
-        Ok(handle) => format!(
-            "fetch only the missing bytes {head_end}..{tail_start} with const r = await h.evidence_slice({{ handle: \"{handle}\", offset: {head_end}, limit: 6000 }}); console.log(r.text) (continue from r.next_offset)"
-        ),
-        Err(_) => "the full text could not be saved".to_owned(),
-    };
-    let text = format!(
-        "{}\n[output truncated: {total} chars, cap {cap}; {how}; or print less; pass maxChars (max 50000) only if all of it is needed at once]\n{}",
-        &full[..head_end],
-        &full[tail_start..]
-    );
-    obj.insert("output".to_owned(), Value::String(text));
     obj.insert("output_truncated".to_owned(), Value::Bool(true));
-    Value::Object(obj).to_string()
+    loop {
+        let (head_end, tail_start) = harness_tools::output_limit::bounds(&full, budget);
+        let how = match &handle {
+            Ok(handle) => format!("bytes {head_end}..{tail_start}: h.evidence_slice({{ handle: \"{handle}\", offset: {head_end}, limit: 6000 }})"),
+            Err(_) => "the full text could not be saved".to_owned(),
+        };
+        let text = format!("{}\n[output truncated: {total} chars; {how}]\n{}", &full[..head_end], &full[tail_start..]);
+        obj.insert("output".to_owned(), Value::String(text));
+        let serialized = serde_json::to_string(&obj).unwrap();
+        let len = serialized.chars().count();
+        if len <= cap || budget == 0 { return serialized; }
+        // Escape expansion in JSON (especially control characters) counts, too.
+        budget = budget.saturating_mul(cap.saturating_sub(overhead + 220)) / (len - overhead).max(1);
+    }
 }
 
 #[cfg(test)]
@@ -1100,6 +1150,19 @@ mod tests {
         assert!(!serialized.contains("a.rs"));
         assert!(!serialized.contains("b.rs"));
         assert!(!serialized.contains("c.rs"));
+    }
+
+    #[test]
+    fn output_cap_includes_large_diagnostics_and_json_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let raw = json!({"ok":false, "diagnostics": format!("START{}END", "\n\t".repeat(40_000))});
+        let capped = cap_model_output(&store, "session", raw.to_string(), 1000);
+        assert!(capped.chars().count() <= 1000);
+        let val: Value = serde_json::from_str(&capped).unwrap();
+        assert_eq!(val["ok"], false);
+        assert_eq!(val["output_truncated"], true);
+        assert!(capped.contains("START") && capped.contains("END"));
     }
 
     #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

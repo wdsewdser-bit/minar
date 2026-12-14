@@ -450,16 +450,37 @@ impl RuntimeService {
         }
         // Default means undo the latest active user turn, not the latest post-turn checkpoint.
         let before = params.get("before_message_id").and_then(Value::as_str);
-        let message = match before {
+        let in_window = match before {
             Some(id) => messages.iter().find(|m| m.id.as_str() == id && m.role == Role::User),
             None => messages.iter().rev().find(|m| m.role == Role::User),
-        }.ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_REVERT"))?;
+        }.map(|m| (m.id.as_str().to_owned(), m.seq));
+        // The reconstructed window omits user turns of failed runs and turns before a window
+        // change; the visible timeline (unsquashed message rows) is the authority for the target.
+        let (message_id, message_seq) = match in_window {
+            Some(found) => found,
+            None => {
+                let row: Option<(String, u64)> = self.store.read_with(|c| {
+                    let (sql, id) = match before {
+                        Some(id) => ("SELECT id, finalized_seq FROM message WHERE session_id=?1 AND id=?2 AND role='user' AND is_squashed=0", id),
+                        None => ("SELECT id, finalized_seq FROM message WHERE session_id=?1 AND role='user' AND is_squashed=0 AND ?2='' ORDER BY finalized_seq DESC LIMIT 1", ""),
+                    };
+                    let mut q = c.prepare(sql)?;
+                    let mut rows = q.query((sid, id))?;
+                    Ok(rows.next()?.map(|r| Ok::<_, rusqlite::Error>((r.get::<_, String>(0)?, r.get::<_, u64>(1)?))).transpose()?)
+                })?;
+                match row {
+                    Some(found) => found,
+                    None if before.is_some() => return Err(Error::rpc(-32019, "REVERT_TARGET_NOT_ON_TIMELINE")),
+                    None => return Err(Error::rpc(-32019, "NOTHING_TO_REVERT")),
+                }
+            }
+        };
         let accepted: Option<u64> = self.store.read_with(|c| {
             let mut q = c.prepare("SELECT seq FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1")?;
-            let mut rows = q.query((sid, message.id.as_str()))?;
+            let mut rows = q.query((sid, message_id.as_str()))?;
             Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
         })?;
-        let cutoff = accepted.unwrap_or(message.seq).saturating_sub(1);
+        let cutoff = accepted.unwrap_or(message_seq).saturating_sub(1);
         Ok((RevertTarget::Seq(cutoff), cutoff))
     }
 
@@ -511,7 +532,9 @@ impl RuntimeService {
         })?;
         if seq != expected { return Err(Error::rpc(-32005, "REVISION_CONFLICT")); }
         drop(gate);
-        self.registry.agy_mcp.cancel_background(sid, Some(&runs)).await;
+        // A shell started before the checkpoint can still overwrite a restored file.
+        let rewinds_files = plan.is_some_and(|req| req.mode != harness_types::rpc::RevertMode::ContextOnly);
+        self.registry.agy_mcp.cancel_background(sid, (!rewinds_files).then_some(&runs)).await;
         if let Some(plan) = plan {
             harness_runtime::rewind::preflight_store_revert(&self.store, plan).map_err(runtime_rpc_error)?;
         }

@@ -1,5 +1,19 @@
 import { createSignal } from "solid-js";
 import { trapFocusTarget } from "./uiCore.ts";
+import { createModalHistory } from "./modalHistory.ts";
+import { randomUuid } from "./uuid.ts";
+
+let modalHistory: ReturnType<typeof createModalHistory> | undefined;
+/** 浏览器里第一次打开弹层时才接上历史 / Wire history lazily on the first modal in a browser. */
+function historyLayer(close: () => void, busy?: () => boolean): () => void {
+  if (typeof window === "undefined" || !window.history?.pushState) return () => {};
+  if (!modalHistory) {
+    const created = createModalHistory({ history: window.history, token: randomUuid() });
+    modalHistory = created;
+    window.addEventListener("popstate", (event) => created.popstate(event.state));
+  }
+  return modalHistory.open(close, busy);
+}
 
 interface ModalOptions {
   root: () => HTMLElement | undefined;
@@ -62,11 +76,13 @@ export function registerModal(options: ModalOptions) {
   }
   stack.push(entry);
   setHasActiveModal(true);
+  const releaseHistory = historyLayer(() => options.close(), options.busy);
   const isTop = () => top() === entry;
   queueMicrotask(() => { if (isTop()) focusInitial(entry); });
   return { isTop, dispose() {
     const index = stack.indexOf(entry);
     if (index < 0) return;
+    releaseHistory();
     const wasTop = isTop();
     const root = entry.root();
     for (const layer of stack.slice(index + 1)) {

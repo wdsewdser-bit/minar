@@ -52,6 +52,8 @@ struct Execution {
     steer_blocked: bool,
     protection: usize,
     steered: bool,
+    promoted: bool,
+    slot: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
 
 pub struct SteerProtection(JobExecution);
@@ -59,7 +61,17 @@ impl Drop for SteerProtection {
     fn drop(&mut self) { self.0.0.lock().unwrap().protection -= 1; }
 }
 
+pub struct ForegroundSlot(JobExecution);
+impl Drop for ForegroundSlot {
+    fn drop(&mut self) { self.0.0.lock().unwrap().slot.take(); }
+}
+
 impl JobExecution {
+    pub fn hold_slot(&self, slot: tokio::sync::OwnedMutexGuard<()>) -> ForegroundSlot {
+        let mut state = self.0.lock().unwrap();
+        if !state.promoted { state.slot = Some(slot); }
+        ForegroundSlot(self.clone())
+    }
     pub fn protect_from_steer(&self) -> SteerProtection {
         self.0.lock().unwrap().protection += 1;
         SteerProtection(self.clone())
@@ -106,6 +118,7 @@ pub struct CancelToken {
     pub(crate) job_output: Option<JobOutputTail>,
     pub(crate) managed_bash: Option<JobId>,
     execution: Option<JobExecution>,
+    parent_execution: Option<JobExecution>,
 }
 
 impl Default for CancelToken {
@@ -134,6 +147,7 @@ impl CancelToken {
             job_output: None,
             managed_bash: None,
             execution: None,
+            parent_execution: None,
         }
     }
 
@@ -141,6 +155,12 @@ impl CancelToken {
         self.job_output = Some(tail);
         self.managed_bash = bash;
         self
+    }
+
+    pub(crate) fn nested(&self) -> Self {
+        // The child has its own deadline/cancel hooks but follows the durable
+        // ownership of the outer script, even when promotion races its launch.
+        Self { job_output: self.job_output.clone(), parent_execution: self.execution.clone(), ..Self::new() }
     }
 
     pub fn with_job_execution(mut self, execution: JobExecution) -> Self {
@@ -603,6 +623,11 @@ impl JobRegistry {
         }
         if let Some(execution) = execution.as_mut() { execution.steered = true; }
         drop(execution);
+        if let Some(execution) = &entry.cancel.execution {
+            let mut state = execution.0.lock().unwrap();
+            state.promoted = true;
+            state.slot.take();
+        }
         entry.background = true;
         entry.explicit_background = reason == "explicit";
         let snapshot = entry.record.clone();
@@ -622,6 +647,14 @@ impl JobRegistry {
 
     pub fn is_settled(&self, id: &JobId) -> bool {
         self.jobs.lock().unwrap().get(id.as_str()).is_none_or(|entry| entry.settled)
+    }
+
+    pub fn blocks_handoff(&self) -> bool {
+        self.jobs.lock().unwrap().values().any(|e| {
+            let durable = (e.background && e.origin_run.is_some())
+                || e.cancel.parent_execution.as_ref().is_some_and(|parent| parent.0.lock().unwrap().promoted);
+            !e.settled && (!durable || e.cancel.is_cancelled())
+        })
     }
 
     pub fn is_bridge_background(&self, id: &JobId) -> bool {
@@ -992,6 +1025,20 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     }).unwrap();
     let registry = JobRegistry::new(Some(store));
     registry.attach_session(SessionId::new("jobs"), None);
+    let execution = JobExecution::default();
+    let slot = Arc::new(tokio::sync::Mutex::new(()));
+    let _foreground = execution.hold_slot(slot.clone().try_lock_owned().unwrap());
+    let token = CancelToken::new().with_job_execution(execution);
+    let outer = registry.register_bridge_job(JobKind::RunCode,"script".into(),token.clone(),"test");
+    let inner = registry.register_foreground_job(JobKind::Exec,"nested",token.nested());
+    assert!(registry.blocks_handoff() && slot.try_lock().is_err());
+    assert!(registry.promote(&outer).unwrap());
+    assert!(!registry.blocks_handoff() && slot.try_lock().is_ok());
+    assert!(registry.cancel(&outer));
+    assert!(registry.blocks_handoff());
+    registry.finish_job(&inner, JobState::Cancelled, None, vec![], None);
+    registry.finish_job(&outer, JobState::Cancelled, None, vec![], None);
+    assert!(!registry.blocks_handoff());
     let id = registry.register_bridge_job(JobKind::RunCode,"large output".into(),CancelToken::new(),"test");
     assert!(registry.promote(&id).unwrap());
     let output = "中".repeat(60_000);

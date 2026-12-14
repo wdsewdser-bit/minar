@@ -30,7 +30,7 @@ test('DryRun plans deployment without creating even its home/release directories
   assert.match(r.output, /DRY RUN/);
   assert.match(r.output, /DRY RUN CLI:.*harness.exe/);
   assert.match(r.output, /USER Path only/);
-  assert.match(r.output, /wait for idle -> online SQLite and file backup -> recheck idle -> verify\/stop owner -> start hidden/);
+  assert.match(r.output, /wait for idle -> database-only online SQLite snapshot, only if the target has unapplied migrations .* -> recheck idle -> verify\/stop owner -> start hidden/);
   assert.match(r.output, /healthz\/session\.list\/decision\.get\/cache\.keepalive\.get smoke/);
   assert.equal(existsSync(r.home), false);
   assert.equal(existsSync(r.releases), false);
@@ -191,7 +191,9 @@ test('AssertBackupDiskSpace aborts with bilingual error when free space is insuf
   const home = mkdtempSync(path.join(tmpdir(), 'harness-space-'));
   try {
     mkdirSync(path.join(home, 'data'), { recursive: true });
-    writeFileSync(path.join(home, 'data', 'blob.bin'), Buffer.alloc(100 * 1024, 1));
+    // Only the database counts; attachments/blobs and config are not backed up.
+    writeFileSync(path.join(home, 'data', 'database.sqlite'), Buffer.alloc(100 * 1024, 1));
+    writeFileSync(path.join(home, 'data', 'blob.bin'), Buffer.alloc(4 * 1024 * 1024, 1));
     writeFileSync(path.join(home, 'config.json'), Buffer.alloc(1024, 2));
     const quote = s => "'" + s.replaceAll("'", "''") + "'";
     const loadFns = "$ast=[Management.Automation.Language.Parser]::ParseFile(" + quote(script) + ",[ref]$null,[ref]$null);" +
@@ -224,14 +226,14 @@ test('CopySnapshot failure cleans up incomplete backup directory before stop', {
   const home = mkdtempSync(path.join(tmpdir(), 'harness-cleanup-'));
   try {
     const source = readFileSync(script, 'utf8');
-    const blockStart = source.indexOf('    AssertBackupDiskSpace $HarnessHome $BackupRoot');
+    const blockStart = source.indexOf('    if ($BackupNeeded) {');
     const blockEnd = source.indexOf('    $Stopped = $true');
     assert.ok(blockStart >= 0 && blockEnd > blockStart);
     const backupBlock = source.slice(blockStart, blockEnd);
     const quote = s => "'" + s.replaceAll("'", "''") + "'";
     const code = "$ErrorActionPreference='Stop';" +
       "$HarnessHome=" + quote(home) + "; $BackupRoot=" + quote(home) + "; $Stamp='20261202T000000000'; $Hash='abcdef0123456789'; $RunId='test';" +
-      "$Target=[pscustomobject]@{}; $Previous=$null; $Port=18899; $Backup=$null; $Stopped=$false;" +
+      "$Target=[pscustomobject]@{}; $Previous=$null; $Port=18899; $Backup=$null; $Stopped=$false; $BackupNeeded=$true;" +
       "function Log($m){ Write-Output $m };" +
       "function AssertBackupDiskSpace($h,$b){};" +
       "function JsonWrite($p,$o){};" +

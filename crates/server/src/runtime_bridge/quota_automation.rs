@@ -469,7 +469,7 @@ fn rejected_at_key(account: &str, provider: &str, model: &str) -> String {
 pub(super) fn recover_after_success(registry: &ProviderRegistry, store: &Store, sid: &str, run: &str) -> Result<()> {
     let found: Option<(String, String, i64)> = store.read_with(|c| {
         let mut q = c.prepare("SELECT backend_id,model_id,started_at_ms FROM run WHERE id=?1 AND session_id=?2
-            AND EXISTS(SELECT 1 FROM quota_wait WHERE rejected=1)")?;
+            AND (EXISTS(SELECT 1 FROM quota_wait WHERE rejected=1) OR EXISTS(SELECT 1 FROM meta WHERE key GLOB 'quota_backoff:*'))")?;
         let mut rows = q.query((run, sid))?;
         Ok(if let Some(r) = rows.next()? { Some((r.get(0)?, r.get(1)?, r.get(2)?)) } else { None })
     })?;
@@ -481,12 +481,23 @@ pub(super) fn recover_after_success(registry: &ProviderRegistry, store: &Store, 
         let stale: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1 AND CAST(value_json AS INTEGER)>=?2)",
             (rejected_at_key(&account, &provider, &model), started), |r| r.get(0))?;
         if stale { return Ok(()); }
+        tx.execute("DELETE FROM meta WHERE key=?1", [format!("quota_backoff:{}", json!([account,provider,model]))])?;
         tx.execute("UPDATE quota_wait SET rejected=0 WHERE session_id=?1 AND account=?2 AND provider_id=?3 AND model_id=?4",
             (&sid, &account, &provider, &model))?;
         tx.execute("UPDATE quota_wait SET reset_at_ms=?4 WHERE account=?1 AND provider_id=?2 AND model_id=?3
             AND rejected=1 AND reset_at_ms>?4", (&account, &provider, &model, now.saturating_sub(RESUME_SAFETY_MS)))?;
         Ok(())
     })?)
+}
+
+#[test]
+fn quota_weekly_and_unknown_429_backoff() {
+    let t = |s| harness_providers::parse_quota_reset_time(s).unwrap();
+    assert_eq!(harness_providers::quota_reset_from_message(
+        "You've hit your weekly limit · resets Jan 2, 3:30pm (Asia/Shanghai)", t("2026-12-31T23:00:00Z")),
+        Some(t("2027-01-02T07:30:00Z")));
+    assert_eq!([1,2,3,4,5,255].map(harness_providers::quota_backoff_ms),
+        [300_000,600_000,1_200_000,2_400_000,3_600_000,3_600_000]);
 }
 
 pub(super) fn schedule_rejection(
@@ -537,15 +548,29 @@ pub(super) fn schedule_rejection(
                 .max()
         })
         .or_else(|| now.checked_add(i64::try_from((*retry_after_ms)?).ok()?))
-        .filter(|reset| *reset > now)
-        .or_else(|| confirmed.then(|| now.saturating_add(300_000)));
-    let Some(reset) = reset else {
-        return Ok(false);
-    };
+        .filter(|reset| *reset > now);
+    if reset.is_none() && !confirmed { return Ok(false); }
     let sid = sid.to_owned();
     let run = run.to_owned();
     Ok(store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))? { return Ok(false); }
+        let key = format!("quota_backoff:{}", json!([account,provider,model]));
+        let reset = if let Some(reset) = reset {
+            tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+            reset
+        } else {
+            // Same route, same cooling period: concurrent sessions share a single attempt.
+            let (attempt, until): (u8, i64) = tx.query_row(
+                "SELECT COALESCE(MAX(json_extract(value_json,'$.attempt')),0), COALESCE(MAX(json_extract(value_json,'$.until')),0) FROM meta WHERE key=?1",
+                [&key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if until > now { until } else {
+                let attempt = attempt.saturating_add(1);
+                let until = now.saturating_add(harness_providers::quota_backoff_ms(attempt));
+                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                    (&key, json!({"attempt":attempt,"until":until}).to_string()))?;
+                until
+            }
+        };
         tx.execute(WAIT, (&sid,&account,&provider,&model,reset,true))?;
         if confirmed {
             tx.execute("INSERT INTO meta(key,value_json)

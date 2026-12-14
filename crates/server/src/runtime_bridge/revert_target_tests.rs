@@ -231,3 +231,25 @@ async fn rewind_squash_summarizes_ultra_member_writes_without_restoring_them() {
     assert_eq!(std::fs::read(disk.join("other-evidence.txt")).unwrap(), b"outside change");
     f.shutdown().await;
 }
+
+async fn send_failing(f:&Fixture,sid:&str,id:&str) {
+ let count=f.events(sid,"run.finished").len();
+ f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:format!("partial {id}")}]);
+ *f.model.failure_after_script.lock().unwrap()=Some(ProviderError::Transport{message:"connection reset by peer".into(),retryable:false});
+ f.service.turn_send(&f.admin,command(id,json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":id}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(5),async {while f.events(sid,"run.finished").len()==count {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+}
+fn user_ids(f:&Fixture,sid:&str)->Vec<String>{f.service.store.read_with(|c|{let mut q=c.prepare("SELECT id FROM message WHERE session_id=?1 AND role='user' AND is_squashed=0 ORDER BY finalized_seq")?;let r=q.query_map([sid],|r|r.get::<_,String>(0))?;Ok(r.map(|x|x.unwrap()).collect())}).unwrap()}
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revert_before_user_message_of_failed_run_after_window_change_succeeds() {
+ let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;
+ f.service.session_context_mutate(&f.admin,"session.compact",command("new-window",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}))).await.unwrap();
+ send_failing(&f,&sid,"failed-turn").await;
+ let ids=user_ids(&f,&sid);assert_eq!(ids.len(),2,"{ids:?}");let target=ids[1].clone();
+ let preview=f.service.session_revert_preview(&f.admin,json!({"session_id":sid,"mode":"context_only","before_message_id":target})).unwrap();
+ assert_eq!(preview["expected_seq"],f.seq(&sid));
+ f.service.session_context_mutate(&f.admin,"session.revert",command("revert-failed",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","before_message_id":target}))).await.unwrap();
+ assert_eq!(user_ids(&f,&sid),vec![ids[0].clone()]);
+ let unknown=f.service.session_revert_preview(&f.admin,json!({"session_id":sid,"mode":"context_only","before_message_id":"umsg_missing"})).unwrap_err();
+ assert_ne!(unknown.message,"NOTHING_TO_REVERT");
+}

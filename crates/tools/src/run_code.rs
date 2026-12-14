@@ -467,10 +467,7 @@ impl RunCodeRunner {
         let proc = self.process.as_mut().expect("runner started");
         let runner_pid = proc.root_pid;
         let kill_handle = Arc::clone(&proc.kill_handle);
-        let exec_cancel = match cancel.as_ref().and_then(|token| token.job_output.clone()) {
-            Some(tail) => CancelToken::new().with_job_output(tail, None),
-            None => CancelToken::new(),
-        };
+        let exec_cancel = cancel.as_ref().map(CancelToken::nested).unwrap_or_default();
         let timed_out_by_watchdog = Arc::new(AtomicBool::new(false));
         let hook_id = cancel.as_ref().and_then(|c| {
             let kh = Arc::clone(&kill_handle);

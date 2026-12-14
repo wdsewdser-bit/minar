@@ -47,6 +47,30 @@ export function createSettingsDraft<T extends object>(options: {
       } finally { setBusy(false); }
     } };
   };
-  const save = async () => { try { await saveItem()?.run(); } catch { /* shown inline */ } };
-  return { draft, dirty, busy, error, saved, load, edit, discard, saveItem, save, canSave: options.canSave };
+  return { draft, dirty, busy, error, saved, load, edit, discard, saveItem, canSave: options.canSave };
 }
+
+/** Independently writable fields (model overrides, subscription preferences).
+ * Store only the last change per field; successful writes leave the retry set. */
+type Field = boolean | string | number | null;
+export function createFieldDrafts() {
+  const [changes, setChanges] = createSignal<Record<string, SaveItem & { value: Field }>>({});
+  const read = <T extends Field>(key: string, saved: T): T => {
+    const entry = changes()[key];
+    return entry ? entry.value as T : saved;
+  };
+  const edit = (key: string, label: string, saved: Field, value: Field, persist: () => Promise<unknown>, describeError?: SaveItem["describeError"]) => {
+    const item = { key, label, value, describeError, run: async () => {
+      await persist();
+      if (changes()[key] !== item) return;
+      const { [key]: _, ...rest } = changes();
+      setChanges(rest);
+    }};
+    const next = { ...changes() };
+    if (saved === value) delete next[key];
+    else next[key] = item;
+    setChanges(next);
+  };
+  return { read, edit, items: () => Object.values(changes()), discard: () => setChanges({}) };
+}
+export type FieldDrafts = ReturnType<typeof createFieldDrafts>;

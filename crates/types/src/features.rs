@@ -569,7 +569,7 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
 }
 
 pub fn apply_rationale_schema(tool: &mut Value) {
-    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker")) { return; }
+    if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker" | "report_safety_block")) { return; }
     let params = &mut tool["parameters"];
     params["properties"]["rationale"] = json!({
         "type": "string",
@@ -600,7 +600,7 @@ pub fn bridge_tool_definitions(
     tools.retain(|tool| {
         let name = tool["name"].as_str().expect("tool name");
         if readonly {
-            name == "report_blocker" || readonly_tool_allowed(name, allow_session_logs)
+            matches!(name, "report_blocker" | "report_safety_block") || readonly_tool_allowed(name, allow_session_logs)
         } else {
             !matches!(name, "effort" | "history") && !(name == "subagent" && disable_subagent)
         }
@@ -648,13 +648,15 @@ command_help!("Host: Unix. Default shell: Bash. For verification pipelines use {
 pub fn subagent_tool_schema() -> Value {
     json!({
         "name": "subagent",
-        "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list (read-only). Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results arrive automatically; do not poll. Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
+        "description": "Dispatch isolated or parallel work, resume a child in this session, or inspect children with action: list. Dispatch and resume require a non-empty task (or legacy brief) with the goal and acceptance criteria. Background dispatch (default) immediately reports name, child_id and task_summary. Results will arrive after you end this turn. If you have no other work, end the turn immediately; do not sleep or poll. For results within this turn use action: wait or run_code h.subagent_wait({names, mode, timeout_ms}). Do not write the same files in parallel. Use background: false only when your next step requires the result. Prefer resume by name or ID to reuse history and inherit model/tier/permissions; task becomes the follow-up message. Do simple local lookups or edits yourself.",
         "parameters": {
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list"], "description": "Omit to dispatch or resume; list returns the current session's children and their status, failure reason and resumability." },
+                "action": {"type": "string","enum": ["list","wait"],"description": "Omit to dispatch or resume. list returns children with status and reports; wait returns selected children when any/all finish or timeout_ms expires (default 30000), without stopping them. Both acknowledge returned reports."},
+                "names": {"type": "array","items": {"type": "string"},"description": "Child names or IDs to wait for. Omit for running children and unread results."},
+                "mode": {"type": "string","enum": ["any","all"],"default": "any"},
                 "name": { "type": "string", "description": "Optional short name for a new child. Defaults to a short name from the first task sentence; duplicates receive a suffix." },
-                "task": { "type": "string", "description": "Non-empty task prompt or follow-up message. Required unless action is list." },
+                "task": { "type": "string", "description": "Non-empty task prompt or follow-up message. Required unless action is list or wait." },
                 "brief": { "type": "string", "description": "Legacy alias for task." },
                 "background": { "type": "boolean", "default": true },
                 "resume": {
@@ -867,6 +869,21 @@ fn session_logs_tool_schema() -> Value {
     })
 }
 
+fn report_safety_block_tool_schema() -> Value {
+    json!({
+        "name": "report_safety_block",
+        "description": "Call only after a safety-classifier block notice, when you judge the blocked action really should not be done: state why and end the turn. If the block was a false positive, do not call this; just continue the original work.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": { "type": "string", "description": "Why the blocked action should not be done." }
+            },
+            "required": ["reason"],
+            "additionalProperties": false
+        }
+    })
+}
+
 fn report_blocker_tool_schema() -> Value {
     json!({
         "name": "report_blocker",
@@ -893,7 +910,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                 run_code_tool_schema(),
                 effort_tool_schema(),
                 subagent_tool_schema(),
-                report_blocker_tool_schema()
+                report_blocker_tool_schema(),
+                report_safety_block_tool_schema()
             ]
         }),
         ToolSurfaceMode::ClassicTools => json!({
@@ -1003,7 +1021,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                         "additionalProperties": false
                     }
                 },
-                report_blocker_tool_schema()
+                report_blocker_tool_schema(),
+                report_safety_block_tool_schema()
             ]
         }),
     }

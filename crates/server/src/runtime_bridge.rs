@@ -188,6 +188,7 @@ struct LiveBridgeStream {
     run_id: String,
     has_context_snapshot: bool,
     hot_durable: bool,
+    part_failure: Option<Arc<Mutex<Option<String>>>>,
     pending_event: Option<tokio::task::JoinHandle<(ModelEvent, bool)>>,
     stream_open: Arc<AtomicBool>,
 }
@@ -232,6 +233,8 @@ pub struct ProviderRegistry {
     providers: Mutex<BTreeMap<String, RegisteredProvider>>,
     pub(crate) dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
+    /// Sessions whose next Claude bridge request must open a fresh native window first (safety-classifier block).
+    safety_window_switch: Arc<Mutex<std::collections::HashSet<String>>>,
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
     agy_gateway_config: Mutex<harness_providers::GeminiNativeConfig>,
     agy_gateway: Mutex<Option<Arc<harness_providers::GeminiNativeProvider>>>,
@@ -346,6 +349,9 @@ pub struct PermissionManager {
     // Populated only for detached executions. Regular tools must not scan historical approvals.
     hot_resends: Arc<Mutex<HashMap<String, String>>>,
     always_rules: Arc<Mutex<BTreeSet<(String, String)>>>,
+    /// Rules restricted to a directory or a command prefix: (session, action, directory, command_prefix).
+    scoped_rules: Arc<Mutex<BTreeSet<(String, String, String, String)>>>,
+    store: Option<Store>,
     background_child: Option<(String, String)>,
     clock: Arc<dyn harness_types::Clock>,
 }
@@ -363,7 +369,9 @@ pub struct SessionToolRunner {
     gateway: Arc<Mutex<ToolGateway>>,
     browser: harness_tools::browser::BrowserSession,
     jobs: harness_tools::JobRegistry,
-    execution_slot: Arc<tokio::sync::Mutex<()>>,
+    execution_slot: tool_dispatch::ToolLane,
+    background_shell: Arc<tokio::sync::Mutex<()>>,
+    script_lane: tool_dispatch::ToolLane,
     keeper_run_code: keeper_run_code::RunCodeSlot,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,
@@ -396,6 +404,7 @@ pub struct SessionToolRunner {
 }
 
 struct SessionRunCodeHost {
+    child_runner: Option<SessionToolRunner>,
     job_execution: Option<harness_tools::jobs::JobExecution>,
     pinned_policy: Option<String>,
     readonly_tool_access: Option<bool>,
@@ -448,6 +457,8 @@ pub struct RuntimeService {
     pub permissions: Arc<PermissionManager>,
     pub default_bindings: Arc<Mutex<Vec<TierBindingInfo>>>,
     sessions: Arc<Mutex<HashMap<String, ActiveSessionState>>>,
+    /// Per-session initialisation locks so one session's cold start never blocks the others.
+    session_init_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     workspaces_base_dir: PathBuf,
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     update_gate: Arc<tokio::sync::Mutex<()>>,
@@ -516,7 +527,7 @@ impl RuntimeService {
         let permissions = Arc::new(PermissionManager::with_clock(
             dispatcher.clone(),
             Arc::clone(&registry.clock),
-        ));
+        ).with_store(store.clone()));
         // 让后端桥接层能持久化/恢复原生会话引用（重启续接）。
         registry.set_store(store.clone());
         let registry_ref = Arc::downgrade(&registry);
@@ -542,6 +553,7 @@ impl RuntimeService {
             permissions,
             default_bindings: Arc::new(Mutex::new(default_bindings)),
             sessions: Arc::default(),
+            session_init_locks: Arc::default(),
             workspaces_base_dir,
             prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             update_gate: Arc::new(tokio::sync::Mutex::new(())),

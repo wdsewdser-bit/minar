@@ -10,11 +10,14 @@ impl Stream for LiveBridgeStream {
             return self.poll_persisted(cx);
         }
         let poll = Pin::new(&mut self.inner).poll_next(cx);
+        if matches!(poll, Poll::Ready(None | Some(Err(_) | Ok(ModelEvent::Finished { .. })))) {
+            self.flush_parts();
+        }
         if let Poll::Ready(Some(Ok(mut event))) = poll {
             if let ModelEvent::NativeItemCaptured { item } = &mut event {
                 if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
-                    // All earlier blocking writes have been polled to completion. A failed
-                    // commit invalidates this cut, never the original running turn.
+                    // A failed commit invalidates this cut, never the running turn.
+                    self.flush_parts();
                     if !self.hot_durable {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
@@ -47,8 +50,8 @@ impl Stream for LiveBridgeStream {
                 ModelEvent::ReasoningDelta { text } => Some((text, true)),
                 _ => None,
             };
-            let part = chunk.map(|(text, reasoning)| {
-                let snapshot = {
+            if let Some((text, reasoning)) = chunk {
+                let payload = {
                     let mut st = self.live_state.lock().expect("live_state");
                     if st.last_step_id != self.step_id {
                         st.last_step_id = self.step_id.clone();
@@ -66,18 +69,20 @@ impl Stream for LiveBridgeStream {
                         st.text.push_str(text);
                     }
                     st.rev += 1;
-                    LiveBlock {
-                        session_id: self.session_id.clone(),
-                        message_id: st.message_id.clone(),
-                        rev: st.rev.to_string(),
-                        text: st.text.clone(),
-                        reasoning: st.reasoning.clone(),
-                    }
+                    let _ = self.dispatcher.append_live(&self.session_id, &st.message_id, st.rev, &st.text, &st.reasoning);
+                    json!({"message_id":st.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text})
                 };
-                let payload = json!({"message_id":snapshot.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text});
-                (snapshot, payload)
-            });
-            if usage.is_none() && part.is_none() {
+                // Admit synchronously to the same FIFO as tools and terminals,
+                // but do not wait for a commit to deliver this delta.
+                let failure = self.part_failure.get_or_insert_with(Default::default).clone();
+                if let Err(error) = persistence::queue_message_part(
+                    &self.dispatcher, &self.session_id, &self.run_id, payload, failure.clone(),
+                ) {
+                    *failure.lock().unwrap() = Some(error.to_string());
+                }
+                return Poll::Ready(Some(Ok(event)));
+            }
+            if usage.is_none() {
                 return Poll::Ready(Some(Ok(event)));
             }
             let dispatcher = self.dispatcher.clone();
@@ -90,14 +95,6 @@ impl Stream for LiveBridgeStream {
                 if let Some(usage) = usage {
                     committed &= persistence::append_stream_event(&dispatcher, &sid, "context.usage", &run, usage, at, &stream_open);
                 }
-                if let Some((snapshot, payload)) = part {
-                    // Await durable persistence before sending the delta to the actor.
-                    // Otherwise the next tool state or terminal could overtake it.
-                    committed &= persistence::append_stream_event(&dispatcher, &sid, "message.part", &run, payload, at, &stream_open);
-                    if stream_open.load(Ordering::Acquire) {
-                        let _ = dispatcher.set_live(snapshot);
-                    }
-                }
                 (event, committed)
             }));
             return self.poll_persisted(cx);
@@ -107,6 +104,18 @@ impl Stream for LiveBridgeStream {
 }
 
 impl LiveBridgeStream {
+    fn flush_parts(&mut self) {
+        let Some(failure) = self.part_failure.take() else { return };
+        let flush = self.dispatcher.flush_stream_parts();
+        let error = failure.lock().unwrap_or_else(|e| e.into_inner()).take()
+            .or_else(|| flush.err().map(|e| e.to_string()));
+        if let Some(error) = error {
+            self.hot_durable = false;
+            self.live_state.lock().expect("live state").hot_persist_failed = true;
+            record_runtime_error(&self.dispatcher, &self.session_id, Some(&self.run_id), "message.part", &error);
+        }
+    }
+
     fn poll_persisted(&mut self, cx: &mut Context<'_>) -> Poll<Option<std::result::Result<ModelEvent, ProviderError>>> {
         use std::future::Future;
         let job = self.pending_event.as_mut().expect("pending stream event");
@@ -124,6 +133,7 @@ impl LiveBridgeStream {
 impl Drop for LiveBridgeStream {
     fn drop(&mut self) {
         self.stream_open.store(false, Ordering::Release);
+        self.flush_parts();
         if let Some(job) = &self.pending_event { job.abort(); }
     }
 }

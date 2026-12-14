@@ -1,4 +1,5 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
+import { visibleTimer } from "./visibility.ts";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { qrSvg } from "./qr.ts";
 import {
   PHONE_PAIR_SCOPES,
@@ -69,17 +70,14 @@ export function Devices(props: DevicesProps) {
     }
   }
 
-  onMount(() => {
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    onCleanup(() => clearInterval(timer));
+  createEffect(() => {
+    if (!pair() || expired()) return;
+    onCleanup(visibleTimer(() => setNowMs(Date.now()), 1000));
   });
 
-  // 连接建立后自动拉一次设备列表 / Load the device list once the socket is up.
+  // Connecting only refreshes the list; the button owns pair creation.
   createEffect(() => {
-    if (props.connected) {
-      void untrack(refresh);
-      if (!untrack(pair)) void untrack(handleCreate);
-    }
+    if (props.connected) void untrack(refresh);
   });
 
   async function handleCreate() {

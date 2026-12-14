@@ -48,7 +48,7 @@ impl Account {
     }
 
     fn cooldown(&self, now: i64) -> Option<Cooldown> {
-        self.record.cooldown.filter(|c| c.until > now)
+        self.record.cooldown.filter(|c| c.until > now) // expired estimates only inform backoff
     }
     fn usage_pressure(&self, now: i64) -> Option<f64> {
         let quota = self.quota.lock().unwrap();
@@ -70,6 +70,16 @@ impl Account {
             .filter_map(|w| Some((w.used_percent, w.reset_at_ms.filter(|at| *at > now)?)));
         windows().filter(|(used, _)| *used >= 100.0).map(|(_, at)| at).max()
             .or_else(|| windows().max_by(|a,b| a.0.total_cmp(&b.0)).map(|(_, at)| at))
+    }
+}
+
+impl Cooldown {
+    fn from_reset(now: i64, reset: Option<i64>, previous: Option<Self>) -> Self {
+        let attempts = if reset.is_some() { 0 } else {
+            previous.filter(|c| c.estimated).map_or(1, |c| c.attempts.saturating_add(1))
+        };
+        Self { until: reset.unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(attempts))),
+            estimated: reset.is_none(), attempts }
     }
 }
 
@@ -103,7 +113,7 @@ impl Accounts {
             .filter_map(|a| a.cooldown(now).or_else(|| {
                 a.usage_pressure(now).filter(|used| *used >= 100.0)?;
                 let reset = a.quota_reset(now);
-                Some(Cooldown { until: reset.unwrap_or(now + 300_000), estimated: reset.is_none() })
+                Some(Cooldown::from_reset(now, reset, a.record.cooldown))
             })).min_by_key(|c| c.until)
         else { return provider_error(AuthError::LoginRequired); };
         let at = chrono::DateTime::from_timestamp_millis(recovery.until).map(|t| t.to_rfc3339()).unwrap_or_else(|| recovery.until.to_string());
@@ -416,7 +426,7 @@ impl ChatGptSession {
     /// metadata round trip. The actual send still authenticates normally.
     pub async fn local_account_ready(&self) -> bool {
         let _op = self.operation.lock().await;
-        self.load().is_ok() && self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire))
+        self.load().is_ok() && (self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire)) || self.can_rotate_to_another_account())
     }
 
     pub async fn status(&self) -> Result<Value, AuthError> {
@@ -444,7 +454,14 @@ impl ChatGptSession {
     }
 
     pub async fn discover(&self) -> Result<Vec<String>, AuthError> {
-        self.discover_with(Self::fetch_models).await
+        loop {
+            let result = self.discover_with(Self::fetch_models).await;
+            if let Err(ref error) = result {
+                let account = self.active()?;
+                if !account.needs_login.load(Ordering::Acquire) || !matches!(error, AuthError::LoginRequired | AuthError::RefreshUncertain)
+                    || !matches!(self.replacement_for(&account).await, Ok(Some(_))) { return result; }
+            } else { return result; }
+        }
     }
 
     async fn fetch_models(account: Account) -> Result<Value, AuthError> {
@@ -697,9 +714,11 @@ impl ChatGptSession {
         let Some(current) = accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &bound.auth)) else {
             return Err(provider_error(AuthError::LoginRequired));
         };
-        // An authentication failure is not permission to retry with a different identity.
-        if current.needs_login.load(Ordering::Acquire) || current.eligible(now) { return Ok(None); }
+        if current.eligible(now) { return Ok(None); }
         let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
+        if current.needs_login.load(Ordering::Acquire) {
+            eprintln!("[chatgpt] 当前账号需要重新登录，已跳过并切换至可用账号");
+        }
         if accounts.active.as_ref() == Some(&bound.record.key) {
             let mut index = accounts.index();
             index.active = Some(next.record.key.clone());
@@ -722,7 +741,7 @@ impl ChatGptSession {
         let reset = crate::quota_reset_from_message(message, now)
             .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
             .or_else(|| failed.quota_reset(now));
-        let cooldown = Cooldown { until: reset.unwrap_or(now + 300_000), estimated: reset.is_none() };
+        let cooldown = Cooldown::from_reset(now, reset, accounts.entries[position].record.cooldown);
         let mut index = accounts.index();
         index.accounts[position].cooldown = Some(cooldown);
         let next = accounts.alternate(failed, now).cloned();
@@ -1089,30 +1108,39 @@ impl RequestProvider for SessionProvider {
                 session.apply_service_tier(&mut r, &account)?;
             }
             let mut replay_wire = r.clone();
-            let result = match provider.start(r.clone(), c.clone()).await {
-                Err(error) => {
-                    if matches!(error, ProviderError::AuthRequired { .. }) {
-                        account.needs_login.store(true, Ordering::Release);
-                    }
-                    if persistent { return Err(error); }
-                    let Some(next) = session.on_exhausted(&account, &error, true).await? else { return Err(error); };
-                    provider = Arc::new(session.adapter_for(&next, resolver).map_err(provider_error)?);
-                    account = next;
-                    session.apply_service_tier(&mut r, &account)?;
-                    replay_wire = r.clone();
-                    match provider.start(r, c).await {
-                        Err(error) => {
-                            if matches!(error, ProviderError::AuthRequired { .. }) {
-                                account.needs_login.store(true, Ordering::Release);
-                            }
-                            session.on_exhausted(&account, &error, false).await?;
-                            return Err(error);
-                        }
-                        ok => ok,
-                    }
-                }
-                ok => ok,
+            let mut quota_retried = false;
+            let result = loop {
+                let error = match provider.start(r.clone(), c.clone()).await {
+                    Ok(stream) => break Ok(stream),
+                    Err(error) => error,
+                };
+                let login = matches!(error, ProviderError::AuthRequired { .. });
+                if login { account.needs_login.store(true, Ordering::Release); }
+                if persistent { return Err(error); }
+                let next = if login {
+                    session.replacement_for(&account).await?
+                } else {
+                    let next = session.on_exhausted(&account, &error, !quota_retried).await?;
+                    quota_retried = true;
+                    next
+                };
+                let Some(next) = next else { return Err(error); };
+                provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
+                account = next;
+                session.apply_service_tier(&mut r, &account)?;
+                replay_wire = r.clone();
             };
+            if !persistent && account.record.cooldown.is_some_and(|c| c.estimated) {
+                // Clear only this account's expired estimate, never a newer concurrent rejection.
+                let _op = session.operation.lock().await;
+                let mut accounts = session.accounts.lock().unwrap();
+                if let Some(i) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &account.auth)
+                    && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms())) {
+                    let mut index = accounts.index();
+                    index.accounts[i].cooldown = None;
+                    if session.storage.store_index(&index).is_ok() { accounts.entries[i].record.cooldown = None; }
+                }
+            }
             account.needs_login.store(false, Ordering::Release);
             let account_ref = metering_account_ref(&account.record.key);
             if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_,_)| k == &key) {

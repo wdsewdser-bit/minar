@@ -4,6 +4,17 @@ test("real Markdown rendering supports bold, lists, code blocks and safe links",
 test("raw HTML, script tags, event attributes, javascript/data URLs are inert",()=>{const html=renderToString(()=>Markdown({text:'<script>window.INJECTED=true</script>\n<img src=x onerror=alert(1)>\n\n[x](javascript:alert) [x](data:text/html,bad) [ok](/relative)'}));assert(!html.includes('<script>'));assert(!html.includes('<img'));assert.match(html,/&lt;script/);assert(!/href="(?:javascript|data):/i.test(html));assert.match(html,/href="\/relative"/);});
 test("headings, GFM tables, rules and quotes render; code pipes stay in one cell",()=>{const html=renderToString(()=>Markdown({text:"## Title\ntext\n|a|b|\n|---|--:|\n|\x60x|y\x60|2|\n\n---\n> quoted"}));for(const pattern of [/md-h2[^>]*>(<!--[^>]*-->)*Title/,/<table/,/<th[^>]*>(<!--[^>]*-->)*a/,/x\|y/,/text-align:right/,/<hr/,/<blockquote/])assert.match(html,pattern);assert.equal((html.match(/<td/g)||[]).length,2);assert(!html.includes("##"));});
 test("inline notes are hidden, quoted ones are kept",()=>{assert.equal(stripNotes('done\n\n<note kind="progress" evidence="1">a \x60b\x60</note>'),"done");assert.equal(stripNotes('tail <note kind="progress">half'),"tail");assert.equal(stripNotes('use \x60<note kind="x">y</note>\x60'),'use \x60<note kind="x">y</note>\x60');assert.equal(stripNotes("a < b <notes>"),"a < b <notes>");});
+test("incremental block parser matches full parse through partial delimiters and replacements",async()=>{
+ const {createBlockParser,parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");
+ const parse=createBlockParser();
+ const text="# title\r\n\r\nintro\n- a\n\n- b\n\n|a|b|\n|---|---|\n|x|y|\n\n> c\n\n\x60\x60\x60ts\nbody\n\x60\x60\x60\n\nend";
+ for(let i=0;i<=text.length;i++)assert.deepEqual(parse(text.slice(0,i)),parseBlocks(text.slice(0,i)),"prefix "+i);
+ parse("intro\n# heading\n\ntail");
+ assert.deepEqual(parse("intro\ncontinued"),parseBlocks("intro\ncontinued"));
+ const before=parse(text);
+ assert.equal(parse(text+" more")[0],before[0]);
+ assert.deepEqual(parse("changed\n\n"+text),parseBlocks("changed\n\n"+text));
+});
 test("streamed appends keep earlier blocks and rebuild only the changed tail",async()=>{
  const {reuseBlocks,parseBlocks}=await vite.ssrLoadModule("/src/Markdown.tsx");
  const first=reuseBlocks([],parseBlocks("# T\n\nsame\n\nsame\n\n- a\n- b\n\ntail"));

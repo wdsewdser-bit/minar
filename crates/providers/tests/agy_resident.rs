@@ -642,6 +642,23 @@ async fn resident_identical_prompts_do_not_race_or_have_a_process_limit() {
 }
 
 #[tokio::test]
+async fn resident_ack_without_result_expires_without_replay() {
+    let tmp = TempDir::new("ack-no-result");
+    let brain = tmp.path().join("brain");
+    let fake = Fake::new(brain.clone());
+    *fake.mode.lock().unwrap() = Mode::Unfinished;
+    let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+        agents_dir: None, auto_register_mcp: false, brain_dir: Some(brain),
+        idle_timeout: Duration::from_millis(200), ..Default::default()
+    }, fake.clone());
+    let stream = turn(&bridge, &tmp, "s", "r", MODEL, "test").await;
+    let events = tokio::time::timeout(Duration::from_secs(5), collect_stream(stream)).await.unwrap();
+    assert!(events.iter().any(|e| matches!(e, Err(ProviderError::Transport { message, retryable: false }) if message.contains("idle after acknowledgment"))));
+    assert_eq!(fake.inputs.lock().unwrap().len(), 1);
+    assert_eq!(fake.print.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn resident_result_is_readiness_and_admitted_long_turn_is_not_timed_out() {
     let tmp = TempDir::new("quiet"); let (b, f) = test_bridge(&tmp, Mode::QuietGeneration);
     let s = turn(&b, &tmp, "s", "a", MODEL, "slow").await;

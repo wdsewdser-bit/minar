@@ -234,8 +234,7 @@ impl TowerBudget {
     }
 }
 
-/// 用户手动 📌 Pin 钉住项（消息/文件切片/决策，在第一级永驻不淘汰）。
-/// User-pinned item (message/slice/decision) permanently retained in Tier 1.
+/// User-pinned item. Durable even when an old projection is evicted from Tier 1.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedItem {
     pub id: String,
@@ -313,7 +312,7 @@ pub struct SkeletalTower {
     pub tier2_tokens: u64,
     pub tier3_tokens: u64,
     pub total_tokens: u64,
-    /// 第一级 Pin 永驻项是否超出 tier1_tokens 软预算（永驻项绝不丢弃，仅置位告警标记）。
+    /// 固定项超过软预算或硬预算下只保留较新的投影；持久记录不变。
     /// True if message pin previews had to be shortened or the permanent pins exceed the Tier 1 soft budget.
     pub pinned_overflow: bool,
     /// 因超出第三级预算而被移出近期流、可压缩为章节卡的消息 seq 列表。
@@ -655,6 +654,7 @@ fn build_tier1(
     let live_ids: HashSet<_> = live_pins.iter().map(MessageId::as_str).collect();
     let mut message_pins = Vec::new();
 
+    let mut fixed = Vec::new();
     let mut sorted_pins: Vec<_> = input.pinned_items.iter().collect();
     sorted_pins.sort_by(|a, b| {
         a.source_seq
@@ -677,7 +677,7 @@ fn build_tier1(
             normalize_newlines(&pin.title),
         );
         if pin.kind != "message" {
-            tracker.push(format!("{prefix}{}", normalize_newlines(&pin.content)));
+            fixed.push((source_seq.unwrap_or_default(), format!("{prefix}{}", normalize_newlines(&pin.content)), None));
         } else if seen_messages.insert(pin.id.as_str()) && !live_ids.contains(pin.id.as_str()) {
             let body = source
                 .and_then(render_pinned_message)
@@ -727,10 +727,8 @@ fn build_tier1(
     });
     for n in pinned_notes {
         let old = historical(n);
-        if old && reserve_bridge_notes {
-            original_pins.push((tracker.lines.len(), format_note_line(n, false)));
-        }
-        tracker.push(format_note_line(n, old));
+        let original = (old && reserve_bridge_notes).then(|| format_note_line(n, false));
+        fixed.push((n.evidence_seq.unwrap_or_default(), format_note_line(n, old), original));
     }
 
     let mut pinned_files: Vec<&HotFileEntry> =
@@ -742,19 +740,44 @@ fn build_tier1(
             .then_with(|| a.last_touched_seq.cmp(&b.last_touched_seq))
     });
     for f in pinned_files {
-        tracker.push(format!(
+        fixed.push((f.last_touched_seq, format!(
             "- 📌 [FILE] {} (rev: {}, seq: #{})",
             normalize_newlines(&f.path_display),
             f.rev_short,
             f.last_touched_seq
-        ));
+        ), None));
+    }
+
+    // Only the rendered projection is evicted. Retain the durable records for
+    // history/replay, and keep the old rendering order when everything fits.
+    let mut room = (hard_limit.saturating_sub(tracker.current_tokens()) * 4).min(32 * 1024);
+    let mut token_room = hard_limit.saturating_sub(tracker.current_tokens());
+    let mut order = (0..fixed.len()).collect::<Vec<_>>();
+    order.sort_by_key(|&i| (fixed[i].0, i));
+    let mut evicted = false;
+    for i in order.into_iter().rev() {
+        let line = &mut fixed[i].1;
+        let bytes = line.len() as u64 + 1;
+        let tokens = estimate_tokens(line) + 1;
+        if bytes > room || tokens > token_room {
+            evicted = true;
+            line.clear();
+        } else {
+            room -= bytes;
+            token_room -= tokens;
+        }
+    }
+    for (_, line, original) in fixed {
+        if line.is_empty() { continue; }
+        if let Some(old) = original { original_pins.push((tracker.lines.len(), old)); }
+        tracker.push(line);
     }
 
     // Reserve all pin index lines before spending the remaining room on bodies.
     // A pinned latest input gets first claim; always leave a durable #seq for a shortened pin.
     message_pins.sort_by_key(|pin| latest_user.is_none_or(|id| id.as_str() != pin.id));
     let shortened_pins = push_message_pins(&mut tracker, message_pins, hard_limit);
-    let pinned_overflow = shortened_pins || tracker.current_tokens() > input.budget.tier1_tokens;
+    let pinned_overflow = evicted || shortened_pins || tracker.current_tokens() > input.budget.tier1_tokens;
     let limit = input.budget.tier1_tokens.min(hard_limit);
     // Reconstruct the previous renderer's exact starting budget if a historical Pin changed size.
     let mut legacy = reserve_bridge_notes.then(|| {
@@ -843,8 +866,25 @@ fn push_message_pins(
         } + 1;
         (pin, hint, full, reference, reserve)
     }).collect();
+    let mut pins = pins;
     let mut remaining = pins.iter().map(|(_, _, _, _, reserve)| *reserve).sum::<u64>();
     let mut shortened = false;
+    if tracker.current_tokens() + remaining > limit {
+        let mut tokens = limit.saturating_sub(tracker.current_tokens());
+        let mut bytes = tokens * 4;
+        pins.sort_by_key(|(pin, ..)| std::cmp::Reverse(pin.source_seq));
+        pins.retain(|(_, _, full, reference, reserve)| {
+            let size = full.len().min(reference.len()) as u64 + 1;
+            if size > bytes || *reserve > tokens {
+                remaining -= reserve;
+                shortened = true;
+                return false;
+            }
+            tokens -= reserve;
+            bytes -= size;
+            true
+        });
+    }
     for (pin, hint, full, reference, reserve) in pins {
         remaining -= reserve;
         let available = limit.saturating_sub(remaining);
@@ -1364,6 +1404,11 @@ pub fn compress_messages_to_chapter_card(
 
     let mut user_quotes: Vec<String> = Vec::new();
     let mut summary_parts: Vec<String> = Vec::new();
+    // Keep the opening pair and a rolling closing pair, including late conclusions.
+    let mut remember = |part: String| {
+        if summary_parts.len() == 4 { summary_parts.remove(2); }
+        summary_parts.push(part);
+    };
     let mut first_user_title: Option<String> = None;
 
     for msg in &selected {
@@ -1384,25 +1429,23 @@ pub fn compress_messages_to_chapter_card(
                         }
                     } else if msg.role == Role::Assistant {
                         let snippet = truncate_to_token_budget(&dehydrate_long_code_blocks(&norm, msg.seq), 64);
-                        if !snippet.is_empty() && summary_parts.len() < 4 {
-                            summary_parts.push(format!("#{} {}", msg.seq, snippet));
+                        if !snippet.is_empty() {
+                            remember(format!("#{} {}", msg.seq, snippet));
                         }
                     }
                 }
                 Block::SystemSquash { summary, .. } => {
                     let norm = normalize_newlines(summary).trim().to_string();
-                    if !norm.is_empty() && summary_parts.len() < 4 {
-                        summary_parts.push(truncate_to_token_budget(&norm, 64));
+                    if !norm.is_empty() {
+                        remember(truncate_to_token_budget(&norm, 64));
                     }
                 }
                 Block::ToolUse { name, rationale, .. } => {
-                    if summary_parts.len() < 4 {
-                        let rat = rationale.as_deref().map(str::trim).unwrap_or("");
-                        if rat.is_empty() {
-                            summary_parts.push(format!("#{} {}", msg.seq, name));
-                        } else {
-                            summary_parts.push(format!("#{} {}: {}", msg.seq, name, truncate_to_token_budget(&normalize_newlines(rat), 32)));
-                        }
+                    let rat = rationale.as_deref().map(str::trim).unwrap_or("");
+                    if rat.is_empty() {
+                        remember(format!("#{} {}", msg.seq, name));
+                    } else {
+                        remember(format!("#{} {}: {}", msg.seq, name, truncate_to_token_budget(&normalize_newlines(rat), 32)));
                     }
                 }
                 _ => {}
@@ -1416,7 +1459,9 @@ pub fn compress_messages_to_chapter_card(
     let raw_summary = if summary_parts.is_empty() {
         format!("压缩历史轮次 #{}..#{}（{} 条消息）", start_seq, end_seq, selected.len())
     } else {
-        summary_parts.join("; ")
+        // Split the token budget too; a long opening must not clip the last entry.
+        let per_part = 196 / summary_parts.len() as u64;
+        summary_parts.iter().map(|s| truncate_to_token_budget(s, per_part)).collect::<Vec<_>>().join("; ")
     };
     let outcome_summary = truncate_to_token_budget(&raw_summary, 200);
     let token_count = estimate_tokens(&title)

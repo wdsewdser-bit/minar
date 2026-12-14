@@ -25,12 +25,6 @@ fn same_cwd(root: &Path, actual: &str, frozen: &str) -> bool {
     resolve(actual).is_some_and(|p| Some(p) == resolve(frozen))
 }
 
-// The existing source-tree snapshot omits generated files (target, node_modules etc.).
-// Keep only its digest, and only scan a shell that can establish or invalidate a green.
-fn source_digest(root: &Path) -> Option<String> {
-    harness_tools::capture_workspace_snapshot(root).ok().map(|s| s.tree_blake3)
-}
-
 pub(super) fn bash(
     job: Option<&ReceiptJob>, root: &Path, args: &Value,
     execute: impl FnOnce() -> Result<BashResult, ToolsError>,
@@ -50,9 +44,19 @@ pub(super) fn bash(
     })? {
         return execute();
     }
-    let before = source_digest(root);
-    let result = execute();
-    if result.as_ref().is_ok_and(|r| r.cleanup_incomplete) || before.is_none() || before != source_digest(root) {
+    let mut scan = harness_tools::receipt_facts::WorkspaceScan::default();
+    let before = scan.snapshot(root).ok();
+    let mut result = execute();
+    let after = scan.snapshot(root).ok();
+    let changed = before.is_none() || before != after;
+    if changed {
+        if let Ok(output) = &mut result {
+            output.file_changes = harness_tools::rebuild_receipt_facts(&harness_tools::receipt_facts::ReceiptRebuildInput {
+                records: Vec::new(), workspace_before: before, workspace_after: after,
+            }).file_changes;
+        }
+    }
+    if result.as_ref().is_ok_and(|r| r.cleanup_incomplete) || changed {
         // Nonzero/cancelled commands can also write before they terminate. An
         // unreadable tree is not evidence that the successful check is current.
         job.record_write()?;

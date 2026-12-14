@@ -1012,7 +1012,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
         .unwrap()
         .set_len(256 * 1024 * 1024)
         .unwrap();
-    let (files, _, _, _, _, _) = collect_prefetch_context(&f.service.store, &sid, &root, &[], vec![]);
+    let (files, _, _, _, _, _) = collect_prefetch_context(&f.service.store, &sid, &root, &[], true, vec![]);
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "small.txt");
     for (features, skip) in [
@@ -1026,6 +1026,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
             sid.clone(),
             root.clone(),
             Vec::new(),
+            false,
             Vec::new(),
             f.service.prefetch_slots.clone(),
         )
@@ -1048,6 +1049,7 @@ async fn prefetch_disabled_skips_collection_and_large_files_are_bounded() {
         sid,
         root,
         Vec::new(),
+        false,
         Vec::new(),
         f.service.prefetch_slots.clone(),
     )
@@ -1165,14 +1167,15 @@ async fn w12_ultra_saver_publishes_spec_run_code_with_optional_rationale() {
     for req in &reqs {
         assert_eq!(req.tools_schema["mode"], "compact_2");
         let tools = req.tools_schema["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         assert_eq!(tools[0]["name"], "run_code");
         assert_eq!(tools[0]["parameters"]["properties"]["background"]["type"], "boolean");
         assert_eq!(tools[1]["name"], "effort");
         assert_eq!(tools[2]["name"], "subagent");
         assert_eq!(tools[3]["name"], "report_blocker");
-        assert_eq!(tools[4]["name"], "report");
-        assert_eq!(tools[5]["name"], "job");
+        assert_eq!(tools[4]["name"], "report_safety_block");
+        assert_eq!(tools[5]["name"], "report");
+        assert_eq!(tools[6]["name"], "job");
     }
     let req_str = serde_json::to_string(&reqs).unwrap();
     assert!(!req_str.contains("MISSING_RATIONALE"));
@@ -1236,7 +1239,7 @@ fn rationale_is_optional_in_both_tool_surfaces_regardless_of_thinking_strip() {
             let schema = harness_types::features::tool_surface_for_features(&features);
             for tool in schema["tools"].as_array().unwrap() {
                 let required = tool["parameters"]["required"].as_array().cloned().unwrap_or_default();
-                if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker")) { assert!(!required.iter().any(|x| x == "rationale")); continue; }
+                if matches!(tool["name"].as_str(), Some("effort" | "report" | "report_blocker" | "report_safety_block")) { assert!(!required.iter().any(|x| x == "rationale")); continue; }
                 assert!(!required.iter().any(|x| x == "rationale"));
                 assert_eq!(tool["parameters"]["properties"]["rationale"]["type"], "string");
                 assert!(tool["parameters"]["properties"]["rationale"]["minLength"].is_null());
@@ -1793,7 +1796,7 @@ async fn assert_direct_agy_subagent_usage(
     expected: (u64, u64, u64, u64),
     partial: bool,
     prefetch: bool,
-) {
+) -> String {
     let f = Fixture::new();
     let mock = Arc::new(AgyMock::new());
     f.service.registry.set_agy_bridge(Arc::new(AgyBridge::with_runner(
@@ -1861,6 +1864,23 @@ async fn assert_direct_agy_subagent_usage(
     assert!(!usage.cache_write_known);
     assert_eq!(usage.cache_write_tokens, 0);
     assert_eq!(cache_write, None);
+    result.output
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_agy_subagent_long_answer_keeps_both_ends_and_an_archive_handle() {
+    let mut lines = agy_metering_steps();
+    lines.push(json!({"event":"step_update", "step_update":{
+        "step_type":"agent_response", "state":"DONE", "step_index":2,
+        "text_delta":format!("HEAD{}TAIL", "验".repeat(9_000))
+    }}).to_string());
+    lines.push(json!({"event":"result", "result":{"status":"SUCCESS", "usage":{
+        "input_tokens":16, "output_tokens":10, "cache_read_tokens":8, "thinking_tokens":3
+    }}}).to_string());
+    let output = assert_direct_agy_subagent_usage(lines, true, (16, 10, 8, 3), false, false).await;
+    assert!(output.contains("HEAD") && output.contains("TAIL"));
+    assert!(output.contains("output_truncated: true") && output.contains("h.evidence_slice"));
+    assert!(output.len() < 24_000);
 }
 
 fn agy_metering_steps() -> Vec<String> {
@@ -4155,9 +4175,14 @@ async fn hot_handoff_preserves_only_session_always_approval() {
     ).await;
     assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
 
+    // A cold restart keeps the rule now: it is persisted, but still scoped to its session and action.
     let cold = f.restart();
     let result = runner(&cold, &sid, "deny_unapproved").execute(
-        CallId::new("after-cold"), "bash".into(), bash, CancellationToken::new(),
+        CallId::new("after-cold"), "bash".into(), bash.clone(), CancellationToken::new(),
+    ).await;
+    assert!(!result.is_error && result.output.contains("HOT_ALWAYS_OK"), "{}", result.output);
+    let result = runner(&cold, &other, "deny_unapproved").execute(
+        CallId::new("after-cold-other"), "bash".into(), bash, CancellationToken::new(),
     ).await;
     assert!(result.is_error && result.output.contains("PERMISSION_DENIED"), "{}", result.output);
 }

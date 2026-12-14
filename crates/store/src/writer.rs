@@ -214,7 +214,34 @@ type WriteTxOp = Box<
     dyn FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<(), StoreError> + Send,
 >;
 
+// Stream callbacks contain only SQL and an acknowledgement. They must not
+// re-enter the store. Retrying individually isolates a malformed part from
+// unrelated sessions when the shared transaction rolls back.
+struct StreamWrite {
+    op: Box<dyn Fn(&Transaction<'_>) -> Result<(), StoreError> + Send>,
+    done: Option<Box<dyn FnOnce(Result<(), StoreError>) + Send>>,
+    pending: Arc<AtomicU64>,
+    queued: Instant,
+}
+
+impl StreamWrite {
+    fn finish(&mut self, result: Result<(), StoreError>) {
+        if let Some(done) = self.done.take() {
+            done(result);
+        }
+    }
+}
+
+impl Drop for StreamWrite {
+    fn drop(&mut self) {
+        self.finish(Err(StoreError::ChannelClosed));
+        self.pending.fetch_sub(1, Ordering::Release);
+    }
+}
+
 enum StoreCommand {
+    Stream(StreamWrite),
+    Barrier(SyncSender<()>),
     WriteTx {
         op: WriteTxOp,
         ack: SyncSender<Result<(), StoreError>>,
@@ -427,11 +454,111 @@ impl ReadPool {
     }
 }
 
+fn open_writer(path: &Path, create: bool) -> Result<Connection, StoreError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | if create { OpenFlags::SQLITE_OPEN_CREATE } else { OpenFlags::empty() },
+    )?;
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = FULL;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(conn)
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload.downcast_ref::<&str>().map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic payload".to_owned())
+}
+
+const STREAM_WINDOW: Duration = Duration::from_millis(16);
+const STREAM_BATCH: usize = 32;
+
+fn commit_parts(conn: &mut Connection, parts: &[StreamWrite]) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for part in parts {
+        (part.op)(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+// The supervisor owns the receiver. Unwinding drops the failed command's ack,
+// transaction and connection, but never the queue or the checkpoint worker.
+fn writer_loop(
+    mut conn: Connection,
+    rx: &mut Receiver<StoreCommand>,
+    deferred: &mut Option<StoreCommand>,
+    config: &StoreConfig,
+    committed: &AtomicU64,
+    wake: &SyncSender<()>,
+) -> (Connection, Option<SyncSender<Result<(), StoreError>>>) {
+    let on_commit = || {
+        committed.fetch_add(1, Ordering::Release);
+        let _ = wake.try_send(());
+    };
+    while let Some(cmd) = deferred.take().or_else(|| rx.recv().ok()) {
+        match cmd {
+            StoreCommand::Stream(first) => {
+                let deadline = first.queued + STREAM_WINDOW;
+                let mut parts = vec![first];
+                while parts.len() < STREAM_BATCH {
+                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(StoreCommand::Stream(part)) => parts.push(part),
+                        Ok(other) => {
+                            // Do not cross a tool, terminal, flush or shutdown. Keep the
+                            // lookahead in the supervisor even if this batch panics.
+                            *deferred = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                match commit_parts(&mut conn, &parts) {
+                    Ok(()) => {
+                        on_commit();
+                        for part in &mut parts { part.finish(Ok(())); }
+                    }
+                    Err(error) if parts.len() == 1 => parts[0].finish(Err(error)),
+                    Err(_) => {
+                        for part in &mut parts {
+                            let result = commit_parts(&mut conn, std::slice::from_ref(part));
+                            if result.is_ok() { on_commit(); }
+                            part.finish(result);
+                        }
+                    }
+                }
+            }
+            StoreCommand::Barrier(ack) => { let _ = ack.send(()); }
+            StoreCommand::WriteTx { op, ack } => {
+                let result = run_write_tx(&mut conn, config, op);
+                if result.is_ok() {
+                    on_commit();
+                }
+                let _ = ack.send(result);
+            }
+            StoreCommand::Flush { ack } => {
+                let result = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                let _ = ack.send(result.map_err(StoreError::from));
+            }
+            // shutdown takes the sole sender out of its mutex before sending;
+            // all admitted commands are already ahead of this one in the FIFO.
+            StoreCommand::Shutdown { ack } => return (conn, Some(ack)),
+        }
+    }
+    (conn, None)
+}
+
 struct StoreInner {
+    committed: Arc<AtomicU64>,
+    pending_parts: Arc<AtomicU64>,
     writes_enabled: Arc<AtomicBool>,
     config: StoreConfig,
     tx: Mutex<Option<SyncSender<StoreCommand>>>,
-    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    writer_handle: Mutex<Option<JoinHandle<Result<(), StoreError>>>>,
     shutdown_lock: Mutex<()>,
     read_pool: ReadPool,
     offline_missing_blobs: AtomicU64,
@@ -463,6 +590,14 @@ pub struct Store {
 }
 
 impl Store {
+    /// Explicit maintenance only. VACUUM holds the SQLite write lock and may
+    /// need twice the size of the database in free space. Never create a DB.
+    pub fn vacuum_database(root: &Path) -> Result<(), StoreError> {
+        let conn = open_writer(&root.join("database.sqlite"), false)?;
+        conn.execute_batch("VACUUM;")?;
+        Ok(())
+    }
+
     pub fn open(config: StoreConfig) -> Result<Self, StoreError> {
         Self::open_mode(config, false)
     }
@@ -491,17 +626,7 @@ impl Store {
 
         let db_path = config.root_dir.join("database.sqlite");
         let wal_path = config.root_dir.join("database.sqlite-wal");
-        let mut write_conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | if hot { OpenFlags::empty() } else { OpenFlags::SQLITE_OPEN_CREATE }
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        write_conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = FULL;
-             PRAGMA busy_timeout = 5000;",
-        )?;
+        let mut write_conn = open_writer(&db_path, !hot)?;
         if !hot {
             write_conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             apply_migrations(&mut write_conn)?;
@@ -510,11 +635,12 @@ impl Store {
 
         crate::event_contract::install(&write_conn)?;
         let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
-        let (tx, rx) = sync_channel::<StoreCommand>(config.queue_capacity);
+        let (tx, mut rx) = sync_channel::<StoreCommand>(config.queue_capacity);
         let config_for_thread = config.clone();
         let (checkpoint_tx, checkpoint_rx) = sync_channel(1);
         let committed = Arc::new(AtomicU64::new(0));
         let checkpoint_committed = committed.clone();
+        let generation = committed.clone();
         let checkpoint_handle = thread::Builder::new()
             .name("harness-store-checkpoint".to_owned())
             .spawn(move || {
@@ -530,65 +656,47 @@ impl Store {
         let writes_enabled = Arc::new(AtomicBool::new(!hot));
         let write_permission = writes_enabled.clone();
         let handle = thread::Builder::new()
-            .name("harness-store-writer".to_owned())
-            .spawn(move || {
+            .name("harness-store-supervisor".to_owned())
+            .spawn(move || -> Result<(), StoreError> {
                 let mut conn = write_conn;
-                let mut checkpoint_worker = Some((checkpoint_tx, checkpoint_handle));
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        StoreCommand::WriteTx { op, ack } => {
-                            let res = run_write_tx(&mut conn, &config_for_thread, op);
-                            let committed_ok = res.is_ok();
-                            let _ = ack.send(res);
-                            if committed_ok {
-                                committed.fetch_add(1, Ordering::Relaxed);
-                                if let Some((wake, _)) = &checkpoint_worker {
-                                    let _ = wake.try_send(());
-                                }
-                            }
-                        }
-                        StoreCommand::Flush { ack } => {
-                            let res = conn
-                                .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
-                                .map_err(StoreError::from);
-                            let _ = ack.send(res);
-                        }
-                        StoreCommand::Shutdown { ack } => {
-                            let mut extra_acks = Vec::new();
-                            while let Ok(pending) = rx.try_recv() {
-                                match pending {
-                                    StoreCommand::WriteTx { op, ack } => {
-                                        let res = run_write_tx(&mut conn, &config_for_thread, op);
-                                        let _ = ack.send(res);
-                                    }
-                                    StoreCommand::Flush { ack } => {
-                                        let res = conn
-                                            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
-                                            .map_err(StoreError::from);
-                                        let _ = ack.send(res);
-                                    }
-                                    StoreCommand::Shutdown { ack } => {
-                                        extra_acks.push(ack);
-                                    }
-                                }
-                            }
-                            if let Some((wake, worker)) = checkpoint_worker.take() {
-                                drop(wake);
-                                let _ = worker.join();
-                            }
-                            let res = if write_permission.load(Ordering::Acquire) {checkpoint_truncate(&conn)} else {Ok(())};
-                            let _ = ack.send(res);
-                            for extra in extra_acks {
-                                let _ = extra.send(Ok(()));
-                            }
-                            break;
+                let mut last_panic = None;
+                let mut deferred = None;
+                let (conn, shutdown) = loop {
+                    let outcome = thread::scope(|scope| {
+                        thread::Builder::new().name("harness-store-writer".to_owned())
+                            .spawn_scoped(scope, || writer_loop(
+                                conn, &mut rx, &mut deferred, &config_for_thread, &committed, &checkpoint_tx,
+                            )).map(|worker| worker.join())
+                    })?;
+                    match outcome {
+                        Ok(done) => break done,
+                        Err(payload) => {
+                            let message = panic_message(payload);
+                            eprintln!("store writer panicked; restarting: {message}");
+                            last_panic = Some(message);
+                            conn = open_writer(&config_for_thread.root_dir.join("database.sqlite"), false)?;
+                            crate::event_contract::install(&conn)?;
                         }
                     }
+                };
+                drop(checkpoint_tx);
+                let _ = checkpoint_handle.join();
+                if let Some(ack) = shutdown {
+                    let result = if write_permission.load(Ordering::Acquire) {
+                        checkpoint_truncate(&conn)
+                    } else { Ok(()) };
+                    let _ = ack.send(result);
                 }
+                if let Some(message) = last_panic {
+                    return Err(StoreError::WriterPanicked(message));
+                }
+                Ok(())
             })?;
 
         Ok(Self {
             inner: Arc::new(StoreInner {
+                committed: generation,
+                pending_parts: Arc::default(),
                 writes_enabled,
                 config,
                 tx: Mutex::new(Some(tx)),
@@ -634,6 +742,8 @@ impl Store {
         uri.push_str("?immutable=1");
         let root = db.parent().ok_or_else(invalid)?.to_path_buf();
         Ok(Self { inner: Arc::new(StoreInner {
+            committed: Arc::default(),
+            pending_parts: Arc::default(),
             writes_enabled: Arc::new(AtomicBool::new(false)),
             config: StoreConfig::new(root),
             tx: Mutex::new(None),
@@ -727,6 +837,41 @@ impl Store {
         Ok(out)
     }
 
+    /// Process-local invalidation token, including writes outside the dispatcher.
+    pub fn write_generation(&self) -> u64 {
+        self.inner.committed.load(Ordering::Acquire)
+    }
+
+    /// Enqueue a replayable SQL-only stream operation, not an arbitrary side
+    /// effect. The completion runs on the writer and must not block or re-enter.
+    pub fn enqueue_stream_write(
+        &self,
+        op: impl Fn(&Transaction<'_>) -> Result<(), StoreError> + Send + 'static,
+        done: impl FnOnce(Result<(), StoreError>) + Send + 'static,
+    ) -> Result<(), StoreError> {
+        if !self.inner.writes_enabled.load(Ordering::Acquire) { return Err(StoreError::ChannelClosed); }
+        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let sender = guard.as_ref().ok_or(StoreError::ChannelClosed)?;
+        let pending = Arc::clone(&self.inner.pending_parts);
+        pending.fetch_add(1, Ordering::Release);
+        sender.send(StoreCommand::Stream(StreamWrite {
+            op: Box::new(op), done: Some(Box::new(done)), pending, queued: Instant::now(),
+        })).map_err(|_| StoreError::ChannelClosed)
+    }
+
+    /// Fence queued parts without checkpointing the WAL. Ordinary writes
+    /// already act as a fence by virtue of their position in the same FIFO.
+    pub fn flush_stream_parts(&self) -> Result<(), StoreError> {
+        if self.inner.pending_parts.load(Ordering::Acquire) == 0 { return Ok(()); }
+        let (ack, done) = sync_channel(1);
+        {
+            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().ok_or(StoreError::ChannelClosed)?
+                .send(StoreCommand::Barrier(ack)).map_err(|_| StoreError::ChannelClosed)?;
+        }
+        done.recv().map_err(|_| StoreError::ChannelClosed)
+    }
+
     pub fn flush(&self) -> Result<(), StoreError> {
         if !self.inner.writes_enabled.load(Ordering::Acquire) {return Err(StoreError::ChannelClosed);}
         let (ack_tx, ack_rx) = sync_channel(1);
@@ -773,16 +918,7 @@ impl Store {
             .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            if let Err(payload) = handle.join() {
-                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                    (*s).to_owned()
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    s.clone()
-                } else {
-                    "unknown panic payload".to_owned()
-                };
-                return Err(StoreError::WriterPanicked(msg));
-            }
+            handle.join().map_err(|payload| StoreError::WriterPanicked(panic_message(payload)))??;
         }
 
         checkpoint_res
@@ -1685,6 +1821,7 @@ impl Store {
         after_seq: u64,
         limit: u32,
     ) -> Result<Vec<EventRecord>, StoreError> {
+        self.flush_stream_parts()?;
         self.read_with(|conn| list_events(conn, stream_id, after_seq, limit))
     }
 
@@ -2226,6 +2363,92 @@ fn now_unix_ms() -> i64 {
 #[cfg(test)]
 mod slow_log_tests {
     use super::*;
+
+    #[test]
+    fn stream_writes_share_a_transaction_and_flush_before_the_next_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        let (go, gate) = sync_channel(1);
+        let (ready, wait) = sync_channel(1);
+        let writer = store.clone();
+        let init = thread::spawn(move || writer.write_with(move |tx, _| {
+            tx.execute_batch("CREATE TABLE parts(n INTEGER PRIMARY KEY)")?;
+            ready.send(()).unwrap();
+            gate.recv().unwrap();
+            Ok(())
+        }));
+        wait.recv().unwrap();
+        let (sent, received) = sync_channel(10);
+        let enqueue = |n: i64| {
+            let ack = sent.clone();
+            store.enqueue_stream_write(move |tx| {
+                tx.execute("INSERT INTO parts VALUES(?1)", [n])?;
+                Ok(())
+            }, move |result| ack.send(result.is_ok()).unwrap()).unwrap();
+        };
+        for n in 0..8 { enqueue(n); }
+        go.send(()).unwrap();
+        init.join().unwrap().unwrap();
+        store.flush_stream_parts().unwrap();
+        assert_eq!(store.write_generation(), 2);
+        for _ in 0..8 { assert!(received.recv().unwrap()); }
+        enqueue(7);
+        enqueue(8);
+        let count = store.write_with(|tx, _| Ok(tx.query_row("SELECT count(*) FROM parts", [], |r| r.get::<_,i64>(0))?)).unwrap();
+        assert_eq!(count, 9);
+        assert!(!received.recv().unwrap());
+        assert!(received.recv().unwrap());
+    }
+
+    #[test]
+    fn isolated_stream_write_is_committed_without_a_followup_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        let (done, wait) = sync_channel(1);
+        store.enqueue_stream_write(|tx| {
+            tx.execute_batch("CREATE TABLE stream_probe(n INTEGER); INSERT INTO stream_probe VALUES (17)")?;
+            Ok(())
+        }, move |result| { let _ = done.send(result); }).unwrap();
+        wait.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+        let n = store.read_with(|db| Ok(db.query_row("SELECT n FROM stream_probe", [], |r| r.get::<_,i64>(0))?)).unwrap();
+        assert_eq!(n, 17);
+    }
+
+    #[test]
+    fn writer_panic_rolls_back_and_existing_clone_uses_new_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        let other = store.clone();
+        let original = store.write_with(|_, _| Ok(thread::current().id())).unwrap();
+        let result: Result<(), _> = store.write_with(|tx, _| {
+            tx.execute_batch("CREATE TABLE panic_probe(value INTEGER)")?;
+            panic!("writer probe");
+        });
+        assert!(matches!(result, Err(StoreError::ChannelClosed)));
+        let replacement = other.write_with(|tx, _| {
+            tx.execute_batch("CREATE TABLE panic_probe(value INTEGER); INSERT INTO panic_probe VALUES(7)")?;
+            assert_eq!(tx.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))?, 1);
+            Ok(thread::current().id())
+        }).unwrap();
+        assert_ne!(original, replacement);
+        assert_eq!(store.read_with(|c| Ok(c.query_row("SELECT value FROM panic_probe", [], |r| r.get::<_, i64>(0))?)).unwrap(), 7);
+        assert!(matches!(store.shutdown(), Err(StoreError::WriterPanicked(_))));
+    }
+
+    #[test]
+    fn manual_vacuum_only_operates_on_an_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Store::vacuum_database(dir.path()).is_err());
+        let store = Store::open(StoreConfig::new(dir.path())).unwrap();
+        store.write_with(|tx, _| {
+            tx.execute_batch("CREATE TABLE vacuum_probe(value BLOB); INSERT INTO vacuum_probe VALUES(zeroblob(200000)); DELETE FROM vacuum_probe")?;
+            Ok(())
+        }).unwrap();
+        let free = || store.read_with(|db| Ok(db.query_row("PRAGMA freelist_count", [], |r| r.get::<_,i64>(0))?)).unwrap();
+        assert!(free() > 0);
+        Store::vacuum_database(dir.path()).unwrap();
+        assert_eq!(free(), 0);
+    }
 
     #[test]
     fn slow_read_line_reports_wait_or_hold_with_call_site() {

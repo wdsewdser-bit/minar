@@ -742,6 +742,77 @@ pub async fn post_sse_with_retry(
     }
 }
 
+/// Only a structured in-band rejection can authorize replay, never a lost connection.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RetrySignal(Arc<std::sync::atomic::AtomicBool>);
+impl RetrySignal {
+    pub(crate) fn reject(&self) { self.0.store(true, std::sync::atomic::Ordering::Release); }
+}
+
+struct OpeningStream {
+    inner: ModelStream,
+    signal: RetrySignal,
+    policy: RetryPolicy,
+    attempt: u32,
+    committed: bool,
+    reopen: Box<dyn Fn(Duration) -> BoxFuture<Result<ModelStream, ProviderError>> + Send>,
+    pending: Option<BoxFuture<Result<ModelStream, ProviderError>>>,
+}
+
+impl Stream for OpeningStream {
+    type Item = Result<ModelEvent, ProviderError>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            if let Some(future) = &mut self.pending {
+                let result = std::task::ready!(future.as_mut().poll(cx));
+                self.pending = None;
+                match result {
+                    Ok(stream) => self.inner = stream,
+                    Err(e) => return Poll::Ready(Some(Err(e))),
+                }
+            }
+            let item = std::task::ready!(self.inner.as_mut().poll_next(cx));
+            match &item {
+                Some(Err(ProviderError::Protocol { .. })) if !self.committed && self.attempt < self.policy.max_retries
+                    && self.signal.0.swap(false, std::sync::atomic::Ordering::AcqRel) => {
+                    let delay = self.policy.delay_for_attempt(self.attempt, None);
+                    self.attempt += 1;
+                    self.pending = Some((self.reopen)(delay));
+                    continue;
+                }
+                Some(Ok(ModelEvent::ContextSnapshot { .. })) => {}
+                Some(Ok(ModelEvent::NativeItemCaptured { item })) if item.kind == "service_tier" => {}
+                Some(Ok(_)) => self.committed = true,
+                _ => {}
+            }
+            return Poll::Ready(item);
+        }
+    }
+}
+
+pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
+    transport: Arc<dyn HttpTransport>, spec: HttpRequestSpec, policy: RetryPolicy,
+    cancel: CancellationToken, idle: Duration, decoder: impl Fn(RetrySignal) -> D + Send + 'static,
+) -> Result<ModelStream, ProviderError> {
+    let signal = RetrySignal::default();
+    let response = post_sse_with_retry(&transport, spec.clone(), &policy, cancel.clone()).await?;
+    let inner = sse_bytes_to_model_stream_with_idle_timeout(response.stream, decoder(signal.clone()), cancel.clone(), idle);
+    let retry_signal = signal.clone();
+    let reopen = Box::new(move |delay| -> BoxFuture<Result<ModelStream, ProviderError>> {
+        let (transport, spec, cancel) = (transport.clone(), spec.clone(), cancel.clone());
+        let decoder = decoder(retry_signal.clone());
+        Box::pin(async move {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                _ = tokio::time::sleep(delay) => {}
+            }
+            let response = transport.post_sse(spec, cancel.clone()).await.map_err(|e| e.into_retry_parts().0)?;
+            Ok(sse_bytes_to_model_stream_with_idle_timeout(response.stream, decoder, cancel, idle))
+        })
+    });
+    Ok(Box::pin(OpeningStream { inner, signal, policy, attempt: 0, committed: false, reopen, pending: None }))
+}
+
 /// 将单个 SSE 事件解码为零个或多个 `ModelEvent` 的状态机接口。
 /// Stateful decoder trait converting parsed `SseEvent` frames into `ModelEvent` items.
 pub trait SseEventDecoder: Send + 'static {

@@ -160,6 +160,7 @@ pub struct FakeBackend {
     recorded_requests: Arc<Mutex<Vec<PreparedRequest>>>,
     input_boundary: crate::InputBoundary,
     input_controls: Arc<Mutex<Vec<Arc<crate::TurnInputControl>>>>,
+    safety_window_arms: Arc<Mutex<u32>>,
 }
 
 impl Default for FakeBackend {
@@ -177,7 +178,13 @@ impl FakeBackend {
             recorded_requests: Arc::new(Mutex::new(Vec::new())),
             input_boundary: crate::InputBoundary::Api,
             input_controls: Arc::new(Mutex::new(Vec::new())),
+            safety_window_arms: Arc::new(Mutex::new(0)),
         }
+    }
+
+    /// 安全拦截后被要求切换新窗口的次数 / How many times a safety-block window switch was armed.
+    pub fn safety_window_arms(&self) -> u32 {
+        *self.safety_window_arms.lock().expect("arms lock")
     }
 
     /// 指定回合中途输入的边界类型（默认由 actor 持有工具循环）/ Choose who owns the tool loop.
@@ -211,6 +218,11 @@ impl FakeBackend {
 impl RuntimeBackend for FakeBackend {
     fn capabilities(&self) -> RequestCapabilities {
         self.capabilities.clone()
+    }
+
+    fn arm_safety_window_switch(&self, _session: &harness_types::SessionId) -> bool {
+        *self.safety_window_arms.lock().expect("arms lock") += 1;
+        true
     }
 
     fn input_boundary(&self, _session: &harness_types::SessionId, _provider: &harness_types::ProviderId, _run: &harness_types::RunId) -> crate::InputBoundary {

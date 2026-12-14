@@ -213,6 +213,10 @@ impl ChangeJournal {
         }
     }
 
+    pub(crate) fn fork_empty(&self) -> Self {
+        Self { store: self.store.clone(), session_ctx: self.session_ctx.clone(), entries: Vec::new() }
+    }
+
     /// 创建绑定指定会话上下文的变更日志 / Create a journal bound to an existing workspace/session.
     pub fn with_session(store: Store, workspace_id: WorkspaceId, session_id: SessionId) -> Self {
         Self {
@@ -378,6 +382,16 @@ impl ChangeJournal {
     ) {
         if let Some(entry) = self.entries.get_mut(entry_idx) {
             entry.after_blob = Some(after_blob);
+            entry.unified_diff = unified_diff;
+            entry.phase = ChangePhase::Applied;
+        }
+    }
+
+    /// 删除类变更落盘后标 Applied：没有 after 快照，回滚时据此认定磁盘上应当不存在该文件。
+    /// Mark a delete Applied: no after blob, so rollback expects the file to be absent.
+    pub fn mark_deleted_in_memory(&mut self, entry_idx: usize, unified_diff: String) {
+        if let Some(entry) = self.entries.get_mut(entry_idx) {
+            entry.after_blob = None;
             entry.unified_diff = unified_diff;
             entry.phase = ChangePhase::Applied;
         }

@@ -11,10 +11,37 @@ fn cancelled_queued_tool(dispatcher: &Dispatcher, sid: &str, call: &CallId, name
     ToolExecResult {is_error:true,..ToolExecResult::ok_readonly(output)}
 }
 
-impl SessionToolRunner {
-    async fn acquire_execution_slot(&self, cancel: &CancellationToken) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        tokio::select! { biased; _ = cancel.cancelled() => None, slot = self.execution_slot.clone().lock_owned() => Some(slot) }
+#[derive(Clone, Default)]
+pub(super) struct ToolLane {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    owner: crate::agy_mcp::jobs::LaneOwner,
+}
+
+impl ToolLane {
+    pub(super) async fn lock(&self, owner: &str, queue: Option<&crate::agy_mcp::jobs::QueueWait>) -> tokio::sync::OwnedMutexGuard<()> {
+        let guard = match self.gate.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if let Some(queue) = queue {
+                    *queue.waiting_on.lock().unwrap() = Some(self.owner.clone());
+                }
+                let guard = self.gate.clone().lock_owned().await;
+                if let Some(queue) = queue {
+                    *queue.waiting_on.lock().unwrap() = None;
+                }
+                guard
+            }
+        };
+        *self.owner.lock().unwrap() = owner.to_owned();
+        guard
     }
+}
+
+fn lane_owner(job: Option<&crate::agy_mcp::jobs::RunningJob>, call: &CallId) -> String {
+    job.map_or_else(|| format!("call_id={call}"), |job| format!("job_id={}", job.id))
+}
+
+impl SessionToolRunner {
 
     pub fn new(
         session_id: String,
@@ -38,7 +65,9 @@ impl SessionToolRunner {
             permissions,
             browser: gateway.browser(),
             jobs: gateway.jobs().clone(),
-            execution_slot: Arc::new(tokio::sync::Mutex::new(())),
+            execution_slot: Default::default(),
+            background_shell: Arc::new(tokio::sync::Mutex::new(())),
+            script_lane: Default::default(),
             keeper_run_code: Default::default(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
@@ -117,6 +146,7 @@ pub(super) fn is_supported_gateway_tool(name: &str) -> bool {
         name,
         "read"
             | "h.read"
+            | "h.apply_patch"
             | "grep"
             | "h.grep"
             | "glob"
@@ -153,6 +183,7 @@ pub(super) fn is_mutating_tool(name: &str) -> bool {
             | "h.edit"
             | "write"
             | "h.write"
+            | "h.apply_patch"
             | "bash"
             | "h.bash"
             | "daemon_start"
@@ -165,7 +196,7 @@ pub(super) fn is_mutating_tool(name: &str) -> bool {
 }
 
 pub(super) fn is_file_write_tool(name: &str) -> bool {
-    matches!(name, "edit" | "h.edit" | "write" | "h.write")
+    matches!(name, "edit" | "h.edit" | "write" | "h.write" | "h.apply_patch")
 }
 
 fn tool_effect_class(name: &str) -> &'static str {
@@ -173,7 +204,7 @@ fn tool_effect_class(name: &str) -> &'static str {
         "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob" | "daemon_logs"
         | "h.daemon_logs" | "session_logs" | "h.session_logs" | "evidence_slice"
         | "h.evidence_slice" | "patch_proof" | "h.patch_proof" => "read",
-        "edit" | "h.edit" | "write" | "h.write" => "mutate",
+        "edit" | "h.edit" | "write" | "h.write" | "h.apply_patch" => "mutate",
         _ => "exec",
     }
 }
@@ -186,6 +217,7 @@ pub(super) fn canonical_permission_action(name: &str) -> &str {
 pub(super) fn tool_permission_preview(input: &Value) -> Value {
     json!(input
         .get("content")
+        .or_else(|| input.get("patch"))
         .or_else(|| input.get("new_string"))
         .or_else(|| input.get("cmd"))
         .or_else(|| input.get("command"))
@@ -242,10 +274,16 @@ impl ToolRunner for SessionToolRunner {
         }
     }
     fn has_background_work(&self) -> bool {
-        if self.jobs.list().iter().any(|j| !j.state.is_terminal()) { return true; }
+        self.jobs.list().iter().any(|j| !j.state.is_terminal())
+            || self.blocks_window_handoff()
+            || self.gateway.try_lock().map_or(true, |gw| gw.daemon_list().iter()
+                .any(|d| d.state == harness_types::events::DaemonState::Running))
+    }
+    fn blocks_window_handoff(&self) -> bool {
+        if self.jobs.blocks_handoff() { return true; }
         let Ok(gateway) = self.gateway.try_lock() else { return true; };
-        gateway
-                .daemon_list()
+        gateway.daemons()
+                .list_session_daemons()
                 .iter()
                 .any(|d| matches!(d.state, harness_types::events::DaemonState::Running))
             || self
@@ -360,6 +398,10 @@ impl ToolRunner for SessionToolRunner {
             let result = report_blocker(&input);
             return Box::pin(async move { result });
         }
+        if name == "report_safety_block" {
+            let result = report_safety_block(&input);
+            return Box::pin(async move { result });
+        }
         let evidence = self.api_child.as_ref().filter(|child| child.claude.is_some() && name != "report")
             .map(|child| (Arc::clone(child), name.clone(), input.clone()));
         let execution = self.execute_checked(call_id, name, input, cancel);
@@ -390,7 +432,7 @@ impl SessionToolRunner {
     fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
         cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
-        if name == "report_blocker" {
+        if matches!(name.as_str(), "report_blocker" | "report_safety_block") {
             return self.execute(call_id, name, input, cancel);
         }
         if matches!(name.as_str(), "subagent" | "team") && !self.features.lock().expect("features").enable_subagents {
@@ -539,7 +581,7 @@ impl SessionToolRunner {
                 } else {
                     "exec"
                 }
-            } else if name == "subagent" && input["action"] == "list" {
+            } else if name == "subagent" && matches!(input["action"].as_str(), Some("list" | "wait")) {
                 "read"
             } else {
                 tool_effect_class(&name)
@@ -649,7 +691,7 @@ impl SessionToolRunner {
             }
 
             if name == "subagent" {
-                if features.soft_gate && input["action"] != "list" {
+                if features.soft_gate && input.get("action").is_none() {
                     self_subagent.behavior_gate_record_subagent_adoption();
                 }
                 return Box::pin(self_subagent.dispatch_subagent(call_id, input, cancel, SUBAGENT_ORIGIN.try_with(Clone::clone).ok())).await;
@@ -769,9 +811,6 @@ impl SessionToolRunner {
                 } else {
                     None
                 };
-                let Some(_slot) = self_subagent.acquire_execution_slot(&cancel).await else {
-                    return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name);
-                };
                 let readonly_tool_access = self_subagent.readonly_tool_access;
                 let squash_transaction = readonly_tool_access.is_none()
                     && input["squash_transaction"].as_bool().unwrap_or(false);
@@ -786,6 +825,34 @@ impl SessionToolRunner {
                         ).await;
                     }
                 }
+                // Only the resident Node runner shares the session's active batch.
+                // Both waits consume one budget; never take the write slot first.
+                let owner = lane_owner(running_job.as_ref(), &call_id);
+                let queue = running_job.as_ref().map(|job| job.queue.clone()).unwrap_or_default();
+                let budget = timeout_ms.filter(|ms| *ms > 0).map(Duration::from_millis)
+                    .unwrap_or_else(|| RunCodeConfig::default().default_timeout);
+                let acquire = async {
+                    let script = self_subagent.script_lane.lock(&owner, Some(&queue)).await;
+                    let slot = self_subagent.execution_slot.lock(&owner, Some(&queue)).await;
+                    (script, slot)
+                };
+                let guards = tokio::select! { biased;
+                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    guards = tokio::time::timeout(budget, acquire) => guards.ok(),
+                    _ = queue.promotion_failed.cancelled() => None,
+                };
+                let Some((_script, slot)) = guards else {
+                    let blocker = queue.blocker().unwrap_or_else(|| "unknown owner".to_owned());
+                    let output = format!("TIMEOUT: run_code waiting for script lane or execution slot; blocked by {blocker}");
+                    if let Some(job) = &running_job {
+                        *job.exec_status.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None));
+                    }
+                    append_observed_event(&dispatcher, &tool_event_session, "tool.state", None,
+                        json!({"call_id":call_id,"name":name,"state":"failed","error":output}), None, auth::now_ms());
+                    return ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(output) };
+                };
+                let mut slot = Some(slot);
+                let _foreground = running_job.as_ref().map(|job| job.execution.hold_slot(slot.take().unwrap()));
                 let tool_cancel = match &running_job {
                     Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None).with_job_execution(job.execution.clone()),
                     None => CancelToken::new(),
@@ -811,6 +878,7 @@ impl SessionToolRunner {
                 let worker_features = features.clone();
                 let worker_browser = self_subagent.browser.clone();
                 let worker_store = self_subagent.store.clone();
+                let child_runner = self_subagent.child_wait_runner(features.enable_subagents);
                 let receipt_job = self_subagent.receipt_job();
                 let mut worker = tokio::task::spawn_blocking(move || {
                     // Serialize the entire batch, not just the Node exchange. Never
@@ -824,6 +892,7 @@ impl SessionToolRunner {
                         gw.begin_batch_with_origin(b_opts, bridge_origin)?;
                     }
                     let mut host = SessionRunCodeHost {
+                        child_runner,
                         readonly_tool_access,
                         managed_timeout_ms,
                         images: Vec::new(),
@@ -1039,7 +1108,7 @@ impl SessionToolRunner {
             if old_approval.is_some() || (is_mutating_tool(&name)
                 && policy != "auto_approve"
                 && !(policy == "auto_edits" && is_file_write_tool(&name))
-                && !permissions.has_always_rule(&permission_session, &name))
+                && !permissions.always_allows(&permission_session, &[&name], &super::permissions::approval_resources(&input)))
             {
                 if old_approval.is_none() && policy == "deny_unapproved" {
                     let msg =
@@ -1076,13 +1145,7 @@ impl SessionToolRunner {
                     };
                 }
 
-                let resources = input
-                    .get("path")
-                    .or_else(|| input.get("cmd"))
-                    .or_else(|| input.get("targets"))
-                    .cloned()
-                    .map(|v| if v.is_array() { v } else { json!([v]) })
-                    .unwrap_or_else(|| json!([]));
+                let resources = super::permissions::approval_resources(&input);
                 let Ok((perm_id, rx, deadline)) = old_approval.map(Ok).unwrap_or_else(|| permissions.request_permission_details(
                     &permission_session,
                     call_id.as_str(),
@@ -1105,10 +1168,9 @@ impl SessionToolRunner {
                     };
                 };
 
-                let decision = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        permissions.resolve_cancelled(&perm_id);
+                let decision = match permissions.await_decision(&perm_id, rx, deadline, &cancel, None).await {
+                    Ok(decision) => decision,
+                    Err(_) => {
                         return ToolExecResult {
                             images: Vec::new(),
                             output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
@@ -1122,11 +1184,6 @@ impl SessionToolRunner {
                             harness_notes: Vec::new(),
                         hot_files: Vec::new(),
                         };
-                    }
-                    res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
-                    _ = permissions.wait_until_deadline(deadline) => {
-                        permissions.resolve_timeout(&perm_id);
-                        PermissionDecisionKind::Reject
                     }
                 };
 
@@ -1212,12 +1269,23 @@ impl SessionToolRunner {
             }
             let worker_cancel = tool_cancel.clone();
             let worker_features = features.clone();
-            let _slot = if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
-                let Some(slot) = self_subagent.acquire_execution_slot(&cancel).await else {
-                    return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name);
-                };
-                Some(slot)
+            // Explicit background shells have their own cancellable queue. They
+            // must never wait for one another with the foreground slot held.
+            let detached = running_job.as_ref().is_some_and(|job| self_subagent.jobs.is_bridge_background(&job.id));
+            let _shell = if detached {
+                Some(tokio::select! { biased;
+                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    guard = self_subagent.background_shell.clone().lock_owned() => guard,
+                })
             } else { None };
+            let mut slot = if detached { None } else if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
+                let owner = lane_owner(running_job.as_ref(), &call_id);
+                tokio::select! { biased;
+                    _ = cancel.cancelled() => return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name),
+                    slot = self_subagent.execution_slot.lock(&owner, None) => Some(slot),
+                }
+            } else { None };
+            let _foreground = running_job.as_ref().and_then(|job| slot.take().map(|s| job.execution.hold_slot(s)));
             if cancel.is_cancelled() { tool_cancel.cancel(); }
             let terminal = running_job.as_ref().map(|job| job.exec_status.clone());
             let receipt_job = self_subagent.receipt_job();
@@ -1245,12 +1313,15 @@ impl SessionToolRunner {
                     })?;
                     return Ok((value, (0, 0), None, Vec::new(), Vec::new()));
                 }
+                if matches!(canonical_permission_action(&exec_name), "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs") {
+                    let execute = gateway.lock().expect("gateway").independent_call(&exec_name, exec_input, Some(worker_cancel));
+                    return Ok((execute()?, (0, 0), None, Vec::new(), Vec::new()));
+                }
                 let is_write = is_file_write_tool(&exec_name);
-                // A direct file mutation must own the same batch boundary as run_code.
-                let _batch_guard = is_write.then(|| run_code_runner.lock().expect("run_code_runner"));
                 let mut gw = gateway.lock().expect("gateway");
                 gw.set_features(worker_features);
                 if is_write {
+                    gw.standalone(|gw| {
                     gw.begin_batch(BatchOptions::with_two_tier())?;
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {
@@ -1284,6 +1355,7 @@ impl SessionToolRunner {
                             Err(e)
                         }
                     }
+                    })
                 } else {
                     let (val, images) = gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
                     let mut hot_files = Vec::new();
@@ -1387,6 +1459,9 @@ impl SessionToolRunner {
                             serde_json::to_string(&projected).unwrap_or(out_str)
                         }
                     };
+                    let output = if matches!(name.as_str(), "bash" | "h.bash") {
+                        harness_tools::output_limit::bash_model_output(&output)
+                    } else { output };
                     let output = if features.soft_gate {
                         self_subagent.behavior_gate_postprocess_classic(
                             &features,
@@ -1562,16 +1637,9 @@ async fn execute_mcp_tool(
             ) else {
                 return fail("PERMISSION_DENIED: failed to open permission request".to_owned());
             };
-            let decision = tokio::select! {
-                _ = cancel.cancelled() => {
-                    runner.permissions.resolve_cancelled(&perm_id);
-                    return fail("CANCELLED: MCP tool call cancelled while awaiting permission".to_owned());
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    runner.permissions.resolve_timeout(&perm_id);
-                    PermissionDecisionKind::Reject
-                }
-                res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
+            let decision = match runner.permissions.await_decision(&perm_id, rx, deadline, &cancel, None).await {
+                Ok(decision) => decision,
+                Err(_) => return fail("CANCELLED: MCP tool call cancelled while awaiting permission".to_owned()),
             };
             if decision == PermissionDecisionKind::Reject {
                 return fail(format!("PERMISSION_DENIED: '{qualified_name}' was not approved"));
@@ -1660,6 +1728,20 @@ async fn execute_mcp_tool(
     }
 }
 
+fn report_safety_block(input: &Value) -> ToolExecResult {
+    let invalid = |message: &str| ToolExecResult {
+        is_error: true,
+        ..ToolExecResult::ok_readonly(format!("INVALID_ARGUMENT: {message}"))
+    };
+    let Some(reason) = input["reason"].as_str().map(str::trim).filter(|text| !text.is_empty()) else {
+        return invalid("report_safety_block requires a non-empty reason");
+    };
+    if input.as_object().is_some_and(|fields| fields.keys().any(|key| key != "reason")) {
+        return invalid("report_safety_block accepts only reason");
+    }
+    ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", reason)
+}
+
 fn report_blocker(input: &Value) -> ToolExecResult {
     let invalid = |message: &str| ToolExecResult {
         is_error: true,
@@ -1692,6 +1774,22 @@ fn report_blocker_validates_summary_and_kind() {
         assert_eq!(result.output, "ok");
         assert_eq!(result.reported_blocker(), Some("Blocked"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn report_safety_block_validates_reason() {
+    for input in [json!({}), json!({"reason": 42}), json!({"reason": "  "}), json!({"reason": "x", "extra": 1})] {
+        let result = report_safety_block(&input);
+        assert!(result.is_error && result.output.starts_with("INVALID_ARGUMENT:"));
+        assert!(result.reported_stop().is_none());
+    }
+    let result = report_safety_block(&json!({"reason": " Credential theft "}));
+    assert!(!result.is_error);
+    assert_eq!(result.output, "ok");
+    let (source, text, reason) = result.reported_stop().unwrap();
+    assert_eq!((source, text.as_str(), reason.as_str()), ("report_safety_block", "Credential theft", "safety_block: Credential theft"));
+    assert!(result.reported_blocker().is_none());
 }
 
 fn tool_error_code(err: &harness_tools::ToolsError) -> String {
@@ -1746,6 +1844,7 @@ impl SessionToolRunner {
         match joined_res {
             Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, mut h_summary, batch_hot_files)) => {
                 h_summary.record_batch(&report);
+                let applied_file_changes = report.changes.len() + h_summary.child_changes;
                 let hot_files = if self_subagent.is_subagent {
                     Vec::new()
                 } else {
@@ -1889,7 +1988,7 @@ impl SessionToolRunner {
                             images: images.clone(),
                             output: model_output,
                             is_error: false,
-                            applied_file_changes: report.changes.len(),
+                            applied_file_changes,
                             squash_requested: squash_transaction && report.squash_allowed,
                             tracked_op_succeeded,
                             preflight_status: pf_status,
@@ -1967,7 +2066,7 @@ impl SessionToolRunner {
                             images: images.clone(),
                             output: model_output,
                             is_error: true,
-                            applied_file_changes: report.changes.len(),
+                            applied_file_changes,
                             squash_requested: false,
                             tracked_op_succeeded: false,
                             preflight_status: pf_status,
@@ -2015,7 +2114,7 @@ impl SessionToolRunner {
                             images: images.clone(),
                             output: model_output,
                             is_error: true,
-                            applied_file_changes: report.changes.len(),
+                            applied_file_changes,
                             squash_requested: false,
                             tracked_op_succeeded: false,
                             preflight_status: pf_status,
@@ -2202,7 +2301,10 @@ impl SessionToolRunner {
         let gate_arc = self.ensure_behavior_gate();
         let now_ms = self.behavior_gate_now_ms();
         let signature = build_action_signature(name, input);
-        let repeat_key = build_repeat_key(name, input);
+        let repeat_key = if effect_class == "read" || matches!(canonical_permission_action(name), "daemon_list" | "daemon_status")
+            || (name == "job" && matches!(input["action"].as_str(), Some("status" | "wait"))) {
+            None
+        } else { build_repeat_key(name, input) };
         let context_tokens = self
             .behavior_gate_context_tokens
             .load(std::sync::atomic::Ordering::Relaxed);

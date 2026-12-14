@@ -24,7 +24,7 @@ use crate::capabilities::{
     CapabilityTable, ChannelTtlConfig, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec,
+    open_model_stream, RetrySignal, HttpRequestSpec,
     HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
@@ -306,14 +306,11 @@ impl RequestProvider for AnthropicProvider {
                 headers,
                 body,
             };
-            let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
-            let decoder = AnthropicStreamDecoder::new(bucket);
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(
-                resp.stream,
-                decoder,
-                cancel,
-                idle_timeout,
-            ))
+            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move |signal| {
+                let mut decoder = AnthropicStreamDecoder::new(bucket.clone());
+                decoder.retry_signal = signal;
+                decoder
+            }).await
         })
     }
 }
@@ -817,6 +814,7 @@ pub struct AnthropicStreamDecoder {
     cache_write_5m_tokens: Option<u64>,
     cache_write_1h_tokens: Option<u64>,
     saw_usage: bool,
+    retry_signal: RetrySignal,
     saw_any_event: bool,
     saw_message_stop: bool,
     emitted_finished: bool,
@@ -837,6 +835,7 @@ impl AnthropicStreamDecoder {
             cache_write_5m_tokens: None,
             cache_write_1h_tokens: None,
             saw_usage: false,
+            retry_signal: RetrySignal::default(),
             saw_any_event: false,
             saw_message_stop: false,
             emitted_finished: false,
@@ -1113,6 +1112,7 @@ impl SseEventDecoder for AnthropicStreamDecoder {
                 }
             }
             "error" => {
+                if val["error"]["type"] == "overloaded_error" { self.retry_signal.reject(); }
                 let msg = val
                     .pointer("/error/message")
                     .and_then(Value::as_str)

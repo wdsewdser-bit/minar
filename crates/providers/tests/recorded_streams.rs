@@ -499,6 +499,37 @@ async fn offline_verification_wire_preserves_verdicts_and_call_ids() {
 }
 
 #[tokio::test]
+async fn transient_stream_rejections_retry_only_before_content() {
+    let chunk = |bytes| MockOutcome::StreamChunks { bytes, chunk_size: 32 };
+    for partial in [false, true] {
+        let mut data = String::new();
+        if partial {
+            data.push_str("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"first\"}}\n\n");
+        }
+        data.push_str("data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n");
+        let transport = MockTransport::with_outcomes(vec![chunk(data.into_bytes()), chunk(fixture_bytes("anthropic_stream.sse"))]);
+        let mut config = anthropic_test_config();
+        config.retry_policy.initial_backoff_ms = 0;
+        config.retry_policy.max_retries = 1;
+        let provider = AnthropicProvider::with_transport(config, transport.clone());
+        let wire = provider.prepare(base_prepared_request("anthropic", "claude-opus-5-5")).unwrap();
+        let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
+        assert_eq!(events.iter().any(Result::is_err), partial);
+        assert_eq!(transport.request_count(), if partial { 1 } else { 2 });
+    }
+    let error = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n";
+    let transport = MockTransport::with_outcomes(vec![chunk(error.to_vec()), chunk(fixture_bytes("responses_stream.sse"))]);
+    let mut config = responses_test_config();
+    config.retry_policy.initial_backoff_ms = 0;
+    config.retry_policy.max_retries = 1;
+    let provider = ResponsesProvider::with_transport(config, transport.clone());
+    let wire = provider.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
+    let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
+    assert!(events.iter().all(Result::is_ok));
+    assert_eq!(transport.request_count(), 2);
+}
+
+#[tokio::test]
 async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() {
     let raw = fixture_bytes("anthropic_stream.sse");
     let transport = MockTransport::single_stream(raw, 5);

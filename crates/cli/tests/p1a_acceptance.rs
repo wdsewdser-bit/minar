@@ -1890,7 +1890,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             "turn.send",
             json!({
                 "session_id": sid,
-                "content": [{"type": "text", "text": "Inspect notes.txt"}],
+                "content": [{"type": "text", "text": "Inspect notes.txt:1-2"}],
                 "delivery": "queue",
                 "command": cmd_envelope("cmd-p1"),
             }),
@@ -1937,7 +1937,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             .find(|r| r.run_id.as_str() != "prefetch")
             .unwrap();
         assert!(!main_req.system_layers.join("\n").contains("line1-ctx"), "prefetch must not mutate cached system layers");
-        assert!(main_req.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|matches!(b, harness_types::Block::PrefetchedContext{slices} if slices.iter().any(|s|s.verbatim_lines.contains("line1-ctx"))))), "prefetched source belongs at the current user tail");
+        assert!(main_req.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|match b { harness_types::Block::PrefetchedContext{slices} => slices.iter().any(|s|s.verbatim_lines.contains("line1-ctx")), harness_types::Block::HarnessNote{source,text} => source=="harness_runtime" && text.contains("line1-ctx"), _ => false })), "prefetched source belongs at the current user tail");
         (sid, run1)
     };
 

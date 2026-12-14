@@ -1,6 +1,6 @@
 import { INPUT_WITHDRAWN_LABEL } from "./inputCancelCore.ts";
-import type { ContextUsage, DurableEvent, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
-import { blockerSummary, canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
+import type { ContextUsage, DurableEvent, LiveBlock, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
+import { blockerSummary, safetyBlockReason, SAFETY_RETRY_CODES, canApplyContextUsage, compareDecimal, runAppendCache, type AppendCacheEntry } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
@@ -91,6 +91,7 @@ export interface SessionTimelineProjection {
   quotaDefaultBox: { value: Map<string, string[]> | null };
   partTurns: Set<string>;
   partMessageIds: Set<string>;
+  partOffsets: Map<string, { text: number; reasoning: number; textStep?: unknown; step?: unknown; anchor: string }>;
 }
 
 interface ProjectionAcc extends SessionTimelineProjection {
@@ -130,6 +131,7 @@ function createProjectionAcc(): ProjectionAcc {
     quotaDefaultBox: { value: new Map() },
     partTurns: new Set(),
     partMessageIds: new Set(),
+    partOffsets: new Map(),
     lastSeq: "0",
     outOfOrder: false,
     inputs: new Map(),
@@ -175,10 +177,10 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
   if (dismissed || (e.type === "input.enqueued" && d.role === "system_notification"
     && st.dismissedQuotaMessages.has(String(d.message_id ?? "")))) return;
+  if (e.type === "message.finalized") st.partOffsets.delete(String(d.message_id));
   const explicitRun = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : undefined);
 
   if (e.type === "run.started" && e.run_id && !st.runStarts.has(e.run_id)) {
-    st.runStarts = new Map(st.runStarts);
     st.runStarts.set(e.run_id, e.seq);
   }
 
@@ -190,7 +192,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     const runOwner = ids.map((i) => st.runIdsInputs.get(i)).find(Boolean) ?? st.runIdsOwner;
     const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : "");
     if (runOwner && runId) {
-      st.runIdsByUserTurn = new Map(st.runIdsByUserTurn);
       st.runIdsByUserTurn.set(runOwner, runId);
     }
   }
@@ -205,48 +206,38 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
       // its current tool batch, not at its end. The run.started branch below clears the label.
       const id = String(d.message_id ?? inputId);
       st.deliveryByInput.set(inputId, id);
-      st.inputDelivery = new Map(st.inputDelivery);
       st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后处理" });
     } else if (e.type === "input.enqueued" && inputId) {
       const id = String(d.message_id ?? inputId);
       st.deliveryByInput.set(inputId, id);
       if (d.requested_delivery === "steer") {
-        st.inputDelivery = new Map(st.inputDelivery);
         st.inputDelivery.set(id, { label: "插话 · 打断当前输出后送达，运行中的工具转入后台" });
       } else if (d.requested_delivery === "queue") {
-        st.inputDelivery = new Map(st.inputDelivery);
         st.inputDelivery.set(id, { label: "已排队 · 当前工具结束后送达",
           ...(d.cancelable_before_dispatch === true ? { cancelInputId: inputId } : {}) });
       }
     } else if (e.type === "run.started" && Array.isArray(d.input_ids)) {
-      let cloned = false;
       for (const input of d.input_ids) {
         const id = st.deliveryByInput.get(String(input));
         if (id && st.inputDelivery.has(id)) {
-          if (!cloned) { st.inputDelivery = new Map(st.inputDelivery); cloned = true; }
           st.inputDelivery.delete(id);
         }
       }
     } else if (e.type === "input.dispatching") {
       const id = st.deliveryByInput.get(inputId);
       if (id && st.inputDelivery.get(id)?.cancelInputId) {
-        st.inputDelivery = new Map(st.inputDelivery);
         st.inputDelivery.set(id, { label: "正在投递 · 不可撤回" });
       }
     } else if (e.type === "input.delivered" || e.type === "input.uncertain" || e.type === "input.cancelled") {
       const id = st.deliveryByInput.get(inputId) ?? (typeof d.message_id === "string" ? d.message_id : undefined);
       if (id) {
         if (e.type === "input.cancelled") {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.set(id, { label: d.reason === "user_cancelled_before_delivery" ? INPUT_WITHDRAWN_LABEL : "未投递" });
         } else if (e.type === "input.uncertain") {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.set(id, { label: "投递未确认 · 不会自动重发", runId: e.run_id });
         } else if (d.effective_at === "next_step") {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.set(id, { label: "已注入当前回合", runId: e.run_id });
         } else if (st.inputDelivery.has(id)) {
-          st.inputDelivery = new Map(st.inputDelivery);
           st.inputDelivery.delete(id);
         }
       }
@@ -258,7 +249,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     if (runId) {
       const usage = parseTurnUsage(e.data);
       if (usage) {
-        st.turnUsages = new Map(st.turnUsages);
         st.turnUsages.set(runId, usage);
       }
     }
@@ -281,7 +271,6 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
     st.openRun = explicitRun;
     st.continuation = st.textPart = undefined;
     if (st.openRun && runOwner) {
-      st.runOwners = new Map(st.runOwners);
       st.runOwners.set(st.openRun, runOwner);
     }
     return;
@@ -291,12 +280,12 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
   if (e.type === "job.changed" && d.background === true) {
     if (typeof d.call_id === "string") {
-      st.backgroundCalls = new Map(st.backgroundCalls);
       st.backgroundCalls.set(d.call_id, String(d.state ?? "running"));
     }
     if (typeof d.origin_run_id === "string") st.backgroundRuns.add(d.origin_run_id);
   }
-  if (!TURN_TYPES(e.type) && !isQuotaWrapFinish(e) && !(e.type === "run.finished" && d.status === "failed" && blockerSummary(d.reason))) return;
+  if (!TURN_TYPES(e.type) && !isQuotaWrapFinish(e) && !(e.type === "run.finished" && d.status === "failed" && (blockerSummary(d.reason) || safetyBlockReason(d.reason)))
+    && !(e.type === "provider.warning" && SAFETY_RETRY_CODES.has(String(d.code ?? "")))) return;
 
   const byInput = typeof d.input_id === "string" ? st.inputs.get(d.input_id) : undefined;
   const callId = typeof d.call_id === "string" ? d.call_id : undefined;
@@ -332,28 +321,37 @@ function stepProjection(st: ProjectionAcc, e: DurableEvent): void {
   }
   if (who) {
     const prev = st.byOwner.get(who);
-    const next = prev ? [...prev, e] : [e];
-    st.byOwner = new Map(st.byOwner);
-    st.byOwner.set(who, next);
+    if (prev) prev.push(e);
+    else st.byOwner.set(who, [e]);
   }
   if (anchor) {
     const prev = st.byAnchor.get(anchor);
-    const next = prev ? [...prev, e] : [e];
-    st.byAnchor = new Map(st.byAnchor);
-    st.byAnchor.set(anchor, next);
+    if (prev) prev.push(e);
+    else st.byAnchor.set(anchor, [e]);
   }
   if (e.type === "message.part") {
     const mid = String(d.message_id ?? "");
+    // Live text contains a separator between model steps; durable parts do not.
+    // Track offsets in the existing append pass, not by rescanning a turn per delta.
+    const offset = st.partOffsets.get(mid) ?? { text: 0, reasoning: 0, anchor };
+    offset.anchor = anchor;
+    offset.step = d.step_id;
+    const length = String(d.text ?? "").length;
+    if (isText) {
+      if (offset.text && offset.textStep !== d.step_id) offset.text++;
+      offset.textStep = d.step_id;
+      offset.text += length;
+    } else {
+      offset.reasoning += length;
+    }
+    st.partOffsets.set(mid, offset);
     if (!st.partMessageIds.has(mid)) {
-      st.partMessageIds = new Set(st.partMessageIds);
       st.partMessageIds.add(mid);
     }
     if (who && !st.partTurns.has(who)) {
-      st.partTurns = new Set(st.partTurns);
       st.partTurns.add(who);
     }
     if (anchor && typeof d.message_id === "string" && !st.firstPartAnchor.has(d.message_id)) {
-      st.firstPartAnchor = new Map(st.firstPartAnchor);
       st.firstPartAnchor.set(d.message_id, anchor);
     }
   }
@@ -384,6 +382,7 @@ function projectionView(st: ProjectionAcc): SessionTimelineProjection {
     quotaDefaultBox: st.quotaDefaultBox,
     partTurns: st.partTurns,
     partMessageIds: st.partMessageIds,
+    partOffsets: st.partOffsets,
   };
 }
 
@@ -515,7 +514,25 @@ function extractReportText(d: Record<string, unknown>): string {
   return "";
 }
 
+type LiveTail = { messageId: string; text: string; reasoning: string };
+
+// Once a turn has durable parts the aggregate live card is hidden. Keep its
+// not-yet-committed suffix visible without inserting provisional cursor rows.
+export function pendingTurnTails(projection: SessionTimelineProjection, blocks: LiveBlock[]) {
+  const tails = new Map<string, LiveTail>();
+  for (const block of blocks) {
+    const offset = projection.partOffsets.get(block.message_id);
+    if (!offset?.anchor) continue;
+    const separator = offset.text && offset.textStep !== offset.step && block.text[offset.text] === "\n" ? 1 : 0;
+    const text = block.text.slice(offset.text + separator);
+    const reasoning = block.reasoning?.slice(offset.reasoning) ?? "";
+    if (text || reasoning) tails.set(offset.anchor, { messageId: block.message_id, text, reasoning });
+  }
+  return tails;
+}
+
 export interface TurnFlowOptions {
+  pending?: LiveTail;
   isPinnedOutside?: (seg: GroupChildSegment) => boolean;
   /** 运行中：最后一段思考留在分组外，实时可见 / While running keep the trailing reasoning outside groups. */
   liveTail?: boolean;
@@ -736,7 +753,8 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     st.dirtyCleaned = false;
     st.groupedCache.clear();
   }
-  const cacheKey = options?.isPinnedOutside ? "" : (options?.liveTail ? "live" : "settled");
+  const pending = options?.pending;
+  const cacheKey = options?.isPinnedOutside || pending ? "" : (options?.liveTail ? "live" : "settled");
   if (cacheKey) {
     const cached = st.groupedCache.get(cacheKey);
     if (cached) return cached;
@@ -755,7 +773,23 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     run = [];
   };
   const isPinned = options?.isPinnedOutside;
-  for (const seg of st.cleanedOut) {
+  let visible = st.cleanedOut;
+  if (pending) {
+    visible = [...visible];
+    const last = st.rawOut.at(-1);
+    for (const kind of ["reasoning", "text"] as const) {
+      if (!pending[kind]) continue;
+      const merge = last?.kind === kind && last.messageId === pending.messageId && !(kind === "text" && pending.reasoning);
+      // A new step after a tool has a live-only separator. Keep real
+      // newlines within a growing Markdown segment intact.
+      const suffix = kind === "text" && last?.kind === "tool" ? pending.text.replace(/^\n/, "") : pending[kind];
+      const raw = merge ? last.text + suffix : suffix;
+      const text = kind === "text" ? stripNotes(raw) : raw;
+      if (merge && st.cleanedByRaw.at(-1)) visible.pop();
+      if (text) visible.push({ kind, key: merge ? last.key : "live:" + kind, messageId: pending.messageId, text });
+    }
+  }
+  for (const seg of visible) {
     if ((seg.kind === "tool" || seg.kind === "reasoning") && !isPinned?.(seg)) {
       run.push(seg);
     } else {

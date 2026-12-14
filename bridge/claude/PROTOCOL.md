@@ -1,4 +1,4 @@
-# Claude Bridge 私有 Stdio JSON 行协议 / Claude Bridge Private Stdio JSON-Line Protocol (v1.0)
+# Claude Bridge 私有 Stdio JSON 行协议 / Claude Bridge Private Stdio JSON-Line Protocol — [protocol.json](protocol.json) (version, operations)
 
 ### Claude channel selection
 

@@ -802,14 +802,15 @@ async fn directory_queries_use_event_indexes() {
     for plan in &plans {
         let event_steps: Vec<&String> = plan.iter().filter(|step| step.contains(" e USING ") || step.contains("SCAN e")).collect();
         assert!(!event_steps.is_empty(), "{plan:#?}");
-        // 活动时间走 event_stream_activity_at 直接取第一行；其余只读 event_stream_gseq 的索引页。
+        // 用户最后发言走 quota_recent_user_input 部分索引取 MAX（每会话一行）；活动时间走 event_stream_activity_at 直接取第一行；其余只读 event_stream_gseq 的索引页。
         // 旧计划是按 stream_id 取出整个会话的事件行再排序（非覆盖的 event_stream_gseq）。
         // Activity reads the first row of event_stream_activity_at; everything else stays inside
         // event_stream_gseq. The old plan fetched every event row of the session and sorted it.
         for step in &event_steps {
             assert!(
                 step.starts_with("SEARCH e USING COVERING INDEX event_stream_gseq ")
-                    || (step.starts_with("SEARCH e USING ") && step.contains("INDEX event_stream_activity_at ")),
+                    || (step.starts_with("SEARCH e USING ") && step.contains("INDEX event_stream_activity_at "))
+                    || step.starts_with("SEARCH e USING INDEX quota_recent_user_input "),
                 "event lookup must not fetch or sort a session's events: {plan:#?}"
             );
         }

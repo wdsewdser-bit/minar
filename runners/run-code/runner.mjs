@@ -401,6 +401,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.glob", payload);
     },
+    subagent_wait: function subagent_wait({ names, mode, timeout_ms } = {}) {
+      return invokeHost("h.subagent_wait", { names, mode, timeout_ms });
+    },
     session_logs: function session_logs(opts = {}) {
       const { limit, only_errors, keyword } = opts;
       return invokeHost("h.session_logs", { limit, only_errors, keyword });
@@ -480,6 +483,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.write", payload);
     },
+    apply_patch: function apply_patch(patch) {
+      return invokeHost("h.apply_patch", { patch });
+    },
     bash: function bash(cmd, opts = {}) {
       const payload = { cmd };
       if (opts && typeof opts === "object") {
@@ -512,6 +518,7 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.shell !== undefined) payload.shell = opts.shell;
         if (opts.max_log_lines !== undefined) payload.max_log_lines = opts.max_log_lines;
         if (opts.port !== undefined) payload.port = opts.port;
+        if (opts.ready_timeout_ms !== undefined) payload.ready_timeout_ms = opts.ready_timeout_ms;
         if (opts.persist !== undefined) payload.persist = opts.persist;
       }
       return invokeHost("h.daemon_start", payload);

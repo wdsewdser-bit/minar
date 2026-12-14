@@ -8,6 +8,7 @@ mod hot_ipc;
 mod hot_managed;
 mod hot_process;
 mod hot_switch;
+mod ops;
 
 use std::{error::Error, future::Future, net::SocketAddr, path::PathBuf, pin::Pin, sync::Arc};
 
@@ -29,7 +30,18 @@ async fn main() -> CliResult {
     let command = args.next();
     match command.as_deref() {
         Some("backup") => std::process::exit(backup_verify::entry(&args.collect::<Vec<_>>())),
+        Some("vacuum") => {
+            let args: Vec<_> = args.collect();
+            match args.as_slice() {
+                [flag, dir] if flag == "--data-dir" && !dir.is_empty() => {
+                    Store::vacuum_database(std::path::Path::new(dir))?;
+                    Ok(())
+                }
+                _ => Err("Usage: harness vacuum --data-dir DIR (run while idle; allow 2x database size in free space)".into()),
+            }
+        }
         Some("build-commit") => build_identity::report(args.next()),
+        Some("ops") => ops::entry(args.collect()),
         Some("keeper") => keeper_entry(args.collect()).await,
         Some("deploy") => {
             let args: Vec<_> = args.collect();
@@ -117,6 +129,7 @@ async fn serve(mut args: std::iter::Skip<std::env::Args>, mut managed: Option<Br
     if port == 0 {
         return Err("serve requires a nonzero port".into());
     }
+    harness_providers::capabilities::set_model_data_dir(&data);
     let _keeper_owner = match keeper_ipc.as_deref() {
         Some(endpoint) if managed.is_none() => Some(hot::register_cold_brain(endpoint).await?),
         _ => None,

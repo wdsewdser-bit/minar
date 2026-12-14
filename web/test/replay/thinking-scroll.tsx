@@ -6,7 +6,38 @@ import "../../src/styles.css";
 
 const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
 const sampleText = (tag: string) => Array.from({ length: 120 }, (_, i) => tag + " line " + i + " abcdefghijklmnopqrstuvwxyz").join("\n");
-Object.assign(window, { replayThinkingScroll: async () => {
+Object.assign(window, { replayTurnClocks: () => {
+  const store = createAppStore();
+  let seq = 0;
+  const send = (turn: number, type: string, data: Record<string, unknown>) => {
+    const id = String(++seq);
+    store.dispatch({ type: "event.received", event: { event_id: id, seq: id, gseq: id, stream_id: "clock",
+      type, data, at_ms: seq, event_version: 1, run_id: "run-" + turn } });
+  };
+  // Stay inside SLOT_INITIAL_TAIL (24) so every turn is rendered; the point is that finished turns run no clock.
+  for (let i = 0; i <= 20; i++) {
+    send(i, "input.enqueued", { input_id: "i" + i, message_id: "m" + i, text: "turn " + i });
+    send(i, "run.started", { input_ids: ["i" + i] });
+    if (i < 20) send(i, "run.finished", { status: "succeeded" });
+  }
+  const clocks = new Set<number>();
+  const start = window.setInterval, stop = window.clearInterval;
+  window.setInterval = (fn, ms, ...args) => {
+    const id = start(fn, ms, ...args);
+    if (ms === 500) clocks.add(id);
+    return id;
+  };
+  window.clearInterval = id => { if (id !== undefined) clocks.delete(id); stop(id); };
+  try {
+    const dispose = render(() => <ReplayTimeline session={store.state().sessions.clock} />, document.querySelector("#root")!);
+    try {
+      const turns = document.querySelectorAll(".msg-user").length;
+      const running = clocks.size;
+      send(20, "run.finished", { status: "succeeded" });
+      return { turns, running, idle: clocks.size };
+    } finally { dispose(); }
+  } finally { window.setInterval = start; window.clearInterval = stop; }
+}, replayThinkingScroll: async () => {
   const store = createAppStore();
   let counter = 0;
   const record = (sid: string, seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({

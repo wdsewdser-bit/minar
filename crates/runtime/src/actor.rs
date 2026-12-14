@@ -75,6 +75,13 @@ use crate::tower::{
 };
 
 /// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
+/// Upper bound for automatic continuations of a truncated reply within one turn.
+const MAX_AUTO_CONTINUES: u32 = 3;
+/// Consecutive automatic retries after a provider safety-classifier block, per user message (turn).
+pub const MAX_SAFETY_RETRIES: u32 = 3;
+/// How long a cancelled turn may take to wind down before the actor force-finishes it.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+pub const RUN_FINISHED_REASON_TRUNCATED: &str = "truncated";
 pub const RUN_FINISHED_REASON_SUCCEEDED: &str = "succeeded";
 /// The wrap-up succeeded, but the original task is waiting for quota recovery.
 pub const RUN_FINISHED_REASON_QUOTA_PAUSED: &str = "quota_paused";
@@ -86,6 +93,8 @@ pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
 pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
 /// Prefix for a model-reported blocker in the durable run.finished reason.
 pub const RUN_FINISHED_REASON_BLOCKER_PREFIX: &str = "needs_human: ";
+/// Prefix for a model-confirmed safety block (report_safety_block) in the durable run.finished reason.
+pub const RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX: &str = "safety_block: ";
 /// 默认排队回合上限（防止无界队列内存增长）/ Default bounded queue capacity for pending turns.
 pub const DEFAULT_MAX_PENDING_TURNS: usize = 64;
 /// 关闭时等待已 abort 的步骤/工具任务退出的上限 / Bounded wait for aborted step/tool tasks.
@@ -141,6 +150,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     fn map_auto_effort(&self,_provider:&ProviderId,_model:&str,effort:ThinkingLevel)->Option<ThinkingLevel> {Some(effort)}
     fn auto_selection_still_enabled(&self,_session:&SessionId,_mode:harness_types::auto_tier::AutoTierMode)->bool {true}
     fn record_tier_decision(&self, _session:&SessionId, _run:&RunId, _message:Option<&MessageId>, _target:&ResolvedModelTarget, _decision:&harness_types::auto_tier::TierDecision) {}
+    /// Arm a one-shot switch to a fresh native window for the next request of this session (safety block).
+    /// Returns false when the host cannot switch windows for this route.
+    fn arm_safety_window_switch(&self, _session: &SessionId) -> bool { false }
     fn early_stop_enabled(&self) -> bool { false }
     fn early_stop_threshold(&self) -> f64 { harness_types::early_stop::DEFAULT_THRESHOLD }
     fn decide_early_stop(&self, _context: EarlyStopContext) -> BoxFuture<EarlyStopDecision> {
@@ -244,6 +256,18 @@ impl ToolExecResult {
         })
     }
 
+    /// A successful report_blocker / report_safety_block result: (tool name, text, durable run.finished reason).
+    pub fn reported_stop(&self) -> Option<(&'static str, String, String)> {
+        self.harness_notes.iter().find_map(|(source, text)| {
+            if self.is_error { return None; }
+            match source.as_str() {
+                "report_blocker" => Some(("report_blocker", text.clone(), format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{text}"))),
+                "report_safety_block" => Some(("report_safety_block", text.clone(), format!("{RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX}{text}"))),
+                _ => None,
+            }
+        })
+    }
+
     /// 构造 D4 行为软拒绝结果（独立分类，不计入工具失败或防滑坡升级）。
     /// Construct an isolated D4 BehaviorSoftReject result.
     pub fn behavior_soft_reject(reject: &crate::behavior_gate::BehaviorSoftReject) -> Self {
@@ -292,6 +316,9 @@ pub trait ToolRunner: Send + Sync + 'static {
         Err("runner cannot restore this wait".into())
     }
     fn has_background_work(&self)->bool {false}
+    fn blocks_window_handoff(&self) -> bool {
+        self.has_background_work() || self.bridge_job_registry().is_some_and(|jobs| jobs.blocks_handoff())
+    }
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
     fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
@@ -433,6 +460,10 @@ pub struct SessionActorConfig {
     pub router_config: TierRouterConfig,
     pub estimated_window_tokens: u64,
     pub max_steps_per_turn: usize,
+    /// Automatically continue a turn whose reply was cut off by an output limit. Off by default.
+    pub auto_continue_on_truncation: bool,
+    /// Automatically retry (up to MAX_SAFETY_RETRIES) when the provider's safety classifier blocks a reply. Main sessions only.
+    pub auto_retry_safety_block: bool,
     pub max_pending_turns: usize,
     in_turn_rollover_limit: Option<u64>,
     initial_prompt_prefix: Option<(Vec<String>, Value)>,
@@ -481,6 +512,8 @@ impl SessionActorConfig {
             // 只兜底失控循环：原生工具循环（AGY 网关、GPT 直连）的长任务一回合常超过 32 步，
             // 达到上限会把回合判为失败。/ Runaway guard only; long native-loop turns routinely exceed 32 steps.
             max_steps_per_turn: 1000,
+            auto_continue_on_truncation: false,
+            auto_retry_safety_block: false,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
             in_turn_rollover_limit: None,
             initial_prompt_prefix: None,
@@ -1136,6 +1169,8 @@ impl SessionActorHandle {
             last_canonical_input_usage,
             window_usage_source,
             max_steps_per_turn: config.max_steps_per_turn,
+            auto_continue_on_truncation: config.auto_continue_on_truncation,
+            auto_retry_safety_block: config.auto_retry_safety_block,
             in_turn_rollover_limit: config.in_turn_rollover_limit,
             max_pending_turns: config.max_pending_turns,
             backend,
@@ -1157,6 +1192,10 @@ impl SessionActorHandle {
             clock: config.clock,
             shutdown_status: shutdown_status_tx,
             pending_turns: VecDeque::new(),
+            safety_retry_count: 0,
+            safety_switch_pending: false,
+            safety_window_switched: false,
+            active_turn_resumed_by_safety_retry: false,
             preparing: None,
             active_turn: None,
             hot_cache_preserved: true,
@@ -1617,6 +1656,12 @@ struct StepModelOutput {
     observed_request_usage: bool,
     finished_normally: bool,
     batch_boundary_end: bool,
+    /// Set when the provider stopped because it hit an output limit (max_tokens / length).
+    #[serde(default)]
+    truncated: Option<String>,
+    /// Set when the provider's safety classifier stopped the reply (refusal / content_filter).
+    #[serde(default)]
+    safety_blocked: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1735,6 +1780,10 @@ macro_rules! active_turn {
             pending_verdict: Option<String>,
             input_control: Arc<crate::TurnInputControl>,
             end_reason: Option<&'static str>,
+            truncation: Option<String>,
+            auto_continues: u32,
+            safety_retries: u32,
+            cancel_deadline: Option<tokio::time::Instant>,
             dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
             reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
             cancel: CancellationToken,
@@ -1759,7 +1808,7 @@ macro_rules! active_turn {
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
                 ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample,
-                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None }
+                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None, truncation: None, auto_continues: 0, safety_retries: 0, cancel_deadline: None }
             }
         }
     }
@@ -1831,6 +1880,8 @@ struct SessionActor<B, T> {
     last_canonical_input_usage: Option<HandoffInputUsage>,
     window_usage_source: WindowUsageSource,
     max_steps_per_turn: usize,
+    auto_continue_on_truncation: bool,
+    auto_retry_safety_block: bool,
     in_turn_rollover_limit: Option<u64>,
     max_pending_turns: usize,
     backend: Arc<B>,
@@ -1852,6 +1903,13 @@ struct SessionActor<B, T> {
     clock: Arc<dyn Clock>,
     shutdown_status: watch::Sender<Option<Result<(), RuntimeError>>>,
     pending_turns: VecDeque<QueuedTurn>,
+    /// Session-level count of consecutive safety-block retries; reset by each user (non-notification) turn.
+    safety_retry_count: u32,
+    /// A window switch was armed after a bridge safety block and has not committed yet.
+    safety_switch_pending: bool,
+    /// This user message already moved to a new native window once because of a safety block.
+    safety_window_switched: bool,
+    active_turn_resumed_by_safety_retry: bool,
     preparing: Option<(QueuedTurn, oneshot::Receiver<TurnRequest>)>,
     active_turn: Option<ActiveTurn>,
     hot_cache_preserved: bool,
@@ -1937,8 +1995,15 @@ where
                     None => break,
                 },
                 Some(mut turn) => {
+                    // A cancelled turn that has not wound down by the deadline is force-finished.
+                    let cancel_deadline = turn.cancel.is_cancelled().then(|| {
+                        *turn.cancel_deadline.get_or_insert_with(|| tokio::time::Instant::now() + CANCEL_GRACE)
+                    });
                     tokio::select! {
                         biased;
+                        _ = tokio::time::sleep_until(cancel_deadline.unwrap_or_else(tokio::time::Instant::now)), if cancel_deadline.is_some() => {
+                            self.force_finish_cancelled(turn);
+                        }
                         maybe_cmd = rx.recv() => {
                             self.active_turn = Some(turn);
                             match maybe_cmd {
@@ -1992,6 +2057,23 @@ where
         if let Some(tx) = shutdown_reply {
             let _ = tx.send(());
         }
+    }
+
+    fn force_finish_cancelled(&mut self, mut turn: ActiveTurn) {
+        match &turn.phase {
+            InFlightPhase::RunningStep(h) => h.abort(),
+            InFlightPhase::RunningTools(h) => h.abort(),
+            InFlightPhase::ShadowConsult(_, h) => h.abort(),
+            InFlightPhase::DecidingEarlyStop(h) => h.abort(),
+            InFlightPhase::BeforeNextStep(_) => {}
+        }
+        eprintln!("session {} run {}: cancelled turn did not stop within {:?}; forcing it to finish", self.session_id, turn.run_id, CANCEL_GRACE);
+        turn.warnings.push(EphemeralNotification::ServerWarning {
+            code: "CANCEL_FORCED".into(),
+            message: "cancelled turn did not stop in time and was force-finished".into(),
+        });
+        self.close_open_tool_calls(&mut turn, Vec::new(), "cancelled: the turn was force-finished after the stop grace period");
+        self.finish_turn(turn, RunStatus::Cancelled, None);
     }
 
     fn invalidate_cache(&mut self, reason: &str) {
@@ -2057,7 +2139,7 @@ where
         if keeper.paused.is_some() { return None; }
         let checked = last_tick.max(start);
         // No current policy can also mean a transient hot-deploy fence.
-        let Some(p) = &self.cache_policy else { return Some(checked + Duration::from_secs(1)); };
+        let Some(p) = &self.cache_policy else { return Some(checked + Duration::from_secs(5)); };
         let elapsed = |at| checked.saturating_duration_since(at);
         let ttl = Duration::from_secs(p.ttl_secs).saturating_sub(elapsed(start));
         // Expiry was already observed; only fresh user/model work can establish
@@ -2065,8 +2147,9 @@ where
         if ttl.is_zero() { return None; }
         // Refresh dynamic quota/idle counters promptly while waiting or running a
         // background job, and at the existing 1s cadence once a probe is due.
-        let cap = if keeper.background_active || keeper.quota_wake_in_secs.is_some() { 1_000 } else { 15_000 };
+        let cap = if keeper.background_active || keeper.quota_wake_in_secs.is_some() { 5_000 } else { 15_000 };
         let delay = keeper.next_probe_in_ms(p, elapsed).unwrap_or(cap).clamp(1_000, cap);
+        // An idle session with nothing pending sleeps at the long cadence; only imminent work shortens it.
         Some(checked + ttl.min(Duration::from_millis(delay)))
     }
 
@@ -2165,8 +2248,7 @@ where
     }
 
     fn handoff_blocked_by_background(&self, provider: &ProviderId) -> bool {
-        self.is_claude_window(provider) && (self.tools.has_background_work()
-            || self.tools.bridge_job_registry().is_some_and(|jobs| !jobs.bridge_jobs_after(None).is_empty()))
+        self.is_claude_window(provider) && self.tools.blocks_window_handoff()
     }
 
     /// 最近一次 Claude 回合是否启用了回合内换窗 / Whether the latest Claude run had in-turn handoff.
@@ -2203,6 +2285,7 @@ where
             turn.events.extend(out.persisted_events.into_iter().map(|(_, ev)| ev));
             self.last_file_change_cut = out.sealed_checkpoint.file_change_cut;
             apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint, &mut self.tx_start_checkpoint, out.sealed_checkpoint);
+            if std::mem::take(&mut self.safety_switch_pending) { self.safety_window_switched = true; }
             self.window_messages = out.handoff.retained_messages;
             self.tx_start_checkpoint = None;
             self.exploration_basis_checkpoint = None;
@@ -2233,6 +2316,14 @@ where
             ActorCommand::SubmitTurn { request, mut deferred, reply } => {
                 let input_id = InputId(request.input_id.clone().unwrap_or_else(|| format!("input-{}", self.next_input_seq)));
                 self.next_input_seq += 1;
+                // A cache probe is background work: a user turn cancels it instead of queueing behind it.
+                if self.active_turn.is_none() && self.preparing.is_none() && request.job_notification_meta.is_none() {
+                    if let Some(probe) = self.cache_probe.take() {
+                        probe.cancel.cancel();
+                        drop(probe);
+                        self.publish_cache_status(false);
+                    }
+                }
                 // A probe occupies the generation slot, not the command loop.
                 let busy = self.active_turn.is_some() || self.preparing.is_some() || self.cache_probe.is_some();
                 if busy && self.pending_turns.len() >= self.max_pending_turns && request.job_notification_meta.is_none() {
@@ -2880,6 +2971,7 @@ where
         let cancel = CancellationToken::new();
         let notified_changes = queued.request.job_notification_meta.as_ref().and_then(|value| value["applied_file_changes"].as_u64()).unwrap_or(0) as usize;
         let explicit_squash = queued.request.explicit_squash_requested;
+        if queued.request.job_notification_meta.is_none() { self.safety_retry_count = 0; self.safety_window_switched = false; self.safety_switch_pending = false; }
         let mut turn = ActiveTurn {
             fence: FenceSlot::default(),
             native_arm: None,
@@ -2890,6 +2982,10 @@ where
             tool_boundary: false,
             input_control: Default::default(),
             end_reason: None,
+            truncation: None,
+            auto_continues: 0,
+            safety_retries: self.safety_retry_count,
+            cancel_deadline: None,
             closed_for_steer: false,
             dispatching: None,
             provider_failed: false,
@@ -3402,7 +3498,21 @@ where
     /// At a completed tool batch: whether the next queued input cannot join this run's next step
     /// (a job notice, an input with attachments or its own model, one accepted before this run).
     /// Such an input must not wait for the whole run, so the run ends here and it starts the next one.
-    fn queued_input_needs_its_own_run(&self, turn: &ActiveTurn) -> bool {
+    fn queued_input_needs_its_own_run(&mut self, turn: &ActiveTurn) -> bool {
+        // wait/list or a resume can settle a child while this tool batch is in flight.
+        // Do not end the active run for a now stale notice. Re-scan any unread siblings.
+        while let (Some(store), Some(head)) = (&self.store, self.pending_turns.front()) {
+            let request = &head.request;
+            if !request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent") { break; }
+            let pending = store.read_with(|db| harness_store::job_notifications::job_wake_allowed(
+                db, self.session_id.as_str(), &request.job_notification_ids, None, false, now_unix_ms_actor(),
+            ));
+            if !matches!(pending, Ok(false)) { break; }
+            let stale = self.pending_turns.pop_front().expect("checked front");
+            let _ = stale.reply.send(Err(RuntimeError::JobWakeDeferred));
+            if self.pending_turns.is_empty() { turn.input_control.clear_queue_waiting(); }
+            self.job_wake_deferred = true;
+        }
         let Some(head) = self.pending_turns.front() else { return false; };
         if turn.cancel.is_cancelled() || self.in_turn_rollover_limit.is_some()
             || self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) != InputBoundary::Api { return false; }
@@ -3528,7 +3638,7 @@ where
                     Err(err) => {
                         let msg = err.to_string();
                         let completed = self.backend.take_completed_tools(&self.session_id);
-                        let blocker = completed.iter().find_map(|(_, _, result)| result.reported_blocker().map(str::to_owned));
+                        let blocker = completed.iter().find_map(|(_, _, result)| result.reported_stop());
                         let safe_to_retry = completed.is_empty() && turn.tool_outputs.is_empty() && turn.applied_file_changes == 0 && turn.steps_executed == 1;
                         for (call,name,mut result) in completed {
                             self.archive_tool_images(&mut turn,call,&name,&result);
@@ -3536,13 +3646,21 @@ where
                             if let Some(status) = result.preflight_status { turn.preflight_status = Some(status); }
                             self.observe_tool_slump(&mut turn,&name,&mut result);
                         }
-                        if let Some(summary) = blocker {
-                            self.finish_native_blocker(turn, summary);
+                        if let Some(stop) = blocker {
+                            self.finish_native_blocker(turn, stop);
                             return;
                         }
                         if matches!(err, ProviderError::Cancelled) {
                             self.finish_turn(turn, RunStatus::Cancelled, None);
                             return;
+                        }
+                        if is_safety_block_error(&msg) {
+                            self.safety_retry_or_stop(&mut turn, true);
+                            if self.active_turn_resumed_by_safety_retry {
+                                self.active_turn_resumed_by_safety_retry = false;
+                                self.active_turn = Some(turn);
+                                return;
+                            }
                         }
                         if turn.slump_borrowed {
                             turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_FALLBACK".into(), message:format!("中档借调失败，已恢复原档{}；原因：{msg}", if safe_to_retry { "并继续本次请求" } else { "；已有工具执行，不自动重放，请继续对话" }) });
@@ -4059,18 +4177,64 @@ where
         escalation_record
     }
 
-    fn finish_native_blocker(&mut self, mut turn: ActiveTurn, summary: String) {
+    /// Queue an automatic retry after a safety-classifier block. Returns via the flag when the turn should continue.
+    /// `bridge_error`: the block surfaced as a transport error of the Claude bridge, whose classifier judges the whole
+    /// native window, so the retry first moves to a fresh native window (the manual window-switch path).
+    /// Otherwise (API refusal / content_filter) the blocked step is simply dropped from the next request.
+    fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, bridge_error: bool) {
+        self.active_turn_resumed_by_safety_retry = false;
+        if !self.auto_retry_safety_block || turn.cancel.is_cancelled() || !self.pending_turns.is_empty() { return; }
+        let stop = |turn: &mut ActiveTurn, code: &str, message: String| {
+            turn.events.push(PersistentEvent::ProviderWarning { code: code.into(), message: message.clone() });
+            turn.warnings.push(EphemeralNotification::ServerWarning { code: code.into(), message });
+        };
+        if bridge_error && self.safety_window_switched {
+            stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "新窗口仍被拦截，已停止；建议检查任务内容或开新会话 / Still blocked in the new window; stopped. Review the task or start a new session".into());
+            return;
+        }
+        if turn.safety_retries < MAX_SAFETY_RETRIES {
+            let k = turn.safety_retries + 1;
+            if bridge_error {
+                let can_switch = self.features.enable_claude_in_turn_handoff && self.features.enable_skeletal_handoff
+                    && self.tower_engine.is_some() && self.store.is_some();
+                if !can_switch || !self.backend.arm_safety_window_switch(&self.session_id) {
+                    stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
+                    return;
+                }
+                self.safety_switch_pending = true;
+            }
+            turn.safety_retries = k;
+            self.safety_retry_count = k;
+            let (notice, message) = if bridge_error {
+                (SAFETY_BLOCK_NOTICE_WINDOW, format!("回复被安全分类器拦截，已切换新窗口后重试（第 {k} 次） / Reply blocked by the safety classifier; retrying in a new window (attempt {k})"))
+            } else {
+                (SAFETY_BLOCK_NOTICE_API, format!("回复被安全分类器拦截，已丢弃被拦步骤并重试（第 {k} 次） / Reply blocked by the safety classifier; blocked step dropped, retrying (attempt {k})"))
+            };
+            turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                source: "safety_block".into(), text: notice.into(),
+            }], Provenance::CoreSynthetic));
+            turn.events.push(PersistentEvent::ProviderWarning { code: SAFETY_RETRY_CODE.into(), message: message.clone() });
+            turn.warnings.push(EphemeralNotification::ServerWarning { code: SAFETY_RETRY_CODE.into(), message });
+            self.before_next_step(turn);
+            self.active_turn_resumed_by_safety_retry = true;
+            return;
+        }
+        let n = turn.safety_retries + 1;
+        stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, format!("连续被拦截 {n} 次，已停止自动重试 / Blocked {n} times in a row; automatic retry stopped"));
+    }
+
+    fn finish_native_blocker(&mut self, mut turn: ActiveTurn, (source, text, reason): (&'static str, String, String)) {
         turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
-            source: "report_blocker".into(), text: summary.clone(),
+            source: source.into(), text,
         }], Provenance::CoreSynthetic));
-        self.finish_turn(turn, RunStatus::Failed, Some(format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}")));
+        self.finish_turn(turn, RunStatus::Failed, Some(reason));
     }
 
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
         let mut blocker = None;
         let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
         for (call, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
-            if blocker.is_none() { blocker = res.reported_blocker().map(str::to_owned); }
+            if blocker.is_none() { blocker = res.reported_stop(); }
             self.archive_tool_images(&mut turn,call,&name,&res);
             turn.applied_file_changes += res.applied_file_changes;
             turn.explicit_squash_requested |= res.squash_requested;
@@ -4081,6 +4245,7 @@ where
             self.observe_tool_slump(&mut turn, &name, &mut res);
         }
         self.record_tool_hot_files(step_hot_files);
+        let (assistant_len_before, reasoning_len_before) = (turn.assistant_text.len(), turn.reasoning_text.len());
         if !output.reasoning_text.is_empty() {
             if !turn.reasoning_text.is_empty() {
                 turn.reasoning_text.push('\n');
@@ -4094,12 +4259,52 @@ where
             turn.assistant_text.push_str(&output.text);
         }
 
-        if let Some(summary) = blocker {
-            self.finish_native_blocker(turn, summary);
+        if let Some(stop) = blocker {
+            self.finish_native_blocker(turn, stop);
             return;
         }
 
+        let mut output = output;
+        if output.safety_blocked {
+            // The blocked part must not run: drop any tool calls and keep only the visible text.
+            output.tool_calls.clear();
+            self.safety_retry_or_stop(&mut turn, false);
+            if self.active_turn_resumed_by_safety_retry {
+                // The blocked reply must not reach the next request or the persisted answer.
+                turn.assistant_text.truncate(assistant_len_before);
+                turn.reasoning_text.truncate(reasoning_len_before);
+            }
+            if self.active_turn_resumed_by_safety_retry {
+                self.active_turn_resumed_by_safety_retry = false;
+                self.active_turn = Some(turn);
+                return;
+            }
+        }
         if output.tool_calls.is_empty() {
+            if let Some(reason) = output.truncated.clone() {
+                if self.auto_continue_on_truncation && turn.auto_continues < MAX_AUTO_CONTINUES
+                    && !output.text.is_empty() && !turn.cancel.is_cancelled() && self.pending_turns.is_empty()
+                {
+                    turn.auto_continues += 1;
+                    let active = turn.last_executed_target.as_ref().expect("executed target").clone();
+                    let mut assistant_msg = self.make_message(
+                        Role::Assistant,
+                        vec![Block::Text { text: output.text.clone() }],
+                        Provenance::Model { provider_id: active.provider_id, model_id: active.model_id, tier: active.tier },
+                    );
+                    assistant_msg.native_items = output.native_items.clone();
+                    turn.messages.push(assistant_msg);
+                    turn.messages.push(self.make_message(Role::User, vec![Block::Text {
+                        text: "上一条回复因输出长度上限被截断，请从中断处继续，不要重复已写内容。".into(),
+                    }], Provenance::CoreSynthetic));
+                    self.before_next_step(&mut turn);
+                    self.active_turn = Some(turn);
+                    return;
+                }
+                turn.truncation = Some(reason);
+            } else {
+                turn.truncation = None;
+            }
             if output.batch_boundary_end { turn.end_reason = Some("batch_boundary"); }
             let (has_notes, note_only) = if self.in_turn_rollover_limit.is_some() {
                 let notes = extract_notes_with_seqs(&output.text, &self.features, &BTreeSet::new());
@@ -4270,17 +4475,28 @@ where
                     streak = None;
                     executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
                 } else {
-                    let res = tools_runner
-                        .execute_in_turn_controlled(
-                            &run_id,
-                            tc.call_id.clone(),
-                            tc.name.clone(),
-                            tc.input.clone(),
-                            cancel.child_token(),
-                            control.clone(),
-                        )
-                        .await;
-                    let stop_reason = res.reported_blocker().map(|summary| format!("{RUN_FINISHED_REASON_BLOCKER_PREFIX}{summary}"))
+                    // Each call runs in its own task so a panic is attributed to that call only.
+                    let mut inner = AbortOnDrop(tokio::spawn({
+                        let runner = Arc::clone(&tools_runner);
+                        let (run_id, call_id, name, input) = (run_id.clone(), tc.call_id.clone(), tc.name.clone(), tc.input.clone());
+                        let (token, control) = (cancel.child_token(), control.clone());
+                        async move { runner.execute_in_turn_controlled(&run_id, call_id, name, input, token, control).await }
+                    }));
+                    let mut panicked = None;
+                    let res = match (&mut inner.0).await {
+                        Ok(res) => res,
+                        Err(error) if error.is_panic() => {
+                            let panic = error.into_panic();
+                            let detail = panic.downcast_ref::<&str>().map(|s| (*s).to_owned())
+                                .or_else(|| panic.downcast_ref::<String>().cloned())
+                                .unwrap_or_else(|| "non-string panic payload".into());
+                            let message = format!("tool {} panicked: {detail}", tc.name);
+                            panicked = Some(format!("tool task panicked: {message}"));
+                            ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(format!("TOOL_PANICKED: {message}")) }
+                        }
+                        Err(error) => ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(format!("TOOL_ABORTED: {error}")) },
+                    };
+                    let stop_reason = panicked.or_else(|| res.reported_stop().map(|(_, _, reason)| reason))
                         .or_else(|| ToolFailureStreak::observe(&mut streak, &tc, &res));
                     executed.push((tc, res));
                     if stop_reason.is_some() {
@@ -4382,8 +4598,16 @@ where
 
         // 只读探查保护与空闲边界 Squash 裁决；非 Succeeded 回合不触发只读拒绝对话，也不 Squash。
         let squash_decision = if status == RunStatus::Succeeded && turn.end_reason.is_none() {
+            // Automatic compression belongs to the window controller. Explicit
+            // transaction cuts remain available; without a tower, keep legacy squash.
+            let mut features = self.features.clone();
+            if !turn.explicit_squash_requested && features.enable_skeletal_handoff
+                && self.tower_engine.as_ref().is_some_and(|t| t.config().auto_handoff_on_force)
+            {
+                features.enable_rewind_squash = false;
+            }
             evaluate_idle_squash_policy(&IdleSquashContext {
-                features: self.features.clone(),
+                features,
                 capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
                 has_tx_start_checkpoint: turn.request.has_tx_start_checkpoint,
                 applied_file_changes: turn.applied_file_changes,
@@ -4437,6 +4661,7 @@ where
             RunStatus::Succeeded if is_empty_response => {
                 RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
             }
+            RunStatus::Succeeded if turn.truncation.is_some() => RUN_FINISHED_REASON_TRUNCATED.to_string(),
             RunStatus::Succeeded => RUN_FINISHED_REASON_SUCCEEDED.to_string(),
             RunStatus::Cancelled => error
                 .clone()
@@ -4458,9 +4683,14 @@ where
             pending_input_ids,
             reverted_to_baseline_tier: reverted_tier_name,
             usage: None,
+            truncation: if status == RunStatus::Succeeded { turn.truncation.clone() } else { None },
         };
+        if error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX)) {
+            // The model confirmed the block: later non-user turns of this session must not auto-retry.
+            self.safety_retry_count = MAX_SAFETY_RETRIES;
+        }
         let reported_blocker = status == RunStatus::Failed
-            && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX));
+            && error.as_deref().is_some_and(|reason| reason.starts_with(RUN_FINISHED_REASON_BLOCKER_PREFIX) || reason.starts_with(RUN_FINISHED_REASON_SAFETY_BLOCK_PREFIX));
         let notification_turn = !turn.request.job_notification_ids.is_empty();
         let lead_member_wake = self.is_lead_member_wake(&turn.request);
         let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
@@ -4661,6 +4891,7 @@ where
                         }
                     }
                     Err(err) => {
+                        eprintln!("store turn commit failed for {}/{}: {err}", self.session_id, turn.run_id);
                         if notification_turn {
                             // No queued user turn may seal ahead of an uncommitted wake.
                             // The durable notice remains pending for recovery.
@@ -5770,6 +6001,12 @@ where
     }
 }
 
+/// Aborts the wrapped task when dropped, so cancelling a batch also stops its in-flight call.
+struct AbortOnDrop<T>(JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) { self.0.abort(); }
+}
+
 enum InFlightDone {
     ParkedCancelled,
     EarlyStop(EarlyStopContext, EarlyStopDecision),
@@ -5981,6 +6218,37 @@ async fn execute_backend_step<B: RuntimeBackend>(
         cache_observations, fence, StepModelOutput::default(), false).await
 }
 
+const SAFETY_RETRY_CODE: &str = "SAFETY_BLOCK_RETRY";
+const SAFETY_RETRY_EXHAUSTED_CODE: &str = "SAFETY_BLOCK_RETRY_EXHAUSTED";
+const SAFETY_BLOCK_NOTICE_WINDOW: &str = "上一次请求被提供方安全策略拦截，已切换到新窗口，请根据台账继续原来的工作；若确认任务本身不该做，调用 report_safety_block 说明原因并停止。\n\nThe previous request was blocked by the provider's safety policy and you are now in a new window. Continue the original work from the ledger; if you are sure the task itself should not be done, call report_safety_block with the reason and stop.";
+const SAFETY_BLOCK_NOTICE_API: &str = "上一次请求被提供方安全策略拦截，被拦的那一步已丢弃。请根据台账继续原来的工作；若确认任务本身不该做，调用 report_safety_block 说明原因并停止。\n\nThe previous request was blocked by the provider's safety policy and that step was discarded. Continue the original work from the ledger; if you are sure the task itself should not be done, call report_safety_block with the reason and stop.";
+
+/// A failed request whose error text is the provider's safety-classifier block
+/// (Claude Code CLI bridge: "API Error: ... safeguards flagged this message (https://www.anthropic.com/legal/aup)").
+fn is_safety_block_error(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("safeguards flagged") || m.contains("anthropic.com/legal/aup")
+}
+
+/// A provider stop that means the safety classifier blocked the reply
+/// (Anthropic stop_reason "refusal"; OpenAI finish_reason / incomplete_details.reason "content_filter").
+fn is_safety_block(finish_reason: &str, native: Option<&str>) -> bool {
+    [finish_reason, native.unwrap_or("")].iter().any(|raw| matches!(raw.to_ascii_lowercase().as_str(), "refusal" | "content_filter"))
+}
+
+/// Maps a provider stop/finish reason that means "output limit hit" to a stable label.
+fn truncation_reason(finish_reason: &str, native: Option<&str>) -> Option<String> {
+    for raw in [finish_reason, native.unwrap_or("")] {
+        match raw.to_ascii_lowercase().as_str() {
+            "length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded" => {
+                return Some(raw.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 async fn collect_step(
     mut stream: ModelStream, cancel: CancellationToken,
     mut meter: hot::StepMeter, store: Option<Arc<Store>>,
@@ -5991,7 +6259,7 @@ async fn collect_step(
 
     let StepModelOutput { mut text, mut final_window_text_start, mut reasoning_text, mut native_items,
         mut tool_calls, mut last_usage, mut observed_request_usage, mut finished_normally,
-        mut batch_boundary_end } = initial;
+        mut batch_boundary_end, mut truncated, mut safety_blocked } = initial;
 
     loop {
         let next_item = tokio::select! {
@@ -6015,7 +6283,7 @@ async fn collect_step(
                         output: StepModelOutput { text: text.clone(), final_window_text_start,
                             reasoning_text: reasoning_text.clone(), native_items: native_items.clone(),
                             tool_calls: tool_calls.clone(), last_usage: last_usage.clone(),
-                            observed_request_usage, finished_normally, batch_boundary_end },
+                            observed_request_usage, finished_normally, batch_boundary_end, truncated: truncated.clone(), safety_blocked },
                         meter_usage: meter.usage.clone(), partial: meter.usage_is_partial,
                         actual_model: meter.actual_model.clone(), has_usage_checkpoints };
                     let wake = fence.park(deploy_id, snapshot);
@@ -6143,6 +6411,8 @@ async fn collect_step(
             Some(Ok(ModelEvent::Finished { finish_reason, native_finish_reason })) => {
                 batch_boundary_end = native_finish_reason.as_deref() == Some("harness_batch_boundary_end");
                 finished_normally = matches!(finish_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
+                truncated = truncation_reason(&finish_reason, native_finish_reason.as_deref());
+                safety_blocked = is_safety_block(&finish_reason, native_finish_reason.as_deref());
                 break;
             }
             None => break,
@@ -6163,6 +6433,8 @@ async fn collect_step(
         observed_request_usage,
         finished_normally,
         batch_boundary_end,
+        truncated,
+        safety_blocked,
     })
 }
 

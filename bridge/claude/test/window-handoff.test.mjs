@@ -113,7 +113,8 @@ test('an unconfirmed stopped batch is reported explicitly instead of resuming si
 
 
 const pixel = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'aW1hZ2U=' } };
-async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, inputPrompt, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
+async function exercise({ failCandidate = false, rejectCommit = false, enabled = true, limit = 1000, retryHard = false, automatic = false, exhausted = false, resumed: resumedOpt = false, safety = false, resumeInputTokens, ledgerRejected, switchRejected, withImage = false, inputPrompt, systemPrompt = 'Prefix bytes\n\n固定', commitBodyLimit = Infinity, teamText } = {}) {
+  const resumed = resumedOpt || safety;
   const calls = [], ops = [], events = [];
   const teamOps = [], candidatePrompts = [], ordinaryPrompts = [];
   let sentThrough = 0, executionCount = 0;
@@ -146,7 +147,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
     const data = ledgerRejected && args.op === 'prepare' ? { switch: false, ledger_rejected: ledgerRejected }
       : switchRejected && args.op === 'prepare' ? { switch: false, switch_rejected: switchRejected }
       : exhausted && args.op === 'prepare' ? { switch: false, budget_exhausted: true }
-      : args.op === 'prepare' || args.op === 'prepare_auto' || args.op === 'prepare_resume' ? {
+      : args.op === 'prepare' || args.op === 'prepare_auto' || args.op === 'prepare_resume' || args.op === 'prepare_safety' ? {
       switch: args.op === 'prepare_auto' || args.native === 'old-native', token: 'proposal-1', old: 'old-native',
       limit_tokens: limit, forced: retryHard && ops.some(op => op.op === 'failed'),
       prompt: automatic ? '已换窗。只做账本中的 next_step，不要重做已完成的工作。' : 'Continue, earlier action already completed' }
@@ -206,7 +207,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
   })() });
   const config = mkdtempSync(join(tmpdir(), 'resume-config-'));
   const project = join(config, 'projects', config.replace(/[^a-zA-Z0-9]/g, '-'));
-  if (resumed && resumeInputTokens === undefined) {
+  if (resumed && !safety && resumeInputTokens === undefined) {
     mkdirSync(project, { recursive: true });
     const row = (type, extra) => JSON.stringify({ type, message: { id: 'old', model: 'claude-haiku-5-5', usage }, ...extra }) + '\n';
     writeFileSync(join(project, 'old-native.jsonl'),
@@ -219,7 +220,7 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       mcp_servers: server('base'),
       ...(teamText === undefined ? {} : {team_updates_endpoint: 'http://127.0.0.1:' + endpoint.address().port + '/team'}),
       ...(resumed ? { env: { CLAUDE_CONFIG_DIR: config } } : {}), ...(enabled ? { context_handoff: {
-        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumed, resume_input_tokens: resumeInputTokens,
+        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk', after_turn: automatic, on_resume: resumedOpt, safety_switch: safety, resume_input_tokens: resumeInputTokens,
       } } : {}) });
     if (automatic && failCandidate) {
       await assert.rejects(turn.completion, { code: 'AUTO_HANDOFF_FAILED' });
@@ -337,6 +338,15 @@ test('an oversized resumed child switches before its first request', async () =>
   assert.deepEqual(ops.map(op => op.op), ['enabled', 'prepare_resume', 'commit', 'observe', 'complete']);
   assert.equal(ops[1].native, 'old-native');
   assert.equal(ops[1].tokens, 305);
+  assert.equal(summary.session_id, 'new-native');
+});
+
+test('a safety block switches to a fresh window before the first request and never resumes the old one', async () => {
+  const { calls, ops, summary } = await exercise({ safety: true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].resume, undefined);
+  assert.deepEqual(ops.map(op => op.op), ['enabled', 'prepare_safety', 'commit', 'observe', 'complete']);
+  assert.equal(ops[1].native, 'old-native');
   assert.equal(summary.session_id, 'new-native');
 });
 

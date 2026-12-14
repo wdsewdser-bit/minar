@@ -53,6 +53,7 @@ pub(crate) async fn entry(args: Vec<String>) -> Result<(), Box<dyn Error>> {
         ));
         let result = match startup.await {
             Ok(active) => {
+                active.supervise();
                 let _ = manager.set(active);
                 tokio::signal::ctrl_c().await
             }
@@ -248,6 +249,11 @@ pub(crate) async fn queue_deploy(
 }
 
 pub(crate) async fn request(endpoint: &str, msg: &Value) -> io::Result<Value> {
+    tokio::time::timeout(std::time::Duration::from_secs(20), request_inner(endpoint, msg))
+        .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
+}
+
+pub(crate) async fn request_inner(endpoint: &str, msg: &Value) -> io::Result<Value> {
     let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
     link.get_mut()
         .write_all(format!("{msg}\n").as_bytes())
@@ -286,6 +292,11 @@ impl KeeperClaudeRunner {
 }
 
 async fn open_link(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
+    tokio::time::timeout(std::time::Duration::from_secs(20), open_link_inner(endpoint, command))
+        .await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "keeper response deadline"))?
+}
+
+async fn open_link_inner(endpoint: &str, command: &Value) -> io::Result<BufReader<hot_ipc::Stream>> {
     let mut link = BufReader::new(hot_ipc::connect(endpoint).await?);
     link.get_mut()
         .write_all(format!("{command}\n").as_bytes())
@@ -466,8 +477,8 @@ impl KeeperClaudeRunner {
                 });
             })
             .map_err(transport)?;
-        wait.recv()
-            .map_err(|_| transport(io::Error::from(io::ErrorKind::BrokenPipe)))?
+        wait.recv_timeout(std::time::Duration::from_secs(45))
+            .map_err(|e| transport(io::Error::other(e)))?
             .map_err(transport)?;
         Ok(SpawnedClaudeBridge {
             stdin: Box::new(BridgeInput(input)),

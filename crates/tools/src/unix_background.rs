@@ -91,15 +91,15 @@ impl Record {
         for saved in std::iter::once(&self.group).chain(&self.members) {
             if let Some(current) = live.iter().find(|m| m.pid == saved.pid) {
                 if current.start != saved.start {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "background process start time differs from registration"));
+                    // A reused leader identifies a different group. Other PIDs can churn.
+                    if saved.pid == pgid { return Ok(false); }
+                    continue;
                 }
                 verified = true;
             }
         }
-        if !verified {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "background group has no verifiable registered member"));
-        }
-        Ok(true)
+        // Never signal an unrelated group. A successful scan with no match is stale.
+        Ok(verified)
     }
 }
 
@@ -116,11 +116,7 @@ impl Registry {
         fs::create_dir_all(&dir)?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("lock"))?;
         lock.lock()?;
-        let records = match fs::read(dir.join(REGISTRY)) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
+        let records = crate::process_guard::load_records(&dir.join(REGISTRY))?;
         Ok(Self { dir, _lock: lock, boot_id: boot_id()?, records })
     }
 

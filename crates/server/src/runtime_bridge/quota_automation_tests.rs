@@ -1047,6 +1047,33 @@ async fn start_pinned(f: &Fixture, sid: &str, name: &str) -> (String, Arc<tokio:
 }
 
 #[harness_fixture_test::test]
+async fn persistent_quota_unknown_429_backs_off_once_per_deadline() {
+    let f = Fixture::new();
+    let rt = &f.service;
+    rt.registry.chatgpt.set_test_account("source");
+    let sid = persistent_session(&f, "unknown-reset");
+    let (run, gate) = start_pinned(&f, &sid, "compute").await;
+    let reject = || schedule_rejection(&rt.registry, &sid, &run, &ProviderError::RateLimited {
+        message: format!("HTTP 429 {}", json!({"quota_exhausted":true})), retry_after_ms: None,
+    }).unwrap();
+    let now = auth::now_ms();
+    assert!(reject());
+    let first = wait_reset(&rt.store, &sid).unwrap();
+    assert!((now + 300_000..=auth::now_ms() + 300_000).contains(&first));
+    assert!(reject());
+    assert_eq!(wait_reset(&rt.store, &sid), Some(first));
+    rt.store.write_with(|tx,_| {
+        tx.execute("UPDATE meta SET value_json=json_set(value_json,'$.until',0) WHERE key GLOB 'quota_backoff:*'", [])?;
+        Ok(())
+    }).unwrap();
+    let retry = auth::now_ms();
+    assert!(reject());
+    assert!((retry + 600_000..=auth::now_ms() + 600_000).contains(&wait_reset(&rt.store, &sid).unwrap()));
+    gate.notify_one();
+    finished(&f, &sid, 1).await;
+}
+
+#[harness_fixture_test::test]
 async fn persistent_quota_handoff_rejection_reserves_once_then_wakes_fresh_native_turn_after_restart() {
     let f = Fixture::new();
     let rt = &f.service;

@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 
 import { waitForClaude } from './deploy-readiness.mjs';
 const args = process.argv.slice(2);
-const requireClaudeReady = args.at(-1) === '--require-claude-ready';
-if (requireClaudeReady) args.pop();
+const requireClaudeReady = args.at(-1) !== '--skip-claude-ready';
+if (!requireClaudeReady || args.at(-1) === '--require-claude-ready') args.pop();
 const [portText, keyFile, expectedCommit] = args;
 const deadline = setTimeout(() => { console.error('Headless smoke timed out'); process.exit(1); }, requireClaudeReady ? 70_000 : 30_000);
 let socket;

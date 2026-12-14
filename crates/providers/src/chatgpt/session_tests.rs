@@ -107,6 +107,16 @@ mod rotation {
     }
 
     #[tokio::test]
+    async fn auto_rotation_skips_rejected_login() {
+        let (s, http) = fixture(vec![]).await;
+        let rejected = s.active().unwrap();
+        rejected.auth.invalidate().await;
+        assert!(start(&s).await.is_ok());
+        assert!(rejected.needs_login.load(Ordering::Acquire));
+        assert_eq!(*http.sent.lock().unwrap(), ["bob"]);
+    }
+
+    #[tokio::test]
     async fn rotates_and_retries_once_on_quota_exhaustion() {
         let (s, http) = fixture(vec!["alice"]).await;
         let mut stream = start(&s).await.unwrap();
@@ -271,7 +281,7 @@ mod rotation {
         assert!(s.reserve_with(&old, 90, &blocked, confirm).await.is_none());
         s.set_auto_rotate(true).await.unwrap();
         let reserve = s.reserve_with(&old, 90, &blocked, confirm).await.unwrap();
-        s.accounts.lock().unwrap().entries[1].record.cooldown = Some(Cooldown { until:quota_now_ms()+60_000, estimated:false });
+        s.accounts.lock().unwrap().entries[1].record.cooldown = Some(Cooldown { until:quota_now_ms()+60_000, estimated:false, attempts:0 });
         assert!(!s.activate_persistent_handoff(reserve).unwrap());
         assert_eq!(s.current_account_key(), Some(old));
         assert!(http.sent.lock().unwrap().is_empty());

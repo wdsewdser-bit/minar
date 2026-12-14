@@ -23,7 +23,7 @@ use crate::capabilities::{
     ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
-    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec,
+    open_model_stream, RetrySignal, HttpRequestSpec,
     HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
@@ -253,15 +253,12 @@ impl RequestProvider for ResponsesProvider {
                 ],
                 body,
             };
-            let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
-            let mut decoder = ResponsesStreamDecoder::new(bucket);
-            decoder.read_openai_cache_writes = read_openai_cache_writes;
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(
-                resp.stream,
-                decoder,
-                cancel,
-                idle_timeout,
-            ))
+            open_model_stream(transport, spec, retry_policy, cancel, idle_timeout, move |signal| {
+                let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
+                decoder.retry_signal = signal;
+                decoder.read_openai_cache_writes = read_openai_cache_writes;
+                decoder
+            }).await
         })
     }
 }
@@ -555,6 +552,7 @@ pub struct ResponsesStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     active_calls: BTreeMap<String, ActiveFunctionCall>,
     refusals: BTreeMap<(u64, u64), String>,
+    retry_signal: RetrySignal,
     saw_any_event: bool,
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,
@@ -569,6 +567,7 @@ impl ResponsesStreamDecoder {
             observed_id: None,
             active_calls: BTreeMap::new(),
             refusals: BTreeMap::new(),
+            retry_signal: RetrySignal::default(),
             saw_any_event: false,
             saw_terminal_event: false,
             requested_service_tier: None,
@@ -978,6 +977,7 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                     ("response.incomplete", Some("max_output_tokens")) => "length".to_owned(),
                     ("response.incomplete", Some(r)) => r.to_owned(),
                     ("response.incomplete", None) => "incomplete".to_owned(),
+                    _ if self.refusals.values().any(|r| !r.is_empty()) => "refusal".to_owned(),
                     _ => "stop".to_owned(),
                 };
                 out.push(ModelEvent::Finished {
@@ -994,6 +994,9 @@ impl SseEventDecoder for ResponsesStreamDecoder {
                         .flatten()
                         .find_map(|node| node.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()))
                 };
+                if matches!(field("code"), Some("server_error" | "internal_server_error" | "rate_limit_exceeded" | "overloaded" | "service_unavailable" | "timeout")) {
+                    self.retry_signal.reject();
+                }
                 let message = match (field("message"), field("code")) {
                     (Some(msg), Some(code)) if !msg.contains(code) => format!("{msg} ({code})"),
                     (Some(msg), _) => msg.to_owned(),

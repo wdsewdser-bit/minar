@@ -1814,6 +1814,15 @@ fn execute_store_revert_inner(
 
     let context_changed = do_context && latest_ctx.window_messages.iter().map(|m|&m.id).collect::<Vec<_>>()
         != base_active_messages.iter().map(|m|&m.id).collect::<Vec<_>>();
+    // The reconstructed window omits turns that never sealed a checkpoint (failed runs) and
+    // everything before a window change, yet those messages are still visible on the timeline.
+    // A context revert must be able to retire them (is_squashed) even if the window is unchanged.
+    let timeline_changed = do_context && !context_changed && store.read_with(|c| Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message WHERE session_id=?1 AND finalized_seq>?2
+           AND is_squashed=0 AND role IN ('user','assistant'))",
+        (req.session_id.as_str(), resolved.through_seq as i64), |r| r.get::<_, bool>(0),
+    )?))?;
+    let context_changed = context_changed || timeline_changed;
     let files_changed = prepared_files.as_ref().is_some_and(|(prepared,conflicts)|!prepared.is_empty()||!conflicts.is_empty());
     if !context_changed && !files_changed {
         return Err(RuntimeError::InvalidArgument("NOTHING_TO_REVERT: 没有可回退的内容".into()));
@@ -2317,6 +2326,22 @@ pub(crate) fn execute_store_rewind_squash_with_job_withdrawal(
     execute_store_rewind_squash_inner(store,req,Some(cutoff))
 }
 
+// Count only hunk bodies: the two file headers are not edits.
+fn squash_line_counts(diff: &str) -> (u32, u32) {
+    let mut counts = (0, 0);
+    for line in diff.lines().skip_while(|line| !line.starts_with("@@ ")) {
+        if line.starts_with('+') { counts.0 += 1; }
+        if line.starts_with('-') { counts.1 += 1; }
+    }
+    counts
+}
+
+#[test]
+fn squash_counts_changed_lines_only() {
+    let diff = harness_tools::files::build_unified_diff("a", "a\n--- old\nz\n", "a\n+++ new\nx\nz\n");
+    assert_eq!(squash_line_counts(&diff), (2, 1));
+}
+
 fn execute_store_rewind_squash_inner(
     store: &Store, req: &StoreRewindSquashRequest, withdraw_after: Option<u64>,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
@@ -2327,12 +2352,14 @@ fn execute_store_rewind_squash_inner(
             let before=change.before_blob_hash.as_ref().map(|h|store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
             let after=change.after_blob_hash.as_ref().map(|h|store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
             let before=String::from_utf8_lossy(&before); let after=String::from_utf8_lossy(&after);
+            let diff = harness_tools::files::build_unified_diff(&change.path_display, &before, &after);
+            let (lines_added, lines_removed) = squash_line_counts(&diff);
             input.file_diffs.push(harness_context::SquashedFileDiff {
                 path: change.path_display, operation: change.operation,
                 pre_rev_short: change.before_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
                 post_rev_short: change.after_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
-                lines_added: after.lines().count() as u32, lines_removed: before.lines().count() as u32,
-                unified_diff_excerpt: format!("--- snapshot before\n{}\n+++ snapshot after\n{}",before.chars().take(harness_context::SQUASH_EXCERPT_SIDE_CHARS).collect::<String>(),after.chars().take(harness_context::SQUASH_EXCERPT_SIDE_CHARS).collect::<String>()),
+                lines_added, lines_removed,
+                unified_diff_excerpt: diff.chars().take(2 * harness_context::SQUASH_EXCERPT_SIDE_CHARS).collect(),
             });
         }
     }

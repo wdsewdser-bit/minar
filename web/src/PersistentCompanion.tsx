@@ -1,3 +1,4 @@
+import { visibleTimer } from "./visibility.ts";
 import { Show, createSignal, onCleanup, onMount } from "solid-js";
 import { Dialog } from "./ui.tsx";
 import {
@@ -59,10 +60,10 @@ export function PersistentCompanion(props: { csrf: string }) {
   };
   onMount(() => {
     void refresh();
-    const timer = window.setInterval(() => {
+    const timer = visibleTimer(() => {
       if (!busy() && (open() || active() || snapshot()?.check === "checking")) void refresh();
     }, 900);
-    onCleanup(() => { window.clearInterval(timer); lifecycle.abort(); });
+    onCleanup(() => { timer(); lifecycle.abort(); });
   });
   const act = async (body: Action) => {
     if (busy()) return;

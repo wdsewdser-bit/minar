@@ -9,12 +9,30 @@ use tokio::time::Instant;
 
 const FRONT_RUN_CODE_MS: u64 = 600_000;
 const MAX_FOREGROUND_WAIT_MS: u64 = 600_000;
+const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
 const MAX_JOB_WAIT_MS: u64 = 600_000;
 const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
+// The slot can change hands while a call is queued. Read its current owner
+// at timeout, not a snapshot taken when joining the queue.
+pub(crate) type LaneOwner = Arc<Mutex<String>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct QueueWait {
+    pub(crate) waiting_on: Arc<Mutex<Option<LaneOwner>>>,
+    pub(crate) promotion_failed: CancellationToken,
+}
+
+impl QueueWait {
+    pub(crate) fn blocker(&self) -> Option<String> {
+        self.waiting_on.lock().unwrap().as_ref().map(|owner| owner.lock().unwrap().clone())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RunningJob {
+    pub(crate) queue: QueueWait,
     pub(crate) id: JobId,
     pub(crate) origin: RunId,
     pub(crate) execution: harness_tools::jobs::JobExecution,
@@ -77,7 +95,7 @@ pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
 }
 
 pub(crate) fn job_schema() -> Value {
-    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait. Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
+    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. A keeper-backed h.daemon_start also returns a job_id for status/wait (exit status only; h.daemon_logs for logs). Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait (default 30000 ms). Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
 }
 
 pub(crate) fn failure(msg: &str) -> ToolExecResult {
@@ -101,7 +119,19 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
     data["output"] = if action == "wait" {
         json!(data["output_refs"][0]["blake3"].as_str().and_then(|hash| store.get_blob(hash).ok().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()))
     } else { Value::Null };
+    if let Some(output) = data["output"].as_str() {
+        data["output"] = json!(job_model_output(output));
+    }
     ToolExecResult::ok_readonly(data.to_string())
+}
+
+fn job_model_output(text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        if value.get("stdout").is_some() && value.get("stderr").is_some() {
+            return harness_tools::output_limit::bash_model_output(text);
+        }
+    }
+    text.to_owned()
 }
 
 /// The model now knows how this job ended, so its finished-job notice must not cut the running turn short.
@@ -140,7 +170,7 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
             return failure("wait_ms is only valid for wait and must be between 1 and 600000");
         };
         Some(Instant::now() + Duration::from_millis(ms))
-    } else { None };
+    } else { (action == "wait").then(|| Instant::now() + Duration::from_millis(DEFAULT_JOB_WAIT_MS)) };
     if id.as_str().starts_with("notif-daemon-") && jobs.supports_keeper_jobs() {
         return keeper_wait::control(store, sid, jobs, args, cancel, input, call).await;
     }
@@ -175,7 +205,7 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
             return match jobs.result(&id) {
                 Some((record, output)) => {
                     result_was_read(store, sid, &id);
-                    ToolExecResult::ok_readonly(json!({"job":record,"output":output}).to_string())
+                    ToolExecResult::ok_readonly(json!({"job":record,"output":output.as_deref().map(job_model_output)}).to_string())
                 }
                 None => durable_control(store, sid, &id, action),
             };
@@ -288,21 +318,41 @@ pub(crate) async fn dispatch(
     let progress = harness_tools::jobs::JobOutputTail::default();
     let full_output = Arc::new(Mutex::new(None));
     let exec_status = Arc::new(Mutex::new(None));
-    let context = RunningJob { id: id.clone(), origin: turn.run_id(), execution, progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
+    let queue = QueueWait::default();
+    let context = RunningJob { queue: queue.clone(), id: id.clone(), origin: turn.run_id(), execution, progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
     let call_id = call_id.clone();
     let name = name.to_owned();
     let mut args = args.clone();
     args["timeout_ms"] = json!(timeout.unwrap_or(BACKGROUND_DEFAULT_MS));
     let native_cancel = cancel.clone();
     let origin_cancel = turn.parent.clone();
+    // Total-lifetime watchdog for a detached run_code: its own timeout plus twice the runner's
+    // outer grace. It covers time spent queued or stuck where the runner's deadline never starts.
+    let watchdog = (name == "run_code").then(|| Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(BACKGROUND_DEFAULT_MS))
+        + 2 * harness_tools::run_code::RunCodeConfig::default().extra_grace_timeout);
     let worker_id = id.clone();
     let worker_jobs = jobs.clone();
     let mut worker = tokio::spawn(async move {
         let worker_token = token.clone();
         let mut execution = tokio::spawn(RUNNING_JOB.scope(context, async move { runner.execute(call_id, name, args, worker_token).await }));
+        let wall_clock = Instant::now().into_std();
+        let expired = async {
+            let Some(limit) = watchdog else { return std::future::pending::<()>().await };
+            // Wall-clock based so a paused or advanced tokio clock cannot fire it early.
+            while wall_clock.elapsed() < limit { tokio::time::sleep(Duration::from_millis(250)).await; }
+        };
         let joined = tokio::select! {
             biased;
             result = &mut execution => result,
+            _ = expired => {
+                let message = format!("TIMEOUT: background {} exceeded its {}ms lifetime limit and was terminated",
+                    "run_code", watchdog.map_or(0, |limit| limit.as_millis()));
+                token.cancel();
+                if tokio::time::timeout(Duration::from_secs(5), &mut execution).await.is_err() { execution.abort(); }
+                worker_jobs.finish_job_with_result(&worker_id, JobState::TimedOut, None, Vec::new(),
+                    Some(json!({"reason": message})), Some(message.clone()), 0);
+                return failure(&message);
+            }
             _ = native_cancel.cancelled() => { worker_jobs.cancel_if_foreground(&worker_id); execution.await },
             _ = origin_cancel.cancelled() => { worker_jobs.cancel_if_foreground(&worker_id); execution.await },
         };
@@ -349,18 +399,28 @@ pub(crate) async fn dispatch(
             match promotion {
                 Ok(true) => break,
                 Ok(false) if reason == "user_steer" => refused += 1,
-                Ok(false) => return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false)),
+                Ok(false) => {
+                    queue.promotion_failed.cancel();
+                    return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false));
+                }
                 Err(error) => {
                     eprintln!("could not promote bridge job {id}: {error}");
+                    queue.promotion_failed.cancel();
                     return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false));
                 }
             }
         }
     }
-    Some((ToolExecResult::ok_readonly(json!({"job_id":id,"status":if explicit_bg { "queued" } else { "running" }, "background":true,
+    let mut receipt = json!({"job_id":id,"status":if explicit_bg { "queued" } else { "running" }, "background":true,
         "promoted":!explicit_bg, "timed_out":reason == "foreground_timeout", "foreground_timed_out":reason == "foreground_timeout",
         "detach_reason":reason,
         "origin_run_id":turn.run_id(), "elapsed_ms":started.elapsed().as_millis(),
         "output_summary":progress.summary(),
-        "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."}).to_string()), true))
+        "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."});
+    if reason == "foreground_timeout" {
+        if let Some(blocker) = queue.blocker() {
+            receipt["blocked_by"] = json!(blocker);
+        }
+    }
+    Some((ToolExecResult::ok_readonly(receipt.to_string()), true))
 }

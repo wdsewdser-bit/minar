@@ -119,11 +119,12 @@ fn spawn_actor<T: harness_runtime::ToolRunner>(
     backend: Arc<FakeBackend>,
     tools: Arc<T>,
 ) -> SessionActorHandle {
-    let cfg = SessionActorConfig::new(
+    let mut cfg = SessionActorConfig::new(
         SessionId("sess-test".to_string()),
         features,
         test_router_config(baseline_tier),
     );
+    cfg.auto_retry_safety_block = true;
     SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
 }
 
@@ -4180,3 +4181,194 @@ async fn auto_relative_effort_is_blocked_for_three_turns_after_slump() {
 
 #[path = "cases/actor_hot.rs"]
 mod actor_hot;
+
+fn truncated_script(text: &str, finish_reason: &str) -> FakeStepScript {
+    FakeStepScript {
+        events: vec![
+            Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() }),
+            Ok(harness_types::ModelEvent::Finished { finish_reason: finish_reason.to_string(), native_finish_reason: None }),
+        ],
+        delay: None,
+        on_start: None,
+        wait_for_release: None,
+    }
+}
+
+#[tokio::test]
+async fn tool_panic_is_attributed_to_the_panicking_call_only() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_script(FakeStepScript::tool_calls(vec![
+        (CallId("c1".into()), "h.read".into(), json!({"path": "a.rs"})),
+        (CallId("c2".into()), "h.bash".into(), json!({"cmd": "boom"})),
+        (CallId("c3".into()), "h.read".into(), json!({"path": "b.rs"})),
+    ]));
+    let tools = Arc::new(FakeToolRunner::new());
+    tools.push_result(ToolExecResult::ok_readonly("first call really finished"));
+    tools.push_panic("disk exploded");
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, tools);
+    let outcome = handle.submit_turn(TurnRequest::new("panic one of three")).await.expect("actor survives");
+
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert!(outcome.error.as_deref().unwrap_or("").contains("disk exploded"), "{:?}", outcome.error);
+    let by_id = |id: &str| outcome.tool_outputs.iter().find(|o| o.call_id.0 == id);
+    let first = by_id("c1").expect("c1 keeps its real result");
+    assert!(!first.is_error && first.output == "first call really finished");
+    let second = by_id("c2").expect("c2 records the panic");
+    assert!(second.is_error && second.output.contains("panicked") && second.output.contains("disk exploded"), "{}", second.output);
+    assert!(by_id("c3").is_none(), "c3 never ran and must not be reported as panicked or executed");
+    assert!(!outcome.tool_outputs.iter().any(|o| o.output.contains("cancel")));
+}
+
+#[tokio::test]
+async fn truncated_reply_finishes_with_explicit_truncation_reason() {
+    for finish in ["length", "max_tokens"] {
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+        backend.push_script(truncated_script("a half written answ", finish));
+        let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, Arc::new(FakeToolRunner::new()));
+        let outcome = handle.submit_turn(TurnRequest::new("write a lot")).await.expect("turn");
+        assert_eq!(outcome.status, RunStatus::Succeeded);
+        let finished = outcome.events.iter().find_map(|e| match e {
+            PersistentEvent::RunFinished { reason, truncation, .. } => Some((reason.clone(), truncation.clone())),
+            _ => None,
+        }).expect("run.finished");
+        assert_eq!(finished.0, harness_runtime::RUN_FINISHED_REASON_TRUNCATED);
+        assert_eq!(finished.1.as_deref(), Some(finish));
+    }
+    // A normal stop carries no truncation.
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_script(FakeStepScript::text("done"));
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, Arc::new(FakeToolRunner::new()));
+    let outcome = handle.submit_turn(TurnRequest::new("short")).await.expect("turn");
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { truncation: None, reason, .. } if reason == RUN_FINISHED_REASON_SUCCEEDED)));
+}
+
+#[tokio::test]
+async fn auto_continue_resumes_a_truncated_reply_only_when_enabled() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([truncated_script("first half, ", "length"), FakeStepScript::text("second half")]);
+    let mut cfg = SessionActorConfig::new(SessionId("sess-test".to_string()), HarnessFeatures::default(), test_router_config(Tier::Low));
+    cfg.auto_continue_on_truncation = true;
+    let handle = SessionActorHandle::spawn(cfg, Arc::clone(&backend), Arc::new(FakeToolRunner::new())).expect("spawn");
+    let outcome = handle.submit_turn(TurnRequest::new("long answer")).await.expect("turn");
+    assert!(outcome.assistant_text.contains("first half") && outcome.assistant_text.contains("second half"), "{}", outcome.assistant_text);
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { truncation: None, .. })));
+    assert_eq!(backend.recorded_requests().len(), 2);
+}
+
+
+fn refusal_script(text: &str, native: &str, call: Option<&str>) -> FakeStepScript {
+    let mut events = vec![Ok(harness_types::ModelEvent::TextDelta { text: text.to_string() })];
+    if let Some(name) = call {
+        events.push(Ok(harness_types::ModelEvent::ToolCall { call_id: CallId::new("blocked-call"), name: name.into(), input: json!({"path": "x"}) }));
+    }
+    events.push(Ok(harness_types::ModelEvent::Finished { finish_reason: native.to_string(), native_finish_reason: Some(native.to_string()) }));
+    FakeStepScript { events, delay: None, on_start: None, wait_for_release: None }
+}
+
+fn warning_codes(events: &[PersistentEvent]) -> Vec<String> {
+    events.iter().filter_map(|e| match e { PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()), _ => None }).collect()
+}
+
+#[tokio::test]
+async fn safety_block_retries_without_running_blocked_tools_and_the_model_continues() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts([refusal_script("partial ", "refusal", Some("read")), FakeStepScript::text("continued")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(outcome.assistant_text.contains("continued"), "{}", outcome.assistant_text);
+    assert!(tools.executed_calls().is_empty(), "blocked tool call must not run");
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("第 1 次"))));
+    let second = &backend.recorded_requests()[1];
+    let blocks: Vec<&harness_types::Block> = second.messages.iter().flat_map(|m| m.blocks.iter()).collect();
+    assert!(blocks.iter().any(|b| matches!(b, harness_types::Block::HarnessNote { source, text } if source == "safety_block" && text.contains("report_safety_block"))), "retry notice must reach the model");
+    assert!(!blocks.iter().any(|b| matches!(b, harness_types::Block::ToolUse { .. })), "blocked tool call must not enter history");
+}
+
+#[tokio::test]
+async fn safety_block_then_report_safety_block_stops_retrying() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let reason = "The request asks for credential theft.";
+    backend.push_scripts([
+        refusal_script("", "content_filter", None),
+        FakeStepScript::tool_calls(vec![(CallId::new("sb"), "report_safety_block".into(), json!({"reason": reason}))]),
+        FakeStepScript::text("must not run"),
+    ]);
+    tools.push_results([ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", reason)]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    let expected = format!("safety_block: {reason}");
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == &expected)));
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY"]);
+}
+
+#[tokio::test]
+async fn consecutive_safety_blocks_stop_after_the_retry_limit_and_reset_on_a_new_message() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let limit = harness_runtime::MAX_SAFETY_RETRIES as usize;
+    let mut scripts: Vec<FakeStepScript> = (0..=limit).map(|_| refusal_script("", "refusal", Some("read"))).collect();
+    scripts.push(refusal_script("", "refusal", None)); // first block of the next user message
+    scripts.push(FakeStepScript::text("fresh"));
+    backend.push_scripts(scripts);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(backend.recorded_requests().len(), limit + 1);
+    let codes = warning_codes(&outcome.events);
+    assert_eq!(codes.iter().filter(|c| *c == "SAFETY_BLOCK_RETRY").count(), limit);
+    assert_eq!(codes.last().map(String::as_str), Some("SAFETY_BLOCK_RETRY_EXHAUSTED"));
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains(&format!("连续被拦截 {} 次，已停止自动重试", limit + 1)))));
+    assert!(tools.executed_calls().is_empty());
+    let next = actor.submit_turn(TurnRequest::new("again")).await.unwrap();
+    assert_eq!(next.assistant_text, "fresh");
+    assert_eq!(warning_codes(&next.events), vec!["SAFETY_BLOCK_RETRY"]);
+}
+
+fn bridge_safeguards_error() -> FakeStepScript {
+    FakeStepScript::error(harness_types::ProviderError::Transport {
+        message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).\n\nIt looked like a request for Claude's internal reasoning.".into(),
+        retryable: false,
+    })
+}
+
+#[tokio::test]
+async fn bridge_safeguards_error_without_window_support_stops_with_reason() {
+    // Vanilla features have no in-turn window switch: retrying in the same native window cannot help, so stop.
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_scripts([bridge_safeguards_error(), FakeStepScript::text("must not run")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), Arc::new(FakeToolRunner::new()));
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert_eq!(backend.recorded_requests().len(), 1);
+    assert_eq!(backend.safety_window_arms(), 0);
+    assert_eq!(warning_codes(&outcome.events), vec!["SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+    assert!(outcome.events.iter().any(|e| matches!(e, PersistentEvent::ProviderWarning { message, .. } if message.contains("无法切换新窗口"))));
+}
+
+#[tokio::test]
+async fn api_refusal_retry_drops_the_blocked_step_from_the_next_request() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_scripts([refusal_script("PARTIAL-BLOCKED-TEXT ", "refusal", Some("read")), FakeStepScript::text("continued")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("do it")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(!outcome.assistant_text.contains("PARTIAL-BLOCKED-TEXT"), "{}", outcome.assistant_text);
+    assert_eq!(backend.safety_window_arms(), 0, "API channel has no native window to switch");
+    let second = &backend.recorded_requests()[1];
+    let texts: Vec<String> = second.messages.iter().flat_map(|m| m.blocks.iter()).map(|b| format!("{b:?}")).collect();
+    assert!(!texts.iter().any(|t| t.contains("PARTIAL-BLOCKED-TEXT")), "blocked reply leaked into the retry: {texts:?}");
+    assert!(!second.messages.iter().any(|m| m.role == harness_types::Role::Assistant), "blocked step must not be resent");
+    let notes: Vec<String> = second.messages.iter().flat_map(|m| m.blocks.iter()).filter_map(|b| match b {
+        harness_types::Block::HarnessNote { source, text } if source == "safety_block" => Some(text.to_lowercase()), _ => None }).collect();
+    assert_eq!(notes.len(), 1);
+    for word in ["thinking", "reasoning", "思考", "推理", "转写", "会话记录", "transcript"] {
+        assert!(!notes[0].contains(word), "notice must not contain {word}");
+    }
+}

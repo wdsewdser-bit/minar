@@ -253,6 +253,9 @@ async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
     clock.advance_ms(245_000);
     b.started.notified().await;
     actor.snapshot().await.unwrap();
+    // A confirmed 429 starts backoff without spending an idle keepalive slot.
+    assert_eq!(b.status.lock().unwrap()["count"], 0);
+    assert_eq!(b.status.lock().unwrap()["failures"], 1);
     assert_eq!(b.status.lock().unwrap()["next_at_ms"], 375_000);
     assert_eq!(b.status.lock().unwrap()["expires_at_ms"], 400_000);
 
@@ -266,7 +269,9 @@ async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
     b.started.notified().await;
     actor.snapshot().await.unwrap();
     assert_eq!(b.probes.load(Ordering::SeqCst), 2);
-    // A subsequent real transport error retains the former 5-second behavior.
+    // An ambiguous transport error consumes a slot and retains the 5-second retry floor.
+    assert_eq!(b.status.lock().unwrap()["count"], 1);
+    assert_eq!(b.status.lock().unwrap()["failures"], 2);
     clock.advance_ms(4_000);
     tokio::task::yield_now().await;
     actor.snapshot().await.unwrap();
@@ -275,8 +280,9 @@ async fn cache_keepalive_429_retries_on_actor_path_only_after_cooldown() {
     b.started.notified().await;
     actor.snapshot().await.unwrap();
     assert_eq!(b.probes.load(Ordering::SeqCst), 3);
-    assert_eq!(b.status.lock().unwrap()["count"], 3);
+    assert_eq!(b.status.lock().unwrap()["count"], 2);
     assert_eq!(b.status.lock().unwrap()["failures"], 0);
+    assert_eq!(b.status.lock().unwrap()["expires_at_ms"], 680_000);
     actor.shutdown().await.unwrap();
 }
 
@@ -352,7 +358,7 @@ async fn no_probe_during_turn_or_after_ttl() {
     a.shutdown().await.unwrap();
 }
 #[tokio::test]
-async fn real_request_waits_for_probe() {
+async fn real_request_cancels_probe_instead_of_waiting() {
     let b = Arc::new(Mock::new(3));
     b.hold.store(true, Ordering::SeqCst);
     b.fake
@@ -365,17 +371,15 @@ async fn real_request_waits_for_probe() {
     a.snapshot().await.unwrap();
     clock.advance_ms(245_000);
     tokio::time::timeout(Duration::from_secs(3), b.started.notified()).await.unwrap();
-    let mut next = a
-        .submit_turn_channel(TurnRequest::new("queued"))
+    // The probe is held open on purpose; a user turn must not queue behind it.
+    let outcome = tokio::time::timeout(Duration::from_secs(5), a.submit_turn(TurnRequest::new("queued")))
         .await
+        .expect("user turn must not wait for the cache probe")
         .unwrap();
-    let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
-    assert_eq!(snapshot.pending_turns, 1);
-    assert!(next.try_recv().is_err());
-    assert_eq!(b.fake.recorded_requests().len(), 1);
-    b.gate.notify_one();
-    next.await.unwrap().unwrap();
+    assert_eq!(outcome.status, harness_types::events::RunStatus::Succeeded);
     assert_eq!(b.fake.recorded_requests().len(), 2);
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), a.snapshot()).await.unwrap().unwrap();
+    assert_eq!(snapshot.pending_turns, 0);
     a.shutdown().await.unwrap();
 }
 #[tokio::test]

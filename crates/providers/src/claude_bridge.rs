@@ -697,6 +697,14 @@ impl Default for ClaudeStreamParser {
     }
 }
 
+fn claude_finished(native_finish_reason: Option<String>) -> ModelEvent {
+    let reason = match native_finish_reason.as_deref() {
+        Some("max_tokens" | "model_context_window_exceeded" | "length") => "length",
+        _ => "stop",
+    };
+    ModelEvent::Finished { finish_reason: reason.into(), native_finish_reason }
+}
+
 impl ClaudeStreamParser {
     pub fn new() -> Self {
         Self {
@@ -941,11 +949,10 @@ impl ClaudeStreamParser {
                                 self.emitted_finished = true;
                                 out.push(Err(classify_claude_error(err_msg, false)));
                             }
-                        } else {
-                            let fin = ModelEvent::Finished {
-                                finish_reason: "stop".to_owned(),
-                                native_finish_reason: Some(if data["batch_boundary_end"].as_bool() == Some(true) { "harness_batch_boundary_end" } else { "success" }.to_owned()),
-                            };
+                        } else if self.pending_finished.is_none() || data["batch_boundary_end"] == true {
+                            let reason = if data["batch_boundary_end"] == true { "harness_batch_boundary_end" }
+                                else { data["stop_reason"].as_str().unwrap_or("success") };
+                            let fin = claude_finished(Some(reason.to_owned()));
                             if self.defer_finished_until_idle {
                                 self.pending_finished = Some(fin);
                             } else {
@@ -1043,7 +1050,7 @@ impl ClaudeStreamParser {
         }
         let actual = v["message"]["model"].as_str().or_else(||v["model"].as_str())
             .map(str::to_owned).or_else(||v["modelUsage"].as_object().filter(|m|m.len()==1).and_then(|m|m.keys().next().cloned()));
-        if let Some(model)=actual.filter(|_| v["parent_tool_use_id"].is_null()) {
+        if let Some(model)=actual.filter(|model| model != "<synthetic>" && v["parent_tool_use_id"].is_null()) {
             out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured {item: NativeItem {
                 backend:"claude-bridge".into(),kind:"actual_model".into(),payload:json!({"model":model}),
             }})));
@@ -1321,12 +1328,9 @@ impl ClaudeStreamParser {
                 let native_finish = if v["harness_batch_boundary_end"].as_bool() == Some(true) {
                     Some("harness_batch_boundary_end".to_owned())
                 } else {
-                    v.get("stop_reason").or_else(|| v.get("subtype")).and_then(Value::as_str).map(str::to_owned)
+                    v["stop_reason"].as_str().or_else(|| v["subtype"].as_str()).map(str::to_owned)
                 };
-                let fin = ModelEvent::Finished {
-                    finish_reason: "stop".to_owned(),
-                    native_finish_reason: native_finish,
-                };
+                let fin = claude_finished(native_finish);
                 if self.defer_finished_until_idle {
                     self.pending_finished = Some(fin);
                 } else {
@@ -1484,27 +1488,8 @@ fn claude_overload_takes_precedence_over_rate_limit_text() {
         ProviderError::RateLimited { message, .. } if message.contains("insufficient_quota")));
 }
 
-/// 终止子进程树（Windows 使用 `taskkill /T /F`，POSIX 使用 kill）。
-pub fn kill_process_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        let _ = harness_process::command("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = harness_process::command("kill")
-            .args(["-9", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
+/// 终止子进程树 / Kill process tree（共享实现在 harness-process）。
+pub use harness_process::kill_process_tree;
 
 /// 已启动的 Claude Node 桥接进程抽象 / Spawned Claude Node bridge handle.
 pub struct SpawnedClaudeBridge {
@@ -1618,6 +1603,8 @@ impl SystemClaudeBridgeRunner {
         // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
         let build_cmd = || {
             let mut cmd = harness_process::command(node_bin.as_os_str());
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
             cmd.arg(cleaned_script.as_os_str());
             for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {cmd.env_remove(key);}
             if cwd.is_dir() {
@@ -2003,6 +1990,7 @@ impl BridgeProcessClient {
                             continue;
                         }
                         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                                eprintln!("[claude-bridge] malformed stdout frame ({} bytes)", trimmed.len());
                             continue;
                         };
                         let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
@@ -2055,6 +2043,8 @@ impl BridgeProcessClient {
                                 active_turn_tx.lock().expect("active_turn_tx").as_ref()
                             {
                                 let _ = tx.send(BridgeOutputFrame::Event(val));
+                                } else {
+                                    eprintln!("[claude-bridge] event outside active turn: {}", val["event"]);
                             }
                         }
                     }
@@ -2108,6 +2098,26 @@ impl BridgeProcessClient {
         }
     }
 
+    fn contract() -> &'static Value {
+        static CONTRACT: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+        CONTRACT.get_or_init(|| serde_json::from_str(include_str!("../../../bridge/claude/protocol.json"))
+            .expect("Claude bridge contract"))
+    }
+
+    fn protocol_version() -> &'static str {
+        Self::contract()["version"].as_str().expect("protocol version")
+    }
+
+    fn check_protocol(result: Value) -> Result<Value, ProviderError> {
+        // Legacy injected runners predate version negotiation.
+        if let Some(version) = result.get("protocol_version") {
+            if version.as_str() != Some(Self::protocol_version()) {
+                return Err(ProviderError::Protocol { message: format!("Claude bridge protocol mismatch: expected {}, received {version}", Self::protocol_version()) });
+            }
+        }
+        Ok(result)
+    }
+
     async fn call_rpc(
         &self,
         op: &str,
@@ -2119,6 +2129,9 @@ impl BridgeProcessClient {
                 message: "claude-bridge process is already closed".to_owned(),
                 retryable: true,
             });
+        }
+        if !Self::contract()["operations"].as_array().unwrap().iter().any(|name| name == op) {
+            return Err(ProviderError::Protocol { message: format!("Unknown Claude bridge operation: {op}") });
         }
         let id = format!("req-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
@@ -2132,6 +2145,7 @@ impl BridgeProcessClient {
             json!({
                 "id": id,
                 "op": op,
+                "protocol_version": Self::protocol_version(),
                 "params": params,
             })
         );
@@ -2148,6 +2162,7 @@ impl BridgeProcessClient {
         }
 
         match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) if op == "initialize" => res.and_then(Self::check_protocol),
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(ProviderError::Transport {
                 message: format!("claude-bridge closed while awaiting {op}"),
@@ -2172,6 +2187,20 @@ impl BridgeProcessClient {
             *terminated = true;
         }
     }
+}
+
+#[test]
+fn bridge_contract_and_truncation() {
+    let contract: Value = serde_json::from_str(include_str!("../../../bridge/claude/protocol.json")).unwrap();
+    let node = include_str!("../../../bridge/claude/main.mjs");
+    let ops: Vec<_> = node.lines().filter_map(|l| l.trim().strip_prefix("case '")?.split_once("':").map(|p|p.0)).collect();
+    assert_eq!(json!(ops), contract["operations"]);
+    assert!(matches!(BridgeProcessClient::check_protocol(json!({"protocol_version":"wrong"})), Err(ProviderError::Protocol { .. })));
+    let mut parser = ClaudeStreamParser::new().with_defer_finished(true);
+    parser.feed_value(&json!({"type":"result","subtype":"success","stop_reason":"max_tokens"}));
+    parser.feed_value(&json!({"type":"event","event":"turn_completed","data":{"is_error":false}}));
+    let events = parser.flush_on_idle();
+    assert!(events.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished {finish_reason, native_finish_reason: Some(raw)})) if finish_reason == "length" && raw == "max_tokens")));
 }
 
 impl Drop for BridgeProcessClient {
@@ -2901,6 +2930,10 @@ impl ClaudeBridge {
         let mut g = entry.state.try_lock().map_err(|_| ProviderError::Protocol {
             message: format!("claude session {session_id} is busy; cannot schedule rewind during active turn"),
         })?;
+        let gate = g.start_gate.clone();
+        let _idle = gate.try_lock().map_err(|_| ProviderError::Protocol {
+            message: format!("claude session {session_id} is starting; cannot schedule rewind"),
+        })?;
         let target_uuid = anchor_uuid.filter(|s| !s.trim().is_empty())
             .or(g.last_safe_rewind_anchor.as_deref())
             .ok_or_else(|| ProviderError::Protocol {
@@ -2967,6 +3000,8 @@ impl ClaudeBridge {
             })
             .clone();
         if let Ok(mut g) = entry.state.try_lock() {
+            let gate = g.start_gate.clone();
+            let Ok(_idle) = gate.try_lock() else { return entry.clone(); };
             if !model_id.is_empty() {
                 g.model_id = model_id.to_owned();
             }
@@ -3337,6 +3372,7 @@ impl ClaudeBridge {
         workspace_root: String, system_layers: Vec<String>, user_prompt: String,
         options: ClaudeTurnOptions, cancel: CancellationToken, attach: Option<(ClaudeRunningBatch,PreparedClaudeBatch)>)
         -> BoxFuture<Result<BackendStream, ProviderError>> {
+        let sessions = Arc::clone(&self.sessions);
         let strip_for_turn = options.enable_thinking_tail_strip.unwrap_or(true);
 
         let config = self.config.clone();
@@ -3527,16 +3563,6 @@ impl ClaudeBridge {
                     publish_check(&degraded);
                     ProviderError::Protocol { message: msg }
                 })?;
-                let node_bin = resolve_node_bin(config.node_bin.as_deref());
-                let spawned = match runner.spawn_session(&session_id, &node_bin, script, &cwd_path, &env_vars) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let degraded = ClaudeSelfCheckReport::degraded(e.to_string());
-                        publish_check(&degraded);
-                        return Err(e);
-                    }
-                };
-                let client = BridgeProcessClient::start(spawned,quota.clone());
 
                 let sys_prompt = guard.system_layers.join("\n\n");
                 let norm_model = normalize_claude_model(&guard.model_id);
@@ -3559,6 +3585,17 @@ impl ClaudeBridge {
                     init_params["mcp_config_path"] = json!(mb.mcp_config_path.to_string_lossy());
                 }
 
+                drop(guard);
+                let node_bin = resolve_node_bin(config.node_bin.as_deref());
+                let spawned = match runner.spawn_session(&session_id, &node_bin, script, &cwd_path, &env_vars) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let degraded = ClaudeSelfCheckReport::degraded(e.to_string());
+                        publish_check(&degraded);
+                        return Err(e);
+                    }
+                };
+                let client = BridgeProcessClient::start(spawned,quota.clone());
                 let init_res = match client
                     .call_rpc("initialize", init_params, config.init_timeout)
                     .await
@@ -3577,6 +3614,11 @@ impl ClaudeBridge {
                 let report =
                     parse_selfcheck_from_init_result(&init_res, config.enable_thinking_tail_strip);
                 publish_check(&report);
+                guard = session_entry.state.lock().await;
+                if cancel.is_cancelled() || !sessions.lock().expect("sessions").get(&session_id).is_some_and(|current| Arc::ptr_eq(current, &session_entry)) {
+                    client.kill();
+                    return Err(ProviderError::Cancelled);
+                }
                 guard.pending_warnings = report.warnings.clone();
                 guard.emitted_startup_warnings = false;
 
@@ -3717,10 +3759,10 @@ impl ClaudeBridge {
                 tool_cancel: turn_tool_cancel.clone(),
                 armed: true,
             };
-            if let Err(e) = client
-                .call_rpc(op_name, turn_params, config.rpc_timeout)
-                .await
-            {
+            drop(guard);
+            let ack = client.call_rpc(op_name, turn_params, config.rpc_timeout).await;
+            guard = session_entry.state.lock().await;
+            if let Err(e) = ack {
                 client.clear_turn_channel(channel_owner);
                 guard.cleanup_process_and_files();
                 return Err(e);

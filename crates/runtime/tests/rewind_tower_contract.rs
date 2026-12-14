@@ -248,6 +248,37 @@ async fn automatic_squash_after_native_handoff_without_fresh_anchor_keeps_histor
     run_post_handoff_squash(false).await;
 }
 
+#[test]
+fn tower_chapter_keeps_opening_and_final_conclusion() {
+    use harness_types::{Block, Message, MessageId, Role, events::Provenance};
+    let seqs = (1..=8).collect::<Vec<u64>>();
+    let messages = seqs.iter().map(|&seq| Message {
+        id: MessageId::new(format!("msg-{seq}")), seq, role: Role::Assistant,
+        blocks: vec![Block::Text { text: format!("part-{seq} {}", "字".repeat(100)) }],
+        extracted_notes: vec![], skeletal_summary: String::new(), canonical_bytes_ref: None,
+        source: Provenance::CoreSynthetic, is_pinned: false, complete: true, native_items: vec![],
+    }).collect::<Vec<_>>();
+    let card = harness_context::compress_messages_to_chapter_card("test", &messages, &seqs).unwrap();
+    assert!(card.outcome_summary.contains("part-1") && card.outcome_summary.contains("part-8"));
+}
+
+#[test]
+fn tower_prefix_and_catalog_are_locked_until_next_epoch() {
+    let mut engine = harness_runtime::TowerEngine::new(Default::default());
+    let features = HarnessFeatures::default();
+    let caps = RequestCapabilities::native_api(300);
+    let first = engine.assemble_request(&features, &caps, &[], &[], &[], true);
+    let tools = [json!({"name":"new_tool","input_schema":{"type":"object"}})];
+    let skills = ["new_skill".to_owned()];
+    let second = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    // Standing layers are locked within an epoch; the live tool catalog is not.
+    assert_eq!(first.system_layers, second.system_layers);
+    assert_ne!(first.tools_schema, second.tools_schema);
+    engine.state_mut().epoch_no += 1;
+    let next = engine.assemble_request_with_mcp(&features, &caps, &[], &[], &[], false, &tools, &skills);
+    assert_ne!(first.prefix_blob, next.prefix_blob);
+}
+
 fn state_seal_seq(store: &Store, sid: &SessionId, checkpoint: &str) -> u64 {
     store.read_with(|c| Ok(c.query_row(
         "SELECT seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed'
@@ -4566,4 +4597,101 @@ async fn hot_actor_refuses_fence_after_failed_meter_write_without_interrupting_t
     assert!(actor.hot_snapshot(1).await.unwrap().is_none());
     actor.shutdown().await.unwrap();
     store.shutdown().unwrap();
+}
+
+
+fn safeguards_error() -> harness_runtime::FakeStepScript {
+    harness_runtime::FakeStepScript::error(harness_types::ProviderError::Transport {
+        message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).".into(),
+        retryable: false,
+    })
+}
+
+/// Plays the Claude bridge: when the retried step starts, preview and commit the window switch.
+async fn simulate_bridge_switch(handle: &SessionActorHandle, run: &str, old: &str, new: &str) {
+    use harness_runtime::rewind::NativeHandoffCommit;
+    let preview = handle.bridge_handoff(run.into(), None, None).await.unwrap();
+    let epoch = preview["epoch_id"].as_str().unwrap().to_owned();
+    handle.bridge_handoff(run.into(), Some(epoch), Some(NativeHandoffCommit {
+        backend_kind: "claude-bridge".into(), run_id: run.into(),
+        old_ref: old.into(), new_ref: new.into(), token: format!("tok-{new}"),
+        input_tokens: 10_000, forced: true, system_prompt: None, first_sdk_request: None,
+    })).await.unwrap();
+}
+
+async fn safety_handoff_fixture(sid: &str, scripts: Vec<harness_runtime::FakeStepScript>) -> (TempDir, Arc<harness_runtime::FakeBackend>, SessionActorHandle) {
+    use harness_runtime::FakeBackend;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new(sid);
+    let wid = WorkspaceId::new("ws-safety");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let mut caps = RequestCapabilities::claude_subscription();
+    caps.rewind_available = true;
+    let backend = Arc::new(FakeBackend::new(caps));
+    backend.push_scripts(scripts);
+    let mut cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store).with_workspace(wid, root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    cfg.auto_retry_safety_block = true;
+    let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    (tmp, backend, handle)
+}
+
+fn warning_codes_of(events: &[harness_types::events::PersistentEvent]) -> Vec<String> {
+    events.iter().filter_map(|e| match e {
+        harness_types::events::PersistentEvent::ProviderWarning { code, .. } => Some(code.clone()), _ => None }).collect()
+}
+
+#[tokio::test]
+async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
+    use harness_runtime::FakeStepScript;
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (_tmp, backend, handle) = safety_handoff_fixture("safety-switch", vec![
+        safeguards_error(),
+        FakeStepScript::text("continued").with_barriers(started.clone(), release.clone()),
+    ]).await;
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    assert_eq!(backend.safety_window_arms(), 1, "the retry must be preceded by a window switch request");
+    simulate_bridge_switch(&handle, "safety-switch-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded);
+    assert_eq!(out.assistant_text, "continued");
+    assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
+    assert!(out.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
+        if message.contains("已切换新窗口后重试（第 1 次）"))));
+    assert_eq!(backend.recorded_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn bridge_safety_block_in_the_new_window_stops_without_switching_again() {
+    use harness_runtime::FakeStepScript;
+    use tokio::sync::Notify;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    // The blocked new window is an error step that also waits for the simulated bridge to commit.
+    let mut blocked = safeguards_error();
+    blocked.on_start = Some(started.clone());
+    blocked.wait_for_release = Some(release.clone());
+    let (_tmp, backend, handle) = safety_handoff_fixture("safety-twice", vec![
+        safeguards_error(), blocked, FakeStepScript::text("must not run"),
+    ]).await;
+    let listener = started.notified();
+    let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
+    listener.await;
+    simulate_bridge_switch(&handle, "safety-twice-run-1", "old-native", "new-native").await;
+    release.notify_one();
+    let out = turn.await.unwrap().unwrap();
+    assert_eq!(out.status, RunStatus::Failed);
+    assert_eq!(backend.safety_window_arms(), 1, "only one window switch per user message");
+    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
+    assert!(out.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
+        if message.contains("新窗口仍被拦截，已停止"))));
 }

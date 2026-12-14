@@ -17,17 +17,20 @@ pub fn latest_bridge_ledger(
 ) -> Result<Vec<Value>, StoreError> {
     let mut stmt = db.prepare(
         "WITH ranked AS (
-           SELECT n.id, n.status, e.seq,
+           SELECT n.id, n.status, n.kind, e.seq,
                   ROW_NUMBER() OVER (PARTITION BY n.task_key ORDER BY e.seq DESC) AS revision
            FROM ledger_note n JOIN event e ON e.event_id=n.source_event_id
            WHERE n.session_id=?1 AND n.id LIKE 'bridge-ledger-%'
              AND (?2 IS NULL OR e.seq<=?2) AND json_valid(n.content)
          ), selected AS (
-           SELECT id, seq, CASE WHEN status IN ('active','blocked') THEN 0 ELSE 1 END AS priority
-           FROM ranked WHERE revision=1 ORDER BY priority, seq DESC LIMIT 25
+           SELECT id, seq, CASE WHEN status IN ('active','blocked') THEN 0 WHEN kind='decision' AND status<>'revoked' THEN 1 ELSE 2 END AS priority
+           FROM ranked WHERE revision=1
+         ), ordered AS (
+           SELECT *, ROW_NUMBER() OVER (ORDER BY priority,seq DESC) AS pos FROM selected
          )
-         SELECT n.content FROM selected s JOIN ledger_note n ON n.id=s.id
-         ORDER BY s.priority, s.seq DESC",
+         SELECT n.content FROM ordered s JOIN ledger_note n ON n.id=s.id
+         WHERE s.priority<2 OR s.pos<=25
+          ORDER BY s.priority, s.seq DESC",
     )?;
     let mut rows = stmt.query((session, through_seq))?;
     let mut entries = Vec::new();

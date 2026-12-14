@@ -2,6 +2,11 @@
 use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use serde_json::Value;
 
+/// Unknown quota reset: 5, 10, 20, 40, then at most 60 minutes.
+pub fn quota_backoff_ms(attempt: u8) -> i64 {
+    (300_000_i64 << attempt.saturating_sub(1).min(4)).min(3_600_000)
+}
+
 pub fn parse_quota_reset_time(value: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(value.trim())
         .ok()
@@ -54,7 +59,11 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
     let tail = tail.strip_prefix("at ").unwrap_or(tail);
     let (clock, zone) = tail.split_once('(')?;
     let zone: chrono_tz::Tz = zone.split_once(')')?.0.trim().parse().ok()?;
-    let clock = clock.trim().to_ascii_lowercase().replace(' ', "");
+    let today = Utc.timestamp_millis_opt(now).single()?.with_timezone(&zone).date_naive();
+    // Weekly limits include a calendar date, e.g. "resets Dec 18, 3pm (Asia/Shanghai)".
+    let (date, clock) = clock.trim().rsplit_once(',').unwrap_or(("", clock));
+    let date = date.trim();
+    let clock = clock.trim().trim_start_matches("at ").to_ascii_lowercase().replace(' ', "");
     // chrono cannot parse a time without minutes, so "4am" becomes "4:00am".
     let clock = match clock
         .strip_suffix("am")
@@ -66,12 +75,21 @@ pub fn quota_reset_from_message(message: &str, now: i64) -> Option<i64> {
     let time = ["%I:%M%P", "%H:%M"]
         .iter()
         .find_map(|fmt| NaiveTime::parse_from_str(&clock, fmt).ok())?;
-    let today = Utc
-        .timestamp_millis_opt(now)
-        .single()?
-        .with_timezone(&zone)
-        .date_naive();
-    [Some(today), today.succ_opt()]
+    use chrono::{Datelike, NaiveDate};
+    let days = if date.is_empty() {
+        [Some(today), today.succ_opt()]
+    } else if let Ok(day) = date.parse::<chrono::Weekday>() {
+        let delta = (7 + day.num_days_from_monday() - today.weekday().num_days_from_monday()) % 7;
+        let first = today.checked_add_days(chrono::Days::new(delta.into()))?;
+        [Some(first), first.checked_add_days(chrono::Days::new(7))]
+    } else {
+        [today.year(), today.year() + 1].map(|year| {
+            ["%b %d %Y", "%B %d %Y"].iter().find_map(|fmt| {
+                NaiveDate::parse_from_str(&format!("{date} {year}"), fmt).ok()
+            })
+        })
+    };
+    days
         .into_iter()
         .flatten()
         .find_map(|day| {

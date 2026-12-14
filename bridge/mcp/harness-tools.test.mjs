@@ -8,6 +8,26 @@ import { fileURLToPath } from 'node:url';
 
 const baseline = JSON.parse(await readFile(new URL('./fixtures/tools-list-no-catalog.json', import.meta.url), 'utf8'));
 
+test('notifications/cancelled closes the pending MCP HTTP call without responding', { timeout: 5000 }, async t => {
+  const { createMcpHandler } = await import('./harness-tools.mjs');
+  let received, closed;
+  const started = new Promise(resolve => { received = resolve; });
+  const disconnected = new Promise(resolve => { closed = resolve; });
+  const server = http.createServer((req, res) => {
+    res.once('close', closed);
+    req.resume();
+    received();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const handle = createMcpHandler({ HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:' + server.address().port, HARNESS_MCP_TOKEN: 'test' });
+  const call = handle({ id: 1, method: 'tools/call', params: { name: 'slow' } });
+  await started;
+  assert.equal(await handle({ method: 'notifications/cancelled', params: { requestId: 1 } }), null);
+  assert.equal(await call, null);
+  await disconnected;
+});
+
 test('baseline rationale is optional and has no minimum length', () => {
   for (const tool of baseline.result.tools) {
     // JSON Schema permits omitting required (the same as an empty list).
@@ -25,6 +45,14 @@ test('report_blocker requires summary and has an optional blocker kind', () => {
   assert.equal(blocker.inputSchema.properties.summary.type, 'string');
   assert.deepEqual(blocker.inputSchema.properties.kind.enum, ['missing_input', 'broken_tool', 'environment', 'other']);
   assert.equal(blocker.inputSchema.additionalProperties, false);
+});
+
+test('report_safety_block requires a reason', () => {
+  const tool = baseline.result.tools.find(t => t.name === 'report_safety_block');
+  assert.ok(tool);
+  assert.deepEqual(tool.inputSchema.required, ['reason']);
+  assert.equal(tool.inputSchema.properties.reason.type, 'string');
+  assert.equal(tool.inputSchema.additionalProperties, false);
 });
 
 async function catalogServer(handler) {
@@ -226,7 +254,7 @@ test('tools/list exposes browser plus classic tools when env vars are set and to
   try {
     const list = await client.call('tools/list');
     const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'report_blocker', 'browser', 'run_code', 'report']);
+    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'report_blocker', 'report_safety_block', 'browser', 'run_code', 'report']);
 
     const readRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(readRes.result.isError, false);

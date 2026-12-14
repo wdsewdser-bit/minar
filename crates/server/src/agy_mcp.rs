@@ -26,7 +26,7 @@ use harness_providers::tool_activity::ToolActivity;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code", "report",
-    "evidence_slice", "verify_targets", "patch_proof", "report_blocker",
+    "evidence_slice", "verify_targets", "patch_proof", "report_blocker", "report_safety_block",
 ];
 
 pub(crate) mod window;
@@ -493,7 +493,7 @@ impl AgyMcpServer {
             let reg = sessions.get(session)?;
             (reg.window.clone()?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
         };
-        (!activity.is_active() && !tools.has_background_work()).then_some(window)
+        (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
     }
 
     pub(crate) fn set_claude_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {
@@ -697,7 +697,7 @@ async fn execute_mcp_tool(
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some() || team_tool || deploy.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
-        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| !matches!(req.tool.as_str(), "run_code" | "report_blocker") && !readonly_tool_allowed(&req.tool, logs)))
+        || (!team_tool && !(reg.team_lead && req.tool == "subagent") && window_tool.is_none() && readonly.is_some_and(|logs| !matches!(req.tool.as_str(), "run_code" | "report_blocker" | "report_safety_block") && !readonly_tool_allowed(&req.tool, logs)))
         || ((reg.disable_subagent || reg.subagents_off) && req.tool == "subagent")
         // 子代理也可调用 report / Subagents may call report as well.
     {
@@ -792,7 +792,7 @@ async fn execute_mcp_tool(
     }
     if !was_special {
         reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
-        if exec_res.reported_blocker().is_some() {
+        if exec_res.reported_stop().is_some() {
             if let Some(turn) = &reg.turn_jobs {
                 if let Some(control) = turn.input_control.as_ref().filter(|_| !reg.is_subagent) {
                     // The Claude SDK reads this after receiving the tool results and yields at the batch boundary.
@@ -866,6 +866,9 @@ mod tests {
             Box::pin(async move {
                 if name == "report_blocker" {
                     return ToolExecResult::ok_readonly("ok").with_harness_note("report_blocker", input["summary"].as_str().unwrap());
+                }
+                if name == "report_safety_block" {
+                    return ToolExecResult::ok_readonly("ok").with_harness_note("report_safety_block", input["reason"].as_str().unwrap());
                 }
                 ToolExecResult {
                     images: Vec::new(),
@@ -1181,6 +1184,80 @@ mod tests {
         srv.shutdown();
     }
 
+    fn bg_store(origins: &[&str]) -> (tempfile::TempDir, harness_store::Store) {
+        let temp = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
+        let runs = origins.iter().map(|o| format!("('{o}','jobs',1,'med','test','m','medium','succeeded','{{}}','{{}}',0)")).collect::<Vec<_>>().join(",");
+        store.write_with(move |tx, _| {
+            tx.execute_batch(&format!("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('work','.','.',0);
+                INSERT INTO stream(id,kind) VALUES('jobs','session');
+                INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                    VALUES('jobs','work','Jobs','test','m','{{}}','{{}}','{{}}','idle',0,0);
+                INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+                    VALUES {runs};"))?;
+            Ok(())
+        }).unwrap();
+        (temp, store)
+    }
+
+    struct HangingTool { jobs: harness_tools::JobRegistry, honor_cancel: bool }
+    impl ToolRunner for HangingTool {
+        fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { Some(self.jobs.clone()) }
+        fn execute(&self, _: CallId, _: String, _: Value, cancel: CancellationToken) -> BoxFuture<ToolExecResult> {
+            let honor = self.honor_cancel;
+            Box::pin(async move {
+                if honor { cancel.cancelled().await; jobs::failure("cancelled") } else { std::future::pending().await }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn background_run_code_lifetime_watchdog_times_out_a_job_that_ignores_cancel() {
+        let (_temp, store) = bg_store(&["origin-hang"]);
+        let registry = harness_tools::JobRegistry::new(Some(store.clone()));
+        registry.attach_session(harness_types::SessionId::new("jobs"), None);
+        let runner = Arc::new(HangingTool { jobs: registry, honor_cancel: false });
+        let parent = CancellationToken::new();
+        let turn = jobs::TurnJobs::new("origin-hang".into(), &parent);
+        let mut args = json!({"code":"await h.bash('sleep 999')","background":true,"timeout_ms":100});
+        let (receipt, detached) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new("hang"), "run_code", &mut args,
+            CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
+        assert!(detached && !receipt.is_error, "{}", receipt.output);
+        let id = serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap().to_owned();
+        let query = json!({"job_id":id,"action":"wait"});
+        let result = tokio::time::timeout(std::time::Duration::from_secs(15), jobs::control(Some(&store), "jobs", &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let result: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(result["job"]["state"], "timed_out", "{result}");
+        assert!(result.to_string().contains("lifetime limit"), "{result}");
+        assert!(runner.jobs.is_settled(&harness_types::JobId::new(&id)));
+        assert!(store.get_job_notification(&format!("notif-job-{id}")).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cancel_background_stops_only_jobs_of_the_stopped_run() {
+        let (_temp, store) = bg_store(&["origin-a", "origin-b"]);
+        let registry = harness_tools::JobRegistry::new(Some(store.clone()));
+        registry.attach_session(harness_types::SessionId::new("jobs"), None);
+        let runner = Arc::new(HangingTool { jobs: registry, honor_cancel: true });
+        let srv = AgyMcpServer::new();
+        srv.register_session("jobs", PathBuf::from("."), runner.clone());
+        let parent = CancellationToken::new();
+        let mut ids = Vec::new();
+        for origin in ["origin-a", "origin-b"] {
+            let turn = jobs::TurnJobs::new(origin.into(), &parent);
+            let mut args = json!({"code":"await h.bash('sleep 999')","background":true});
+            let (receipt, _) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new(format!("call-{origin}")), "run_code", &mut args,
+                CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
+            ids.push(harness_types::JobId::new(serde_json::from_str::<Value>(&receipt.output).unwrap()["job_id"].as_str().unwrap()));
+        }
+        let only_a = std::collections::HashSet::from(["origin-a".to_owned()]);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", Some(&only_a))).await.unwrap());
+        assert_eq!(runner.jobs.get(&ids[0]).unwrap().state, harness_tools::JobState::Cancelled);
+        assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Running);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(10), srv.cancel_background("jobs", None)).await.unwrap());
+        assert_eq!(runner.jobs.get(&ids[1]).unwrap().state, harness_tools::JobState::Cancelled);
+    }
+
     #[tokio::test]
     async fn pinned_catalog_includes_session_run_code_feature_notes() {
         let srv = AgyMcpServer::new();
@@ -1313,13 +1390,13 @@ mod tests {
         let Json(filtered) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
         let tools = filtered["tools"].as_array().unwrap();
         // Compact mode does not expose legacy workspace tools.
-        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["report_blocker", "run_code", "report"]);
+        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["report_blocker", "report_safety_block", "run_code", "report"]);
         let mut classic_features = harness_types::HarnessFeatures::ultra_saver();
         classic_features.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
         let classic = srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
         assert_eq!(classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "edit", "write", "grep", "bash", "glob", "report_blocker", "run_code", "report"]);
-        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker"))) {
+            ["read", "edit", "write", "grep", "bash", "glob", "report_blocker", "report_safety_block", "run_code", "report"]);
+        for tool in tools.iter().chain(classic.tools.iter()).filter(|t| !matches!(t["name"].as_str(), Some("report" | "report_blocker" | "report_safety_block"))) {
             assert!(tool["inputSchema"]["properties"]["rationale"]["minLength"].is_null());
             assert_eq!(tool["inputSchema"]["properties"]["rationale"]["type"], "string");
             assert!(!tool["inputSchema"]["required"].as_array().is_some_and(|fields| fields.contains(&json!("rationale"))));
@@ -1336,7 +1413,7 @@ mod tests {
         let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), auth(&readonly)).await.unwrap();
         let tools = catalog["tools"].as_array().unwrap();
         assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "grep", "glob", "report_blocker", "run_code"]);
+            ["read", "grep", "glob", "report_blocker", "report_safety_block", "run_code"]);
         assert!(!tools.last().unwrap()["description"].as_str().unwrap().contains("h.session_logs"));
     }
 

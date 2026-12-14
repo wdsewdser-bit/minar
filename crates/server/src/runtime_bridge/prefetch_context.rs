@@ -225,6 +225,7 @@ pub(super) async fn collect_prefetch_bounded(
     session_id: String,
     root: PathBuf,
     touched_files: Vec<String>,
+    explicit_request: bool,
     recent_turns: Vec<String>,
     slots: Arc<tokio::sync::Semaphore>,
 ) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
@@ -238,7 +239,7 @@ pub(super) async fn collect_prefetch_bounded(
         Duration::from_millis(1000),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            collect_prefetch_context(&store, &session_id, &root, &touched_files, recent_turns)
+            collect_prefetch_context(&store, &session_id, &root, &touched_files, explicit_request, recent_turns)
         }),
     )
     .await
@@ -307,6 +308,7 @@ pub(super) fn collect_prefetch_context(
     session_id: &str,
     workspace_root: &Path,
     touched_files: &[String],
+    explicit_request: bool,
     recent_turns: Vec<String>,
 ) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
     // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
@@ -325,12 +327,14 @@ pub(super) fn collect_prefetch_context(
     let hash_start = std::time::Instant::now();
     let mut session_files = touched_files.to_vec();
     session_files.extend(db_files);
-    let hot_files = collect_prefetch_candidates_from_tracked(
-        workspace_root,
-        &session_files,
-        tracked,
-        MAX_PREFETCH_CANDIDATES,
-    );
+    // Repository paths expand a working set, but cannot create one on their own.
+    // Keep the index for explicit lookups and traceback frames on a fresh session.
+    let hot_files = if session_files.is_empty() && !explicit_request
+        && prefetch_model::prefetch_stack_seeds(&tool_logs, &tracked).is_empty() {
+        Vec::new()
+    } else {
+        collect_prefetch_candidates_from_tracked(workspace_root, &session_files, tracked, MAX_PREFETCH_CANDIDATES)
+    };
     let fs_ms = scan_ms.max(0).saturating_add(hash_start.elapsed().as_millis() as u64);
     return (
         hot_files,
