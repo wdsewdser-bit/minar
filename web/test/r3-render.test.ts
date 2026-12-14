@@ -12,3 +12,4 @@ test("a queued bottom scroll event cannot detach on the next streamed part",()=>
  view.scrollTop=1200;view.scrollHeight=1550;follow.onGrowth(view);
  assert.equal(follow.following,true);assert.equal(view.scrollTop,1550);
 });
+test("a programmatic jump releases bottom-follow even when it moves down toward a stale bottom",()=>{const follow=new TimelineFollow();const view={scrollTop:0,scrollHeight:1000,clientHeight:100};follow.onGrowth(view);view.scrollTop=1000;view.scrollHeight=3000;follow.release();view.scrollTop=880;follow.onGrowth(view);assert.equal(view.scrollTop,880);view.scrollTop=2900;follow.onScroll(view);view.scrollHeight=3200;follow.onGrowth(view);assert.equal(view.scrollTop,3200);});
