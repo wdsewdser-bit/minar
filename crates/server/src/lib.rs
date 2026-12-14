@@ -3,6 +3,23 @@ pub mod agy_mcp;
 pub mod image_resolver;
 pub mod attachments;
 pub mod auth;
+
+/// Shared Harness home for the server and its local CLI, independent of --data.
+pub fn harness_home() -> std::io::Result<PathBuf> {
+    if let Some(home) = std::env::var_os("HARNESS_HOME") {
+        return Ok(home.into());
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|home| PathBuf::from(home).join(".harness"))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Home unavailable; set HARNESS_HOME",
+            )
+        })
+}
+
 mod chatgpt;
 mod codex_companion;
 mod usage;
@@ -360,6 +377,12 @@ impl Server {
             }));
         }
         if let Some(runtime) = self.runtime.clone() {
+            let scheduler = runtime.clone();
+            let scheduler_stop = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                scheduler.run_makefun(scheduler_stop).await;
+                Ok(())
+            }));
             let quota_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
                 runtime.run_quota_automation(quota_stop).await;

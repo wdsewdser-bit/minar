@@ -879,6 +879,7 @@ impl RuntimeService {
             }).await
         };
         if let Ok(Some(outcome)) = finalized {
+            registry.makefun.queue_archive(&sid, &outcome);
             // A hot continuation is admitted only after the durable terminal event.
             // The actor can become idle before its server supervisor writes that event.
             if outcome.events.iter().any(|e| matches!(e,

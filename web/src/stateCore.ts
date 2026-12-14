@@ -553,6 +553,7 @@ function freshReplaySession(sid: string, previous?: SessionView): SessionView {
     ...createEmptySession(sid, previous?.title),
     workspaceId: previous?.workspaceId,
     workspacePath: previous?.workspacePath,
+    origin: previous?.origin,
     ultra: previous?.ultra,
     ultraSeq: previous?.ultraSeq,
   };
@@ -724,6 +725,7 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         workspaceId: typeof d.workspace_id === "string" && d.workspace_id ? d.workspace_id : next.workspaceId,
         workspacePath: typeof d.workspace_path === "string" && d.workspace_path ? d.workspace_path : next.workspacePath,
         title: typeof d.title === "string" && d.title ? d.title : next.title,
+        origin: typeof d.origin === "string" ? d.origin : next.origin,
         auto_tier_selection: d.auto_tier_selection as SessionView["auto_tier_selection"],
         baseline_tier: (d.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (d.active_tier as Tier) ?? next.active_tier,
@@ -1398,6 +1400,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         nextSessions[sid] = {
           ...prev,
           activeRunId: !stale && item.active_run_id !== undefined ? item.active_run_id : prev.activeRunId,
+          origin: item.origin ?? prev.origin,
           workspaceId: item.workspace_id ?? prev.workspaceId,
           workspacePath: item.workspace_path ?? prev.workspacePath,
           title: stale ? prev.title : (item.title ?? prev.title),

@@ -434,6 +434,9 @@ impl RuntimeService {
             "active_preset": active_preset,
         });
         if scope == "machine" {
+            let makefun = auto_makefun::settings(&self.store)?;
+            out["auto_makefun"] = json!(makefun);
+            out["auto_makefun"]["effective_root"] = json!(makefun.effective_root()?);
             out["ultra_default_tiers"] = json!(ultra_default_tiers(&self.store)?);
             out["model_overrides"] = json!(self.registry.meta_model_overrides());
             out["global_context_window"] = json!(self.registry.global_context_window());
@@ -472,6 +475,12 @@ impl RuntimeService {
                 .to_owned()
         };
 
+        let makefun = params.get("auto_makefun").map(|value| {
+            if scope != "machine" { return Err(Error::invalid()); }
+            device.require(harness_types::DeviceScope::Send)?;
+            auto_makefun::Settings::parse(value)
+        }).transpose()?;
+        let makefun_changed = makefun.is_some();
         let ultra_tiers = params.get("ultra_default_tiers").map(|value| {
             if scope != "machine" {
                 return Err(Error::invalid());
@@ -579,6 +588,14 @@ impl RuntimeService {
                     .unwrap_or_else(|| json!({}));
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("features".to_owned(), f_val);
+                    if let Some(config) = makefun {
+                        if config.enabled && !obj.get("auto_makefun").is_some_and(|v| v["enabled"] == true) {
+                            // Durable one-shot request, consumed once even across hot GO.
+                            tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES ('makefun:slot','-1')", [])?;
+                        }
+                        obj.insert("makefun_owner".into(), json!(cmd_clone.device_id.as_str()));
+                        obj.insert("auto_makefun".into(), json!(config));
+                    }
                     if let Some(tiers) = ultra_tiers {
                         obj.insert("ultra_default_tiers".to_owned(), json!(tiers));
                     }
@@ -603,6 +620,7 @@ impl RuntimeService {
         };
 
         if scope == "machine" {
+            if makefun_changed { self.registry.makefun.wake.notify_one(); }
             if let Some(overrides) = params.get("model_overrides").and_then(Value::as_object) {
                 let table = self.registry.capability_table();
                 for (key_pair, val) in overrides {
@@ -907,7 +925,7 @@ impl RuntimeService {
                         }
                     }
                     if let Some((settings_str, selected)) = model_write {
-                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false'))), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.origin',json_extract(settings_json,'$.origin')), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
                             (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
                     }
                     if let Some(ultra) = ultra_upd {

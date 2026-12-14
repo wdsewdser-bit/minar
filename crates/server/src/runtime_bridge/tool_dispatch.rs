@@ -79,6 +79,7 @@ impl SessionToolRunner {
             child_event_session_id: None,
             quota_notes: None,
             subagent_registry: None,
+            child_slots: None,
             hot_child_replies: Default::default(),
             mcp_host: None,
             workspace_root,

@@ -53,7 +53,7 @@ import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "
 import { type SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
-import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TimelineMessage, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
+import type { AutoMakefunSettings, ContextUsage, CurrentProvider, DurableEvent, SubagentItem, TimelineMessage, TeamBoard, ThinkingLevel, Tier, TierBindingTarget, UltraDefaultTiers, UsageResult } from "./types.ts";
 import {
   buildChildSessionView,
   mergeSubagentItems,
@@ -119,6 +119,7 @@ export function App() {
   /** usage.get 返回的当前供应商归属与上下文用量 / Current-provider attribution and context usage from usage.get. */
   const [currentProvider,setCurrentProvider]=createSignal<CurrentProvider|null>(null);
   const [usageContext,setUsageContext]=createSignal<{ usage: ContextUsage; revision?: string } | null>(null);
+  const [autoMakefun, setAutoMakefun] = createSignal<AutoMakefunSettings>();
   const [ultraDefaultTiers, setUltraDefaultTiers] = createSignal<UltraDefaultTiers>();
   const [globalContextWindow,setGlobalContextWindow]=createSignal<number>(256_000);
   const [turnQuotaBySession, setTurnQuotaBySession] = createSignal<Record<string, import("./types.ts").TurnQuotaReadings>>({});
@@ -631,10 +632,12 @@ export function App() {
         const featRes = await client.call<{
           features: HarnessFeatures;
           active_preset?: FeaturePreset;
+          auto_makefun?: AutoMakefunSettings;
           ultra_default_tiers?: UltraDefaultTiers;
           global_context_window?: number;
         }>("features.get", { scope: "machine" });
         if (connection !== client.initResult) return;
+        setAutoMakefun(featRes.auto_makefun);
         setUltraDefaultTiers(featRes.ultra_default_tiers);
         if (typeof featRes?.global_context_window === "number") {
           setGlobalContextWindow(featRes.global_context_window);
@@ -2066,6 +2069,14 @@ export function App() {
                   return p ? `已保存；检测：${p.available ? "可连通" : "不可用"}（${zhReason(p.reason, p.available)}），模型 ${p.models.length} 个` : "已保存；尚未取得检测结果";
                 }}
                 tiers={state().tiers}
+                autoMakefun={autoMakefun()}
+                onSaveAutoMakefun={async ({ enabled, limit, root }) => {
+                  await client.mutate("features.set", {
+                    scope: "machine", auto_makefun: { enabled, limit, root: root?.trim() || null },
+                  });
+                  const saved = await client.call<{ auto_makefun: AutoMakefunSettings }>("features.get", { scope: "machine" });
+                  setAutoMakefun(saved.auto_makefun);
+                }}
                 ultraDefaultTiers={ultraDefaultTiers()}
                 onSaveUltraDefaultTiers={async tiers => {
                   await client.mutate("features.set", { scope: "machine", ultra_default_tiers: tiers });

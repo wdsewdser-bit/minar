@@ -16,7 +16,8 @@ pub(super) const SESSION_LIST_SQL: &str = "SELECT s.id, s.workspace_id, w.path_d
                         (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id,
                         COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra,
                         (SELECT MAX(e.at_ms) FROM event e WHERE e.stream_id = s.id AND e.type='input.enqueued'
-                           AND COALESCE(json_extract(e.payload_json,'$.role'),'user')='user') AS last_user_at_ms
+                           AND COALESCE(json_extract(e.payload_json,'$.role'),'user')='user') AS last_user_at_ms,
+                        json_extract(s.settings_json,'$.origin') AS origin
                  FROM session s
                  JOIN stream st ON st.id = s.id
                  LEFT JOIN workspace w ON w.id = s.workspace_id
@@ -145,7 +146,11 @@ impl RuntimeService {
         Ok(())
     }
 
-    pub fn session_create(&self, device: &Device, mut params: Value) -> Result<Value> {
+    pub fn session_create(&self, device: &Device, params: Value) -> Result<Value> {
+        self.create_with_origin(device, params, None)
+    }
+
+    pub(super) fn create_with_origin(&self, device: &Device, mut params: Value, origin: Option<&str>) -> Result<Value> {
         let cmd = parse_idempotent_command(device, "session.create", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -256,6 +261,7 @@ impl RuntimeService {
             .map_err(|_| Error::invalid())?;
         let mut settings = serde_json::to_value(&selector)?;
         settings["ultra"] = json!(ultra);
+        if let Some(origin) = origin { settings["origin"] = json!(origin); }
         let settings_str = serde_json::to_string(&settings)?;
         let resolved = router.baseline().clone();
         let selection = inherited_selection.unwrap_or_else(|| {
@@ -282,6 +288,7 @@ impl RuntimeService {
             "features": features_json,
             "auto_tier_selection":selection,
             "ultra": ultra,
+            "origin": origin,
             "policy_id": policy_id,
         }))?;
         let acceptance = json!({
@@ -420,6 +427,7 @@ impl RuntimeService {
                     "ultra": r.get::<_, bool>(15)?,
                     // 侧栏按用户最后发言排序，助手输出不改变顺序 / Sidebar order follows the user's last message.
                     "last_user_at_ms": r.get::<_, Option<i64>>(16)?,
+                    "origin": r.get::<_, Option<String>>(17)?,
                 }));
             }
 
@@ -510,7 +518,8 @@ impl RuntimeService {
                             s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq, json_extract(s.policy_json,'$.policy_id'),
                             COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
                             (SELECT COUNT(*) FROM session ch WHERE ch.parent_session_id = s.id AND ch.state <> 'deleted') AS subagent_count,
-                            COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra
+                            COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra,
+                            json_extract(s.settings_json,'$.origin') AS origin
                      FROM session s JOIN stream st ON st.id = s.id
                      WHERE s.id = ?1 AND s.state <> 'deleted'",
                 )?;
@@ -539,6 +548,7 @@ impl RuntimeService {
                             "last_active_at_ms": row.get::<_, i64>(14)?,
                             "subagent_count": subagent_count,
                             "ultra": row.get::<_, bool>(16)?,
+                            "origin": row.get::<_, Option<String>>(17)?,
                         },
                         "view_revision": last_seq.to_string(),
                     }))

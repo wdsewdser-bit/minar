@@ -254,6 +254,7 @@ pub struct ProviderRegistry {
         BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
     >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
+    makefun: auto_makefun::Automation,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
     subagent_projections: Mutex<HashMap<String, sessions::SubagentEventProjection>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
@@ -312,6 +313,7 @@ struct PrefetchStageTimings {
     auto_off_checked: bool,
 }
 
+mod auto_makefun;
 mod auto_selection;
 mod prefetch_next;
 
@@ -383,6 +385,7 @@ pub struct SessionToolRunner {
     /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
     quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
+    child_slots: Option<Arc<tokio::sync::Semaphore>>,
     hot_child_replies: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<Option<ToolExecResult>>>>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
     workspace_root: PathBuf,
