@@ -54,6 +54,7 @@ struct SessionMcpRegistration {
     effort_handler: Option<EffortHandler>,
     actor: Option<harness_runtime::actor::WeakSessionActorHandle>,
     window: Option<Arc<window::WindowTurn>>,
+    api_window: Option<Arc<window::WindowTurn>>,
     image_store: Option<harness_store::Store>,
     vision: bool,
     team_root: bool,
@@ -79,6 +80,10 @@ struct SessionMcpRegistration {
 }
 
 impl SessionMcpRegistration {
+    fn window_access(&self) -> bool {
+        self.is_subagent || self.tool_runner.readonly_tool_access().is_none()
+    }
+
     fn mistake_trial_allowed(&self, opted_in: bool) -> bool {
         // Allowing dispatch does not turn the main executor into a child or team participant.
         opted_in && !self.is_subagent
@@ -254,6 +259,7 @@ impl AgyMcpServer {
                 effort_handler: None,
                 actor: None,
                 window: None,
+                api_window: None,
                 image_store: None,
                 vision: false,
                 team_root: false,
@@ -469,9 +475,59 @@ impl AgyMcpServer {
         Ok(PinnedBridgeCatalog { id, tools })
     }
 
+    /// The native codecs consume parameters; AGY pins the same tools as MCP inputSchema.
+    pub(crate) fn bind_api_window(&self, sid: &str, schema: &mut Value, turn: window::WindowTurn) {
+        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let Some(reg) = sessions.get_mut(sid) else { return };
+        reg.window = None;
+        let previous = reg.api_window.take();
+        if !reg.window_access() || reg.actor.is_none() { return; }
+        if let Some(tools) = schema["tools"].as_array_mut() {
+            window::extend_automatic(tools, "parameters");
+            reg.api_window = Some(previous.filter(|w| w.same_api_turn(&turn)).unwrap_or_else(|| Arc::new(turn)));
+        }
+    }
+
+    pub(crate) fn api_tool(&self, sid: &str, run: &str, name: String, input: Value,
+        cancel: CancellationToken, ordinary: Option<BoxFuture<ToolExecResult>>) -> BoxFuture<ToolExecResult> {
+        let active = self.inner.sessions.lock().expect("mcp_sessions").get(sid).and_then(|reg| {
+            let turn = reg.api_window.as_ref().filter(|w| w.api_run(run))?;
+            Some((reg.clone(), Arc::clone(turn)))
+        });
+        let Some((mut reg, turn)) = active else {
+            return ordinary.unwrap_or_else(|| Box::pin(async { jobs::failure("No active context window") }));
+        };
+        Box::pin(async move {
+            reg.turn_cancel = Arc::new(Mutex::new(cancel));
+            let mut result = match ordinary {
+                Some(call) => call.await,
+                None => turn.execute(&reg, &name, input.clone()).await,
+            };
+            // Keep receipts separate so JSON tool results stay machine-readable.
+            for line in turn.finish_tool(&name, input, &result, false).await {
+                result.harness_notes.push(("history".into(), format!("{name} {line}")));
+            }
+            result
+        })
+    }
+
+    pub(crate) fn pin_agy_window(&self, sid: &str, base: PinnedBridgeCatalog, run: String,
+        store: harness_store::Store, dispatcher: crate::Dispatcher, limit: Option<u64>)
+        -> (PinnedBridgeCatalog, Option<Arc<window::WindowTurn>>) {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let Some(reg) = sessions.get(sid).filter(|reg| reg.window_access() && (reg.actor.is_some() || reg.is_subagent))
+            else { return (base, None) };
+        let mut tools = base.tools.to_vec();
+        window::extend_automatic(&mut tools, "inputSchema");
+        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
+        let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into()));
+        let turn = window::WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit);
+        (PinnedBridgeCatalog { id, tools }, Some(Arc::new(turn)))
+    }
+
     pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog, features: &HarnessFeatures) -> Option<(String, bool)> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions.get(session).filter(|r| r.actor.is_some() && (r.is_subagent || r.tool_runner.readonly_tool_access().is_none()))?;
+        let reg = sessions.get(session).filter(|r| r.actor.is_some() && r.window_access())?;
         let has_window = base.tools.iter().any(|t| t["name"] == "ledger_append");
         let has_mistake_trial = base.tools.iter().any(|t| t["name"] == window::MISTAKE_TOOL);
         let mistake_trial = reg.mistake_trial_allowed(features.enable_mistake_notes);
@@ -491,12 +547,12 @@ impl AgyMcpServer {
         let (window, activity, tools) = {
             let sessions = self.inner.sessions.lock().expect("mcp_sessions");
             let reg = sessions.get(session)?;
-            (reg.window.clone()?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
+            (reg.window.clone().filter(|w| !w.is_automatic())?, reg.activity.clone(), Arc::clone(&reg.tool_runner))
         };
         (!activity.is_active() && !tools.blocks_window_handoff()).then_some(window)
     }
 
-    pub(crate) fn set_claude_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {
+    pub(crate) fn set_bridge_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) { reg.window = window; }
     }
 
@@ -545,6 +601,7 @@ impl AgyMcpServer {
             reg.turn_cancel = Arc::new(Mutex::new(native));
             reg.turn_jobs = Some(Arc::new(jobs::TurnJobs::new(run, parent).with_input_control(scope.map(|(_, control)| control))));
             reg.window = None;
+            reg.api_window = None;
         }
     }
 
@@ -580,6 +637,7 @@ impl AgyMcpServer {
             hot::retire_finished(&reg.hot_calls);
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
             reg.window = None;
+            reg.api_window = None;
             reg.turn_jobs = None;
         }
     }
@@ -593,6 +651,7 @@ impl AgyMcpServer {
             reg.turn_jobs = None;
             if let Some(token) = reg.scoped_token.take() { self.inner.token_index.lock().expect("token_index").remove(&token); }
             reg.window = None;
+            reg.api_window = None;
             reg.turn_cancel = Arc::new(Mutex::new(cancel));
         }
     }

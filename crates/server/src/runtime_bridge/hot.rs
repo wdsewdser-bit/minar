@@ -236,7 +236,7 @@ impl RuntimeService {
             if snapshot.state != harness_runtime::actor::SessionActorState::Idle
                 && !live.iter().any(|(s, _)| s == &sid)
             {
-                return Ok(Some("non-switchable turn is running".to_owned()));
+                return Ok(Some(format!("non-switchable turn is running: session_id={sid} state={:?}", snapshot.state)));
             }
         }
         // Includes accepted inputs still preparing and completed turns still finalizing.

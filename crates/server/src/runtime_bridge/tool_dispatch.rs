@@ -78,6 +78,7 @@ impl SessionToolRunner {
             api_child: None,
             child_event_session_id: None,
             quota_notes: None,
+            window_server: Default::default(),
             subagent_registry: None,
             child_slots: None,
             makefun_child: None,
@@ -386,7 +387,12 @@ impl ToolRunner for SessionToolRunner {
 
     fn execute_in_turn_controlled(&self, run: &RunId, call_id: CallId, name: String, input: Value,
         cancel: CancellationToken, control: Arc<harness_runtime::TurnInputControl>) -> BoxFuture<ToolExecResult> {
-        self.execute_owned_turn(run, call_id, name, input, cancel, Some(control))
+        let Some(server) = self.window_server.upgrade() else {
+            return self.execute_owned_turn(run, call_id, name, input, cancel, Some(control));
+        };
+        let ordinary = (!crate::agy_mcp::window::tool(&name)).then(||
+            self.execute_owned_turn(run, call_id, name.clone(), input.clone(), cancel.clone(), Some(control)));
+        server.api_tool(&self.session_id, run.as_str(), name, input, cancel, ordinary)
     }
 
     fn execute(

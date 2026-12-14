@@ -467,12 +467,12 @@ impl SessionToolRunner {
             Ok(pair)=>pair,Err(e)=>return Report::error(e)
         };
         let detached=Arc::new(AtomicBool::new(false));
-        let _registration=is_claude.then(|| ChildMcpRegistration {mcp:registry.agy_mcp(),id:child_id,detached:detached.clone()});
+        let _registration = ChildMcpRegistration {mcp:registry.agy_mcp(),id:child_id,detached:detached.clone()};
         let progress_rule = "连续两窗无进展会中断。";
         let guidance = if is_claude {
             "换窗前请用 ledger_append 保存关键发现与下一步；换窗后用 ledger_read 和 history 查阅。调查完成后只提交一份最终报告。"
         } else {
-            "换窗前请用 <note kind=\"progress\">…</note> 保存关键发现。调查完成后只提交一份最终报告。"
+            "自动换窗前请用 ledger_append 保存关键发现与下一步，换窗后用 ledger_read 和 history 查阅。调查完成后只提交一份最终报告。"
         };
         let effective_brief = if let Some(job) = team_job.as_deref() {
             let exact = self.store.read_with(|db| harness_store::team::exact_check(db, child_id, job))
@@ -537,7 +537,6 @@ impl SessionToolRunner {
         let window=recipe.window;
         let team_lead=recipe.team_lead;
         let team_job=recipe.team_job.clone();
-        let is_claude=settings.native_claude;
         let target = TierBindingTarget {
             provider_id: ProviderId::new(&recipe.provider_id),
             model_id: recipe.model_id.clone(),
@@ -584,6 +583,7 @@ impl SessionToolRunner {
             approvals,
         );
         registry.configure_keeper_tool_runner(&mut runner);
+        runner.window_server = Arc::downgrade(&registry.agy_mcp());
         settings.apply_runner(&mut runner, self.session_id.clone());
         if team_lead { runner.subagent_registry = Some(Arc::downgrade(&registry)); }
         if !settings.readonly {
@@ -606,17 +606,15 @@ impl SessionToolRunner {
             Err(error) => return Err(error.to_string()),
         };
 
-        if is_claude {
-            let mcp = registry.agy_mcp();
-            mcp.unregister_session(child_id);
-            mcp.register_session(child_id, self.workspace_root.clone(), runner.clone());
-            mcp.attach_actor(child_id, &handle);
-            mcp.set_browser_enabled(child_id, features.enable_browser);
-            mcp.set_disable_subagent(child_id, !team_lead);
-            mcp.set_is_subagent(child_id, true);
-            mcp.set_team_job(child_id, team_job.clone());
-            mcp.set_tool_activity(child_id, execution.activity.clone());
-        }
+        let mcp = registry.agy_mcp();
+        mcp.unregister_session(child_id);
+        mcp.register_session(child_id, self.workspace_root.clone(), runner.clone());
+        mcp.attach_actor(child_id, &handle);
+        mcp.set_browser_enabled(child_id, features.enable_browser);
+        mcp.set_disable_subagent(child_id, !team_lead);
+        mcp.set_is_subagent(child_id, true);
+        mcp.set_team_job(child_id, team_job.clone());
+        mcp.set_tool_activity(child_id, execution.activity.clone());
         Ok((handle,runner))
 
     }

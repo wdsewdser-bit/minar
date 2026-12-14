@@ -7,7 +7,7 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     let classic = request.tools_schema["mode"] == "classic_tools";
     if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
         if classic {
-            // Filter out unwired classic tools (such as history).
+            // Drop legacy stubs; the session window installs the executable history schema below.
             tools.retain(|tool| tool["name"].as_str().is_some_and(|name| {
                 matches!(name, "effort" | "subagent" | "report" | "report_blocker" | "report_safety_block") || is_supported_gateway_tool(name)
                     || harness_tools::mcp::is_mcp_tool_name(name)
@@ -997,7 +997,7 @@ impl ProviderRegistry {
                     tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.bind_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc, scope.clone());
-                        agy_mcp_cb.set_claude_window(&sid_cb, window_cb.clone());
+                        agy_mcp_cb.set_bridge_window(&sid_cb, window_cb.clone());
                     })),
                     ..Default::default()
                 };
@@ -1268,6 +1268,17 @@ impl ProviderRegistry {
                 });
                 return Ok(Box::pin(stream) as ModelStream);
             }
+            // One surface for all actor-driven API codecs, including gateway and delegation requests.
+            if entry.kind != "agy" || agy_gateway_enabled {
+                if !api_child {
+                    prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
+                }
+                if let Some(store) = &resume_store {
+                    let turn = crate::agy_mcp::window::WindowTurn::automatic(String::new(), session_id.clone(),
+                        run_id_ev.clone(), store.clone(), dispatcher.clone(), context_window);
+                    agy_mcp.bind_api_window(&session_id, &mut request.tools_schema, turn);
+                }
+            }
             if entry.kind == "agy" && agy_gateway_enabled {
                 let prev_route =
                     load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
@@ -1317,9 +1328,6 @@ impl ProviderRegistry {
                     "[agy] session={} run={} step={} model={} thinking={:?} route=agy_gateway url={}",
                     session_id, run_id_ev, step_id, request.model_id, request.thinking, gw_url
                 );
-                if !api_child {
-                    prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
-                }
                 keeper.parents.lock().expect("cache parents").insert(
                     session_id.clone(),
                     crate::cache_keepalive::ParentTurnSnapshot {
@@ -1401,6 +1409,11 @@ impl ProviderRegistry {
                 // Each turn passes the level-expanded model ID; resumed conversations honor it (verified 2026-11-18).
                 let catalog = agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, true)
                     .map_err(|message| ProviderError::Protocol { message })?;
+                let (catalog, window) = match &resume_store {
+                    Some(store) => agy_mcp.pin_agy_window(&session_id, catalog, run_id_ev.clone(),
+                        store.clone(), dispatcher.clone(), context_window),
+                    None => (catalog, None),
+                };
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = AgyMcpSessionEnv {
                     catalog_id: Some(catalog.id),
@@ -1411,6 +1424,7 @@ impl ProviderRegistry {
                     tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.set_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc);
+                        agy_mcp_cb.set_bridge_window(&sid_cb, window.clone());
                     })),
                 };
                 let mut user_prompt = native_user_text(&request.messages);
@@ -1604,9 +1618,6 @@ impl ProviderRegistry {
             let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
                 message: format!("API key missing for provider {}", entry.id),
             })?;
-            if !api_child {
-                prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
-            }
             // A new Ultra root may deliberately start on a native API tier.
             let team_root = ultra_root;
             let team_child = child.as_ref().is_some_and(|c| c.native_team);

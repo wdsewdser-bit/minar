@@ -43,6 +43,105 @@ async fn report_blocker_dispatch_and_gpt_responses_tool_surface() {
             if call_id.as_str() == "has-summary" && content == "ok")));
 }
 
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_window_catalog_ledger_panel_and_automatic_handoff() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let call = |name: &str, input: Value| ModelEvent::ToolCall {
+        call_id: CallId::new(format!("test-{name}")), name: name.into(), input,
+    };
+    f.model.scripts.lock().unwrap().extend([
+        vec![call("ledger_append", json!({"task_id":"native-task","title":"Verify",
+            "status":"in_progress","text":"compiled","next_step":"CHECK_NEXT_WINDOW"}))],
+        vec![ModelEvent::ContextSnapshot { input_tokens: 192_000 }, call("context", json!({"action":"status"}))],
+        vec![call("ledger_read", json!({})), call("history", json!({"action":"search","query":"CHECK_NEXT_WINDOW"}))],
+        vec![ModelEvent::TextDelta { text: "done".into() }],
+    ]);
+    let out = handle.submit_turn(TurnRequest::new("Check the build")).await.unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded, "{:?}", out.error);
+    let result = |name: &str| {
+        let tool = out.tool_outputs.iter().find(|t| t.name == name).unwrap();
+        assert!(!tool.is_error, "{name}: {}", tool.output);
+        serde_json::from_str::<Value>(&tool.output).unwrap()
+    };
+    assert_eq!(result("ledger_append")["recorded"], true);
+    assert_eq!(result("context")["automatic"], true);
+    assert_eq!(result("ledger_read")["entries"][0]["next_step"], "CHECK_NEXT_WINDOW");
+    assert!(result("history")["records"].as_array().is_some_and(|r| !r.is_empty()));
+    let panel = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
+    assert!(panel["tower_summary"]["notes"].as_array().unwrap().iter().any(|n|
+        n["task_key"] == "native-task" && n["status"] == "active" && n["content"].as_str().unwrap().contains("CHECK_NEXT_WINDOW")));
+    assert!(f.events(&sid, "context.activated").iter().any(|e| e["reason"] == "skeletal_handoff"));
+    let requests = f.model.requests.lock().unwrap();
+    assert!(requests[2].system_layers.join("\n").contains("CHECK_NEXT_WINDOW"));
+    let anthropic = harness_providers::anthropic::build_anthropic_payload(&requests[0], &Default::default()).unwrap();
+    let responses = harness_providers::ResponsesProvider::new(Default::default()).build_payload(&requests[0]).unwrap();
+    let chat = harness_providers::chat_completions::build_chat_completions_payload(&requests[0], &Default::default()).unwrap();
+    let gemini = harness_providers::gemini_native::build_gemini_native_payload(&requests[0], &Default::default()).unwrap();
+    let functions = Value::Array(chat["tools"].as_array().unwrap().iter().map(|t| t["function"].clone()).collect());
+    for (definitions, schema) in [(&anthropic["tools"], "input_schema"), (&responses["tools"], "parameters"),
+        (&functions, "parameters"), (&gemini["tools"][0]["functionDeclarations"], "parametersJsonSchema")] {
+        for name in ["context", "ledger_append", "ledger_read", "history"] {
+            let tools: Vec<_> = definitions.as_array().unwrap().iter().filter(|t| t["name"] == name).collect();
+            assert_eq!(tools.len(), 1, "{schema} {name}");
+            assert_eq!(tools[0][schema]["type"], "object");
+        }
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_window_responses_history_receipt_can_complete_a_task() {
+    let f = Fixture::new();
+    f.service.registry.register(ProviderEntry {
+        id: "test".into(), kind: "responses".into(), base_url: String::new(),
+        models: vec!["one".into(), "two".into()], has_key: true, provider: Some(f.model.clone()),
+    });
+    let sid = f.service.session_create(&f.admin, command("responses-window", json!({
+        "workspace_id":"isolated", "policy_id":"auto_approve", "features_override":{"tool_surface_mode":"classic_tools"}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    std::fs::write(f.service.resolve_workspace_path("isolated").unwrap().join("proof.txt"), "verified-marker").unwrap();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let call = |name: &str, input: Value| ModelEvent::ToolCall {call_id: CallId::new(name), name:name.into(), input};
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ContextSnapshot { input_tokens: 150_000 }, call("read", json!({"path":"proof.txt"}))],
+        vec![call("history", json!({"action":"search","query":"verified-marker"}))],
+        vec![ModelEvent::TextDelta {text:"checked".into()}],
+    ]);
+    let out = handle.submit_turn(TurnRequest::new("Read proof.txt")).await.unwrap();
+    let history: Value = serde_json::from_str(&out.tool_outputs[1].output).unwrap();
+    let seq = history["records"][0]["seq"].as_u64().unwrap();
+    assert_eq!(history["records"][0]["kind"], "context.bridge_action");
+    let request = f.model.requests.lock().unwrap()[1].clone();
+    assert_eq!(request.tools_schema["tools"].as_array().unwrap().iter().filter(|t| t["name"] == "history").count(), 1);
+    let notes = request.messages.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+        Block::HarnessNote { text, .. } => Some(text.as_str()), _ => None,
+    }).collect::<Vec<_>>().join("\n");
+    assert!(notes.contains(&format!("[#{seq}]")) && notes.contains("ledger_append"), "{notes}");
+    f.model.scripts.lock().unwrap().extend([
+        vec![call("ledger_append", json!({"task_id":"proof","title":"Check","text":"verified","status":"done","evidence":[seq]}))],
+        vec![ModelEvent::TextDelta {text:"done".into()}],
+    ]);
+    let done = handle.submit_turn(TurnRequest::new("Record the result")).await.unwrap();
+    assert!(!done.tool_outputs[0].is_error, "{}", done.tool_outputs[0].output);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_window_hot_blocker_names_running_actor() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text:"running".into() }]);
+    let reply = handle.submit_turn_channel(TurnRequest::new("hold this step")).await.unwrap();
+    let blocker = f.service.transient_hot_blocker(&[]).await.unwrap();
+    gate.notify_one();
+    assert_eq!(reply.await.unwrap().unwrap().status, RunStatus::Succeeded);
+    let text = blocker.unwrap();
+    assert!(text.contains(&format!("session_id={sid}")) && text.contains("state=Running"), "{text}");
+}
+
 // Use the real session actor, gateway and native provider boundary. Model records
 // the PreparedRequest; the Anthropic renderer below exposes the actual wire blocks.
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]

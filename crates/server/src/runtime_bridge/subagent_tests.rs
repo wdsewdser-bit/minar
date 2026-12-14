@@ -1338,6 +1338,24 @@ fn initialize_rollover_file(f: &Fixture) {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_window_readonly_child_has_its_own_ledger() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_med(tool_call_events("child-note", "ledger_append", json!({
+        "task_id":"isolated", "title":"investigate", "status":"in_progress", "text":"examined", "next_step":"review"
+    })));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "child-done".into() }]);
+    let child = dispatch_rollover_test(&f, &provider, &sid,
+        json!({"brief":"Investigate", "context":"fresh", "allow_write":false})).await;
+    let requests = provider.take_requests();
+    let request = requests.iter().find(|r| r.session_id.as_str() == child).unwrap();
+    let tools = request.tools_schema["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["name"] == "ledger_append"));
+    assert!(!tools.iter().any(|t| t["name"] == "write" || t["name"] == "edit"));
+    assert_eq!(f.events(&child, "context.bridge_ledger").len(), 1);
+    assert!(f.events(&sid, "context.bridge_ledger").is_empty());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_stalled_windows_interrupt_with_remaining_tasks_first_and_resume_says_so() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");

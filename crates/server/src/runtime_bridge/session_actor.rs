@@ -241,6 +241,7 @@ impl RuntimeService {
         );
         self.registry.configure_keeper_tool_runner(&mut tool_runner_impl);
         self.registry.configure_keeper_bash(&tool_runner_impl);
+        tool_runner_impl.window_server = Arc::downgrade(&self.registry.agy_mcp());
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
         auto_makefun::configure_runner(&mut tool_runner_impl, &settings_s)?;
         tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
