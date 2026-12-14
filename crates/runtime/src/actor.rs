@@ -3280,9 +3280,8 @@ where
 
         let mcp_tools = self.tools.mcp_tools_schema();
         let route_kind = self.backend.tier_cache_provider_kind(&active.provider_id);
-        let native_chatgpt = route_kind == "chatgpt"
-            && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api;
-        let deploy_schema = native_chatgpt.then(|| self.tools.hot_deploy_tool_schema()).flatten();
+        let native_api = self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api;
+        let deploy_schema = native_api.then(|| self.tools.hot_deploy_tool_schema()).flatten();
         let measure_native_finalization = deploy_schema.is_some();
         let (system_layers, mut req_messages, tools_schema, stable_prefix) =
             if let Some(engine) = self.tower_engine.as_mut() {
@@ -3306,7 +3305,7 @@ where
                 );
                 // An epoch retained from an unmanaged (or managed) restart has the old
                 // catalog. Adjust this one host tool *after* retaining the epoch prefix.
-                if native_chatgpt && hot::apply_deploy_catalog(&mut assembled.tools_schema, deploy_schema.as_ref()) {
+                if native_api && hot::apply_deploy_catalog(&mut assembled.tools_schema, deploy_schema.as_ref()) {
                     let schema = assembled.tools_schema.clone();
                     let layers = assembled.system_layers.clone();
                     harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers, schema);
@@ -3333,7 +3332,7 @@ where
                     &mut schema,
                     &mcp_tools,
                 );
-                if native_chatgpt { hot::apply_deploy_catalog(&mut schema, deploy_schema.as_ref()); }
+                if native_api { hot::apply_deploy_catalog(&mut schema, deploy_schema.as_ref()); }
                 (
                     turn.request.system_layers.clone(),
                     turn.messages.clone(),
@@ -3401,7 +3400,7 @@ where
 
         self.backend.cache_keepalive_invalidate(&self.session_id);
         let policy=self.backend.cache_keepalive_policy(&req);
-        let cache_rebuild = native_chatgpt && step_num == 1 && (
+        let cache_rebuild = native_api && route_kind == "chatgpt" && step_num == 1 && (
             self.last_cache_activity_ms.is_none()
             || policy.as_ref().zip(self.last_cache_activity_ms).is_some_and(|(p, last)| {
                 self.clock.now_ms().saturating_sub(last) as u64 >= p.ttl_secs.saturating_mul(1_000)

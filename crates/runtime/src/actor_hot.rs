@@ -1,4 +1,4 @@
-//! Attach a fenced Claude stream or a ChatGPT turn between steps; never replay a request.
+//! Attach a fenced Claude stream or a native API turn between steps; never replay a request.
 use super::*;
 use std::sync::{atomic::Ordering, Mutex};
 
@@ -509,14 +509,15 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                     .active_turn
                     .as_mut()
                     .filter(|turn| {
-                        self.backend
-                            .tier_cache_provider_kind(&turn.step_provider_id)
-                            == "chatgpt"
-                            && self.backend.input_boundary(
-                                &self.session_id,
-                                &turn.step_provider_id,
-                                &turn.run_id,
-                            ) == InputBoundary::Api
+                        // Every API-boundary provider (Anthropic-compatible, Responses, Chat
+                        // Completions, Gemini, ChatGPT) owns its history in the actor. The open
+                        // request and its tools settle normally (nothing is replayed); only
+                        // before_next_step may park this run.
+                        self.backend.input_boundary(
+                            &self.session_id,
+                            &turn.step_provider_id,
+                            &turn.run_id,
+                        ) == InputBoundary::Api
                     })
                     .map(|turn| {
                         turn.native_arm = Some(id);
