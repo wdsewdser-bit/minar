@@ -17,7 +17,7 @@ const decision = {
   configured: false, reason: null,
 } as const;
 const runtime = { catalog_fingerprint: "mock", tools: [], servers: [] };
-const probe = { modelWrites: [] as unknown[], rotationWrites: [] as unknown[], pairRequests: 0, mcpWrites: 0, keyAttempts: 0, dirty: false, saves: [] as number[], release: undefined as (() => void) | undefined,
+const probe = { modelWrites: [] as unknown[], rotationWrites: [] as unknown[], deviceReads: 0, pairRequests: 0, mcpWrites: 0, keyAttempts: 0, dirty: false, saves: [] as number[], release: undefined as (() => void) | undefined,
   tierWrites: [] as Record<string, unknown>[], keep: [] as number[], quota: [] as number[], reads: 0, reasoning: 0, retries: 0, continues: 0 };
 Object.assign(window, { probe });
 const [mode, setMode] = createSignal("settings");
@@ -55,6 +55,8 @@ const midEvent = (seq: number, type: string, data: Record<string, unknown>) =>
   midEvent(-4, "run.finished", { status: "completed" }),
 );
 const [longView, setLongView] = createSignal(longSession);
+const [finding, setFinding] = createSignal(false);
+Object.assign(probe, { setFinding });
 let appended = 0;
 Object.assign(probe, {
   resetLong() { appended = 0; setLongView(longSession); },
@@ -103,7 +105,7 @@ render(() => <>
             }}
             loadMcp={async () => ({ config: { servers: {} }, runtime })}
             saveMcp={async config => { probe.mcpWrites++; return { config, runtime }; }}
-            devices={{ connected: true, canManage: true, scopes: [], createPair: async () => { probe.pairRequests++; throw new Error("mock pairing"); }, listDevices: async () => [], revokeDevice: async () => {}, onNotice: () => {} }}
+            devices={{ connected: true, canManage: true, scopes: [], createPair: async () => { probe.pairRequests++; throw new Error("mock pairing"); }, listDevices: async () => { probe.deviceReads++; return []; }, revokeDevice: async () => {}, onNotice: () => {} }}
             globalContextWindow={windowSize()} onDirtyChange={dirty => { probe.dirty = dirty; }}
             onSaveGlobalContextWindow={async n => { probe.saves.push(n!); await new Promise<void>(done => { probe.release = done; }); setWindowSize(n!); }}
             loadCacheKeepalive={async () => ({ enabled: true, max_idle_keepalives: 1, subagent_max_idle_keepalives: 1, min_prefix_tokens: 1,
@@ -141,7 +143,7 @@ render(() => <>
     <div class="chat-col" style={{ height: "100vh", display: "flex", "flex-direction": "column" }}>
       <div class="messages-scroll" id="long-scroll" ref={el => queueMicrotask(() => { const content = el.firstElementChild as HTMLElement | null; if (content) followTimeline(el, content); })}>
         <div class="timeline-content col">
-          <MessageList session={longView()} live={[]} waiting={null} noProvider={false} unsupported={() => true}
+          <MessageList finding={finding()} onCloseFind={() => setFinding(false)} session={longView()} live={[]} waiting={null} noProvider={false} unsupported={() => true}
             onConfigure={() => {}} onPin={() => {}} onRevert={() => {}} onLoadFull={() => {}} onSkipPrefetch={async () => undefined} onFeedback={() => {}}
             onContinue={() => { probe.continues++; }} />
         </div>

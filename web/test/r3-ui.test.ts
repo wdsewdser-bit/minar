@@ -91,6 +91,19 @@ test("render window: tail stays mounted, placeholders reuse measured heights, sc
   assert.equal(win.measured("c"), false);
 });
 
+test("session find includes distant messages, joining parts at their actual slot instead of the final footer", async () => {
+  const { loadedMessageRows } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const ids = Array.from({length: 80}, (_, i) => "u" + i);
+  const messages = new Map(ids.map(slot => [slot, { text: "问题 " + slot }]));
+  messages.set("reply", { text: "远处回答" });
+  const parts = [ev(2, "message.part", {message_id:"reply", text:"远处"}),
+    ev(3, "message.part", {message_id:"reply", text:"回答"})];
+  const rows = loadedMessageRows([...ids, "reply"], messages, new Set(["reply"]), new Map([["u0", parts]]), new Map());
+  assert.equal(slotInitiallyMounted(0, ids.length), false);
+  assert.deepEqual(rows.slice(0, 2), [{ slot: "u0", text: "问题 u0" }, { slot: "u0", part: "2", text: "远处回答" }]);
+  assert.equal(rows.length, 81);
+});
+
 test("render window: server rendering keeps every slot rendered (no placeholders)", () => {
   const events: DurableEvent[] = [];
   const messages: unknown[] = [];
@@ -174,10 +187,63 @@ test("modal history: close-then-open in one tick leaves an orphan that Back skip
   assert.equal((h.port.state as Record<string, unknown>)[MODAL_STATE_KEY] !== undefined, true);
 });
 
+test("reloading with nested modals skips stale layers, retaining the underlying panel", () => {
+  const h = fakeHistory();
+  const previous = createModalHistory({ history: h.port, token: "before" });
+  previous.open(() => {});
+  previous.open(() => {});
+  assert.equal(h.index, 2);
+  const current = createModalHistory({ history: h.port, token: "after" });
+  h.listeners.push(state => current.popstate(state));
+  h.flush();
+  assert.equal(h.index, 0);
+  assert.deepEqual(h.port.state, { minarPanel: { token: "p", stack: [{ kind: "ledger" }] } });
+  let closed = 0;
+  current.open(() => { closed++; });
+  h.userBack();
+  assert.equal(closed, 1);
+  assert.equal(h.index, 0);
+});
+
+test("appearance preview does not persist; discard restores both saved choices", async t => {
+  const prefs = await vite.ssrLoadModule("/src/prefs.ts");
+  const dataset: Record<string, string> = {};
+  const writes = new Map<string, string>();
+  const saved = { theme: prefs.themePref(), accent: prefs.accentPref() };
+  const draft = { theme: "light", accent: "indigo" };
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {setItem: writes.set.bind(writes)} });
+  Object.assign(globalThis, { document: {documentElement: {dataset}} });
+  t.after(() => {
+    prefs.previewAppearance();
+    prefs.setThemePref(saved.theme);
+    prefs.setAccentPref(saved.accent);
+    Reflect.deleteProperty(globalThis, "document");
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else Reflect.deleteProperty(globalThis, "localStorage");
+  });
+  prefs.previewAppearance(draft);
+  assert.deepEqual(dataset, draft);
+  assert.deepEqual({ theme: prefs.themePref(), accent: prefs.accentPref() }, saved);
+  prefs.previewAppearance();
+  assert.deepEqual(dataset, saved);
+  assert.equal(writes.size, 0);
+  prefs.previewAppearance(draft);
+  prefs.setThemePref(draft.theme);
+  prefs.setAccentPref(draft.accent);
+  prefs.previewAppearance();
+  assert.deepEqual(dataset, draft);
+  assert.equal(writes.get("harness.theme"), draft.theme);
+  assert.equal(writes.get("harness.accent"), draft.accent);
+});
+
 // ---- 5. 离线可读 / Offline browsing
-test("offline sidebar stays usable: list and search render enabled, mutations are disabled", () => {
-  const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
-  assert.ok(app.includes('disabled={!authSession()} data-region="sidebar"'), "only signed-out disables the whole sidebar");
+test("offline sidebar stays usable: list and search render enabled, mutations are disabled", async () => {
+  const { SidebarFrame } = await vite.ssrLoadModule("/src/App.tsx");
+  const frame = (signedIn: boolean) => renderToString(() => SidebarFrame({ authSession: () => signedIn ? {} : null, ready: () => false, children: "会话" }));
+  assert.doesNotMatch(frame(true), /<fieldset[^>]*disabled/);
+  assert.match(frame(true), /data-offline/);
+  assert.match(frame(false), /<fieldset[^>]*disabled/);
   const s = { session_id: "s1", title: "已加载的会话", archived: false, pendingPermissions: [], events: [], messages: [], lastActivityAtMs: 1 };
   const render = (offline: boolean) => renderToString(() => SessionPanel({
     parts: { active: [s], archived: [] }, activeSessionId: "s1", nowMs: 10, creating: false, offline, createUnsupported: false,
@@ -191,10 +257,14 @@ test("offline sidebar stays usable: list and search render enabled, mutations ar
   assert.doesNotMatch(render(false), /<button[^>]*class="new-session"[^>]*disabled/);
 });
 
-test("offline timeline: a session whose history never loaded explains instead of spinning", () => {
-  const src = readFileSync(new URL("../src/Messages.tsx", import.meta.url), "utf8");
-  assert.ok(src.includes("!props.loading || props.offline"));
-  assert.ok(src.includes("恢复连接后会自动加载"));
+test("offline timeline: a session whose history never loaded explains instead of spinning", async () => {
+  const { MessageList } = await vite.ssrLoadModule("/src/Messages.tsx");
+  const render = (offline: boolean) => renderToString(() => MessageList({
+    session: session([], []), live: [], loading: true, offline, noProvider: false, waiting: null, unsupported: () => false,
+  }));
+  assert.match(render(false), /正在加载历史消息/);
+  assert.match(render(true), /恢复连接后会自动加载/);
+  assert.doesNotMatch(render(true), /正在加载历史消息/);
 });
 
 // ---- 截断 / Truncation

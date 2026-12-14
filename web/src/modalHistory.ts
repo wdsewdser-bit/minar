@@ -24,10 +24,10 @@ export interface ModalHistoryOptions {
 interface Layer { serial: number; close: () => void; busy?: () => boolean; popped: boolean }
 
 /** 历史条目里的弹层序号；别的页面加载（令牌不同）或没有弹层时为 0 / Serial of the modal owning an entry, 0 if none or foreign. */
-export function modalSerial(state: unknown, token: string): number {
+export function modalSerial(state: unknown, token?: string): number {
   if (!state || typeof state !== "object") return 0;
   const saved = (state as Record<string, unknown>)[MODAL_STATE_KEY] as { token?: unknown; serial?: unknown } | undefined;
-  return saved && saved.token === token && typeof saved.serial === "number" ? saved.serial : 0;
+  return saved && (token === undefined || saved.token === token) && typeof saved.serial === "number" ? saved.serial : 0;
 }
 
 export function modalHistoryState(state: unknown, token: string, serial: number): Record<string, unknown> {
@@ -50,6 +50,10 @@ export function createModalHistory(options: ModalHistoryOptions) {
   const layers: Layer[] = [];
   const closed = new Set<number>();
   let next = 0;
+
+  // Reload loses the layers, not their history entries. Walk back to the underlying page.
+  const stale = (state: unknown) => modalSerial(state) !== 0 && !modalSerial(state, options.token);
+  if (stale(options.history.state)) options.history.back();
 
   const push = (serial: number) => options.history.pushState(modalHistoryState(options.history.state, options.token, serial), "");
 
@@ -83,7 +87,7 @@ export function createModalHistory(options: ModalHistoryOptions) {
         const still = layers.indexOf(layer);
         if (still >= 0) { layers.splice(still, 1); closed.add(layer.serial); }
       }
-      if (serial && closed.has(serial)) options.history.back();
+      if (stale(state) || (serial && closed.has(serial))) options.history.back();
     },
     depth: () => layers.length,
   };
