@@ -132,6 +132,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Snapshot the public text already streamed for a run, including any unfinished step.
     fn streamed_assistant_text(&self, _run: &RunId) -> Option<String> { None }
 
+    /// Remove only the abandoned attempt from the live preview before replaying an API step.
+    fn discard_step_output(&self, _run: &RunId, _text: &str, _reasoning: &str) {}
+
     /// Results already executed inside a CLI turn; consuming these must never execute them again.
     fn take_completed_tools(&self, _session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> { Vec::new() }
 
@@ -1647,6 +1650,19 @@ impl QueuedTurn {
     fn steers(&self) -> bool { self.deferred.as_ref().is_some_and(|input| input.policy == InputPolicy::Steer) }
 }
 
+struct StepFailure {
+    error: ProviderError,
+    text: String,
+    reasoning_text: String,
+    had_calls: bool,
+}
+
+impl From<ProviderError> for StepFailure {
+    fn from(error: ProviderError) -> Self {
+        Self { error, text: String::new(), reasoning_text: String::new(), had_calls: false }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct StepModelOutput {
     native_items: Vec<harness_types::NativeItem>,
@@ -1730,7 +1746,7 @@ enum InFlightPhase {
     BeforeNextStep(CancellationToken),
     ShadowConsult(ResolvedModelTarget, JoinHandle<Result<String, ProviderError>>),
     DecidingEarlyStop(JoinHandle<(EarlyStopContext, EarlyStopDecision)>),
-    RunningStep(JoinHandle<Result<StepModelOutput, ProviderError>>),
+    RunningStep(JoinHandle<Result<StepModelOutput, StepFailure>>),
     RunningTools(JoinHandle<ToolBatch>),
 }
 
@@ -1786,6 +1802,7 @@ macro_rules! active_turn {
             auto_continues: u32,
             safety_retries: u32,
             cancel_deadline: Option<tokio::time::Instant>,
+    interrupted_text: String,
             dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
             reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
             cancel: CancellationToken,
@@ -1810,7 +1827,7 @@ macro_rules! active_turn {
                 observations: mpsc::Receiver<CacheRequestObservation>,
                 reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>) -> ActiveTurn {
                 ActiveTurn { $( $field: self.$field, )* phase, fence, native_arm: None, pending_verdict: None, input_control, cancel, context_sample,
-                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None, truncation: None, auto_continues: 0, safety_retries: 0, cancel_deadline: None }
+                    cache_observations: Some(observations), reply: Some(reply), dispatching: None, end_reason: None, truncation: None, auto_continues: 0, safety_retries: 0, cancel_deadline: None, interrupted_text: String::new() }
             }
         }
     }
@@ -2992,6 +3009,7 @@ where
             auto_continues: 0,
             safety_retries: self.safety_retry_count,
             cancel_deadline: None,
+            interrupted_text: String::new(),
             closed_for_steer: false,
             dispatching: None,
             provider_failed: false,
@@ -3001,7 +3019,7 @@ where
             phase: InFlightPhase::RunningStep(tokio::spawn(async {
                 Err(ProviderError::Protocol {
                     message: "uninitialized".to_string(),
-                })
+                }.into())
             })),
             cache_observations: None,
             messages: initial_turn_messages,
@@ -3641,14 +3659,14 @@ where
             }
             InFlightDone::Step(step_res) => {
                 turn.steps_executed += 1;
-
                 if turn.cancel.is_cancelled() {
+                    turn.interrupted_text = match step_res { Ok(output) => output.text, Err(failure) => failure.text };
                     self.finish_turn(turn, RunStatus::Cancelled, None);
                     return;
                 }
 
                 match step_res {
-                    Err(err) => {
+                    Err(StepFailure { error: err, text, .. }) => {
                         let msg = err.to_string();
                         let completed = self.backend.take_completed_tools(&self.session_id);
                         let blocker = completed.iter().find_map(|(_, _, result)| result.reported_stop());
@@ -3664,6 +3682,7 @@ where
                             return;
                         }
                         if matches!(err, ProviderError::Cancelled) {
+                            turn.interrupted_text = text;
                             self.finish_turn(turn, RunStatus::Cancelled, None);
                             return;
                         }
@@ -3689,6 +3708,7 @@ where
                                 return;
                             }
                         }
+                        turn.interrupted_text = text;
                         turn.provider_failed = true;
                         turn.quota_recovery_scheduled = self.backend.schedule_quota_recovery(&self.session_id, &turn.run_id, &err);
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
@@ -3979,22 +3999,34 @@ where
         Ok(())
     }
 
-    // 取消的回合只把用户亲自发的输入留进上下文，丢弃未配对的工具往来；末尾补一条助手消息，
-    // 否则按“末尾连续用户消息”取本轮提示的后端会把旧输入重发一遍 /
-    // Keep only the user's own inputs from a cancelled turn, dropping unpaired tool traffic; close with an assistant
-    // message so backends that prompt with the trailing user run do not resend the old input.
-    fn keep_cancelled_input(&mut self, turn: &mut ActiveTurn) -> Result<(), RuntimeError> {
-        if self.tower_engine.is_none() { return Ok(()); }
-        turn.messages.retain(|m| m.role == Role::User && matches!(m.source, Provenance::User { .. }));
-        if turn.messages.is_empty() { return Ok(()); }
+    // API tools are paired by close_open_tool_calls before this point. A bridge owns
+    // its transcript and prompts with the trailing user run, so keep its old boundary.
+    fn keep_interrupted_input(&mut self, turn: &mut ActiveTurn, status: RunStatus) -> Result<(), RuntimeError> {
+        let api = self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id) == InputBoundary::Api;
+        if !api {
+            if status != RunStatus::Cancelled { return Ok(()); }
+            turn.messages.retain(|m| m.role == Role::User && matches!(m.source, Provenance::User { .. }));
+            if turn.messages.is_empty() { return Ok(()); }
+        }
         if turn.deferred_job_receipts.is_some() {
             for message in &mut turn.messages {
                 message.blocks.retain(|block| !matches!(block, Block::HarnessNote { source, .. } if source == "background_job"));
             }
         }
-        let text = self.backend.streamed_assistant_text(&turn.run_id)
-            .unwrap_or_else(|| turn.assistant_text.clone());
-        let text = if text.is_empty() { "（上一回合已被取消，未完成。）".into() } else { text };
+        let failed = status == RunStatus::Failed;
+        let mut text = if api {
+            // Earlier steps already have their own assistant messages. Only close
+            // with the interrupted attempt's text, never its reasoning or tool calls.
+            std::mem::take(&mut turn.interrupted_text)
+        } else {
+            self.backend.streamed_assistant_text(&turn.run_id).unwrap_or_else(|| turn.assistant_text.clone())
+        };
+        if text.is_empty() {
+            text = if failed { "（上一回合失败，未完成。）" } else { "（上一回合已被取消，未完成。）" }.into();
+        } else if api {
+            if !turn.assistant_text.is_empty() { turn.assistant_text.push('\n'); }
+            turn.assistant_text.push_str(&text);
+        }
         let mut closing = self.make_message_with_id(
             Role::Assistant,
             vec![Block::Text { text }],
@@ -4007,7 +4039,8 @@ where
             self.window_messages.append(&mut turn.messages);
             return Ok(());
         }
-        self.persist_turn_segment(turn, "ckpt-cancelled", self.last_canonical_input_usage)
+        let prefix = if failed { "ckpt-failed" } else { "ckpt-cancelled" };
+        self.persist_turn_segment(turn, prefix, self.last_canonical_input_usage)
     }
 
     /// 内容不同的账本条数；重复记同一句不算进展 / Distinct ledger entries; repeating a note is not progress.
@@ -5252,18 +5285,18 @@ where
         // A rejected Persistent step has no valid provider continuation. Seal
         // the local user input and completed exchanges, not a partially streamed
         // reply. Notification turns already have an atomic checkpoint above.
-        if status == RunStatus::Failed && turn.quota_recovery_scheduled && !notification_turn
+        let ordinary_turn = !notification_turn && !turn.closed_for_steer
+            && self.in_turn_rollover_limit.is_none() && self.tower_engine.is_some();
+        if ordinary_turn && status == RunStatus::Failed && turn.quota_recovery_scheduled
             && effective_target.thinking == ThinkingLevel::Persistent
-            && self.in_turn_rollover_limit.is_none() && self.tower_engine.is_some()
         {
             if let Err(error) = self.persist_turn_segment(&mut turn, "ckpt-persistent-quota", None) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
                 });
             }
-        }
-        if status == RunStatus::Cancelled && !turn.closed_for_steer && !notification_turn && self.in_turn_rollover_limit.is_none() {
-            if let Err(error) = self.keep_cancelled_input(&mut turn) {
+        } else if ordinary_turn && !reported_blocker && matches!(status, RunStatus::Cancelled | RunStatus::Failed) {
+            if let Err(error) = self.keep_interrupted_input(&mut turn, status) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
                 });
@@ -6061,7 +6094,7 @@ enum InFlightDone {
     EarlyStop(EarlyStopContext, EarlyStopDecision),
     EarlyStopPanicked,
     ShadowConsult(ResolvedModelTarget, Result<String, ProviderError>),
-    Step(Result<StepModelOutput, ProviderError>),
+    Step(Result<StepModelOutput, StepFailure>),
     Tools(ToolBatch),
     ToolsPanicked(String),
 }
@@ -6090,7 +6123,7 @@ async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
             Err(join_err) => InFlightDone::Step(Err(ProviderError::Transport {
                 message: format!("step task panicked: {join_err}"),
                 retryable: false,
-            })),
+            }.into())),
         },
         InFlightPhase::RunningTools(handle) => match handle.await {
             Ok(items) => InFlightDone::Tools(items),
@@ -6204,7 +6237,7 @@ async fn execute_shadow_consult<B: RuntimeBackend>(
         let (ignored_observations, _) = mpsc::channel(1);
         let output = collect_step(stream, cancel.clone(), meter,
             None, None, Default::default(), clock, ignored_observations, FenceSlot::default(),
-            StepModelOutput::default(), false).await?;
+            StepModelOutput::default(), false).await.map_err(|failure| failure.error)?;
         let text = consult_prefix(output.text.trim(), 8192);
         if text.is_empty() || !output.tool_calls.is_empty() {
             return Err(ProviderError::Protocol { message: "consultation did not return text-only advice".into() });
@@ -6236,35 +6269,60 @@ async fn execute_backend_step<B: RuntimeBackend>(
     measure_native_finalization: bool,
     cache_rebuild: bool,
     stable_prefix: Option<StableDeveloperPrefix>,
-) -> Result<StepModelOutput, ProviderError> {
-    let meter = hot::StepMeter {
-        meter: harness_store::metering::RequestMeter::new(store.clone(), &req, epoch),
-        native_fence: measure_native_finalization.then(|| fence.clone()),
-    };
-    if cancel.is_cancelled() {
-        return Err(ProviderError::Cancelled);
-    }
-
-    if cache_rebuild {
+) -> Result<StepModelOutput, StepFailure> {
+    if cancel.is_cancelled() { return Err(ProviderError::Cancelled.into()); }
+    if cache_rebuild && req.thinking != ThinkingLevel::Persistent {
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            _ = async {
-                if req.thinking != ThinkingLevel::Persistent {
-                    backend.at_cache_rebuild(&req.provider_id).await;
-                }
-            } => {},
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled.into()),
+            _ = backend.at_cache_rebuild(&req.provider_id) => {},
         }
     }
-    let stream = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        res = backend.run_step_with_dispatch(req, cancel.clone(), dispatch.clone(), input_control, stable_prefix) => res?,
-    };
-    if let Some(dispatch) = dispatch { dispatch.confirm()?; }
 
-    collect_step(stream, cancel, meter, store, bg_context_sink, context_sample, clock,
-        cache_observations, fence, StepModelOutput::default(), false).await
+    // The HTTP adapter retries opening the stream. Only retry *after* output here,
+    // before the actor can admit any of this attempt's tools. Never replay a CLI turn.
+    let mut delays = [250, 750].into_iter().enumerate();
+    let mut dispatch = dispatch;
+    let mut attempt = req.clone();
+    loop {
+        let meter = hot::StepMeter {
+            meter: harness_store::metering::RequestMeter::new(store.clone(), &attempt, epoch),
+            native_fence: measure_native_finalization.then(|| fence.clone()),
+        };
+        let stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled.into()),
+            res = backend.run_step_with_dispatch(attempt, cancel.clone(), dispatch.clone(),
+                input_control.clone(), stable_prefix.clone()) => res?,
+        };
+        // A delivered next-step input is already in req; never claim it twice.
+        if let Some(plan) = dispatch.take() { plan.confirm()?; }
+        let failure = match collect_step(stream, cancel.clone(), meter, store.clone(), bg_context_sink.clone(),
+            context_sample.clone(), clock.clone(), cache_observations.clone(), fence.clone(),
+            StepModelOutput::default(), false).await {
+            Ok(output) => return Ok(output),
+            Err(failure) => failure,
+        };
+        if !matches!(failure.error, ProviderError::Transport { retryable: true, .. })
+            || (failure.text.is_empty() && failure.reasoning_text.is_empty() && !failure.had_calls)
+            || backend.input_boundary(&req.session_id, &req.provider_id, &req.run_id) != InputBoundary::Api
+            || req.thinking == ThinkingLevel::Persistent || input_control.fenced_state().is_none()
+        {
+            return Err(failure);
+        }
+        let Some((retry, ms)) = delays.next() else { return Err(failure); };
+        tracing::warn!(step = %req.step_id, retry = retry + 1, delay_ms = ms, "retrying interrupted API stream");
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(StepFailure { error: ProviderError::Cancelled, ..failure }),
+            _ = tokio::time::sleep(Duration::from_millis(ms)) => {},
+        }
+        backend.discard_step_output(&req.run_id, &failure.text, &failure.reasoning_text);
+        context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+        attempt = req.clone();
+        // Meter each wire attempt separately, without advancing the actor's tool loop.
+        attempt.step_id = StepId(format!("{}-retry-{}", req.step_id.as_str(), retry + 1));
+    }
 }
 
 const SAFETY_RETRY_CODE: &str = "SAFETY_BLOCK_RETRY";
@@ -6350,7 +6408,7 @@ async fn collect_step(
     bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>, context_sample: Arc<std::sync::atomic::AtomicU64>,
     clock: Arc<dyn Clock>, cache_observations: mpsc::Sender<CacheRequestObservation>, fence: FenceSlot,
     initial: StepModelOutput, mut has_usage_checkpoints: bool,
-) -> Result<StepModelOutput, ProviderError> {
+) -> Result<StepModelOutput, StepFailure> {
 
     let StepModelOutput { mut text, mut final_window_text_start, mut reasoning_text, mut native_items,
         mut tool_calls, mut last_usage, mut observed_request_usage, mut finished_normally,
@@ -6359,7 +6417,7 @@ async fn collect_step(
     loop {
         let next_item = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            _ = cancel.cancelled() => Some(Err(ProviderError::Cancelled)),
             item = poll_fn(|cx| stream.as_mut().poll_next(cx)) => item,
         };
 
@@ -6369,7 +6427,7 @@ async fn collect_step(
             Some(Ok(ModelEvent::NativeItemCaptured { item })) => {
                 if item.backend == "claude-bridge" && item.kind == "keeper_fence" {
                     let Some(deploy_id) = item.payload["deploy_id"].as_u64() else {
-                        return Err(ProviderError::Protocol { message: "keeper fence lacks a deployment id".into() });
+                        return Err(ProviderError::Protocol { message: "keeper fence lacks a deployment id".into() }.into());
                     };
                     // If the WAL write failed, the host will see no eligible fence and must
                     // abandon this deployment. Do not end the model turn for a storage error.
@@ -6383,9 +6441,9 @@ async fn collect_step(
                         actual_model: meter.actual_model.clone(), has_usage_checkpoints };
                     let wake = fence.park(deploy_id, snapshot);
                     tokio::select! {
-                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled.into()),
                         disposition = wake => if !matches!(disposition, Ok(hot::Disposition::Resume)) {
-                            return Err(ProviderError::Cancelled);
+                            return Err(ProviderError::Cancelled.into());
                         },
                     }
                     meter.resume_after_fence(store.clone());
@@ -6511,7 +6569,9 @@ async fn collect_step(
                 break;
             }
             None => break,
-            Some(Err(err)) => return Err(err),
+            Some(Err(error)) => return Err(StepFailure {
+                error, text, reasoning_text, had_calls: !tool_calls.is_empty(),
+            }),
         }
     }
 

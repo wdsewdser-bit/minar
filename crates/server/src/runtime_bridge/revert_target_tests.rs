@@ -295,6 +295,53 @@ async fn explicit_model_survives_failed_turn_catalog_refresh_revert_and_window_c
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_api_run_finalizes_once_and_retry_discards_abandoned_text() {
+    let f = Fixture::new();
+    let sid = f.create();
+    send_failing(&f, &sid, "failed-input").await;
+    assert_eq!(f.events(&sid, "run.finished")[0]["status"], "failed");
+    assert_eq!(f.events(&sid, "checkpoint.sealed").len(), 1);
+    let finalized = f.events(&sid, "message.finalized");
+    assert_eq!(finalized.iter().filter(|e| e["role"] == "assistant").count(), 1);
+
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "abandoned 文本".into() }]);
+    *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport {
+        message: "error decoding response body".into(), retryable: true,
+    });
+    // Hold each stream after its first delta so the assertion sees the live
+    // retry frame, not just the canonical answer after finalization.
+    let first = Arc::new(tokio::sync::Notify::new());
+    let retry = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(first.clone());
+    let preview = async {
+        while f.service.dispatcher.live_message_ids(&sid).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        *f.model.pause_after_first.lock().unwrap() = Some(retry.clone());
+        first.notify_one();
+        while !f.events(&sid, "message.part").iter().any(|p| p["text"] == "answer continue") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let replay = f.service.dispatcher.begin(&f.admin, crate::replay::Subscribe {
+            session_ids: vec![sid.clone()], include_global: false, mode: "baseline".into(), cursor: None,
+        }).unwrap();
+        assert!(replay.notifications.iter().flat_map(|n| n["params"]["live_blocks"].as_array().into_iter().flatten())
+            .any(|b| b["text"] == "answer continue"));
+        retry.notify_one();
+    };
+    let (_, observed) = tokio::join!(send(&f, &sid, "continue"), tokio::time::timeout(Duration::from_secs(5), preview));
+    observed.unwrap();
+    assert_eq!(f.events(&sid, "run.finished")[1]["status"], "succeeded");
+    send(&f, &sid, "check").await;
+    let requests = f.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1].messages, requests[2].messages);
+    let history = serde_json::to_string(&requests[3].messages).unwrap();
+    assert!(history.contains("partial failed-input") && history.contains("answer continue"));
+    assert!(!history.contains("abandoned"));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revert_before_user_message_of_failed_run_after_window_change_succeeds() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;
  f.service.session_context_mutate(&f.admin,"session.compact",command("new-window",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}))).await.unwrap();
