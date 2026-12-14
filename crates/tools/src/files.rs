@@ -1321,6 +1321,13 @@ pub fn prepare_write(
     content: &str,
     opts: WriteOptions,
 ) -> Result<PreparedWrite, ToolsError> {
+    prepare_write_bytes(workspace_root, user_path, content, opts, None)
+}
+
+pub(crate) fn prepare_write_bytes(
+    workspace_root: &Path, user_path: &str, content: &str, opts: WriteOptions,
+    encoded: Option<Vec<u8>>,
+) -> Result<PreparedWrite, ToolsError> {
     let wp = resolve_workspace_path(workspace_root, user_path)?;
     // 模型常把可选的 expected_rev 填成空串：视同未提供。
     // Models often send the optional expected_rev as "": treat blank as absent.
@@ -1333,7 +1340,10 @@ pub fn prepare_write(
     {
         let raw = fs::read(&wp.abs)?;
         let (full, short) = compute_blake3(&raw);
-        let (text, detected) = crate::text_codec::decode(&raw)?;
+        // Full replacement only requires the raw revision and rollback bytes.
+        let (text, detected) = crate::text_codec::decode(&raw).unwrap_or_else(|_| {
+            (String::from_utf8_lossy(&raw).into_owned(), crate::text_codec::Encoding::Utf8)
+        });
         encoding = detected;
         let lines = split_lines_preserve_ending(&text);
         let total_lines = lines.len();
@@ -1426,9 +1436,14 @@ pub fn prepare_write(
         (ChangeOperation::Create, None, None, None, String::new())
     };
 
-    let normalized = crate::text_codec::match_eol(&before_text, content);
-    let content = normalized.as_str();
-    let after_bytes = encoding.encode(content)?;
+    let normalized;
+    let (content, after_bytes) = if let Some(bytes) = encoded {
+        (content, bytes)
+    } else {
+        normalized = crate::text_codec::match_eol(&before_text, content);
+        let bytes = encoding.encode(&normalized).unwrap_or_else(|_| normalized.as_bytes().to_vec());
+        (normalized.as_str(), bytes)
+    };
     let (after_blake3, after_rev_short) = compute_blake3(&after_bytes);
     let unified_diff = build_unified_diff(&wp.display, &before_text, content);
 

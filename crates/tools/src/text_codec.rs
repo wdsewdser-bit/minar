@@ -18,7 +18,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(String, Encoding), ToolsError> {
         return Ok((text, Encoding::Utf16(le)));
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return Ok((text.to_owned(), if text.starts_with('\u{feff}') { Encoding::Bom } else { Encoding::Utf8 }));
+        return Ok(match text.strip_prefix('\u{feff}') {
+            Some(body) => (body.to_owned(), Encoding::Bom),
+            None => (text.to_owned(), Encoding::Utf8),
+        });
     }
     let text = gbk_decode(bytes).ok_or_else(invalid)?;
     if gbk_encode(&text).as_deref() != Some(bytes) { return Err(invalid()); }
@@ -94,5 +97,25 @@ fn gbk_encode(text: &str) -> Option<Vec<u8>> { convert(text.as_bytes(), c"GBK", 
 pub(crate) fn match_eol(original: &str, new: &str) -> String {
     if !original.contains('\n') { return new.to_owned(); }
     let lf = new.replace("\r\n", "\n");
-    if original.matches("\r\n").count() * 2 > original.matches('\n').count() { lf.replace('\n', "\r\n") } else { lf }
+    let crlf = original.matches("\r\n").count();
+    if crlf == 0 { return lf; }
+    if crlf == original.matches('\n').count() { return lf.replace('\n', "\r\n"); }
+    // Align logical lines before restoring their individual terminators, so an
+    // insertion does not shift every subsequent CRLF/LF choice.
+    let before = original.replace("\r\n", "\n");
+    let endings: Vec<_> = original.split_inclusive('\n').map(|s| s.ends_with("\r\n")).collect();
+    let lines: Vec<_> = lf.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(new.len());
+    for op in similar::TextDiff::from_lines(&before, &lf).ops() {
+        let old = op.old_range();
+        for (offset, index) in op.new_range().enumerate() {
+            let line = lines[index];
+            let source = (old.start + offset).min(old.end.saturating_sub(1));
+            if line.ends_with('\n') && endings.get(source).copied().unwrap_or(false) {
+                out.push_str(&line[..line.len()-1]);
+                out.push_str("\r\n");
+            } else { out.push_str(line); }
+        }
+    }
+    out
 }

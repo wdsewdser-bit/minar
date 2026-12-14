@@ -57,11 +57,11 @@ const activeWriter = () => {
         if (scenario === 'very_late' && !initial) db.exec('BEGIN IMMEDIATE');
         if (scenario === 'fence_timeout') break;
         if (scenario === 'late_fence' || scenario === 'late_fence_error') await new Promise(resolve => setTimeout(resolve, 400));
-        if (scenario === 'fence_refused') await send({ok:false,error:'synthetic native turn still generating'});
+        if (scenario === 'fence_refused' || scenario === 'abort_timeout') await send({ok:false,error:'synthetic native turn still generating'});
         else if (scenario === 'late_fence_error') await send({ok:false,error:'synthetic pre-drain deadline'});
         else await send({ok:true,manifest:stamp});
         break;
-      case 'abort': log('abort'); await yes('serving'); break;
+      case 'abort': log('abort'); if (scenario !== 'abort_timeout') await yes('serving'); break;
       case 'validate':
         if (m.manifest !== stamp) throw Error('manifest changed before old release');
         log('validate');
@@ -180,6 +180,45 @@ async fn hot_supervisor_restarts_exited_brain_outside_switch() {
 }
 
 #[tokio::test]
+async fn hot_managed_late_arm_send_drains_and_disarms_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = stage(tmp.path(), "old", &"a".repeat(40), &fixture_node());
+    let new = stage(tmp.path(), "new", &"b".repeat(40), &fixture_node());
+    fs::write(tmp.path().join("scenario"), "arm_timeout").unwrap();
+    let book = Arc::new(StatusBook::default());
+    let mut manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
+        book.clone(), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    Arc::get_mut(&mut manager).unwrap().cutover_timeouts.arm = Duration::from_millis(50);
+    let input = manager.active.lock().await.as_ref().unwrap().input.clone();
+    let blocked = input.lock().await;
+    let err = manager.queue(&new, Some("owner".into())).await.unwrap_err();
+    assert_eq!(err, "arm send deadline");
+    assert_eq!(book.status(1), Some(DeployStatus::NotSwitched { reason: err }));
+    assert!(manager.queue(&new, None).await.unwrap_err().contains("unresolved"));
+    drop(blocked);
+    timeout(Duration::from_secs(5), async {
+        while manager.active.lock().await.as_ref().unwrap().control_uncertain {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let audit = fs::read_to_string(tmp.path().join("audit")).unwrap();
+    assert_eq!(audit.lines().collect::<Vec<_>>(), ["old:boot", "old:arm", "old:abort"]);
+    manager.queue(&new, None).await.unwrap();
+    let mut slot = manager.active.lock().await;
+    assert_eq!(book.status(2), Some(DeployStatus::Switched));
+    slot.as_mut().unwrap().reap().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_managed_missing_abort_ack_triggers_cold_recovery() {
+    let (status, phases, writes) = exercise("abort_timeout", None).await;
+    assert!(matches!(status, DeployStatus::RecoveryFailed { ref reason }
+        if reason.contains("old abort acknowledgement deadline")), "{status:?}");
+    assert_eq!(phases, ["old:boot", "new:prepared", "old:fence", "old:abort", "old:boot"]);
+    assert!(writes.is_empty());
+}
+
+#[tokio::test]
 async fn hot_late_confirmation_allows_next_deployment() {
     let tmp = tempfile::tempdir().unwrap();
     let old = stage(tmp.path(), "old", &"a".repeat(40), &fixture_node());
@@ -249,6 +288,7 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         .unwrap();
     let deadlines = &mut Arc::get_mut(&mut manager).unwrap().cutover_timeouts;
     match scenario {
+        "abort_timeout" => deadlines.abort_grace = Duration::from_millis(100),
         "late_fence" | "late_fence_error" | "fence_timeout" => deadlines.fence = Duration::from_millis(150),
         "late_serving" | "late_resume" | "missing_resume" => {
             deadlines.confirmation = Duration::from_millis(150);

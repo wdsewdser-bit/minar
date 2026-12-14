@@ -24,9 +24,9 @@ pub(crate) enum PatchOp {
 }
 
 /// 规划后的单文件动作 / One planned file action.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Planned {
-    Write { path: String, content: String, expected_rev: Option<String> },
+    Write(crate::files::PreparedWrite),
     Delete { path: String, expected_rev: String },
 }
 
@@ -128,12 +128,16 @@ pub(crate) fn parse(patch: &str) -> Result<Vec<PatchOp>, ToolsError> {
     Ok(ops)
 }
 
-fn find_all(lines: &[String], pat: &[String], from: usize, eof: bool, loose: bool) -> Vec<usize> {
+fn find_all(lines: &[String], pat: &[String], from: usize, eof: bool, level: u8) -> Vec<usize> {
     if pat.len() > lines.len() {
         return vec![];
     }
     let last = lines.len() - pat.len();
-    let eq = |a: &str, b: &str| if loose { a.trim_end() == b.trim_end() } else { a == b };
+    let eq = |a: &str, b: &str| match level {
+        0 => a == b,
+        1 => a.trim_end() == b.trim_end(),
+        _ => a.trim() == b.trim(),
+    };
     (from..=last)
         .filter(|&i| (!eof || i == last) && pat.iter().enumerate().all(|(k, p)| eq(&lines[i + k], p)))
         .collect()
@@ -151,7 +155,8 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
     for (n, h) in hunks.iter().enumerate() {
         if let Some(header) = &h.header {
             let hit = (cursor..lines.len()).find(|&i| lines[i] == *header)
-                .or_else(|| (cursor..lines.len()).find(|&i| lines[i].trim_end() == header.trim_end()));
+                .or_else(|| (cursor..lines.len()).find(|&i| lines[i].trim_end() == header.trim_end()))
+                .or_else(|| (cursor..lines.len()).find(|&i| lines[i].trim() == header.trim()));
             match hit {
                 Some(i) => cursor = i + 1,
                 None => return Err(bad(format!("hunk {} of {path}: context line {header:?} not found", n + 1))),
@@ -163,10 +168,9 @@ pub(crate) fn apply_hunks(path: &str, text: &str, hunks: &[Hunk]) -> Result<Stri
             cursor = at + h.new.len();
             continue;
         }
-        let mut found = find_all(&lines, &h.old, cursor, h.eof, false);
-        if found.is_empty() {
-            found = find_all(&lines, &h.old, cursor, h.eof, true);
-        }
+        let mut found = (0..=2).map(|level| find_all(&lines, &h.old, cursor, h.eof, level))
+            .find(|hits| !hits.is_empty()).unwrap_or_default();
+        if h.header.is_some() { found.truncate(1); }
         let pos = match found.len() {
             1 => found[0],
             0 => {
@@ -210,7 +214,9 @@ pub(crate) fn plan(root: &Path, ops: Vec<PatchOp>) -> Result<Vec<Planned>, Tools
                 if wp.abs.exists() {
                     return Err(bad(format!("Add File {path}: file already exists")));
                 }
-                out.push(Planned::Write { path, content, expected_rev: None });
+                out.push(Planned::Write(crate::files::prepare_write(
+                    root, &path, &content, Default::default(),
+                )?));
             }
             PatchOp::Delete { path } => {
                 let wp = claim(&path)?;
@@ -220,20 +226,26 @@ pub(crate) fn plan(root: &Path, ops: Vec<PatchOp>) -> Result<Vec<Planned>, Tools
             PatchOp::Update { path, move_to, hunks } => {
                 let wp = claim(&path)?;
                 let raw = fs::read(&wp.abs).map_err(|_| bad(format!("Update File {path}: file not found")))?;
-                let (full, short) = compute_blake3(&raw);
-                let (text, _) = crate::text_codec::decode(&raw)?;
+                let (full, _) = compute_blake3(&raw);
+                let (text, encoding) = crate::text_codec::decode(&raw)?;
                 let new_lf = apply_hunks(&path, &text, &hunks)?;
                 let new_text = crate::text_codec::match_eol(&text, &new_lf);
+                let bytes = encoding.encode(&new_text).map_err(|err| bad(format!("{path}: {err}")))?;
                 match move_to {
-                    None => out.push(Planned::Write { path, content: new_text, expected_rev: Some(short) }),
+                    None => out.push(Planned::Write(crate::files::prepare_write_bytes(
+                        root, &path, &new_text,
+                        crate::files::WriteOptions { expected_rev: Some(full), force: false },
+                        Some(bytes),
+                    )?)),
                     Some(dest) => {
                         let dwp = claim(&dest)?;
                         if dwp.abs.exists() {
                             return Err(bad(format!("Move to {dest}: destination already exists")));
                         }
-                        let _ = full;
-                        out.push(Planned::Write { path: dest, content: new_text, expected_rev: None });
-                        out.push(Planned::Delete { path, expected_rev: short });
+                        out.push(Planned::Write(crate::files::prepare_write_bytes(
+                            root, &dest, &new_text, Default::default(), Some(bytes),
+                        )?));
+                        out.push(Planned::Delete { path, expected_rev: full });
                     }
                 }
             }

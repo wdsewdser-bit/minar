@@ -1076,6 +1076,10 @@ impl ToolGateway {
         })?;
 
         let prepared = prepare_write(&self.workspace_root, path, content, opts)?;
+        self.commit_write(prepared)
+    }
+
+    fn commit_write(&mut self, prepared: crate::files::PreparedWrite) -> Result<FileMutationResult, ToolsError> {
         let after_blob_ref = BlobRef::from_bytes(&prepared.after_bytes, "application/octet-stream");
         let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
 
@@ -1164,15 +1168,7 @@ impl ToolGateway {
 
     /// 删除文件（apply_patch 用）：与 write 同样的两阶段日志，带 expected_rev CAS。
     /// Delete a file (used by apply_patch): same two-phase journal as write, with expected_rev check.
-    pub(crate) fn delete_file(&mut self, path: &str, expected_rev: &str) -> Result<FileMutationResult, ToolsError> {
-        let lock = Arc::clone(&self.write_lock);
-        let _guard = lock.try_lock().map_err(|_| {
-            ToolsError::rejected(
-                RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot apply apply_patch",
-                json!({ "path": path }),
-            )
-        })?;
+    fn delete_locked(&mut self, path: &str, expected_rev: &str) -> Result<FileMutationResult, ToolsError> {
         let wp = crate::files::resolve_workspace_path(&self.workspace_root, path)?;
         let raw = std::fs::read(&wp.abs)?;
         let (full, short) = crate::files::compute_blake3(&raw);
@@ -1236,16 +1232,38 @@ impl ToolGateway {
     /// h.apply_patch: parse and validate the whole patch in memory, then write file by file through write/delete.
     pub fn apply_patch(&mut self, patch: &str) -> Result<Vec<FileMutationResult>, ToolsError> {
         let ops = crate::apply_patch::parse(patch)?;
+        let lock = Arc::clone(&self.write_lock);
+        let _guard = lock.try_lock().map_err(|_| {
+            ToolsError::rejected(
+                RejectionCode::WorkspaceLocked,
+                "workspace write lease is held; cannot apply patch",
+                json!({}),
+            )
+        })?;
         let planned = crate::apply_patch::plan(&self.workspace_root, ops)?;
+        let first_entry = self.journal.entries().len();
         let mut results = Vec::with_capacity(planned.len());
         for action in planned {
-            let res = match action {
-                crate::apply_patch::Planned::Write { path, content, expected_rev } => {
-                    self.write(&path, &content, WriteOptions { expected_rev, force: false })?
+            let result = match action {
+                crate::apply_patch::Planned::Write(prepared) => self.commit_write(prepared),
+                crate::apply_patch::Planned::Delete { path, expected_rev } => {
+                    self.delete_locked(&path, &expected_rev)
                 }
-                crate::apply_patch::Planned::Delete { path, expected_rev } => self.delete_file(&path, &expected_rev)?,
-            };
-            results.push(res);
+            }.map_err(|err| {
+                // A store failure can occur after the mutation. Include that path
+                // if it is still applied, but never count a reverted write.
+                let written: Vec<_> = self.journal.entries()[first_entry..].iter()
+                    .filter(|entry| entry.phase == crate::journal::ChangePhase::Applied)
+                    .map(|entry| entry.path_display.as_str())
+                    .collect();
+                if written.is_empty() { return err; }
+                ToolsError::rejected(
+                    err.rejection_code().unwrap_or(RejectionCode::OperationUncertain),
+                    format!("{err}; already written: {}", written.join(", ")),
+                    json!({"written":written,"cause":err.rejection_detail()}),
+                )
+            })?;
+            results.push(result);
         }
         Ok(results)
     }
