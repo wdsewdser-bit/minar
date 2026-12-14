@@ -387,6 +387,7 @@ pub struct SessionToolRunner {
     quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
+    makefun_child: Option<TierBindingTarget>,
     hot_child_replies: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<Option<ToolExecResult>>>>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
     workspace_root: PathBuf,

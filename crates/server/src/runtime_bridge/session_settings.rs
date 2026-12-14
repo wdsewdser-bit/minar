@@ -437,6 +437,9 @@ impl RuntimeService {
             let makefun = auto_makefun::settings(&self.store)?;
             out["auto_makefun"] = json!(makefun);
             out["auto_makefun"]["effective_root"] = json!(makefun.effective_root()?);
+            if let Some(reason) = self.registry.makefun.last_skip.lock().unwrap().as_ref() {
+                out["auto_makefun"]["last_skip"] = json!(reason);
+            }
             out["ultra_default_tiers"] = json!(ultra_default_tiers(&self.store)?);
             out["model_overrides"] = json!(self.registry.meta_model_overrides());
             out["global_context_window"] = json!(self.registry.global_context_window());
@@ -925,7 +928,7 @@ impl RuntimeService {
                         }
                     }
                     if let Some((settings_str, selected)) = model_write {
-                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.origin',json_extract(settings_json,'$.origin')), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false')),'$.origin',json_extract(settings_json,'$.origin'),'$.makefun_child',json_extract(settings_json,'$.makefun_child')), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
                             (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
                     }
                     if let Some(ultra) = ultra_upd {

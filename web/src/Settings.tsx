@@ -227,10 +227,27 @@ export function Settings(props: SettingsProps) {
   const [savedProjectTiers, setSavedProjectTiers] = createSignal<Record<string, Partial<Record<Tier, TierBindingInfo>>>>({});
   const [tierDrafts, setTierDrafts] = createSignal<Partial<Record<Tier, TierBindingInfo>>>({});
   const [makefunDraft, setMakefunDraft] = createSignal<AutoMakefunSettings>();
-  const makefun = () => makefunDraft() ?? props.autoMakefun ?? { enabled: false, limit: 3 };
+  const makefun = (): AutoMakefunSettings => makefunDraft() ?? props.autoMakefun ?? { enabled: false, limit: 3 };
+  const makefunRoles = ["main", "subagent"] as const;
+  type MakefunRole = typeof makefunRoles[number];
+  const makefunTarget = (role: MakefunRole): TierBindingTarget => {
+    const model = makefun()[`${role}_model`] ?? "";
+    const slash = model.indexOf("/");
+    const provider_id = slash < 0 ? "" : model.slice(0, slash);
+    const model_id = model.slice(slash + 1);
+    const item = props.availableModels.find(m => m.provider_id === provider_id && m.model_id === model_id);
+    return { provider_id, model_id, default_thinking: makefun()[`${role}_effort`] ?? item?.default_thinking ?? "medium" };
+  };
+  const setMakefunTarget = (role: MakefunRole, target?: TierBindingTarget) => setMakefunDraft({
+    ...makefun(),
+    [`${role}_model`]: target ? target.provider_id + "/" + target.model_id : undefined,
+    [`${role}_effort`]: target?.default_thinking,
+  });
   const makefunDirty = () => !!makefunDraft() && (
     makefun().enabled !== props.autoMakefun?.enabled || makefun().limit !== props.autoMakefun?.limit ||
-    (makefun().root?.trim() ?? "") !== (props.autoMakefun?.root ?? "")
+    (makefun().root?.trim() ?? "") !== (props.autoMakefun?.root ?? "") ||
+    makefunRoles.some(role => makefun()[`${role}_model`] !== props.autoMakefun?.[`${role}_model`] ||
+      makefun()[`${role}_effort`] !== props.autoMakefun?.[`${role}_effort`])
   );
   const makefunRoot = () => props.autoMakefun?.effective_root ?? props.autoMakefun?.root ?? "<HarnessHome>/makefun";
   const makefunPrompt = () => {
@@ -631,6 +648,7 @@ export function Settings(props: SettingsProps) {
             <Show when={props.section === "advanced"}>
               <Show when={featuresUnavailable()}><p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p></Show>
               <h3 class="group-h">make.fun</h3>
+              <Show when={props.autoMakefun?.last_skip}>{reason => <p class="inline-alert">上次自动启动已跳过：{reason()}</p>}</Show>
               <div class="settings-group">
                 <div class="row">
                   <div class="row-l"><div>自动 make.fun</div>
@@ -648,6 +666,18 @@ export function Settings(props: SettingsProps) {
                       onInput={e => setMakefunDraft({ ...makefun(), root: e.currentTarget.value })} />
                   </div>
                 </div>
+                <For each={makefunRoles}>{role => (
+                  <div class="row">
+                    <div class="row-l">
+                      <div>{role === "main" ? "主会话模型与档位" : "子代理模型与档位"}</div>
+                      <div class="row-d">{role === "main" ? "仅普通模式，不继承持久、Ultra 或自动调档。" : "新会话启动时确定。与主会话不同的模型或档位使用独立上下文。"}</div>
+                      <ModelChoice target={makefunTarget(role)} providers={props.providers} pool={props.pool ?? props.availableModels}
+                        inherit={{ label: role === "main" ? "新建会话默认模型" : "沿用主会话", onSelect: () => setMakefunTarget(role) }}
+                        disabled={makefunDisabled()} onChange={t => setMakefunTarget(role, t)}
+                        onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} />
+                    </div>
+                  </div>
+                )}</For>
                 <div class="row">
                   <div class="row-l"><div>并发上限</div><div class="row-d">同时运行的自动会话数，每个会话最多同时运行 2 个子代理。</div></div>
                   <Select ariaLabel="并发上限" placement="bottom-end" disabled={makefunDisabled()} value={String(makefun().limit)}

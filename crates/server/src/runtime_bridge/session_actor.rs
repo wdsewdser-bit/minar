@@ -242,7 +242,7 @@ impl RuntimeService {
         self.registry.configure_keeper_tool_runner(&mut tool_runner_impl);
         self.registry.configure_keeper_bash(&tool_runner_impl);
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
-        tool_runner_impl.child_slots = auto_makefun::child_slots(&settings_s)?;
+        auto_makefun::configure_runner(&mut tool_runner_impl, &settings_s)?;
         tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
         if let Some(settings) = child_settings {
             settings.apply_runner(&mut tool_runner_impl, parent_id.expect("child parent"));

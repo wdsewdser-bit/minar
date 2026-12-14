@@ -951,6 +951,14 @@ impl SessionToolRunner {
         cancel: CancellationToken,
         mut background: Option<&mut BackgroundDispatch>,
     ) -> (ToolExecResult, SubagentRunMeta) {
+        // Automatic sessions pin the child route at creation, even across restarts.
+        // A fork can only inherit the exact parent route; otherwise start fresh.
+        let mut input = input;
+        if self.makefun_child.is_some() {
+            if let Some(obj) = input.as_object_mut() {
+                for key in ["tier", "preset", "model", "thinking"] { obj.remove(key); }
+            }
+        }
         let brief_base = match dispatch_task(&input) {
             Ok(task) => task,
             Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
@@ -1127,7 +1135,11 @@ output,
         let parent_snap = registry.as_ref().filter(|_| !is_resume && requested_context == "fork").and_then(|registry| {
             registry.cache_keepalive.parents.lock().expect("cache parents").get(&self.session_id).cloned()
         });
-        if let Some(snap) = parent_snap.as_ref().filter(|snap| snap.supports_fork) {
+        let requested_context = if self.makefun_child.as_ref().is_some_and(|target| {
+            parent_snap.as_ref().is_some_and(|snap| snap.provider_id != target.provider_id.as_str()
+                || snap.model_id != target.model_id || snap.thinking != target.default_thinking)
+        }) { "fresh" } else { requested_context };
+        if let Some(snap) = parent_snap.as_ref().filter(|snap| snap.supports_fork && requested_context == "fork") {
             let qualified_model = format!("{}/{}", snap.provider_id, snap.model_id);
             let mut conflicts = Vec::new();
             if explicit_tier && tier != snap.tier { conflicts.push("tier"); }
@@ -1236,7 +1248,9 @@ output,
             auth::now_ms(),
         );
 
-        let target = if let Some(ref meta) = resumed_meta.as_ref().filter(|m| !explicit_tier && !m.provider_id.is_empty() && !m.model_id.is_empty()) {
+        let target = if let Some(target) = &self.makefun_child {
+            Ok((target.provider_id.to_string(), target.model_id.clone(), thinking_to_str(target.default_thinking).to_owned()))
+        } else if let Some(ref meta) = resumed_meta.as_ref().filter(|m| !explicit_tier && !m.provider_id.is_empty() && !m.model_id.is_empty()) {
             let default_thinking = serde_json::to_value(meta.thinking).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "medium".to_owned());
             Ok((meta.provider_id.clone(), meta.model_id.clone(), default_thinking))
         } else {

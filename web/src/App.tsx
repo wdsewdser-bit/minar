@@ -394,6 +394,21 @@ export function App() {
   onCleanup(() => directoryTimer?.());
   let directoryInFlight = false;
 
+  // A scheduled launch can be skipped after features.set has already returned.
+  createEffect(() => {
+    if (!ready() || view() !== "settings" || settingsSection() !== "advanced") return;
+    let disposed = false;
+    const refresh = async () => {
+      const previous = untrack(autoMakefun);
+      try {
+        const result = await client.call<{ auto_makefun?: AutoMakefunSettings }>("features.get", { scope: "machine" });
+        if (!disposed && previous === autoMakefun()) setAutoMakefun(result.auto_makefun);
+      } catch { /* Keep the last successful settings snapshot while disconnected. */ }
+    };
+    void refresh();
+    const stop = visibleTimer(() => void refresh(), 15_000);
+    onCleanup(() => { disposed = true; stop(); });
+  });
   const [recoveryPaused, setRecoveryPaused] = createSignal(false);
   const client = new HarnessRpcClient({
     url: typeof window !== "undefined" ? wsUrl() : "ws://127.0.0.1:8787/rpc",
@@ -2070,9 +2085,10 @@ export function App() {
                 }}
                 tiers={state().tiers}
                 autoMakefun={autoMakefun()}
-                onSaveAutoMakefun={async ({ enabled, limit, root }) => {
+                onSaveAutoMakefun={async ({ enabled, limit, root, main_model, main_effort, subagent_model, subagent_effort }) => {
                   await client.mutate("features.set", {
-                    scope: "machine", auto_makefun: { enabled, limit, root: root?.trim() || null },
+                    scope: "machine", auto_makefun: { enabled, limit, root: root?.trim() || null,
+                      main_model, main_effort, subagent_model, subagent_effort },
                   });
                   const saved = await client.call<{ auto_makefun: AutoMakefunSettings }>("features.get", { scope: "machine" });
                   setAutoMakefun(saved.auto_makefun);

@@ -35,6 +35,7 @@ export function ModelChoice(props: {
   autoThinkingEnabled?: boolean;
   autoThinking?: boolean;
   thinkingBaseline?: TierBindingTarget["default_thinking"];
+  inherit?: { label: string; onSelect: () => void };
   onAutoThinking?: () => void;
   onChange: (t: TierBindingTarget) => void;
   onConfigure: () => void;
@@ -46,7 +47,9 @@ export function ModelChoice(props: {
   const levels = () => thinkingChoices(selected(), target().model_id, props.pool);
   const unverified = () => !!target().model_id && !models().includes(target().model_id);
   const remembered = new Map<string, TierBindingTarget>();
+  const inherited = () => !!props.inherit && !props.target.model_id;
   const choose = (value: string) => {
+    if (value === "inherit" && props.inherit) return props.inherit.onSelect();
     const at = value.indexOf(SEP);
     if (at < 0) return;
     const providerId = value.slice(0, at);
@@ -92,11 +95,12 @@ export function ModelChoice(props: {
           placeholder="选择模型"
           width={320}
           disabled={props.disabled}
-          value={optionKey(target().provider_id, target().model_id)}
-          options={modelOptions()}
+          value={inherited() ? "inherit" : optionKey(target().provider_id, target().model_id)}
+          options={props.inherit ? [{ value: "inherit", label: props.inherit.label }, ...modelOptions()] : modelOptions()}
           onChange={choose}
-          title={selected() ? `${selected()!.provider_id}：${zhOnly(selected()!.reason)}` : "供应商未配置"}
+          title={inherited() ? props.inherit?.label : selected() ? `${selected()!.provider_id}：${zhOnly(selected()!.reason)}` : "供应商未配置"}
         />
+        <Show when={!inherited()}>
         <Select
           class="mc-thinking"
           ariaLabel="思考强度"
@@ -107,6 +111,7 @@ export function ModelChoice(props: {
           options={thinkingOptions()}
           onChange={(v) => v === "auto" ? props.onAutoThinking?.() : props.onChange({ ...target(), default_thinking: v as TierBindingTarget["default_thinking"] })}
         />
+        </Show>
         <Show when={selected()}>
           {(p) => (
             <button type="button" class="icon-btn mc-recheck" disabled={props.disabled} aria-label={`重新检测 ${p().provider_id}`} title={`重新检测 ${p().provider_id}（当前：${zhOnly(p().reason)}）`} onClick={() => void props.onRecheck(p().provider_id)}>
@@ -115,7 +120,7 @@ export function ModelChoice(props: {
           )}
         </Show>
       </span>
-      <Show when={unverified() || selected()?.models_source === "fallback" || selected()?.models_error || !selected()?.available || autoReason()}>
+      <Show when={!inherited() && (unverified() || selected()?.models_source === "fallback" || selected()?.models_error || !selected()?.available || autoReason())}>
         <span class="mc-warn">
           <Show when={!selected()?.available}>
             <span class="warn-text">{zhOnly(selected()?.reason ?? "供应商未配置")}</span>
