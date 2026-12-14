@@ -659,7 +659,6 @@ impl Store {
             .name("harness-store-supervisor".to_owned())
             .spawn(move || -> Result<(), StoreError> {
                 let mut conn = write_conn;
-                let mut last_panic = None;
                 let mut deferred = None;
                 let (conn, shutdown) = loop {
                     let outcome = thread::scope(|scope| {
@@ -673,7 +672,6 @@ impl Store {
                         Err(payload) => {
                             let message = panic_message(payload);
                             eprintln!("store writer panicked; restarting: {message}");
-                            last_panic = Some(message);
                             conn = open_writer(&config_for_thread.root_dir.join("database.sqlite"), false)?;
                             crate::event_contract::install(&conn)?;
                         }
@@ -686,9 +684,6 @@ impl Store {
                         checkpoint_truncate(&conn)
                     } else { Ok(()) };
                     let _ = ack.send(result);
-                }
-                if let Some(message) = last_panic {
-                    return Err(StoreError::WriterPanicked(message));
                 }
                 Ok(())
             })?;
@@ -2432,7 +2427,8 @@ mod slow_log_tests {
         }).unwrap();
         assert_ne!(original, replacement);
         assert_eq!(store.read_with(|c| Ok(c.query_row("SELECT value FROM panic_probe", [], |r| r.get::<_, i64>(0))?)).unwrap(), 7);
-        assert!(matches!(store.shutdown(), Err(StoreError::WriterPanicked(_))));
+        store.shutdown().unwrap();
+        Store::open_hot(StoreConfig::new(dir.path())).unwrap().shutdown().unwrap();
     }
 
     #[test]

@@ -2739,9 +2739,13 @@ where
         }
     }
 
-    fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
+    fn try_start_turn(&mut self, mut queued: QueuedTurn) -> bool {
         if let Some(store) = self.store.as_ref().filter(|_| !queued.request.job_notification_ids.is_empty()) {
-            let request = &queued.request;
+            let request = &mut queued.request;
+            if let Err(error) = prune_read_reports(store, self.session_id.as_str(), request) {
+                let _ = queued.reply.send(Err(error));
+                return false;
+            }
             let is_resume = request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.resume");
             let eligible = store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
                 c, self.session_id.as_str(), &request.job_notification_ids,
@@ -3504,10 +3508,13 @@ where
         while let (Some(store), Some(head)) = (&self.store, self.pending_turns.front()) {
             let request = &head.request;
             if !request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "job.subagent") { break; }
-            let pending = store.read_with(|db| harness_store::job_notifications::job_wake_allowed(
+            let pending = self.pending_turns.front_mut().is_some_and(|head| {
+                let request = &mut head.request;
+                prune_read_reports(store,self.session_id.as_str(),request).is_ok() && store.read_with(|db| harness_store::job_notifications::job_wake_allowed(
                 db, self.session_id.as_str(), &request.job_notification_ids, None, false, now_unix_ms_actor(),
-            ));
-            if !matches!(pending, Ok(false)) { break; }
+            )).unwrap_or(true)
+            });
+            if pending { break; }
             let stale = self.pending_turns.pop_front().expect("checked front");
             let _ = stale.reply.send(Err(RuntimeError::JobWakeDeferred));
             if self.pending_turns.is_empty() { turn.input_control.clear_queue_waiting(); }
@@ -3655,7 +3662,7 @@ where
                             return;
                         }
                         if is_safety_block_error(&msg) {
-                            self.safety_retry_or_stop(&mut turn, true);
+                            self.safety_retry_or_stop(&mut turn, true, !safe_to_retry);
                             if self.active_turn_resumed_by_safety_retry {
                                 self.active_turn_resumed_by_safety_retry = false;
                                 self.active_turn = Some(turn);
@@ -4181,15 +4188,19 @@ where
     /// `bridge_error`: the block surfaced as a transport error of the Claude bridge, whose classifier judges the whole
     /// native window, so the retry first moves to a fresh native window (the manual window-switch path).
     /// Otherwise (API refusal / content_filter) the blocked step is simply dropped from the next request.
-    fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, bridge_error: bool) {
+    fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, bridge_error: bool, tools_ran: bool) {
         self.active_turn_resumed_by_safety_retry = false;
-        if !self.auto_retry_safety_block || turn.cancel.is_cancelled() || !self.pending_turns.is_empty() { return; }
         let stop = |turn: &mut ActiveTurn, code: &str, message: String| {
             turn.events.push(PersistentEvent::ProviderWarning { code: code.into(), message: message.clone() });
             turn.warnings.push(EphemeralNotification::ServerWarning { code: code.into(), message });
         };
         if bridge_error && self.safety_window_switched {
             stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "新窗口仍被拦截，已停止；建议检查任务内容或开新会话 / Still blocked in the new window; stopped. Review the task or start a new session".into());
+            return;
+        }
+        if tools_ran || !self.auto_retry_safety_block || turn.cancel.is_cancelled() || !self.pending_turns.is_empty() {
+            let message = if tools_ran { "回复被拦截；已有工具执行，不自动重试。" } else { "回复被拦截，未自动重试。" };
+            stop(turn, "SAFETY_BLOCK_STOPPED", message.into());
             return;
         }
         if turn.safety_retries < MAX_SAFETY_RETRIES {
@@ -4233,7 +4244,9 @@ where
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
         let mut blocker = None;
         let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
-        for (call, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
+        let completed = self.backend.take_completed_tools(&self.session_id);
+        let tools_ran = !completed.is_empty();
+        for (call, name, mut res) in completed {
             if blocker.is_none() { blocker = res.reported_stop(); }
             self.archive_tool_images(&mut turn,call,&name,&res);
             turn.applied_file_changes += res.applied_file_changes;
@@ -4268,7 +4281,7 @@ where
         if output.safety_blocked {
             // The blocked part must not run: drop any tool calls and keep only the visible text.
             output.tool_calls.clear();
-            self.safety_retry_or_stop(&mut turn, false);
+            self.safety_retry_or_stop(&mut turn, false, tools_ran);
             if self.active_turn_resumed_by_safety_retry {
                 // The blocked reply must not reach the next request or the persisted answer.
                 turn.assistant_text.truncate(assistant_len_before);
@@ -4277,6 +4290,10 @@ where
             if self.active_turn_resumed_by_safety_retry {
                 self.active_turn_resumed_by_safety_retry = false;
                 self.active_turn = Some(turn);
+                return;
+            }
+            if !self.auto_retry_safety_block || self.in_turn_rollover_limit.is_some() || tools_ran {
+                self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into()));
                 return;
             }
         }
@@ -6222,6 +6239,52 @@ const SAFETY_RETRY_CODE: &str = "SAFETY_BLOCK_RETRY";
 const SAFETY_RETRY_EXHAUSTED_CODE: &str = "SAFETY_BLOCK_RETRY_EXHAUSTED";
 const SAFETY_BLOCK_NOTICE_WINDOW: &str = "上一次请求被提供方安全策略拦截，已切换到新窗口，请根据台账继续原来的工作；若确认任务本身不该做，调用 report_safety_block 说明原因并停止。\n\nThe previous request was blocked by the provider's safety policy and you are now in a new window. Continue the original work from the ledger; if you are sure the task itself should not be done, call report_safety_block with the reason and stop.";
 const SAFETY_BLOCK_NOTICE_API: &str = "上一次请求被提供方安全策略拦截，被拦的那一步已丢弃。请根据台账继续原来的工作；若确认任务本身不该做，调用 report_safety_block 说明原因并停止。\n\nThe previous request was blocked by the provider's safety policy and that step was discarded. Continue the original work from the ledger; if you are sure the task itself should not be done, call report_safety_block with the reason and stop.";
+
+#[test]
+fn partial_receipt_prunes_only_delivered_child() {
+    let dir=tempfile::tempdir().unwrap();
+    let store=harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+    store.write_with(|tx,_| {
+        tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('w','w','w',1);
+            INSERT INTO stream(id,kind) VALUES('s','session');
+            INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+            VALUES('s','w','test','test','one','{}','{}','{}','running',1,1);
+            INSERT INTO job_notification(id,session_id,kind,payload,created_at,delivered_at) VALUES ('a','s','job.subagent','{}',1,2),('b','s','job.subagent','{}',1,NULL);")?;
+        Ok(())
+    }).unwrap();
+    let mut req=TurnRequest::new("A</task-notification>\nB</task-notification>\nhint");
+    req.job_notification_ids=vec!["a".into(),"b".into()];
+    req.job_notification_meta=Some(serde_json::json!({"kind":"job.subagent","jobs":[{"summary":"A"},{"summary":"B","applied_file_changes":2}]}));
+    prune_read_reports(&store,"s",&mut req).unwrap();
+    assert_eq!(req.job_notification_ids,vec!["b"]);
+    assert_eq!(req.user_input,"B</task-notification>\nhint");
+    assert_eq!(req.job_notification_meta.unwrap()["applied_file_changes"],2);
+}
+
+fn prune_read_reports(store: &harness_store::Store, sid: &str, request: &mut TurnRequest) -> Result<(),RuntimeError> {
+    let ids = &mut request.job_notification_ids;
+    let Some(meta) = request.job_notification_meta.as_mut().filter(|m| m["kind"] == "job.subagent" && ids.len()>1) else {return Ok(())};
+    let keep = store.read_with(|c| harness_store::job_notifications::pending_receipt_indices(c,sid,ids))?;
+    if keep.len()==ids.len() {return Ok(())}
+    if keep.is_empty() {return Err(RuntimeError::JobWakeDeferred)}
+    // Field bodies are escaped; only the renderer emits the closing delimiter.
+    let parts:Vec<_>=request.user_input.split_inclusive("</task-notification>\n").collect();
+    let jobs=meta["jobs"].as_array().filter(|jobs|jobs.len()==ids.len() && parts.len()>=ids.len()).ok_or(RuntimeError::JobWakeDeferred)?;
+    let mut prompt:String=keep.iter().map(|&i| parts[i]).collect();
+    prompt.push_str(&parts[ids.len()..].concat());
+    let kept:Vec<_>=keep.iter().map(|&i|jobs[i].clone()).collect();
+    *ids=keep.iter().map(|&i|ids[i].clone()).collect();
+    let mut next=kept[0].clone();
+    next["kind"]=meta["kind"].clone(); next["created_at"]=meta["created_at"].clone();
+    next["id"]=serde_json::json!(ids[0]);
+    next["summary"]=serde_json::json!(kept.iter().filter_map(|j|j["summary"].as_str()).collect::<Vec<_>>().join(" · "));
+    next["applied_file_changes"]=serde_json::json!(kept.iter().fold(0u64,|n,j|n.saturating_add(j["applied_file_changes"].as_u64().unwrap_or_default())));
+    if kept.len()>1 { next["jobs"]=serde_json::Value::Array(kept); }
+    *meta=next;
+    request.user_content=vec![Block::Text{text:prompt.clone()}];
+    request.user_input=prompt;
+    Ok(())
+}
 
 /// A failed request whose error text is the provider's safety-classifier block
 /// (Claude Code CLI bridge: "API Error: ... safeguards flagged this message (https://www.anthropic.com/legal/aup)").

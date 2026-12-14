@@ -224,7 +224,6 @@ impl Drain {
                     &self.dispatcher, store, &self.registry, sid, &run_id, &features,
                     &mut outcome, pending, true, None,
                 )?;
-                self.registry.makefun.queue_archive(sid, &outcome);
                 if let Some(input) = continuation {
                     turns::consider_auto_handoff(&self.registry, store, &self.dispatcher, &self.update_gate,
                         &self.rewinding, sid, &run_id, &input, &outcome).await;

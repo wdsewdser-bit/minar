@@ -489,6 +489,8 @@ async fn window_cost_switch_requires_a_fresh_open_task_and_honors_legacy_hot_sta
     assert_eq!(plan["switch"], true);
     assert_eq!(plan["include_images"], false);
     assert!(plan["prompt"].as_str().unwrap().ends_with(HANDOFF_NEXT));
+    let event:String=turn.store.read_with(|c|Ok(c.query_row("SELECT payload_json FROM event WHERE type='context.economic_handoff'",[],|r|r.get(0))?)).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&event).unwrap(),json!({"reason":"cheaper_to_rebuild","window_tokens":100000,"prompt_tokens":harness_context::estimate_tokens(plan["prompt"].as_str().unwrap())}));
     assert!(!turn.state.lock().await.pending.as_ref().unwrap().forced);
     finish.await;
 }

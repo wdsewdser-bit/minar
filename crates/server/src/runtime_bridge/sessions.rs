@@ -736,7 +736,7 @@ impl RuntimeService {
             if expected != actual { return Err(Error::rpc(-32005,"REVISION_CONFLICT")); }
         }
         let stopped_jobs = self.registry.agy_mcp().cancel_background(&session_id, None).await;
-        let stopped_children = self.registry.cancel_subagents(Some(&session_id), None).await;
+        let stopped_children = self.registry.cancel_subagents(Some(&session_id), None).await?;
         let expected_seq = if (stopped_jobs || stopped_children) && expected_seq.is_some() {
             Some(self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get(0))?))?)
         } else { expected_seq };
@@ -1681,7 +1681,7 @@ pub(crate) fn build_child_history_fallback_summary(
 
 /// 落库的定稿消息正文在 content_ref 指向的 blob 里；只有少数事件内联 text。
 /// A stored finalized message keeps its body in the content_ref blob; only some events inline the text.
-fn finalized_text(store: &Store, event: &Value) -> String {
+pub(super) fn finalized_text(store: &Store, event: &Value) -> String {
     if let Some(text) = event["text"].as_str() {
         return text.to_owned();
     }

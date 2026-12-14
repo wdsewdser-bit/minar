@@ -295,13 +295,13 @@ struct BackgroundDispatch {
 }
 
 impl BackgroundDispatch {
-    fn admit(&mut self, name: &str, task_summary: &str) {
+    fn admit(&mut self, name: &str, task_summary: &str, route:String) {
         if let (Some(job), Some(reply)) = (&self.job, self.admission.take()) {
             let identity = dispatch_identity(name, &job.child, task_summary);
             let who = if self.by_lead { "成员" } else { "子代理" };
             let delivery = format!("{who}已在后台派发。结果会在你结束当前回合之后送达；若没有别的事可做就直接结束回合，不要睡眠等待。如需在回合内拿到结果，请用 subagent 的 wait 动作。");
             let _ = reply.send(ToolExecResult::ok_readonly(format!(
-                "{delivery}\n{identity}\n\n[subagent_id: {}]", job.child
+                "{delivery}{route}\n{identity}\n\n[subagent_id: {}]", job.child
             )));
         }
     }
@@ -745,6 +745,10 @@ impl SessionToolRunner {
             .then(|| self.clone())
     }
 
+    fn makefun_receipt(&self, context:&str) -> String {
+        self.makefun_child.as_ref().map(|t|format!("\n自动 make.fun 使用固定路线，忽略 model/thinking/tier/preset 参数。实际模型 {}/{}，thinking={}，context={context}{}。",t.provider_id,t.model_id,thinking_to_str(t.default_thinking), if context=="fresh" {"（未沿用 fork 上下文）"} else {""})).unwrap_or_default()
+    }
+
     pub(super) async fn child_results(&self, input: &Value, cancel: &CancellationToken)
         -> std::result::Result<(Value, usize), String> {
         let waiting = input["action"] == "wait";
@@ -775,7 +779,9 @@ impl SessionToolRunner {
                     for name in &names {
                         let child = children.iter().find(|c| c["child_id"] == *name || c["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
                             .ok_or_else(|| format!("INVALID_ARGUMENT: unknown child {name}"))?;
-                        selected.push(child["child_id"].clone());
+                        if child["status"] == "running" || child["result_pending"] == true {
+                            selected.push(child["child_id"].clone());
+                        }
                     }
                     if names.is_empty() {
                         selected.extend(children.iter().filter(|c| c["status"] == "running" || c["result_pending"] == true)
@@ -809,7 +815,7 @@ impl SessionToolRunner {
                 let mut item = json!({"name":child["name"], "child_id":child["child_id"], "status":child["status"],
                     "task_summary":child["task_summary"], "last_activity_at_ms":child["last_activity_at_ms"],
                     "failure_reason":child["failure_reason"], "resumable":child["resumable"]});
-                if child["status"] != "running" && !child["report"].is_null() {
+                if (waiting || child["result_pending"] == true) && child["status"] != "running" && !child["report"].is_null() {
                     item["report"] = child["report"].clone();
                     if let Some(id) = child["receipt_id"].as_str() {
                         receipts.push((id.to_owned(), child["changes"].as_u64().unwrap_or(0) as usize));
@@ -1644,7 +1650,7 @@ output,
                             started_at_ms,
                         );
 
-                        if let Some(bg) = background.as_deref_mut() { bg.admit(&child_name, &task_summary); }
+                        if let Some(bg) = background.as_deref_mut() { bg.admit(&child_name, &task_summary, self.makefun_receipt(actual_context)); }
                         let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
                         let mut work_changes = 0usize;
                         let work = self.subagent_work(
@@ -1933,6 +1939,7 @@ output,
             if !child_name.is_empty() {
                 returned_output.push_str(&format!("\n\n[subagent_dispatch: {}]", dispatch_identity(&child_name, cid, &task_summary)));
             }
+            returned_output.push_str(&self.makefun_receipt(&actual_context));
             returned_output.push_str(&format!("\n\n[subagent_id: {cid}]"));
         }
         let exec = ToolExecResult {

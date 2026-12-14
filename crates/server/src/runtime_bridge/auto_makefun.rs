@@ -82,7 +82,6 @@ pub(super) fn settings(store: &Store) -> Result<Settings> {
 #[derive(Default)]
 pub(super) struct Automation {
     pub wake: Notify,
-    pub last_skip: Mutex<Option<String>>,
     archives: Mutex<Vec<(String, String)>>,
 }
 
@@ -133,7 +132,70 @@ fn due(now: i64, target: i64) -> bool {
     (0..5000).contains(&(now - target))
 }
 
+fn running_count(
+    tx: &rusqlite::Connection,
+    pending: &Mutex<HashMap<String, usize>>,
+) -> std::result::Result<usize, rusqlite::Error> {
+    let mut stmt = tx.prepare(
+        "SELECT s.id, EXISTS(SELECT 1 FROM run r WHERE r.session_id=s.id
+                AND r.state IN ('starting','running','gated','stopping')) FROM session s
+                WHERE s.parent_session_id IS NULL AND s.state NOT IN ('archived','deleted')
+                AND json_extract(s.settings_json,'$.origin')='auto_makefun'",
+    )?;
+    let mut rows = stmt.query([])?;
+    let pending = pending.lock().unwrap();
+    let mut running = 0;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(1)? || pending.contains_key(&row.get::<_, String>(0)?) {
+            running += 1;
+        }
+    }
+    Ok(running)
+}
+
 impl RuntimeService {
+    pub(super) fn makefun_status(&self, out: &mut Value) -> Result<()> {
+        let (running,last,reason)=self.store.read_with(|db| {
+            let last:Option<String>=db.query_row("SELECT (SELECT json_object('id',id,'title',title,'at',created_at_ms) FROM session WHERE parent_session_id IS NULL AND state!='deleted' AND json_extract(settings_json,'$.origin')='auto_makefun' ORDER BY created_at_ms DESC LIMIT 1)",[],|r|r.get(0))?;
+            let reason:Option<String>=db.query_row("SELECT (SELECT value_json FROM meta WHERE key='makefun:last_failure')",[],|r|r.get(0))?;
+            Ok((running_count(db,&self.pending_submissions)?,last,reason))
+        })?;
+        out["running"] = json!(running);
+        out["next_hour_ms"] = json!(next_hour(&self.store, auth::now_ms())?);
+        if let Some(last) = last {
+            out["latest"] = serde_json::from_str(&last)?;
+        }
+        if let Some(reason) = reason {
+            out["last_skip"] = serde_json::from_str(&reason)?;
+        }
+        Ok(())
+    }
+
+    fn makefun_failure(&self, reason: &str) {
+        eprintln!("make.fun: {reason}");
+        let raw = json!(reason).to_string();
+        if let Err(err) = self.store.write_with(move |tx, _| {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(key,value_json) VALUES('makefun:last_failure',?1)",
+                [raw],
+            )?;
+            Ok(())
+        }) {
+            eprintln!("make.fun status: {err}");
+        }
+    }
+
+    pub(super) fn validate_makefun(&self, config: &Settings) -> Result<()> {
+        if config.main_model.is_none()
+            && config.main_effort.is_none()
+            && config.subagent_model.is_none()
+            && config.subagent_effort.is_none()
+        {
+            return Ok(());
+        }
+        let mut router = self.load_tier_config("_makefun", Tier::Med, None)?;
+        self.makefun_routes(config, &mut router).map(|_| ())
+    }
     // Attribute internal commands to the managing device that configured automation.
     // Never turn a settings change into a root grant or store a device token.
     fn makefun_device(&self) -> Result<Device> {
@@ -166,20 +228,7 @@ impl RuntimeService {
             let claimed = tx.execute("UPDATE meta SET value_json=CAST(?1 AS TEXT) WHERE key='makefun:slot'
                 AND (value_json='-1' OR (?2 AND CAST(value_json AS INTEGER) < ?1))", (slot,hourly))?;
             if claimed == 0 { return Ok(false); }
-            let mut stmt = tx.prepare("SELECT s.id, EXISTS(SELECT 1 FROM run r WHERE r.session_id=s.id
-                AND r.state IN ('starting','running','gated','stopping')) FROM session s
-                WHERE s.parent_session_id IS NULL AND s.state NOT IN ('archived','deleted')
-                AND json_extract(s.settings_json,'$.origin')='auto_makefun'")?;
-            let mut rows = stmt.query([])?;
-            let pending = pending.lock().unwrap();
-            let mut running = 0;
-            while let Some(row) = rows.next()? {
-                if row.get::<_,bool>(1)? || pending.contains_key(&row.get::<_,String>(0)?) {
-                    running += 1;
-                    if running >= cfg.limit { return Ok(false); }
-                }
-            }
-            Ok(true)
+            Ok(running_count(tx,&pending)? < usize::from(cfg.limit))
         })?)
     }
 
@@ -296,8 +345,7 @@ impl RuntimeService {
             Ok((main, child))
         };
         resolve().map_err(|reason| {
-            eprintln!("make.fun skipped: {reason}");
-            *registry.makefun.last_skip.lock().unwrap() = Some(reason);
+            self.makefun_failure(&reason);
             Error::rpc(-32007, "MAKEFUN_UNSUPPORTED_ROUTE")
         })
     }
@@ -324,6 +372,15 @@ impl RuntimeService {
             Err(_) => return Err(Error::rpc(-32603, "MAKEFUN_PROMPT")),
         };
         let id = auth::random_secret()?;
+        let stamp: String = self.store.read_with(|db| {
+            Ok(db.query_row(
+                "SELECT strftime('%Y%m%d-%H%M%f','now','localtime')",
+                [],
+                |r| r.get(0),
+            )?)
+        })?;
+        let workspace = root.join(format!("{stamp}-{}", &id[..8]));
+        std::fs::create_dir(&workspace).map_err(|_| Error::rpc(-32603, "MAKEFUN_WORKSPACE"))?;
         let session = self.create_with_origin(
             &device,
             json!({
@@ -340,18 +397,44 @@ impl RuntimeService {
             }),
         )
         .await?;
-        *self.registry.makefun.last_skip.lock().unwrap() = None;
         Ok(())
+    }
+
+    // Reconstruct only a completed automatic opening, never a later conversation.
+    fn recover_archives(&self) -> Result<Vec<(String, String)>> {
+        let rows=self.store.read_with(|db| {
+            let mut q=db.prepare("SELECT s.id,f.run_id,(SELECT m.payload_json FROM event m WHERE m.stream_id=s.id AND m.run_id=f.run_id AND m.type='message.finalized' AND json_extract(m.payload_json,'$.role')='assistant' ORDER BY m.seq DESC LIMIT 1)
+            FROM session s JOIN event f ON f.stream_id=s.id AND f.type='run.finished'
+            WHERE s.state='idle' AND json_extract(s.settings_json,'$.origin')='auto_makefun'
+            AND json_extract(f.payload_json,'$.status')='succeeded' AND f.run_id IS NOT NULL
+            AND f.seq=(SELECT min(seq) FROM event WHERE stream_id=s.id AND type='run.finished')
+            AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=s.id AND type='session.changed' AND json_extract(payload_json,'$.patch.archived') IS NOT NULL)")?;
+            let rows=q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(sid, run, raw)| {
+                let value: Value = serde_json::from_str(&raw?).ok()?;
+                marker(&sessions::finalized_text(&self.store, &value)).then_some((sid, run))
+            })
+            .collect())
     }
 
     async fn archive_makefun(&self, sid: String, run: String) -> Result<()> {
         let key = sid.clone();
+        let run_key = run.clone();
         let seq: Option<i64> = self.store.read_with(move |db| {
             Ok(db.query_row(
                 "SELECT (SELECT st.last_seq FROM stream st JOIN session s ON st.id=s.id
              WHERE s.id=?1 AND s.state NOT IN ('archived','deleted') AND s.parent_session_id IS NULL
-             AND json_extract(s.settings_json,'$.origin')='auto_makefun')",
-                [key],
+             AND json_extract(s.settings_json,'$.origin')='auto_makefun'
+             AND EXISTS(SELECT 1 FROM event i JOIN event r ON r.stream_id=i.stream_id AND r.type='run.started' AND r.run_id=?2
+                AND json_extract(r.payload_json,'$.input_ids[0]')=json_extract(i.payload_json,'$.input_id')
+                WHERE i.stream_id=s.id AND i.type='input.enqueued' AND json_extract(i.payload_json,'$.command_id') GLOB 'makefun-send-*'
+                AND NOT EXISTS(SELECT 1 FROM event u WHERE u.stream_id=s.id AND u.type='input.enqueued' AND u.seq<>i.seq
+                    AND COALESCE(json_extract(u.payload_json,'$.role'),'user')='user')))",
+                (key,run_key),
                 |r| r.get(0),
             )?)
         })?;
@@ -371,6 +454,10 @@ impl RuntimeService {
         let state = &self.registry.makefun;
         let mut target =
             next_hour(&self.store, auth::now_ms()).unwrap_or_else(|_| auth::now_ms() + 30_000);
+        match self.recover_archives() {
+            Ok(rows) => state.archives.lock().unwrap().extend(rows),
+            Err(e) => eprintln!("make.fun archive recovery: {e}"),
+        }
         let mut check = true;
         loop {
             let now = auth::now_ms();
@@ -393,7 +480,9 @@ impl RuntimeService {
                 }
                 .await;
                 if let Err(e) = result {
-                    eprintln!("make.fun schedule: {e}");
+                    if e.message != "MAKEFUN_UNSUPPORTED_ROUTE" {
+                        self.makefun_failure(e.message);
+                    }
                 }
                 check = false;
             }
@@ -553,12 +642,19 @@ mod tests {
                     cmd(id, json!({"scope":"machine","auto_makefun":cfg})),
                 )
                 .await
-                .unwrap();
+                .map(|_| ())
+                .expect_err("invalid settings must not be saved");
+            assert_ne!(json!(settings(&f.service.store).unwrap()), cfg);
+            // Simulate an older installation that already persisted an invalid route.
+            let raw = json!({"auto_makefun":cfg,"makefun_owner":f.admin.id}).to_string();
+            f.service.store.write_with(move |tx,_| {
+                tx.execute("INSERT OR REPLACE INTO config_entry(scope,owner_id,revision,body_json) VALUES('machine','default',1,?1)",[raw])?; Ok(())
+            }).unwrap();
             assert_eq!(
                 f.service.launch_makefun().await.unwrap_err().message,
                 "MAKEFUN_UNSUPPORTED_ROUTE"
             );
-            let status = f.service.features_get(json!({})).unwrap();
+            let status = f.restart().features_get(json!({})).unwrap();
             assert!(status["auto_makefun"]["last_skip"]
                 .as_str()
                 .unwrap()
@@ -605,6 +701,12 @@ mod tests {
         let sid = list["items"][0]["session_id"].as_str().unwrap();
         assert_eq!(f.finalized(sid).await["text"], "main done");
         let requests = f.model.requests.lock().unwrap();
+        let receipt = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+        assert!(
+            receipt.contains("test/one")
+                && receipt.contains("thinking=low")
+                && receipt.contains("context=fresh")
+        );
         let main = &requests[0];
         assert_eq!(
             (
@@ -658,7 +760,10 @@ mod tests {
         let list = f.service.session_list(json!({})).unwrap();
         let row = &list["items"][0];
         assert_eq!(
-            std::fs::canonicalize(row["workspace_path"].as_str().unwrap()).unwrap(),
+            std::fs::canonicalize(row["workspace_path"].as_str().unwrap())
+                .unwrap()
+                .parent()
+                .unwrap(),
             std::fs::canonicalize(&root).unwrap()
         );
         let sid = row["session_id"].as_str().unwrap();
@@ -705,9 +810,12 @@ mod tests {
         assert!(rt.claim_makefun(now, false).unwrap());
         let restarted = f.restart();
         assert_eq!(
-            restarted.features_get(json!({})).unwrap()["auto_makefun"],
-            json!({"enabled":true,"limit":10,"effective_root":Settings::default().effective_root().unwrap()})
+            json!(settings(&restarted.store).unwrap()),
+            json!({"enabled":true,"limit":10})
         );
+        let status = restarted.features_get(json!({})).unwrap();
+        assert!(status["auto_makefun"]["next_hour_ms"].as_i64().unwrap() > now);
+        assert_eq!(status["auto_makefun"]["running"], 0);
         assert!(!restarted.claim_makefun(now, false).unwrap());
         save(&f, "limit", true, 2).await.unwrap();
         assert!(!rt.claim_makefun(now, false).unwrap());
@@ -801,9 +909,41 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 sessions::is_archived(&f.service.store, sid).unwrap(),
-                sid == &auto
+                false // neither session has a completed automatic opening
             );
         }
+    }
+
+    #[harness_fixture_test::test]
+    async fn recovery_only_archives_unattended_automatic_openings() {
+        let f = Fixture::new();
+        save(&f, "configure", false, 3).await.unwrap();
+        let sid = create(&f, "auto");
+        f.model
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(vec![ModelEvent::TextDelta {
+                text: "[auto-makefun:none]".into(),
+            }]);
+        f.service.turn_send(&f.admin,cmd("makefun-send-start",json!({"session_id":sid,"content":[{"type":"text","text":"start"}],"skip_prefetch":true}))).await.unwrap();
+        f.finalized(&sid).await;
+        let recovered = f.restart().recover_archives().unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, sid);
+        f.model
+            .scripts
+            .lock()
+            .unwrap()
+            .push_back(vec![ModelEvent::TextDelta {
+                text: "[auto-makefun:done]".into(),
+            }]);
+        f.service.turn_send(&f.admin,cmd("human",json!({"session_id":sid,"content":[{"type":"text","text":"go on"}],"skip_prefetch":true}))).await.unwrap();
+        f.service
+            .archive_makefun(sid.clone(), recovered[0].1.clone())
+            .await
+            .unwrap();
+        assert!(!sessions::is_archived(&f.service.store, &sid).unwrap());
     }
 
     #[harness_fixture_test::test]
@@ -823,7 +963,7 @@ mod tests {
             .push_back(vec![ModelEvent::TextDelta {
                 text: "报告\n[auto-makefun:done]".into(),
             }]);
-        f.service.turn_send(&f.admin,cmd("turn",json!({"session_id":sid,"content":[{"type":"text","text":"test"}],"skip_prefetch":true}))).await.unwrap();
+        f.service.turn_send(&f.admin,cmd("makefun-send-turn",json!({"session_id":sid,"content":[{"type":"text","text":"test"}],"skip_prefetch":true}))).await.unwrap();
         f.finalized(&sid).await;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !sessions::is_archived(&f.service.store, &sid).unwrap() {

@@ -59,7 +59,9 @@ async fn subagent_list_acknowledges_pending_reports_and_foreground_resume_replac
     let notification = f.service.store.get_job_notification(&old).unwrap().unwrap();
     assert_eq!(serde_json::from_str::<Value>(&notification.payload).unwrap()["superseded"], true);
     let list = exec("list-new", json!({"action":"list"})).await;
-    assert!(list.output.contains("NEW_REPORT") && !list.output.contains("OLD_REPORT"), "{}", list.output);
+    assert!(!list.output.contains("NEW_REPORT") && !list.output.contains("OLD_REPORT") && list.output.contains("review"), "{}", list.output);
+    let old_wait = exec("old-wait", json!({"action":"wait","names":["review"],"timeout_ms":0})).await;
+    assert_eq!(serde_json::from_str::<Value>(&old_wait.output).unwrap()["items"],json!([]));
     provider.push_med(vec![ModelEvent::TextDelta { text: "FINAL_REPORT".into() }]);
     let last = exec("last", json!({"resume":"review", "task":"final"})).await;
     assert!(!last.is_error, "{}", last.output);
@@ -146,9 +148,10 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
     assert!(failed["summary"].as_str().unwrap().starts_with(&prefix), "{failed}");
     assert!(failed["error"].as_str().unwrap().contains("mid-stream network fixture failure"), "{failed}");
 
+    wait_for(|| f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty().then_some(())).await;
     let via_script = runner.execute(CallId::new("wait-script"), "run_code".into(),
         json!({"code":"return await h.subagent_wait({names:['fx-js'], mode:'all', timeout_ms:100});"}), CancellationToken::new()).await;
-    assert!(!via_script.is_error && via_script.output.contains(&"验".repeat(220)), "{}", via_script.output);
+    assert!(!via_script.is_error && !via_script.output.contains(&"验".repeat(220)) && via_script.output.contains("items"), "{}", via_script.output);
     let list = exec("list-terminal", json!({"action":"list"})).await;
     let list: Value = serde_json::from_str(&list.output).unwrap();
     let children = list["items"].as_array().unwrap();
@@ -157,7 +160,7 @@ async fn subagent_tool_rejects_empty_task_and_lists_named_children_in_all_states
         ("fleet-js", failed["child_id"].as_str().unwrap(), "failed")] {
         let item = children.iter().find(|item| item["name"] == name).unwrap();
         assert_eq!(item["child_id"], id);
-        assert!(item["report"]["output"].is_string(), "{item}");
+        assert!(item.get("report").is_none(), "{item}");
         assert_eq!(item["status"], status, "{item}");
         assert_eq!(item["resumable"], true, "{item}");
         assert!(item["last_activity_at_ms"].as_i64().unwrap() > 0);
@@ -329,7 +332,7 @@ async fn background_subagent_restart_marks_failure_and_same_id_is_resumable() {
     assert!(f.service.store.get_job_notification(card["notification"]["id"].as_str().unwrap()).unwrap().unwrap().delivered_at.is_some());
     assert_eq!(restarted.session_subagents(json!({"session_id":sid})).unwrap()["items"][0]["state"], "interrupted");
     // Retire the now-obsolete in-memory task before running the resumed child.
-    f.service.registry.cancel_subagents(Some(&sid), None).await;
+    f.service.registry.cancel_subagents(Some(&sid), None).await.unwrap();
     provider.push_med(vec![ModelEvent::TextDelta { text: "RESUMED_RESULT".into() }]);
     provider.push_low(tool_call_events("resume-interrupted", "subagent", json!({"resume":"interrupted-task","task":"continue"})));
     provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_CONTINUED_AFTER_RESTART".into() }]);
@@ -419,7 +422,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             let failed = f.events(&sid,"subagent.failed");
             assert_eq!(failed.len(), 1);
             assert_eq!(failed[0]["status"], "interrupted");
-            f.service.registry.cancel_subagents(Some(&sid), None).await;
+            f.service.registry.cancel_subagents(Some(&sid), None).await.unwrap();
             restarted.shutdown().await;
         }
         f.shutdown().await;

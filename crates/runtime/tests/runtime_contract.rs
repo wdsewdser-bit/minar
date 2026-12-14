@@ -4270,6 +4270,17 @@ fn warning_codes(events: &[PersistentEvent]) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn safety_block_without_retry_warns_and_fails() {
+    let backend=Arc::new(FakeBackend::default());
+    backend.push_script(refusal_script("", "refusal", None));
+    let cfg=SessionActorConfig::new(SessionId("child".into()),HarnessFeatures::default(),test_router_config(Tier::Med));
+    let actor=SessionActorHandle::spawn(cfg,backend,Arc::new(FakeToolRunner::new())).unwrap();
+    let out=actor.submit_turn(TurnRequest::new("work")).await.unwrap();
+    assert_eq!(out.status,RunStatus::Failed);
+    assert_eq!(warning_codes(&out.events),vec!["SAFETY_BLOCK_STOPPED"]);
+}
+
+#[tokio::test]
 async fn safety_block_retries_without_running_blocked_tools_and_the_model_continues() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
@@ -4335,6 +4346,20 @@ fn bridge_safeguards_error() -> FakeStepScript {
         message: "API Error: Opus 5.5's safeguards flagged this message (https://www.anthropic.com/legal/aup).\n\nIt looked like a request for Claude's internal reasoning.".into(),
         retryable: false,
     })
+}
+
+#[tokio::test]
+async fn safety_block_after_tool_is_not_replayed() {
+    let backend=Arc::new(FakeBackend::default());
+    backend.push_scripts([FakeStepScript::tool_calls(vec![(CallId::new("first"),"read".into(),json!({"path":"x"}))]),bridge_safeguards_error()]);
+    let tools=Arc::new(FakeToolRunner::new());
+    tools.push_results([ToolExecResult::ok_readonly("ok")]);
+    let actor=spawn_actor(Tier::Med,HarnessFeatures::default(),backend.clone(),tools.clone());
+    let out=actor.submit_turn(TurnRequest::new("work")).await.unwrap();
+    assert_eq!(out.status,RunStatus::Failed);
+    assert_eq!(tools.executed_calls().len(),1);
+    assert_eq!(backend.safety_window_arms(),0);
+    assert!(warning_codes(&out.events).contains(&"SAFETY_BLOCK_STOPPED".to_string()));
 }
 
 #[tokio::test]

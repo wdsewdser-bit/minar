@@ -452,7 +452,7 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
         assert!(matches!(shut_err, StoreError::Sqlite(_)));
     }
 
-    // 3. Writer thread panic must propagate from shutdown().
+    // 3. A recovered worker panic must not poison the final checkpoint.
     {
         let tmp = TempDir::new().expect("tempdir panic");
         let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
@@ -461,10 +461,8 @@ fn high3_concurrent_shutdown_drains_writes_and_propagates_errors_and_panics() {
             .expect_err("panicking write_with returns ChannelClosed");
         assert!(matches!(write_err, StoreError::ChannelClosed));
 
-        let shut_err = store
-            .shutdown()
-            .expect_err("shutdown must report writer thread panic");
-        assert!(matches!(shut_err, StoreError::WriterPanicked(_)));
+        store.write_with(|_, _| Ok(())).expect("replacement writer accepts work");
+        store.shutdown().expect("successful recovery permits handoff");
     }
 }
 
