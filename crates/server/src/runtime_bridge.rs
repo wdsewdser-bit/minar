@@ -472,7 +472,7 @@ pub struct RuntimeService {
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     startup_warnings: Vec<String>,
     hot_drain: Arc<AtomicBool>,
-    hot_user_turns: Arc<Mutex<HashMap<(String,String), Arc<turns::UserEpilogue>>>>,
+    hot_user_turns: Arc<Mutex<HashMap<(String,String), turns::TrackedUserTurn>>>,
     hot_native_prepared: Arc<Mutex<Option<(u64, Vec<hot::NativePrepared>)>>>,
     hot_prepared: Arc<Mutex<Option<(u64, Vec<hot::Prepared>)>>>,
     hot_detached_tools: Arc<Mutex<Option<KeeperToolHandoff>>>,

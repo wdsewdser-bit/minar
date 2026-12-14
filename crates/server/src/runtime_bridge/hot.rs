@@ -197,9 +197,6 @@ impl RuntimeService {
         None
     }
     pub(super) async fn transient_hot_blocker(&self, live: &[(String, String)]) -> Hot<Option<String>> {
-        if self.hot_user_epilogue_unsettled(live) {
-            return Ok(Some("user turn finalization still settling".to_owned()));
-        }
         // A private actor and its owning dispatch supervisor must BOTH exist. In particular
         // an AGY child, a preparatory step or an idle lead finalizing member results stays
         // a blocker even if some other Claude session is already parked.
@@ -236,8 +233,17 @@ impl RuntimeService {
             if snapshot.state != harness_runtime::actor::SessionActorState::Idle
                 && !live.iter().any(|(s, _)| s == &sid)
             {
-                return Ok(Some(format!("non-switchable turn is running: session_id={sid} state={:?}", snapshot.state)));
+                return Ok(Some(format!(
+                    "non-switchable turn is running: session_id={sid} state={:?} provider_id={} model_id={} waiting_for=turn completion or transferable boundary",
+                    snapshot.state, snapshot.active.provider_id, snapshot.active.model_id,
+                )));
             }
+        }
+        // A tracked supervisor may spend the whole turn waiting for a non-transferable
+        // provider. Report that actor above, rather than calling it finalization.
+        let users = self.hot_user_blockers(live);
+        if !users.is_empty() {
+            return Ok(Some(format!("user turn supervisor still settling: {}", blocker_detail(&users))));
         }
         // Includes accepted inputs still preparing and completed turns still finalizing.
         // A synchronous dispatch also holds one PendingSubmission on its parent. Count
