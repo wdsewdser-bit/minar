@@ -30,6 +30,8 @@ const RECOVERY_START: Duration = Duration::from_secs(180);
 const BRAIN_REAP: Duration = Duration::from_secs(5);
 
 struct CutoverTimeouts {
+    arm: Duration,
+    abort_grace: Duration,
     fence: Duration,
     confirmation: Duration,
     grace: Duration,
@@ -40,6 +42,8 @@ struct CutoverTimeouts {
 impl Default for CutoverTimeouts {
     fn default() -> Self {
         Self {
+            arm: Duration::from_secs(10),
+            abort_grace: Duration::from_secs(30),
             // Server-side pre-drain + rendezvous already allow 120s + 20s.
             fence: Duration::from_secs(150),
             confirmation: Duration::from_secs(30),
@@ -114,7 +118,7 @@ type Replies = Arc<Mutex<Lines<BufReader<ChildStdout>>>>;
 struct Peer {
     control_uncertain: bool,
     process: Child,
-    input: ChildStdin,
+    input: Arc<Mutex<ChildStdin>>,
     output: Replies,
     release: PathBuf,
     commit: String,
@@ -162,7 +166,7 @@ impl Peer {
             #[cfg(windows)]
             _job: job,
             control_uncertain: false,
-            input: process.stdin.take().unwrap(),
+            input: Arc::new(Mutex::new(process.stdin.take().unwrap())),
             output: Arc::new(Mutex::new(BufReader::new(process.stdout.take().unwrap()).lines())),
             process,
             release,
@@ -170,7 +174,10 @@ impl Peer {
         })
     }
     async fn send(&mut self, v: Value) -> Phase {
-        self.input
+        Self::send_to(self.input.clone(), v).await
+    }
+    async fn send_to(input: Arc<Mutex<ChildStdin>>, v: Value) -> Phase {
+        input.lock().await
             .write_all(format!("{v}\n").as_bytes())
             .await
             .map_err(|e| e.to_string())
@@ -368,19 +375,22 @@ impl Manager {
             .map_err(|e| format!("cannot read managed deploy state: {e}"))?;
         let id = self.book.queue();
         if let Some(session) = &deployer {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + self.cutover_timeouts.arm;
             let arm = json!({"op":"arm","deploy_id":id,"session":session});
-            let result = match timeout_at(deadline, old.send(arm)).await {
-                Ok(Ok(())) => timeout_at(deadline, old.ack()).await,
-                Ok(Err(e)) => Ok(Err(e)),
-                Err(_) => {
-                    // A partial write cannot be followed by another command.
-                    old.control_uncertain = true;
-                    Ok(Err("arm send deadline".into()))
-                }
+            // A timed out write_all may already have sent a prefix. Keep the
+            // same future alive; never resend the frame or interleave abort.
+            let mut send = Box::pin(Peer::send_to(old.input.clone(), arm));
+            let (result, pending_send) = match timeout_at(deadline, &mut send).await {
+                Ok(Ok(())) => (timeout_at(deadline, old.ack()).await, None),
+                Ok(Err(e)) => (Ok(Err(e)), None),
+                Err(elapsed) => (Err(elapsed), Some(send)),
             };
             if result.is_err() {
-                let reason = "arm acknowledgement deadline".to_string();
+                let reason = if pending_send.is_some() {
+                    "arm send deadline"
+                } else {
+                    "arm acknowledgement deadline"
+                }.to_string();
                 self.book.finish(id, DeployStatus::NotSwitched { reason: reason.clone() });
                 // Drain in order and disarm before another deployment can issue commands.
                 let session = session.clone();
@@ -388,6 +398,12 @@ impl Manager {
                 let replies = old.output.clone();
                 let active = self.active.clone();
                 tokio::spawn(async move {
+                    if let Some(send) = pending_send {
+                        if let Err(e) = send.await {
+                            eprintln!("Late arm send failed: {e}");
+                            return;
+                        }
+                    }
                     let reply = Peer::read_from(&replies).await;
                     let mut slot = active.lock().await;
                     let Some(old) = slot.as_mut().filter(|p| Arc::ptr_eq(&p.output, &replies)) else { return };
@@ -767,6 +783,9 @@ impl Participants for Deployment {
         self.pending_confirmation = None;
         ack?;
         Ok(())
+    }
+    fn abort_grace(&self) -> Duration {
+        self.manager.cutover_timeouts.abort_grace
     }
     fn confirmation_budgets(&self) -> (Duration, Duration) {
         let limits = &self.manager.cutover_timeouts;

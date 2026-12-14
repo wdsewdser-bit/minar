@@ -34,7 +34,8 @@ if (!$DryRun -and !$StageOnly -and !$Hot -and !$WebOnly) {
 }
 if (!$WebOnly) {
     try {
-        & (Join-Path $PSScriptRoot 'disk-check.ps1') -WarnThresholdGB 15 -Port $Port
+        & (Join-Path $PSScriptRoot 'disk-check.ps1') -WarnThresholdGB 15 -Port $Port `
+            -HarnessHome $HarnessHome -ReleasesDir $ReleaseRoot -TargetDir $TargetDir
     } catch {
         Write-Host "[$([DateTime]::UtcNow.ToString('o'))] WARNING: Disk check failed: $_" -ForegroundColor Yellow
     }

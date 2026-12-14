@@ -80,6 +80,9 @@ pub(crate) trait Participants: Send {
         -> impl Future<Output = Phase> + Send {
         async { Ok(()) }
     }
+    fn abort_grace(&self) -> Duration {
+        Duration::from_secs(30)
+    }
     fn confirmation_budgets(&self) -> (Duration, Duration) {
         (Duration::from_secs(30), Duration::from_secs(30))
     }
@@ -156,13 +159,15 @@ async fn handoff(p: &mut impl Participants) -> DeployStatus {
             // A slow abort is not evidence of failure. Keep draining the
             // same fence/abort exchange; EOF or explicit refusal still fails.
             let resumed = {
+                let grace = p.abort_grace();
                 let resume = p.resume_old_after_refusal(&reason);
                 tokio::pin!(resume);
                 match tokio::time::timeout(Duration::from_secs(5), &mut resume).await {
                     Ok(result) => result,
                     Err(_) => {
                         eprintln!("Waiting for slow abort on the original writer");
-                        resume.await
+                        tokio::time::timeout(grace, resume).await
+                            .unwrap_or_else(|_| Err("old abort acknowledgement deadline".into()))
                     }
                 }
             };
