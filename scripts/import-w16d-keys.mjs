@@ -1,5 +1,7 @@
 // 一次性导入用户已有上游密钥，绝不打印值 / One-shot import of existing upstream keys; never print values.
 import fs from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 export function compatibilityKeys(text, only = null) {
@@ -23,7 +25,7 @@ if(process.argv[1] && fileURLToPath(import.meta.url)===fs.realpathSync(process.a
    const args=process.argv.slice(2);const index=args.indexOf('--only');let only=null;
    if(index>=0){if(!args[index+1])throw new Error('Missing provider');only=args[index+1];args.splice(index,2);}
    if(args.length>1 || args.some(a=>a.startsWith('--')))throw new Error('Invalid arguments');
-   const keys=compatibilityKeys(fs.readFileSync(args[0]??'C:/Users/user/tools/cliproxyapi/config.yaml','utf8'),only);
+   const keys=compatibilityKeys(fs.readFileSync(args[0]??join(homedir(),'tools','cliproxyapi','config.yaml'),'utf8'),only);
    const ps="$ErrorActionPreference='Stop'; $x=[Console]::In.ReadToEnd()|ConvertFrom-Json; $x.PSObject.Properties | ForEach-Object { [Environment]::SetEnvironmentVariable($_.Name,[string]$_.Value,'User') }";
    const r=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',ps],{input:JSON.stringify(keys),encoding:'utf8',windowsHide:true});
    if(r.status!==0)throw new Error('User environment import failed');

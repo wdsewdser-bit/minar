@@ -3,8 +3,8 @@
 在仓库根目录用 Node 24 运行，不用安装 SDK：
 
 ```sh
-node scratch/bench/continuation-eval.mjs
-node --test scratch/bench/continuation-eval.test.mjs
+node scripts/bench/continuation-eval.mjs
+node --test scripts/bench/continuation-eval.test.mjs
 ```
 
 **只验证交接文本送达和评测口径。** 走真实的 `ClaudeBridgeSession.sendTurn`、批次钩子、输入队列和激活确认；窗口服务的 `prepare`、SDK、用量帧和动作都由脚本提供，通信在进程内截获。不启动 CLI、模型或工具，不读取工作区文件、会话库或历史轨迹。测试另核对 Rust 模板的引言和分段，但不证明 Rust 会选择这些切点或生成这些文本。真实历史的只读重建仍用 `handoff-replay`，两者不可混算。

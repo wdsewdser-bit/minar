@@ -259,7 +259,7 @@ test('CopySnapshot failure cleans up incomplete backup directory before stop', {
   }
 });
 
-test('HARNESS_DEPLOY_BACKUP_ROOT defaults to D:\\harness-backups, creates missing dir, and falls back with warning on unavailable drive', { skip: process.platform !== 'win32' }, () => {
+test('HARNESS_DEPLOY_BACKUP_ROOT defaults to backups under HarnessHome, creates missing dir, and falls back with warning on unavailable drive', { skip: process.platform !== 'win32' }, () => {
   const tmp = mkdtempSync(path.join(tmpdir(), 'harness-broot-'));
   try {
     const home = path.join(tmp, 'home');
@@ -284,11 +284,13 @@ test('HARNESS_DEPLOY_BACKUP_ROOT defaults to D:\\harness-backups, creates missin
 
     const dryEnv = { ...process.env };
     delete dryEnv.HARNESS_DEPLOY_BACKUP_ROOT;
+    delete dryEnv.HARNESS_RELEASE_ROOT;
     const dryRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-      '-File', script, commit, '-Port', '18899', '-HarnessHome', path.join(tmp, 'dry-home'), '-ReleaseRoot', path.join(tmp, 'dry-rel'), '-LanAddress', 'none', '-DryRun'],
+      '-File', script, commit, '-Port', '18899', '-HarnessHome', path.join(tmp, 'dry-home'), '-LanAddress', 'none', '-DryRun'],
       { cwd: repo, env: dryEnv, encoding: 'utf8', timeout: 30000, windowsHide: true });
     assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
-    assert.match(dryRun.stdout + dryRun.stderr, /backup root=D:\\harness-backups/i);
+    assert.ok((dryRun.stdout + dryRun.stderr).includes('backup root=' + path.join(tmp, 'dry-home', 'backups')), dryRun.stdout + dryRun.stderr);
+    assert.ok(dryRun.stdout.includes('release root=' + path.join(tmp, 'dry-home', 'releases')), dryRun.stdout);
     assert.equal(existsSync(path.join(tmp, 'dry-home')), false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });

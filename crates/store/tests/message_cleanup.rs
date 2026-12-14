@@ -70,7 +70,14 @@ fn r2_cleanup_survives_leftover_snapshot_files_from_an_interrupted_start() {
 #[test]
 fn r2_cleanup_evidence_copy_twice() {
     let Ok(root)=std::env::var("HARNESS_CLEANUP_EVIDENCE_COPY") else {return;};
-    assert!(root.replace('\\',"/").starts_with("D:/harness-tmp/w16d-r2-cleanup-"),"only explicit evidence copies may be repaired");
+    let tmp = std::env::var_os("HARNESS_TMP_ROOT").filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let tmp = tmp.canonicalize().expect("evidence temp root");
+    let copy = std::path::Path::new(&root).canonicalize().expect("evidence copy");
+    let relative = copy.strip_prefix(&tmp).expect("evidence must be inside the temp root");
+    assert!(relative.iter().next()
+        .is_some_and(|name| name.to_string_lossy().starts_with("w16d-r2-cleanup-")),
+        "only explicit evidence copies may be repaired");
     let root=std::path::Path::new(&root);
     let mut c=Connection::open(root.join("database.sqlite")).unwrap();
     apply_migrations(&mut c).unwrap();

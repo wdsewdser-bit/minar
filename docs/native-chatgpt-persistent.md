@@ -16,10 +16,21 @@ feature in open source is **not** evidence that a specific live account will
 accept a request, particularly with tools.
 
 The turn uses the active account and one time budget across its steps.
-Its requests are not replayed for idle cache warming. An active Persistent
-turn will refuse a hot handoff if it reaches a transferable native boundary;
-wait for the turn or cancel it explicitly. Cancelling is a normal Minar
-turn action, not a second model request.
+Its requests are not replayed for idle cache warming. For ordinary ChatGPT
+requests, account rotation respects cooldowns and recalculates Fast for the
+selected account (off, Team only by default, or all). A requested priority
+tier is not proof that the provider served that tier.
+
+Persistent quota handoff is separate from replaying a failed request. After
+eligible root work pauses for quota, rotation can resume it in a new turn on
+a compatible account. Background wakeups wait for quota resumption. New user
+work, a stop or a changed model choice can invalidate the handoff.
+
+A managed hot deployment can now park an eligible Persistent turn at a
+transferable step boundary. After a successful switch, a durable
+`deploy.continue` receipt lets the new brain continue it once. This is not
+migration of an in-flight request. If handoff is blocked, wait for a safe
+boundary or cancel the turn explicitly.
 
 Migration 0032 admits the new distinct value in the existing session and run
 constraints. Test it on a backup before production, and use a planned idle

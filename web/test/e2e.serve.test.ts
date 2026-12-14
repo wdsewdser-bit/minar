@@ -18,7 +18,7 @@ import type { DurableEvent, LiveBlock } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // 使用当前任务的构建目录，不误测正在使用的旧程序 / Respect the task build directory instead of testing a stale executable.
-const HARNESS_BIN = process.env.HARNESS_TEST_BIN ?? path.join(process.env.CARGO_TARGET_DIR ?? "D:/harness-target", "debug", process.platform === "win32" ? "harness.exe" : "harness");
+const HARNESS_BIN = process.env.HARNESS_TEST_BIN ?? path.join(process.env.CARGO_TARGET_DIR ?? path.resolve(__dirname, "../../target"), "debug", process.platform === "win32" ? "harness.exe" : "harness");
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {

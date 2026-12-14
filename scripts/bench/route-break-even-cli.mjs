@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { stdin } from 'node:process';
 import { calculateRouteBreakEven } from './route-break-even.mjs';
 
-const usage = 'Usage: node scratch/bench/route-break-even-cli.mjs <worksheet.json | ->\nUse - for stdin. See scratch/bench/route-break-even.md.';
+const usage = 'Usage: node scripts/bench/route-break-even-cli.mjs <worksheet.json | ->\nUse - for stdin. See scripts/bench/route-break-even.md.';
 const args = process.argv.slice(2);
 if (args.length === 1 && ['--help', '-h'].includes(args[0])) {
   console.log(usage);
