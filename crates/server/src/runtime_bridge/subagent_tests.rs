@@ -2962,8 +2962,11 @@ async fn ultra_accepted_lead_can_collect_member_report_without_reopening_its_car
     let requests=p.take_requests();
     let reports:Vec<_>=requests.iter().filter(|r|r.session_id.as_str()==id)
         .flat_map(|r|&r.messages).flat_map(|m|&m.blocks).collect();
+    // The member report reaches the lead once (its wake); a later list must not repeat an already-delivered report.
+    assert!(requests.iter().filter(|r|r.session_id.as_str()==id)
+        .any(|r|format!("{:?}",r.messages).contains("SYNTHETIC_LATE_REPORT")), "member report was delivered to the lead");
     assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,content,is_error:false,..}
-        if call_id.as_str()=="get-member" && content.contains("SYNTHETIC_LATE_REPORT"))));
+        if call_id.as_str()=="get-member" && !content.contains("SYNTHETIC_LATE_REPORT"))));
     assert!(reports.iter().any(|b|matches!(b,Block::ToolResult{call_id,is_error:true,..}
         if call_id.as_str()=="new-member")));
 }
