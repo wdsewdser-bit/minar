@@ -1,0 +1,373 @@
+//! Exercise the real fence, rollback and adoption with controlled split Node frames.
+//! The CLI hot_deploy_e2e suite covers real clocks, Node and OS process trees.
+use super::*;
+use crate::runtime_bridge::w11_review_tests::Fixture;
+use harness_process::keeper::{OutputChunk, ProcessStatus};
+use harness_tools::JobState;
+use std::io;
+
+#[derive(Default)]
+struct Wire {
+    streams: Mutex<HashMap<String, Vec<u8>>>,
+    verify_done: AtomicBool,
+    port: u16,
+    replies: Mutex<Vec<String>>,
+    stopped: Mutex<Vec<String>>,
+}
+
+impl KeeperProcesses for Wire {
+    fn spawn(&self, spec: SpawnProcess) -> io::Result<ProcessStatus> {
+        let mut streams = self.streams.lock().unwrap();
+        assert!(
+            !streams.contains_key(&spec.id),
+            "a guest was launched twice"
+        );
+        let output = if spec.id.ends_with(":node") {
+            b"{\"type\":\"ready\"}\n".to_vec()
+        } else if spec.id.contains(":verify:") {
+            b"test_ok.py::test_ok PASSED [100%]\n===== 1 passed in 0.01s =====\n".to_vec()
+        } else {
+            vec![]
+        };
+        streams.insert(spec.id.clone(), output);
+        self.status(&spec.id)
+    }
+
+    fn status(&self, id: &str) -> io::Result<ProcessStatus> {
+        let done = self.stopped.lock().unwrap().iter().any(|s| s == id)
+            || (id.contains(":verify:") && self.verify_done.load(Ordering::Acquire));
+        Ok(ProcessStatus {
+            pid: 42,
+            running: !done,
+            exit_code: done.then_some(0),
+            timed_out: false,
+            endpoint: None,
+        })
+    }
+
+    fn read(&self, id: &str, pipe: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+        let streams = self.streams.lock().unwrap();
+        let stream: &[u8] = if matches!(pipe, OutputStream::Stdout) {
+            &streams[id]
+        } else {
+            &[]
+        };
+        Ok(OutputChunk {
+            start: offset,
+            end: stream.len() as u64,
+            data: stream[offset as usize..].to_vec(),
+            eof: !self.status(id)?.running,
+        })
+    }
+
+    fn write(&self, id: &str, bytes: &[u8]) -> io::Result<()> {
+        let packet: Value = serde_json::from_slice(bytes)?;
+        let call = &packet["call_id"];
+        let mut streams = self.streams.lock().unwrap();
+        let stream = streams.get_mut(id).unwrap();
+        match packet["type"].as_str().unwrap() {
+            "exec" if call == "approval" => {
+                let request = json!({"type":"rpc_call", "req_id":"1", "call_id":call,
+                    "tool":"h.write", "args":{"path":"approved-once.txt","content":"original"}});
+                stream.extend(format!("{request}\n").as_bytes());
+            }
+            "exec" if call == "partial" => stream.extend(br#"{"type":"exec_result","call_id":"partial","ok":true,"duration_ms":300,"value":"before-"#),
+            "exec" if call == "daemon" || call == "verify" => {
+                let (tool, args) = if call == "verify" {
+                    ("h.verify_targets", json!({"targets":["test_ok.py"], "timeout_ms":30000}))
+                } else {
+                    ("h.daemon_start", json!({"id":"web", "cmd":"echo fixture", "port":self.port, "ready_timeout_ms":30000}))
+                };
+                let request = json!({"type":"rpc_call", "req_id":"1", "call_id":call, "tool":tool, "args":args});
+                stream.extend(format!("{request}\n").as_bytes());
+            }
+            "exec" => (),
+            "rpc_result" => {
+                assert_eq!(packet["ok"], true, "{packet}");
+                if call == "daemon" { assert_eq!(packet["value"]["ready"], true, "{packet}"); }
+                if call == "verify" { assert_eq!(packet["value"]["status"], "passed", "{packet}"); }
+                self.replies.lock().unwrap().push(call.as_str().unwrap().to_owned());
+                let result = json!({"type":"exec_result", "call_id":call, "ok":true, "value":"complete"});
+                stream.extend(format!("{result}\n").as_bytes());
+            }
+            _ => panic!("unexpected {packet}"),
+        }
+        Ok(())
+    }
+
+    fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
+        self.stopped.lock().unwrap().push(id.to_owned());
+        self.status(id)
+    }
+    fn forget(&self, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn until(mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("keeper milestone");
+}
+
+// Release blocked workers as well if an assertion fails before detach.
+struct ResumeOnDrop(Arc<SessionToolRunner>);
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        if !self.0.keeper_programs(true).is_empty() {
+            self.0.release_keeper_programs(false);
+        }
+    }
+}
+
+fn setup(f: &Fixture, wire: &Arc<Wire>) -> (String, Arc<SessionToolRunner>) {
+    let old = &f.service;
+    old.registry.set_keeper_processes(wire.clone()).unwrap();
+    old.registry
+        .set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let sid = f.create();
+    old.ensure_session(&sid).unwrap();
+    let runner = old.sessions.lock().unwrap()[&sid]
+        .session_tool_runner
+        .clone();
+    let run = "original-run";
+    for (event, data) in [
+        ("run.started", json!({"tier":"med"})),
+        ("run.finished", json!({"status":"succeeded"})),
+    ] {
+        append_internal_event(
+            &old.dispatcher,
+            &sid,
+            event,
+            Some(run),
+            data,
+            None,
+            now_ms(),
+        )
+        .unwrap();
+    }
+    (sid, runner)
+}
+
+fn successor(f: &Fixture, wire: &Arc<Wire>) -> RuntimeService {
+    let old = &f.service;
+    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+    registry.register(ProviderEntry {
+        id: "test".into(),
+        kind: "anthropic".into(),
+        base_url: String::new(),
+        models: vec!["one".into(), "two".into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
+    });
+    registry.set_keeper_processes(wire.clone()).unwrap();
+    registry.set_claude_bridge(Arc::new(ClaudeBridge::new(Default::default())));
+    let next = RuntimeService::assemble_pre_resume(
+        old.store.clone(),
+        dispatcher,
+        registry,
+        old.default_bindings.lock().unwrap().clone(),
+    );
+    next
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
+    let f = Fixture::new();
+    let old = &f.service;
+    let wire = Arc::new(Wire::default());
+    let (sid, runner) = setup(&f, &wire);
+    let _guard = ResumeOnDrop(runner.clone());
+    *runner.policy_id.lock().unwrap() = "default".into();
+    let run = "original-run";
+    let mut ids = HashMap::new();
+    for call in ["approval", "partial", "cancel", "timeout"] {
+        let mut args = json!({
+            "code":"return await new Promise(resolve => setTimeout(resolve, 10000));",
+            "rationale":"Transfer independent keeper programs in a single session",
+            "timeout_ms":if matches!(call, "timeout" | "partial") { 3500 } else { 30000 },
+        });
+        if call == "partial" {
+            args["foreground_wait_ms"] = json!(100);
+        } else {
+            args["background"] = json!(true);
+        }
+        let result = runner
+            .execute_in_turn(
+                &RunId::new(run),
+                CallId::new(call),
+                "run_code".into(),
+                args,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.output);
+        let receipt: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(receipt["promoted"], call == "partial");
+        ids.insert(call, JobId::new(receipt["job_id"].as_str().unwrap()));
+    }
+    until(|| {
+        !f.events(&sid, "permission.requested").is_empty()
+            && runner.keeper_programs(false).len() == 4
+    })
+    .await;
+    let permission = f.events(&sid, "permission.requested")[0]["permission_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let gate = crate::HotWriteGate::default();
+    old.hot_fence_manifest(80, &gate).await.unwrap();
+    old.hot_abort(80, None, "standby refused").await.unwrap();
+    gate.reopen();
+    assert!(runner.keeper_programs(true).is_empty());
+
+    // Hold an already admitted mutation across the pause. The cancellation must
+    // reach the new writer, even though the collector cannot poll its token now.
+    let permit = gate.enter().await.unwrap();
+    let (manifest, ()) = tokio::join!(old.hot_fence_manifest(81, &gate), async {
+        until(|| gate.closed.load(Ordering::Acquire)).await;
+        assert_eq!(runner.keeper_programs(true).len(), 4);
+        assert!(runner.jobs.cancel(&ids["cancel"]));
+        drop(permit);
+    });
+    let manifest = manifest.unwrap();
+    let programs = runner.paused_keeper_programs();
+    let saved = |name: &str| {
+        programs
+            .iter()
+            .find(|p| p.cfg.job.record.job_id == ids[name])
+            .unwrap()
+    };
+    assert!(!saved("partial").guest.pending.is_empty());
+    assert!(saved("cancel").cfg.job.cancelled);
+    old.hot_commit_detach(81, &manifest).await.unwrap();
+    let next = successor(&f, &wire);
+    next.hot_bind_manifest(&manifest).await.unwrap();
+    // A frame can finish and a deadline can pass while no brain owns the pipe.
+    wire.streams
+        .lock()
+        .unwrap()
+        .get_mut(&saved("partial").guest.id)
+        .unwrap()
+        .extend(b"after\"}\n");
+    until(|| {
+        saved("timeout").guest.remaining().is_zero() && saved("partial").guest.remaining().is_zero()
+    })
+    .await;
+    assert!(wire.stopped.lock().unwrap().is_empty());
+    next.hot_attach_after_go(&manifest).await.unwrap();
+    next.permissions
+        .reply(&f.admin, &permission, PermissionDecisionKind::Once)
+        .unwrap();
+    let jobs = next.sessions.lock().unwrap()[&sid]
+        .session_tool_runner
+        .jobs
+        .clone();
+    until(|| ids.values().all(|id| jobs.is_settled(id))).await;
+    for (name, state) in [
+        ("cancel", JobState::Cancelled),
+        ("timeout", JobState::TimedOut),
+        ("partial", JobState::Succeeded),
+        ("approval", JobState::Succeeded),
+    ] {
+        let id = &ids[name];
+        let (record, result) = jobs.result(id).unwrap();
+        assert_eq!(record.state, state, "{name}: {result:?}");
+        assert!(next
+            .store
+            .get_job_notification(&format!("notif-job-{id}"))
+            .unwrap()
+            .is_some());
+        if name == "partial" {
+            assert!(result.unwrap().contains("before-after"));
+        }
+    }
+    assert_eq!(wire.replies.lock().unwrap().as_slice(), ["approval"]);
+    assert_eq!(wire.stopped.lock().unwrap().len(), 4);
+    assert_eq!(f.events(&sid, "permission.requested").len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(runner.workspace_root.join("approved-once.txt")).unwrap(),
+        "original"
+    );
+    next.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
+    let f = Fixture::new();
+    let old = &f.service;
+    let endpoint = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let wire = Arc::new(Wire {
+        port: endpoint.port(),
+        ..Wire::default()
+    });
+    let (sid, runner) = setup(&f, &wire);
+    let _guard = ResumeOnDrop(runner.clone());
+    *runner.policy_id.lock().unwrap() = "auto_approve".into();
+    runner.features.lock().unwrap().targeted_verify = true;
+    let mut ids = Vec::new();
+    for call in ["daemon", "verify"] {
+        let result = runner
+            .execute_in_turn(
+                &RunId::new("original-run"),
+                CallId::new(call),
+                "run_code".into(),
+                json!({
+                    "code":"return 1;", "background":true, "timeout_ms":30000,
+                    "rationale":"Transfer an already started long-running host operation",
+                }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!result.is_error, "{}", result.output);
+        let receipt: Value = serde_json::from_str(&result.output).unwrap();
+        ids.push(JobId::new(receipt["job_id"].as_str().unwrap()));
+    }
+    until(|| wire.streams.lock().unwrap().len() == 4).await;
+    let manifest = old
+        .hot_fence_manifest(90, &crate::HotWriteGate::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        runner
+            .paused_keeper_programs()
+            .iter()
+            .filter(|p| p.holds_write_lease())
+            .count(),
+        1
+    );
+    old.hot_commit_detach(90, &manifest).await.unwrap();
+    let next = successor(&f, &wire);
+    next.hot_bind_manifest(&manifest).await.unwrap();
+    next.hot_attach_after_go(&manifest).await.unwrap();
+    let adopted = next.sessions.lock().unwrap()[&sid]
+        .session_tool_runner
+        .clone();
+    let lease = adopted.gateway.lock().unwrap().write_lock();
+    assert!(
+        lease.try_lock().is_err(),
+        "GO admitted a write during verification"
+    );
+    let _listening = std::net::TcpListener::bind(endpoint).unwrap();
+    wire.verify_done.store(true, Ordering::Release);
+    until(|| ids.iter().all(|id| adopted.jobs.is_settled(id))).await;
+    assert!(lease.try_lock().is_ok());
+    for id in ids {
+        assert_eq!(adopted.jobs.get(&id).unwrap().state, JobState::Succeeded);
+    }
+    assert_eq!(
+        wire.streams.lock().unwrap().len(),
+        4,
+        "must not relaunch either command"
+    );
+    assert_eq!(wire.replies.lock().unwrap().len(), 2);
+    next.shutdown().await;
+}

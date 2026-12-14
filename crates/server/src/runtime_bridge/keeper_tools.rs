@@ -113,7 +113,9 @@ impl RuntimeService {
             if !jobs.is_empty() {
                 bash.push((sid.clone(), jobs));
             }
-            if let Some(saved) = runner.pause_keeper_run_code() { run_code.push((sid, saved)); }
+            for saved in runner.paused_keeper_programs() {
+                run_code.push((sid.clone(), saved));
+            }
         }
         Ok(Some(KeeperToolHandoff {
             browser,
@@ -154,7 +156,7 @@ impl RuntimeService {
     }
 
     /// Resume CDP and the log watchers after GO; no process is spawned from this snapshot.
-    pub fn restore_keeper_tools_after_go(
+    pub async fn restore_keeper_tools_after_go(
         &self,
         handoff: KeeperToolHandoff,
         adopt_bash: bool,
@@ -183,8 +185,11 @@ impl RuntimeService {
                 .map_err(|e| e.to_string())?;
         }
         if adopt_bash {
-            for (sid, program) in handoff.run_code {
-                self.keeper_handoff_runner(&runners, &sid)?.adopt_keeper_run_code(keeper.process.clone(), program)?;
+            // Re-establish verification leases before another script can mutate the workspace.
+            let mut programs = handoff.run_code;
+            programs.sort_by_key(|(_, program)| !program.holds_write_lease());
+            for (sid, program) in programs {
+                self.keeper_handoff_runner(&runners, &sid)?.adopt_keeper_run_code(keeper.process.clone(), program).await?;
             }
             for (sid, jobs) in handoff.bash {
                 let runner = self.keeper_handoff_runner(&runners, &sid)?;

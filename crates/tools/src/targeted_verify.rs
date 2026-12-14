@@ -380,6 +380,22 @@ pub fn execute_verify_targets(
     jobs: &JobRegistry,
     store: Option<&Store>,
 ) -> Result<VerifyTargetsResult, ToolsError> {
+    let (command, bash, plan) = prepare_verify_targets(workspace_root, opts)?;
+    let output = execute_bash(workspace_root, &command, bash, features, jobs, store)?;
+    finish_verify_targets(workspace_root, features, plan, output)
+}
+
+// Everything needed to interpret the result is fixed before the process starts.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct VerifyPlan {
+    normalized_targets: Vec<String>,
+    cwd: std::path::PathBuf,
+    exact_expected: Option<Vec<(String, String)>>,
+    baseline_failures: Option<Vec<String>>,
+}
+
+pub(crate) fn prepare_verify_targets(workspace_root: &Path, opts: VerifyTargetsOptions)
+    -> Result<(String, BashOptions, VerifyPlan), ToolsError> {
     if opts.targets.is_empty() {
         return Err(ToolsError::InvalidArgument(
             "verify_targets requires at least one target selector".to_owned(),
@@ -458,33 +474,36 @@ pub fn execute_verify_targets(
         joined
     };
 
-    let bash_res = execute_bash(
-        workspace_root,
-        &cmd,
-        BashOptions {
-            cwd: opts.cwd,
-            timeout_ms: Some(timeout_ms),
-            shell: BashShell::Auto,
-            pipefail: false,
-            cancel: opts.cancel,
-            compress_override: Some(false),
-            compress_config: None,
-            max_capture_bytes: Some(max_capture_bytes),
-            cleanup_timeout: None,
-            hooks: Default::default(),
-        },
-        features,
-        jobs,
-        store,
-    )?;
+    let bash = BashOptions {
+        cwd: opts.cwd,
+        timeout_ms: Some(timeout_ms),
+        shell: BashShell::Auto,
+        pipefail: false,
+        cancel: opts.cancel,
+        compress_override: Some(false),
+        compress_config: None,
+        max_capture_bytes: Some(max_capture_bytes),
+        cleanup_timeout: None,
+        hooks: Default::default(),
+    };
+    Ok((cmd, bash, VerifyPlan {
+        normalized_targets, cwd, exact_expected, baseline_failures: opts.baseline_failures,
+    }))
+}
+
+pub(crate) fn finish_verify_targets(
+    workspace_root: &Path, features: &HarnessFeatures, plan: VerifyPlan, bash_res: BashResult,
+) -> Result<VerifyTargetsResult, ToolsError> {
+    let VerifyPlan { normalized_targets, cwd, exact_expected, baseline_failures } = plan;
+    let require_exact = exact_expected.is_some();
 
     let capture_truncated = bash_res.stdout_truncated || bash_res.stderr_truncated;
     let full_text = combine_streams(&bash_res.stdout, &bash_res.stderr);
     let clean_text = strip_ansi(&full_text);
     // Strict receipts use pytest's own stdout, never incidental stderr.
-    let stdout_only = opts.require_exact.then(|| strip_ansi(&bash_res.stdout));
+    let stdout_only = require_exact.then(|| strip_ansi(&bash_res.stdout));
     let detailed = parse_pytest_with_exact_evidence(
-        stdout_only.as_deref().unwrap_or(&clean_text), bash_res.exit_code, true, opts.require_exact,
+        stdout_only.as_deref().unwrap_or(&clean_text), bash_res.exit_code, true, require_exact,
         features.trace_bundling.then_some(cwd.as_path()),
     );
     let exact = exact_expected.as_ref().map(|expected| {
@@ -570,7 +589,7 @@ pub fn execute_verify_targets(
         "failed"
     };
 
-    let (baseline, new_failures, baseline_changes) = match opts.baseline_failures {
+    let (baseline, new_failures, baseline_changes) = match baseline_failures {
         None => ("unknown".to_owned(), None, None),
         Some(raw_baseline) => {
             let mut baseline_list = Vec::new();

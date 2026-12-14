@@ -401,7 +401,7 @@ impl RunCodeHost for SessionRunCodeHost {
 impl SessionRunCodeHost {
     pub(super) fn call_tool_with_keeper(
         &mut self, tool: &str, mut args: Value, cancel: Option<CancelToken>,
-        bash: Option<super::keeper_run_code::BashCallback<'_>>,
+        keeper: Option<&super::keeper_run_code::KeeperCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
         let canonical = tool.strip_prefix("h.").unwrap_or(tool);
         let meta = HSummaryTracker::extract_meta(canonical, &args);
@@ -409,7 +409,7 @@ impl SessionRunCodeHost {
             obj.remove("_object_overload");
         }
         if tool == "h.read_many" {
-            let batch = self.call_tool_inner(tool, args.clone(), cancel, bash);
+            let batch = self.call_tool_inner(tool, args.clone(), cancel, keeper);
             if let Ok(Value::Array(items)) = batch {
                 // Keep observations, hot files, dedup and progress on the serial host, in order.
                 // No read is credited when the whole callback failed or was cancelled.
@@ -425,7 +425,7 @@ impl SessionRunCodeHost {
             self.h_summary.record_call(canonical, &meta, batch.as_ref());
             return batch;
         }
-        let res = self.call_tool_inner(tool, args, cancel, bash);
+        let res = self.call_tool_inner(tool, args, cancel, keeper);
         self.h_summary.record_call(canonical, &meta, res.as_ref());
         res
     }
@@ -437,7 +437,7 @@ impl SessionRunCodeHost {
         tool: &str,
         args: Value,
         cancel: Option<CancelToken>,
-        bash: Option<super::keeper_run_code::BashCallback<'_>>,
+        keeper: Option<&super::keeper_run_code::KeeperCallback<'_>>,
     ) -> std::result::Result<Value, ToolsError> {
         if self.async_cancel.is_cancelled()
             || cancel.as_ref().is_some_and(CancelToken::is_cancelled)
@@ -461,7 +461,11 @@ impl SessionRunCodeHost {
                 return Err(ToolsError::PermissionDenied("read_many requires read-only file access".into()));
             }
             let root = self.gateway.lock().expect("gateway").workspace_root().to_owned();
-            let values = harness_tools::read_many(&root, &args, cancel.as_ref())?;
+            let values = if let Some(k) = keeper {
+                k.scan(self, cancel.as_ref().unwrap(), |token| harness_tools::read_many(&root, &args, Some(&token)))?
+            } else {
+                harness_tools::read_many(&root, &args, cancel.as_ref())?
+            };
             if self.async_cancel.is_cancelled() {
                 return Err(ToolsError::Cancelled("CANCELLED: read_many".into()));
             }
@@ -477,7 +481,7 @@ impl SessionRunCodeHost {
                 c.register_abort_hook(move || wait.cancel())
             });
             let _guard = RpcCancelHookGuard { cancel, hook_id };
-            let (value, changes) = self.tokio_handle.block_on(runner.child_results(&input, &wait))
+            let (value, changes) = self.tokio_handle.block_on(runner.child_results(&input, &wait, keeper.map(|k| (k, &*self))))
                 .map_err(ToolsError::InvalidArgument)?;
             self.h_summary.child_changes += changes;
             return Ok(value);
@@ -499,7 +503,7 @@ impl SessionRunCodeHost {
                     return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: a steered job cannot enter the browser approval flow".into()));
                 }
             }
-            return browser::call_sync(self, args, cancel);
+            return browser::call_sync(self, args, cancel, keeper);
         }
         if matches!(tool, "bash" | "h.bash") && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some()) {
             return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; omit both options and split longer work into shorter foreground calls".to_owned()));
@@ -540,41 +544,27 @@ impl SessionRunCodeHost {
             let unapproved_when_detached = self.pinned_policy.as_deref() == Some("auto_approve");
             if is_mutating_tool(tool) && name != "bash" && !unapproved_when_detached { execution.block_steer(); }
         }
-        if is_mutating_tool(tool) {
+        if is_mutating_tool(tool) && !keeper.is_some_and(|k| k.already_launched()) {
             let detached = execution.is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
             let resources = super::permissions::approval_resources(&args);
             let always = !detached && self.permissions.always_allows(&self.permission_session, &[tool, action], &resources);
             let policy = if detached { self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into()) }
                 else { self.policy.lock().expect("policy").clone() };
-            if policy != "auto_approve"
+            let resuming = keeper.is_some_and(|k| k.resuming_approval(tool));
+            if resuming || (policy != "auto_approve"
                 && !(policy == "auto_edits" && is_file_write_tool(tool))
-                && !always
+                && !always)
             {
                 if detached {
                     return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into()));
                 }
-                if policy == "deny_unapproved" {
+                if !resuming && policy == "deny_unapproved" {
                     return Err(ToolsError::PermissionDenied(format!(
                         "PERMISSION_DENIED: policy '{}' forbids unapproved '{tool}'",
                         policy
                     )));
                 }
-
-                let (perm_id, rx, deadline) = self
-                    .permissions
-                    .request_permission_details(
-                        &self.permission_session,
-                        &self.call_id,
-                        tool,
-                        resources,
-                        tool_permission_preview(&args),
-                    )
-                    .map_err(|_| {
-                        ToolsError::PermissionDenied(
-                            "PERMISSION_DENIED: failed to open permission request".to_owned(),
-                        )
-                    })?;
 
                 let rpc_async_cancel = CancellationToken::new();
                 let hook_id = cancel.as_ref().and_then(|c| {
@@ -586,17 +576,36 @@ impl SessionRunCodeHost {
                     hook_id,
                 };
 
-                let permissions = Arc::clone(&self.permissions);
-                let async_cancel = self.async_cancel.clone();
-                let decision = self.tokio_handle.block_on(async move {
-                    permissions.await_decision(&perm_id, rx, deadline, &async_cancel, Some(&rpc_async_cancel)).await.map_err(|extra| {
-                        ToolsError::Cancelled(if extra {
-                            "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned()
-                        } else {
-                            "CANCELLED: tool call cancelled while awaiting permission".to_owned()
+                let decision = if let Some(k) = keeper {
+                    self.tokio_handle.block_on(k.permission(self, tool, resources, tool_permission_preview(&args),
+                        &self.async_cancel, Some(&rpc_async_cancel)))?
+                } else {
+                    let (perm_id, rx, deadline) = self
+                        .permissions
+                        .request_permission_details(
+                            &self.permission_session,
+                            &self.call_id,
+                            tool,
+                            resources,
+                            tool_permission_preview(&args),
+                        )
+                        .map_err(|_| {
+                            ToolsError::PermissionDenied(
+                                "PERMISSION_DENIED: failed to open permission request".to_owned(),
+                            )
+                        })?;
+                    let permissions = Arc::clone(&self.permissions);
+                    let async_cancel = self.async_cancel.clone();
+                    self.tokio_handle.block_on(async move {
+                        permissions.await_decision(&perm_id, rx, deadline, &async_cancel, Some(&rpc_async_cancel)).await.map_err(|extra| {
+                            ToolsError::Cancelled(if extra {
+                                "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned()
+                            } else {
+                                "CANCELLED: tool call cancelled while awaiting permission".to_owned()
+                            })
                         })
-                    })
-                })?;
+                    })?
+                };
 
                 if decision == PermissionDecisionKind::Reject {
                     return Err(ToolsError::PermissionDenied(format!(
@@ -626,7 +635,7 @@ impl SessionRunCodeHost {
                         args["timeout_ms"] = json!(timeout_ms);
                     }
                 }
-                if let Some(bash) = bash {
+                if let Some(bash) = keeper {
                     let result = bash.run(self, args, cancel.as_ref().unwrap());
                     return self.observe_callback(tool, &recorded_args, result);
                 }
@@ -639,6 +648,15 @@ impl SessionRunCodeHost {
                     Ok((serde_json::to_value(output)?, Vec::new()))
                 });
                 (feat, root, result)
+            } else if let Some(k) = keeper.filter(|_| matches!(name, "read" | "grep" | "glob")) {
+                let result = k.scan(self, cancel.as_ref().unwrap(), |token| {
+                    self.gateway.lock().unwrap().call_tool_with_images(tool, args.clone(), Some(token))
+                });
+                let gw = self.gateway.lock().unwrap();
+                (gw.features().clone(), gw.workspace_root().to_owned(), result)
+            } else if let Some(k) = keeper.filter(|_| name == "daemon_start") {
+                let result = k.daemon_start(self, args, cancel);
+                return self.observe_callback(tool, &recorded_args, result);
             } else if matches!(tool.strip_prefix("h.").unwrap_or(tool), "grep" | "glob" | "daemon_start" | "daemon_stop" | "daemon_logs") {
                 let (feat, root, execute) = {
                     let gw = self.gateway.lock().expect("gateway");
@@ -651,7 +669,11 @@ impl SessionRunCodeHost {
                     (gw.features().clone(), gw.workspace_root().to_owned())
                 };
                 let result = team_receipts::exact_verify(self.h_summary.receipt_job.as_ref(), &root, &recorded_args, || {
-                    let res = ToolGateway::verify_targets_shared(&self.gateway, &args, cancel)?;
+                    let res = if let Some(k) = keeper {
+                        k.verify(self, &args, cancel.as_ref().unwrap())?
+                    } else {
+                        ToolGateway::verify_targets_shared(&self.gateway, &args, cancel)?
+                    };
                     Ok((serde_json::to_value(res)?, Vec::new()))
                 });
                 (feat, root, result)

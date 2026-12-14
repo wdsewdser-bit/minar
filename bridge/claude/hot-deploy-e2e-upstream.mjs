@@ -8,7 +8,8 @@ const [reportPath, releaseDir, beforeGate, afterGate] = process.argv.slice(2);
 const withApproval = beforeGate === '--approval';
 const withRefresh = beforeGate === '--bridge-refresh';
 const withKeeperWait = beforeGate === '--keeper-wait';
-const withKeeperRunCode = beforeGate === '--keeper-runcode' || beforeGate === '--cancel-keeper-runcode';
+const withTimer = beforeGate === '--timer-keeper-runcode';
+const withKeeperRunCode = withTimer || beforeGate === '--keeper-runcode' || beforeGate === '--cancel-keeper-runcode';
 const cancelRunCode = beforeGate === '--cancel-keeper-runcode';
 const withKeeperBash = beforeGate === '--keeper-bash' || withKeeperRunCode;
 const backgroundChild = beforeGate === '--background-child';
@@ -63,7 +64,15 @@ const mutate = tool(5, 'browser', { steps: [
 ] });
 const bash = tool(10, 'bash', { cmd: 'node synthetic-hot-bash.cjs', background: true, timeout_ms: 180000 });
 const runCodeBash = tool(11, 'run_code', {
-  code: "const b = await h.bash('node synthetic-hot-bash.cjs'); const read = await h.read('fixture.txt'); return {stdout:b.stdout,stderr:b.stderr,code:b.exit_code,witness:read.numbered_content};",
+  code: `const b = await h.bash('node synthetic-hot-bash.cjs');
+    ${withTimer ? `
+      await h.write('timer-started.txt', 'waiting');
+      for (;;) {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        if ((await h.read('timer-gate.txt')).numbered_content.includes('released')) break;
+      }` : ''}
+    const read = await h.read('fixture.txt');
+    return {stdout:b.stdout,stderr:b.stderr,code:b.exit_code,witness:read.numbered_content};`,
   background: true, timeout_ms: 180000,
 });
 const launch = withKeeperRunCode ? runCodeBash : bash;

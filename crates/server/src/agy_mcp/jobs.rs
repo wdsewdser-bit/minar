@@ -14,6 +14,17 @@ const MAX_JOB_WAIT_MS: u64 = 600_000;
 const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
+pub(crate) fn run_code_lifetime(timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms) + 2 * harness_tools::run_code::RunCodeConfig::default().extra_grace_timeout
+}
+
+pub(crate) async fn wait_run_code_watchdog(jobs: &JobRegistry, id: &JobId, limit: Duration) {
+    // A paused or advanced Tokio clock must not expire the wall-clock budget early.
+    let start = std::time::Instant::now();
+    while start.elapsed() < limit { tokio::time::sleep(Duration::from_millis(250)).await; }
+    while !jobs.claim_run_code_timeout(id) { tokio::time::sleep(Duration::from_millis(20)).await; }
+}
+
 // The slot can change hands while a call is queued. Read its current owner
 // at timeout, not a snapshot taken when joining the queue.
 pub(crate) type LaneOwner = Arc<Mutex<String>>;
@@ -328,18 +339,15 @@ pub(crate) async fn dispatch(
     let origin_cancel = turn.parent.clone();
     // Total-lifetime watchdog for a detached run_code: its own timeout plus twice the runner's
     // outer grace. It covers time spent queued or stuck where the runner's deadline never starts.
-    let watchdog = (name == "run_code").then(|| Duration::from_millis(args["timeout_ms"].as_u64().unwrap_or(BACKGROUND_DEFAULT_MS))
-        + 2 * harness_tools::run_code::RunCodeConfig::default().extra_grace_timeout);
+    let watchdog = (name == "run_code").then(|| run_code_lifetime(args["timeout_ms"].as_u64().unwrap_or(BACKGROUND_DEFAULT_MS)));
     let worker_id = id.clone();
     let worker_jobs = jobs.clone();
     let mut worker = tokio::spawn(async move {
         let worker_token = token.clone();
         let mut execution = tokio::spawn(RUNNING_JOB.scope(context, async move { runner.execute(call_id, name, args, worker_token).await }));
-        let wall_clock = Instant::now().into_std();
         let expired = async {
             let Some(limit) = watchdog else { return std::future::pending::<()>().await };
-            // Wall-clock based so a paused or advanced tokio clock cannot fire it early.
-            while wall_clock.elapsed() < limit { tokio::time::sleep(Duration::from_millis(250)).await; }
+            wait_run_code_watchdog(&worker_jobs, &worker_id, limit).await;
         };
         let joined = tokio::select! {
             biased;

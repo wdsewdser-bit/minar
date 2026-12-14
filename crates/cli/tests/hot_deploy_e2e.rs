@@ -258,6 +258,12 @@ async fn hot_deploy_keeper_run_code_reattaches_an_active_inner_bash() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_keeper_run_code_timer_preserves_js_state_and_notifies_once() {
+    run_hot_deploy(FixtureMode::TimerKeeperRunCode).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
 async fn hot_deploy_keeper_run_code_cancels_original_inner_bash_tree() {
     run_hot_deploy(FixtureMode::CancelKeeperRunCode).await;
 }
@@ -304,6 +310,7 @@ enum FixtureMode {
     KeeperBash,
     KeeperRunCode,
     CancelKeeperRunCode,
+    TimerKeeperRunCode,
     Child,
     BackgroundChild,
 }
@@ -316,7 +323,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
     let background = mode == FixtureMode::BackgroundChild;
     let with_keeper_wait = mode == FixtureMode::KeeperWait;
     let cancel_run_code = mode == FixtureMode::CancelKeeperRunCode;
-    let with_keeper_run_code = mode == FixtureMode::KeeperRunCode || cancel_run_code;
+    let timer = mode == FixtureMode::TimerKeeperRunCode;
+    let with_keeper_run_code = mode == FixtureMode::KeeperRunCode || cancel_run_code || timer;
     let with_keeper_bash = mode == FixtureMode::KeeperBash || with_keeper_run_code;
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -383,6 +391,11 @@ async fn run_hot_deploy(mode: FixtureMode) {
     if with_keeper_bash {
         fs::write(work.join("synthetic-hot-bash.cjs"), include_str!("fixtures/hot-bash.cjs")).unwrap();
         if cancel_run_code { fs::write(work.join("track-hot-child"), "").unwrap(); }
+        if timer {
+            // Complete the side effect before the timer. Replaying JS would append a second PID.
+            fs::write(work.join("finish-hot-bash"), "").unwrap();
+            fs::write(work.join("timer-gate.txt"), "waiting").unwrap();
+        }
     }
     let mut upstream_cmd = Command::new("node");
     upstream_cmd
@@ -410,6 +423,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     if with_keeper_bash {
         upstream_cmd.arg(if cancel_run_code { "--cancel-keeper-runcode" }
+            else if timer { "--timer-keeper-runcode" }
             else if with_keeper_run_code { "--keeper-runcode" } else { "--keeper-bash" });
     }
     let mut upstream = ChildGuard(upstream_cmd.stdout(Stdio::piped()).spawn().unwrap());
@@ -731,8 +745,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
                 let view = rpc(&mut ws, "idle-bash-owner", "session.get",
                     json!({"session_id":sid,"include":"timeline"})).await;
                 if view["summary"]["state"] == "idle" && view["messages"].to_string().contains("original bash turn done") {
-                    if let Ok(pid) = fs::read_to_string(&witness) {
-                        if let Ok(pid) = pid.trim().parse::<u32>() { break pid; }
+                    if !timer || work.join("timer-started.txt").exists() {
+                        if let Ok(pid) = fs::read_to_string(&witness) {
+                            if let Ok(pid) = pid.trim().parse::<u32>() { break pid; }
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -757,6 +773,8 @@ async fn run_hot_deploy(mode: FixtureMode) {
             rpc(&mut ws, "cancel-turn", "turn.send", json!({"session_id":sid,
                 "content":[{"type":"text","text":"Cancel the detached run_code job."}],"delivery":"queue",
                 "skip_prefetch":true,"command":cmd("cancel-run-code")})).await;
+        } else if timer {
+            fs::write(work.join("timer-gate.txt"), "released").unwrap();
         } else {
             fs::write(work.join("finish-hot-bash"), "").unwrap();
         }

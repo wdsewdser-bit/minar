@@ -211,7 +211,7 @@ impl RuntimeService {
         let sessions = self.hot_sessions();
         let mut owned = Vec::new();
         for (sid, _, runner) in &sessions {
-            for (job, kind) in runner.jobs.hot_job_blockers_except(runner.keeper_run_code_at_bash().as_ref()) {
+            for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(false)) {
                 owned.push(format!("session_id={sid} job_id={job} kind={}", kind.as_str()));
             }
             if runner.gateway.try_lock().is_err() {
@@ -251,6 +251,14 @@ impl RuntimeService {
         Ok(None)
     }
 
+    fn request_keeper_pauses(&self) -> bool {
+        let mut ready = true;
+        for (_, _, runner) in self.hot_sessions() {
+            ready &= runner.request_keeper_pause();
+        }
+        ready
+    }
+
     pub async fn hot_fence_manifest(&self, id: u64, ingress: &crate::HotWriteGate) -> Hot<Vec<u8>> {
         let bridge = self
             .registry
@@ -272,7 +280,10 @@ impl RuntimeService {
                 live.extend(self.hot_native_ready(id, &native).await?);
                 match self.transient_hot_blocker(&live).await? {
                     Some(reason) => last_blocker = reason,
-                    None => return Ok::<(), String>(()),
+                    None => {
+                        if self.request_keeper_pauses() { return Ok::<(), String>(()); }
+                        last_blocker = "waiting for keeper run_code callback boundary".into();
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -342,6 +353,12 @@ impl RuntimeService {
             if let Some(b) = self.transient_hot_blocker(&all).await? {
                 return Err(b.into());
             }
+            // A previously admitted turn may have started another job while
+            // ingress was closing. Freeze it before detaching shared services.
+            waiting = "keeper run_code callbacks".into();
+            while !self.request_keeper_pauses() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let mut native_turns = Vec::new();
             let mut turns = Vec::new();
             for (sid, handle, _) in self.hot_sessions() {
@@ -396,7 +413,7 @@ impl RuntimeService {
             // If a collector reached EOF just before the pause, its old brain still
             // owns the final receipt. Let it publish before flushing the store.
             waiting = "final job receipts".into();
-            while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker_except(runner.keeper_run_code_paused().as_ref())) {
+            while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker_except(&runner.keeper_programs(true))) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             self.store.flush().map_err(serr)?;
@@ -416,7 +433,7 @@ impl RuntimeService {
             .map_err(|_| {
                 let mut blockers = vec![waiting];
                 for (sid, _, runner) in self.hot_sessions() {
-                    for (job, kind) in runner.jobs.hot_job_blockers_except(runner.keeper_run_code_paused().as_ref()) {
+                    for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(true)) {
                         blockers.push(format!("session_id={sid} job_id={job} kind={}",kind.as_str()));
                     }
                 }
@@ -425,14 +442,17 @@ impl RuntimeService {
     }
 
     pub async fn hot_abort(&self, id: u64, deployer: Option<&str>, line: &str) -> Hot<()> {
+        // Old RPC drivers must not resume against detached browser/daemon state.
+        let keeper_tools = self.hot_detached_tools.lock().unwrap().take();
+        let restored = match keeper_tools {
+            Some(tools) => self.restore_keeper_tools_after_go(tools, false).await,
+            None => Ok(()),
+        };
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.resume_keeper_bash();
-            runner.resume_keeper_run_code();
+            runner.release_keeper_programs(false);
         }
-        let keeper_tools = self.hot_detached_tools.lock().unwrap().take();
-        if let Some(tools) = keeper_tools {
-            self.restore_keeper_tools_after_go(tools, false)?;
-        }
+        restored?;
         self.registry.agy_mcp().hot_set_admission(true);
         self.hot_resume_native(id, deployer, Some(line)).await?;
         self.registry.hot_release_children();
@@ -642,7 +662,11 @@ impl RuntimeService {
                 .hot_detach(id).await.map_err(serr)?;
         }
         self.registry.agy_mcp().release_hot_listener().await?;
-        self.store.flush().map_err(serr)
+        self.store.flush().map_err(serr)?;
+        for (_, _, runner) in self.hot_sessions() {
+            runner.release_keeper_programs(true);
+        }
+        Ok(())
     }
     pub async fn hot_attach_after_go(&self, bytes: &[u8]) -> Hot<()> {
         let manifest = decode(bytes)?;
@@ -656,7 +680,7 @@ impl RuntimeService {
             return Err("wrong prepared release".into());
         }
         if let Some(tools) = manifest.keeper_tools {
-            self.restore_keeper_tools_after_go(tools, true)?;
+            self.restore_keeper_tools_after_go(tools, true).await?;
         }
         for turn in turns {
             self.attach_parked(turn).await?;

@@ -855,6 +855,17 @@ impl SessionToolRunner {
                 };
                 let mut slot = Some(slot);
                 let _foreground = running_job.as_ref().map(|job| job.execution.hold_slot(slot.take().unwrap()));
+                if let Some(job) = &running_job {
+                    if let Some(keeper) = self_subagent.jobs.keeper_for_promotable_run_code(&job.id) {
+                        // Keep the foreground slot until promotion or completion. This
+                        // VM has its own batch and never needs the resident script lane.
+                        drop(_script);
+                        return self_subagent.start_keeper_run_code(
+                            keeper, job, call_id, code, timeout_ms, cancel,
+                            features, policy, output_cap, squash_transaction, run_code_macro_hint,
+                        ).await;
+                    }
+                }
                 let tool_cancel = match &running_job {
                     Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None).with_job_execution(job.execution.clone()),
                     None => CancelToken::new(),
