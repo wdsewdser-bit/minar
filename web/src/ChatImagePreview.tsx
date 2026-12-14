@@ -62,6 +62,25 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
     const items = previews().map((p, i) => ({key: keyOf(i), preview: p, name: baseName(p.path) || props.name()}));
     setOwners((o) => (o.some((x) => x.id === id) ? o.map((x) => (x.id === id ? {id, items} : x)) : [...o, {id, items}]));
   });
+  // 流式渲染可能替换缩略图按钮，旧按钮收不到 mouseleave；滚动也不会触发它。
+  // 预览显示期间改用全局指针/滚动判定，指针不在缩略图上就关闭 /
+  // Re-rendered thumbs never get mouseleave and scrolling does not fire it; close on any pointer move off a thumb or scroll.
+  createEffect(() => {
+    if (!hover()) return;
+    const onMove = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      if (!t?.closest?.(".chat-img-thumb")) setHover(null);
+    };
+    const onScroll = () => setHover(null);
+    document.addEventListener("pointermove", onMove, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("blur", onScroll);
+    onCleanup(() => {
+      document.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("blur", onScroll);
+    });
+  });
   onCleanup(() => {
     setHover(null);
     setOwners((o) => o.filter((x) => x.id !== id));
@@ -89,6 +108,8 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown; gri
               }}
               onMouseLeave={() => setHover(null)}
               onFocus={(e) => {
+                // 只有键盘焦点才预览；点击或灯箱关闭后归还的焦点不应留下浮层 / Keyboard focus only.
+                if (!e.currentTarget.matches(":focus-visible")) return;
                 const r = e.currentTarget.getBoundingClientRect();
                 setHover({key: keyOf(i()), x: r.left, y: r.bottom + 6});
               }}
