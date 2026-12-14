@@ -1543,6 +1543,28 @@ fn assert_note_followup(request: &PreparedRequest) {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_safety_block_retries_after_tool_and_finishes() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    initialize_rollover_file(&f);
+    provider.push_med(tool_call_events("first", "read", json!({"path":"rollover.txt"})));
+    provider.push_med(vec![
+        ModelEvent::TextDelta { text: "BLOCKED_PARTIAL".into() },
+        ModelEvent::Finished { finish_reason: "refusal".into(), native_finish_reason: None },
+    ]);
+    provider.push_med(vec![ModelEvent::TextDelta { text: "continued".into() }]);
+    let child = dispatch_note_test(&f, &provider, &sid, 0).await;
+    let requests = note_test_requests(&provider, &child);
+    assert_eq!(requests.len(), 3);
+    let mut blocks = requests[2].messages.iter().flat_map(|m| &m.blocks);
+    assert!(blocks.clone().any(|b| matches!(b, Block::ToolResult { call_id, content, .. }
+        if call_id.as_str() == "first" && content.contains("RECENT_TOOL_EVIDENCE"))));
+    assert!(blocks.any(|b| matches!(b, Block::HarnessNote { source, .. } if source == "safety_block")));
+    let reports = f.events(&sid, "subagent.completed");
+    assert_eq!(reports[0]["summary"], "continued");
+    assert_eq!(reports[0]["partial"], false);
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_at_force() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-med");
@@ -2106,9 +2128,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     bridge.shutdown(Duration::from_secs(2)).await;
 }
 
-#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
-async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_latest() {
-    let f = Fixture::new();
+async fn start_claude_child_window_fixture(f: &Fixture, safety: bool) -> (Arc<ClaudeBridge>, String) {
     let script = f._dir.path().join("claude-child-window.mjs");
     std::fs::write(&script, r#"
 import assert from 'node:assert/strict';
@@ -2147,7 +2167,28 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   const frame = (native, text, uuid) => emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:native,uuid,message:{content:[{type:'text',text}]}}});
   let native, text, exhausted = false;
   await control('enabled');
-  if (!/FORKED_READONLY|FOLLOW_UP/.test(String(p.prompt))) {
+  if (__SAFETY__ && config.on_resume) {
+    if (!config.safety_switch) {
+      native = 'child-blocked';
+      await observe(native, 1024, 'before-block');
+      const result = await tool('read', {path:'rollover.txt'});
+      assert.match(result.output, /RECENT_TOOL_EVIDENCE/);
+      await ledger('child-only', 'READ_COMPLETED');
+      await control('complete', {normal:false});
+      emit({type:'event',event:'turn_completed',data:{session_id:native,is_error:true,result_text:'safeguards flagged this message'}});
+      emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+      return;
+    }
+    const plan = await control('prepare_safety', {native:'child-blocked'});
+    assert.equal(plan.switch, true, JSON.stringify(plan));
+    assert.match(plan.prompt, /READ_COMPLETED/);
+    assert.match(plan.prompt, /RECENT_TOOL_EVIDENCE/);
+    native = 'child-retried';
+    assert.equal((await control('commit', {native, token:plan.token, system_prompt:p.system_prompt})).committed, true);
+    emit({type:'event',event:'window_handoff',data:{session_id:native,previous_session_id:'child-blocked'}});
+    await observe(native, 1024, 'after-block');
+    text = 'CONTINUED_AFTER_HANDOFF';
+  } else if (!/FORKED_READONLY|FOLLOW_UP/.test(String(p.prompt))) {
     native = 'parent-native';
     await observe(native, 1024, 'p-' + ++round);
     const resume = String(p.prompt).match(/^RESUME:(.+)$/);
@@ -2236,7 +2277,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   emit({type:'event',event:'turn_completed',data:{session_id:native,is_error:false,batch_boundary_end:exhausted}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 });
-"#).unwrap();
+"#.replace("__SAFETY__", if safety { "true" } else { "false" })).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
         bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
     }));
@@ -2257,6 +2298,30 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     f.service.turn_send(&f.admin, command("claude-window-first", json!({
         "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate test"}]
     }))).await.unwrap();
+    (bridge, sid)
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_child_safety_switch_preserves_tool_result_and_ledger() {
+    let f = Fixture::new();
+    std::fs::create_dir_all(f._dir.path().join("data/workspaces/isolated")).unwrap();
+    initialize_rollover_file(&f);
+    let (bridge, sid) = start_claude_child_window_fixture(&f, true).await;
+    let reply = f.finalized(&sid).await;
+    assert!(reply["text"].as_str().unwrap().contains("CONTINUED_AFTER_HANDOFF"), "{reply}");
+    let started = f.events(&sid, "subagent.started");
+    let child = started[0]["child_id"].as_str().unwrap();
+    assert_eq!(f.events(child, "context.bridge_handoff").len(), 1);
+    assert_eq!(f.events(child, "context.bridge_action").iter().filter(|a| a["name"] == "read").count(), 1);
+    assert!(f.events(&sid, "context.bridge_handoff").is_empty());
+    bridge.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_claude_sdk_fork_rollovers_keep_private_ledger_and_resume_latest() {
+    let f = Fixture::new();
+    let (bridge, sid) = start_claude_child_window_fixture(&f, false).await;
     let reply = f.finalized(&sid).await;
     let text = reply["text"].as_str().unwrap();
     assert!(text.contains("子代理换窗预算已用尽（4 次）") && text.contains("LATEST_WINDOW_TEXT") && text.contains("CHILD_LEDGER_5"), "{text}");

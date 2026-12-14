@@ -467,7 +467,7 @@ pub struct SessionActorConfig {
     pub max_steps_per_turn: usize,
     /// Automatically continue a turn whose reply was cut off by an output limit. Off by default.
     pub auto_continue_on_truncation: bool,
-    /// Automatically retry (up to MAX_SAFETY_RETRIES) when the provider's safety classifier blocks a reply. Main sessions only.
+    /// Automatically retry (up to MAX_SAFETY_RETRIES) when the provider's safety classifier blocks a reply.
     pub auto_retry_safety_block: bool,
     pub max_pending_turns: usize,
     in_turn_rollover_limit: Option<u64>,
@@ -1200,7 +1200,6 @@ impl SessionActorHandle {
             safety_retry_count: 0,
             safety_switch_pending: false,
             safety_window_switched: false,
-            active_turn_resumed_by_safety_retry: false,
             preparing: None,
             active_turn: None,
             hot_cache_preserved: true,
@@ -1928,7 +1927,6 @@ struct SessionActor<B, T> {
     safety_switch_pending: bool,
     /// This user message already moved to a new native window once because of a safety block.
     safety_window_switched: bool,
-    active_turn_resumed_by_safety_retry: bool,
     preparing: Option<(QueuedTurn, oneshot::Receiver<TurnRequest>)>,
     active_turn: Option<ActiveTurn>,
     hot_cache_preserved: bool,
@@ -3686,14 +3684,12 @@ where
                             return;
                         }
                         if is_safety_block_error(&msg) {
-                            self.safety_retry_or_stop(&mut turn, true, !safe_to_retry);
-                            if self.active_turn_resumed_by_safety_retry {
-                                self.active_turn_resumed_by_safety_retry = false;
+                            if self.safety_retry_or_stop(&mut turn, true) {
+                                self.before_next_step(&mut turn);
                                 self.active_turn = Some(turn);
                                 return;
                             }
-                        }
-                        if turn.slump_borrowed {
+                        } else if turn.slump_borrowed {
                             turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_FALLBACK".into(), message:format!("中档借调失败，已恢复原档{}；原因：{msg}", if safe_to_retry { "并继续本次请求" } else { "；已有工具执行，不自动重放，请继续对话" }) });
                             if safe_to_retry && !turn.slump_fallback_used {
                                 turn.slump_fallback_used = true;
@@ -4248,24 +4244,23 @@ where
         escalation_record
     }
 
-    /// Queue an automatic retry after a safety-classifier block. Returns via the flag when the turn should continue.
+    /// Prepare a safety retry. The caller must discard the blocked output before launching the next step.
     /// `bridge_error`: the block surfaced as a transport error of the Claude bridge, whose classifier judges the whole
     /// native window, so the retry first moves to a fresh native window (the manual window-switch path).
     /// Otherwise (API refusal / content_filter) the blocked step is simply dropped from the next request.
-    fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, bridge_error: bool, tools_ran: bool) {
-        self.active_turn_resumed_by_safety_retry = false;
+    /// Continue the current turn, never restart it: completed tools stay in the API history or bridge ledger.
+    fn safety_retry_or_stop(&mut self, turn: &mut ActiveTurn, bridge_error: bool) -> bool {
         let stop = |turn: &mut ActiveTurn, code: &str, message: String| {
             turn.events.push(PersistentEvent::ProviderWarning { code: code.into(), message: message.clone() });
             turn.warnings.push(EphemeralNotification::ServerWarning { code: code.into(), message });
         };
-        if bridge_error && self.safety_window_switched {
+        if self.safety_window_switched {
             stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "新窗口仍被拦截，已停止；建议检查任务内容或开新会话 / Still blocked in the new window; stopped. Review the task or start a new session".into());
-            return;
+            return false;
         }
-        if tools_ran || !self.auto_retry_safety_block || turn.cancel.is_cancelled() || !self.pending_turns.is_empty() {
-            let message = if tools_ran { "回复被拦截；已有工具执行，不自动重试。" } else { "回复被拦截，未自动重试。" };
-            stop(turn, "SAFETY_BLOCK_STOPPED", message.into());
-            return;
+        if !self.auto_retry_safety_block || turn.cancel.is_cancelled() || !self.pending_turns.is_empty() {
+            stop(turn, "SAFETY_BLOCK_STOPPED", "回复被拦截，未自动重试。".into());
+            return false;
         }
         if turn.safety_retries < MAX_SAFETY_RETRIES {
             let k = turn.safety_retries + 1;
@@ -4274,7 +4269,7 @@ where
                     && self.tower_engine.is_some() && self.store.is_some();
                 if !can_switch || !self.backend.arm_safety_window_switch(&self.session_id) {
                     stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, "回复被安全分类器拦截，且当前无法切换新窗口，已停止自动重试 / Reply blocked by the safety classifier and a new window is unavailable; automatic retry stopped".into());
-                    return;
+                    return false;
                 }
                 self.safety_switch_pending = true;
             }
@@ -4290,12 +4285,11 @@ where
             }], Provenance::CoreSynthetic));
             turn.events.push(PersistentEvent::ProviderWarning { code: SAFETY_RETRY_CODE.into(), message: message.clone() });
             turn.warnings.push(EphemeralNotification::ServerWarning { code: SAFETY_RETRY_CODE.into(), message });
-            self.before_next_step(turn);
-            self.active_turn_resumed_by_safety_retry = true;
-            return;
+            return true;
         }
         let n = turn.safety_retries + 1;
         stop(turn, SAFETY_RETRY_EXHAUSTED_CODE, format!("连续被拦截 {n} 次，已停止自动重试 / Blocked {n} times in a row; automatic retry stopped"));
+        false
     }
 
     fn finish_native_blocker(&mut self, mut turn: ActiveTurn, (source, text, reason): (&'static str, String, String)) {
@@ -4309,7 +4303,6 @@ where
         let mut blocker = None;
         let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
         let completed = self.backend.take_completed_tools(&self.session_id);
-        let tools_ran = !completed.is_empty();
         for (call, name, mut res) in completed {
             if blocker.is_none() { blocker = res.reported_stop(); }
             self.archive_tool_images(&mut turn,call,&name,&res);
@@ -4341,25 +4334,18 @@ where
             return;
         }
 
-        let mut output = output;
         if output.safety_blocked {
-            // The blocked part must not run: drop any tool calls and keep only the visible text.
-            output.tool_calls.clear();
-            self.safety_retry_or_stop(&mut turn, false, tools_ran);
-            if self.active_turn_resumed_by_safety_retry {
-                // The blocked reply must not reach the next request or the persisted answer.
+            // Never dispatch this step's calls, even when retrying is disabled or exhausted.
+            if self.safety_retry_or_stop(&mut turn, false) {
                 turn.assistant_text.truncate(assistant_len_before);
                 turn.reasoning_text.truncate(reasoning_len_before);
-            }
-            if self.active_turn_resumed_by_safety_retry {
-                self.active_turn_resumed_by_safety_retry = false;
+                self.backend.discard_step_output(&turn.run_id, &output.text, &output.reasoning_text);
+                self.before_next_step(&mut turn);
                 self.active_turn = Some(turn);
                 return;
             }
-            if !self.auto_retry_safety_block || self.in_turn_rollover_limit.is_some() || tools_ran {
-                self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into()));
-                return;
-            }
+            self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into()));
+            return;
         }
         if output.tool_calls.is_empty() {
             if let Some(reason) = output.truncated.clone() {

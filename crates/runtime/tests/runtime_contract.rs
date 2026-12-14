@@ -4350,16 +4350,31 @@ fn bridge_safeguards_error() -> FakeStepScript {
 
 #[tokio::test]
 async fn safety_block_after_tool_is_not_replayed() {
-    let backend=Arc::new(FakeBackend::default());
-    backend.push_scripts([FakeStepScript::tool_calls(vec![(CallId::new("first"),"read".into(),json!({"path":"x"}))]),bridge_safeguards_error()]);
-    let tools=Arc::new(FakeToolRunner::new());
-    tools.push_results([ToolExecResult::ok_readonly("ok")]);
-    let actor=spawn_actor(Tier::Med,HarnessFeatures::default(),backend.clone(),tools.clone());
-    let out=actor.submit_turn(TurnRequest::new("work")).await.unwrap();
-    assert_eq!(out.status,RunStatus::Failed);
-    assert_eq!(tools.executed_calls().len(),1);
-    assert_eq!(backend.safety_window_arms(),0);
-    assert!(warning_codes(&out.events).contains(&"SAFETY_BLOCK_STOPPED".to_string()));
+    use harness_types::Block;
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), json!({"path":"x"}))]),
+        refusal_script("blocked partial", "refusal", Some("read")),
+        FakeStepScript::text("continued"),
+    ]);
+    let tools = Arc::new(FakeToolRunner::new());
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::default(), backend.clone(), tools.clone());
+    let out = actor.submit_turn(TurnRequest::new("work")).await.unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded);
+    assert_eq!(out.assistant_text, "continued");
+    assert_eq!(tools.executed_calls().len(), 1);
+    assert_eq!(backend.safety_window_arms(), 0);
+    assert_eq!(warning_codes(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
+    let requests = backend.recorded_requests();
+    assert_eq!(requests.len(), 3);
+    let blocks = requests[2].messages.iter().flat_map(|m| &m.blocks);
+    let calls: Vec<_> = blocks.clone().filter_map(|b| match b {
+        Block::ToolUse { call_id, .. } => Some(call_id.as_str()), _ => None,
+    }).collect();
+    assert_eq!(calls, ["first"]);
+    assert!(blocks.clone().any(|b| matches!(b, Block::ToolResult { call_id, content, .. }
+        if call_id.as_str() == "first" && content == "first result")));
 }
 
 #[tokio::test]

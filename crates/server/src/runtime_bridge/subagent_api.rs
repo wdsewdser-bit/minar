@@ -569,6 +569,7 @@ impl SessionToolRunner {
             recipe.fork_prefix.clone(),
             recipe.tools.clone(),
         );
+        cfg.auto_retry_safety_block = true;
         if let Some(ctx) = reconstructed {
             cfg = cfg.with_reconstructed_context(ctx);
         }

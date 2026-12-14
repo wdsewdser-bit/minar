@@ -4727,7 +4727,7 @@ async fn simulate_bridge_switch(handle: &SessionActorHandle, run: &str, old: &st
     })).await.unwrap();
 }
 
-async fn safety_handoff_fixture(sid: &str, scripts: Vec<harness_runtime::FakeStepScript>) -> (TempDir, Arc<harness_runtime::FakeBackend>, SessionActorHandle) {
+async fn safety_handoff_fixture(sid: &str, scripts: Vec<harness_runtime::FakeStepScript>) -> (TempDir, Arc<harness_runtime::FakeBackend>, Arc<harness_runtime::FakeToolRunner>, SessionActorHandle) {
     use harness_runtime::FakeBackend;
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("workspace");
@@ -4743,8 +4743,9 @@ async fn safety_handoff_fixture(sid: &str, scripts: Vec<harness_runtime::FakeSte
         .with_store(store).with_workspace(wid, root)
         .with_context_config(test_context_config(200_000, ContextLimits::default()));
     cfg.auto_retry_safety_block = true;
-    let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
-    (tmp, backend, handle)
+    let tools = Arc::new(harness_runtime::FakeToolRunner::new());
+    let handle = SessionActorHandle::spawn(cfg, backend.clone(), tools.clone()).unwrap();
+    (tmp, backend, tools, handle)
 }
 
 fn warning_codes_of(events: &[harness_types::events::PersistentEvent]) -> Vec<String> {
@@ -4758,13 +4759,16 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     use tokio::sync::Notify;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let (_tmp, backend, handle) = safety_handoff_fixture("safety-switch", vec![
+    let (_tmp, backend, tools, handle) = safety_handoff_fixture("safety-switch", vec![
+        FakeStepScript::tool_calls(vec![(CallId::new("first"), "read".into(), serde_json::json!({"path":"x"}))]),
         safeguards_error(),
         FakeStepScript::text("continued").with_barriers(started.clone(), release.clone()),
     ]).await;
+    tools.push_results([ToolExecResult::ok_readonly("first result")]);
     let listener = started.notified();
     let turn = handle.submit_turn_channel(TurnRequest::new("do it")).await.unwrap();
     listener.await;
+    assert_eq!(tools.executed_calls().len(), 1);
     assert_eq!(backend.safety_window_arms(), 1, "the retry must be preceded by a window switch request");
     simulate_bridge_switch(&handle, "safety-switch-run-1", "old-native", "new-native").await;
     release.notify_one();
@@ -4774,20 +4778,30 @@ async fn bridge_safety_block_switches_to_a_new_window_then_retry_succeeds() {
     assert_eq!(warning_codes_of(&out.events), vec!["SAFETY_BLOCK_RETRY"]);
     assert!(out.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
         if message.contains("已切换新窗口后重试（第 1 次）"))));
-    assert_eq!(backend.recorded_requests().len(), 2);
+    assert_eq!(backend.recorded_requests().len(), 3);
+    assert_eq!(tools.executed_calls().len(), 1);
+    assert_eq!(out.tool_outputs[0].output, "first result");
 }
 
 #[tokio::test]
 async fn bridge_safety_block_in_the_new_window_stops_without_switching_again() {
+    assert_safety_retry_stops_in_new_window(safeguards_error()).await;
+    let mut refusal = harness_runtime::FakeStepScript::text("");
+    refusal.events = vec![Ok(harness_types::ModelEvent::Finished {
+        finish_reason: "refusal".into(), native_finish_reason: None,
+    })];
+    assert_safety_retry_stops_in_new_window(refusal).await;
+}
+
+async fn assert_safety_retry_stops_in_new_window(mut blocked: harness_runtime::FakeStepScript) {
     use harness_runtime::FakeStepScript;
     use tokio::sync::Notify;
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    // The blocked new window is an error step that also waits for the simulated bridge to commit.
-    let mut blocked = safeguards_error();
+    // Wait for the simulated bridge to commit before delivering the second block.
     blocked.on_start = Some(started.clone());
     blocked.wait_for_release = Some(release.clone());
-    let (_tmp, backend, handle) = safety_handoff_fixture("safety-twice", vec![
+    let (_tmp, backend, _tools, handle) = safety_handoff_fixture("safety-twice", vec![
         safeguards_error(), blocked, FakeStepScript::text("must not run"),
     ]).await;
     let listener = started.notified();
