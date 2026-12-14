@@ -53,6 +53,13 @@ export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boo
 export interface UsageResult {
   cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;context_usage_view_revision?:string;cache_ttl_remaining_ms:number|null;cache_backend?:string}
 export type UltraRole = "main" | "lead" | "one_shot" | "resident" | "review";
+export interface AutoMakefunSettings {
+  enabled: boolean;
+  limit: number;
+  root?: string | null;
+  readonly effective_root?: string;
+}
+
 export type UltraDefaultTiers = Record<UltraRole, Tier>;
 
 export interface TierBindingTarget {
@@ -286,6 +293,7 @@ export interface WorkspaceInfo {
 }
 
 export interface SessionDirectoryItem {
+  origin?: string | null;
   ultra?: boolean;
   session_id: string;
   workspace_id?: string;
@@ -383,6 +391,7 @@ export interface LatestReport {
 }
 
 export interface SessionView {
+  origin?: string | null;
   ultra?: boolean;
   ultraSeq?: string;
   subagentCount?: number;

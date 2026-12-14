@@ -470,10 +470,14 @@ impl RuntimeService {
                 tokio::task::spawn_blocking(move || {
                     let sel = auto_selection::load(&store_bg, &sid_bg);
                     let auto_off = reg_bg.check_prefetch_auto_off(&sid_bg, Some(&inp_bg));
-                    (sel, auto_off)
+                    let reminder = ledger_nudge::reminder(&store_bg, &sid_bg, true).unwrap_or_else(|error| {
+                        eprintln!("ledger reminder unavailable: {error}");
+                        None
+                    });
+                    (sel, auto_off, reminder)
                 })
             );
-            let (loaded_sel, auto_off) = prep_res.unwrap_or_default();
+            let (loaded_sel, auto_off, ledger_reminder) = prep_res.unwrap_or_default();
             let selection = loaded_sel.unwrap_or_else(|| {
                 harness_types::auto_tier::AutoSelection::manual(
                     snapshot.active.tier,
@@ -656,6 +660,9 @@ impl RuntimeService {
             // 保留本回合实际注入的切片，回合结束时与读取观察对照。
             // Keep this turn's injected slices for the outcome comparison at turn end.
             req.prefetched_slices = prefetched_slices.clone();
+            if let Some(text) = ledger_reminder {
+                prefetch_harness_notes.push(("ledger".into(), text));
+            }
             if !prefetch_harness_notes.is_empty() {
                 req = req.with_harness_notes(prefetch_harness_notes);
             }
@@ -879,6 +886,7 @@ impl RuntimeService {
             }).await
         };
         if let Ok(Some(outcome)) = finalized {
+            registry.makefun.queue_archive(&sid, &outcome);
             // A hot continuation is admitted only after the durable terminal event.
             // The actor can become idle before its server supervisor writes that event.
             if outcome.events.iter().any(|e| matches!(e,

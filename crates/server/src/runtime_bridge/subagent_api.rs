@@ -970,6 +970,7 @@ impl ProviderRegistry {
 pub(in crate::runtime_bridge) struct PreparedChild {
     pub(in crate::runtime_bridge) handle:SessionActorHandle,
     pub(in crate::runtime_bridge) cancel:CancellationToken,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     state:Arc<OwnedChild>,parent:Arc<SessionToolRunner>,done:CancellationToken,
 }
 
@@ -991,6 +992,8 @@ impl RuntimeService {
             None=>{self.ensure_session(&saved.parent_id).map_err(|e|e.to_string())?;
                 self.sessions.lock().unwrap().get(&saved.parent_id).ok_or("missing parent runner")?.session_tool_runner.clone()}
         };
+        let slot = parent.child_slots.clone().map(|slots| slots.try_acquire_owned())
+            .transpose().map_err(|_| "restored child count exceeds session limit")?;
         let r=&saved.recipe;
         let t=&saved.terminal;
         let id=&saved.child_id;
@@ -1020,19 +1023,20 @@ impl RuntimeService {
         if dispatch_seq.is_some() {reg.cache_keepalive.active_subagents.lock().unwrap().insert(id.clone());}
         reg.cache_keepalive.child_parents.lock().unwrap().insert(id,parent_id.clone());
         *reg.cache_keepalive.subagents.lock().unwrap().entry(parent_id).or_default()+=1;
-        Ok(PreparedChild {handle,cancel,state,parent,done})
+        Ok(PreparedChild {handle,cancel,state,parent,done,slot})
     }
 
     pub(in crate::runtime_bridge) fn hot_finish_child(&self,prepared:PreparedChild,pending:turns::PendingSubmission,reply:Reply) {
         let registry=self.registry.clone();
         let counts=self.pending_submissions.clone();
-        let PreparedChild {state,parent,cancel,done,..}=prepared;
+        let PreparedChild {state,parent,cancel,done,slot,..}=prepared;
         let saved=state.saved.lock().unwrap().clone();
         let id=saved.child_id.clone();
         let _parent_pending=saved.job.is_none().then(||turns::PendingSubmission::new(counts,saved.parent_id.clone()));
         let guard=ChildGuard {registry:registry.clone(),id:id.clone(),parent_id:saved.parent_id.clone(),done,cancel:cancel.clone(),
             approvals:saved.job.as_ref().map(|_|state.runner.permissions.clone()),keep_cache:saved.job.is_none(),resident:saved.resident};
         tokio::spawn(async move {
+            let _slot = slot;
             let _parent_pending=_parent_pending;
             let registration=ChildMcpRegistration {mcp:registry.agy_mcp(),id:&id,detached:state.detached.clone()};
             let report=parent.supervise_child(&registry,state,cancel,pending,First::Attach(reply)).await;

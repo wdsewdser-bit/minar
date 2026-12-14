@@ -287,6 +287,7 @@ fn dispatch_identity(name: &str, child_id: &str, task_summary: &str) -> Value {
 }
 
 struct BackgroundDispatch {
+    admission_cancel: CancellationToken,
     by_lead: bool,
     origin_run: String,
     admission: Option<oneshot::Sender<ToolExecResult>>,
@@ -870,7 +871,7 @@ impl SessionToolRunner {
         let runner = self.clone();
         let (send, receive) = oneshot::channel();
         tokio::spawn(async move {
-            let mut bg = BackgroundDispatch { by_lead: runner.api_child.as_ref().is_some_and(|c| c.team_lead), origin_run, admission: Some(send), job: None };
+            let mut bg = BackgroundDispatch { admission_cancel: cancel, by_lead: runner.api_child.as_ref().is_some_and(|c| c.team_lead), origin_run, admission: Some(send), job: None };
             let (result, _) = runner.run_subagent(call_id, input, CancellationToken::new(), Some(&mut bg)).await;
             if let Some(reply) = bg.admission.take() { let _ = reply.send(result); }
         });
@@ -998,6 +999,16 @@ output,
                 }, SubagentRunMeta::default());
             }
         };
+        // Foreground, background, resume and automatic dispatch all enter here.
+        // Hold the permit through completion, not just the background admission reply.
+        let _slot = if let Some(slots) = &self.child_slots {
+            let queued = background.as_ref().map_or(&cancel, |bg| &bg.admission_cancel);
+            tokio::select! {
+                biased;
+                _ = queued.cancelled() => return (subagent_error("CANCELLED"), SubagentRunMeta::default()),
+                permit = slots.acquire() => Some(permit.expect("child semaphore never closed")),
+            }
+        } else { None };
         let automatic = input["automatic"].as_bool() == Some(true);
         let perspective = match input.get("perspective").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             Some(key) => match harness_context::sandwich::find_ultra_review_perspective(key) {

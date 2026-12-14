@@ -39,7 +39,7 @@ import {
   type SaveResult,
 } from "./settingsSave.ts";
 import { parseContextWindowInput } from "./turnCore.ts";
-import type { FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, Tier, TierBindingInfo, TierBindingTarget, UltraDefaultTiers } from "./types.ts";
+import type { AutoMakefunSettings, FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, Tier, TierBindingInfo, TierBindingTarget, UltraDefaultTiers } from "./types.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
 export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance" | "advanced";
@@ -165,6 +165,8 @@ export interface SettingsProps {
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
+  autoMakefun?: AutoMakefunSettings;
+  onSaveAutoMakefun?: (config: AutoMakefunSettings) => Promise<void>;
   ultraDefaultTiers?: UltraDefaultTiers;
   onSaveUltraDefaultTiers?: (tiers: UltraDefaultTiers) => Promise<void>;
   providers: ProviderStatus[];
@@ -224,6 +226,19 @@ export function Settings(props: SettingsProps) {
   const scope = () => props.workspaceId ? selectedScope() : "machine";
   const [savedProjectTiers, setSavedProjectTiers] = createSignal<Record<string, Partial<Record<Tier, TierBindingInfo>>>>({});
   const [tierDrafts, setTierDrafts] = createSignal<Partial<Record<Tier, TierBindingInfo>>>({});
+  const [makefunDraft, setMakefunDraft] = createSignal<AutoMakefunSettings>();
+  const makefun = () => makefunDraft() ?? props.autoMakefun ?? { enabled: false, limit: 3 };
+  const makefunDirty = () => !!makefunDraft() && (
+    makefun().enabled !== props.autoMakefun?.enabled || makefun().limit !== props.autoMakefun?.limit ||
+    (makefun().root?.trim() ?? "") !== (props.autoMakefun?.root ?? "")
+  );
+  const makefunRoot = () => props.autoMakefun?.effective_root ?? props.autoMakefun?.root ?? "<HarnessHome>/makefun";
+  const makefunPrompt = () => {
+    const root = makefunRoot();
+    const sep = root.includes("\\") ? "\\" : "/";
+    return [root.replace(/[\\/]+$/, ""), ".auto", "prompt.md"].join(sep);
+  };
+  const makefunDisabled = () => saving() || featuresUnavailable() || !props.autoMakefun || !props.onSaveAutoMakefun;
   const [ultraDraft, setUltraDraft] = createSignal<UltraDefaultTiers>();
   const ultraTiers = () => ultraDraft() ?? props.ultraDefaultTiers;
   const ultraDirty = () => !!ultraDraft() && ULTRA_ROLES.some(([role]) => ultraDraft()![role] !== props.ultraDefaultTiers?.[role]);
@@ -371,6 +386,7 @@ export function Settings(props: SettingsProps) {
     ...(appearanceDirty() ? ["外观与通知"] : []),
     ...fields.items().map(item => item.label),
     ...decisionLabels(),
+    ...(makefunDirty() ? ["自动 make.fun"] : []),
     ...(ultraDirty() ? ultraLabels() : []),
     ...dirtyTiers().flatMap((t) => { const names = tierLabels(t, scopeLabel()); return names.length ? names : [`${TIER_LABELS[t].zh}（${scopeLabel()}）`]; }),
     ...featureLabels(),
@@ -399,6 +415,7 @@ export function Settings(props: SettingsProps) {
     keepalive.discard();
     quota.discard();
     setTierDrafts({});
+    setMakefunDraft(undefined);
     setUltraDraft(undefined);
     setFeatureDraft(null);
     setPresetDraft(null);
@@ -471,6 +488,16 @@ export function Settings(props: SettingsProps) {
             setSavedProjectTiers(saved => ({ ...saved, [workspaceId]: { ...saved[workspaceId], [tier]: next } }));
           }
           setTierDrafts((d) => { if (d[tier] !== next) return d; const n = { ...d }; delete n[tier]; return n; });
+        },
+      });
+    }
+    if (makefunDirty() && props.onSaveAutoMakefun) {
+      const config = makefun();
+      items.push({
+        key: "auto_makefun", label: "自动 make.fun",
+        run: async () => {
+          await props.onSaveAutoMakefun!(config);
+          setMakefunDraft(current => current === config ? undefined : current);
         },
       });
     }
@@ -603,6 +630,31 @@ export function Settings(props: SettingsProps) {
 
             <Show when={props.section === "advanced"}>
               <Show when={featuresUnavailable()}><p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p></Show>
+              <h3 class="group-h">make.fun</h3>
+              <div class="settings-group">
+                <div class="row">
+                  <div class="row-l"><div>自动 make.fun</div>
+                    <div class="row-d">开启后立即检查一次，此后每小时整点检查。未达上限时新建一个自动批准的会话。命令不受系统级沙箱隔离。</div>
+                  </div>
+                  <Toggle label="自动 make.fun" disabled={makefunDisabled()} checked={makefun().enabled} onChange={enabled => setMakefunDraft({ ...makefun(), enabled })} />
+                </div>
+                <div class="row">
+                  <div class="row-l" style={{ "overflow-wrap": "anywhere" }}>
+                    <label for="makefun-root">工作目录</label>
+                    <div class="row-d">填写服务器上的绝对路径，留空使用默认目录。当前生效：{makefunRoot()}</div>
+                    <div class="row-d">编辑提示词：{makefunPrompt()}（文件不存在时使用内置模板）</div>
+                    <input id="makefun-root" type="text" autocomplete="off" spellcheck={false}
+                      placeholder="留空使用默认目录" disabled={makefunDisabled()} value={makefun().root ?? ""}
+                      onInput={e => setMakefunDraft({ ...makefun(), root: e.currentTarget.value })} />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-l"><div>并发上限</div><div class="row-d">同时运行的自动会话数，每个会话最多同时运行 2 个子代理。</div></div>
+                  <Select ariaLabel="并发上限" placement="bottom-end" disabled={makefunDisabled()} value={String(makefun().limit)}
+                    options={Array.from({ length: 10 }, (_, i) => ({ value: String(i + 1), label: String(i + 1) }))}
+                    onChange={value => setMakefunDraft({ ...makefun(), limit: Number(value) })} />
+                </div>
+              </div>
               <h3 class="group-h">常用功能</h3>
               <div class="settings-group">
                 <For each={FEATURE_FLAGS_META.filter((f) => f.group === "core")}>

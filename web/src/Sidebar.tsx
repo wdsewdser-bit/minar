@@ -143,7 +143,7 @@ export function SessionPanel(props: SessionPanelProps) {
                         onClick={() => props.onSelect(sess())}
                       >
                         <span class={dot(sess())[0]} role={dot(sess())[1] ? "img" : undefined} aria-label={dot(sess())[1] || undefined} />
-                        <span class="session-title">{sess().title || "未命名会话"}</span>
+                        <span class="session-title"><Show when={sess().origin === "auto_makefun"}><small title="自动 make.fun">MF · </small></Show>{sess().title || "未命名会话"}</span>
                         <span class="session-when">{relativeTime(sess().lastActivityAtMs, props.nowMs)}</span>
                         <Show when={metaStatus(sess()) || metaRest(sess())}>
                           <span class="session-meta"><Show when={metaStatus(sess())}>{(st) => <span class={metaClass(st())}>{st()}</span>}</Show>{metaStatus(sess()) && metaRest(sess()) ? " · " : ""}{metaRest(sess())}</span>

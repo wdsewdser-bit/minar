@@ -1026,6 +1026,8 @@ impl WindowTurn {
             window.progressed = true;
             let _ = self.persist(window);
         }
+        // Keep the original JSON result intact; receipt text follows any context hint.
+        let ledger_task = (name == "ledger_append").then(|| input["task_id"].as_str().unwrap_or_default().to_owned());
         if !tool(name) {
             let image_refs: Vec<_> = result.images.iter().map(|image| &image.blob).collect();
             match self.event(ACTION, json!({"name":name,"input":input,"output":result.output,"is_error":result.is_error,"mutated":result.applied_file_changes>0 || detached,
@@ -1056,6 +1058,13 @@ impl WindowTurn {
             }
             lines.extend(self.child_rollover_warning(rollovers, window));
             let _ = self.persist(window);
+        }
+        if let Some(task) = ledger_task {
+            match crate::runtime_bridge::ledger_nudge::receipt(&self.store, &self.session, &task, auth::now_ms()) {
+                Ok(Some(receipt)) => lines.push(receipt),
+                Ok(None) => {},
+                Err(error) => eprintln!("ledger receipt unavailable: {error}"),
+            }
         }
         lines
     }

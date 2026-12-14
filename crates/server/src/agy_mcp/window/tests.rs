@@ -84,6 +84,20 @@ fn append_ledger_fixture(turn: &WindowTurn, id: usize, task: &str, status: &str)
     ).unwrap();
 }
 
+#[tokio::test]
+async fn ledger_nudge_receipt_is_last_and_only_on_append() {
+    let (_dir, turn) = fixture();
+    append_ledger_fixture(&turn, 0, "current", "in_progress");
+    append_ledger_fixture(&turn, 1, "other", "blocked");
+    let result = ToolExecResult::ok_readonly(r#"{"recorded":true}"#);
+    let input = json!({"task_id":"current"});
+    let lines = turn.finish_tool("ledger_append", input.clone(), &result, false).await;
+    let receipt = lines.last().unwrap();
+    assert!(receipt.contains("other [blocked]") && !receipt.contains("current"));
+    assert!(receipt.ends_with("已完成或已过时的请标 done/superseded。"));
+    assert!(turn.finish_tool("ledger_read", input, &result, false).await.is_empty());
+}
+
 #[test]
 fn ledger_latest_keeps_old_open_task_after_one_hundred_updates() {
     let (_dir, turn) = fixture();
