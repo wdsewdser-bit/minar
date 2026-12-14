@@ -56,4 +56,4 @@
 
 逐题 JSON 也包含 `model_responses` 和 `response_count_basis`。短题 CC 统计原生日志的可见助手响应；Minar 统计已核对的 SDK 响应；Freehand 使用上游完成用量记录，不使用客户端日志的 239 行；pi 使用可见客户端助手回合。相同列不意味着四者的采集层相同。验证回执与局部编辑两组当前没有逐题对账的调用数，留空。长题 JSON 另含经过核对的汇总 token（`*_tokens_k` 为千 token）、证据读取和计价范围。短任务的 `passed` / `failed` 分别对应 1 / 0；`incomplete` 的分数和费用均为 `null`。长任务的 `scored` 表示有原始分数。未附题面、执行记录或测试素材。
 
-在仓库根目录运行 `node --test scratch/bench/public-results.test.mjs` 即可离线核对字段、题目、配置和表格汇总，不会重跑评测。
+在仓库根目录运行 `node --test scripts/bench/public-results.test.mjs` 即可离线核对字段、题目、配置和表格汇总，不会重跑评测。

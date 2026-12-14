@@ -59,6 +59,8 @@ flowchart TB
 `scripts/deploy.ps1` 按提交准备发布。冷部署用 `scripts/deploy-busy.mjs` 读取单一 SQLite 快照的忙碌计数；热切由 keeper 协调，不以空闲探测代替运行时交接检查。
 
 - **进程所有权**：`crates/cli/src/hot_managed.rs` 与 `crates/process/src/keeper.rs` 定义受管布局和跨代进程接口。keeper 可持有符合交接条件的 Claude 桥接、显式后台 Bash、服务进程和 Chromium；并非任意调用都能迁移。
+- **后台脚本**：显式后台 `run_code` 使用独立的 keeper 执行批次，前台等待有上限。只有获准且正在运行的 Bash 回调、网关批次为空等交接条件均成立时，才能转交给新 brain；普通 JavaScript 执行栈不能任意迁移。
+- **持久回合**：符合条件的原生 Persistent 回合在可交接边界保存状态，热切成功后由 `deploy.continue` 通知续跑一次，不重放进行中的上游请求。
 - **单写者边界**：`crates/cli/src/hot_switch.rs` 中候选服务进程可先绑定和验证，但在收到 GO 前不接纳请求、不迁移数据库、不消费交接后缀。GO 成功发出即移交所有权，之后不能因没有收到确认而自动回切。
 - **只换网页**：`scripts/deploy-web-only.ps1` 发布当前服务进程的资源覆盖，不重启后端，不改完整部署历史；健康接口分别返回 `backend_commit` 与 `frontend_commit`。
 
@@ -114,6 +116,8 @@ flowchart TB
 
 ## 4. 持久事件与存储
 
+会话列表将用户发言与一般活动分开记录。服务端提供 `last_user_at_ms`，Web 侧栏按它排序和分组，缺失时回退到活动时间。`web/src/renderWindow.ts` 为远离视口的消息保留高度占位，末尾流式内容保持挂载。定位历史消息时先同步挂载目标再滚动；消息操作区和侧栏元信息不再随每个增量整体重建。
+
 `crates/store/src/` 管理持久化。默认数据库位于实例主目录的 data 子目录，可用 `--data-dir` 指定其他位置。生产 data 联接只改变实际落盘位置，不把数据放进发布产物。
 
 - **SQLite WAL + 单写线程**：`crates/store/src/writer.rs` 串行处理写事务；启动按 `crates/store/migrations/` 中的内置迁移演进 schema。
@@ -150,11 +154,12 @@ flowchart TB
 
 ### 6.2 `run_code` 沙箱与宿主机网关
 
-- **执行器**（`runners/run-code/runner.mjs`）按调用创建 Node.js vm 上下文并限制输出；文件和进程操作由宿主执行。
+- **执行器**（`runners/run-code/runner.mjs`）按调用创建 Node.js vm 上下文并限制输出；文件和进程操作由宿主执行。 `h.apply_patch` 在内存中解析并校验整份补丁，随后经网关逐文件写入或删除，并非跨文件原子提交。
 - **宿主网关**（`crates/tools/src/gateway.rs`）统一处理工作区路径、文件保护及修订冲突。
 - **两阶段 BLAKE3 快照日志（`crates/tools/src/journal.rs`）**：每次写/删操作先记录修改前内容哈希（`before_blob`），完成后记录修改后哈希（`after_blob`）并写入 `file_change` 表，确保可追溯与安全回退。
 - **双层静默预检（`crates/tools/src/preflight.rs`）**：写操作批次结束时按语言运行轻量语法检查（如 `rustfmt`、`node --check`，带 10s 超时）；遵循「拿不准就放行（标记 `skipped`）」原则，仅明确语法错误判 `failed`。
 - **软提示与阻塞报告**：`crates/server/src/runtime_bridge/tool_dispatch.rs` 把针对 `run_code` 宏调用的相关软拒绝降为提示，不豁免权限、参数或宿主工具检查。`report_blocker` 需要非空 `summary`，可附 `kind`，用于结束卡住的回合并说明需要人工处理的阻塞。
+- **安全拦截**：主会话的 actor 区分普通阻塞与 `report_safety_block` / 上游安全拦截。API 路径丢弃被拦步骤；桥接错误须先切到新窗口，无法换窗或新窗再次被拦即停。重试预算最多三次，后台通知不重置计数。子代理、已取消回合和已有排队输入的回合不自动重试。
 - **后台进程**：`crates/tools/src/background.rs` 与 `crates/tools/src/unix_background.rs` 跟踪 shell 退出后仍存活的后代；Unix 用独立进程组，超时或取消时可清理整组。`background_on_session_end` 决定保留、缩短 TTL 或停止；登记的默认 TTL 为一小时。`crates/tools/src/daemon.rs` 支持 `persist: true`，让服务跨会话或服务端关闭保留，直至被停止或到期。
 
 ---
@@ -170,7 +175,7 @@ flowchart TB
 - **抽骨换窗（`skeletal_handoff` / `claude_in_turn_handoff`）**：当达到上下文阈值或窗口容量预算时，通过 `context.activated` 开启新上下文纪元（`epoch`），携带章节塔与账本摘要重建轻量新窗口；Claude Bridge 还支持回合内工具边界的 `claude_in_turn_handoff`。注：对于 `agy-bridge`，`SquashStrategy::MicroWindowRebuild` 仅做换窗重建，不做窗口内 Rewind-Squash。
 - **回退与闪回折叠（`rewind_squash.rs`, `rewind.rs`, `session.revert`）**：
   - **Rewind-Squash**：微事务边界将试错过程折叠为精简摘要（原生轨道直接回退消息数组；Claude Bridge 优先尝试 `resumeSessionAt`，自检失败时自动降级为仅换窗并上报告警）。
-  - **会话回退（`session.revert`）**：支持回退到指定消息/检查点，并在文件层执行三向回退（检测文件是否被外部修改，存在冲突时报告而不静默覆盖）。
+  - **会话回退（`session.revert`）**：支持回退到指定消息/检查点，并在文件层执行三向回退（检测文件是否被外部修改，存在冲突时报告而不静默覆盖）。 目标按时间线解析，不局限于当前模型窗口，因此换窗前失败的回合也可选。仅上下文回退可在下次发送前用 `undo: true` 撤销一次；这不是文件恢复操作。
   - **回退预览（`session.revert.preview`）**：用同一回退计划计算器显示上下文变化、文件动作和冲突。不创建会话执行体、不停止作业、不修改上下文或磁盘。文件预览仍需要 `exec` 权限。Web 确认带上已预览的序号和计划指纹；服务端拒绝变更、冲突或未完整显示的计划，最后仍用实际文件 CAS。旧客户端的回退接口不变。
 - **图片与尾部思考清理**：超过 `DEFAULT_IMAGE_TTL_TURNS` 的工具图片自动折叠为占位说明（`fold_expired_images`）；Claude Bridge 支持在 Idle 边界通过 `jsonl_strip.mjs` 对本地转写文件执行尾部思考块剥离（`enable_thinking_tail_strip`）。
 

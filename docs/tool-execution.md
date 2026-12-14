@@ -34,6 +34,18 @@ new file revisions and ranges, new search results, and new successful commands.
 The high-context hint uses the current window capacity when available and is
 limited to one per known window. No project-level strategy is persisted.
 
+## Background scripts and patches
+
+On the bridge job interface, set `background: true` on `run_code` to get a job ID immediately. Use `job` with that ID and action `status`, `wait` (includes output), or `cancel` in the same session. Omit `background` to allow promotion after the soft `foreground_wait_ms` budget, which includes queue and permission time. Set it to `false` to require foreground execution. The hard `timeout_ms` bounds execution, not just the wait. A detached script is still subject to cancellation and a lifetime watchdog.
+
+Inside the JavaScript program, pass Codex patch text to `h.apply_patch`:
+
+```js
+await h.apply_patch("*** Begin Patch\n*** Add File: note.txt\n+hello\n*** End Patch");
+```
+
+Add, update (including move), and delete operations are checked together before writing. The host then applies and journals files individually. A later write failure is not a rollback of earlier writes; inspect the affected files before retrying.
+
 ## Output and verification
 
 - A direct classic read with a large numbered body returns a 32 KiB preview,

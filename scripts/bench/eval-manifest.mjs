@@ -296,7 +296,7 @@ export async function main(argv) {
     compare: ["base", "candidate", "change"],
     repeat: ["base", "candidate", "change"],
   }[mode];
-  if (!flags) throw new Error("use plan, actual, compare or repeat (see scratch/bench/eval-manifest.md)");
+  if (!flags) throw new Error("use plan, actual, compare or repeat (see scripts/bench/eval-manifest.md)");
   const options = Object.fromEntries(flags.map(f=>[f,{type:"string",multiple:mode==="repeat" && f!=="change"}]));
   if (mode==="actual") options.launch={type:"string"};
   const { values } = parseArgs({ args, options });

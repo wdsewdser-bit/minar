@@ -13,7 +13,11 @@ Minar 在本机运行；Web、TUI 和 CLI 共用会话、工作区工具与配�
 - **ChatGPT Fast**：设置页区分个人、Team 和未知空间。Fast 三档为关（`off`）、仅 Team（`team_only`，默认）、所有账号（`all`）。Fast 表示请求优先服务档，不保证上游采用，也不承诺固定加速倍率。
 - **Claude 与 AGY**：Claude 可走默认 Agent SDK，也有功能较少的 Windows 交互 CLI 通道；AGY 支持官方 CLI 单次或常驻交互模式，也可使用本机 Gemini 网关 sidecar。
 - **路由与协作**：模型池有 `low`、`med`、`high`、`xhigh` 四档。可选决策 API 自动调档，或仅记录建议而不改手选。Ultra 提供团队协作与看板；会话可用 `enable_subagents` 关闭子代理与团队能力。
-- **工作区与长会话**：`run_code` 可组合宿主工具，支持后台作业与 MCP 扩展。文件修改留有快照供回退；账本、章节塔和换窗保留关键上下文，断线可重放持久事件。
+- **工作区与长会话**：`run_code` 可组合宿主工具，支持后台作业、MCP 扩展和 `h.apply_patch` 多文件补丁，见[工具执行](docs/tool-execution.md)。账本、章节塔和换窗保留上下文，断线可重放持久事件。
+- **会话列表与阅读**：侧栏按最近一条用户消息排序，助手持续输出不会反复把旧会话顶上来。长对话只挂载视口附近和末尾等必要消息，减少滚动和流式更新时的闪烁。
+- **回退与撤销**：停止当前回合后，可从用户消息预览并回退对话、文件或两者。仅回退上下文时，在发送下一条消息前可以撤销一次；撤销不会恢复文件。
+- **安全拦截提示**：主会话遇到明确的上游安全拦截时会提示并有限重试。桥接重试需要先换窗；无法换窗或换窗后仍被拦截时停止。
+- **原生持久模式**：满足模型和额度条件的 ChatGPT 账号可选择[∞ 持久](docs/native-chatgpt-persistent.md)，与外部 Codex 伴随进程不同。
 - **会话任务约束**：从 Web 输入框下方打开「任务约束」。具有管理和发送权限的设备可以在会话空闲时确认一条最多 1,200 UTF-8 字节的约束，查看确认来源，或替换、停用。约束随会话换窗保留，只用于实际的原生 API 主模型请求，不用于订阅、桥接、子代理或后台保活，且不授予任何工具权限。
 
 详见 [系统架构](./ARCHITECTURE.md) 和 [Claude 桥接协议](./bridge/claude/PROTOCOL.md)。
@@ -53,7 +57,7 @@ Ultra 卡片可选择严格 pytest 验收。普通 `named_test` 的 Bash 验收�
 
 3. **构建 Rust 二进制（`harness` / `harness.exe`）**
 
-   > `.cargo/config.toml` 默认将 Rust 产物放在 D 盘。Linux 或没有 D 盘的环境可在构建前设置 `CARGO_TARGET_DIR`，例如 `export CARGO_TARGET_DIR="$PWD/target"`。
+> Cargo 默认使用工作区的 `target/`。需要自定义位置时设置 `CARGO_TARGET_DIR`；仓库配置仅限制并行任务数并关闭增量编译。
 
    ```bash
    cargo build --release -p harness-cli
@@ -114,7 +118,17 @@ npm run dev
 Invoke-RestMethod http://127.0.0.1:8787/healthz | Select-Object backend_commit,frontend_commit
 ```
 
-自定义实例应一致传入 `-Port`、`-HarnessHome` 和 `-ReleaseRoot`。数据库与内容默认放在实例主目录的 data 子目录。当前 Windows 生产实例的 data 是目录联接，目标为 `D:/harness-data/data`；这不是新安装的默认路径。
+自定义实例请统一指定 `-Port` 和 `-HarnessHome`（默认 `~/.harness`）；数据库与内容在实例目录的 `data/` 下。目录参数优先于环境变量。跨工作树共享目录时建议使用绝对路径，并在部署及维护进程中设置相同的变量：
+
+| 环境变量 | 默认目录 | 用途与参数 |
+| --- | --- | --- |
+| `HARNESS_RELEASE_ROOT` | 实例下的 `releases/` | 部署 `-ReleaseRoot`；磁盘检查 `-ReleasesDir` |
+| `HARNESS_DEPLOY_BACKUP_ROOT` | 实例下的 `backups/` | 冷部署迁移前的数据库快照；不是完整实例备份 |
+| `CARGO_TARGET_DIR` | 仓库 `target/`；部署脚本另用发布根下的 `.cargo-target/` | 构建与 Web 服务端测试；部署、验收、磁盘检查可传 `-TargetDir` |
+| `HARNESS_TMP_ROOT` | 实例下的 `tmp/` | 磁盘检查 `-TmpDir`；仅限可丢弃数据，`-Clean` 会清空其内容 |
+| `HARNESS_RUNS_ROOT` | 实例下的 `runs/` | 磁盘检查 `-RunsDir`，统计大小 |
+
+`scripts/disk-check.ps1` 报告目标构建目录所在卷的剩余空间。清理前先用 `-Clean -WhatIf` 查看计划。热切不执行迁移；需要升级数据库时见[冷部署与恢复](docs/deploy-recovery.md)。
 
 ### 2. CLI 与 TUI 客户端
 
@@ -176,6 +190,12 @@ harness backup verify --snapshot-db "<快照目录>/data/database.sqlite" --sess
 
 ## 测试命令
 
+[GitHub Actions](.github/workflows/ci.yml) 分三个任务：
+
+- **web（Ubuntu）**：类型检查、构建和离线测试；跳过需要服务端的 `test/e2e.serve.test.ts`，最后用 Chrome 单独跑 `thinking-scroll.test.ts`。
+- **rust（Windows）**：运行部署等脚本测试、run-code 沙箱和网关协议测试，再检查工作区全部目标并运行 Rust 工作区离线测试。
+- **bridge（Ubuntu）**：先运行 `node --test scripts/bench/*.test.mjs`（此处以仓库根目录为准），再安装 Claude 桥接依赖并运行桥接测试。
+
 - **Rust 工作区测试**：
 
   ```bash
@@ -190,7 +210,7 @@ harness backup verify --snapshot-db "<快照目录>/data/database.sqlite" --sess
   cd web && npm test
   ```
 
-  `npm test` 也会运行需要真实服务端的 `test/e2e.serve.test.ts`：它读取调试构建产物 `$CARGO_TARGET_DIR/debug/harness`（未设置时为 `D:/harness-target/debug/harness`），找不到即失败。请先执行 `cargo build -p harness-cli`（不加 `--release`），或用 `HARNESS_TEST_BIN` 指向已构建的 `harness`；只跑离线测试时可像 `.github/workflows/ci.yml` 一样排除该文件。
+  `npm test` 也会运行需要真实服务端的 `test/e2e.serve.test.ts`：它读取调试构建产物 `$CARGO_TARGET_DIR/debug/harness`（未设置时为仓库下的 `target/debug/harness`，Windows 加 `.exe`），找不到即失败。请先执行 `cargo build -p harness-cli`（不加 `--release`），或用 `HARNESS_TEST_BIN` 指向已构建的 `harness`；只跑离线测试时可排除该文件，并单独运行需要浏览器的滚动测试。
 
 - **Node.js 桥接 / 沙箱 / Sidecar 测试**：
 

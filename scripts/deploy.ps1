@@ -17,7 +17,7 @@ param(
     [switch]$Detached,   # internal: set on the rerun outside the caller's job object
     [ValidateRange(0,3600)][int]$IdleWaitSeconds = 60,
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
-    [string]$ReleaseRoot = 'D:\harness-releases',
+    [string]$ReleaseRoot = $env:HARNESS_RELEASE_ROOT,
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [ValidateRange(1,10000)][int]$Keep = 1,
     [ValidateRange(10,3600)][int]$SmokeTimeoutSeconds = 90,
@@ -47,6 +47,7 @@ $env:npm_config_audit = 'false'
 $env:npm_config_fund = 'false'
 $Repo = Split-Path $PSScriptRoot -Parent
 $HarnessHome = [IO.Path]::GetFullPath($HarnessHome)
+if (!$ReleaseRoot) { $ReleaseRoot = Join-Path $HarnessHome 'releases' }
 $ReleaseRoot = [IO.Path]::GetFullPath($ReleaseRoot)
 if (!$TargetDir) { $TargetDir = Join-Path $ReleaseRoot '.cargo-target' }
 $TargetDir = [IO.Path]::GetFullPath($TargetDir)
@@ -330,7 +331,7 @@ function GetDirectorySizeBytes([string]$Path) {
     return $total
 }
 function ResolveBackupRoot([string]$HomePath, [string]$ConfiguredRoot = $env:HARNESS_DEPLOY_BACKUP_ROOT, [switch]$CreateIfMissing) {
-    $candidate = if ($ConfiguredRoot -and $ConfiguredRoot.Trim()) { $ConfiguredRoot.Trim() } else { 'D:\harness-backups' }
+    $candidate = if ($ConfiguredRoot -and $ConfiguredRoot.Trim()) { $ConfiguredRoot.Trim() } else { Join-Path $HomePath 'backups' }
     $candidate = [IO.Path]::GetFullPath($candidate)
     $rootPath = [IO.Path]::GetPathRoot($candidate)
     $driveAvailable = $false
