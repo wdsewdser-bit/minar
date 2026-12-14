@@ -150,7 +150,8 @@ impl RuntimeService {
         self.create_with_origin(device, params, None)
     }
 
-    pub(super) fn create_with_origin(&self, device: &Device, mut params: Value, origin: Option<&str>) -> Result<Value> {
+    pub(super) fn create_with_origin(&self, device: &Device, mut params: Value, makefun: Option<&auto_makefun::Settings>) -> Result<Value> {
+        let origin = makefun.map(|_| "auto_makefun");
         let cmd = parse_idempotent_command(device, "session.create", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -197,19 +198,20 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .unwrap_or("New Session")
             .to_owned();
-        let ultra = params
+        let ultra = makefun.is_none() && params
             .get("ultra")
             .map(|v| v.as_bool().ok_or_else(Error::invalid))
             .transpose()?
             .unwrap_or(false);
         let inherited_selection = params
             .get("auto_tier_selection")
+            .filter(|_| makefun.is_none())
             .cloned()
             .map(serde_json::from_value::<harness_types::auto_tier::AutoSelection>)
             .transpose()?
             .or_else(|| {
                 // Ordinary sessions inherit the last choice; a new Ultra root uses its own default.
-                if !ultra && (params["inherit_auto_selection"].as_bool() == Some(true)
+                if makefun.is_none() && !ultra && (params["inherit_auto_selection"].as_bool() == Some(true)
                     || ["baseline_tier", "thinking", "explicit_model"]
                         .iter()
                         .all(|k| params.get(*k).is_none()))
@@ -226,12 +228,7 @@ impl RuntimeService {
         } else if use_ultra_default {
             params["baseline_tier"] = json!(session_settings::ultra_default_tiers(&self.store)?.main);
         }
-        let baseline_tier_str = params
-            .get("baseline_tier")
-            .and_then(Value::as_str)
-            .unwrap_or("med")
-            .to_owned();
-        let baseline_tier = parse_tier(&baseline_tier_str)?;
+        let baseline_tier = parse_tier(params["baseline_tier"].as_str().unwrap_or("med"))?;
         let policy_id = params
             .get("policy_id")
             .and_then(Value::as_str)
@@ -252,8 +249,16 @@ impl RuntimeService {
         let operation_id = format!("op_{}", auth::random_secret()?);
         let now = auth::now_ms();
 
-        let router_config =
+        let mut router_config =
             self.load_tier_config(&session_id, baseline_tier, Some(&workspace_id))?;
+        let makefun_child = if let Some(config) = makefun {
+            let (main, child) = self.makefun_routes(config, &mut router_config)?;
+            params["explicit_model"] = json!(format!("{}/{}", main.provider_id, main.model_id));
+            params["thinking"] = json!(main.default_thinking);
+            Some(child)
+        } else { None };
+        let baseline_tier = router_config.baseline_tier;
+        let baseline_tier_str = tier_to_str(baseline_tier);
         let mut router = TierRouter::new(router_config).map_err(|_| Error::invalid())?;
         let selector = parse_session_selector(&params, baseline_tier)?;
         router
@@ -261,7 +266,10 @@ impl RuntimeService {
             .map_err(|_| Error::invalid())?;
         let mut settings = serde_json::to_value(&selector)?;
         settings["ultra"] = json!(ultra);
-        if let Some(origin) = origin { settings["origin"] = json!(origin); }
+        if let Some(origin) = origin {
+            settings["origin"] = json!(origin);
+            settings["makefun_child"] = json!(makefun_child);
+        }
         let settings_str = serde_json::to_string(&settings)?;
         let resolved = router.baseline().clone();
         let selection = inherited_selection.unwrap_or_else(|| {
@@ -339,8 +347,8 @@ impl RuntimeService {
                         ),
                     )?;
                     tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("auto_selection:{sid}"),&selection_json))?;
-                    // An implicit Ultra role default is not a new ordinary-session preference.
-                    if !use_ultra_default {
+                    // Neither an Ultra role default nor a scheduled run is a new user preference.
+                    if !use_ultra_default && origin.is_none() {
                         tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
                     }
                     tx.execute(

@@ -12,6 +12,14 @@ pub(super) struct Settings {
     limit: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    main_effort: Option<ThinkingLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subagent_effort: Option<ThinkingLevel>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -19,6 +27,10 @@ impl Default for Settings {
             enabled: false,
             limit: 3,
             root: None,
+            main_model: None,
+            main_effort: None,
+            subagent_model: None,
+            subagent_effort: None,
         }
     }
 }
@@ -70,12 +82,17 @@ pub(super) fn settings(store: &Store) -> Result<Settings> {
 #[derive(Default)]
 pub(super) struct Automation {
     pub wake: Notify,
+    pub last_skip: Mutex<Option<String>>,
     archives: Mutex<Vec<(String, String)>>,
 }
 
-pub(super) fn child_slots(settings: &str) -> Result<Option<Arc<Semaphore>>> {
+pub(super) fn configure_runner(runner: &mut SessionToolRunner, settings: &str) -> Result<()> {
     let value: Value = serde_json::from_str(settings)?;
-    Ok((value["origin"] == "auto_makefun").then(|| Arc::new(Semaphore::new(2))))
+    if value["origin"] == "auto_makefun" {
+        runner.child_slots = Some(Arc::new(Semaphore::new(2)));
+        runner.makefun_child = serde_json::from_value(value["makefun_child"].clone())?;
+    }
+    Ok(())
 }
 
 fn marker(text: &str) -> bool {
@@ -166,9 +183,129 @@ impl RuntimeService {
         })?)
     }
 
+    /// Resolve against the workspace's ordinary tier bindings and the same enabled
+    /// pool as session.create. Never inherit auto effort, Persistent or Ultra.
+    pub(super) fn makefun_routes(
+        &self,
+        config: &Settings,
+        router: &mut TierRouterConfig,
+    ) -> Result<(TierBindingTarget, TierBindingTarget)> {
+        let registry = &self.registry;
+        let table = registry.capability_table();
+        let ready = |id: &str| {
+            registry.catalog_available(id).unwrap_or_else(|| {
+                registry
+                    .get_provider(id)
+                    .is_some_and(|p| p.has_key && p.provider.is_some())
+            })
+        };
+        // Match ordinary creation: last tier, or the UI's ready Med / first ready tier.
+        // Deliberately discard the saved effort and both automatic selection flags.
+        router.baseline_tier = auto_selection::last(&self.store)
+            .map(|s| s.baseline_tier)
+            .or_else(|| {
+                router
+                    .tier_bindings
+                    .iter()
+                    .filter(|b| {
+                        ready(b.primary.provider_id.as_str())
+                            || b.fallback
+                                .as_ref()
+                                .is_some_and(|t| ready(t.provider_id.as_str()))
+                    })
+                    .min_by_key(|b| b.tier != Tier::Med)
+                    .map(|b| b.tier)
+            })
+            .unwrap_or(Tier::Low);
+        let validate = |model: &str,
+                        requested: Option<ThinkingLevel>,
+                        preferred: Option<ThinkingLevel>|
+         -> std::result::Result<TierBindingTarget, String> {
+            let (provider, name) = model
+                .split_once('/')
+                .ok_or_else(|| format!("模型格式应为 provider/model：{model}"))?;
+            let entry = registry
+                .get_provider(provider)
+                .filter(|_| ready(provider))
+                .ok_or_else(|| format!("供应商 {provider} 未配置或不可用"))?;
+            let cap = table
+                .resolve(provider, &entry.kind, name)
+                .ok_or_else(|| format!("未找到模型能力：{model}"))?;
+            let item = router
+                .enabled_pool
+                .iter()
+                .find(|m| m.provider_id.as_str() == provider && m.model_id == cap.model_id)
+                .ok_or_else(|| format!("模型未启用或不可用：{model}"))?;
+            let levels = &cap.supported_thinking_levels;
+            let supports = |effort: &ThinkingLevel| {
+                *effort != ThinkingLevel::Persistent
+                    && (levels.contains(effort)
+                        || (*effort == ThinkingLevel::Max
+                            && harness_providers::capabilities::advertised_upper_effort(
+                                levels, *effort,
+                            ) == Some(ThinkingLevel::XHigh)))
+            };
+            let effort = requested
+                .or_else(|| preferred.filter(supports))
+                .or_else(|| Some(item.default_thinking).filter(supports))
+                .or_else(|| levels.iter().copied().find(supports))
+                .ok_or_else(|| format!("{model} 没有可用的普通档位"))?;
+            if !supports(&effort) {
+                return Err(format!(
+                    "{model} 不支持普通模式档位 {}",
+                    thinking_to_str(effort)
+                ));
+            }
+            Ok(TierBindingTarget {
+                provider_id: item.provider_id.clone(),
+                model_id: item.model_id.clone(),
+                default_thinking: effort,
+            })
+        };
+        let resolve = || -> std::result::Result<_, String> {
+            let main = if let Some(model) = &config.main_model {
+                validate(model, config.main_effort, None)
+            } else {
+                let binding = router
+                    .tier_bindings
+                    .iter()
+                    .find(|b| b.tier == router.baseline_tier)
+                    .ok_or_else(|| "新会话默认档位未配置".to_owned())?;
+                let selected = if ready(binding.primary.provider_id.as_str()) {
+                    &binding.primary
+                } else {
+                    binding.fallback.as_ref().unwrap_or(&binding.primary)
+                };
+                validate(
+                    &format!("{}/{}", selected.provider_id, selected.model_id),
+                    config.main_effort,
+                    Some(selected.default_thinking),
+                )
+            }
+            .map_err(|e| format!("主会话：{e}"))?;
+            let child = match (config.subagent_model.as_deref(), config.subagent_effort) {
+                (None, None) => Ok(main.clone()),
+                (None, effort) => validate(
+                    &format!("{}/{}", main.provider_id, main.model_id),
+                    effort,
+                    None,
+                ),
+                (Some(model), effort) => validate(model, effort, None),
+            }
+            .map_err(|e| format!("子代理：{e}"))?;
+            Ok((main, child))
+        };
+        resolve().map_err(|reason| {
+            eprintln!("make.fun skipped: {reason}");
+            *registry.makefun.last_skip.lock().unwrap() = Some(reason);
+            Error::rpc(-32007, "MAKEFUN_UNSUPPORTED_ROUTE")
+        })
+    }
+
     async fn launch_makefun(&self) -> Result<()> {
         let device = self.makefun_device()?;
-        let path = settings(&self.store)?.effective_root()?;
+        let config = settings(&self.store)?;
+        let path = config.effective_root()?;
         let root = path.as_path();
         if !root.is_absolute() {
             return Err(Error::invalid());
@@ -193,7 +330,7 @@ impl RuntimeService {
                 "command":command(format!("makefun-create-{id}")), "workspace_path":workspace,
                 "policy_id":"auto_approve"
             }),
-            Some("auto_makefun"),
+            Some(&config),
         )?;
         self.turn_send(
             &device,
@@ -203,6 +340,7 @@ impl RuntimeService {
             }),
         )
         .await?;
+        *self.registry.makefun.last_skip.lock().unwrap() = None;
         Ok(())
     }
 
@@ -295,7 +433,7 @@ mod tests {
                     id,
                     json!({"workspace_id":"isolated", "policy_id":"auto_approve"}),
                 ),
-                Some("auto_makefun"),
+                Some(&Settings::default()),
             )
             .unwrap()["session_id"]
             .as_str()
@@ -313,9 +451,181 @@ mod tests {
         ] {
             let cfg = Settings::parse(&raw).unwrap();
             assert_eq!(cfg.root, None);
+            assert_eq!(
+                (
+                    cfg.main_model.as_ref(),
+                    cfg.main_effort,
+                    cfg.subagent_model.as_ref(),
+                    cfg.subagent_effort
+                ),
+                (None, None, None, None)
+            );
             assert_eq!(cfg.effective_root().unwrap(), expected);
         }
         assert!(Settings::parse(&json!({"enabled":true,"limit":3,"root":"relative"})).is_err());
+    }
+
+    #[harness_fixture_test::test]
+    async fn ordinary_default_uses_last_tier_but_never_persistent_or_ultra() {
+        let f = Fixture::new();
+        let previous = json!({"baseline_tier":"high","baseline_effort":"persistent","tier_auto":true,"effort_auto":true});
+        let raw = previous.to_string();
+        f.service.store.write_with(move |tx,_| {
+            tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES('auto_selection:last',?1)",[raw])?;
+            tx.execute("UPDATE tier_binding SET primary_model_id='two',default_thinking='low' WHERE tier='high' AND scope='machine'",[])?;
+            Ok(())
+        }).unwrap();
+        let sid = create(&f, "ordinary");
+        let event = &f.events(&sid, "session.created")[0];
+        assert_eq!(event["backend"], "test");
+        assert_eq!(event["model"], "two");
+        assert_eq!(event["thinking"], "low");
+        assert_eq!(event["ultra"], false);
+        assert_eq!(
+            event["auto_tier_selection"],
+            json!({"baseline_tier":"high","baseline_effort":"low","tier_auto":false,"effort_auto":false})
+        );
+        assert_eq!(json!(auto_selection::last(&f.service.store)), previous);
+        let runner = f.service.sessions.lock().unwrap()[&sid]
+            .session_tool_runner
+            .clone();
+        let target = runner.makefun_child.as_ref().unwrap();
+        assert_eq!(target.model_id, "two");
+        assert_eq!(target.default_thinking, ThinkingLevel::Low);
+    }
+
+    #[harness_fixture_test::test]
+    async fn first_launch_uses_first_ready_tier_when_med_is_unavailable() {
+        let f = Fixture::new();
+        f.service.store.write_with(|tx,_| {
+            tx.execute("UPDATE tier_binding SET primary_provider_id='unconfigured' WHERE tier='med' AND scope='machine'",[])?;
+            Ok(())
+        }).unwrap();
+        let sid = create(&f, "fallback");
+        assert_eq!(f.events(&sid, "session.created")[0]["baseline_tier"], "low");
+    }
+
+    fn register_claude_models(f: &Fixture) {
+        f.service.registry.register(ProviderEntry {
+            id: "anthropic".into(),
+            kind: "anthropic".into(),
+            base_url: String::new(),
+            models: vec!["claude-opus-5-5".into(), "claude-haiku-5-5".into()],
+            has_key: true,
+            provider: Some(f.model.clone()),
+        });
+    }
+
+    #[harness_fixture_test::test]
+    async fn unsupported_routes_skip_before_session_creation_and_explain_why() {
+        let f = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        register_claude_models(&f);
+        for (id, patch, expected) in [
+            (
+                "haiku",
+                json!({"main_model":"anthropic/claude-haiku-5-5","main_effort":"xhigh"}),
+                "xhigh",
+            ),
+            (
+                "persistent",
+                json!({"main_effort":"persistent"}),
+                "persistent",
+            ),
+            (
+                "missing",
+                json!({"main_model":"test/not-in-pool"}),
+                "test/not-in-pool",
+            ),
+            (
+                "child",
+                json!({"subagent_model":"test/two","subagent_effort":"persistent"}),
+                "子代理",
+            ),
+        ] {
+            let mut cfg = json!({"enabled":true,"limit":2,"root":dir.path()});
+            cfg.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            f.service
+                .features_set(
+                    &f.admin,
+                    cmd(id, json!({"scope":"machine","auto_makefun":cfg})),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                f.service.launch_makefun().await.unwrap_err().message,
+                "MAKEFUN_UNSUPPORTED_ROUTE"
+            );
+            let status = f.service.features_get(json!({})).unwrap();
+            assert!(status["auto_makefun"]["last_skip"]
+                .as_str()
+                .unwrap()
+                .contains(expected));
+            assert_eq!(
+                f.service.session_list(json!({})).unwrap()["items"],
+                json!([])
+            );
+        }
+        assert!(f.model.requests.lock().unwrap().is_empty());
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn configured_routes_reach_main_and_child_requests() {
+        let f = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        register_claude_models(&f);
+        let cfg = json!({"enabled":true,"limit":2,"root":dir.path(),"main_model":"anthropic/claude-opus-5-5","main_effort":"high",
+            "subagent_model":"test/one","subagent_effort":"low"});
+        f.service
+            .features_set(
+                &f.admin,
+                cmd("explicit", json!({"scope":"machine","auto_makefun":cfg})),
+            )
+            .await
+            .unwrap();
+        let read = f.service.features_get(json!({})).unwrap();
+        for field in [
+            "main_model",
+            "main_effort",
+            "subagent_model",
+            "subagent_effort",
+        ] {
+            assert_eq!(read["auto_makefun"][field], cfg[field]);
+        }
+        f.model.scripts.lock().unwrap().extend([
+            vec![ModelEvent::ToolCall{call_id:CallId::new("delegate"),name:"subagent".into(),
+                input:json!({"task":"inspect the workspace","background":false,"model":"test/two","thinking":"high"})}],
+            vec![ModelEvent::TextDelta{text:"child done".into()}],
+            vec![ModelEvent::TextDelta{text:"main done".into()}],
+        ]);
+        f.service.launch_makefun().await.unwrap();
+        let list = f.service.session_list(json!({})).unwrap();
+        let sid = list["items"][0]["session_id"].as_str().unwrap();
+        assert_eq!(f.finalized(sid).await["text"], "main done");
+        let requests = f.model.requests.lock().unwrap();
+        let main = &requests[0];
+        assert_eq!(
+            (
+                main.provider_id.as_str(),
+                main.model_id.as_str(),
+                main.thinking
+            ),
+            ("anthropic", "claude-opus-5-5", ThinkingLevel::High)
+        );
+        let child = requests
+            .iter()
+            .find(|r| r.session_id.as_str() != sid)
+            .unwrap();
+        assert_eq!(
+            (
+                child.provider_id.as_str(),
+                child.model_id.as_str(),
+                child.thinking
+            ),
+            ("test", "one", ThinkingLevel::Low)
+        );
     }
 
     #[harness_fixture_test::test]
@@ -384,6 +694,7 @@ mod tests {
                 enabled: false,
                 limit: 3,
                 root: None,
+                ..Settings::default()
             }
         );
         assert!(!rt.claim_makefun(now, true).unwrap());

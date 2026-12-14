@@ -80,6 +80,7 @@ impl SessionToolRunner {
             quota_notes: None,
             subagent_registry: None,
             child_slots: None,
+            makefun_child: None,
             hot_child_replies: Default::default(),
             mcp_host: None,
             workspace_root,
