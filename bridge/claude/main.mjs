@@ -283,6 +283,7 @@ export function createBridgeServer({
   };
 
   const onError = (err) => {
+    session.endHotGate('stdin_error');
     if (!stderr.writableEnded && !stderr.destroyed) {
       stderr.write(`[claude-bridge] stdin error: ${err?.message || err}\n`);
     }
@@ -308,6 +309,9 @@ export function createBridgeServer({
 export async function finishBridgeOnEof(server, { exit = (code) => process.exit(code), stderr = process.stderr } = {}) {
   let exitCode = 0;
   try {
+    // A keeper EOF is terminal (unlike a brain detaching from the keeper).
+    // Unblock callbacks before waiting on any dispatch that might depend on them.
+    server.session.endHotGate('stdin_eof');
     // Drain already queued writes first: an in-flight dispatch can itself be awaiting a stuck write.
     await server.flushStdout();
     await server.waitForInFlight();

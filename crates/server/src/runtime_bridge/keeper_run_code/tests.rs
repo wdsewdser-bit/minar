@@ -177,6 +177,85 @@ fn successor(f: &Fixture, wire: &Arc<Wire>) -> RuntimeService {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_keeper_run_code_unparked_abort_survives_restore_error() {
+    let f = Fixture::new();
+    let old = &f.service;
+    let wire = Arc::new(Wire::default());
+    let (sid, runner) = setup(&f, &wire);
+    let _guard = ResumeOnDrop(runner.clone());
+    *runner.policy_id.lock().unwrap() = "default".into();
+    let result = runner.execute_in_turn(
+        &RunId::new("original-run"), CallId::new("approval"), "run_code".into(),
+        json!({"code":"return 1", "rationale":"background approval", "background":true}),
+        CancellationToken::new(),
+    ).await;
+    assert!(!result.is_error, "{}", result.output);
+    let receipt: Value = serde_json::from_str(&result.output).unwrap();
+    let job = JobId::new(receipt["job_id"].as_str().unwrap());
+    until(|| !f.events(&sid, "permission.requested").is_empty()).await;
+    let permission = f.events(&sid, "permission.requested")[0]["permission_id"].as_str().unwrap().to_owned();
+
+    // A live SDK turn acknowledges arm but never emits hot_parked. Only a
+    // matching release lets it send its next model message and finish.
+    let script = f._dir.path().join("unparked.mjs");
+    std::fs::write(&script, r#"
+import readline from 'node:readline';
+const emit = x => console.log(JSON.stringify(x));
+const event = (event, data) => emit({type:'event',event,data});
+let armed;
+readline.createInterface({input:process.stdin}).on('line', line => {
+  const {op,id,params} = JSON.parse(line);
+  if (op === 'hot_arm') armed = params.deploy_id;
+  const result = op === 'initialize' ? {state:'Idle',selfcheck:{sdk:{available:true},preferred_transport:'sdk',warnings:[]}}
+    : {accepted:true, armed:!!armed};
+  emit({type:'response',id,ok:true,result});
+  if (op !== 'hot_release' || params.deploy_id !== armed) return;
+  event('stream_message',{type:'assistant',session_id:'sdk',message:{id:'after',content:[{type:'text',text:'continued'}]}});
+  event('stream_message',{type:'result',session_id:'sdk',subtype:'success',is_error:false});
+  event('state_changed',{to:'Idle'});
+});
+"#).unwrap();
+    let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+    }));
+    old.registry.set_claude_bridge(bridge.clone());
+    let mut stream = bridge.run_turn(&sid, "sdk-run", "claude-fixture", f._dir.path().to_string_lossy(),
+        vec![], "fixture", None, ThinkingLevel::Off, CancellationToken::new()).await.unwrap();
+    let cancel = CancellationToken::new();
+    let _cancelling = bridge.run_turn("cancelling", "other-run", "claude-fixture", f._dir.path().to_string_lossy(),
+        vec![], "fixture", None, ThinkingLevel::Off, cancel.clone()).await.unwrap();
+    until(|| bridge.hot_active_turns().len() == 2).await;
+    let gate = crate::HotWriteGate::default();
+    let reason = old.hot_fence_with_deadline(82, &gate, Duration::from_millis(500)).await.unwrap_err();
+    assert!(reason.contains("batch rendezvous deadline") && reason.contains("park session_id="), "{reason}");
+    // Cancellation cannot make the second transport ineligible for release.
+    cancel.cancel();
+    until(|| bridge.is_turn_cancelling("cancelling")).await;
+    assert_eq!(runner.keeper_programs(true), [job.clone()]);
+    // Inject a second failure in the first abort step, before bridge release.
+    *old.hot_detached_tools.lock().unwrap() = old.detach_keeper_tools().unwrap();
+    let keeper = old.registry.keeper_tools.lock().unwrap().take();
+    let error = old.hot_abort(82, None, &reason).await.unwrap_err();
+    *old.registry.keeper_tools.lock().unwrap() = keeper;
+    gate.reopen();
+    assert_eq!(error, "restore keeper tools: keeper tools were not configured");
+    until(|| !bridge.has_active_turn("cancelling")).await;
+    assert!(!old.hot_drain.load(Ordering::Acquire));
+    assert!(runner.keeper_programs(true).is_empty());
+    old.permissions.reply(&f.admin, &permission, PermissionDecisionKind::Once).unwrap();
+    until(|| runner.jobs.is_settled(&job)).await;
+    assert_eq!(runner.jobs.get(&job).unwrap().state, JobState::Succeeded);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(event) = stream.next().await {
+            if matches!(event.unwrap(), BackendEvent::Model(ModelEvent::TextDelta { text }) if text == "continued") { return; }
+        }
+        panic!("bridge ended without continuing");
+    }).await.unwrap();
+    bridge.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hot_keeper_run_code_concurrent_cancel_approval_and_deadline() {
     let f = Fixture::new();
     let old = &f.service;

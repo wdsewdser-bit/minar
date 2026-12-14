@@ -44,10 +44,12 @@ pub(super) fn rejection_key(sid: &str) -> String {
 // Only the run that consumed quota.wrap (or a typed rejection) is a source.
 // Later background receipts do not replace it. New user work, a stop, an
 // uncertain operation, or a changed session choice must stop the handoff.
+// SQLite otherwise starts with SCAN first USING INDEX event_run even when
+// quota_wait is empty. Keep the small candidate set ahead of both event lookups.
 const READY: &str = "
     SELECT w.session_id,r.id,w.reset_at_ms
-    FROM quota_wait w JOIN session s ON s.id=w.session_id
-    JOIN run r ON r.session_id=s.id AND r.id=CASE WHEN w.rejected THEN (
+    FROM quota_wait w CROSS JOIN session s ON s.id=w.session_id
+    CROSS JOIN run r ON r.session_id=s.id AND r.id=CASE WHEN w.rejected THEN (
         SELECT json_extract(value_json,'$.run') FROM meta WHERE key='persistent_quota_rejection:'||s.id
           AND json_extract(value_json,'$.account')=w.account
           AND json_extract(value_json,'$.reset')=w.reset_at_ms)
@@ -65,8 +67,8 @@ const READY: &str = "
           AND json_extract(warning.payload_json,'$.reset_at_ms')=w.reset_at_ms
         WHERE f.stream_id=s.id AND f.type='run.finished' AND json_extract(f.payload_json,'$.reason')='quota_paused'
           AND n.reset_at_ms=w.reset_at_ms ORDER BY f.seq DESC LIMIT 1)) END
-    JOIN event e ON e.run_id=r.id AND e.stream_id=s.id AND e.type='run.finished'
-    JOIN event first ON first.run_id=r.id AND first.stream_id=s.id AND first.type='run.started'
+    CROSS JOIN event e INDEXED BY event_run_finished ON e.run_id=r.id AND e.stream_id=s.id AND e.type='run.finished'
+    CROSS JOIN event first INDEXED BY event_run ON first.run_id=r.id AND first.stream_id=s.id AND first.type='run.started'
     JOIN checkpoint c ON c.id=s.active_checkpoint_id AND c.session_id=s.id
     WHERE w.account=?1 AND w.provider_id='chatgpt' AND w.model_id=?2 AND w.reset_at_ms>?3
       AND (?5 IS NULL OR w.session_id=?5)
@@ -101,6 +103,22 @@ const READY: &str = "
                       AND (?4 IS NULL OR n.id!=?4)
                       AND (n.delivered_at IS NULL OR json_extract(n.payload,'$.team_retry_account')=w.account))
     ORDER BY e.gseq LIMIT 1";
+
+#[cfg(test)]
+#[harness_fixture_test::test]
+async fn persistent_quota_boundary_does_not_scan_event_history() {
+    let f = crate::runtime_bridge::w11_review_tests::Fixture::new();
+    let plan = f.service.store.read_with(|db| {
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {READY}"))?;
+        let rows = stmt.query_map(("gpt:test", MODEL, 0_i64, None::<&str>, None::<&str>),
+            |row| row.get::<_, String>(3))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }).unwrap();
+    for alias in ["e", "first"] {
+        assert!(plan.iter().any(|step| step.starts_with(&format!("SEARCH {alias} "))), "{plan:#?}");
+    }
+    f.shutdown().await;
+}
 
 fn boundary(
     db: &rusqlite::Connection,

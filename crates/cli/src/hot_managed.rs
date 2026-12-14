@@ -397,6 +397,7 @@ impl Manager {
                 old.control_uncertain = true;
                 let replies = old.output.clone();
                 let active = self.active.clone();
+                let broker = self.broker.clone();
                 tokio::spawn(async move {
                     if let Some(send) = pending_send {
                         if let Err(e) = send.await {
@@ -405,6 +406,7 @@ impl Manager {
                         }
                     }
                     let reply = Peer::read_from(&replies).await;
+                    broker.release_all(id, None, "", GateDecision::Release).await;
                     let mut slot = active.lock().await;
                     let Some(old) = slot.as_mut().filter(|p| Arc::ptr_eq(&p.output, &replies)) else { return };
                     let Ok(msg) = reply else { return };
@@ -421,6 +423,7 @@ impl Manager {
                 return Err(reason);
             }
             if let Err(reason) = result.unwrap() {
+                self.broker.release_all(id, None, "", GateDecision::Release).await;
                 self.book.finish(
                     id,
                     DeployStatus::NotSwitched {
@@ -449,7 +452,6 @@ impl Manager {
                 candidate: None,
                 replacement: None,
                 destination,
-                released: false,
                 old_known_serving: true,
                 fence_reply_pending: false,
                 pending_confirmation: None,
@@ -525,13 +527,10 @@ impl Manager {
                     }
                     _ => unreachable!(),
                 };
-                // After GO, the next request must see a serving process first.
-                if p.released {
-                    manager
-                        .broker
-                        .release_all(id, p.deployer.as_deref(), &line, GateDecision::Release)
-                        .await;
-                }
+                // A pre-detach abort may have lost the brain's RPC or its turn
+                // registration. Also release keeper-owned relays on refusal;
+                // the bridge matches the deployment id and release is idempotent.
+                manager.broker.release_all(id, p.deployer.as_deref(), &line, GateDecision::Release).await;
                 *slot = p.active.take();
             }
         });
@@ -579,7 +578,6 @@ struct Deployment {
     active: Option<Peer>,
     candidate: Option<Peer>,
     replacement: Option<Peer>,
-    released: bool,
     old_known_serving: bool,
     /// The fence was sent but its reply, ok or not, has not been read yet.
     fence_reply_pending: bool,
@@ -693,7 +691,6 @@ impl Participants for Deployment {
         }
         self.active.take();
         self.manager.broker.reap_unfenced(self.id).await;
-        self.released = true;
         Ok(manifest)
     }
     async fn resume_old_after_refusal(&mut self, reason: &str) -> Phase {
@@ -929,7 +926,7 @@ pub(crate) async fn serve_brain(
                         cmd["line"].as_str().unwrap_or("deployment not switched"),
                     )
                     .await;
-                if result.is_ok() { ingress.reopen(); }
+                ingress.reopen();
                 reply(result)
             }
             Some("resume_native") => reply(runtime.hot_resume_native(

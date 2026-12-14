@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ClaudeBridgeSession } from '../session.mjs';
+import { finishBridgeOnEof } from '../main.mjs';
 
 for (const scenario of ['release', 'timeout', 'early', 'terminate', 'early-terminal']) {
   test('keeper gate: ' + scenario, {timeout:3000}, async () => {
@@ -58,6 +59,80 @@ for (const scenario of ['release', 'timeout', 'early', 'terminate', 'early-termi
     } finally { nextBatch.resolve(); await session.stop(); }
   });
 }
+
+for (const scenario of ['unparked abort', 'lost release', 'overlapping hooks']) {
+  test('background run_code continues after ' + scenario, { timeout: 3000 }, async t => {
+    const start = Promise.withResolvers(), parked = Promise.withResolvers();
+    const events = [];
+    const session = new ClaudeBridgeSession({ channel:'sdk',
+      selfCheckFn: async () => ({preferred_transport:'sdk'}),
+      emitEvent(e) { events.push(e); if (e.event === 'hot_parked') parked.resolve(); },
+      sdkQuery: ({options}) => (async function*() {
+        yield {type:'system',subtype:'init',session_id:'fixture'};
+        const hook = options.hooks.PostToolBatch[0].hooks[0];
+        await start.promise;
+        const background = hook({session_id:'fixture',tool_calls:[{tool_use_id:'job',
+          tool_name:'mcp__harness__run_code',tool_response:{job_id:'bg',background:true}}]});
+        const next = () => hook({session_id:'fixture',tool_calls:[{tool_use_id:'read'}]});
+        if (scenario === 'overlapping hooks') await Promise.all([background,next()]);
+        else { await background; await next(); }
+        yield {type:'assistant',message:{id:'continued',content:[{type:'text',text:'continued'}]}};
+        yield {type:'result',subtype:'success',session_id:'fixture',is_error:false};
+      })(),
+    });
+    try {
+      await session.initialize();
+      const turn = await session.sendTurn({turn_id:'run',prompt:'fixture',poll_quota:false});
+      if (scenario === 'lost release') t.mock.timers.enable({apis:['setTimeout']});
+      const params = {deploy_id:42,turn_id:'run'};
+      assert.ok(session.hotArm(params).armed);
+      if (scenario === 'unparked abort') {
+        assert.ok(session.hotRelease({...params,line:'batch rendezvous deadline'}).released);
+        assert.equal(session.activeTurn.hotGate, undefined);
+      }
+      start.resolve();
+      if (scenario !== 'unparked abort') {
+        await parked.promise;
+        await new Promise(resolve => setImmediate(resolve));
+        if (scenario === 'lost release') t.mock.timers.tick(300_000);
+        else assert.ok(session.hotRelease(params).released);
+      }
+      await turn.completion;
+      assert.equal(events.filter(e=>e.event==='hot_parked').length, scenario === 'unparked abort' ? 0 : 1);
+      assert.ok(events.some(e=>e.event==='stream_message' && e.data.message?.id==='continued'));
+    } finally { start.resolve(); await session.stop(); }
+  });
+}
+
+test('keeper EOF unblocks the host fence and parked batch before draining dispatches', {timeout:3000}, async () => {
+  const armed = Promise.withResolvers(), parked = Promise.withResolvers();
+  const session = new ClaudeBridgeSession({channel:'sdk',
+    selfCheckFn: async () => ({preferred_transport:'sdk'}),
+    emitEvent(e) { if (e.event === 'hot_parked') parked.resolve(); },
+    sdkQuery: ({options}) => (async function*() {
+      yield {type:'system',subtype:'init',session_id:'fixture'};
+      await armed.promise;
+      const decision = await options.hooks.PostToolBatch[0].hooks[0]({session_id:'fixture'});
+      assert.equal(decision.continue, false);
+      yield {type:'result',subtype:'success',session_id:'fixture',is_error:false};
+    })(),
+  });
+  try {
+    await session.initialize();
+    const turn = await session.sendTurn({prompt:'fixture',poll_quota:false});
+    assert.ok(session.hotArm({deploy_id:43}).armed);
+    armed.resolve();
+    await parked.promise;
+    await session.hotFreeze({deploy_id:43});
+    const fence = session.activeTurn.hotGate.hostRelease.promise;
+    let code;
+    await finishBridgeOnEof({session, cleanup() {}, async flushStdout() {}, async waitForInFlight() {
+      assert.equal(await fence, false);
+      await turn.completion;
+    }}, {exit: result => { code = result; }});
+    assert.equal(code, 0);
+  } finally { armed.resolve(); await session.stop(); }
+});
 
 test('the fence drains a late window.observe and defers the next buffered observe until release', {timeout:3000}, async t => {
   const armed = Promise.withResolvers(), parked = Promise.withResolvers();
