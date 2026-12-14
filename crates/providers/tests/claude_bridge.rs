@@ -2249,3 +2249,46 @@ fn hot_ready_reserves_the_existing_transport_without_spawning_reading_or_killing
     assert!(bridge.prepare_running_batch("missing").is_err());
     drop(bridge.prepare_running_batch("retained").unwrap());
 }
+
+#[tokio::test]
+async fn reset_waits_for_background_close_before_respawning_same_keeper_bridge() {
+    // Mirrors the keeper: session:<id> stays registered until its kill (bridge_stop) runs.
+    struct KeeperLike { inner: MockClaudeBridgeRunner, live: Arc<Mutex<std::collections::HashSet<String>>> }
+    impl ClaudeBridgeRunner for KeeperLike {
+        fn spawn_session(&self, sid: &str, node: &Path, script: &Path, cwd: &Path, env: &[(String, String)]) -> Result<SpawnedClaudeBridge, ProviderError> {
+            let id = format!("session:{sid}");
+            if !self.live.lock().unwrap().insert(id.clone()) {
+                return Err(ProviderError::Transport { message: "Claude keeper: bridge already exists".into(), retryable: false });
+            }
+            let mut spawned = self.inner.spawn(node, script, cwd, env)?;
+            let (inner_kill, live) = (spawned.kill.clone(), self.live.clone());
+            spawned.kill = Arc::new(move || { inner_kill(); live.lock().unwrap().remove(&id); });
+            Ok(spawned)
+        }
+        fn spawn(&self, node: &Path, script: &Path, cwd: &Path, env: &[(String, String)]) -> Result<SpawnedClaudeBridge, ProviderError> {
+            self.inner.spawn(node, script, cwd, env)
+        }
+    }
+    let runner = Arc::new(KeeperLike {
+        inner: MockClaudeBridgeRunner::new(Arc::new(|req, emit| match req["op"].as_str().unwrap_or("") {
+            "initialize" => regression_init(req, emit),
+            "send_turn" => { regression_ack(req, emit); regression_complete(emit, "anchor"); }
+            // The old bridge is slow to answer shutdown, so the close runs in the background for a while.
+            "shutdown" => std::thread::sleep(std::time::Duration::from_millis(300)),
+            _ => regression_ack(req, emit),
+        })),
+        live: Arc::default(),
+    });
+    let mut cfg = regression_config();
+    cfg.shutdown_timeout = std::time::Duration::from_secs(2);
+    let bridge = ClaudeBridge::with_runner(cfg, runner);
+    for prompt in ["first", "after-reset"] {
+        let stream = bridge
+            .run_turn("reset", prompt, "haiku", ".", vec![], prompt, None, ThinkingLevel::Low, CancellationToken::new())
+            .await
+            .unwrap_or_else(|e| panic!("{prompt}: {e}"));
+        assert!(regression_drain(stream).await.iter().any(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+        // Context handoff / model switch: drop the native conversation, then start right away.
+        bridge.close_session("reset");
+    }
+}
