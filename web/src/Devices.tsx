@@ -1,4 +1,4 @@
-import { visibleTimer } from "./visibility.ts";
+import { visibleClock } from "./visibility.ts";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, untrack } from "solid-js";
 import { qrSvg } from "./qr.ts";
 import {
@@ -72,7 +72,7 @@ export function Devices(props: DevicesProps) {
 
   createEffect(() => {
     if (!pair() || expired()) return;
-    onCleanup(visibleTimer(() => setNowMs(Date.now()), 1000));
+    onCleanup(visibleClock(() => setNowMs(Date.now()), 1000));
   });
 
   // Connecting only refreshes the list; the button owns pair creation.

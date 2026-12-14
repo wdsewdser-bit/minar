@@ -75,17 +75,25 @@ export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "
   return pref;
 }
 
-export function applyTheme(pref: ThemePref = themePref()): void {
+let preview: { theme: ThemePref; accent: AccentPref } | undefined;
+
+/** Preview changes only the document, never the saved preferences. */
+export function previewAppearance(draft?: { theme: ThemePref; accent: AccentPref }) {
+  preview = draft;
+  applyTheme();
+}
+
+export function applyTheme(pref: ThemePref = preview?.theme ?? themePref()): void {
   if (typeof document === "undefined") return;
   const light = typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
   document.documentElement.dataset.theme = resolveTheme(pref, light);
-  document.documentElement.dataset.accent = accentPref();
+  document.documentElement.dataset.accent = preview?.accent ?? accentPref();
 }
 
 export function setThemePref(pref: ThemePref): void {
   setThemeSignal(pref);
   try { globalThis.localStorage?.setItem(THEME_KEY, pref); } catch { /* 隐私模式忽略 / ignore private mode */ }
-  applyTheme(pref);
+  applyTheme();
 }
 
 /** 语言开关目前只是占位：界面只提供中文 / Language switch is a placeholder; only Chinese is shipped. */

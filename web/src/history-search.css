@@ -9,5 +9,12 @@
 .history-body { margin: 0; max-height: min(42dvh, 26rem); overflow: auto; padding: var(--s2); line-height: 1.5; }
 .history-back { align-self: flex-start; display: inline-flex; align-items: center; gap: var(--s1); }
 .history-jump-focus { outline: 2px solid var(--ac); outline-offset: 2px; }
+.session-find {
+  position: sticky; top: var(--s2); z-index: 3; display: flex; align-items: center; gap: var(--s1);
+  width: min(100%, 26rem); margin-left: auto; padding: var(--s1); border-radius: 8px;
+  background: var(--surface); box-shadow: 0 2px 12px #0003;
+}
+.session-find input { flex: 1; min-width: 0; }
+.session-find [role=status] { font-variant-numeric: tabular-nums; color: var(--sub); }
 .history-hit-meta, .history-hit { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .history-search input[type=checkbox] { width: auto; margin-right: 4px; }

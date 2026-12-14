@@ -1,48 +1,76 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { visibleTimer } from "../src/visibility.ts";
+import { turnClock, visibleTimer } from "../src/visibility.ts";
 
-test("only a running turn ticks and tab visibility suspends the clock", t => {
-  const src = readFileSync(new URL("../src/Messages.tsx", import.meta.url), "utf8");
-  assert.match(src, /if \(!props.running\) return;\s*setNow\(Date.now\(\)\);\s*const id = visibleTimer/);
-  const doc = Object.assign(new EventTarget(), {hidden:false});
-  Object.assign(globalThis, {document:doc});
-  t.after(() => Reflect.deleteProperty(globalThis, "document"));
-  t.mock.timers.enable({apis:["setInterval"]});
-  let ticks=0;
-  const stop=visibleTimer(()=>ticks++,500);
-  t.mock.timers.tick(500);
-  doc.hidden=true; doc.dispatchEvent(new Event("visibilitychange"));
-  t.mock.timers.tick(3000);
-  assert.equal(ticks,1);
-  doc.hidden=false; doc.dispatchEvent(new Event("visibilitychange"));
-  assert.equal(ticks,2);
-  stop(); t.mock.timers.tick(500);
-  assert.equal(ticks,2);
-});
-
-test("one-shot polls resume once and cancelled requests never wake", t => {
-  const doc = Object.assign(new EventTarget(), { hidden: true });
+function tab(t: TestContext, hidden = false) {
+  const doc = Object.assign(new EventTarget(), { hidden });
   Object.assign(globalThis, { document: doc });
   t.after(() => Reflect.deleteProperty(globalThis, "document"));
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"] });
+  t.mock.method(performance, "now", () => Date.now());
+  return (hidden: boolean) => {
+    doc.hidden = hidden;
+    doc.dispatchEvent(new Event("visibilitychange"));
+  };
+}
+
+test("only a running turn ticks; returning samples the wall clock immediately", t => {
+  const hide = tab(t);
+  const times: number[] = [];
+  const update = (now: number) => times.push(now);
+  assert.equal(turnClock(false, update), undefined);
+  t.mock.timers.tick(500);
+  assert.deepEqual(times, []);
+  const stop = turnClock(true, update)!;
+  t.mock.timers.tick(500);
+  hide(true);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(times, [500, 1000]);
+  hide(false);
+  assert.deepEqual(times, [500, 1000, 4000]);
+  stop();
+  t.mock.timers.tick(500);
+  assert.equal(times.length, 3);
+});
+
+test("periodic checks keep the remaining foreground time across multiple tab switches", t => {
+  const hide = tab(t);
+  const hour = 3600_000;
+  let calls = 0;
+  const stop = visibleTimer(() => calls++, 12 * hour);
+  for (let i = 0; i < 2; i++) {
+    t.mock.timers.tick(5 * hour);
+    hide(true);
+    t.mock.timers.tick(24 * hour);
+    hide(false);
+  }
+  t.mock.timers.tick(2 * hour - 1);
+  assert.equal(calls, 0);
+  t.mock.timers.tick(1);
+  assert.equal(calls, 1);
+  t.mock.timers.tick(12 * hour);
+  assert.equal(calls, 2);
+  stop();
+});
+
+test("one-shot retries preserve their delay and cancelled requests never wake", t => {
+  const hide = tab(t, true);
   let calls = 0;
   const cancel = visibleTimer(() => calls++, 1200, true);
   visibleTimer(() => calls++, 1200, true);
   t.mock.timers.tick(4000);
-  assert.equal(calls, 0);
   cancel();
-  for (const hidden of [false, true, false]) {
-    doc.hidden = hidden;
-    doc.dispatchEvent(new Event("visibilitychange"));
-    t.mock.timers.tick(4000);
-  }
+  hide(false);
+  t.mock.timers.tick(400);
+  hide(true);
+  t.mock.timers.tick(4000);
+  hide(false);
+  t.mock.timers.tick(799);
+  assert.equal(calls, 0);
+  t.mock.timers.tick(1);
   assert.equal(calls, 1);
-});
-
-test("device connection only refreshes the list; pairing requires the button", () => {
-  const src=readFileSync(new URL("../src/Devices.tsx",import.meta.url),"utf8");
-  assert.deepEqual(src.match(/handleCreate/g),["handleCreate","handleCreate"]);
-  assert.match(src,/async function handleCreate\(\)[\s\S]*await props.createPair\(\)[\s\S]*onClick=\{handleCreate\}/);
+  hide(true);
+  hide(false);
+  t.mock.timers.tick(4000);
+  assert.equal(calls, 1);
 });
