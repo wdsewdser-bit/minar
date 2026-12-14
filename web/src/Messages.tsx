@@ -1,8 +1,8 @@
 import { createLogMemo } from "./state.tsx";
-import { visibleTimer } from "./visibility.ts";
+import { turnClock } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
+import { For, Index, Match, Show, Switch, createEffect, createMemo, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { copyText } from "./clipboard.ts";
 import { copyMessageText } from "./interactionCore.ts";
@@ -56,36 +56,41 @@ export function revealMessage(root: ParentNode, messageId: string): HTMLElement 
  */
 function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinned: boolean; children: JSX.Element }) {
   if (isServer || typeof IntersectionObserver === "undefined") return <div class="msg-slot">{props.children}</div>;
-  const [near, setNear] = createSignal(props.initial);
-  const mounted = () => props.pinned || near();
+  const [mounted, setMounted] = createSignal(props.initial || props.pinned);
+  // Keep the last intersection independent of pinning: unpinning produces no new IO event.
+  let near = props.initial;
   let el!: HTMLDivElement;
   let root: HTMLElement | null = null;
-  // 常驻期间也算“近”：失去常驻后只有观察器判定远离才卸载，卸载前一定量过高度 / Pinned counts as near, so unmounting always goes through hide().
-  createEffect(() => { if (props.pinned) setNear(true); });
   const show = () => {
-    if (near()) return;
+    if (mounted()) return;
     const slotTop = el.getBoundingClientRect().top;
     const viewTop = root ? root.getBoundingClientRect().top : 0;
     // 贴底跟随时补偿后要重新贴底，否则 TimelineFollow 会当成用户上滚 / While following the bottom, stay at the bottom after the change.
     const atBottom = !!root && root.scrollHeight - root.clientHeight - root.scrollTop <= 2;
-    setNear(true);
+    setMounted(true);
     const adjust = props.win.mount(props.id, el.getBoundingClientRect().height, slotTop, viewTop);
     if (!root) return;
     if (atBottom) root.scrollTop = root.scrollHeight;
     else if (adjust) root.scrollTop += adjust;
   };
   const hide = () => {
-    if (!near() || props.pinned) return;
+    if (!mounted() || props.pinned) return;
     props.win.unmount(props.id, el.getBoundingClientRect().height);
-    setNear(false);
+    setMounted(false);
   };
   onMount(() => {
     root = el.closest<HTMLElement>(".messages-scroll");
     // 跳转时同步渲染：revealMessage 发这个事件 / Synchronous reveal for jumps.
     el.addEventListener(SLOT_REVEAL_EVENT, show);
     onCleanup(() => el.removeEventListener(SLOT_REVEAL_EVENT, show));
-    if (!root) { setNear(true); return; }
-    onCleanup(observeSlot(root, el, (isNear) => (isNear ? show() : hide())));
+    if (!root) { setMounted(true); return; }
+    onCleanup(observeSlot(root, el, isNear => {
+      near = isNear;
+      if (near) show(); else hide();
+    }));
+    createEffect(on(() => props.pinned, pinned => {
+      if (pinned) show(); else if (!near) hide();
+    }, { defer: true }));
   });
   return <div class="msg-slot" ref={el} data-slot={mounted() ? "live" : "idle"}>
     <Show when={mounted()} fallback={<div class="msg-slot-idle" data-message-id={props.id} style={{ height: `${props.win.placeholder(props.id)}px` }} />}>
@@ -110,6 +115,8 @@ export const roleLabel = (role: string | undefined) => ROLE_LABELS[role ?? "assi
 const thinkingFoldId = (messageId: string) => `think:${messageId}`;
 
 export interface MessageListProps {
+  finding?: boolean;
+  onCloseFind?: () => void;
   session: SessionView | null;
   showTurnQuota?: boolean;
   turnQuotaReadings?: import("./types.ts").TurnQuotaReadings;
@@ -187,6 +194,76 @@ export function hasVisibleContent(m: TimelineMessage): boolean {
 /** 消息时间线：按 message_id 渲染，流式更新不重建已有节点 / Timeline keyed by message_id. */
 const EMPTY_EVENTS: DurableEvent[] = [];
 const EMPTY_MESSAGES: TimelineMessage[] = [];
+
+interface FindRow { slot: string; part?: string; text: string }
+
+/** Index the displayed bodies, not the DOM or the duplicate final-message footers. */
+export function loadedMessageRows(ids: string[], messages: Map<string, TimelineMessage>, footers: Set<string>,
+  turns: Map<string, DurableEvent[]>, live: Map<string, LiveBlock>): FindRow[] {
+  const rows: FindRow[] = [];
+  for (const slot of ids) {
+    const text = messages.get(slot)?.text;
+    if (text && !footers.has(slot)) rows.push({ slot, text });
+    const events = turns.get(slot);
+    if (!events?.some(e => e.type === "message.part")) continue;
+    for (const segment of turnFlow(events)) {
+      if (segment.kind === "text") rows.push({ slot, part: segment.key, text: segment.text });
+    }
+  }
+  for (const [slot, block] of live) if (block.text) rows.push({ slot, text: block.text });
+  return rows;
+}
+
+function SessionFind(props: { rows: FindRow[]; close: () => void }) {
+  let bar!: HTMLDivElement;
+  const [query, setQuery] = createSignal("");
+  const [index, setIndex] = createSignal(0);
+  const rows = createMemo(() => props.rows);
+  const hits = createMemo(() => {
+    const q = query().trim().toLowerCase();
+    return q ? rows().filter(row => row.text.toLowerCase().includes(q)) : [];
+  });
+  const current = () => Math.min(index(), hits().length - 1);
+  const move = (by: number) => {
+    const n = hits().length;
+    if (n) setIndex((current() + by + n) % n);
+  };
+  const selected = createMemo(() => hits()[current()], undefined, {
+    equals: (a, b) => a?.slot === b?.slot && a?.part === b?.part,
+  });
+  createEffect(() => {
+    const hit = selected();
+    if (!hit) return;
+    let target: HTMLElement | null = null;
+    const frame = requestAnimationFrame(() => {
+      const root = bar.closest(".timeline-content");
+      if (!root) return;
+      const message = revealMessage(root, hit.slot);
+      if (!message) return;
+      target = hit.part ? message.closest(".msg-slot")?.querySelector<HTMLElement>(
+        `[data-flow-part="${CSS.escape(hit.part)}"]`) ?? message : message;
+      const fold = target.querySelector<HTMLDetailsElement>("details.tool-result, details.raw");
+      if (fold) fold.open = true;
+      target.classList.add("history-jump-focus");
+      target.scrollIntoView({ block: "center" });
+    });
+    onCleanup(() => {
+      cancelAnimationFrame(frame);
+      target?.classList.remove("history-jump-focus");
+    });
+  });
+  return <div class="session-find" ref={bar} role="search" aria-label="会话内查找" onKeyDown={e => {
+    if (e.isComposing) return;
+    if (e.key === "Escape") { e.preventDefault(); props.close(); }
+    if (e.key === "Enter" && e.target instanceof HTMLInputElement) { e.preventDefault(); move(e.shiftKey ? -1 : 1); }
+  }}>
+    <input aria-label="查找已加载的消息" placeholder="查找已加载的消息" onInput={e => { setIndex(0); setQuery(e.currentTarget.value); }} />
+    <span role="status">{current() + 1}/{hits().length}</span>
+    <button type="button" class="icon-btn" aria-label="上一个" disabled={!hits().length} onClick={() => move(-1)}>↑</button>
+    <button type="button" class="icon-btn" aria-label="下一个" disabled={!hits().length} onClick={() => move(1)}>↓</button>
+    <button type="button" class="icon-btn" aria-label="关闭查找" onClick={props.close}>×</button>
+  </div>;
+}
 
 export function MessageList(props: MessageListProps) {
   const events = createLogMemo(() => props.session?.events ?? EMPTY_EVENTS);
@@ -299,6 +376,9 @@ export function MessageList(props: MessageListProps) {
 
   return (
     <>
+      <Show when={props.finding}>
+        <SessionFind rows={loadedMessageRows(ids(), byId(), footers(), turns().byAnchor, live())} close={() => props.onCloseFind?.()} />
+      </Show>
       <Show when={props.noProvider}>
         <div class="empty-state">
           <Icon name="server" size={22} />
@@ -413,7 +493,7 @@ export function MessageList(props: MessageListProps) {
         </For>
         <For each={[...live().keys()]}>
           {(id) => <Show when={live().get(id)}>{(block) => (
-            <article class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} title={`流式块 rev ${block().rev}`}>
+            <article data-message-id={id} class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} title={`流式块 rev ${block().rev}`}>
               <span class="sr-only">{roleLabel(block().role)}：</span>
               <Thinking reasoning={block().reasoning} live foldId={thinkingFoldId(id)} scrollPositions={thinkingScroll} />
               <div class="msg-body"><Markdown text={block().text} /></div>
@@ -608,9 +688,8 @@ function TurnBody(props: { truncation?: import("./truncationCore.ts").Truncation
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
   createEffect(() => {
-    if (!props.running) return;
-    setNow(Date.now());
-    const id = visibleTimer(() => setNow(Date.now()), 500); onCleanup(() => id());
+    const stop = turnClock(props.running, setNow);
+    if (stop) onCleanup(stop);
   });
   const events = createLogMemo(() => props.events);
   const pending = createMemo(() => props.pending);
@@ -704,7 +783,7 @@ function TurnBody(props: { truncation?: import("./truncationCore.ts").Truncation
             {(id) => {
               const seg = createMemo(() => flow().get(id));
               return <Show when={seg()}>{(s) => (
-                <Switch fallback={<div class="msg-body"><Markdown text={(s() as { text: string }).text} /></div>}>
+                <Switch fallback={<div class="msg-body" data-flow-part={s().key}><Markdown text={(s() as { text: string }).text} /></div>}>
                   <Match when={s().kind === "tool"}>
                     <Show when={toolActivity(callData().get((s() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle || !!props.runEnded?.((s() as { callId: string }).callId), !!props.inBackground?.((s() as { callId: string }).callId))} now={now()} /></div>}</Show>
                   </Match>

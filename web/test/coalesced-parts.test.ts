@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createInitialState, needsPartBaseline, reduceState } from "../src/stateCore.ts";
+import { HarnessRpcClient, readArchivedSession } from "../src/rpcCore.ts";
 import type { DurableEvent } from "../src/types.ts";
 import { getSessionTimelineProjection, pendingTurnTails, turnFlow } from "../src/turnCore.ts";
 
@@ -77,7 +78,7 @@ test("a crossing legacy aggregate requests an authoritative baseline instead of 
   assert.equal(needsPartBaseline(state.sessions.s, part(3, "ABC", 1)), false);
 });
 
-test("opening an archive replaces crossing cached ranges after all pages arrive", () => {
+test("opening an archive replaces crossing cached ranges after all pages arrive", async () => {
   const act = (timeline: DurableEvent[]) => ({ type: "baseline.commit" as const, logEpoch: "epoch", baseline: {
     subscriptionKey: "active", cutGseq: "4", sessionIds: ["s"], timeline, liveBlocks: [],
   }});
@@ -85,15 +86,25 @@ test("opening an archive replaces crossing cached ranges after all pages arrive"
   state = reduceState(state, { type: "session.directory_synced", items: [{ session_id: "s", title: "archive title", archived: true, last_event_gseq: "5", seq: "5" }] });
   const before = state.sessions.s;
   assert.equal(before.archived, true);
-  const cursor = state.cursor;
-  state = reduceState(state, { type: "session.history_loaded", sessionId: "s", events: [part(3, "AB", 1), part(5, "CD", 4)] });
+  const client = new HarnessRpcClient({ url: "ws://localhost" });
+  client.handleRawMessage(JSON.stringify({ method: "subscription.watermark", params: {subscription_key:"active", log_epoch:"epoch", gseq:"4"} }));
+  const cursor = client.appliedCursor;
+  assert.equal(cursor?.gseq, "4");
+  let pages = 0;
+  client.call = (async () => ++pages === 1
+    ? {events: [part(3, "AB", 1)], through_seq: "5", next_cursor: "3"}
+    : {events: [part(5, "CD", 4)], through_seq: "5", next_cursor: null}) as HarnessRpcClient["call"];
+  await readArchivedSession(client, "s", () => true, events => {
+    assert.equal(pages, 2);
+    state = reduceState(state, { type: "session.history_loaded", sessionId: "s", events });
+  });
   assert.deepEqual(state.sessions.s.events.map(e => e.data.text), ["AB", "CD"]);
   assert.deepEqual(state.sessions.s.seenEventIds, { e3: true, e5: true });
   assert.deepEqual(state.sessions.s.seenGseqs, { 3: true, 5: true });
   assert.deepEqual(before.events.map(e => e.data.text), ["A", "BC"]);
   assert.equal(state.sessions.s.title, "archive title");
   assert.equal(state.sessions.s.archived, true);
-  assert.equal(state.cursor, cursor);
+  assert.equal(client.appliedCursor, cursor);
 });
 
 test("authoritative baseline keeps hydrated text only for the same finalized event ID", () => {

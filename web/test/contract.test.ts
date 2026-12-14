@@ -679,23 +679,26 @@ test("older pages use a fixed exclusive bound and merge around live events witho
   const recent = makeEvent("9", "9", "input.enqueued", { input_id: "recent", text: "recent" });
   const live = makeEvent("10", "10", "input.enqueued", { input_id: "live", text: "live" });
   const requests: Record<string, unknown>[] = [];
-  const client = { call: async (_: string, params: Record<string, unknown>) => {
+  const client = new HarnessRpcClient({ url: "ws://localhost" });
+  client.handleRawMessage(JSON.stringify({ method: "subscription.watermark", params: {subscription_key:"s", log_epoch:"e", gseq:"10"} }));
+  const cursor = client.appliedCursor;
+  assert.equal(cursor?.gseq, "10");
+  client.call = (async (_: string, params: Record<string, unknown>) => {
     requests.push(params);
     return requests.length === 1 ? { events: [old], next_cursor: "1", history_before_seq: null } : { events: [meta], next_cursor: null };
-  }} as Pick<HarnessRpcClient, "call">;
+  }) as HarnessRpcClient["call"];
   const page = (await readOlderTimeline(client, "sess-1", "9", () => true))!;
   assert.deepEqual(requests.map(p => [p.before_seq, p.after_seq, p.recent]), [["9", "0", true], ["9", "1", undefined]]);
   let state = reduceState(createInitialState(), { type: "baseline.commit", logEpoch: "e", baseline: {
     subscriptionKey: "s", cutGseq: "9", sessionIds: ["sess-1"], timeline: [meta, recent], liveBlocks: [], historyBeforeSeq: "9",
   } });
   state = reduceState(state, { type: "event.received", event: live });
-  const cursor = state.cursor;
   state = reduceState(state, { type: "session.history_prepended", sessionId: "sess-1", before: "9", ...page });
   assert.deepEqual(state.sessions["sess-1"].events.map(e => e.seq), ["1", "2", "9", "10"]);
   assert.deepEqual(state.sessions["sess-1"].messages.map(m => m.text), ["old", "recent", "live"]);
   assert.equal(state.sessions["sess-1"].lastSeq, "10");
   assert.equal(state.sessions["sess-1"].historyBeforeSeq, undefined);
-  assert.equal(state.cursor, cursor);
+  assert.equal(client.appliedCursor, cursor);
 });
 
 test("tool output is recovered from bounded chunks for exactly the requested event", async () => {

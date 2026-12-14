@@ -450,7 +450,6 @@ export interface ConnectionState {
 
 export interface AppState {
   connection: ConnectionState;
-  cursor: Cursor | null;
   sessions: Record<string, SessionView>;
   workspaces: WorkspaceInfo[];
   activeSessionId: string | null;

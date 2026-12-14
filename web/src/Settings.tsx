@@ -16,7 +16,7 @@ import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisi
 import type { ProviderStatus } from "./providerCore.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import { describeScopes } from "./pairingCore.ts";
-import { ACCENTS, accentPref, notifyPref, setAccentPref, setNotifyPref, setShowTimePref, setThemePref, showTimePref, themePref, type ThemePref } from "./prefs.ts";
+import { ACCENTS, accentPref, notifyPref, previewAppearance, setAccentPref, setNotifyPref, setShowTimePref, setThemePref, showTimePref, themePref, type ThemePref } from "./prefs.ts";
 import {
   FEATURE_FLAGS_META,
   PRESET_META,
@@ -68,7 +68,7 @@ const SECTION_DESC: Record<SettingsSection, string> = {
   providers: "连接模型供应商，管理订阅登录和本机凭据。",
   mcp: "连接外部 MCP 服务器，让助手使用它们提供的工具。",
   devices: "查看当前连接、为手机配对或撤销已配对设备。",
-  appearance: "调整这台设备的浏览器偏好，保存后生效。",
+  appearance: "主题和强调色可即时预览，保存后记住这台设备的偏好。",
 };
 
 export function SettingsNav(props: { section: SettingsSection; onSection: (section: SettingsSection) => void; mobile?: boolean }) {
@@ -399,6 +399,8 @@ export function Settings(props: SettingsProps) {
     notify: notifyPref(), local: props.localDrafts?.enabled ?? false });
   type Appearance = ReturnType<typeof savedAppearance>;
   const [appearanceDraft, setAppearanceDraft] = createSignal<Appearance>();
+  createEffect(() => previewAppearance(appearanceDraft()));
+  onCleanup(() => previewAppearance());
   const appearance = () => appearanceDraft() ?? savedAppearance();
   const editAppearance = (patch: Partial<Appearance>) => setAppearanceDraft({ ...appearance(), ...patch });
   const appearanceDirty = () => JSON.stringify(appearance()) !== JSON.stringify(savedAppearance());

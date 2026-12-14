@@ -75,39 +75,47 @@ const event = (id: number, type: string, data: Record<string, unknown> = {}): Du
 });
 
 test("reducer appends to its log and indexes; a failed projection is retriable", () => {
-  const start = reduceState(createInitialState(), {type:"watermark.update",cursor:{subscription_key:"k", log_epoch:"e", gseq:"0"}});
-  const state = reduceState(start, {type:"event.received",event:event(1,"input.enqueued",{message_id:"m",input_id:"i"})});
+  let state = createInitialState();
+  const client = new HarnessRpcClient({ url: "ws://localhost", onNotification(note) {
+    if (note.type !== "event") return;
+    if (note.event.type === "session.created") {
+      Object.defineProperty(note.event.data, "features", { get() { throw new Error("invalid"); } });
+    }
+    state = reduceState(state, { type: "event.received", event: note.event });
+  }});
+  client.handleRawMessage(JSON.stringify({method: "subscription.watermark", params: {subscription_key:"k", log_epoch:"e", gseq:"0"}}));
+  const deliver = (params: DurableEvent) => client.handleRawMessage(JSON.stringify({ method: "event", params }));
+  deliver(event(1,"input.enqueued",{message_id:"m",input_id:"i"}));
   const log = state.sessions.s.events;
   const projection = getSessionTimelineProjection(log);
-  const bad = event(2, "session.created", { get features() { throw new Error("invalid"); } });
-  assert.throws(() => reduceState(state, {type:"event.received",event:bad}), /invalid/);
+  assert.throws(() => deliver(event(2, "session.created")), /invalid/);
   assert.equal(log.length, 1);
-  assert.equal(state.cursor?.gseq, "1");
-  const next = reduceState(state, {type:"event.received",event:{...event(2,"run.started",{input_ids:["i"]}),run_id:"r"}});
+  assert.equal(client.appliedCursor?.gseq, "1");
+  deliver({...event(2,"run.started",{input_ids:["i"]}),run_id:"r"});
+  const next = state;
   assert.equal(next.sessions.s.events, log);
   assert.equal(log.length, 2);
-  assert.equal(next.cursor?.gseq, "2");
+  assert.equal(client.appliedCursor?.gseq, "2");
   const after = getSessionTimelineProjection(log);
   assert.equal(after.runStarts, projection.runStarts);
   assert.equal(after.runStarts.get("r"), "2");
 });
 
-test("store and transport use the same checkpoint through partial resume and live events", () => {
+test("transport advances the checkpoint only after application through partial resume and live events", () => {
   const cursor = { subscription_key: "k", log_epoch: "e", gseq: "1" };
-  let state = reduceState(createInitialState(), { type: "watermark.update", cursor });
-  const client = new HarnessRpcClient({ url: "ws://localhost", onNotification(note, next) {
-    if (note.type === "event") state = reduceState(state, { type: "event.received", event: note.event, cursor: next });
-    if (note.type === "resume.synced" && next) state = reduceState(state, { type: "watermark.update", cursor: next });
+  let state = createInitialState();
+  const client = new HarnessRpcClient({ url: "ws://localhost", onNotification(note) {
+    if (note.type === "event") state = reduceState(state, { type: "event.received", event: note.event });
   }});
   Object.assign(client, { appliedCursor: cursor, activeSubscribeMode: "resume", subscribePhase: "resume_pending" });
   const deliver = (method: string, params: unknown) => {
     client.handleRawMessage(JSON.stringify({ method, params }));
-    assert.equal(client.appliedCursor, state.cursor);
-    return state.cursor?.gseq;
+    return client.appliedCursor?.gseq;
   };
   assert.equal(deliver("event", event(2, "session.created")), "1");
   assert.equal(deliver("subscription.synced", { ...cursor, gseq: "2" }), "2");
   assert.equal(deliver("event", event(3, "run.started")), "3");
+  assert.deepEqual(state.sessions.s.events.map(e => e.gseq), ["2", "3"]);
 });
 
 test("durable warnings are deduplicated and bounded on replay", () => {

@@ -3,7 +3,6 @@ import { PRESET_FEATURES, detectPreset, normalizeFeatures } from "./settingsCore
 import type {
 
   AppState,
-  Cursor,
   DeviceScope,
   ContextUsage,
   DurableEvent,
@@ -468,7 +467,6 @@ export function createInitialState(): AppState {
       unsupportedMethods: {},
       lastError: null,
     },
-    cursor: null,
     sessions: {},
     workspaces: [{ workspace_id: "default", path_display: "default" }],
     activeSessionId: null,
@@ -496,14 +494,13 @@ export type StateAction =
       device: { id: string; scopes: DeviceScope[] };
       advertisedMethods: string[];
     }
-  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string; keepHome?: boolean; cursor?: Cursor | null }
-  | { type: "event.received"; event: DurableEvent; keepHome?: boolean; cursor?: Cursor | null }
+  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string; keepHome?: boolean }
+  | { type: "event.received"; event: DurableEvent; keepHome?: boolean }
   | { type: "session.history_prepended"; sessionId: string; before: string; events: DurableEvent[]; earlier?: string }
   | { type: "tool.content.loaded"; sessionId: string; seq: string; fields: Record<string, unknown> }
   | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string; field?: "text" | "reasoning" }
   | { type: "stream.delta"; delta: StreamDelta }
   | { type: "stream.snapshot"; block: LiveBlock }
-  | { type: "watermark.update"; cursor: Cursor }
   | { type: "session.select"; sessionId: string; title?: string }
   | { type: "session.history_loaded"; sessionId: string; events: DurableEvent[] }
   | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[]; openedArchive?: string | null; keepHome?: boolean }
@@ -1076,7 +1073,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     }
 
     case "baseline.commit": {
-      const { baseline, logEpoch } = action;
+      const { baseline } = action;
       const nextSessions = { ...state.sessions };
       // A baseline owns its requested streams, not other cached sessions.
       const replaced = new Set(baseline.sessionIds ?? []);
@@ -1160,11 +1157,6 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         quotaBuckets: nextQuotaBuckets,
         cacheTtlRemainingMs: nextCacheTtlRemainingMs,
         cacheTtlObservedAtMs: nextCacheTtlObservedAtMs,
-        cursor: action.cursor ?? {
-          subscription_key: baseline.subscriptionKey,
-          log_epoch: logEpoch,
-          gseq: baseline.cutGseq,
-        },
       };
     }
 
@@ -1203,11 +1195,6 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     }
     case "event.received": {
       const evt = action.event;
-      // Direct/offline callers advance from state; an RPC replay supplies its
-      // own barrier so that a disconnect mid-resume replays the whole batch.
-      const nextCursor = action.cursor !== undefined ? action.cursor :
-        state.cursor && compareDecimal(evt.gseq, state.cursor.gseq) > 0
-          ? { ...state.cursor, gseq: evt.gseq } : state.cursor;
       let nextState = state;
 
       // Global quota update
@@ -1244,9 +1231,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
                 sortSessions(Object.values(remaining))[0]?.session_id ??
                 null
               : nextState.activeSessionId;
-          return { ...nextState, sessions: remaining, activeSessionId: nextActive, cursor: nextCursor };
+          return { ...nextState, sessions: remaining, activeSessionId: nextActive };
         }
-        return { ...nextState, cursor: nextCursor };
+        return nextState;
       }
 
       const existing = nextState.sessions[sid] ?? createEmptySession(sid);
@@ -1259,7 +1246,6 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           [sid]: updatedSession,
         },
         activeSessionId: nextState.activeSessionId ?? (action.keepHome ? null : sid),
-        cursor: nextCursor,
       };
     }
 
@@ -1324,13 +1310,6 @@ export function reduceState(state: AppState, action: StateAction): AppState {
             },
           },
         },
-      };
-    }
-
-    case "watermark.update": {
-      return {
-        ...state,
-        cursor: action.cursor,
       };
     }
 
