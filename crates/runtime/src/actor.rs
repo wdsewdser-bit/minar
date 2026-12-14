@@ -124,6 +124,8 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 
     /// 模型特定容量，None 保留原策略 / Model-specific capacity; None preserves the existing policy.
     fn context_window_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> { None }
+    /// 模型声明的最大输出，None 沿用请求值 / Model-declared max output; None keeps the request value.
+    fn max_output_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> { None }
     /// 后端本地会话文件量 / Backend-local conversation data size.
     fn session_data_bytes(&self, _session: &SessionId) -> u64 { 0 }
 
@@ -3372,7 +3374,11 @@ where
             system_layers,
             messages: req_messages,
             tools_schema,
-            max_output_tokens: turn.request.max_output_tokens,
+            // 不人为压低输出上限：有模型声明就用它，窗口预留仍按请求值计算。
+            // Never cap output below the model's declared maximum; window reserve still uses the request value.
+            max_output_tokens: self.backend.max_output_for(&active.provider_id, &active.model_id)
+                .filter(|&n| n > 0)
+                .map_or(turn.request.max_output_tokens, |n| n.max(turn.request.max_output_tokens)),
         };
 
         self.backend.cache_keepalive_invalidate(&self.session_id);
