@@ -401,3 +401,121 @@ async fn hot_native_boundary_abort_releases_original_once_without_reexecuting_to
     assert_eq!(tools.0.executed_calls().len(), 1);
     actor.shutdown().await.unwrap();
 }
+
+/// Anthropic-compatible host (DeepSeek, etc.): not ChatGPT, so no Persistent state exists.
+struct AnthropicBackend(FakeBackend);
+impl harness_runtime::RuntimeBackend for AnthropicBackend {
+    fn capabilities(&self) -> RequestCapabilities {
+        self.0.capabilities()
+    }
+    fn tier_cache_provider_kind(&self, _: &ProviderId) -> String {
+        "anthropic".into()
+    }
+    fn run_step(
+        &self,
+        r: harness_types::PreparedRequest,
+        c: CancellationToken,
+    ) -> harness_runtime::actor::BoxFuture<Result<ModelStream, ProviderError>> {
+        self.0.run_step(r, c)
+    }
+}
+fn anthropic_actor(backend: Arc<AnthropicBackend>, tools: Arc<ManagedTools>) -> SessionActorHandle {
+    SessionActorHandle::spawn(
+        SessionActorConfig::new(
+            SessionId("sess-test".into()),
+            HarnessFeatures::default(),
+            test_router_config(Tier::High),
+        ),
+        backend,
+        tools,
+    )
+    .unwrap()
+}
+fn signed_thinking() -> ModelEvent {
+    ModelEvent::NativeItemCaptured {
+        item: NativeItem {
+            backend: "anthropic".into(),
+            kind: "thinking".into(),
+            payload: json!({"thinking":"plan the write","signature":"sig-ds-123"}),
+        },
+    }
+}
+async fn anthropic_at_batch() -> (
+    SessionActorHandle,
+    Arc<AnthropicBackend>,
+    Arc<ManagedTools>,
+    tokio::sync::oneshot::Receiver<Result<harness_runtime::TurnOutcome, RuntimeError>>,
+) {
+    let backend = Arc::new(AnthropicBackend(FakeBackend::default()));
+    let tools = Arc::new(ManagedTools(FakeToolRunner::new()));
+    let (stream_open, allow_finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    backend.0.push_script(
+        FakeStepScript::from_events(vec![
+            Ok(signed_thinking()),
+            Ok(ModelEvent::ToolCall {
+                call_id: CallId("ds-write".into()),
+                name: "write".into(),
+                input: json!({"path":"synthetic.txt"}),
+            }),
+            Ok(ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None }),
+        ])
+        .with_barriers(stream_open.clone(), allow_finish.clone()),
+    );
+    let actor = anthropic_actor(backend.clone(), tools.clone());
+    let open = stream_open.notified();
+    tokio::pin!(open);
+    open.as_mut().enable();
+    let caller = actor.submit_turn_channel(TurnRequest::new("synthetic user")).await.unwrap();
+    open.await;
+    actor.hot_arm_native(9).await.unwrap().expect("non-ChatGPT API turn must arm");
+    assert!(matches!(actor.hot_snapshot(9).await, Err(RuntimeError::SessionBusy)));
+    allow_finish.notify_one();
+    let saved = checkpoint(&actor, 9).await;
+    assert!(saved.is_native_boundary() && !saved.is_hot_persistent());
+    assert_eq!(tools.0.executed_calls().len(), 1);
+    (actor, backend, tools, caller)
+}
+
+#[tokio::test]
+async fn hot_native_anthropic_midturn_migrates_keeping_signed_thinking_and_tool_once() {
+    let (old, _, tools, _) = anthropic_at_batch().await;
+    let wire = serde_json::to_vec(&checkpoint(&old, 9).await).unwrap();
+    old.hot_detach(9).await.unwrap();
+    old.shutdown().await.unwrap();
+    let new = Arc::new(AnthropicBackend(FakeBackend::default()));
+    new.0.push_script(FakeStepScript::text("done on replacement"));
+    let fresh = anthropic_actor(new.clone(), tools.clone());
+    let saved: ActorHandoff = serde_json::from_slice(&wire).unwrap();
+    let control = saved.new_input_control();
+    let result = fresh.hot_attach_native(9, saved, CancellationToken::new(), control).await.unwrap();
+    assert!(new.0.recorded_requests().is_empty(), "standby attaches without sending");
+    fresh.hot_release_with_verdict(9, Some("GO anthropic".into())).await.unwrap();
+    let outcome = result.await.unwrap().unwrap();
+    assert_eq!(outcome.steps_executed, 2);
+    assert_eq!(outcome.assistant_text, "done on replacement");
+    let requests = new.0.recorded_requests();
+    assert_eq!(requests.len(), 1);
+    let msgs = serde_json::to_string(&requests[0].messages).unwrap();
+    assert!(msgs.contains("synthetic user") && msgs.contains("ds-write"));
+    assert!(msgs.contains("sig-ds-123") && msgs.contains("plan the write"), "signed thinking item survives");
+    assert!(msgs.contains(r#""kind":"thinking""#) && msgs.contains(r#""backend":"anthropic""#));
+    assert_eq!(tools.0.executed_calls().len(), 1, "tool is never re-executed");
+    fresh.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn hot_native_anthropic_failed_migration_continues_on_old_version() {
+    let (actor, backend, tools, caller) = anthropic_at_batch().await;
+    backend.0.push_script(FakeStepScript::text("still old"));
+    actor.hot_release_with_verdict(9, Some("migration failed".into())).await.unwrap();
+    let outcome = caller.await.unwrap().unwrap();
+    assert_eq!(outcome.assistant_text, "still old");
+    assert_eq!(outcome.steps_executed, 2);
+    let requests = backend.0.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    let msgs = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(msgs.contains("sig-ds-123"));
+    assert_eq!(msgs.matches("migration failed").count(), 1);
+    assert_eq!(tools.0.executed_calls().len(), 1);
+    actor.shutdown().await.unwrap();
+}
