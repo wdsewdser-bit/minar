@@ -636,6 +636,16 @@ impl ProviderRegistry {
         let mut fallback_reason = None;
         if !persistent && !api_child && quota_notice.is_none() && auto_handoff.is_none() && self.catalog_available(request.provider_id.as_str()) == Some(false) {
             if let Some(store) = self.store() {
+                // A pinned model may coincide with a tier primary. Only tier routing
+                // consents to fallback; fail closed if the selection cannot be read.
+                let explicit = store.read_with(|c| Ok(c.query_row(
+                    "SELECT json_extract(settings_json,'$.explicit_model') IS NOT NULL FROM session WHERE id=?1",
+                    [request.session_id.as_str()], |r| r.get::<_, bool>(0),
+                )?)).unwrap_or(true);
+                if explicit {
+                    let message = format!("显式指定的模型 {}/{} 不可用，请检查供应商状态或重新选择模型", request.provider_id, request.model_id);
+                    return Box::pin(async move { Err(ProviderError::Transport { message, retryable: false }) });
+                }
                 let route:Option<(String,String,String,String,String)>=store.read_with(|c|{
                     let mut q=c.prepare("SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1")?;
                     let mut rows=q.query((tier_to_str(request.tier),request.session_id.as_str()))?;

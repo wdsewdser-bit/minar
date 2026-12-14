@@ -13,6 +13,7 @@ export interface ProviderModelCapability {
   model_aliases?: string[];
 }
 export interface ProviderStatus {
+  key_source?: "direct" | "env" | null;
   provider_id: string; kind: string; base_url: string; api_key_env: string;
   models_supplemental?: string[];
   thinking_capabilities?: Record<string, ProviderModelCapability>;
@@ -124,6 +125,10 @@ export function autoThinkingReason(p:ProviderStatus|undefined,model:string,pool?
  return thinkingChoices(p,model,pool).length>1?null:"当前模型不支持可调思考强度";
 }
 export function thinkingChoices(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): ThinkingLevel[] {
+  // DeepSeek advertises sparse wire levels, but also accepts medium and disabled.
+  if ((/deepseek/i.test(model) || p?.kind === "deepseek") && model !== "deepseek-reasoner") {
+    return ["off", "low", "medium", "high", "max"];
+  }
   const poolLevels = findPoolItem(pool, p?.provider_id, model)?.supported_thinking_levels;
   if (poolLevels && poolLevels.length > 0) return withMax(poolLevels.filter(level => level !== "persistent"));
   const base = family(model);
@@ -141,7 +146,7 @@ export function thinkingChoices(p: ProviderStatus | undefined, model: string, po
       if (variants.length > 0) return withMax(variants);
     }
   }
-  if (/deepseek/i.test(model)) return ["off", "high"];
+  if (model === "deepseek-reasoner") return ["high"];
   if (p?.kind.startsWith("claude") || p?.kind === "anthropic") return /opus|fable/.test(model) ? [...ALL_LEVELS] : ["off","low","medium","high"];
   return /gpt-[56]|o[134]/.test(model) ? [...ALL_LEVELS] : ["off"];
 }

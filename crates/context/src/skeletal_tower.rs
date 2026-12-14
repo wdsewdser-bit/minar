@@ -134,6 +134,19 @@ pub fn evaluate_handoff(
     idle_secs: u64,
 ) -> HandoffDecision {
     let effective_limit = effective_context_limit(limits, model_window, max_output_reserve);
+    evaluate_handoff_at_limit(limits, capabilities, features, effective_limit, current_usage_tokens, idle_secs)
+}
+
+/// A resolved session window already has a user-visible denominator. Output and
+/// handoff reserves constrain prompt packing, not the reported occupancy ratio.
+pub fn evaluate_handoff_at_limit(
+    limits: &ContextLimits,
+    capabilities: &RequestCapabilities,
+    features: &HarnessFeatures,
+    effective_limit: u64,
+    current_usage_tokens: u64,
+    idle_secs: u64,
+) -> HandoffDecision {
     let usage_ratio = if effective_limit == 0 {
         if current_usage_tokens > 0 { 1.0 } else { 0.0 }
     } else {

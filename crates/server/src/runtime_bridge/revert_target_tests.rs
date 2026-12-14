@@ -241,6 +241,60 @@ async fn send_failing(f:&Fixture,sid:&str,id:&str) {
 }
 fn user_ids(f:&Fixture,sid:&str)->Vec<String>{f.service.store.read_with(|c|{let mut q=c.prepare("SELECT id FROM message WHERE session_id=?1 AND role='user' AND is_squashed=0 ORDER BY finalized_seq")?;let r=q.query_map([sid],|r|r.get::<_,String>(0))?;Ok(r.map(|x|x.unwrap()).collect())}).unwrap()}
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_model_unavailable_never_uses_tier_backup() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.session_update(&f.admin, command("pin-primary", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"explicit_model":"test/one"}
+    }))).await.unwrap();
+    f.service.registry.register(ProviderEntry {
+        id:"backup".into(),kind:"responses".into(),base_url:String::new(),models:vec!["two".into()],
+        has_key:true,provider:Some(f.model.clone()),
+    });
+    f.service.store.write_with(|tx,_| {
+        tx.execute("UPDATE tier_binding SET fallback_provider_id='backup',fallback_model_id='two',fallback_thinking='low'", [])?;
+        Ok(())
+    }).unwrap();
+    f.service.registry.set_test_availability("test", false);
+    f.service.registry.set_test_availability("backup", true);
+    send(&f, &sid, "no-fallback").await;
+    let finished = f.events(&sid, "run.finished");
+    assert_eq!(finished[0]["status"], "failed");
+    assert!(finished[0]["reason"].as_str().unwrap().contains("test/one"), "{finished:?}");
+    assert!(f.model.requests.lock().unwrap().is_empty());
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_model_survives_failed_turn_catalog_refresh_revert_and_window_change() {
+    let f = Fixture::new();
+    let sid = f.create();
+    for (id, patch) in [("pin", json!({"explicit_model":"test/two"})), ("effort", json!({"thinking":"high"}))] {
+        f.service.session_update(&f.admin, command(id, json!({
+            "session_id":sid, "expected_seq":f.seq(&sid), "patch":patch
+        }))).await.unwrap();
+    }
+    send_failing(&f, &sid, "failed-explicit").await;
+    assert_eq!(f.events(&sid,"run.finished")[0]["status"], "failed");
+    f.service.refresh_catalog_sessions().await.unwrap();
+    f.service.session_context_mutate(&f.admin, "session.revert", command("undo-explicit", json!({
+        "session_id":sid, "expected_seq":f.seq(&sid), "mode":"context_only",
+        "before_message_id":user_ids(&f,&sid)[0]
+    }))).await.unwrap();
+    send(&f, &sid, "retry-explicit").await;
+    f.service.session_context_mutate(&f.admin, "session.compact", command("change-window", json!({
+        "session_id":sid, "expected_seq":f.seq(&sid), "mode":"skeletal_handoff"
+    }))).await.unwrap();
+    send(&f, &sid, "after-window").await;
+    let requests = f.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in requests.iter() {
+        assert_eq!(request.provider_id.as_str(), "test");
+        assert_eq!(request.model_id, "two");
+        assert_eq!(request.thinking, ThinkingLevel::High);
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn revert_before_user_message_of_failed_run_after_window_change_succeeds() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;
  f.service.session_context_mutate(&f.admin,"session.compact",command("new-window",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}))).await.unwrap();

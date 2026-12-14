@@ -1,6 +1,9 @@
 //! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
 use std::{collections::BTreeMap, path::PathBuf, sync::{Arc,Mutex}};
-use harness_providers::catalog::{ProviderConfig,assemble,inspect_with_clock_options};
+use harness_providers::{
+    catalog::{ProviderConfig, assemble_with_key, inspect_with_key, user_key},
+    chatgpt::keyring::ProviderKeySlot,
+};
 use serde_json::{json,Value};
 use crate::{auth::Device, runtime_bridge::{ProviderEntry,ProviderRegistry}, Error,Result};
 use std::time::Duration;
@@ -63,6 +66,17 @@ fn shared_provider_key<'a>(
     other_refs.any(matches) || matches(prefix) || (2..=32).any(|i| matches(&format!("{prefix}_{i}")))
 }
 
+fn native(p: &ProviderConfig) -> bool {
+    matches!(p.kind.as_str(), "responses" | "chat_completions" | "deepseek" | "anthropic")
+}
+
+// Only the empty environment reference is persisted for direct credentials.
+fn direct(p: &ProviderConfig) -> bool { native(p) && p.api_key_env.is_empty() }
+
+fn keyring_error(_: harness_providers::chatgpt::AuthError) -> Error {
+    Error::rpc(-32000, "本机凭据库不可用，请检查系统凭据管理器或改用环境变量")
+}
+
 impl ProviderRegistry {
     pub(crate) fn delete_catalog_provider(&self,id:&str)->Result<()> {
         if id=="chatgpt" { return Err(Error::rpc(-32019,"BUILTIN_CHATGPT_PROVIDER_USE_CHATGPT_LOGOUT")); }
@@ -79,7 +93,10 @@ impl ProviderRegistry {
         // A key still read by another provider or by the decision backend stays.
         let decision_prefix=self.decision.stored_config().api_key_env;
         let other_refs = specs.values().filter(|other| other.id != id).map(|other| other.api_key_env.as_str());
-        if !p.api_key_env.is_empty() && !shared_provider_key(&p.api_key_env, &decision_prefix, other_refs) {
+        if direct(&p) {
+            ProviderKeySlot::new(&path, id).and_then(|slot| slot.update(None))
+                .map_err(|_| Error::rpc(-32000, "KEY_DELETE_FAILED"))?;
+        } else if !p.api_key_env.is_empty() && !shared_provider_key(&p.api_key_env, &decision_prefix, other_refs) {
             harness_providers::catalog::delete_user_key(&p.api_key_env).map_err(|_|Error::rpc(-32000,"KEY_DELETE_FAILED"))?;
         }
         let key=format!("provider_deleted:{id}");let auth_key=format!("provider_auth:{id}");
@@ -98,6 +115,16 @@ impl ProviderRegistry {
         save.by_id.clear();
         for p in &specs { save.advance(&p.id); }
         *self.catalog.path.lock().unwrap()=Some(path);
+        // The CLI has already registered environment-backed adapters. Restore direct
+        // ones before asynchronous discovery so initial turns need not wait for it.
+        for p in specs.iter().filter(|p| direct(p)) {
+            let key = self.catalog.key(p);
+            self.register(ProviderEntry {
+                id: p.id.clone(), kind: p.kind.clone(), base_url: p.base_url.clone(),
+                models: p.models.clone(), has_key: key.is_some(),
+                provider: key.and_then(|key| assemble_with_key(p, key)),
+            });
+        }
         let mut current = self.catalog.specs.lock().unwrap();
         *current=specs.into_iter().map(|p|(p.id.clone(),p)).collect();
         self.catalog.states.lock().unwrap().clear();
@@ -133,6 +160,8 @@ impl ProviderRegistry {
                 json!({
                     "provider_id": p.id, "kind": p.kind, "base_url": p.base_url,
                     "api_key_env": p.api_key_env, "models": p.models,
+                    "key_source": if direct(p) { Some("direct") } else if native(p) { Some("env") } else { None },
+                    "key_set": self.get_provider(&p.id).is_some_and(|entry| entry.has_key),
                     "available": false, "connectivity": "unchecked",
                     "conversation_status": if checking { "checking" } else { "unknown" },
                     "reason": if checking { "检测中 / Checking" } else { "尚未确认 / Unconfirmed" },
@@ -238,20 +267,22 @@ impl ProviderRegistry {
     }
 
     async fn check_provider_inner(&self,id:&str, recheck: bool)->Result<Value> {
-        let (mut p, generation) = {
+        let (mut p, generation, direct_key) = {
             let save = self.catalog.save_lock.lock().unwrap();
             let p = self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
-            (p, save.by_id.get(id).copied().ok_or_else(Error::not_found)?)
+            let key = if direct(&p) { self.catalog.key(&p) } else { None };
+            (p, save.by_id.get(id).copied().ok_or_else(Error::not_found)?, key)
         };
         if p.kind == "chatgpt" { return Ok(self.check_chatgpt().await); }
         let channel = self.claude_bridge().map(|bridge| bridge.channel()).unwrap_or_default();
-        let mut state = inspect_with_clock_options(&p, self.clock.as_ref(), recheck, channel).await;
+        let key = direct_key.or_else(|| user_key(&p.api_key_env));
+        let mut state = inspect_with_key(&p, self.clock.as_ref(), recheck, channel, key.clone()).await;
         let mut save = self.catalog.save_lock.lock().unwrap();
         if save.by_id.get(id) != Some(&generation) {
             return self.catalog.state_of(id).ok_or_else(|| Error::rpc(-32000, "PROVIDER_CONFIG_CHANGED"));
         }
         if p.kind.starts_with("claude") && self.claude_bridge().is_some_and(|bridge| bridge.channel()!=channel) { return Ok(state); }
-        let fingerprint=self.catalog.fingerprint(id);
+        let fingerprint = key.as_ref().map(|k| blake3::hash(k.as_bytes()).to_hex().to_string()).unwrap_or_default();
         let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
         let discovered:Vec<String>=serde_json::from_value(state["models"].clone()).unwrap_or_default();
@@ -267,7 +298,7 @@ impl ProviderRegistry {
         entry.base_url = p.base_url.clone();
         entry.models=self.runtime_model_ids(&entry.id,&entry.kind,&p.models,&discovered);
         entry.has_key=state["key_set"]==true;
-        entry.provider = if !p.kind.starts_with("claude") && p.kind != "agy" { assemble(&p) } else { None };
+        entry.provider = key.and_then(|key| assemble_with_key(&p, key));
         self.register(entry);
         self.catalog.states.lock().unwrap().insert(id.into(),state.clone());Ok(state)
     }
@@ -283,20 +314,49 @@ impl ProviderRegistry {
     }
     pub async fn provider_save(&self,device:&Device,params:Value)->Result<Value>{
         device.require(harness_types::DeviceScope::Manage)?;
-        let p:ProviderConfig=serde_json::from_value(params["provider"].clone())?;
-        if p.id=="chatgpt" || p.id.is_empty() || p.id.len()>80 || !p.id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') || !matches!(p.kind.as_str(),"responses"|"chat_completions"|"deepseek"|"anthropic") || p.api_key_env.is_empty() || !p.api_key_env.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') || !(p.base_url.starts_with("http://")||p.base_url.starts_with("https://")) || p.base_url.contains('@') || p.base_url.contains('?') || p.base_url.contains('#') {return Err(Error::invalid());}
+        // api_key is write-only: never part of ProviderConfig or a serialized response.
+        let mut p: ProviderConfig = serde_json::from_value(params["provider"].clone()).map_err(|_| Error::invalid())?;
+        let supplied = match params["provider"].get("api_key") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) if s.trim().bytes().all(|b| b.is_ascii_graphic()) => Some(s.trim()),
+            _ => return Err(Error::invalid()),
+        };
+        if supplied.is_some() { p.api_key_env.clear(); }
+        if p.id=="chatgpt" || p.id.is_empty() || p.id.len()>80 || !p.id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') || !native(&p) || !p.api_key_env.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') || !(p.base_url.starts_with("http://")||p.base_url.starts_with("https://")) || p.base_url.contains('@') || p.base_url.contains('?') || p.base_url.contains('#') {return Err(Error::invalid());}
         {
             let mut save=self.catalog.save_lock.lock().unwrap();
             let path=self.catalog.path.lock().unwrap().clone().ok_or_else(Error::internal)?;
             let mut value:Value=if path.is_file(){serde_json::from_str(&std::fs::read_to_string(&path).map_err(|_|Error::internal())?)?}else{json!({"schema_version":17})};
             let mut providers=self.catalog.specs.lock().unwrap().clone();
             if providers.get(&p.id).is_some_and(|v|v.kind=="chatgpt"||v.kind=="agy"||v.kind.starts_with("claude")){return Err(Error::invalid());}
+            let old = providers.get(&p.id);
+            let was_direct = old.is_some_and(direct);
+            let credential = if direct(&p) || was_direct {
+                let slot = ProviderKeySlot::new(&path, &p.id).map_err(keyring_error)?;
+                let previous = slot.load().map_err(keyring_error)?;
+                if direct(&p) && supplied.is_none() {
+                    if !was_direct || previous.is_none() {
+                        return Err(Error::rpc(-32602, "请填写密钥或环境变量名"));
+                    }
+                    if old.is_some_and(|old| !old.same_origin(&p)) {
+                        return Err(Error::rpc(-32602, "更换供应商主机或端口时请重新填写密钥"));
+                    }
+                    None // Blank on edit: do not rotate or rewrite the credential.
+                } else { Some((slot, previous)) }
+            } else { None };
             providers.insert(p.id.clone(),p.clone());
             value["providers"]=json!(providers.values().filter(|p|p.id!="chatgpt").collect::<Vec<_>>());
             if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|_|Error::internal())?;}
             let tmp = path.with_extension("json.provider-save-tmp");
             std::fs::write(&tmp,serde_json::to_string_pretty(&value)?).map_err(|_|Error::internal())?;
-            std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
+            if let Some((slot, _)) = &credential { slot.update(supplied).map_err(keyring_error)?; }
+            if std::fs::rename(&tmp, &path).is_err() {
+                if let Some((slot, previous)) = credential {
+                    slot.update(previous.as_deref()).map_err(keyring_error)?;
+                }
+                return Err(Error::internal());
+            }
             // Don't replay the previous route while discovery is in flight. Even
             // saving the same key reference can replace its freshly loaded value.
             self.revoke_provider_keeper(&p.id);
@@ -314,6 +374,12 @@ impl ProviderRegistry {
 }
 
 impl Catalog {
+    fn key(&self, p: &ProviderConfig) -> Option<String> {
+        if direct(p) {
+            let path = self.path.lock().ok()?.clone()?;
+            ProviderKeySlot::new(&path, &p.id).ok()?.load().ok().flatten()
+        } else { user_key(&p.api_key_env) }
+    }
     pub(crate) fn state_of(&self, id: &str) -> Option<Value> {
         self.states.lock().ok()?.get(id).cloned()
     }
@@ -322,8 +388,8 @@ impl Catalog {
     pub(crate) fn set_chatgpt_state(&self,state:Value){self.states.lock().unwrap().insert("chatgpt".into(),state); }
     pub(crate) fn fingerprint(&self,id:&str)->String {
         if id == "chatgpt" { return String::new(); }
-        let env=self.specs.lock().unwrap().get(id).map(|p|p.api_key_env.clone()).unwrap_or_default();
-        harness_providers::catalog::user_key(&env).map(|key|blake3::hash(key.as_bytes()).to_hex().to_string()).unwrap_or_default()
+        let spec = self.specs.lock().unwrap().get(id).cloned();
+        spec.and_then(|p| self.key(&p)).map(|key|blake3::hash(key.as_bytes()).to_hex().to_string()).unwrap_or_default()
     }
     // 仅实际回合更新对话权限，不额外消耗对话额度 / Only real turns update chat authorization; no probe conversations.
     pub(crate) fn observe(&self,id:&str,fingerprint:&str,result:&std::result::Result<harness_types::ModelEvent,harness_types::ProviderError>,store:Option<&harness_store::Store>,dispatcher:&crate::replay::Dispatcher,session:&str){
@@ -340,9 +406,11 @@ impl Catalog {
                     None, crate::auth::now_ms());
                 return;
             }
-            let key=harness_providers::catalog::user_key(&p.api_key_env).unwrap_or_default();
+            let key=self.key(&p).unwrap_or_default();
             let detail:String=if key.is_empty(){message.clone()}else{message.replace(&key,"[REDACTED]")}.chars().take(600).collect();
-            let reason=if p.base_url.contains("commandcode.ai"){
+            let reason=if direct(&p) {
+                format!("不可用：{} 密钥无效或过期，请编辑供应商并替换密钥后重新检测",p.id)
+            } else if p.base_url.contains("commandcode.ai"){
                 format!("不可用：{} 密钥已过期，请到 commandcode 控制台重新生成密钥，更新导入源并运行 node scripts/import-w16d-keys.mjs --only command 后点重新检测 / Invalid or expired key: regenerate in commandcode, update import source, run the importer, then recheck",p.id)
             }else{format!("不可用：{} 密钥无效或过期，请到供应商控制台重新生成密钥，更新用户级环境变量后点重新检测 / Invalid or expired key: regenerate it, update the user environment variable and recheck",p.id)};
             let failure=json!({"fingerprint":fingerprint,"reason":reason,"detail":detail});self.auth_failures.lock().unwrap().insert(id.into(),failure.clone());

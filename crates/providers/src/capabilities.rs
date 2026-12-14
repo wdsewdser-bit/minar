@@ -403,7 +403,7 @@ pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLeve
         }
         ProviderThinkingMode::OpenAi(OpenAiReasoningMode::None) => vec![ThinkingLevel::Off],
         ProviderThinkingMode::DeepSeek(DeepSeekThinkingMode::Toggleable) => {
-            vec![ThinkingLevel::Off, ThinkingLevel::High]
+            vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High, ThinkingLevel::Max]
         }
         ProviderThinkingMode::DeepSeek(DeepSeekThinkingMode::AlwaysOn) => vec![ThinkingLevel::High],
         ProviderThinkingMode::Agy => vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
@@ -1421,6 +1421,9 @@ fn default_entry_for_kind(
     }
     let thinking_mode = match provider_kind {
         "agy" => ProviderThinkingMode::Agy,
+        "anthropic" | "responses" if model_id.to_ascii_lowercase().contains("deepseek") => {
+            ProviderThinkingMode::DeepSeek(DeepSeekThinkingMode::Toggleable)
+        }
         "deepseek" => ProviderThinkingMode::DeepSeek(DeepSeekThinkingMode::Toggleable),
         "claude" | "claude-bridge" | "anthropic" => {
             ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive {

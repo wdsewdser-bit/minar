@@ -91,6 +91,10 @@ pub struct TierRouterConfig {
 pub struct TierRouter {
     session_id: SessionId,
     baseline: ResolvedModelTarget,
+    // A catalog refresh must not turn an explicit selection into a tier binding,
+    // even when both currently resolve to the very same model.
+    explicit_model: bool,
+    explicit_thinking: bool,
     active: ResolvedModelTarget,
     active_override_duration: Option<OverrideDuration>,
     tier_bindings: BTreeMap<Tier, TierBindingInfo>,
@@ -141,6 +145,8 @@ impl TierRouter {
             session_id: config.session_id,
             active: baseline.clone(),
             baseline,
+            explicit_model: false,
+            explicit_thinking: false,
             active_override_duration: None,
             tier_bindings,
             enabled_pool: config.enabled_pool,
@@ -346,13 +352,15 @@ impl TierRouter {
                     && item.model_id == baseline_binding.primary.model_id
             })
             .map(|item| item.alias.clone());
-        let new_baseline = ResolvedModelTarget {
-            tier: self.baseline.tier,
-            provider_id: baseline_binding.primary.provider_id.clone(),
-            model_id: baseline_binding.primary.model_id.clone(),
-            alias,
-            thinking: baseline_binding.primary.default_thinking,
-        };
+        let mut new_baseline = self.baseline.clone();
+        if !self.explicit_model {
+            new_baseline.provider_id = baseline_binding.primary.provider_id.clone();
+            new_baseline.model_id = baseline_binding.primary.model_id.clone();
+            new_baseline.alias = alias;
+            if !self.explicit_thinking {
+                new_baseline.thinking = baseline_binding.primary.default_thinking;
+            }
+        }
         self.tier_bindings = new_map;
         self.enabled_pool = enabled_pool;
         self.baseline = new_baseline.clone();
@@ -363,12 +371,24 @@ impl TierRouter {
         Ok(())
     }
 
+    pub(crate) fn has_explicit_model(&self) -> bool { self.explicit_model }
+
+    fn remember_selection(&mut self, selector: &ModelSelector) {
+        if selector.tier.is_some() || selector.explicit_model.is_some() {
+            self.explicit_model = selector.explicit_model.is_some();
+            self.explicit_thinking = selector.thinking.is_some();
+        } else if selector.thinking.is_some() {
+            self.explicit_thinking = true;
+        }
+    }
+
     pub fn update_baseline(
         &mut self,
         selector: ModelSelector,
     ) -> Result<OverrideOutcome, RejectionError> {
         let new_baseline = self.resolve_selector(&selector, &self.baseline)?;
         let previous = self.baseline.clone();
+        self.remember_selection(&selector);
         self.baseline = new_baseline.clone();
 
         if self.active_override_duration.is_none() {
@@ -464,6 +484,7 @@ impl TierRouter {
         let replaced_existing_override = match selector.duration {
             OverrideDuration::Pinned => {
                 let had_temp = self.active_override_duration.is_some();
+                self.remember_selection(&selector);
                 self.baseline = target.clone();
                 self.active = target.clone();
                 self.active_override_duration = None;

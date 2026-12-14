@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use harness_context::{
     assemble_sandwich, build_skeletal_tower, compress_messages_to_chapter_card,
-    effective_context_limit, evaluate_handoff, normalize_newlines, AssembledContext, ChapterCard,
+    effective_context_limit, normalize_newlines, AssembledContext, ChapterCard,
     HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
     SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
-use harness_context::skeletal_tower::build_skeletal_tower_with_live_pins;
+use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, evaluate_handoff_at_limit};
 use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
 use harness_types::{
     BlobRef, EpochId, HarnessFeatures, Message, RequestCapabilities, Role, Tier,
@@ -191,6 +191,7 @@ pub struct TowerEngine {
     config: ContextAssemblyConfig,
     base_config: ContextAssemblyConfig,
     local_data_bytes: u64,
+    resolved_window: Option<u64>,
     // Retain standing layers and the matching tool catalog together. The canonical
     // request restores this cache after restart without a second copy in snapshots.
     epoch_prefix: Option<(u64, Vec<String>, serde_json::Value)>,
@@ -204,6 +205,7 @@ impl TowerEngine {
             base_config: config.clone(),
             config,
             local_data_bytes: 0,
+            resolved_window: None,
             epoch_prefix: None,
             delegation_tools_schema: None,
             state: TowerStateSnapshot::default(),
@@ -211,11 +213,12 @@ impl TowerEngine {
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
-        Self { base_config: config.clone(), config, local_data_bytes: 0, state, epoch_prefix: None, delegation_tools_schema: None }
+        Self { base_config: config.clone(), config, local_data_bytes: 0, resolved_window: None, state, epoch_prefix: None, delegation_tools_schema: None }
     }
 
     /// 每次路由后更新容量，离开 AGY 时恢复原配置 / Refresh after routing; restore base policy when leaving AGY.
     pub fn update_model_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
+        self.resolved_window = None;
         self.config = self.base_config.clone();
         self.local_data_bytes = 0;
         if let Some(window) = window.filter(|n| *n > 0) {
@@ -225,6 +228,17 @@ impl TowerEngine {
             self.config.limits.thresholds.urge = 0.65;
             self.config.limits.thresholds.force = 0.75;
             self.local_data_bytes = local_data_bytes;
+        }
+    }
+
+    /// Unlike a raw model capacity, a registry window is already resolved against
+    /// physical capacity and model/provider/global overrides (context.usage).
+    pub(crate) fn update_routed_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
+        self.update_model_context(window, local_data_bytes);
+        // Private delegations have no main-window meter and explicitly reserve
+        // output space in their own rollover contract (including tiny windows).
+        if self.delegation_tools_schema.is_none() {
+            self.resolved_window = window.filter(|&n| n > 0);
         }
     }
 
@@ -388,13 +402,11 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         last_cache_write_elapsed_secs: Option<u64>,
     ) -> HandoffDecision {
-        let mut decision = evaluate_handoff(
-            &self.config.limits,
-            capabilities,
-            features,
-            self.config.model_window,
-            self.config.max_output_reserve,
-            current_usage_tokens,
+        let limit = self.resolved_window.unwrap_or_else(|| effective_context_limit(
+            &self.config.limits, self.config.model_window, self.config.max_output_reserve,
+        ));
+        let mut decision = evaluate_handoff_at_limit(
+            &self.config.limits, capabilities, features, limit, current_usage_tokens,
             last_cache_write_elapsed_secs.unwrap_or(0),
         );
         // 字节限制独立于 token 比例；到达 80% 时在安全边界交接 / Byte cap is independent: hand off at 80% on a safe boundary.
@@ -421,8 +433,8 @@ impl TowerEngine {
             // without the soft threshold so an expired cache at (say) 95% still triggers a switch.
             let mut limits = self.config.limits.clone();
             limits.thresholds.force = 1.0;
-            return evaluate_handoff(&limits, caps, features, self.config.model_window,
-                self.config.max_output_reserve, decision.current_usage_tokens, idle_secs.unwrap_or(0));
+            return evaluate_handoff_at_limit(&limits, caps, features, decision.effective_limit,
+                decision.current_usage_tokens, idle_secs.unwrap_or(0));
         }
         decision
     }
@@ -503,8 +515,17 @@ impl TowerEngine {
             self.promote_pinned_message(msg);
         }
 
-        // Retain the actual brief and newest complete assistant/tool exchange.
-        let retained_messages = if self.delegation_tools_schema.is_some() {
+        // A root API continuation needs the live instruction and latest complete
+        // tool exchange, including any harness notes following the results. Do
+        // not permanently pin the instruction or replay the entire tool loop.
+        let retained_messages = if live_briefs && self.delegation_tools_schema.is_none() {
+            let user = window_messages.iter().rposition(Message::is_real_user_input);
+            let exchange = window_messages.iter().rposition(|m| m.role == Role::Tool)
+                .and_then(|i| i.checked_sub(1)).filter(|&i| window_messages[i].role == Role::Assistant);
+            window_messages.iter().enumerate().filter(|(i, _)| {
+                Some(*i) == user || exchange.is_some_and(|start| *i >= start)
+            }).map(|(_, m)| m.clone()).collect()
+        } else if self.delegation_tools_schema.is_some() {
             let recent_tool = combined_messages.iter().rposition(|m| m.role == harness_types::Role::Tool);
             let recent_assistant = recent_tool.and_then(|i| i.checked_sub(1)).filter(|&i| {
                 combined_messages[i].role == harness_types::Role::Assistant

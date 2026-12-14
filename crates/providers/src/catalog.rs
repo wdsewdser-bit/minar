@@ -9,6 +9,7 @@ pub struct ProviderConfig {
     pub id: String,
     pub kind: String,
     pub base_url: String,
+    #[serde(default)]
     pub api_key_env: String,
     #[serde(default)]
     pub models: Vec<String>,
@@ -50,6 +51,13 @@ pub fn delete_user_key(name:&str)->std::result::Result<(),String> {
 }
 impl ProviderConfig {
     /// Process-local opt-in for the native API adapter, not a saved provider field.
+    pub fn same_origin(&self, other: &Self) -> bool {
+        match (reqwest::Url::parse(&self.base_url), reqwest::Url::parse(&other.base_url)) {
+            (Ok(a), Ok(b)) => a.origin() == b.origin(),
+            _ => false,
+        }
+    }
+
     pub fn responses_config(&self, api_key: String) -> ResponsesConfig {
         let enabled = std::env::var("HARNESS_OPENAI_STABLE_DEVELOPER_PREFIX")
             .is_ok_and(|value| value == "1");
@@ -68,7 +76,10 @@ impl ProviderConfig {
 }
 
 pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
-    let key = user_key(&p.api_key_env)?;
+    assemble_with_key(p, user_key(&p.api_key_env)?)
+}
+
+pub fn assemble_with_key(p: &ProviderConfig, key: String) -> Option<Arc<dyn RequestProvider>> {
     match p.kind.as_str() {
         "anthropic" => { let mut c=AnthropicConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); Some(Arc::new(AnthropicProvider::new(c))) }
         "responses" => Some(Arc::new(ResponsesProvider::new(p.responses_config(key)))),
@@ -267,7 +278,21 @@ pub async fn inspect_recheck_with_clock(p: &ProviderConfig, clock: &dyn harness_
     inspect_with_clock_options(p, clock, true, crate::ClaudeChannel::default()).await
 }
 
+// Resolve from the same origin, never a redirected host or a user-supplied URL.
+fn anthropic_fallbacks(p: &ProviderConfig) -> Vec<String> {
+    let Ok(base) = reqwest::Url::parse(&p.base_url) else { return vec![] };
+    let primary = reqwest::Url::parse(&models_url(p)).ok();
+    ["/v1/models", "/models"].into_iter()
+        .filter_map(|suffix| base.join(suffix).ok())
+        .filter(|url| Some(url) != primary.as_ref())
+        .map(String::from).collect()
+}
+
 pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_types::Clock, discover_agy: bool, channel: crate::ClaudeChannel) -> Value {
+    inspect_with_key(p, clock, discover_agy, channel, user_key(&p.api_key_env)).await
+}
+
+pub async fn inspect_with_key(p: &ProviderConfig, clock: &dyn harness_types::Clock, discover_agy: bool, channel: crate::ClaudeChannel, key: Option<String>) -> Value {
     let checked = clock.now_ms();
     let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
     if p.kind=="agy" {
@@ -339,12 +364,34 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
         }
         return result;
     }
-    let Some(key)=user_key(&p.api_key_env) else {result["reason"]=json!(format!("缺密钥：请导入或设置 {} / Missing key environment variable",p.api_key_env)); return result;};
+    result["key_source"] = json!(if p.api_key_env.is_empty() { "direct" } else { "env" });
+    let Some(key) = key else {
+        result["reason"] = if p.api_key_env.is_empty() { json!("本机密钥未设置或无法读取，请重新填写密钥") }
+            else { json!(format!("缺密钥：请导入或设置 {} / Missing key environment variable", p.api_key_env)) };
+        return result;
+    };
     result["key_set"]=json!(true);
     let client=match reqwest::Client::builder().timeout(Duration::from_secs(12)).redirect(reqwest::redirect::Policy::none()).build() {Ok(c)=>c,Err(_)=>return result};
-    let mut request=client.get(models_url(p));
-    if p.kind=="anthropic" { request=request.header("x-api-key",&key).header("anthropic-version","2023-06-01"); } else {request=request.bearer_auth(&key);}
-    match request.send().await {
+    let mut url = models_url(p);
+    let request = |url: &str, fallback: bool| {
+        let mut req = client.get(url);
+        if p.kind == "anthropic" {
+            req = req.header("x-api-key", &key).header("anthropic-version", "2023-06-01");
+        }
+        if fallback || p.kind != "anthropic" { req = req.bearer_auth(&key); }
+        req
+    };
+    let mut response = request(&url, false).send().await;
+    let mut fallback = false;
+    if p.kind == "anthropic" && response.as_ref().is_ok_and(|r| r.status() == 404) {
+        for candidate in anthropic_fallbacks(p) {
+            url = candidate;
+            fallback = true;
+            response = request(&url, true).send().await;
+            if response.as_ref().is_ok_and(|r| r.status().is_success()) { break; }
+        }
+    }
+    match response {
         Ok(response) => {
             result["connectivity"]=json!("reachable");
             let status=response.status();
@@ -365,8 +412,7 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
                             break;
                         }
                         let next = async {
-                            let response = client.get(models_url(p)).query(&[("after_id", cursor)])
-                                .header("x-api-key", &key).header("anthropic-version", "2023-06-01")
+                            let response = request(&url, fallback).query(&[("after_id", cursor)])
                                 .send().await?.error_for_status()?;
                             response.json::<Value>().await
                         }.await;
@@ -382,10 +428,20 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
                         }
                     }
                 }
+                data.retain(|m| m["id"].as_str().is_some_and(|id| !id.trim().is_empty() && !id.contains(&key))
+                    && !["name", "display_name"].iter().any(|field| m[*field].as_str().is_some_and(|v| v.contains(&key))));
                 let models:Vec<_>=data.iter().filter_map(|m|m["id"].as_str()).map(str::to_owned).collect();
                 let dyn_caps = extract_api_model_capabilities(&Value::Array(data));
                 if !dyn_caps.is_empty() { result["model_capabilities"] = json!(dyn_caps); }
-                if models.is_empty(){result["models_error"]=json!("模型列表为空或格式不支持 / Empty or unsupported model list");}else{result["models"]=json!(models);result["models_source"]=json!("api");}
+                if models.is_empty() {
+                    result["models_error"] = json!("模型列表为空或格式不支持 / Empty or unsupported model list");
+                    result["reason"] = json!("未取得模型列表，无法自动选模；可用已配置模型发起对话验证权限");
+                } else { result["models"]=json!(models); result["models_source"]=json!("api"); }
+            } else if p.kind == "anthropic" && status == 404 {
+                result["available"] = json!(true);
+                result["conversation_status"] = json!("unverified");
+                result["models_error"] = json!("模型列表接口未找到（404），已尝试同一站点根路径的兼容接口");
+                result["reason"] = json!("模型列表接口未找到，无法自动选模；对话权限待首次真实请求验证");
             } else {
                 let summary:String=body.replace(&key,"[REDACTED]").chars().take(400).collect();
                 result["reason"]=json!(format!("连通检测失败（{}），请检查地址、密钥或上游状态 / Check URL, key and upstream",status.as_u16()));
@@ -422,14 +478,22 @@ pub fn extract_api_model_capabilities(data: &Value) -> std::collections::BTreeMa
         if let Some(ttl) = item["default_cache_ttl_secs"].as_u64().or_else(|| item["cache_ttl_secs"].as_u64()) {
             caps.default_cache_ttl_secs = Some(ttl); any = true;
         }
-        if let Some(levels) = item["supported_thinking_levels"].as_array().or_else(|| item["reasoning_efforts"].as_array()).or_else(|| item["effort_levels"].as_array()) {
-            let parsed: Vec<ThinkingLevel> = levels.iter().filter_map(|v| {
+        let effort = &item["effort"];
+        if let Some(levels) = effort["supported_levels"].as_array().or_else(|| item["supported_thinking_levels"].as_array()).or_else(|| item["reasoning_efforts"].as_array()).or_else(|| item["effort_levels"].as_array()) {
+            let mut parsed: Vec<ThinkingLevel> = levels.iter().filter_map(|v| {
                 let s = v.as_str()?;
                 serde_json::from_value::<ThinkingLevel>(json!(if s == "none" { "off" } else { s })).ok()
             }).collect();
-            if !parsed.is_empty() { caps.supported_thinking_levels = Some(parsed); any = true; }
+            parsed.retain(|level| *level != ThinkingLevel::Persistent);
+            if !parsed.is_empty() {
+                if id.to_ascii_lowercase().contains("deepseek") && !parsed.contains(&ThinkingLevel::Off) {
+                    parsed.insert(0, ThinkingLevel::Off);
+                }
+                caps.supported_thinking_levels = Some(parsed);
+                any = true;
+            }
         }
-        if let Some(dt) = item["default_thinking"].as_str().and_then(|s| serde_json::from_value::<ThinkingLevel>(json!(if s == "none" { "off" } else { s })).ok()) {
+        if let Some(dt) = effort["default_level"].as_str().or_else(|| item["default_thinking"].as_str()).and_then(|s| serde_json::from_value::<ThinkingLevel>(json!(if s == "none" { "off" } else { s })).ok()) {
             caps.default_thinking = Some(dt); any = true;
         }
         let price_obj = item.get("prices").or_else(|| item.get("pricing"));
@@ -520,6 +584,29 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
             assert!(!alive, "probe returned before PID {pid} exited");
         }
     }
+
+ #[tokio::test]
+ async fn anthropic_missing_directory_does_not_disable_configured_model() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for path in ["/proxy/anthropic/v1/models", "/v1/models", "/models"] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") { request.push(stream.read_u8().await.unwrap()); }
+            assert!(request.starts_with(format!("GET {path} ").as_bytes()));
+            stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        }
+    });
+    let p = ProviderConfig { id:"fixture".into(), kind:"anthropic".into(), base_url:format!("http://{addr}/proxy/anthropic"), api_key_env:String::new(), models:vec!["saved-model".into()] };
+    let state = inspect_with_key(&p, &harness_types::SystemClock, false, Default::default(), Some("fixture-api-key".into())).await;
+    assert_eq!(state["available"], true);
+    assert_eq!(state["conversation_status"], "unverified");
+    assert_eq!(state["models"], json!(["saved-model"]));
+    assert!(state["reason"].as_str().unwrap().contains("模型列表"));
+    server.await.unwrap();
+ }
 
  #[tokio::test]
  async fn anthropic_directory_follows_cursor_and_reports_partial_failure() {

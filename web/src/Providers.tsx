@@ -1,6 +1,6 @@
 import { For, Show, createSignal } from "solid-js";
 import { providerAvailability, unavailableProviderLabel, type ProviderStatus } from "./providerCore.ts";
-import { validateProviderDraft, type ProviderDraft } from "./settingsSave.ts";
+import { looksLikeKey, providerPayload, usePastedKey, validateProviderDraft, type ProviderDraft, type ProviderSave } from "./settingsSave.ts";
 import type { ProviderDeleteResult } from "./types.ts";
 import { Dialog, Icon, Select } from "./ui.tsx";
 import { zhOnly, zhReason } from "./prefs.ts";
@@ -15,7 +15,7 @@ const KIND_OPTIONS = [
   { value: "anthropic", label: "Anthropic" },
 ];
 
-export const EMPTY_PROVIDER_DRAFT: ProviderDraft = { id: "", url: "", keyEnv: "", kind: "chat_completions" };
+export const EMPTY_PROVIDER_DRAFT: ProviderDraft = { id: "", url: "", keyEnv: "", keyMode: "direct", kind: "chat_completions" };
 
 /** 删除接口的错误码转中文 / Chinese text for provider.delete errors. */
 export function providerDeleteError(err: unknown): string {
@@ -38,7 +38,12 @@ function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSav
     const invalid = validateProviderDraft(d());
     if (invalid) { setMsg({ ok: false, text: invalid }); return; }
     setBusy(true); setMsg(null);
-    try { setMsg({ ok: true, text: zhOnly(await props.onSave(d())) }); }
+    try {
+      const saved = d();
+      const text = zhOnly(await props.onSave(saved));
+      setD({ ...saved, key: "", keepKey: saved.keyMode === "direct" });
+      setMsg({ ok: true, text });
+    }
     catch (err) { setMsg({ ok: false, text: "保存失败：" + (err instanceof Error ? err.message : String(err)) }); }
     finally { setBusy(false); }
   };
@@ -46,7 +51,21 @@ function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSav
     <form class="provider-form" onSubmit={(e) => void submit(e)}>
       <label class="field"><span>供应商 ID</span><input aria-label="供应商 ID" value={d().id} disabled={props.idLocked} placeholder="字母、数字、下划线或连字符" onInput={(e) => setD({ ...d(), id: e.currentTarget.value })} /></label>
       <label class="field"><span>地址</span><input aria-label="供应商地址" type="url" placeholder="https://api.example.com/v1" value={d().url} onInput={(e) => setD({ ...d(), url: e.currentTarget.value })} /></label>
-      <label class="field"><span>密钥环境变量名（填变量名，不是密钥值）</span><input aria-label="密钥环境变量名" placeholder="MY_API_KEY" value={d().keyEnv} onInput={(e) => setD({ ...d(), keyEnv: e.currentTarget.value })} /></label>
+      <div class="field"><span>密钥来源</span>
+        <Select ariaLabel="密钥来源" value={d().keyMode ?? "env"} options={[
+          { value: "direct", label: "直接填写密钥" }, { value: "env", label: "使用环境变量名" },
+        ]} onChange={(v) => { setD({ ...d(), keyMode: v === "direct" ? "direct" : "env", key: "" }); setMsg(null); }} />
+      </div>
+      <Show when={d().keyMode === "direct"} fallback={<>
+        <label class="field"><span>密钥环境变量名</span><input aria-label="密钥环境变量名" autocomplete="off" type={looksLikeKey(d().keyEnv) ? "password" : "text"} placeholder="MY_API_KEY" value={d().keyEnv} onInput={(e) => setD({ ...d(), keyEnv: e.currentTarget.value })} /></label>
+        <Show when={looksLikeKey(d().keyEnv)}>
+          <p class="inline-alert" role="status">粘贴的内容像密钥，不是环境变量名。
+            <button type="button" class="btn-secondary btn-sm" onClick={() => { setD(usePastedKey(d())); setMsg(null); }}>改用直接填写密钥</button>
+          </p>
+        </Show>
+      </>}>
+        <label class="field"><span>密钥{d().keepKey ? "（留空保持不变）" : ""}</span><input aria-label="密钥" type="password" autocomplete="new-password" value={d().key ?? ""} onInput={(e) => setD({ ...d(), key: e.currentTarget.value })} /></label>
+      </Show>
       <div class="field"><span>协议</span><Select ariaLabel="协议" value={d().kind} options={KIND_OPTIONS} onChange={(v) => setD({ ...d(), kind: v })} /></div>
       <Show when={msg()}><p class={msg()!.ok ? "form-msg ok" : "inline-alert"} role="status">{msg()!.text}</p></Show>
       <div class="form-actions">
@@ -67,7 +86,7 @@ export function ProvidersSection(props: {
   busyId: string;
   checkError: string;
   canManage: boolean;
-  onSave: (provider: Record<string, unknown>) => Promise<string>;
+  onSave: (provider: ProviderSave) => Promise<string>;
   onDelete?: (id: string, force: boolean) => Promise<ProviderDeleteResult>;
 }) {
   const [editing, setEditing] = createSignal("");
@@ -77,7 +96,8 @@ export function ProvidersSection(props: {
     p.conversation_status === "ready" ? ["ok", "可对话"] : p.available ? ["ac", "可连通 · 对话待验证"] :
       [providerAvailability(p) === "unavailable" ? "warn" : "ac", unavailableProviderLabel(p)];
   const save = (d: ProviderDraft) =>
-    props.onSave({ id: d.id.trim(), kind: d.kind, base_url: d.url.trim(), api_key_env: d.keyEnv.trim(), models: props.items.find((p) => p.provider_id === d.id)?.models ?? [] });
+    props.onSave(providerPayload(d, props.items.find((p) => p.provider_id === d.id)?.models ?? []));
+  const native = (p: ProviderStatus) => KIND_OPTIONS.some((k) => k.value === p.kind);
   const builtin = (p: ProviderStatus) => p.provider_id === "chatgpt" || p.kind === "chatgpt";
   // 第一次确认后才调用；服务端若要求确认（有引用），列出引用再二次确认并 force / Confirm first; force only after showing references.
   const startDelete = (id: string) => setDel({ id, refs: null, busy: false, error: "" });
@@ -95,7 +115,7 @@ export function ProvidersSection(props: {
     r.kind === "tier" ? `档位 ${r.tier ?? "?"}（${r.scope === "project" ? "项目" : "本机"}）${r.primary ? "主模型" : ""}${r.fallback ? "备选" : ""}` : `会话「${r.title || r.session_id}」`;
   return (
     <>
-      <div class="note-box">原生 API 直连上游，不经过 CPA。这里只保存密钥所在的环境变量名，不保存密钥值。</div>
+      <div class="note-box">原生 API 直连上游，不经过 CPA。直接填写的密钥保存在服务端本机的系统凭据库中，保存后不会回显。</div>
       <Show when={props.checkError}><p class="inline-alert" role="alert">检测失败：{zhOnly(props.checkError)}</p></Show>
       <div class="provider-list">
         <For each={props.items} fallback={<p class="empty-hint">尚未取得供应商列表</p>}>
@@ -110,7 +130,7 @@ export function ProvidersSection(props: {
                   <button type="button" class="btn-secondary btn-sm" disabled={!!props.busyId} onClick={() => props.onRecheck(p.provider_id)}>
                     <Icon name="refresh" size={14} />{props.busyId === p.provider_id ? "检测中…" : "重新检测"}
                   </button>
-                  <Show when={p.api_key_env && props.canManage}>
+                  <Show when={native(p) && props.canManage}>
                     <button type="button" class="btn-ghost btn-sm" aria-expanded={editing() === p.provider_id} onClick={() => setEditing(editing() === p.provider_id ? "" : p.provider_id)}><Icon name="edit" size={14} />{editing() === p.provider_id ? "收起" : "编辑"}</button>
                   </Show>
                   <Show when={props.onDelete && props.canManage && !builtin(p)}>
@@ -120,13 +140,13 @@ export function ProvidersSection(props: {
               </div>
               <p class="provider-reason" title={p.reason}>{zhReason(p.reason, p.available)}</p>
               <Show when={editing() === p.provider_id}>
-                <ProviderForm initial={{ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, kind: p.kind }} idLocked onSave={save} onCancel={() => setEditing("")} />
+                <ProviderForm initial={{ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"), keepKey: !p.api_key_env && p.key_set, kind: p.kind }} idLocked onSave={save} onCancel={() => setEditing("")} />
               </Show>
               <dl class="facts">
                 <dt>地址</dt><dd class="mono wrap">{p.base_url || "—"}</dd>
                 <dt>检测时间</dt><dd>{p.checked_at_ms ? new Date(p.checked_at_ms).toLocaleString("zh-CN") : providerAvailability(p) === "checking" ? "检测中" : "—"}</dd>
                 <dt>连通性</dt><dd>{CONNECTIVITY[p.connectivity ?? "unchecked"] ?? p.connectivity} · 对话 {CONVERSATION[p.conversation_status ?? "unverified"] ?? p.conversation_status}</dd>
-                <Show when={p.api_key_env}><dt>密钥变量</dt><dd><span class="mono">{p.api_key_env}</span> · {p.key_set ? "已设置" : <span class="warn-text">未设置</span>}</dd></Show>
+                <Show when={native(p)}><dt>密钥</dt><dd>{p.api_key_env ? "环境变量 " + p.api_key_env : "直接填写"} · {p.key_set ? "已设置" : <span class="warn-text">未设置</span>}</dd></Show>
                 <Show when={p.kind === "agy" || p.kind.startsWith("claude")}>
                   <dt>账户</dt><dd>{p.account ?? "账户未知"}</dd>
                   <dt>登录</dt>

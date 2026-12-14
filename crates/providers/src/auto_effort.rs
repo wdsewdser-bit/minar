@@ -13,11 +13,15 @@ pub fn map_effort(kind:&str,model:&str,effort:E)->Option<E> {
    OpenAiReasoningMode::None=>Some(E::Off),
    OpenAiReasoningMode::Efforts{allow_none,allow_xhigh,allow_max}=>Some(match effort {E::Off if !allow_none=>E::Low,E::Max if !allow_max=>if allow_xhigh {E::XHigh} else {E::High},E::XHigh if !allow_xhigh=>if allow_max {E::Max} else {E::High},e=>e}),
   },
-  ("deepseek"|"chat_completions",ProviderThinkingMode::DeepSeek(mode))=>Some(if effort==E::Off&&mode==DeepSeekThinkingMode::Toggleable {E::Off} else {E::High}),
+  ("deepseek"|"chat_completions"|"anthropic"|"responses",ProviderThinkingMode::DeepSeek(mode))=>Some(match (mode, effort) {
+   (DeepSeekThinkingMode::AlwaysOn, _) => E::High,
+   (_, E::XHigh) => E::Max,
+   _ => effort,
+  }),
   // AGY's present bridge has no independent effort wire parameter. Never fake a change.
   _=>None,
  }
 }
 #[cfg(test)]mod tests {use super::*;
- #[test]fn supported_mapping_and_unknown_fallback(){assert_eq!(map_effort("claude-bridge","claude-haiku-5-5",E::XHigh),Some(E::High));assert_eq!(map_effort("claude-bridge","claude-opus-5-5",E::XHigh),Some(E::XHigh));assert_eq!(map_effort("deepseek","ds4.1f",E::Medium),Some(E::High));assert_eq!(map_effort("deepseek","ds4.1f",E::Off),Some(E::Off));assert_eq!(map_effort("agy","4h",E::High),None);assert_eq!(map_effort("custom","unknown",E::High),None);}
+ #[test]fn supported_mapping_and_unknown_fallback(){assert_eq!(map_effort("claude-bridge","claude-haiku-5-5",E::XHigh),Some(E::High));assert_eq!(map_effort("claude-bridge","claude-opus-5-5",E::XHigh),Some(E::XHigh));assert_eq!(map_effort("deepseek","ds4.1f",E::Medium),Some(E::Medium));assert_eq!(map_effort("deepseek","ds4.1f",E::Off),Some(E::Off));assert_eq!(map_effort("agy","4h",E::High),None);assert_eq!(map_effort("custom","unknown",E::High),None);}
 }

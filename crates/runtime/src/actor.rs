@@ -2838,7 +2838,7 @@ where
         let mut slump_borrowed = false;
         if self.pending_slump {
             self.set_pending_slump(false);
-            if !user_explicit && self.features.enable_anti_slump && self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Borrow && self.tier_router.active_override_duration().is_none() {
+            if !user_explicit && !self.tier_router.has_explicit_model() && self.features.enable_anti_slump && self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Borrow && self.tier_router.active_override_duration().is_none() {
                 if let Some(outcome) = self.tier_router.escalate_from_slump(&caps, self.estimated_window_tokens) {
                     // Apply before RunStarted and keep one model for the complete borrowed turn.
                     self.next_step_routing_mode = RoutingMode::InPlace;
@@ -3166,7 +3166,7 @@ where
         let native_bytes = self.backend.session_data_bytes(&self.session_id);
         let serialized_bytes = if window.is_some() { serde_json::to_vec(&self.window_messages).map(|v| v.len() as u64).unwrap_or(u64::MAX) } else { 0 };
         if let Some(engine) = self.tower_engine.as_mut() {
-            engine.update_model_context(window, native_bytes.max(serialized_bytes));
+            engine.update_routed_context(window, native_bytes.max(serialized_bytes));
         }
         let step_num = turn.steps_executed + 1;
         let caps = self.backend.capabilities_for(&active.provider_id);
@@ -4042,11 +4042,18 @@ where
     }
 
     fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
-        let Some(limit) = self.in_turn_rollover_limit else { return Ok(false); };
-        let target = self.tier_router.active();
-        if self.is_claude_window(&target.provider_id) { return Ok(false); }
-        let caps = self.backend.capabilities_for(&target.provider_id);
-        let engine = self.tower_engine.as_mut().expect("delegation context tower");
+        let limit = self.in_turn_rollover_limit;
+        // The completed step owns the usage sample, even when an effort tool
+        // has already changed the router's target for the next step.
+        let provider = &turn.step_provider_id;
+        if self.is_claude_window(provider) { return Ok(false); }
+        let Some(engine) = self.tower_engine.as_ref() else { return Ok(false); };
+        if limit.is_none() && (!engine.config().auto_handoff_on_force || turn.cancel.is_cancelled()
+            || !matches!(self.backend.tier_cache_provider_kind(provider).as_str(),
+                "anthropic" | "responses" | "chat_completions" | "deepseek")) {
+            return Ok(false);
+        }
+        let caps = self.backend.capabilities_for(provider);
         let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
         let input = if sample > 0 { sample } else {
             turn.last_usage.as_ref().map(|u| compute_handoff_input_usage(u).total_input_tokens)
@@ -4056,31 +4063,50 @@ where
         let reason = match decision.action {
             HandoffAction::ForceHandoff { reason } => reason,
             HandoffAction::MicroWindowRebuild => HandoffReason::AgyMicroWindow,
-            HandoffAction::Urge if has_notes && turn.rollovers < limit => HandoffReason::UrgeThreshold,
+            HandoffAction::Urge if has_notes && limit.is_some_and(|n| turn.rollovers < n) => HandoffReason::UrgeThreshold,
             _ => return Ok(false),
         };
-        self.persist_delegation_segment(turn)?;
-        let notes = self.distinct_note_count();
-        let progressed = turn.applied_file_changes > turn.window_start_changes || notes > turn.window_start_notes;
-        let stalled = if progressed { 0 } else { turn.stalled_windows + 1 };
-        if turn.rollovers >= limit || stalled >= crate::rollover::ROLLOVER_STALL_WINDOWS {
-            // 主动换窗可以不换；只有强制线才中断 / A voluntary switch is skipped; only the force line interrupts.
-            if matches!(reason, HandoffReason::UrgeThreshold) { return Ok(false); }
-            return Err(RuntimeError::InvalidArgument(crate::rollover::rollover_pause_message(turn.rollovers, limit)));
+        if let Some(limit) = limit {
+            self.persist_delegation_segment(turn)?;
+            let notes = self.distinct_note_count();
+            let progressed = turn.applied_file_changes > turn.window_start_changes || notes > turn.window_start_notes;
+            let stalled = if progressed { 0 } else { turn.stalled_windows + 1 };
+            if turn.rollovers >= limit || stalled >= crate::rollover::ROLLOVER_STALL_WINDOWS {
+                // 主动换窗可以不换；只有强制线才中断 / A voluntary switch is skipped; only the force line interrupts.
+                if matches!(reason, HandoffReason::UrgeThreshold) { return Ok(false); }
+                return Err(RuntimeError::InvalidArgument(crate::rollover::rollover_pause_message(turn.rollovers, limit)));
+            }
+            turn.stalled_windows = stalled;
+            turn.window_start_changes = turn.applied_file_changes;
+            turn.window_start_notes = notes;
+        } else if self.store.is_some() {
+            self.persist_turn_segment(turn, "ckpt-api-step", None)?;
+        } else {
+            self.window_messages.append(&mut turn.messages);
         }
-        turn.stalled_windows = stalled;
-        turn.window_start_changes = turn.applied_file_changes;
-        turn.window_start_notes = notes;
-        let store = self.store.as_ref().expect("delegation store");
-        let engine = self.tower_engine.as_mut().expect("delegation context tower");
-        let outcome = crate::rewind::execute_store_api_delegation_handoff(store, &self.session_id,
-            engine, &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
+        let engine = self.tower_engine.as_mut().expect("checked above");
+        let handoff = if let Some(store) = &self.store {
+            let outcome = crate::rewind::execute_store_api_delegation_handoff(store, &self.session_id,
+                engine, &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
+            turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
+            apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint,
+                &mut self.tx_start_checkpoint, outcome.sealed_checkpoint);
+            outcome.handoff
+        } else {
+            engine.execute_api_delegation_handoff(&self.features, &self.window_messages, reason)
+        };
         turn.rollovers += 1;
         turn.note_only_without_rollover = false;
-        turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
-        apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint,
-            &mut self.tx_start_checkpoint, outcome.sealed_checkpoint);
-        self.window_messages = outcome.handoff.retained_messages;
+        self.window_messages = handoff.retained_messages;
+        self.tx_start_checkpoint = None;
+        self.exploration_basis_checkpoint = None;
+        self.cumulative_tx_exploration_tokens = 0;
+        self.cumulative_tx_thinking_tokens = 0;
+        self.invalidate_cache("context_changed");
+        turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+        turn.prepared_input_estimate = None;
+        turn.last_assembled = None;
+        self.last_assembled = None;
         self.last_cache_activity_ms = None;
         self.last_canonical_input_usage = None;
         self.estimated_window_tokens = 0;
@@ -5123,7 +5149,7 @@ where
             let native_bytes = self.backend.session_data_bytes(&self.session_id);
             let serialized_bytes = if window.is_some() { serde_json::to_vec(&self.window_messages).map(|v| v.len() as u64).unwrap_or(u64::MAX) } else { 0 };
             if let Some(engine) = self.tower_engine.as_mut() {
-                engine.update_model_context(window, native_bytes.max(serialized_bytes));
+                engine.update_routed_context(window, native_bytes.max(serialized_bytes));
             }
 
             if let Some(engine) = self.tower_engine.as_ref().filter(|_| self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none()) {

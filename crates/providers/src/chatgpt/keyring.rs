@@ -220,6 +220,43 @@ impl AccountVault for OsAccountVault {
     }
 }
 
+/// Native provider credentials share the chunk protocol and IO lock, never OAuth slots.
+pub struct ProviderKeySlot(OsTokenKeyring);
+
+impl ProviderKeySlot {
+    pub fn new(config: &std::path::Path, id: &str) -> Result<Self, AuthError> {
+        let path = std::path::absolute(config).map_err(|_| AuthError::InvalidConfig)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(path.as_os_str().as_encoded_bytes());
+        hash.update(b"\0");
+        hash.update(id.as_bytes());
+        OsTokenKeyring::new(&format!("native-{}", hash.finalize().to_hex())).map(Self)
+    }
+
+    pub fn load(&self) -> Result<Option<String>, AuthError> {
+        #[cfg(all(windows, feature = "chatgpt-experimental"))]
+        {
+            let _guard = KEYRING_IO.lock().map_err(|_| AuthError::KeyringUnavailable)?;
+            chunks::load(&self.0)
+        }
+        #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
+        { Err(AuthError::Disabled) }
+    }
+
+    pub fn update(&self, value: Option<&str>) -> Result<(), AuthError> {
+        #[cfg(all(windows, feature = "chatgpt-experimental"))]
+        {
+            let _guard = KEYRING_IO.lock().map_err(|_| AuthError::KeyringUnavailable)?;
+            match value {
+                Some(key) => chunks::store(&self.0, &key),
+                None => chunks::delete(&self.0),
+            }
+        }
+        #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
+        { let _ = (&self.0, value); Err(AuthError::Disabled) }
+    }
+}
+
 /// 不支持的平台或未启用实验特性时安全失败。
 /// Fail closed on unsupported platforms or when the experimental feature is off.
 pub struct OsTokenKeyring {
