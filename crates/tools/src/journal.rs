@@ -305,6 +305,11 @@ impl ChangeJournal {
         &self.entries
     }
 
+    pub(crate) fn restore_keeper_entries(&mut self, entries: Vec<JournalEntry>) {
+        assert!(self.entries.is_empty(), "restore only into a fresh keeper fork");
+        self.entries = entries;
+    }
+
     /// 从 harness-store 读回指定 BLAKE3 哈希的快照字节 / Read snapshot bytes from harness-store by BLAKE3 hash.
     pub fn load_snapshot_bytes(&self, blake3_hash: &str) -> Result<Option<Vec<u8>>, ToolsError> {
         Ok(self.store.get_blob(blake3_hash)?)

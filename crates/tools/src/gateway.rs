@@ -33,7 +33,7 @@ use crate::ToolsError;
 static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 批次提交与预检配置 / Batch commit and two-tier preflight configuration.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BatchOptions {
     /// 是否请求 Rewind-Squash 折叠（SPEC 4.4：为 true 时默认触发 Tier 2 检查）。
     /// Whether Rewind-Squash is requested (SPEC 4.4: triggers Tier 2 check by default).
@@ -127,7 +127,16 @@ pub struct WorkspaceWriteLease<'a> {
     _guard: MutexGuard<'a, ()>,
 }
 
-#[derive(Debug)]
+/// A keeper fork owns the entire journal. Preserve its indices, not just the
+/// successful changes: commit/preflight and rollback must see the original batch.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeeperBatch {
+    active: ActiveBatch,
+    entries: Vec<crate::journal::JournalEntry>,
+    last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ActiveBatch {
     batch_id: u64,
     options: BatchOptions,
@@ -168,21 +177,30 @@ struct VerificationContext {
     attachment_session: Option<String>,
 }
 
+/// Original verification inputs, not a new snapshot of files taken after GO.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct KeeperVerification {
+    plan: crate::targeted_verify::VerifyPlan,
+    revisions: Option<Vec<crate::proof_carrying_patch::VersionedInput>>,
+}
+
 impl VerificationContext {
     fn execute(
         &self,
         opts: crate::targeted_verify::VerifyTargetsOptions,
     ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
-        use crate::proof_carrying_patch::{prepare_revision_scope, record_verification_receipt, stale_inputs};
-        use crate::targeted_verify::{VerificationRevision, VerificationRevisionState};
-        let revision_scope = prepare_revision_scope(&self.workspace_root, &opts)?;
-        let mut res = crate::targeted_verify::execute_verify_targets(
-            &self.workspace_root,
-            opts,
-            &self.features,
-            &self.jobs,
-            Some(&self.store),
+        let revisions = crate::proof_carrying_patch::prepare_revision_scope(&self.workspace_root, &opts)?;
+        let res = crate::targeted_verify::execute_verify_targets(
+            &self.workspace_root, opts, &self.features, &self.jobs, Some(&self.store),
         )?;
+        self.publish(revisions, res)
+    }
+
+    fn publish(&self, revision_scope: Option<Vec<crate::proof_carrying_patch::VersionedInput>>,
+        mut res: crate::targeted_verify::VerifyTargetsResult,
+    ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        use crate::proof_carrying_patch::{record_verification_receipt, stale_inputs};
+        use crate::targeted_verify::{VerificationRevision, VerificationRevisionState};
         if let (Some(sid), Some(ref blob)) = (self.attachment_session.as_deref(), &res.output_ref) {
             let captured_bytes = usize::try_from(blob.bytes).unwrap_or(0);
             if let Ok(handle) = self.store.issue_evidence_handle(
@@ -503,6 +521,32 @@ impl ToolGateway {
         Ok(res)
     }
 
+    /// Reacquire the workspace lease before exposing a resumed verifier to other
+    /// tools. Only a fresh invocation receives a command it may actually launch.
+    pub fn verify_targets_keeper(
+        gateway: &Mutex<Self>, args: &Value, cancel: crate::CancelToken,
+        saved: Option<&KeeperVerification>,
+        run: impl FnOnce(&KeeperVerification, Option<(String, BashOptions)>) -> Result<BashResult, ToolsError>,
+    ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        let mut gw = gateway.lock().unwrap();
+        let mut opts = gw.verify_options(args, Some(cancel))?;
+        let lock = gw.write_lock();
+        let (_lease, context) = gw.begin_verification(&lock, &mut opts)?;
+        drop(gw);
+        let (check, command) = if let Some(saved) = saved {
+            (saved.clone(), None)
+        } else {
+            let revisions = crate::proof_carrying_patch::prepare_revision_scope(&context.workspace_root, &opts)?;
+            let (cmd, bash, plan) = crate::targeted_verify::prepare_verify_targets(&context.workspace_root, opts)?;
+            (KeeperVerification { plan, revisions }, Some((cmd, bash)))
+        };
+        let output = run(&check, command)?;
+        let res = crate::targeted_verify::finish_verify_targets(&context.workspace_root, &context.features, check.plan, output)?;
+        let res = context.publish(check.revisions, res)?;
+        gateway.lock().unwrap().last_verify_result = Some(res.clone());
+        Ok(res)
+    }
+
     pub fn last_verify_result(&self) -> Option<&crate::targeted_verify::VerifyTargetsResult> {
         self.last_verify_result.as_ref()
     }
@@ -611,6 +655,33 @@ impl ToolGateway {
             cleanup_timeout: Some(Duration::from_secs(2)),
             ..Default::default()
         }))
+    }
+
+    /// The caller still holds the foreground slot. Preserve the session's
+    /// implicit verification receipt only when this script never detached.
+    pub fn accept_foreground_verification(&mut self, fork: &Self) {
+        self.last_verify_result.clone_from(&fork.last_verify_result);
+    }
+
+    pub fn keeper_batch(&self) -> KeeperBatch {
+        KeeperBatch {
+            active: self.active_batch.clone().expect("active keeper batch"),
+            entries: self.journal.entries().to_vec(),
+            last_verify_result: self.last_verify_result.clone(),
+        }
+    }
+
+    pub fn restore_keeper_batch(&mut self, saved: KeeperBatch, origin: (JobId, RunId)) -> Result<(), ToolsError> {
+        if self.active_batch.is_some() || !self.journal.entries().is_empty()
+            || saved.active.bridge_origin.as_ref() != Some(&origin)
+            || saved.active.entry_indices.iter().any(|&i| i >= saved.entries.len()) {
+            return Err(ToolsError::InvalidArgument("inconsistent keeper batch".into()));
+        }
+        BATCH_SEQ.fetch_max(saved.active.batch_id + 1, Ordering::Relaxed);
+        self.journal.restore_keeper_entries(saved.entries);
+        self.active_batch = Some(saved.active);
+        self.last_verify_result = saved.last_verify_result;
+        Ok(())
     }
 
     /// An empty batch can be reconstructed under the same identity after GO.
@@ -1525,6 +1596,25 @@ impl ToolGateway {
         }
     }
 
+    pub fn keeper_daemon_ready(gateway: &Mutex<Self>, id: &str, port: u16, timeout: Duration,
+        checkpoint: impl FnMut() -> Result<(), ToolsError>) -> Result<bool, ToolsError> {
+        let daemons = gateway.lock().unwrap().daemons.clone();
+        Self::wait_daemon_ready(&daemons, id, port, timeout, checkpoint)
+    }
+
+    fn wait_daemon_ready(daemons: &DaemonManager, id: &str, port: u16, timeout: Duration,
+        mut checkpoint: impl FnMut() -> Result<(), ToolsError>) -> Result<bool, ToolsError> {
+        let started = std::time::Instant::now();
+        let addr = std::net::SocketAddr::from(([127,0,0,1], port));
+        loop {
+            checkpoint()?;
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() || !daemons.status(id).is_ok_and(|s| s.state == harness_types::events::DaemonState::Running) { return Ok(false); }
+            if std::net::TcpStream::connect_timeout(&addr, left.min(Duration::from_millis(100))).is_ok() { return Ok(true); }
+            std::thread::sleep(Duration::from_millis(25).min(left));
+        }
+    }
+
     fn daemon_call(daemons: &DaemonManager, name: &str, args: Value) -> Result<Value, ToolsError> {
         match name {
             "daemon_start" | "h.daemon_start" => {
@@ -1562,15 +1652,7 @@ impl ToolGateway {
                 )?;
                 let mut reply = serde_json::to_value(&res)?;
                 if let (Some(ms), Some(port)) = (a.ready_timeout_ms, a.port) {
-                    let started = std::time::Instant::now();
-                    let timeout = Duration::from_millis(ms);
-                    let addr = std::net::SocketAddr::from(([127,0,0,1], port));
-                    reply["ready"] = json!(loop {
-                        let left = timeout.saturating_sub(started.elapsed());
-                        if left.is_zero() || !daemons.status(&a.id).is_ok_and(|s| s.state == harness_types::events::DaemonState::Running) { break false; }
-                        if std::net::TcpStream::connect_timeout(&addr, left.min(Duration::from_millis(100))).is_ok() { break true; }
-                        std::thread::sleep(Duration::from_millis(25).min(left));
-                    });
+                    reply["ready"] = json!(Self::wait_daemon_ready(daemons, &a.id, port, Duration::from_millis(ms), || Ok(()))?);
                 }
                 if res.job_id.is_some() {
                     reply["wait_hint"] = serde_json::json!("If the top-level job tool is available, use action=wait with this job_id to await this launch. Read logs with h.daemon_logs.");

@@ -120,9 +120,19 @@ impl RuntimeService {
             .claude_bridge()
             .ok_or("Claude SDK unavailable")?;
         if let Some((_, run)) = bridge.hot_active_turns().into_iter().find(|(s, _)| s == sid) {
-            *self.hot_deployer.lock().unwrap() = Some((id, sid.into()));
-            if bridge.hot_control(sid, &run, "hot_arm", id, None).await.map_err(serr)?["armed"] != true {
-                return Err("deploying turn cannot park at a top-level SDK hook".into());
+            // An RPC timeout does not mean the arm frame wasn't delivered. The
+            // keeper won't send abort for a rejected initial arm.
+            match bridge.hot_control(sid, &run, "hot_arm", id, None).await {
+                Ok(reply) if reply["armed"] == true => {
+                    *self.hot_deployer.lock().unwrap() = Some((id, sid.into()));
+                }
+                Ok(_) => return Err("deploying turn cannot park at a top-level SDK hook".into()),
+                Err(error) => {
+                    return match bridge.hot_control(sid, &run, "hot_release", id, None).await {
+                        Ok(_) => Err(serr(error)),
+                        Err(release) => Err(format!("{error}; release {sid}: {release}")),
+                    };
+                }
             }
             return Ok(());
         }
@@ -211,7 +221,7 @@ impl RuntimeService {
         let sessions = self.hot_sessions();
         let mut owned = Vec::new();
         for (sid, _, runner) in &sessions {
-            for (job, kind) in runner.jobs.hot_job_blockers_except(runner.keeper_run_code_at_bash().as_ref()) {
+            for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(false)) {
                 owned.push(format!("session_id={sid} job_id={job} kind={}", kind.as_str()));
             }
             if runner.gateway.try_lock().is_err() {
@@ -251,7 +261,21 @@ impl RuntimeService {
         Ok(None)
     }
 
+    fn request_keeper_pauses(&self) -> bool {
+        let mut ready = true;
+        for (_, _, runner) in self.hot_sessions() {
+            ready &= runner.request_keeper_pause();
+        }
+        ready
+    }
+
     pub async fn hot_fence_manifest(&self, id: u64, ingress: &crate::HotWriteGate) -> Hot<Vec<u8>> {
+        self.hot_fence_with_deadline(id, ingress, Duration::from_secs(20)).await
+    }
+
+    pub(super) async fn hot_fence_with_deadline(
+        &self, id: u64, ingress: &crate::HotWriteGate, deadline: Duration,
+    ) -> Hot<Vec<u8>> {
         let bridge = self
             .registry
             .claude_bridge()
@@ -272,7 +296,10 @@ impl RuntimeService {
                 live.extend(self.hot_native_ready(id, &native).await?);
                 match self.transient_hot_blocker(&live).await? {
                     Some(reason) => last_blocker = reason,
-                    None => return Ok::<(), String>(()),
+                    None => {
+                        if self.request_keeper_pauses() { return Ok::<(), String>(()); }
+                        last_blocker = "waiting for keeper run_code callback boundary".into();
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -342,6 +369,12 @@ impl RuntimeService {
             if let Some(b) = self.transient_hot_blocker(&all).await? {
                 return Err(b.into());
             }
+            // A previously admitted turn may have started another job while
+            // ingress was closing. Freeze it before detaching shared services.
+            waiting = "keeper run_code callbacks".into();
+            while !self.request_keeper_pauses() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             let mut native_turns = Vec::new();
             let mut turns = Vec::new();
             for (sid, handle, _) in self.hot_sessions() {
@@ -396,7 +429,7 @@ impl RuntimeService {
             // If a collector reached EOF just before the pause, its old brain still
             // owns the final receipt. Let it publish before flushing the store.
             waiting = "final job receipts".into();
-            while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker_except(runner.keeper_run_code_paused().as_ref())) {
+            while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker_except(&runner.keeper_programs(true))) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             self.store.flush().map_err(serr)?;
@@ -411,12 +444,12 @@ impl RuntimeService {
             })
             .map_err(serr)
         };
-        tokio::time::timeout(Duration::from_secs(20), rendezvous)
+        tokio::time::timeout(deadline, rendezvous)
             .await
             .map_err(|_| {
                 let mut blockers = vec![waiting];
                 for (sid, _, runner) in self.hot_sessions() {
-                    for (job, kind) in runner.jobs.hot_job_blockers_except(runner.keeper_run_code_paused().as_ref()) {
+                    for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(true)) {
                         blockers.push(format!("session_id={sid} job_id={job} kind={}",kind.as_str()));
                     }
                 }
@@ -425,35 +458,53 @@ impl RuntimeService {
     }
 
     pub async fn hot_abort(&self, id: u64, deployer: Option<&str>, line: &str) -> Hot<()> {
-        for (_, _, runner) in self.hot_sessions() {
-            runner.jobs.resume_keeper_bash();
-            runner.resume_keeper_run_code();
-        }
+        let mut errors = Vec::new();
+        // Old RPC drivers must not resume against detached browser/daemon state.
         let keeper_tools = self.hot_detached_tools.lock().unwrap().take();
         if let Some(tools) = keeper_tools {
-            self.restore_keeper_tools_after_go(tools, false)?;
-        }
-        self.registry.agy_mcp().hot_set_admission(true);
-        self.hot_resume_native(id, deployer, Some(line)).await?;
-        self.registry.hot_release_children();
-        for (_, handle, _) in self.hot_sessions() {
-            let _ = handle.hot_release(id).await;
-        }
-        if let Some(bridge) = self.registry.claude_bridge() {
-            for (sid, run) in bridge.hot_active_turns() {
-                let line = deployer.filter(|d| *d == sid).map(|_| line);
-                let _ = bridge
-                    .hot_control(&sid, &run, "hot_release", id, line)
-                    .await;
+            if let Err(e) = self.restore_keeper_tools_after_go(tools, false).await {
+                errors.push(format!("restore keeper tools: {e}"));
             }
         }
+        let sessions = self.hot_sessions();
+        for (_, _, runner) in &sessions {
+            runner.jobs.resume_keeper_bash();
+            runner.release_keeper_programs(false);
+        }
+        self.registry.agy_mcp().hot_set_admission(true);
+        self.registry.hot_release_children();
+
+        // Release is the same actor command for native arms and Claude fences.
+        // Send it once per actor with the deployer's verdict. Never serialize
+        // independent bridge RPC deadlines or wait on an actor to open its gate.
+        let actors = futures_util::future::join_all(sessions.iter().map(|(sid, handle, _)| async move {
+            let verdict = (deployer == Some(sid.as_str())).then(|| line.to_owned());
+            // Stay inside the keeper's abort grace even for a wedged mailbox.
+            tokio::time::timeout(Duration::from_secs(15), handle.hot_release_with_verdict(id, verdict))
+                .await.map_err(|_| format!("release actor {sid}: deadline"))?
+                .map_err(|e| format!("release actor {sid}: {e}"))
+        }));
+        let bridges = async {
+            let Some(bridge) = self.registry.claude_bridge() else { return Vec::new() };
+            // Include arms that never emitted hot_parked, even on a lost arm ACK.
+            futures_util::future::join_all(bridge.hot_active_turns().into_iter().map(|(sid, run)| {
+                let bridge = &bridge;
+                async move {
+                    let verdict = (deployer == Some(sid.as_str())).then_some(line);
+                    bridge.hot_control(&sid, &run, "hot_release", id, verdict).await
+                        .map(|_| ()).map_err(|e| format!("release bridge {sid}/{run}: {e}"))
+                }
+            })).await
+        };
+        let (actors, bridges) = tokio::join!(actors, bridges);
+        errors.extend(actors.into_iter().chain(bridges).filter_map(|r| r.err()));
         self.registry.cache_keepalive.hot_probes.reopen();
         self.hot_drain.store(false, Ordering::Release);
         self.hot_deployer.lock().unwrap().take();
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.wake_notifications();
         }
-        Ok(())
+        if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
     pub async fn hot_resume_native(&self, id: u64, deployer: Option<&str>, line: Option<&str>) -> Hot<()> {
@@ -642,7 +693,11 @@ impl RuntimeService {
                 .hot_detach(id).await.map_err(serr)?;
         }
         self.registry.agy_mcp().release_hot_listener().await?;
-        self.store.flush().map_err(serr)
+        self.store.flush().map_err(serr)?;
+        for (_, _, runner) in self.hot_sessions() {
+            runner.release_keeper_programs(true);
+        }
+        Ok(())
     }
     pub async fn hot_attach_after_go(&self, bytes: &[u8]) -> Hot<()> {
         let manifest = decode(bytes)?;
@@ -656,7 +711,7 @@ impl RuntimeService {
             return Err("wrong prepared release".into());
         }
         if let Some(tools) = manifest.keeper_tools {
-            self.restore_keeper_tools_after_go(tools, true)?;
+            self.restore_keeper_tools_after_go(tools, true).await?;
         }
         for turn in turns {
             self.attach_parked(turn).await?;

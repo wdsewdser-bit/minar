@@ -705,7 +705,13 @@ export class ClaudeBridgeSession {
       return { armed: false };
     }
     if (turn.hotGate) throw new BridgeError('HOT_ALREADY_ARMED', 'Turn already has a deployment gate');
-    turn.hotGate = { id: deploy_id };
+    const gate = turn.hotGate = { id: deploy_id };
+    // Outlive prepare + pre-drain + rendezvous + abort grace. After the
+    // ordered fence only the keeper can decide which writer owns the turn.
+    gate.timer = setTimeout(() => {
+      if (this.activeTurn === turn && turn.hotGate === gate) this.hotRelease({ deploy_id });
+    }, 300_000);
+    gate.timer.unref?.();
     return { armed: true, turn_id: turn.turnId };
   }
 
@@ -738,9 +744,10 @@ export class ClaudeBridgeSession {
     // The SDK iterator and PostToolBatch are concurrent. A late buffered
     // message_start can issue window.observe or team.sent after the hook parks.
     // Drain admitted control calls and keep later ones local until GO/rollback.
-    gate.hostRelease = Promise.withResolvers();
+    gate.hostRelease ??= Promise.withResolvers();
     await Promise.allSettled(turn.hostCalls ?? []);
     this.hotCanFence(params);
+    clearTimeout(gate.timer);
   }
 
   async #hostCall(work) {
@@ -757,27 +764,29 @@ export class ClaudeBridgeSession {
     const turn = this.activeTurn;
     const gate = turn?.hotGate;
     if (!gate || gate.id !== deploy_id) return { released: false };
-    const outcome = { line, terminate };
+    clearTimeout(gate.timer);
+    delete turn.hotGate;
     gate.hostRelease?.resolve(!terminate);
-    // Prepare may fail before the deployer's batch returns. Preserve its
-    // result for that boundary, but do not signal that it was ever parked.
-    if (!gate.resume && (line || terminate)) gate.early = outcome;
-    else {
-      delete turn.hotGate;
-      gate.resume?.(outcome);
-    }
+    const outcome = { line, terminate };
+    if (gate.resume) gate.resume.resolve(outcome);
+    // A verdict before the first batch is context, not an armed gate.
+    else if (line || terminate) turn.hotVerdict = outcome;
     return { released: true };
   }
 
   async #holdHotBatch(turn, decision) {
     const gate = turn.hotGate;
-    if (!gate) return decision;
-    let outcome = gate.early;
-    if (outcome) delete turn.hotGate;
-    else outcome = await new Promise(resolve => {
-      gate.resume = resolve;
-      this.emit('hot_parked', { deploy_id: gate.id });
-    });
+    let outcome = turn.hotVerdict;
+    delete turn.hotVerdict;
+    if (gate && !outcome?.terminate) {
+      // Overlapping callbacks must not replace an earlier hook's resolver.
+      const first = !gate.resume;
+      const resume = gate.resume ??= Promise.withResolvers();
+      if (first) this.emit('hot_parked', { deploy_id: gate.id });
+      const released = await resume.promise;
+      if (released.terminate || (first && released.line)) outcome = released;
+    }
+    if (!outcome) return decision;
     if (outcome.terminate) return { continue: false, stopReason: outcome.line || 'Harness deployment recovery failed' };
     if (!outcome.line) return decision;
     const prior = decision.hookSpecificOutput;
@@ -785,13 +794,9 @@ export class ClaudeBridgeSession {
       additionalContext: [prior?.additionalContext, outcome.line].filter(Boolean).join('\n\n') } };
   }
 
-  #endHotGate(reason) {
-    const turn = this.activeTurn;
-    if (turn?.hotGate) {
-      turn.hotGate.hostRelease?.resolve(false);
-      turn.hotGate.resume?.({ terminate: true, line: reason });
-      delete turn.hotGate;
-    }
+  endHotGate(reason) {
+    const gate = this.activeTurn?.hotGate;
+    if (gate) this.hotRelease({ deploy_id: gate.id, line: reason }, true);
   }
 
   emitWarning(code, message, details = {}) {
@@ -1639,7 +1644,7 @@ export class ClaudeBridgeSession {
       // A subagent's completed batch is not the parent SDK turn's boundary.
       if (args[0]?.agent_id) return {};
       // A double-failed deployment has no brain to answer window/team/input callbacks.
-      if (this.activeTurn?.hotGate?.early?.terminate) return this.#holdHotBatch(this.activeTurn, {});
+      if (this.activeTurn?.hotVerdict?.terminate) return this.#holdHotBatch(this.activeTurn, {});
       if (await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
       let decision = await windowBatch?.hooks[0](...args) ?? {};
       if (decision.continue === false && control?.budgetExhausted?.()) {
@@ -1651,7 +1656,7 @@ export class ClaudeBridgeSession {
         decision = await team.append(decision, args[0]);
       }
       const turn = this.activeTurn;
-      if (turn?.hotGate && this.#turnGeneration === turnGen && !turn.interrupted &&
+      if ((turn?.hotGate || turn?.hotVerdict) && this.#turnGeneration === turnGen && !turn.interrupted &&
           !turn.windowTransition && decision.continue !== false) {
         return this.#holdHotBatch(turn, decision);
       }
@@ -2149,6 +2154,7 @@ export class ClaudeBridgeSession {
       }
     }
     this.lastTurnSummary = summary;
+    this.endHotGate('turn_completed');
     this.activeTurn = null;
     if(cacheCheck)this.emit("tail_strip_cache_check",cacheCheck);
     this.emit('turn_completed', summary);
@@ -2190,7 +2196,7 @@ export class ClaudeBridgeSession {
       });
     }
     if (this.activeTurn) {
-      this.#endHotGate(reason);
+      this.endHotGate(reason);
       this.activeTurn.interrupted = true;
     }
     this.emit('interrupt_requested', { reason, turn_id: this.activeTurn?.turnId || null });
@@ -2324,7 +2330,7 @@ export class ClaudeBridgeSession {
   }
 
   stop(reason = 'shutdown') {
-    this.#endHotGate(reason);
+    this.endHotGate(reason);
     if (this.#stopPromise) return this.#stopPromise;
     if (this.state === SessionState.CLOSED) return Promise.resolve({ state: this.state });
     const promise = Promise.resolve().then(() => this.#stopOwned(reason, promise));

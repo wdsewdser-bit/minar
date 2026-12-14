@@ -3297,7 +3297,20 @@ impl ClaudeBridge {
 
     pub async fn hot_control(&self, session_id:&str, run_id:&str, op:&str, id:u64, line:Option<&str>)
         -> Result<Value, ProviderError> {
-        let (client, _) = self.hot_turn(session_id, run_id)?;
+        // A cancelling turn cannot be armed, but its interrupt ACK may itself
+        // be behind the keeper's stdout fence. Release that exact transport
+        // even during cancellation; never target a replacement turn.
+        let client = if op == "hot_release" {
+            let turns = self.active_turns.lock().expect("active_turns");
+            let Some(turn) = turns.get(session_id).filter(|t| t.run_id == run_id) else {
+                return Ok(json!({"released":false}));
+            };
+            turn.process.clone().ok_or_else(|| ProviderError::Protocol {
+                message: "Claude release has no transport".into(),
+            })?
+        } else {
+            self.hot_turn(session_id, run_id)?.0
+        };
         let mut params = json!({"deploy_id":id,"turn_id":run_id});
         if let Some(line)=line { params["line"]=json!(line); }
         client.call_rpc(op, params, self.config.rpc_timeout).await

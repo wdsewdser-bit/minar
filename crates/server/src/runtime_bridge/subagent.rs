@@ -749,7 +749,8 @@ impl SessionToolRunner {
         self.makefun_child.as_ref().map(|t|format!("\n自动 make.fun 使用固定路线，忽略 model/thinking/tier/preset 参数。实际模型 {}/{}，thinking={}，context={context}{}。",t.provider_id,t.model_id,thinking_to_str(t.default_thinking), if context=="fresh" {"（未沿用 fork 上下文）"} else {""})).unwrap_or_default()
     }
 
-    pub(super) async fn child_results(&self, input: &Value, cancel: &CancellationToken)
+    pub(super) async fn child_results(&self, input: &Value, cancel: &CancellationToken,
+        keeper: Option<(&super::keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>)
         -> std::result::Result<(Value, usize), String> {
         let waiting = input["action"] == "wait";
         let names: Vec<String> = match input.get("names").filter(|_| waiting) {
@@ -768,7 +769,7 @@ impl SessionToolRunner {
         };
         let start = tokio::time::Instant::now();
         let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
-        let mut selected = Vec::new();
+        let (mut selected, timeout) = keeper.and_then(|(k, _)| k.child_selection()).unwrap_or_else(|| (Vec::new(), timeout));
         loop {
             if cancel.is_cancelled() { return Err("CANCELLED".into()); }
             let mut children = sessions::list_subagents(&self.store, registry.as_deref(), &self.session_id, None)
@@ -803,11 +804,19 @@ impl SessionToolRunner {
                         .collect::<Vec<_>>()
                 }).unwrap_or_default();
                 if done.len() != running { continue; }
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err("CANCELLED".into()),
-                    _ = tokio::time::sleep(remaining) => continue,
-                    _ = futures_util::future::select_all(done.into_iter().map(CancellationToken::cancelled_owned).map(Box::pin)) => continue,
+                let wait = async {
+                    tokio::select! {
+                        _ = cancel.cancelled() => (),
+                        _ = tokio::time::sleep(remaining) => (),
+                        _ = futures_util::future::select_all(done.into_iter().map(CancellationToken::cancelled_owned).map(Box::pin)) => (),
+                    }
+                };
+                if let Some((k, host)) = keeper {
+                    k.wait_children(host, &selected, remaining, wait).await?;
+                } else {
+                    wait.await;
                 }
+                continue;
             }
             let mut receipts = Vec::new();
             let mut items = Vec::new();
@@ -841,7 +850,7 @@ impl SessionToolRunner {
     pub(super) async fn dispatch_subagent(&self, call_id: CallId, input: Value, cancel: CancellationToken, origin: Option<RunId>) -> ToolExecResult {
         match input.get("action") {
             Some(action) if action == "list" || action == "wait" => {
-                return match self.child_results(&input, &cancel).await {
+                return match self.child_results(&input, &cancel, None).await {
                     Ok((value, changes)) => {
                         let mut result = ToolExecResult::ok_readonly(value.to_string());
                         result.applied_file_changes = changes;

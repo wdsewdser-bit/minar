@@ -18,6 +18,19 @@ async fn approve(
     args: &Value,
     cancel: &CancellationToken,
 ) -> std::result::Result<(), ToolsError> {
+    approve_with_keeper(browser, permissions, session, call, policy, args, cancel, None).await
+}
+
+async fn approve_with_keeper(
+    browser: &BrowserSession,
+    permissions: &PermissionManager,
+    session: &str,
+    call: &str,
+    policy: &str,
+    args: &Value,
+    cancel: &CancellationToken,
+    keeper: Option<(&super::keeper_run_code::KeeperCallback<'_>, &SessionRunCodeHost)>,
+) -> std::result::Result<(), ToolsError> {
     if !browser.enabled() {
         return Err(ToolsError::CapabilityUnsupported(
             "browser disabled for this session".into(),
@@ -30,25 +43,30 @@ async fn approve(
         if cancel.is_cancelled() {
             return Err(ToolsError::Cancelled("browser cancelled".into()));
         }
-        if policy != "auto_approve" {
-            let action = format!("browser:{domain}");
-            if !permissions.has_always_rule(session, &action) {
-                if policy == "deny_unapproved" {
+        let action = format!("browser:{domain}");
+        let resuming = keeper.is_some_and(|(k, _)| k.resuming_approval(&action));
+        if policy != "auto_approve" || resuming {
+            if resuming || !permissions.has_always_rule(session, &action) {
+                if !resuming && policy == "deny_unapproved" {
                     return Err(ToolsError::PermissionDenied(format!(
                         "Browser domain not approved: {domain}"
                     )));
                 }
-                let (id, rx, deadline) = permissions
-                    .request_permission_details(
-                        session,
-                        call,
-                        &action,
-                        json!([domain]),
-                        json!({"domain":domain,"tool":"browser"}),
-                    )
-                    .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
-                let decision = permissions.await_decision(&id, rx, deadline, cancel, None).await
-                    .map_err(|_| ToolsError::Cancelled("browser permission cancelled".into()))?;
+                let decision = if let Some((k, host)) = keeper {
+                    k.permission(host, &action, json!([domain]), json!({"domain":domain,"tool":"browser"}), cancel, None).await?
+                } else {
+                    let (id, rx, deadline) = permissions
+                        .request_permission_details(
+                            session,
+                            call,
+                            &action,
+                            json!([domain]),
+                            json!({"domain":domain,"tool":"browser"}),
+                        )
+                        .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
+                    permissions.await_decision(&id, rx, deadline, cancel, None).await
+                        .map_err(|_| ToolsError::Cancelled("browser permission cancelled".into()))?
+                };
                 if decision == PermissionDecisionKind::Reject {
                     return Err(ToolsError::PermissionDenied(format!(
                         "Browser domain rejected: {domain}"
@@ -65,6 +83,7 @@ pub(super) fn call_sync(
     host: &mut SessionRunCodeHost,
     args: Value,
     cancel: Option<CancelToken>,
+    keeper: Option<&super::keeper_run_code::KeeperCallback<'_>>,
 ) -> std::result::Result<Value, ToolsError> {
     let ac = host.async_cancel.child_token();
     let c = cancel.unwrap_or_default();
@@ -75,7 +94,7 @@ pub(super) fn call_sync(
         hook_id: hook,
     };
     let policy = host.policy.lock().expect("policy").clone();
-    host.tokio_handle.block_on(approve(
+    host.tokio_handle.block_on(approve_with_keeper(
         &host.browser,
         &host.permissions,
         &host.permission_session,
@@ -83,6 +102,7 @@ pub(super) fn call_sync(
         &policy,
         &args,
         &ac,
+        keeper.map(|k| (k, &*host)),
     ))?;
     let sync = c.clone();
     let async_cancel = ac.clone();

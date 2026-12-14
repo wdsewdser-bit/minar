@@ -327,7 +327,7 @@ struct ProviderPrefetchModel {
 }
 
 /// 权限决议 / Permission decision outcome.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PermissionDecisionKind {
     Once,
     Always,

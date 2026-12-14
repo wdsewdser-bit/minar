@@ -67,6 +67,16 @@ impl Drop for ForegroundSlot {
 }
 
 impl JobExecution {
+    pub fn start_until(&self, deadline: Instant) -> JobExecutionGuard {
+        self.0.lock().unwrap().phase = ExecutionPhase::RunningUntil(deadline);
+        JobExecutionGuard(self.clone())
+    }
+
+    pub fn resumed_steer() -> Self {
+        let state = Execution { promoted: true, steered: true, ..Default::default() };
+        Self(Arc::new(Mutex::new(state)))
+    }
+
     pub fn hold_slot(&self, slot: tokio::sync::OwnedMutexGuard<()>) -> ForegroundSlot {
         let mut state = self.0.lock().unwrap();
         if !state.promoted { state.slot = Some(slot); }
@@ -88,7 +98,7 @@ enum ExecutionPhase {
     Finished,
 }
 
-pub(crate) struct JobExecutionGuard(JobExecution);
+pub struct JobExecutionGuard(JobExecution);
 
 impl Drop for JobExecutionGuard {
     fn drop(&mut self) {
@@ -169,9 +179,7 @@ impl CancelToken {
     }
 
     pub(crate) fn start_job_execution(&self, deadline: Instant) -> Option<JobExecutionGuard> {
-        let execution = self.execution.as_ref()?;
-        execution.0.lock().unwrap().phase = ExecutionPhase::RunningUntil(deadline);
-        Some(JobExecutionGuard(execution.clone()))
+        Some(self.execution.as_ref()?.start_until(deadline))
     }
 
     /// 触发取消并立即执行所有已登记的中止回调（幂等）。
@@ -323,6 +331,9 @@ const TERMINAL_BRIDGE_CACHE_LIMIT: usize = 128;
 const ACTIVE_BRIDGE_SESSION_LIMIT: usize = 32;
 const ACTIVE_BRIDGE_WORKSPACE_LIMIT: usize = 128;
 
+#[derive(PartialEq)]
+enum RunCodeOwner { Worker, Frozen, Watchdog }
+
 struct JobEntry {
     record: JobRecord,
     cancel: CancelToken,
@@ -334,6 +345,7 @@ struct JobEntry {
     call_id: Option<CallId>,
     settled: bool,
     keeper_bash: Option<crate::exec::keeper::BashSlot>,
+    run_code_owner: RunCodeOwner,
 }
 
 /// In the hot manifest only: the launch is immutable (the user-facing daemon name is not).
@@ -528,6 +540,7 @@ impl JobRegistry {
                     call_id: call_id.cloned(),
                     settled: false,
                     keeper_bash: None,
+                run_code_owner: RunCodeOwner::Worker,
                 },
             );
         }

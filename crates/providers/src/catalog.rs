@@ -80,10 +80,15 @@ pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
 }
 
 pub fn assemble_with_key(p: &ProviderConfig, key: String) -> Option<Arc<dyn RequestProvider>> {
+    assemble_with_images(p, key, None)
+}
+
+/// Assemble a native adapter; pass the store-backed resolver so image blobs can be sent.
+pub fn assemble_with_images(p: &ProviderConfig, key: String, images: Option<Arc<dyn crate::ImageResolver>>) -> Option<Arc<dyn RequestProvider>> {
     match p.kind.as_str() {
-        "anthropic" => { let mut c=AnthropicConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); Some(Arc::new(AnthropicProvider::new(c))) }
-        "responses" => Some(Arc::new(ResponsesProvider::new(p.responses_config(key)))),
-        "chat_completions" | "deepseek" => { let mut c=ChatCompletionsConfig::openai(); c.base_url=p.base_url.clone(); c.api_key=Some(key); if p.kind=="deepseek" {c.dialect=ChatCompletionsDialect::DeepSeek;} Some(Arc::new(ChatCompletionsProvider::new(c))) }
+        "anthropic" => { let mut c=AnthropicConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); let mut a=AnthropicProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
+        "responses" => { let mut a=ResponsesProvider::new(p.responses_config(key)); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
+        "chat_completions" | "deepseek" => { let mut c=ChatCompletionsConfig::openai(); c.base_url=p.base_url.clone(); c.api_key=Some(key); if p.kind=="deepseek" {c.dialect=ChatCompletionsDialect::DeepSeek;} let mut a=ChatCompletionsProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
         _ => None,
     }
 }

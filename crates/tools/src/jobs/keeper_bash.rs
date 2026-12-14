@@ -36,6 +36,18 @@ impl JobRegistry {
         Some(host.clone())
     }
 
+    /// Soft-wait/steer promotion must not move a live VM out of the brain.
+    /// Choose a keeper guest before execution, but retain foreground admission.
+    pub fn keeper_for_promotable_run_code(&self, id: &JobId) -> Option<Arc<dyn KeeperProcesses>> {
+        let host = self.keeper_processes.get()?;
+        if !self.has_durable_owner() { return None; }
+        self.jobs.lock().unwrap().get(id.as_str()).filter(|e| {
+            e.record.kind == JobKind::RunCode && e.origin_run.is_some() && e.call_id.is_some()
+                && e.cancel.execution.is_some()
+        })?;
+        Some(host.clone())
+    }
+
     pub fn keeper_run_code_identity(&self, id: &JobId) -> Option<KeeperRunCodeJob> {
         let jobs = self.jobs.lock().unwrap();
         let e = jobs.get(id.as_str())?;
@@ -45,6 +57,36 @@ impl JobRegistry {
             call_id: e.call_id.clone()?,
             cancelled: e.cancel.is_cancelled(),
         })
+    }
+
+    pub fn freeze_keeper_run_code(&self, id: &JobId) -> bool {
+        let mut jobs = self.jobs.lock().unwrap();
+        let Some(e) = jobs.get_mut(id.as_str()) else { return false };
+        if !e.background || e.origin_run.is_none() || e.record.kind != JobKind::RunCode || e.record.state.is_terminal()
+            || e.run_code_owner != RunCodeOwner::Worker {
+            return false;
+        }
+        e.run_code_owner = RunCodeOwner::Frozen;
+        true
+    }
+
+    /// Claim the right to force a terminal receipt under the same lock as freeze.
+    /// A timeout must never publish on the old writer after a snapshot was taken.
+    pub fn claim_run_code_timeout(&self, id: &JobId) -> bool {
+        let mut jobs = self.jobs.lock().unwrap();
+        let Some(e) = jobs.get_mut(id.as_str()) else { return true };
+        if e.run_code_owner == RunCodeOwner::Frozen { return false; }
+        e.run_code_owner = RunCodeOwner::Watchdog;
+        true
+    }
+
+    /// A committed handoff transfers the sole right to publish the terminal receipt.
+    pub fn release_keeper_run_code(&self, detach: bool) {
+        self.jobs.lock().unwrap().retain(|_, e| {
+            if e.run_code_owner != RunCodeOwner::Frozen { return true; }
+            e.run_code_owner = RunCodeOwner::Worker;
+            !detach
+        });
     }
 
     pub fn restore_keeper_run_code(&self, saved: &KeeperRunCodeJob) -> CancelToken {
@@ -64,6 +106,7 @@ impl JobRegistry {
                 origin_run: Some(saved.origin_run.clone()),
                 call_id: Some(saved.call_id.clone()),
                 settled: false,
+                run_code_owner: RunCodeOwner::Worker,
                 keeper_bash: None,
             },
         );
@@ -123,20 +166,22 @@ impl JobRegistry {
         entry.keeper_bash = Some(slot);
     }
 
-    pub fn has_hot_job_blocker_except(&self, handoff: Option<&JobId>) -> bool {
+    pub fn has_hot_job_blocker_except<'a>(&self, handoff: impl IntoIterator<Item = &'a JobId>) -> bool {
         !self.hot_job_blockers_except(handoff).is_empty()
     }
 
     /// Jobs that block a hot handoff, as (job id, kind). Single source for the bool gate above.
-    pub fn hot_job_blockers_except(&self, handoff: Option<&JobId>) -> Vec<(JobId, JobKind)> {
+    pub fn hot_job_blockers_except<'a>(&self, handoff: impl IntoIterator<Item = &'a JobId>) -> Vec<(JobId, JobKind)> {
+        let handoff: std::collections::HashSet<_> = handoff.into_iter().collect();
         let mut out: Vec<_> = self.jobs.lock().unwrap().values().filter(|e| {
-            if handoff == Some(&e.record.job_id) {
+            if e.background && e.record.kind == JobKind::RunCode && handoff.contains(&e.record.job_id) {
                 return false;
             }
             // Keep the old gate for brain-owned kinds. A keeper Bash that
             // just reached EOF still owns its final durable write until settled.
             match &e.keeper_bash {
                 Some(slot) => !e.settled && !(e.background && slot.lock().unwrap().active()),
+                None if e.background && e.origin_run.is_some() && e.record.kind == JobKind::RunCode => !e.settled,
                 None => !e.record.state.is_terminal(),
             }
         }).map(|e| (e.record.job_id.clone(), e.record.kind)).collect();
@@ -193,6 +238,7 @@ impl JobRegistry {
                 origin_run: Some(saved.origin_run),
                 call_id: call_id.clone(),
                 settled: false,
+                run_code_owner: RunCodeOwner::Worker,
                 keeper_bash: Some(slot.clone()),
             },
         );

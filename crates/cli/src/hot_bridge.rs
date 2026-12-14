@@ -261,12 +261,17 @@ impl BridgeBroker {
             GateDecision::Release => "hot_release",
             GateDecision::Terminate => "hot_terminate",
         };
-        for (sid, io) in children {
+        // A stuck child's bounded stdin must not prevent every other session
+        // from seeing the verdict (including during the termination grace).
+        futures_util::future::join_all(children.into_iter().map(|(sid, io)| async move {
             let msg = serde_json::json!({"id":format!("keeper-{op}-{id}"),"op":op,"params":{"deploy_id":id,"line":if deployer==Some(sid.as_str()) || matches!(decision, GateDecision::Terminate){Some(line)}else{None}}});
-            if io.stdin.send(format!("{msg}\n").into_bytes()).await.is_ok() {
-                io.released.send_replace(id);
+            let send = io.stdin.send(format!("{msg}\n").into_bytes());
+            match tokio::time::timeout(std::time::Duration::from_secs(5), send).await {
+                Ok(Ok(())) => { io.released.send_replace(id); }
+                Ok(Err(_)) => eprintln!("{op} {id}: closed bridge stdin for {sid}"),
+                Err(_) => eprintln!("{op} {id}: bridge stdin deadline for {sid}"),
             }
-        }
+        })).await;
     }
     pub(crate) async fn serve(
         &self,

@@ -1,7 +1,7 @@
 //! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
 use std::{collections::BTreeMap, path::PathBuf, sync::{Arc,Mutex}};
 use harness_providers::{
-    catalog::{ProviderConfig, assemble_with_key, inspect_with_key, user_key},
+    catalog::{ProviderConfig, assemble_with_images, inspect_with_key, user_key},
     chatgpt::keyring::ProviderKeySlot,
 };
 use serde_json::{json,Value};
@@ -108,6 +108,11 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    /// 原生适配器发送图片要用 Store 取图 / Native adapters resolve image blobs from the store.
+    fn image_resolver(&self) -> Option<Arc<dyn harness_providers::ImageResolver>> {
+        self.store().map(|s| Arc::new(crate::image_resolver::StoreImageResolver(s)) as Arc<dyn harness_providers::ImageResolver>)
+    }
+
     pub fn configure_catalog(&self,path:PathBuf,mut specs:Vec<ProviderConfig>){
         specs.retain(|p| p.id != "chatgpt");
         specs.push(ProviderConfig { id:"chatgpt".into(), kind:"chatgpt".into(), base_url:harness_providers::chatgpt::native::BASE_URL.into(), api_key_env:String::new(), models:vec![] });
@@ -122,7 +127,7 @@ impl ProviderRegistry {
             self.register(ProviderEntry {
                 id: p.id.clone(), kind: p.kind.clone(), base_url: p.base_url.clone(),
                 models: p.models.clone(), has_key: key.is_some(),
-                provider: key.and_then(|key| assemble_with_key(p, key)),
+                provider: key.and_then(|key| assemble_with_images(p, key, self.image_resolver())),
             });
         }
         let mut current = self.catalog.specs.lock().unwrap();
@@ -298,7 +303,7 @@ impl ProviderRegistry {
         entry.base_url = p.base_url.clone();
         entry.models=self.runtime_model_ids(&entry.id,&entry.kind,&p.models,&discovered);
         entry.has_key=state["key_set"]==true;
-        entry.provider = key.and_then(|key| assemble_with_key(&p, key));
+        entry.provider = key.and_then(|key| assemble_with_images(&p, key, self.image_resolver()));
         self.register(entry);
         self.catalog.states.lock().unwrap().insert(id.into(),state.clone());Ok(state)
     }
