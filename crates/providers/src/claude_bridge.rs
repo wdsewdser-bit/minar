@@ -2560,6 +2560,9 @@ pub struct ClaudeBridge {
     sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
     closing: Mutex<tokio::task::JoinSet<()>>,
+    /// Per-session close tasks still stopping a keeper-owned bridge. The keeper
+    /// names it session:<id>, so a fresh spawn must wait for the old one to go.
+    closing_by_session: Arc<Mutex<HashMap<String, Vec<tokio::sync::watch::Receiver<()>>>>>,
 }
 
 impl ClaudeBridge {
@@ -2585,6 +2588,7 @@ impl ClaudeBridge {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             closing: Mutex::new(tokio::task::JoinSet::new()),
+            closing_by_session: Arc::default(),
         }
     }
 
@@ -3176,7 +3180,15 @@ impl ClaudeBridge {
         if let Some(entry) = removed {
             let shutdown_timeout = self.config.shutdown_timeout;
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                // Dropping the sender (completion or abort) wakes a waiting respawn.
+                let (closed_tx, closed_rx) = tokio::sync::watch::channel(());
+                {
+                    let mut pending = self.closing_by_session.lock().expect("closing by session");
+                    pending.retain(|_, rxs| { rxs.retain(|rx| rx.has_changed().is_ok()); !rxs.is_empty() });
+                    pending.entry(session_id.to_owned()).or_default().push(closed_rx);
+                }
                 closing.spawn_on(async move {
+                    let _closed = closed_tx;
                     let mut g = entry.state.lock().await;
                     if let Some(proc_client) = g.process.as_ref() {
                         let _ = proc_client
@@ -3400,6 +3412,7 @@ impl ClaudeBridge {
         let startup_selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let capabilities_arc = Arc::clone(&self.capabilities);
         let quota=Arc::clone(self.channel_quota(channel));
+        let closing_by_session = Arc::clone(&self.closing_by_session);
 
         Box::pin(async move {
             let publish_check = |report: &ClaudeSelfCheckReport| {
@@ -3599,6 +3612,12 @@ impl ClaudeBridge {
                 }
 
                 drop(guard);
+                // A handoff/model switch closes the old conversation in the background;
+                // its keeper bridge must be stopped before the same id is spawned again.
+                let pending = closing_by_session.lock().expect("closing by session").remove(&session_id).unwrap_or_default();
+                for mut closed in pending {
+                    let _ = tokio::time::timeout(config.shutdown_timeout + Duration::from_secs(10), closed.changed()).await;
+                }
                 let node_bin = resolve_node_bin(config.node_bin.as_deref());
                 let spawned = match runner.spawn_session(&session_id, &node_bin, script, &cwd_path, &env_vars) {
                     Ok(s) => s,
