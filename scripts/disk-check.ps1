@@ -15,7 +15,7 @@ param(
     [switch]$Clean,
     [switch]$ReleasesOnly,
     [ValidateRange(0,10000)][int]$KeepLatest = 2,
-    [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
+    [string]$HarnessHome = $env:HARNESS_HOME,
     [double]$WarnThresholdGB = 15,
     [ValidateRange(1, 65535)][int]$Port = 8787,
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
@@ -27,8 +27,9 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if (!$TargetDir) { $TargetDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'target' }
+if (!$HarnessHome) { $HarnessHome = Join-Path $env:USERPROFILE '.harness' }
 if (!$ReleasesDir) { $ReleasesDir = Join-Path $HarnessHome 'releases' }
+if (!$TargetDir) { $TargetDir = Join-Path $ReleasesDir '.cargo-target' }
 if (!$TmpDir) { $TmpDir = Join-Path $HarnessHome 'tmp' }
 if (!$RunsDir) { $RunsDir = Join-Path $HarnessHome 'runs' }
 
@@ -221,7 +222,11 @@ if (Test-Path -LiteralPath $ReleasesDir) {
             if (!$item.Eligible) { Write-Host "Keep release: $($item.Path) ($($item.Reasons))"; continue }
             Write-Host "Eligible: $($item.Path)"
             if ($Clean -and $PSCmdlet.ShouldProcess($item.Path, 'Remove old release')) {
-                Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
+                try {
+                    Remove-Item -LiteralPath $item.Path -Recurse -Force -ErrorAction Stop
+                } catch {
+                    Write-Warning "Skip (cannot remove): $($item.Path) - $($_.Exception.Message)"
+                }
             }
         }
     } finally { if ($lock) { $lock.Dispose() } }

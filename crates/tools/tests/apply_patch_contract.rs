@@ -31,6 +31,73 @@ fn run(f: &mut Fx, patch: &str) -> Result<Value, harness_tools::ToolsError> {
 }
 
 #[test]
+fn patch_lease_precedes_planning_and_move_preserves_utf16() {
+    let mut f = fx();
+    let keeper = f.gw.fork_for_keeper(Default::default());
+    let lease = keeper.try_acquire_write_lease().unwrap();
+    let patch = "*** Begin Patch\n*** Update File: x\n*** Move to: y\n@@\n-a\n+b\n*** End Patch";
+    let err = f.gw.apply_patch(patch).unwrap_err();
+    assert!(err.to_string().contains("workspace write lease"), "{err}");
+    drop(lease);
+    fs::write(f.ws.join("x"), b"\xfe\xff\0a\0\n").unwrap();
+    f.gw.apply_patch(patch).unwrap();
+    assert_eq!(fs::read(f.ws.join("y")).unwrap(), b"\xfe\xff\0b\0\n");
+}
+
+#[test]
+fn write_insertion_keeps_existing_mixed_endings() {
+    let mut f = fx();
+    let path = f.ws.join("x");
+    fs::write(&path, "a\r\nb\nc\r\n").unwrap();
+    f.gw.call_tool("h.write", json!({"path":"x","content":"a\nx\nb\nc\n","force":true})).unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "a\r\nx\r\nb\nc\r\n");
+}
+
+#[test]
+fn located_first_match_bom_and_mixed_endings() {
+    let mut f = fx();
+    let path = f.ws.join("x");
+    fs::write(&path, "\u{feff}  head\r\n  old\n  old\r\n").unwrap();
+    run(&mut f, "*** Begin Patch\n*** Update File: x\n@@ head\n-old\n+new\n*** End Patch").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}  head\r\nnew\n  old\r\n");
+    run(&mut f, "*** Begin Patch\n*** Update File: x\n@@\n-  head\n+title\n*** End Patch").unwrap();
+    assert!(fs::read_to_string(path).unwrap().starts_with("\u{feff}title\r\n"));
+}
+
+#[test]
+fn move_preserves_source_encoding_and_preflights_whole_patch() {
+    let mut f = fx();
+    let gbk = b"\xd6\xd0\xce\xc4\r\n";
+    fs::write(f.ws.join("x"), gbk).unwrap();
+    assert!(run(&mut f, "*** Begin Patch\n*** Add File: first\n+ok\n*** Update File: x\n*** Move to: y\n@@\n-中文\n+😀\n*** End Patch").is_err());
+    assert!(!f.ws.join("first").exists());
+    assert_eq!(fs::read(f.ws.join("x")).unwrap(), gbk.as_ref());
+    run(&mut f, "*** Begin Patch\n*** Update File: x\n*** Move to: y\n@@\n-中文\n+文件\n*** End Patch").unwrap();
+    assert_eq!(fs::read(f.ws.join("y")).unwrap(), b"\xce\xc4\xbc\xfe\r\n");
+}
+
+#[test]
+fn whole_replacement_can_switch_to_utf8_but_requires_revision_or_force() {
+    let f = &mut fx();
+    for raw in [vec![0xff, 0xfe, 0x01], b"\xd6\xd0\xce\xc4".to_vec()] {
+        fs::write(f.ws.join("x"), &raw).unwrap();
+        assert!(f.gw.call_tool("h.write", json!({"path":"x","content":"😀"})).is_err());
+        assert_eq!(fs::read(f.ws.join("x")).unwrap(), raw);
+        f.gw.call_tool("h.write", json!({"path":"x","content":"😀","force":true})).unwrap();
+        assert_eq!(fs::read_to_string(f.ws.join("x")).unwrap(), "😀");
+    }
+}
+
+#[test]
+fn patch_reports_completed_writes_if_next_parent_is_a_file() {
+    let mut f = fx();
+    let err = run(&mut f, "*** Begin Patch\n*** Add File: first\n+x\n*** Add File: first/nested\n+y\n*** End Patch").unwrap_err();
+    assert_eq!(fs::read_to_string(f.ws.join("first")).unwrap(), "x\n");
+    assert!(err.to_string().contains("already written: first"), "{err}");
+    assert_eq!(err.rejection_detail().unwrap()["written"], json!(["first"]));
+}
+
+#[test]
 fn add_file_creates_content_and_rejects_existing() {
     let mut f = fx();
     let out = run(&mut f, "*** Begin Patch\n*** Add File: sub/new.ts\n+line1\n+line2\n*** End Patch").unwrap();

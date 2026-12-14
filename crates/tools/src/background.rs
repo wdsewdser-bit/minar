@@ -365,6 +365,34 @@ mod windows {
         }
 
         #[test]
+        fn persistent_daemon_adoption_resumes_log_trimming() {
+            let data = TestRoot::new();
+            let store = harness_store::Store::open(harness_store::StoreConfig::new(data.0.path())).unwrap();
+            let ws = data.0.path().join("workspace");
+            fs::create_dir(&ws).unwrap();
+            let mut gw = crate::ToolGateway::new(&ws, store.clone(), Default::default());
+            let (workspace, session) = gw.bootstrap_session().unwrap();
+            gw.daemon_start("tail", "ping -n 60 127.0.0.1", crate::DaemonStartOptions {
+                shell: crate::BashShell::Cmd, persist: true, ..Default::default()
+            }).unwrap();
+            let mut owner = data.owner(BackgroundOnSessionEnd::Keep);
+            owner.session = session.to_string();
+            let (_, path) = owner.daemon("tail", false).unwrap().unwrap();
+            drop(gw);
+            std::thread::sleep(Duration::from_millis(350));
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(9 * 1024 * 1024).unwrap();
+            let mut next = crate::ToolGateway::new(&ws, store, Default::default());
+            next.attach_session(workspace, session);
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while fs::metadata(&path).unwrap().len() > 8 * 1024 * 1024 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let size = fs::metadata(path).unwrap().len();
+            next.daemon_stop("tail").unwrap();
+            assert!(size <= 256 * 1024, "adopted log: {size}");
+        }
+
+        #[test]
         fn persistent_daemon_survives_drop_and_reopens_in_its_own_session() {
             let data = TestRoot::new();
             let store = harness_store::Store::open(harness_store::StoreConfig::new(data.0.path())).unwrap();

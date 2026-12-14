@@ -537,6 +537,8 @@ struct DaemonManagerShared {
     default_cleanup_timeout: Duration,
     store: Option<Store>,
     session_ctx: Mutex<Option<DaemonSessionContext>>,
+    #[cfg(any(windows, target_os = "linux"))]
+    watched: Mutex<HashMap<String, (String, i64)>>,
     registry: Mutex<DaemonRegistryInner>,
     wake_notify: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
@@ -709,6 +711,8 @@ impl DaemonManager {
                 default_cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
                 store,
                 session_ctx: Mutex::new(None),
+                #[cfg(any(windows, target_os = "linux"))]
+                watched: Mutex::default(),
                 registry: Mutex::new(DaemonRegistryInner {
                     slots: HashMap::new(),
                 }),
@@ -799,6 +803,55 @@ impl DaemonManager {
             session_id,
             device_id,
         });
+        drop(ctx);
+        #[cfg(any(windows, target_os = "linux"))]
+        if let Some(owner) = self.persistent_owner() {
+            if let Ok(statuses) = owner.list_daemons() {
+                for status in statuses.into_iter().filter(|s| s.state == DaemonState::Running) {
+                    self.watch_persistent(owner.clone(), &status);
+                }
+            }
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn watch_persistent(&self, owner: crate::BackgroundOwner, status: &DaemonStatus) {
+        let name = status.daemon_id.as_str().to_owned();
+        let key = (owner.session.clone(), status.started_at_ms);
+        if self.shared.watched.lock().unwrap().insert(name.clone(), key.clone()).as_ref() == Some(&key) {
+            return;
+        }
+        let weak = Arc::downgrade(&self.shared);
+        std::thread::spawn(move || {
+            // Log files are per launch. Keep trimming promptly, but only take
+            // the persistent registry lock every five seconds to check liveness.
+            let mut path = None;
+            let mut refresh = 0;
+            loop {
+                let Some(shared) = weak.upgrade() else { return; };
+                if shared.watched.lock().unwrap().get(&name) != Some(&key) { return; }
+                if refresh == 0 {
+                    let Ok(Some((current, log))) = owner.daemon(&name, false) else { break; };
+                    if current.started_at_ms != key.1 { break; }
+                    if current.state != DaemonState::Running {
+                        let _ = crate::process_guard::trim_log_tail(&log, 8 * 1024 * 1024, 128 * 1024);
+                        shared.emit_daemon_changed(&current);
+                        break;
+                    }
+                    path = Some(log);
+                }
+                drop(shared);
+                if let Some(log) = &path {
+                    let _ = crate::process_guard::trim_log_tail(log, 8 * 1024 * 1024, 128 * 1024);
+                }
+                refresh = (refresh + 1) % 20;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if let Some(shared) = weak.upgrade() {
+                let mut watched = shared.watched.lock().unwrap();
+                if watched.get(&name) == Some(&key) { watched.remove(&name); }
+            }
+        });
     }
 
     /// h.daemon_start：启动前按 ID 原子登记 Starting 占位，并发同名立即拒绝；失败回滚占位。
@@ -847,22 +900,7 @@ impl DaemonManager {
                 let command = build_shell_command(cmd_str, &cwd, opts.shell)?;
                 let status = owner.start_daemon(id, cmd_str, &opts, command)?;
                 self.shared.emit_daemon_changed(&status);
-                let shared = Arc::downgrade(&self.shared);
-                let launched = status.clone();
-                let name = id.to_owned();
-                // Persistent children must retain a file (not a pipe to this process)
-                // across a server restart. Keep the on-disk tail while supervised.
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(Duration::from_millis(250));
-                    let Some(shared) = shared.upgrade() else { return; };
-                    let Ok(Some((current, path))) = owner.daemon(&name, false) else { return; };
-                    if current.started_at_ms != launched.started_at_ms { return; }
-                    let _ = crate::process_guard::trim_log_tail(&path, 8 * 1024 * 1024, 128 * 1024);
-                    if current.state != DaemonState::Running {
-                        shared.emit_daemon_changed(&current);
-                        return;
-                    }
-                });
+                self.watch_persistent(owner, &status);
                 return Ok(status);
             }
             if !owner.discard_stopped_daemon(id)? {
