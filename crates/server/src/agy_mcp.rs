@@ -70,6 +70,7 @@ struct SessionMcpRegistration {
     disable_subagent: bool,
     /// Session feature `enable_subagents=false`: no subagent/team tools (unlike `disable_subagent`, keeps native jobs).
     subagents_off: bool,
+    skeletal_handoff: bool,
     is_subagent: bool,
     catalogs: Arc<Mutex<HashMap<String, Arc<[Value]>>>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
@@ -82,6 +83,11 @@ struct SessionMcpRegistration {
 impl SessionMcpRegistration {
     fn window_access(&self) -> bool {
         self.is_subagent || self.tool_runner.readonly_tool_access().is_none()
+    }
+
+    fn automatic_window_access(&self) -> bool {
+        // Delegations have their own rollover policy, independent of the parent's preset.
+        (self.skeletal_handoff || self.is_subagent) && self.window_access()
     }
 
     fn mistake_trial_allowed(&self, opted_in: bool) -> bool {
@@ -274,6 +280,7 @@ impl AgyMcpServer {
                 browser_enabled: true,
                 disable_subagent: false,
                 subagents_off: false,
+                skeletal_handoff: false,
                 is_subagent: false,
                 catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
@@ -331,6 +338,12 @@ impl AgyMcpServer {
     pub fn set_subagents_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.subagents_off = !enabled;
+        }
+    }
+
+    pub(crate) fn set_skeletal_handoff_enabled(&self, session_id: &str, enabled: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.skeletal_handoff = enabled;
         }
     }
 
@@ -481,7 +494,7 @@ impl AgyMcpServer {
         let Some(reg) = sessions.get_mut(sid) else { return };
         reg.window = None;
         let previous = reg.api_window.take();
-        if !reg.window_access() || reg.actor.is_none() { return; }
+        if !reg.automatic_window_access() || reg.actor.is_none() { return; }
         if let Some(tools) = schema["tools"].as_array_mut() {
             window::extend_automatic(tools, "parameters");
             reg.api_window = Some(previous.filter(|w| w.same_api_turn(&turn)).unwrap_or_else(|| Arc::new(turn)));
@@ -503,10 +516,9 @@ impl AgyMcpServer {
                 Some(call) => call.await,
                 None => turn.execute(&reg, &name, input.clone()).await,
             };
-            // Keep receipts separate so JSON tool results stay machine-readable.
-            for line in turn.finish_tool(&name, input, &result, false).await {
-                result.harness_notes.push(("history".into(), format!("{name} {line}")));
-            }
+            // Keep receipts out of the JSON result and before actionable notes such as anti-slump advice.
+            let receipts = turn.finish_tool(&name, input, &result, false).await;
+            result.harness_notes.splice(..0, receipts.into_iter().map(|line| ("history".into(), format!("{name} {line}"))));
             result
         })
     }
@@ -515,7 +527,7 @@ impl AgyMcpServer {
         store: harness_store::Store, dispatcher: crate::Dispatcher, limit: Option<u64>)
         -> (PinnedBridgeCatalog, Option<Arc<window::WindowTurn>>) {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let Some(reg) = sessions.get(sid).filter(|reg| reg.window_access() && (reg.actor.is_some() || reg.is_subagent))
+        let Some(reg) = sessions.get(sid).filter(|reg| reg.automatic_window_access() && (reg.actor.is_some() || reg.is_subagent))
             else { return (base, None) };
         let mut tools = base.tools.to_vec();
         window::extend_automatic(&mut tools, "inputSchema");

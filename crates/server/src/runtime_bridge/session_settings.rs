@@ -662,6 +662,7 @@ impl RuntimeService {
         if scope == "session" {
             self.apply_agy_resident_setting(&owner_id, &features);
             self.registry.agy_mcp().set_subagents_enabled(&owner_id, features.enable_subagents);
+            self.registry.agy_mcp().set_skeletal_handoff_enabled(&owner_id, features.enable_skeletal_handoff);
             let actor_opt = {
                 let map = self.sessions.lock().expect("sessions");
                 map.get(&owner_id).map(|st| {
@@ -1019,6 +1020,7 @@ impl RuntimeService {
         if let Some(features) = &features_upd {
             self.apply_agy_resident_setting(&session_id, features);
             self.registry.agy_mcp().set_subagents_enabled(&session_id, features.enable_subagents);
+            self.registry.agy_mcp().set_skeletal_handoff_enabled(&session_id, features.enable_skeletal_handoff);
         }
 
         // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
@@ -1117,6 +1119,7 @@ impl RuntimeService {
                     let features = self.load_features("session", &session_id)?;
                     self.registry.agy_mcp().set_browser_enabled(&session_id, features.enable_browser);
                     self.registry.agy_mcp().set_subagents_enabled(&session_id, features.enable_subagents);
+                    self.registry.agy_mcp().set_skeletal_handoff_enabled(&session_id, features.enable_skeletal_handoff);
                 }
                 None => {
                     // 运行态已被销毁：走完整初始化（会重新注册 MCP）。

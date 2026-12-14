@@ -351,6 +351,11 @@ anchor line 2
     assert!(!tool_results_text.contains("ANTI-SLUMP"), "legacy anti-slump tag must not appear in ToolResult");
 
     let tail_msg = main_reqs[2].messages.last().expect("tail message");
+    // With automatic windows enabled, evidence receipts coexist with the actionable final note.
+    assert!(tail_msg.blocks.iter().any(|b| matches!(b,
+        harness_types::Block::HarnessNote { source, text } if source == "history" && text.contains("[#"))));
+    assert!(matches!(tail_msg.blocks.last(), Some(harness_types::Block::HarnessNote { source, text })
+        if source == "harness_runtime" && text.contains("SUBAGENT_DIAGNOSIS: fix exit code")));
     assert_eq!(tail_msg.source, harness_types::Provenance::CoreSynthetic);
     assert!(matches!(main_reqs[2].messages.get(main_reqs[2].messages.len() - 2).map(|m| m.role), Some(Role::Tool)));
     let note_text = tail_msg
