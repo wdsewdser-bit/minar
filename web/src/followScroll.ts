@@ -16,6 +16,12 @@ export class TimelineFollow {
     this.lastTop = top;
   }
 
+  /** A programmatic jump: stop following and forget the stale bottom so the jump is not read as a return to it. */
+  release() {
+    this.following = false;
+    this.lastBottom = Number.POSITIVE_INFINITY;
+  }
+
   onGrowth(view: ScrollView) {
     // A layout notification can precede the scroll event for the same frame.
     if (view.scrollTop !== this.lastTop) this.onScroll(view);
@@ -26,15 +32,21 @@ export class TimelineFollow {
   }
 }
 
+/** Programmatic jumps (find, history search) dispatch this on the scroll container to leave bottom-follow. */
+export const TIMELINE_UNFOLLOW_EVENT = "timeline-unfollow";
+
 export function followTimeline(container: HTMLElement, content: HTMLElement): () => void {
   const follow = new TimelineFollow();
   const onScroll = () => follow.onScroll(container);
   container.addEventListener("scroll", onScroll, { passive: true });
+  const unfollow = () => follow.release();
+  container.addEventListener(TIMELINE_UNFOLLOW_EVENT, unfollow);
   const observer = new ResizeObserver(() => follow.onGrowth(container));
   observer.observe(content);
   observer.observe(container);
   return () => {
     observer.disconnect();
     container.removeEventListener("scroll", onScroll);
+    container.removeEventListener(TIMELINE_UNFOLLOW_EVENT, unfollow);
   };
 }

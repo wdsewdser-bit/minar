@@ -1,4 +1,5 @@
 import { createLogMemo } from "./state.tsx";
+import { TIMELINE_UNFOLLOW_EVENT } from "./followScroll.ts";
 import { turnClock } from "./visibility.ts";
 import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
@@ -41,6 +42,8 @@ const SLOT_REVEAL_EVENT = "minar-slot-reveal";
  * Find a message node; a windowed placeholder is rendered synchronously first.
  */
 export function revealMessage(root: ParentNode, messageId: string): HTMLElement | null {
+  // 跳转意味着离开贴底跟随，先通知再展开，否则内容变高会把视口拉回底部 / A jump leaves bottom-follow; signal it before reveal so growth does not snap back.
+  (root instanceof Element ? root.closest(".messages-scroll") : null)?.dispatchEvent(new Event(TIMELINE_UNFOLLOW_EVENT));
   const selector = `[data-message-id="${CSS.escape(messageId)}"]`;
   const first = root.querySelector<HTMLElement>(selector);
   if (!first?.classList.contains("msg-slot-idle")) return first;
@@ -74,7 +77,8 @@ function WindowSlot(props: { id: string; win: SlotWindow; initial: boolean; pinn
     else if (adjust) root.scrollTop += adjust;
   };
   const hide = () => {
-    if (!mounted() || props.pinned) return;
+    // 查找/跳转刚展开的目标不收回：展开前排队的离开视口回调会晚到 / Keep a just-revealed jump target; a stale "far" IO callback can arrive after reveal.
+    if (!mounted() || props.pinned || el.querySelector(".history-jump-focus")) return;
     props.win.unmount(props.id, el.getBoundingClientRect().height);
     setMounted(false);
   };
