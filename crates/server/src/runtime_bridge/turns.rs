@@ -29,7 +29,22 @@ pub(super) struct HotUserEpilogue {
     tool_inputs: Vec<String>,
 }
 
+// Local drain diagnostics are not part of the transferable supervisor recipe.
+pub(super) struct TrackedUserTurn {
+    user: Arc<UserEpilogue>,
+    waiting_for: &'static str,
+}
+
+const ACTOR_REPLY: &str = "actor_reply";
+
 struct UserSupervisorGuard<'a>(&'a RuntimeService, (String,String));
+impl UserSupervisorGuard<'_> {
+    fn waiting_for(&self, stage: &'static str) {
+        if let Some(turn) = self.0.hot_user_turns.lock().expect("hot supervisors").get_mut(&self.1) {
+            turn.waiting_for = stage;
+        }
+    }
+}
 impl Drop for UserSupervisorGuard<'_> {
     fn drop(&mut self) {
         self.0.hot_user_turns.lock().expect("hot supervisors").remove(&self.1);
@@ -696,17 +711,34 @@ impl RuntimeService {
     fn track_user_epilogue(&self, sid: &str, user: &Arc<UserEpilogue>) {
         if self.tracks_hot_user_turns() {
             self.hot_user_turns.lock().expect("hot supervisors")
-                .insert((sid.to_owned(), user.input_id.clone()), Arc::clone(user));
+                .insert((sid.to_owned(), user.input_id.clone()), TrackedUserTurn {
+                    user: Arc::clone(user), waiting_for: ACTOR_REPLY,
+                });
         }
     }
 
-    // The original supervisor may still be committing terminal, persisting its quota sample,
-    // or waiting out the five-second automatic handoff cancellation window. An idle SDK alone
-    // does not mean its completion path is idle. Never block ordinary admissions for this.
-    pub(super) fn hot_user_epilogue_unsettled(&self, live: &[(String, String)]) -> bool {
+    // Registration spans admission, execution AND finalization. Only a single supervisor
+    // awaiting the transferable actor can move. Never mistake a previous turn's terminal
+    // writes for the new live run in the same session.
+    pub(super) fn hot_user_blockers(&self, live: &[(String, String)]) -> Vec<String> {
         let users = self.hot_user_turns.lock().expect("hot supervisors");
-        let mut seen = std::collections::HashSet::new();
-        users.keys().any(|(sid, _)| !seen.insert(sid) || !live.iter().any(|(s, _)| s == sid))
+        let mut counts = HashMap::new();
+        for (sid, _) in users.keys() { *counts.entry(sid).or_insert(0usize) += 1; }
+        let mut blockers = Vec::new();
+        for ((sid, input), turn) in users.iter() {
+            let supervisors = counts[sid];
+            if supervisors == 1 && turn.waiting_for == ACTOR_REPLY && live.iter().any(|(s, _)| s == sid) {
+                continue;
+            }
+            blockers.push(format!("session_id={sid} input_id={input} supervisors={supervisors} waiting_for={}", turn.waiting_for));
+        }
+        blockers.sort();
+        blockers
+    }
+
+    #[cfg(test)]
+    pub(super) fn hot_user_epilogue_unsettled(&self, live: &[(String, String)]) -> bool {
+        !self.hot_user_blockers(live).is_empty()
     }
 
     fn turn_observations(&self, sid: &str) -> Option<TurnObservations> {
@@ -719,7 +751,7 @@ impl RuntimeService {
         let unsupported = "active turn has no transferable user supervisor";
         let input = input_id.ok_or(unsupported)?;
         let tracked = self.hot_user_turns.lock().expect("hot supervisors")
-            .get(&(sid.to_owned(), input.to_owned())).cloned();
+            .get(&(sid.to_owned(), input.to_owned())).map(|turn| Arc::clone(&turn.user));
         let user = if let Some(user) = tracked { user } else {
             let notification = input.strip_prefix("jinp_").ok_or(unsupported)?;
             let supported = self.store.read_with(|db| Ok(db.query_row(
@@ -756,8 +788,12 @@ impl RuntimeService {
         user: Arc<UserEpilogue>, pending: PendingSubmission,
         reply_rx: tokio::sync::oneshot::Receiver<std::result::Result<harness_runtime::TurnOutcome, RuntimeError>>,
     ) {
-        let guard = self.tracks_hot_user_turns()
-            .then(|| UserSupervisorGuard(self, (sid.clone(), user.input_id.clone())));
+        let key = (sid.clone(), user.input_id.clone());
+        let guard = self.hot_user_turns.lock().expect("hot supervisors").contains_key(&key)
+            .then(|| UserSupervisorGuard(self, key));
+        let waiting_for = |stage| {
+            if let Some(guard) = &guard { guard.waiting_for(stage); }
+        };
         let (dispatcher, store, registry) = (self.dispatcher.clone(), self.store.clone(), self.registry.clone());
         let inp_id = user.input_id.clone();
         let mut outcome = match reply_rx.await {
@@ -777,6 +813,7 @@ impl RuntimeService {
             }
         };
 
+        waiting_for("context_snapshot");
         let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
         if let (Ok(ctx), Ok(snap)) =
             (handle.context_snapshot().await, handle.snapshot().await)
@@ -838,6 +875,7 @@ impl RuntimeService {
         // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
         // Turn end: drain this turn's observations and write the verdict event.
         if let Some(prefetch_observations) = self.turn_observations(&sid).filter(|_| user.tracks_observations()) {
+            waiting_for("prefetch_outcome");
             let (reads, tool_inputs) = prefetch_observations.drain();
             let status_str = serde_json::to_value(outcome.status)
                 .ok()
@@ -869,6 +907,7 @@ impl RuntimeService {
             })
             .await;
         }
+        waiting_for("terminal_commit");
         let finalized = {
             let user = Arc::clone(&user);
             let (dispatcher, store, registry, sid, run_id) =
@@ -896,12 +935,16 @@ impl RuntimeService {
                     s.session_tool_runner.jobs.wake_notifications();
                 }
             }
+            waiting_for("auto_handoff");
             let quota_write = quota.map(|q| q.persist(store.clone(), sid.clone(), run_id_str.clone()));
             consider_auto_handoff(&registry, &store, &dispatcher, &self.update_gate, &self.rewinding,
                 &sid, &run_id_str, &inp_id, &outcome).await;
             if guard.is_some() {
                 // Keep the managed drain barrier until the optional asynchronous write is done.
-                if let Some(write) = quota_write { let _ = write.await; }
+                if let Some(write) = quota_write {
+                    waiting_for("quota_write");
+                    let _ = write.await;
+                }
             }
         }
     }
@@ -1456,6 +1499,31 @@ mod hot_epilogue_tests {
     use crate::runtime_bridge::w11_review_tests::Fixture;
 
     #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+    async fn hot_epilogue_reports_active_api_actor_before_finalization() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.registry.agy_mcp().set_hot_deployer(|_, _| Box::pin(async { Err("not invoked".into()) }));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "running".into() }]);
+        f.service.turn_send(&f.admin, crate::runtime_bridge::w11_review_tests::command("hot-running", json!({
+            "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"hold this step"}]
+        }))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.model.started_requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(f.service.hot_user_epilogue_unsettled(&[]));
+        let text = f.service.transient_hot_blocker(&[]).await.unwrap().unwrap();
+        gate.notify_one();
+        assert!(text.contains(&format!("session_id={sid}")) && text.contains("state=Running")
+            && text.contains("provider_id=test") && text.contains("waiting_for=turn completion"), "{text}");
+        f.finalized(&sid).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f.service.hot_user_epilogue_unsettled(&[]) { tokio::task::yield_now().await; }
+        }).await.unwrap();
+    }
+
+    #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
     async fn hot_epilogue_retains_admission_features_and_blocks_until_finished() {
         let f = Fixture::new();
         let sid = f.create();
@@ -1465,7 +1533,9 @@ mod hot_epilogue_tests {
             input_id: input.clone(), features: HarnessFeatures::ultra_saver(),
             prefetch_mode: "off".into(), slices: vec![], agent: None,
         });
-        f.service.hot_user_turns.lock().unwrap().insert(key.clone(), recipe.clone());
+        f.service.hot_user_turns.lock().unwrap().insert(key.clone(), TrackedUserTurn {
+            user: recipe.clone(), waiting_for: ACTOR_REPLY,
+        });
         let guard = UserSupervisorGuard(&f.service, key);
         let live = vec![(sid.clone(), "synthetic-run".to_owned())];
         assert!(!f.service.hot_user_epilogue_unsettled(&live));
@@ -1477,6 +1547,10 @@ mod hot_epilogue_tests {
         assert_eq!(restored.features, recipe.features);
         // SDK leaves the live list before terminal writes / the automatic handoff delay finish.
         assert!(f.service.hot_user_epilogue_unsettled(&[]));
+        guard.waiting_for("quota_write");
+        // A later live run with the same session id cannot take over a previous write.
+        let text = f.service.transient_hot_blocker(&live).await.unwrap().unwrap();
+        assert!(text.contains(&format!("session_id={sid}")) && text.contains("waiting_for=quota_write"), "{text}");
         drop(guard);
         assert!(!f.service.hot_user_epilogue_unsettled(&[]));
     }

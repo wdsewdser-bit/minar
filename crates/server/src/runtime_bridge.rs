@@ -385,6 +385,7 @@ pub struct SessionToolRunner {
     child_event_session_id: Option<String>,
     /// 仅子代理：待随工具结果送达的额度收尾通知 / Subagents only: quota notices to hand over with a tool result.
     quota_notes: Option<Arc<Mutex<HashMap<String, String>>>>,
+    window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
     makefun_child: Option<TierBindingTarget>,
@@ -471,7 +472,7 @@ pub struct RuntimeService {
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     startup_warnings: Vec<String>,
     hot_drain: Arc<AtomicBool>,
-    hot_user_turns: Arc<Mutex<HashMap<(String,String), Arc<turns::UserEpilogue>>>>,
+    hot_user_turns: Arc<Mutex<HashMap<(String,String), turns::TrackedUserTurn>>>,
     hot_native_prepared: Arc<Mutex<Option<(u64, Vec<hot::NativePrepared>)>>>,
     hot_prepared: Arc<Mutex<Option<(u64, Vec<hot::Prepared>)>>>,
     hot_detached_tools: Arc<Mutex<Option<KeeperToolHandoff>>>,

@@ -241,6 +241,7 @@ impl RuntimeService {
         );
         self.registry.configure_keeper_tool_runner(&mut tool_runner_impl);
         self.registry.configure_keeper_bash(&tool_runner_impl);
+        tool_runner_impl.window_server = Arc::downgrade(&self.registry.agy_mcp());
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
         auto_makefun::configure_runner(&mut tool_runner_impl, &settings_s)?;
         tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
@@ -262,14 +263,13 @@ impl RuntimeService {
             Arc::clone(&tool_runner_dyn),
         );
 
-        self.registry.agy_mcp().set_browser_enabled(
-            session_id,
-            features_arc.lock().expect("features").enable_browser,
-        );
-        self.registry.agy_mcp().set_subagents_enabled(
-            session_id,
-            features_arc.lock().expect("features").enable_subagents,
-        );
+        {
+            let mcp = self.registry.agy_mcp();
+            let features = features_arc.lock().expect("features");
+            mcp.set_browser_enabled(session_id, features.enable_browser);
+            mcp.set_subagents_enabled(session_id, features.enable_subagents);
+            mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
+        }
         // Capabilities are queried before the first request after a restart. Use
         // the same persisted selection as the actor, not the tier's primary.
         let mut initial_route = TierRouter::new(cfg.router_config.clone()).map_err(|_| Error::internal())?;

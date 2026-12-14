@@ -2052,7 +2052,10 @@ output,
                 registry.agy_mcp().pin_tools(&child_id, &schema)?
             };
             let provider_cancel = cancel.child_token();
+            let (catalog, window) = registry.agy_mcp().pin_agy_window(&child_id, catalog, child_run_id.clone(),
+                self.store.clone(), self.dispatcher.clone(), registry.model_window(&provider_id, &model_id));
             registry.agy_mcp().set_turn_cancel(&child_id, provider_cancel.clone());
+            registry.agy_mcp().set_bridge_window(&child_id, window.clone());
             let mcp_env = AgyMcpSessionEnv {
                 catalog_id: Some(catalog.id),
                 tool_definitions: catalog.tools,
@@ -2083,7 +2086,9 @@ output,
                         &child_id,
                         &legacy_events,
                     );
-                    if !summary.is_empty() {
+                    if let Some(prompt) = window.as_ref().map(|w| w.child_resume_prompt(&brief, &summary)).transpose()?.flatten() {
+                        prompt_to_send = prompt;
+                    } else if !summary.is_empty() {
                         prompt_to_send = format!(
                             "[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{brief}"
                         );

@@ -651,6 +651,31 @@ fn history_original_offsets_survive_unicode_lowercasing_and_round_trip_pages() {
 }
 
 #[tokio::test]
+async fn native_window_standalone_agy_child_persists_and_rebuilds_ledger() {
+    let (dir, fixture) = fixture();
+    let server = AgyMcpServer::new();
+    let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    server.set_is_subagent("s", true);
+    let base = server.pin_tools("s", &json!({"tools":[]})).unwrap();
+    let (catalog, window) = server.pin_agy_window("s", base, "r".into(), fixture.store.clone(), fixture.dispatcher.clone(), Some(100));
+    let window = window.unwrap();
+    assert!(catalog.tools.iter().any(|t| t["name"] == "ledger_append" && t["inputSchema"].is_object()));
+    server.set_bridge_window("s", Some(window.clone()));
+    assert!(server.idle_claude_window("s").is_none());
+    let mut headers = HeaderMap::new();
+    headers.insert("x-harness-mcp-token", token.parse().unwrap());
+    headers.insert("x-harness-mcp-catalog", catalog.id.parse().unwrap());
+    let (status, Json(result)) = handle_mcp_tool(axum::extract::State(server.inner.clone()), headers,
+        Json(McpToolRequest { tool: "ledger_append".into(), call_id: None, arguments: json!({
+            "task_id":"agy", "title":"Investigate", "status":"in_progress", "text":"located", "next_step":"AGY_NEXT"
+        }) })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["is_error"], false, "{result}");
+    let prompt = window.child_resume_prompt("Continue", "Earlier").unwrap().unwrap();
+    assert!(prompt.contains("Task ledger (latest per task)") && prompt.contains("AGY_NEXT"));
+}
+
+#[tokio::test]
 async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
     let (dir, turn) = fixture();
     let first = turn.event(ACTION, json!({"output":"first body"})).unwrap();
@@ -670,7 +695,7 @@ async fn history_mcp_missing_seq_only_suggests_readable_ids_in_this_session() {
     }).unwrap();
     let server = AgyMcpServer::new();
     let token = server.register_session("s", dir.path().into(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
-    server.set_claude_window("s", Some(Arc::new(turn)));
+    server.set_bridge_window("s", Some(Arc::new(turn)));
     let invoke = |token: &str, catalog: &str, arguments: Value| {
         let mut headers = HeaderMap::new();
         headers.insert("x-harness-mcp-token", token.parse().unwrap());

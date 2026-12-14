@@ -1,4 +1,4 @@
-//! Claude SDK window policy. The MCP child can call the tools, but only the bridge
+//! Shared task ledger and Claude SDK window policy. Only the bridge
 //! holding the turn nonce can prepare or commit a native switch.
 use super::*;
 use crate::{replay::Dispatcher, runtime_bridge::append_internal_event};
@@ -141,6 +141,28 @@ fn dedupe_tower(text: &str) -> String {
     out.join("\n")
 }
 
+// Automatic windows are switched by the actor/provider, never by the SDK nonce protocol.
+pub(super) fn extend_automatic(tools: &mut Vec<Value>, schema_key: &str) {
+    tools.retain(|t| !t["name"].as_str().is_some_and(tool));
+    for mut def in definitions() {
+        if def["name"] == "context" {
+            def["description"] = json!("Inspect context usage. Window switches are automatic. Keep ledger_append up to date with progress and next_step before the window fills; use ledger_read and history after a switch.");
+            def["inputSchema"]["properties"]["action"]["enum"] = json!(["status"]);
+        } else if def["name"] == "ledger_append" {
+            def["inputSchema"]["properties"].as_object_mut().unwrap().remove("continue_after_turn");
+        }
+        // OpenAI-compatible validators require a type even for string enums.
+        for prop in def["inputSchema"]["properties"].as_object_mut().unwrap().values_mut() {
+            if prop.get("enum").is_some() { prop["type"] = json!("string"); }
+        }
+        if schema_key != "inputSchema" {
+            let schema = def.as_object_mut().unwrap().remove("inputSchema").unwrap();
+            def[schema_key] = schema;
+        }
+        tools.push(def);
+    }
+}
+
 pub(super) fn mistake_definition() -> Value {
     json!({
         "name": MISTAKE_TOOL,
@@ -158,7 +180,7 @@ pub(super) fn mistake_definition() -> Value {
     })
 }
 
-pub(super) fn tool(name: &str) -> bool {
+pub(crate) fn tool(name: &str) -> bool {
     matches!(
         name,
         "context" | "ledger_append" | "ledger_read" | "history" | MISTAKE_TOOL
@@ -564,6 +586,36 @@ fn number(key: &str, default: u64) -> u64 {
 }
 
 impl WindowTurn {
+    pub(crate) fn automatic(catalog: String, session: String, run: String, store: Store,
+        dispatcher: Dispatcher, limit: Option<u64>) -> Self {
+        let mut state = State::default();
+        state.window.native = run.clone();
+        Self {
+            catalog, nonce: String::new(), session, run, backend: "automatic".into(),
+            route: None, after_turn: None, mistake_trial: false, store, dispatcher,
+            limit: limit.unwrap_or(FALLBACK_LIMIT).max(1), thresholds: ContextThresholds::default(),
+            cooldown: 0, cooldown_tokens: 0, cost_hint_tokens: 0, rollover_budget: None,
+            budget_exhausted: false.into(), exhausted_rollovers: 0.into(), state: tokio::sync::Mutex::new(state),
+        }
+    }
+
+    pub(super) fn is_automatic(&self) -> bool { self.backend == "automatic" }
+
+    pub(super) fn api_run(&self, run: &str) -> bool { self.run == run }
+
+    pub(super) fn same_api_turn(&self, next: &Self) -> bool {
+        self.run == next.run && self.limit == next.limit
+    }
+
+    // Actor windows seal the same ledger notes in Layer 3. Standalone AGY children
+    // have no tower, so rebuild the continuation from their own durable stream.
+    pub(crate) fn child_resume_prompt(&self, brief: &str, summary: &str) -> Result<Option<String>, String> {
+        let entries = self.entries(None)?;
+        if entries.is_empty() { return Ok(None); }
+        let ledger = self.handoff_ledger(entries, false)?;
+        Ok(Some(prepare_prompt([brief, "", &ledger, "[]", "[]"], Some(summary), 3).0))
+    }
+
     pub(crate) fn new(
         catalog: String,
         session: String,
@@ -1037,7 +1089,17 @@ impl WindowTurn {
             }
         }
         let level = self.level(window.tokens);
-        if level > window.notified {
+        if self.is_automatic() {
+            // The actor may seal immediately after this batch. Warn at the first hint,
+            // not only at force; never write automatic state into Claude's resume slot.
+            if let Ok(tokens) = self.last_context_tokens() {
+                let current = self.level(tokens);
+                if current > window.notified && ledger_task.is_none() {
+                    lines.push(format!("Context {tokens}/{} tokens. Windows switch automatically. Record progress and next_step now with ledger_append; use ledger_read and history after a switch.", self.limit));
+                }
+                if current == 0 || current > window.notified { window.notified = current; }
+            }
+        } else if level > window.notified {
             if level == 3 {
                 let message = format!(
                     "Context force: {}/{} input tokens. Record progress and next_step with ledger_append now; do not start more work in this window. {CALL_NEW}",
@@ -1101,11 +1163,17 @@ impl WindowTurn {
     ) -> Result<Value, String> {
         let mut state = self.state.lock().await;
         if state.degraded || reg.turn_cancel.lock().expect("turn_cancel").is_cancelled() {
-            return Err("No active Claude SDK window".into());
+            return Err(if self.is_automatic() { "No active context window" } else { "No active Claude SDK window" }.into());
         }
         match name {
             "context" => {
                 let action = required(&input, "action", 10)?;
+                if self.is_automatic() {
+                    if action != "status" { return Err("Window switches are automatic; use context(action:status)".into()); }
+                    let tokens = self.last_context_tokens()?;
+                    return Ok(json!({"enabled":true,"automatic":true,"input_tokens":tokens,
+                        "limit":self.limit,"level":self.level(tokens)}));
+                }
                 if action == "new" {
                     if state.batch_ledger_failed {
                         return Err(LEDGER_BATCH_FAILED.into());
@@ -1171,6 +1239,7 @@ impl WindowTurn {
                         None => false,
                     };
                     let entry: Entry = serde_json::from_value(input).map_err(|e| e.to_string())?;
+                    if armed && self.is_automatic() { return Err("continue_after_turn requires Claude SDK".into()); }
                     if armed && (entry.status != "in_progress" || self.rollover_budget.is_some()) {
                         return Err("continue_after_turn requires a main-session in_progress entry".into());
                     }
@@ -1187,11 +1256,7 @@ impl WindowTurn {
                             ));
                         }
                     }
-                    let actor = reg
-                        .actor
-                        .as_ref()
-                        .and_then(|actor| actor.upgrade())
-                        .ok_or("No session actor")?;
+
                     let may_retry = !state.voluntary_retry_used &&
                         state.failed_requested_native.as_deref() == Some(state.window.native.as_str());
                     let advances = (self.rollover_budget.is_some() || may_retry) && self.advances_ledger(&entry)?;
@@ -1205,23 +1270,27 @@ impl WindowTurn {
                         s => s,
                     };
                     let content = serde_json::to_string_pretty(&entry).map_err(|e| e.to_string())?;
-                    actor
-                        .record_note(LedgerNoteEntry {
-                            id: id.clone(),
-                            kind: if entry.text.trim_start().starts_with("Decision:") {
-                                "decision"
-                            } else {
-                                "progress"
-                            }
-                            .into(),
-                            task_key: Some(entry.task_id.clone()),
-                            status: Some(status.into()),
-                            content,
-                            evidence_seq: entry.evidence.first().copied(),
-                            is_pinned: false,
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let note = LedgerNoteEntry {
+                        id: id.clone(),
+                        kind: if entry.text.trim_start().starts_with("Decision:") {
+                            "decision"
+                        } else {
+                            "progress"
+                        }
+                        .into(),
+                        task_key: Some(entry.task_id.clone()),
+                        status: Some(status.into()),
+                        content,
+                        evidence_seq: entry.evidence.first().copied(),
+                        is_pinned: false,
+                    };
+                    if let Some(actor) = &reg.actor {
+                        actor.upgrade().ok_or("No session actor")?.record_note(note).await.map_err(|e| e.to_string())?;
+                    } else if self.is_automatic() && reg.is_subagent && !self.catalog.is_empty() {
+                        // Standalone AGY children have their own stream but no in-memory tower.
+                        harness_runtime::rewind::execute_store_record_note(&self.store,
+                            &harness_types::SessionId::new(&self.session), &note).map_err(|e| e.to_string())?;
+                    } else { return Err("No session actor".into()); }
                     let seq = self.event(
                         "context.bridge_ledger",
                         json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
@@ -1909,7 +1978,7 @@ pub(super) async fn handle(
     let Some(turn) = reg
         .window
         .as_ref()
-        .filter(|turn| Some(turn.nonce.as_str()) == nonce)
+        .filter(|turn| !turn.is_automatic() && Some(turn.nonce.as_str()) == nonce)
     else {
         return (
             StatusCode::UNAUTHORIZED,
