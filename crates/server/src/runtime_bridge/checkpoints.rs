@@ -540,9 +540,9 @@ impl RuntimeService {
         }
         // A child started before the target can still have writes after the file cutoff.
         match plan.map(|req| req.mode).unwrap_or(harness_types::rpc::RevertMode::ContextOnly) {
-            harness_types::rpc::RevertMode::FilesOnly => { self.registry.cancel_writable_subagents(sid).await; }
-            harness_types::rpc::RevertMode::Both => { self.registry.cancel_subagents(Some(sid), None).await; }
-            harness_types::rpc::RevertMode::ContextOnly => { self.registry.cancel_subagents(Some(sid), Some(cutoff)).await; }
+            harness_types::rpc::RevertMode::FilesOnly => { self.registry.cancel_writable_subagents(sid).await?; }
+            harness_types::rpc::RevertMode::Both => { self.registry.cancel_subagents(Some(sid), None).await?; }
+            harness_types::rpc::RevertMode::ContextOnly => { self.registry.cancel_subagents(Some(sid), Some(cutoff)).await?; }
         }
         let gate = self.update_gate.clone().lock_owned().await;
         let (seq, changed) = self.store.read_with(|c| {

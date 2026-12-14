@@ -437,9 +437,7 @@ impl RuntimeService {
             let makefun = auto_makefun::settings(&self.store)?;
             out["auto_makefun"] = json!(makefun);
             out["auto_makefun"]["effective_root"] = json!(makefun.effective_root()?);
-            if let Some(reason) = self.registry.makefun.last_skip.lock().unwrap().as_ref() {
-                out["auto_makefun"]["last_skip"] = json!(reason);
-            }
+            self.makefun_status(&mut out["auto_makefun"])?;
             out["ultra_default_tiers"] = json!(ultra_default_tiers(&self.store)?);
             out["model_overrides"] = json!(self.registry.meta_model_overrides());
             out["global_context_window"] = json!(self.registry.global_context_window());
@@ -481,7 +479,9 @@ impl RuntimeService {
         let makefun = params.get("auto_makefun").map(|value| {
             if scope != "machine" { return Err(Error::invalid()); }
             device.require(harness_types::DeviceScope::Send)?;
-            auto_makefun::Settings::parse(value)
+            let config=auto_makefun::Settings::parse(value)?;
+            self.validate_makefun(&config)?;
+            Ok(config)
         }).transpose()?;
         let makefun_changed = makefun.is_some();
         let ultra_tiers = params.get("ultra_default_tiers").map(|value| {
@@ -1071,7 +1071,7 @@ impl RuntimeService {
         }
         if archived_upd == Some(true) {
             self.registry.agy_mcp().cancel_background(&session_id, None).await;
-            self.registry.cancel_subagents(Some(&session_id), None).await;
+            let _ = self.registry.cancel_subagents(Some(&session_id), None).await;
             self.registry.agy_mcp().unregister_session(&session_id);
             if let Some(agy) = self.registry.agy_bridge() {
                 agy.close_session(&session_id);

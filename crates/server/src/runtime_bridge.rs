@@ -627,7 +627,7 @@ impl RuntimeService {
         if let Err(error) = subagent_background::recover(&self.dispatcher) {
             eprintln!("background subagent shutdown recovery failed: {error}");
         }
-        self.registry.cancel_subagents(None, None).await;
+        let _ = self.registry.cancel_subagents(None, None).await;
         let _ = self.shutdown_backends(Duration::from_secs(2)).await;
         // Mark jobs interrupted before process teardown so cancellation cannot overwrite restart recovery.
         if let Err(error) = job_notifications::recover_bridge_jobs(&self.store, &self.dispatcher) {

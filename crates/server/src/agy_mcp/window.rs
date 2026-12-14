@@ -1665,6 +1665,10 @@ impl WindowTurn {
                 WHERE json_extract(meta.value_json,'$.native_ref') IS NOT json_extract(excluded.value_json,'$.native_ref')",(key,value))?;
             Ok(())
         }).map_err(|e|e.to_string())?;
+        if economic {
+            self.event("context.economic_handoff", json!({"reason":"cheaper_to_rebuild",
+                "window_tokens":state.window.tokens,"prompt_tokens":harness_context::estimate_tokens(&prompt)}))?;
+        }
         if explicit && requested { state.model_requested = true; }
         state.pending = Some(Pending {
             token: token.clone(),

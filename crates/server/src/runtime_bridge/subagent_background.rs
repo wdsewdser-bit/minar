@@ -136,25 +136,30 @@ impl ProviderRegistry {
             let live = self.subagent_runs.lock().expect("subagent runs");
             ids.iter().filter_map(|id| live.get(id).cloned()).collect()
         };
-        Self::stop_live_children(runs).await;
+        let _ = Self::stop_live_children(runs).await;
     }
 
-    async fn stop_live_children(runs: Vec<LiveRun>) -> bool {
+    async fn stop_live_children(runs: Vec<LiveRun>) -> Result<bool> {
         for run in &runs { run.cancel.cancel(); }
-        for run in &runs { run.done.cancelled().await; }
-        !runs.is_empty()
+        tokio::time::timeout(Duration::from_secs(30), async {
+            for run in &runs { run.done.cancelled().await; }
+        }).await.map_err(|_| {
+            eprintln!("subagent cancellation deadline: {} still stopping", runs.iter().filter(|r| !r.done.is_cancelled()).count());
+            Error::rpc(-32006,"SUBAGENT_STOP_TIMEOUT")
+        })?;
+        Ok(!runs.is_empty())
     }
 
     /// Lifecycle operations wait for the child to stop writing before the revert/delete commits.
-    pub(super) async fn cancel_subagents(&self, parent: Option<&str>, cutoff: Option<u64>) -> bool {
+    pub(super) async fn cancel_subagents(&self, parent: Option<&str>, cutoff: Option<u64>) -> Result<bool> {
         self.cancel_matching_subagents(parent, cutoff, false).await
     }
 
-    pub(super) async fn cancel_writable_subagents(&self, parent: &str) -> bool {
+    pub(super) async fn cancel_writable_subagents(&self, parent: &str) -> Result<bool> {
         self.cancel_matching_subagents(Some(parent), None, true).await
     }
 
-    async fn cancel_matching_subagents(&self, parent: Option<&str>, cutoff: Option<u64>, writable_only: bool) -> bool {
+    async fn cancel_matching_subagents(&self, parent: Option<&str>, cutoff: Option<u64>, writable_only: bool) -> Result<bool> {
         // A lead may have finished its own turn before a background member.
         let owned_leads = parent.and_then(|parent| {
             let store = self.store.lock().expect("store").clone()?;
@@ -183,6 +188,15 @@ impl ProviderRegistry {
         };
         Self::stop_live_children(runs).await
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused=true)]
+async fn stuck_child_stop_deadline() {
+    let cancel=CancellationToken::new();
+    let run=LiveRun{parent:"p".into(),cancel:cancel.clone(),done:CancellationToken::new(),dispatch_seq:None,readonly:false,hot:None};
+    assert_eq!(ProviderRegistry::stop_live_children(vec![run]).await.unwrap_err().message,"SUBAGENT_STOP_TIMEOUT");
+    assert!(cancel.is_cancelled());
 }
 
 impl RuntimeService {

@@ -389,7 +389,7 @@ impl SessionToolRunner {
             now,
         );
         if dispatch.team_kind == Some(TeamKind::Resident) { self.resident_board_changed(); }
-        if let Some(bg) = dispatch.background.as_deref_mut() { bg.admit(dispatch.child_name, dispatch.task_summary); }
+        if let Some(bg) = dispatch.background.as_deref_mut() { bg.admit(dispatch.child_name, dispatch.task_summary, self.makefun_receipt(dispatch.context)); }
         let initial_run_seq = if dispatch.is_resume {
             sessions::next_run_seq_for_stream(&self.store, child_id)
         } else {

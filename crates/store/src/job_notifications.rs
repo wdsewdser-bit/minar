@@ -22,6 +22,15 @@ pub fn job_wakes_paused(conn: &rusqlite::Connection, sid: &str) -> Result<bool, 
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1)", [sid], |r| r.get(0))?)
 }
 
+pub fn pending_receipt_indices(conn:&rusqlite::Connection, sid:&str, ids:&[String]) -> Result<Vec<usize>,StoreError> {
+    let mut query=conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM job_notification WHERE session_id=?1 AND id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))")?;
+    let mut keep=Vec::new();
+    for (index,id) in ids.iter().enumerate() {
+        if query.query_row((sid,id),|r|r.get::<_,bool>(0))? {keep.push(index);}
+    }
+    Ok(keep)
+}
+
 /// Check durable eligibility both when admitting and when starting a queued notification.
 pub fn job_wake_allowed(
     conn: &rusqlite::Connection, sid: &str, ids: &[String], route: Option<(&str, &str, &str)>,

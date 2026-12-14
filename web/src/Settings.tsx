@@ -249,6 +249,9 @@ export function Settings(props: SettingsProps) {
     makefunRoles.some(role => makefun()[`${role}_model`] !== props.autoMakefun?.[`${role}_model`] ||
       makefun()[`${role}_effort`] !== props.autoMakefun?.[`${role}_effort`])
   );
+  const makefunStatus = () => props.autoMakefun as (AutoMakefunSettings & {
+    running: number; next_hour_ms: number; latest?: { id: string; title: string; at: number };
+  }) | undefined;
   const makefunRoot = () => props.autoMakefun?.effective_root ?? props.autoMakefun?.root ?? "<HarnessHome>/makefun";
   const makefunPrompt = () => {
     const root = makefunRoot();
@@ -513,7 +516,11 @@ export function Settings(props: SettingsProps) {
       items.push({
         key: "auto_makefun", label: "自动 make.fun",
         run: async () => {
-          await props.onSaveAutoMakefun!(config);
+          try { await props.onSaveAutoMakefun!(config); }
+          catch (error) {
+            if (String(error).includes("MAKEFUN_UNSUPPORTED_ROUTE")) throw new Error("主会话或子代理的模型不可用或不支持该档位，请重新选择。");
+            throw error;
+          }
           setMakefunDraft(current => current === config ? undefined : current);
         },
       });
@@ -648,7 +655,11 @@ export function Settings(props: SettingsProps) {
             <Show when={props.section === "advanced"}>
               <Show when={featuresUnavailable()}><p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p></Show>
               <h3 class="group-h">make.fun</h3>
-              <Show when={props.autoMakefun?.last_skip}>{reason => <p class="inline-alert">上次自动启动已跳过：{reason()}</p>}</Show>
+              <Show when={makefunStatus()}>{status => <>
+                <p class="row-d">当前运行：{status().running ?? 0} · 下次整点：{status().enabled && status().next_hour_ms ? new Date(status().next_hour_ms).toLocaleString() : "未启用"}</p>
+                <Show when={status().latest}>{s => <p class="row-d">最近会话：{s().title} · {s().id} · {new Date(s().at).toLocaleString()}</p>}</Show>
+                <Show when={status().last_skip}>{reason => <p class="inline-alert">最近失败：{reason()}</p>}</Show>
+              </>}</Show>
               <div class="settings-group">
                 <div class="row">
                   <div class="row-l"><div>自动 make.fun</div>

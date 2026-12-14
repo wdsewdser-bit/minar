@@ -280,11 +280,13 @@ impl RuntimeService {
         tokio::time::timeout(Duration::from_secs(120), pre)
             .await
             .map_err(|_| format!("pre-drain deadline: {last_blocker}; old brain is still serving"))??;
+        let mut waiting = String::from("ingress drain");
         let rendezvous = async {
             ingress.close().await;
             let mut kept = Vec::new();
             let deployer = self.hot_deployer.lock().unwrap().clone();
             for (sid, run) in bridge.hot_active_turns() {
+                waiting = format!("arm session_id={sid} run_id={run}");
                 if !deployer
                     .as_ref()
                     .is_some_and(|(d, s)| *d == id && s == &sid)
@@ -301,6 +303,7 @@ impl RuntimeService {
             let mcp = self.registry.agy_mcp();
             mcp.hot_begin_handoff(id);
             for (sid, run) in &kept {
+                waiting = format!("park session_id={sid} run_id={run}");
                 let parked = bridge.hot_wait_parked(sid, run, id);
                 tokio::pin!(parked);
                 loop {
@@ -318,6 +321,7 @@ impl RuntimeService {
                 }
             }
             for (sid, run) in &kept {
+                waiting = format!("fence session_id={sid} run_id={run}");
                 bridge
                     .hot_control(sid, run, "hot_fence", id, None)
                     .await
@@ -330,15 +334,18 @@ impl RuntimeService {
             if let Some(b) = self.persistent_hot_blocker() {
                 return Err(b.into());
             }
+            waiting = format!("native sessions={native:?}");
             let native = self.hot_native_ready(id, &native).await?;
             let mut all = kept.clone();
             all.extend(native.iter().cloned());
+            waiting = format!("settlement sessions={all:?}");
             if let Some(b) = self.transient_hot_blocker(&all).await? {
                 return Err(b.into());
             }
             let mut native_turns = Vec::new();
             let mut turns = Vec::new();
             for (sid, handle, _) in self.hot_sessions() {
+                waiting = format!("snapshot session_id={sid}");
                 if kept.iter().any(|(s, _)| s == &sid) {
                     let actor = loop {
                         match handle.hot_snapshot(id).await {
@@ -388,6 +395,7 @@ impl RuntimeService {
             *self.hot_detached_tools.lock().unwrap() = keeper_tools.clone();
             // If a collector reached EOF just before the pause, its old brain still
             // owns the final receipt. Let it publish before flushing the store.
+            waiting = "final job receipts".into();
             while self.hot_sessions().iter().any(|(_, _, runner)| runner.jobs.has_hot_job_blocker_except(runner.keeper_run_code_paused().as_ref())) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -405,7 +413,15 @@ impl RuntimeService {
         };
         tokio::time::timeout(Duration::from_secs(20), rendezvous)
             .await
-            .map_err(|_| "batch rendezvous deadline")?
+            .map_err(|_| {
+                let mut blockers = vec![waiting];
+                for (sid, _, runner) in self.hot_sessions() {
+                    for (job, kind) in runner.jobs.hot_job_blockers_except(runner.keeper_run_code_paused().as_ref()) {
+                        blockers.push(format!("session_id={sid} job_id={job} kind={}",kind.as_str()));
+                    }
+                }
+                rendezvous_error(&blockers)
+            })?
     }
 
     pub async fn hot_abort(&self, id: u64, deployer: Option<&str>, line: &str) -> Hot<()> {
@@ -808,8 +824,17 @@ fn blocker_detail(items: &[String]) -> String {
     text
 }
 
+fn rendezvous_error(items:&[String]) -> String {
+    format!("batch rendezvous deadline; blockers: {}",blocker_detail(items))
+}
+
 #[cfg(test)]
 mod blocker_detail_tests {
+    #[test]
+    fn batch_deadline_names_session_and_job() {
+        let reason = super::rendezvous_error(&["park session_id=s1".into(),"session_id=s2 job_id=j2".into()]);
+        assert!(reason.contains("batch rendezvous deadline") && reason.contains("session_id=s1") && reason.contains("job_id=j2"));
+    }
     use super::blocker_detail;
     #[test]
     fn lists_at_most_five_blockers_and_counts_the_rest() {
