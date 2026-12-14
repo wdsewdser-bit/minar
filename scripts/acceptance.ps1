@@ -3,9 +3,9 @@
 .SYNOPSIS
 Start, smoke-test, or stop a local-only Harness acceptance instance.
 .EXAMPLE
-.\scripts\acceptance.ps1 Start -TargetDir D:\harness-target-deploy
+.\scripts\acceptance.ps1 Start -TargetDir .\target\acceptance
 .EXAMPLE
-.\scripts\acceptance.ps1 Start -Commit 4336dc5 -TargetDir D:\harness-target-deploy -Reset
+.\scripts\acceptance.ps1 Start -Commit 4336dc5 -TargetDir .\target\acceptance -Reset
 .EXAMPLE
 .\scripts\acceptance.ps1 Smoke
 .EXAMPLE

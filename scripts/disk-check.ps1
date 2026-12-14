@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-    Report D: drive free space and Harness directory sizes; optionally clean recoverable caches.
+    Report target drive free space and Harness directory sizes; optionally clean recoverable caches.
 .DESCRIPTION
-    By default, only reports disk usage and warns if D: free space is below WarnThresholdGB.
+    By default, only reports disk usage and warns if target drive free space is below WarnThresholdGB.
     With -Clean, removes only recoverable caches:
-      - D:\harness-target\debug\incremental and release\incremental
-      - All entries inside D:\harness-tmp
-      - Old 12-hex release directories in D:\harness-releases, keeping the version currently
+      - TargetDir\debug\incremental and release\incremental
+      - All entries inside TmpDir (dedicated disposable directory only)
+      - Old 12-hex release directories in ReleasesDir, keeping the version currently
         running on -Port, deployment and keeper references, and the latest -KeepLatest releases.
     Supports -WhatIf / -Confirm via SupportsShouldProcess.
 #>
@@ -18,14 +18,19 @@ param(
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
     [double]$WarnThresholdGB = 15,
     [ValidateRange(1, 65535)][int]$Port = 8787,
-    [string]$TargetDir = 'D:\harness-target',
-    [string]$ReleasesDir = 'D:\harness-releases',
-    [string]$TmpDir = 'D:\harness-tmp',
-    [string]$RunsDir = 'D:\long4-runs'
+    [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [string]$ReleasesDir = $env:HARNESS_RELEASE_ROOT,
+    [string]$TmpDir = $env:HARNESS_TMP_ROOT,
+    [string]$RunsDir = $env:HARNESS_RUNS_ROOT
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+if (!$TargetDir) { $TargetDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'target' }
+if (!$ReleasesDir) { $ReleasesDir = Join-Path $HarnessHome 'releases' }
+if (!$TmpDir) { $TmpDir = Join-Path $HarnessHome 'tmp' }
+if (!$RunsDir) { $RunsDir = Join-Path $HarnessHome 'runs' }
 
 function Get-DirectorySizeBytes([string]$Path) {
     if (!(Test-Path -LiteralPath $Path)) { return [long]0 }
@@ -158,14 +163,14 @@ function Get-ReleaseReferences {
 }
 
 if (!$ReleasesOnly) {
-$drive = [IO.DriveInfo]::new('D')
+$drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($TargetDir)))
 $freeGB = $drive.AvailableFreeSpace / 1GB
 $totalGB = $drive.TotalSize / 1GB
-Write-Host ("=== Disk Check: D: Free {0:N2} GB / Total {1:N2} GB (Threshold: {2} GB) ===" -f $freeGB, $totalGB, $WarnThresholdGB)
+Write-Host ("=== Disk Check: $($drive.Name) Free {0:N2} GB / Total {1:N2} GB (Threshold: {2} GB) ===" -f $freeGB, $totalGB, $WarnThresholdGB)
 
 if ($freeGB -lt $WarnThresholdGB) {
     Write-Host ("=" * 72) -ForegroundColor Red
-    Write-Host ("WARNING: D: drive free space is {0:N2} GB (< {1} GB threshold)!" -f $freeGB, $WarnThresholdGB) -ForegroundColor Yellow
+    Write-Host ("WARNING: $($drive.Name) drive free space is {0:N2} GB (< {1} GB threshold)!" -f $freeGB, $WarnThresholdGB) -ForegroundColor Yellow
     Write-Host "Consider running: powershell -File scripts/disk-check.ps1 -Clean -WhatIf" -ForegroundColor Yellow
     Write-Host ("=" * 72) -ForegroundColor Red
 }
@@ -180,7 +185,7 @@ if (!$Clean) {
 
 Write-Host "=== Clean Mode (Port $Port protected) ==="
 
-# 1. harness-target: debug/release incremental directories only
+# 1. TargetDir: debug/release incremental directories only
 foreach ($profile in @('debug', 'release')) {
     $incPath = Join-Path (Join-Path $TargetDir $profile) 'incremental'
     if (Test-Path -LiteralPath $incPath) {
@@ -191,7 +196,7 @@ foreach ($profile in @('debug', 'release')) {
     }
 }
 
-# 2. harness-tmp: all items inside
+# 2. TmpDir: all items inside
 if (Test-Path -LiteralPath $TmpDir) {
     foreach ($item in @(Get-ChildItem -LiteralPath $TmpDir -Force)) {
         $sz = if ($item.PSIsContainer) { Format-Bytes (Get-DirectorySizeBytes $item.FullName) } else { Format-Bytes $item.Length }

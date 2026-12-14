@@ -4,17 +4,18 @@ set +x
 set -euo pipefail
 umask 077
 unset LD_LIBRARY_PATH
-export PATH=/usr/local/bin:/usr/bin:/bin:/root/.local/bin:/root/.cargo/bin
+BENCH_HOME=${MINAR_BENCH_HOME:-${HOME:-~}}
+export PATH="/usr/local/bin:/usr/bin:/bin:$BENCH_HOME/.local/bin:$BENCH_HOME/.cargo/bin"
 HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-STAGE=/root/minar-pack-batch-main/stage/opt/minar
+STAGE=$BENCH_HOME/minar-pack-batch-main/stage/opt/minar
 AUTH=${MINAR_AUTH:-oauth}
 case "$AUTH" in
   oauth)
-    FILE=${MINAR_AUTH_FILE:-/root/.secrets/minar_oauth}
+    FILE=${MINAR_AUTH_FILE:-$BENCH_HOME/.secrets/minar_oauth}
     TARGET=/run/secrets/minar_oauth
     AGENT=MinarOAuthFileAgent ;;
   apikey)
-    FILE=${MINAR_AUTH_FILE:-/root/.secrets/minar_test_api_key}
+    FILE=${MINAR_AUTH_FILE:-$BENCH_HOME/.secrets/minar_test_api_key}
     TARGET=/run/secrets/minar_test_api_key
     AGENT=MinarApiKeyAgent ;;
   *) echo 'MINAR_AUTH must be oauth or apikey' >&2; exit 2 ;;
@@ -38,8 +39,8 @@ done
   echo 'A nonempty, root-owned credential file with mode 600 is required' >&2; exit 2;
 }
 unset CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY
-export PYTHONPATH="$HERE:/mnt/d/minar/scratch/bench${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$HERE${TLG_RUNNER_DIR:+:$TLG_RUNNER_DIR}${PYTHONPATH:+:$PYTHONPATH}"
 MOUNTS=$(python3 -I -c 'import json,sys; print(json.dumps([dict(type="bind",source=sys.argv[i],target=sys.argv[i+1],read_only=True) for i in (1,3)]))' "$STAGE" /opt/minar "$FILE" "$TARGET")
-exec harbor run -p "$TASK" -o "${JOBS_DIR:-/root/minar-jobs}" \
+exec harbor run -p "$TASK" -o "${JOBS_DIR:-$BENCH_HOME/minar-jobs}" \
   --agent-import-path "minar_apikey_agent:$AGENT" --ak "subagents=$SUB" \
   --mounts-json "$MOUNTS" "$@"

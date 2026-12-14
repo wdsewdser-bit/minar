@@ -7,8 +7,8 @@ This is a prompt-only integration slice, not a new Minar model selector. It uses
 Use Node 24, an official Codex executable you trust, and a **dedicated Codex home you already authenticated**. The wrapper rejects a nonempty custom config file, does not look for credentials in other profiles, and does not forward API keys or proxy settings. On Windows, give the absolute path to the actual executable, not a command shim. For example:
 
 ```
-node scripts/codex-persistent.mjs --codex-bin "C:\tools\codex.exe" --codex-home "C:\profiles\minar-codex" --check
-node scripts/codex-persistent.mjs --codex-bin "C:\tools\codex.exe" --codex-home "C:\profiles\minar-codex" -- "Compare these three approaches and independently check your reasoning."
+node scripts/codex-persistent.mjs --codex-bin "<CODEX_BIN>" --codex-home "<CODEX_HOME>" --check
+node scripts/codex-persistent.mjs --codex-bin "<CODEX_BIN>" --codex-home "<CODEX_HOME>" -- "Compare these three approaches and independently check your reasoning."
 ```
 
 The check opens the local companion and reads its account type and model catalogue; it sends no model turn. A run needs a visible exact model ID with its own Persistent catalogue entry. Before sending one prompt, the companion must also confirm the exact model and reasoning mode, built-in OpenAI provider, standard service tier and read-only sandbox without tool-network access. The official runtime can still use its ChatGPT subscription; real turns consume its applicable allowance. A catalogue entry is not a guarantee the service will admit any particular run.
@@ -39,12 +39,12 @@ Disabled by default. The local operator, not the Web page, creates `codex-persis
 ```json
 {
   "enabled": true,
-  "codex_bin": "C:/tools/codex.exe",
-  "codex_home": "C:/profiles/minar-codex"
+  "codex_bin": "<CODEX_BIN>",
+  "codex_home": "<CODEX_HOME>"
 }
 ```
 
-The paths must be absolute, local and trusted. The file is read only as explicit configuration; no executable path or profile path can be passed over the Web endpoint. Open Minar on its loopback address as a local owner. The top bar offers a check but does not start an app-server until you click **检测支持**. Only the exact verified native capability shows **∞ 6.3 Astra** and lets you submit a prompt. The run revalidates the account, catalogue and effective thread settings before use. The checked capability expires after ten minutes or a configuration change.
+Replace `<CODEX_BIN>` and `<CODEX_HOME>` with trusted, absolute local paths to the executable and dedicated profile. The file is read only as explicit configuration; no executable path or profile path can be passed over the Web endpoint. Open Minar on its loopback address as a local owner. The top bar offers a check but does not start an app-server until you click **检测支持**. Only the exact verified native capability shows **∞ 6.3 Astra** and lets you submit a prompt. The run revalidates the account, catalogue and effective thread settings before use. The checked capability expires after ten minutes or a configuration change.
 
 A staged release contains the companion script in its checked-out release tree next to the executable. A release binary without that adjacent script, including a binary-only CLI copy, leaves the feature disabled. Only a debug source build may resolve the script from its own checkout. A frontend-only overlay does not change which script the backend launches.
 
@@ -52,4 +52,4 @@ This dedicated panel receives a new prompt only. It does not transfer the curren
 
 A full hot deployment, brain restart, or loss of the supervising host can interrupt an isolated companion run and lose its in-memory output. The private pipe closing requests an interrupt when possible; it does not prove the Codex turn stopped. The panel does not guarantee background survival, completed cancellation, or automatic reattachment across a cutover.
 
-For an isolated Linux integration test, build `CARGO_TARGET_DIR="$PWD/target" cargo build --locked -p harness-cli --bin harness` (the checked-in `.cargo/config.toml` otherwise sends builds to its `D:/harness-target` directory); then run `MINAR_FIXTURE_HARNESS="$PWD/target/debug/harness" node --test scripts/codex-persistent-minar.integration.mjs scripts/codex-persistent.test.mjs web/test/persistent-companion.test.ts`. It verifies the real Minar loopback server using a fake app-server only. The Unix fake executable shim is skipped on Windows.
+For an isolated Linux integration test, build `CARGO_TARGET_DIR="$PWD/target" cargo build --locked -p harness-cli --bin harness` (omit `CARGO_TARGET_DIR` to use Cargo’s workspace default); then run `MINAR_FIXTURE_HARNESS="$PWD/target/debug/harness" node --test scripts/codex-persistent-minar.integration.mjs scripts/codex-persistent.test.mjs web/test/persistent-companion.test.ts`. It verifies the real Minar loopback server using a fake app-server only. The Unix fake executable shim is skipped on Windows.

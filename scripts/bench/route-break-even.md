@@ -3,9 +3,9 @@
 Use this for a **user-invoked** estimate, not as a router. It reads the JSON you supply and never calls a provider, reads credentials, launches work, or changes the active route. It ships with no rates or cache guarantees.
 
 ```sh
-node scratch/bench/route-break-even-cli.mjs scratch/bench/route-break-even.example.json
+node scripts/bench/route-break-even-cli.mjs scripts/bench/route-break-even.example.json
 # Or pass - instead of the filename and supply JSON on stdin.
-node --test scratch/bench/route-break-even.test.mjs
+node --test scripts/bench/route-break-even.test.mjs
 ```
 
 Copy the example (all inputs are illustrative). Fill `routes.a` for the reference and `routes.b` for the alternative:

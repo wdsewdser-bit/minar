@@ -4,6 +4,10 @@
 
 ## 部署前
 
+发布目录依次取 `-ReleaseRoot`、`HARNESS_RELEASE_ROOT`、`<HarnessHome>/releases`。快照根取 `HARNESS_DEPLOY_BACKUP_ROOT` 或 `<HarnessHome>/backups`；卷不可用或创建失败时会警告并尝试退回实例主目录。先用 `-DryRun` 核对计划，实际恢复以部署日志标出的目录为准。保留策略也检查实例主目录里的旧快照。
+
+冷部署的忙碌检查和 keeper 热切的交接检查是两道不同的检查。遇到阻塞先按提示核对会话、作业和进程归属，等待完成或明确取消。`-Force` 不能让不可交接的运行状态变得可迁移。
+
 - 预留工作空间和备份空间，使用仅运行账号可读的加密卷或受限目录。部署快照现在**只含** `database.sqlite` 的 SQLite 在线快照（目录 `backup-pre-*/pre-stop/data/database.sqlite`，经 quick_check 校验），且仅当目标版本带有线上库尚未执行的迁移（或无法判断）时才创建；无新迁移或指定 `-SkipBackup` 时不创建备份目录。附件/blob、配置和认证文件不再备份，需另行保护。空间预检按数据库文件（含 WAL）大小估算。默认只保留一份最新备份（`-Keep` / `HARNESS_DEPLOY_KEEP_BACKUPS`）。快照不能发到工单或 Git。备份根可用 `HARNESS_DEPLOY_BACKUP_ROOT` 指定。
 - 启动前从独立快照读取数据库大小和迁移版本。0032 之前的库可能要重建 session 并做全库外键检查，默认冷启动健康等待从 90 秒提高到 600 秒。已知大库可显式指定 `-SmokeTimeoutSeconds 1200`（10–3600 秒），手工值优先；这只影响等待，不减少一致性检查，也不改变热切预算。除上线日常版本外，先拿隔离副本演练同版本升级，记录耗时和磁盘峰值。
 - 需要 Claude 时额外传 `-RequireClaudeReady`。除常规冒烟外，读取 `provider.list` 等待最多约 40 秒，要求目录可用且启动自检通过。不会发对话、不会对其他供应商做额外检测。不报告此字段的旧版不要使用此开关。热切后冒烟失败**不**撤销已提交的热切。

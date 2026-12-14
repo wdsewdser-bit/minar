@@ -44,12 +44,12 @@ class Scrubbing(unittest.TestCase):
         for path in (r'd:\repo name\src\a.rs', 'D:/Repo Name', 'file:///D:/Repo%20Name/a', 'src/a.rs'):
             self.assertEqual(scrub.value(path, 'path'), path)
         for path in (r'D:\Repo Name copy\a', r'D:\Repo Name\..\elsewhere', r'\\pc\secret\a',
-                     'file://pc/secret/a', '/outside/build', 'C:/Users/Someone/test.txt'):
+                     'file://pc/secret/a', '/outside/build', 'C:/External/Someone/test.txt'):
             self.assertEqual(scrub.value(path, 'path'), mod.OUTSIDE)
         prose = 'read "C:/Program Files/private/a" or /tmp/secret.txt:2 but keep src/a.rs, https://example.test/a and // comment'
         self.assertEqual(scrub.text(prose), 'read "[EXTERNAL_PATH]" or [EXTERNAL_PATH]:2 but keep src/a.rs, https://example.test/a and // comment')
         self.assertEqual(scrub.text('read "D:/Repo Name/file"'), 'read "D:/Repo Name/file"')
-        self.assertEqual(scrub.text(r'open \\?\C:\Users\private\x'), 'open [EXTERNAL_PATH]')
+        self.assertEqual(scrub.text(r'open \\?\C:\External\private\x'), 'open [EXTERNAL_PATH]')
         self.assertEqual(mod.Scrubber('/var/project').value('/var/project/src/a.rs', 'path'), '/var/project/src/a.rs')
 
     def test_structured_read_still_contains_escaped_line_breaks(self):

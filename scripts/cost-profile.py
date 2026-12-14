@@ -6,7 +6,7 @@ FIELDS = ['input','cache_read','cache_write_5m','cache_write_1h','cache_write_un
 PRICES = {'claude-opus-5-5':(4,20,.20), 'claude-sonnet-5-5':(2,10,.10), 'claude-haiku-5-5':(.10,.50,.01)}
 
 def main():
- ap=argparse.ArgumentParser(); ap.add_argument('--db',default=pathlib.Path.home()/'.harness/data/database.sqlite'); ap.add_argument('--out',default='D:/Harness/review/reports/cost-profile-2026-11-17.md'); a=ap.parse_args()
+ ap=argparse.ArgumentParser(); ap.add_argument('--db',default=pathlib.Path.home()/'.harness/data/database.sqlite'); ap.add_argument('--out',default=pathlib.Path(__file__).resolve().parents[1]/'review/reports/cost-profile.md'); a=ap.parse_args()
  db=pathlib.Path(a.db).resolve(); c=sqlite3.connect(db.as_uri()+'?mode=ro',uri=True); c.row_factory=sqlite3.Row
  c.execute('PRAGMA query_only=ON'); c.execute('BEGIN')
  # 必须先读结构；同一只读事务内取得一致快照。
@@ -72,7 +72,7 @@ def main():
   for r in rows:d[r[field]].append(r)
   return sorted(d.items(),key=lambda x:-agg(x[1])['cost'])
  total=agg(rows)
- say('# Harness 真实实例成本画像（2026-11-17）')
+ say('# Harness 实例成本画像')
  say('> 这是订阅桥接的**等价 API 成本**，不是实际扣费。分析覆盖当前数据库全部历史，不是仅 11 月 17 日。只读 URI + query_only + 一致快照；不写库、不停服务、不提交。')
  say('## 1. 数据范围、覆盖与计费口径')
  say(f"- 生成 UTC：{datetime.datetime.now(datetime.timezone.utc).isoformat()}；数据库：{db}；事件 gseq {min(e['gseq'] for e in events)}–{max(e['gseq'] for e in events)}（允许间隙）。")
@@ -93,7 +93,7 @@ def main():
  say('### 按会话（无记录会话见下一节）');stat_table(groups('session'))
  say('## 3. 每个会话当前主模型与实际历史')
  table(['会话 id','标题','session.model_id','当前 active_tier','run.started 数','观察到的模型'],[[s['id'],s['title'],s['model_id'],s['active_tier'],sum(e['stream_id']==s['id'] and e['type']=='run.started' for e in events),', '.join(sorted(set(r['model'] for r in rows if r['session']==s['id']))) or '无可恢复用量'] for s in sessions.values()])
- say('**特别核对 ses_693f6554… 与 ses_d2259340…：见上表完整 id；当前主模型与实际用量独立列示，不能把 low 子代理模型当成主模型。当前 tier_binding 不是历史模型证据。**')
+ say('**当前主模型与实际用量独立列示，不能把 low 子代理模型当成主模型。当前 tier_binding 不是历史模型证据。**')
  table(['当前档位','当前主模型'],[[b['tier'],b['primary_model_id']] for b in bindings])
  if discrepancies:table(['gseq','run.started 模型','actual_model'],discrepancies)
  say('## 4. 最大开销来源')
@@ -141,10 +141,10 @@ def main():
  say('4. **DECIDE-NOTES / SQUASH / HANDOFF**：可能控制输入及缓存写，但本库尚无可靠因果净收益；先离线回放，记录重读和缓存失效后再评估。BASH-KEEP 先确认规则足够。')
  say('5. **EARLY-STOP** 会增加一轮生成，必须设最多一次与质量收益指标；SLUMP 限频并与防滑坡子代理成本对照。此处为分析建议，不变更 BACKLOG 已批准顺序（EARLY-STOP→TIER→NOTES→SLICE-RANK→BASH-KEEP→SLUMP→SQUASH→HANDOFF）。所有新增问题并入同次 API，默认关。')
  say('## 8. 可复跑方法与 SQL')
- say('脚本：D:/Harness/scripts/cost-profile.py（标准库）。脚本仅覆盖 --out 指向的报告；数据库始终 mode=ro。默认覆盖当前报告属于本分析输出，不涉及仓库源码。')
- say('~~~bash\npython -I D:/Harness/scripts/cost-profile.py --db C:/Users/user/.harness/data/database.sqlite --out D:/Harness/review/reports/cost-profile-2026-11-17.md\n~~~')
+ say('脚本：scripts/cost-profile.py（标准库）。脚本仅覆盖 --out 指向的报告；数据库始终 mode=ro。默认覆盖当前报告属于本分析输出，不涉及仓库源码。')
+ say('~~~bash\npython -I scripts/cost-profile.py --out review/reports/cost-profile.md\n~~~')
  say("""~~~sql
--- sqlite3 必须以只读 URI 打开：file:C:/Users/user/.harness/data/database.sqlite?mode=ro
+-- sqlite3 必须以只读 URI 打开：file:<HOME>/.harness/data/database.sqlite?mode=ro
 SELECT name,sql FROM sqlite_master WHERE type='table';
 SELECT type,count(*) FROM event GROUP BY type;
 SELECT e.gseq,e.stream_id,e.run_id,b.inline_data
