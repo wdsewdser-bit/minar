@@ -56,6 +56,28 @@ pub(super) fn append_ultra_rules(request: &mut PreparedRequest, store: Option<&S
 }
 
 impl RuntimeBackend for SessionBackend {
+    fn discard_step_output(&self, run: &RunId, text: &str, reasoning: &str) {
+        let live = self.registry.run_live_states.lock().expect("run_live").get(run.as_str()).cloned();
+        let Some(live) = live else { return; };
+        let mut st = live.lock().expect("live_state");
+        if !text.is_empty() && st.text.ends_with(text) {
+            // Strip only the separator inserted by LiveBridgeStream, not a prior step's text.
+            let prefix = &st.text[..st.text.len() - text.len()];
+            let end = prefix.strip_suffix('\n').unwrap_or(prefix).len();
+            st.text.truncate(end);
+        }
+        if let Some(prefix) = st.reasoning.strip_suffix(reasoning) {
+            let end = prefix.len();
+            st.reasoning.truncate(end);
+        }
+        st.rev += 1;
+        // append_live only accepts growing prefixes. A retry needs a replacement frame.
+        let _ = self.registry.dispatcher.set_live(LiveBlock {
+            session_id: st.session_id.clone(), message_id: st.message_id.clone(), rev: st.rev.to_string(),
+            text: st.text.clone(), reasoning: st.reasoning.clone(),
+        });
+    }
+
     fn streamed_assistant_text(&self, run: &RunId) -> Option<String> {
         let states = self.registry.run_live_states.lock().expect("run_live");
         states.get(run.as_str()).map(|st| st.lock().expect("live_state").text.clone())
