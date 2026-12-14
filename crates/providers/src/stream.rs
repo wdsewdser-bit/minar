@@ -331,6 +331,38 @@ pub struct HttpRequestSpec {
     pub body: Value,
 }
 
+impl HttpRequestSpec {
+    fn credentials(&self) -> impl Iterator<Item = &str> {
+        self.headers.iter().filter(|(name, _)| is_sensitive_header(name))
+            .map(|(_, value)| value.strip_prefix("Bearer ").unwrap_or(value))
+            .filter(|value| !value.is_empty())
+    }
+
+    pub(crate) fn protected<D>(&self, inner: D) -> ProtectedDecoder<D> {
+        ProtectedDecoder { inner, secrets: self.credentials().map(str::to_owned).collect() }
+    }
+}
+
+// Inspect complete frames, not network chunks: an echoed key can straddle reads.
+// Never let credential-bearing data become a model event, diagnostic or tool call.
+pub(crate) struct ProtectedDecoder<D> {
+    inner: D,
+    secrets: Vec<String>,
+}
+
+impl<D: SseEventDecoder> SseEventDecoder for ProtectedDecoder<D> {
+    fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
+        if self.secrets.iter().any(|key| event.data.contains(key)
+            || event.event.as_ref().is_some_and(|s| s.contains(key))
+            || event.id.as_ref().is_some_and(|s| s.contains(key))) {
+            return Err(ProviderError::Protocol { message: "Upstream echoed a credential; response suppressed".into() });
+        }
+        self.inner.on_sse_event(event)
+    }
+
+    fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> { self.inner.on_eof() }
+}
+
 impl fmt::Debug for HttpRequestSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let redacted_headers: Vec<(&str, &str)> = self
@@ -670,6 +702,11 @@ impl HttpTransport for ReqwestTransport {
                     _ = tokio::time::sleep(error_body_timeout) => String::new(),
                     text_res = resp.text() => text_res.unwrap_or_default(),
                 };
+                // Upstreams sometimes echo the rejected credential in an error message.
+                let mut body = body;
+                for secret in req.credentials() {
+                    body = body.replace(secret, "[REDACTED]");
+                }
                 return Err(HttpTransportError::Status(HttpStatusFailure {
                     status,
                     retry_after_ms,
@@ -796,11 +833,11 @@ pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
 ) -> Result<ModelStream, ProviderError> {
     let signal = RetrySignal::default();
     let response = post_sse_with_retry(&transport, spec.clone(), &policy, cancel.clone()).await?;
-    let inner = sse_bytes_to_model_stream_with_idle_timeout(response.stream, decoder(signal.clone()), cancel.clone(), idle);
+    let inner = sse_bytes_to_model_stream_with_idle_timeout(response.stream, spec.protected(decoder(signal.clone())), cancel.clone(), idle);
     let retry_signal = signal.clone();
     let reopen = Box::new(move |delay| -> BoxFuture<Result<ModelStream, ProviderError>> {
         let (transport, spec, cancel) = (transport.clone(), spec.clone(), cancel.clone());
-        let decoder = decoder(retry_signal.clone());
+        let decoder = spec.protected(decoder(retry_signal.clone()));
         Box::pin(async move {
             tokio::select! {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),

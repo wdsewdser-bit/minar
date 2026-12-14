@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { featurePatch, featureSaveRequest, runSaveItems, summarizeSave, validateProviderDraft } from "../src/settingsSave.ts";
+import { featurePatch, featureSaveRequest, runSaveItems, summarizeSave, looksLikeKey, providerPayload, usePastedKey, validateProviderDraft } from "../src/settingsSave.ts";
 import { readFileSync } from "node:fs";
 import { applyPreset, detectPreset, FEATURE_FLAGS_META, normalizeFeatures, PRESET_META, PRESET_FEATURES } from "../src/settingsCore.ts";
 import { createInitialState, reduceState } from "../src/stateCore.ts";
@@ -48,6 +48,17 @@ test("feature drafts save as a preset only while untouched, otherwise as a minim
 
 test("native provider form accepts a variable name, never a URL-less or key-looking value", () => {
   assert.equal(validateProviderDraft({ id: "my-api", url: "https://api.example.com/v1", keyEnv: "MY_KEY", kind: "chat_completions" }), null);
+  const env = { id: "ds", kind: "anthropic", url: "https://example.test", keyEnv: "sk-fixture" };
+  assert.ok(looksLikeKey(env.keyEnv));
+  assert.ok(looksLikeKey("a-very-long.key-value"));
+  const direct = usePastedKey(env);
+  assert.equal(validateProviderDraft(direct), null);
+  assert.deepEqual(providerPayload(direct, []), { id: "ds", kind: "anthropic", base_url: env.url, api_key_env: "", api_key: "sk-fixture", models: [] });
+  const empty = { ...direct, key: "" };
+  assert.ok(validateProviderDraft(empty));
+  assert.equal(validateProviderDraft({ ...empty, keepKey: true }), null);
+  assert.ok(!("api_key" in providerPayload(empty, [])));
+  assert.ok(!("api_key" in providerPayload({ ...direct, keyMode: "env", keyEnv: "MY_KEY" }, [])));
   assert.match(validateProviderDraft({ id: "bad id", url: "https://x", keyEnv: "K", kind: "x" })!, /供应商 ID/);
   assert.match(validateProviderDraft({ id: "a", url: "not a url", keyEnv: "K", kind: "x" })!, /URL/);
   assert.match(validateProviderDraft({ id: "a", url: "https://x", keyEnv: "sk-live-123", kind: "x" })!, /变量名/);

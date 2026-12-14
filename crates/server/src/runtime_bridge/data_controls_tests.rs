@@ -135,6 +135,62 @@ async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let events=f.service.store.list_events(&sid,0,1000).unwrap();let ordered:Vec<_>=events.iter().filter(|e|e.event_type=="message.part"||e.event_type=="tool.state").map(|e|if e.event_type=="tool.state"{"tool".into()}else{e.payload_json["text"].as_str().unwrap().to_owned()}).collect();assert_eq!(ordered,vec!["think","before","tool","after"]);
     let replay=f.service.store.list_events(&sid,0,1000).unwrap();assert_eq!(events,replay);
 }
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anthropic_step_handoff_uses_reported_window_and_keeps_live_tool_pair() {
+    let f = Fixture::new();
+    let registry = &f.service.registry;
+    registry.register(ProviderEntry {
+        id: "ds".into(), kind: "anthropic".into(), base_url: "https://fixture.invalid/anthropic".into(),
+        models: vec!["deepseek-flash".into()], has_key: true, provider: Some(f.model.clone()),
+    });
+    let caps = harness_providers::catalog::extract_api_model_capabilities(&json!([{
+        "id":"deepseek-flash", "context_window":1048576, "max_output_tokens":393216
+    }]));
+    registry.catalog.set_test_state("ds", json!({"available":true, "model_capabilities":caps}));
+    let table = registry.physical_capability_table();
+    let cap = table.get("ds", "deepseek-flash").unwrap();
+    assert_eq!(cap.context_window, 1_048_576);
+    assert_eq!(cap.max_output_tokens, 393_216);
+    let sid = f.create();
+    f.service.session_update(&f.admin, ui2_command("select-ds", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"explicit_model":"ds/deepseek-flash","thinking":"high"}
+    }))).await.unwrap();
+    let step = |id: &str, input_tokens| vec![
+        ModelEvent::ContextSnapshot { input_tokens },
+        ModelEvent::ToolCall { call_id:harness_types::CallId::new(id), name:"read".into(), input:json!({"path":"fixture.txt"}) },
+    ];
+    f.model.scripts.lock().unwrap().extend([
+        step("before", 191_999), step("at-limit", 192_000),
+        vec![ModelEvent::ContextSnapshot { input_tokens: 1234 }, ModelEvent::TextDelta { text:"done".into() }],
+    ]);
+    f.service.turn_send(&f.admin, ui2_command("cross-limit", json!({
+        "session_id":sid,"content":[{"type":"text","text":"continue across windows"}],"skip_prefetch":true
+    }))).await.unwrap();
+    ui2_wait(&f,&sid).await;
+    let finished = f.events(&sid, "run.finished");
+    assert_eq!(finished[0]["status"], "succeeded", "{finished:?}");
+    assert_eq!(f.events(&sid, "run.started").len(), 1);
+    let usage = f.events(&sid, "context.usage");
+    assert_eq!(usage[1]["context_window"], 256_000);
+    assert_eq!(usage[1]["physical_window"], 1_048_576);
+    assert_eq!(usage[1]["used_percent"], 75.0);
+    let activated = f.events(&sid, "context.activated");
+    assert_eq!(activated.len(), 1, "{activated:?}");
+    assert_eq!(activated[0]["reason"], "skeletal_handoff");
+    assert_eq!(f.service.usage_get(json!({"session_id":sid})).unwrap()["context_usage"]["context_tokens"], 1234);
+    let requests = f.model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|r| r.model_id == "deepseek-flash" && r.provider_id.as_str() == "ds"));
+    let last = &requests[2].messages;
+    assert!(last.iter().any(|m| m.is_real_user_input()));
+    let calls: Vec<_> = last.iter().flat_map(|m| &m.blocks).filter_map(|b| match b {
+        Block::ToolUse { call_id, .. } => Some(("use", call_id.as_str())),
+        Block::ToolResult { call_id, .. } => Some(("result", call_id.as_str())),
+        _ => None,
+    }).collect();
+    assert_eq!(calls, [("use", "at-limit"), ("result", "at-limit")]);
+}
+
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
  let f=Fixture::new();let sid=f.create();

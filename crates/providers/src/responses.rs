@@ -313,6 +313,7 @@ fn build_responses_payload_inner(
         .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id))
     {
         let mut level = req.thinking;
+        let mut openai_extensions = true;
         let reasoning_mode = match table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
         {
             Some(entry) => match entry.thinking_mode {
@@ -322,9 +323,18 @@ fn build_responses_payload_inner(
                     mode
                 },
                 _ => {
-                    return Err(ProviderError::CapabilityUnsupported {
-                        capability: format!("non-OpenAI model {} on Responses adapter", req.model_id),
-                    });
+                    // A model family is not a wire protocol. Compatible endpoints may
+                    // implement effort but not OpenAI summaries/encrypted reasoning.
+                    openai_extensions = false;
+                    let levels = &entry.supported_thinking_levels;
+                    if !levels.contains(&level) {
+                        level = crate::capabilities::advertised_upper_effort(levels, level)
+                            .or_else(|| levels.iter().copied().filter(|l| *l < level).max())
+                            .unwrap_or(harness_types::ThinkingLevel::Off);
+                    }
+                    entry.openai_reasoning_mode(OpenAiReasoningMode::Efforts {
+                        allow_none: true, allow_xhigh: true, allow_max: true,
+                    })
                 }
             },
             None => OpenAiReasoningMode::Efforts {
@@ -334,10 +344,12 @@ fn build_responses_payload_inner(
             },
         };
 
-        if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, reasoning_mode, level)? {
+        let effort = resolve_openai_reasoning_effort(&req.model_id, reasoning_mode, level);
+        let effort = if openai_extensions { effort? } else { effort.unwrap_or(None) };
+        if let Some(effort) = effort {
             let mut reasoning_obj = Map::new();
             reasoning_obj.insert("effort".to_owned(), json!(effort));
-            if effort != "none" {
+            if openai_extensions && effort != "none" {
                 if let Some(summary) = config
                     .reasoning_summary
                     .as_deref()

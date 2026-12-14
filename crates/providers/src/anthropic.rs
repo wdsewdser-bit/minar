@@ -424,6 +424,10 @@ fn apply_anthropic_thinking_config(
     let mode = match entry {
         Some(entry) => match entry.thinking_mode {
             ProviderThinkingMode::Anthropic(m) => m,
+            ProviderThinkingMode::DeepSeek(_) => AnthropicThinkingMode::Adaptive {
+                off_behavior: AnthropicOffBehavior::Disabled,
+                max_effort: AnthropicMaxEffort::Max,
+            },
             _ => {
                 return Err(ProviderError::CapabilityUnsupported {
                     capability: format!("non-Anthropic model {} on Anthropic adapter", req.model_id),

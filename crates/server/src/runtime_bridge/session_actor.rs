@@ -270,12 +270,13 @@ impl RuntimeService {
             session_id,
             features_arc.lock().expect("features").enable_subagents,
         );
-        let selected = TierRouter::new(cfg.router_config.clone())
-            .map_err(|_| Error::internal())?
-            .baseline()
-            .provider_id
-            .as_str()
-            .to_owned();
+        // Capabilities are queried before the first request after a restart. Use
+        // the same persisted selection as the actor, not the tier's primary.
+        let mut initial_route = TierRouter::new(cfg.router_config.clone()).map_err(|_| Error::internal())?;
+        if let Some(selector) = cfg.initial_baseline.clone() {
+            initial_route.update_baseline(selector).map_err(|_| Error::rpc(-32019, "指定模型不可用，请重新选择模型"))?;
+        }
+        let selected = initial_route.baseline().provider_id.to_string();
         let backend = Arc::new(SessionBackend {
             registry: Arc::clone(&self.registry),
             session_id: session_id.to_owned(),

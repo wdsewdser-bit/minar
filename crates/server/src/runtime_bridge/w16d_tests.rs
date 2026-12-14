@@ -143,7 +143,57 @@ if(r.op==='send_turn'||r.op==='rewind'){
     }
     bridge.shutdown(Duration::from_secs(2)).await;
 }
-// 管理权限和秘密存储边界保持不变 / Manage authorization and env-name-only secret storage remain unchanged.
+// Uses only fixture keys in an isolated config-path namespace, never real credentials.
+#[cfg(windows)]
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn provider_direct_key_is_write_only_persistent_replaceable_and_deleted() {
+    use axum::{routing::get, Json, Router};
+    use harness_providers::chatgpt::keyring::ProviderKeySlot;
+    let f = super::w11_review_tests::Fixture::new();
+    let path = f._dir.path().join("provider-fixture.json");
+    let registry = &f.service.registry;
+    registry.configure_catalog(path.clone(), vec![]);
+    let slot = ProviderKeySlot::new(&path, "fixture").unwrap();
+    assert!(slot.load().unwrap().is_none());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let router = Router::new().route("/v1/models", get(|headers: axum::http::HeaderMap| async move {
+        let name = match headers["authorization"].to_str().unwrap() {
+            "Bearer sk-fixture-first" => "first",
+            "Bearer sk-fixture-second" => "second",
+            _ => panic!("unexpected credential"),
+        };
+        Json(json!({"data":[{"id":name},{"id":"sk-fixture-first".replace("first", name)}]}))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let save = |key: &str, env: &str| json!({"provider":{
+        "id":"fixture","kind":"responses","base_url":url,"api_key":key,"api_key_env":env
+    }});
+    for (key, expected) in [("sk-fixture-first", "first"), ("", "first"), ("sk-fixture-second", "second")] {
+        let state = f.service.provider_save(&f.admin, save(key, "")).await.unwrap();
+        assert_eq!(state["key_source"], "direct");
+        assert_eq!(state["key_set"], true);
+        assert!(!state.to_string().contains("sk-fixture-"));
+        assert_eq!(state["models"], json!([expected]));
+        assert!(!registry.catalog_list().to_string().contains("sk-fixture-"));
+        let config = std::fs::read_to_string(&path).unwrap();
+        assert!(!config.contains("sk-fixture-"));
+        let value: Value = serde_json::from_str(&config).unwrap();
+        registry.configure_catalog(path.clone(), serde_json::from_value(value["providers"].clone()).unwrap());
+        assert!(registry.get_provider("fixture").unwrap().provider.is_some());
+        assert_eq!(registry.check_provider("fixture").await.unwrap()["models"], json!([expected]));
+    }
+    let state = f.service.provider_save(&f.admin, save("", "HARNESS_UNSET_DIRECT_FIXTURE")).await.unwrap();
+    assert_eq!(state["key_source"], "env");
+    assert_eq!(state["key_set"], false);
+    assert!(slot.load().unwrap().is_none());
+    f.service.provider_save(&f.admin, save("sk-fixture-first", "")).await.unwrap();
+    f.service.provider_delete(&f.admin, json!({"provider_id":"fixture", "force":true})).await.unwrap();
+    assert!(slot.load().unwrap().is_none());
+    server.abort();
+}
+
+// Manage authorization and environment references remain unchanged.
 #[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
 async fn provider_save_requires_manage_preserves_config_and_checks_immediately(){
     let clock = Arc::new(harness_types::ManualClock::new(1_000));

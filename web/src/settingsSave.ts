@@ -102,10 +102,32 @@ export interface ProviderDraft {
   id: string;
   url: string;
   keyEnv: string;
+  keyMode?: "env" | "direct";
+  key?: string;
+  keepKey?: boolean;
   kind: string;
 }
 
-/** 原生 API 表单校验，只收环境变量名不收密钥值 / Validate the native API form; it stores a variable name, never a key. */
+export function looksLikeKey(value: string): boolean {
+  const text = value.trim();
+  return /^sk-/i.test(text) || (text.length >= 16 && /[^A-Za-z0-9_]/.test(text));
+}
+
+export function usePastedKey(d: ProviderDraft): ProviderDraft {
+  return { ...d, keyMode: "direct", key: d.keyEnv.trim(), keyEnv: "" };
+}
+
+/** Keep the write-only secret out of ProviderStatus and never send both sources. */
+export function providerPayload(d: ProviderDraft, models: string[]) {
+  const direct = d.keyMode === "direct";
+  return {
+    id: d.id.trim(), kind: d.kind, base_url: d.url.trim(), models,
+    api_key_env: direct ? "" : d.keyEnv.trim(),
+    ...(direct && d.key?.trim() ? { api_key: d.key.trim() } : {}),
+  };
+}
+export type ProviderSave = ReturnType<typeof providerPayload>;
+
 export function validateProviderDraft(d: ProviderDraft): string | null {
   if (!/^[A-Za-z0-9_-]+$/.test(d.id)) return "供应商 ID 只能包含字母、数字、下划线和连字符";
   try {
@@ -114,6 +136,8 @@ export function validateProviderDraft(d: ProviderDraft): string | null {
   } catch {
     return "地址不是有效的 URL";
   }
-  if (!/^[A-Za-z0-9_]+$/.test(d.keyEnv)) return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";
+  if (d.keyMode === "direct") return d.key?.trim() || d.keepKey ? null : "请填写密钥";
+  if (looksLikeKey(d.keyEnv)) return "这里需要环境变量名，粘贴密钥请改用直接填写密钥";
+  if (!/^[A-Za-z0-9_]+$/.test(d.keyEnv.trim())) return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";
   return null;
 }

@@ -14,6 +14,7 @@ import { ModelPoolDropdown } from "./ModelPool.tsx";
 import { Devices, type DevicesProps } from "./Devices.tsx";
 import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
+import type { ProviderSave } from "./settingsSave.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import { describeScopes } from "./pairingCore.ts";
 import { ACCENTS, accentPref, notifyPref, previewAppearance, setAccentPref, setNotifyPref, setShowTimePref, setThemePref, showTimePref, themePref, type ThemePref } from "./prefs.ts";
@@ -171,7 +172,7 @@ export interface SettingsProps {
   onSaveUltraDefaultTiers?: (tiers: UltraDefaultTiers) => Promise<void>;
   providers: ProviderStatus[];
   onRecheck: (id: string) => Promise<void>;
-  onSaveProvider: (provider: Record<string, unknown>) => Promise<string>;
+  onSaveProvider: (provider: ProviderSave) => Promise<string>;
   availableModels: ModelPoolItem[];
   /** 已启用的共享模型池（聊天栏与档位选择共用）/ Enabled shared model pool. */
   pool?: ModelPoolItem[];

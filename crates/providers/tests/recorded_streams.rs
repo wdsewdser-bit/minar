@@ -1973,6 +1973,83 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
     }
 }
 
+#[test]
+fn deepseek_effort_metadata_and_compatible_wire_protocols() {
+    use ThinkingLevel::{Off, Low, Medium, High, Max};
+    let caps = harness_providers::catalog::extract_api_model_capabilities(&json!([{
+        "id":"deepseek-flash", "effort":{"supported_levels":["low","high","max"],"default_level":"high"}
+    }]));
+    assert_eq!(caps["deepseek-flash"].supported_thinking_levels, Some(vec![Off, Low, High, Max]));
+    assert_eq!(caps["deepseek-flash"].default_thinking, Some(High));
+    let table = harness_providers::CapabilityTable::default();
+    assert_eq!(table.get("deepseek", "deepseek-flash").unwrap().supported_thinking_levels, vec![Off, Low, Medium, High, Max]);
+    let anthropic = AnthropicProvider::new(anthropic_test_config());
+    let responses = ResponsesProvider::new(responses_test_config());
+    for level in [Off, Low, Medium, High, Max] {
+        let mut request = base_prepared_request("ds", "deepseek-flash");
+        request.thinking = level;
+        let messages = anthropic.build_payload(&request).unwrap();
+        let payload = responses.build_payload(&request).unwrap();
+        assert_eq!(payload["model"], "deepseek-flash");
+        assert!(payload.get("include").is_none());
+        if level == Off {
+            assert_eq!(messages["thinking"]["type"], "disabled");
+            assert_eq!(payload["reasoning"]["effort"], "none");
+        } else {
+            assert_eq!(messages["thinking"]["type"], "adaptive");
+            assert_eq!(messages["output_config"]["effort"], json!(level));
+            assert_eq!(payload["reasoning"]["effort"], json!(level));
+        }
+    }
+}
+
+#[tokio::test]
+async fn anthropic_compatible_directory_falls_back_without_changing_messages_url() {
+    use harness_providers::catalog::{assemble_with_key, inspect_with_key, ProviderConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (i, path) in ["GET /anthropic/v1/models", "GET /v1/models", "GET /models", "POST /anthropic/v1/messages"].iter().enumerate() {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") { headers.push(stream.read_u8().await.unwrap()); }
+            let headers = String::from_utf8(headers).unwrap();
+            assert!(headers.starts_with(&format!("{path} ")));
+            assert!(headers.contains("x-api-key: sk-fixture"));
+            assert_eq!(headers.contains("authorization: Bearer sk-fixture"), matches!(i, 1 | 2));
+            let (status, body) = match i {
+                0 | 1 => ("404 Not Found", vec![]),
+                2 => ("200 OK", br#"{"object":"list","data":[{"id":"deepseek-flash","context_window":1048576,"max_output_tokens":393216}]}"#.to_vec()),
+                _ => {
+                    let size: usize = headers.lines().find_map(|s| s.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                    let mut body = vec![0; size];
+                    stream.read_exact(&mut body).await.unwrap();
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["model"], "deepseek-flash");
+                    ("200 OK", fixture_bytes("anthropic_stream.sse"))
+                }
+            };
+            let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.write_all(&body).await.unwrap();
+        }
+    });
+    let p = ProviderConfig { id: "anthropic".into(), kind: "anthropic".into(), base_url: format!("http://{addr}/anthropic/"), api_key_env: String::new(), models: vec![] };
+    let state = inspect_with_key(&p, &harness_types::SystemClock, false, Default::default(), Some("sk-fixture".into())).await;
+    assert_eq!(state["models"], json!(["deepseek-flash"]));
+    let cap = &state["model_capabilities"]["deepseek-flash"];
+    assert_eq!(cap["context_window"], 1_048_576);
+    assert_eq!(cap["max_output_tokens"], 393_216);
+    assert_eq!(state["conversation_status"], "unverified");
+    assert!(!state.to_string().contains("sk-fixture"));
+    let provider = assemble_with_key(&p, "sk-fixture".into()).unwrap();
+    let wire = provider.prepare(base_prepared_request("anthropic", state["models"][0].as_str().unwrap())).unwrap();
+    let stream = provider.start(wire, CancellationToken::new()).await.unwrap();
+    let events = collect_model_events(stream).await;
+    assert!(events.iter().any(|e| matches!(e, Ok(ModelEvent::Finished { .. }))));
+    server.await.unwrap();
+}
+
 #[tokio::test]
 async fn anthropic_discovery_and_messages_share_normalized_endpoints() {
     use harness_providers::catalog::{models_url, ProviderConfig};
@@ -2111,6 +2188,17 @@ fn d4_native_history_restore_stable_after_soft_reject_and_hint() {
     }
     assert_eq!(tool_use_ids, vec!["call_soft_1".to_owned(), "call_hint_2".to_owned()]);
     assert_eq!(tool_result_ids, tool_use_ids, "tool_result must not duplicate or orphan");
+}
+
+#[tokio::test]
+async fn responses_never_forwards_credentials_echoed_in_split_sse_errors() {
+    let bytes = format!("data: {}\n\n", json!({"type":"error","message":DUMMY_TEST_KEY}));
+    let transport = MockTransport::single_stream(bytes.into_bytes(), 2);
+    let provider = ResponsesProvider::with_transport(responses_test_config(), transport);
+    let wire = provider.prepare(base_prepared_request("ds", "deepseek-flash")).unwrap();
+    let events = collect_model_events(provider.start(wire, CancellationToken::new()).await.unwrap()).await;
+    assert!(matches!(events.first(), Some(Err(ProviderError::Protocol { .. }))));
+    assert!(!format!("{events:?}").contains(DUMMY_TEST_KEY));
 }
 
 #[tokio::test]

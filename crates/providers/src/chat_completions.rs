@@ -254,8 +254,8 @@ impl RequestProvider for ChatCompletionsProvider {
                 ],
                 body,
             };
+            let decoder = spec.protected(ChatCompletionsStreamDecoder::new(bucket));
             let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
-            let decoder = ChatCompletionsStreamDecoder::new(bucket);
             Ok(sse_bytes_to_model_stream_with_idle_timeout(
                 resp.stream,
                 decoder,
@@ -397,8 +397,11 @@ fn apply_chat_thinking_config(
                 (_, ThinkingLevel::Off) => {
                     payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
                 }
-                (_, _) => {
+                (_, level) => {
                     payload.insert("thinking".to_owned(), json!({ "type": "enabled" }));
+                    if ds_mode == DeepSeekThinkingMode::Toggleable {
+                        payload.insert("reasoning_effort".to_owned(), json!(level));
+                    }
                 }
             }
         }
