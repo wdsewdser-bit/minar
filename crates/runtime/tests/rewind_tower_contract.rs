@@ -1928,6 +1928,114 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
     assert_eq!(fs::read(ws_root.join("ok.txt")).unwrap(), b"ok-v1");
 }
 
+fn interrupted_attempt(text: &str, error: ProviderError) -> harness_runtime::FakeStepScript {
+    harness_runtime::FakeStepScript::from_events(vec![
+        Ok(ModelEvent::TextDelta { text: text.into() }),
+        Ok(ModelEvent::ToolCall {
+            call_id: CallId::new("unfinished"), name: "write".into(), input: json!({}),
+        }),
+        Err(error),
+    ])
+}
+
+fn stream_reset() -> ProviderError {
+    ProviderError::Transport { message: "error decoding response body".into(), retryable: true }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_api_turn_keeps_completed_tools_and_last_text_in_next_request() {
+    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner};
+    for status in [RunStatus::Failed, RunStatus::Cancelled] {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let sid = SessionId::new("interrupted");
+        let wid = WorkspaceId::new("interrupted-ws");
+        let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)));
+        let mut step = FakeStepScript::tool_calls(vec![(CallId::new("done"), "read".into(), json!({"path":"a"}))]);
+        step.events.insert(0, Ok(ModelEvent::TextDelta { text: "before tool".into() }));
+        backend.push_script(step);
+        if status == RunStatus::Failed {
+            backend.push_scripts([interrupted_attempt("discard one", stream_reset()),
+                interrupted_attempt("discard two", stream_reset()), interrupted_attempt("visible tail", stream_reset())]);
+        } else {
+            backend.push_script(interrupted_attempt("visible tail", ProviderError::Cancelled));
+        }
+        backend.push_script(FakeStepScript::text("resumed"));
+        let tools = Arc::new(FakeToolRunner::new());
+        tools.push_result(ToolExecResult::ok_readonly("stored result"));
+        let spawn = |restored| {
+            let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+                .with_store(store.clone()).with_workspace(wid.clone(), root.clone())
+                .with_context_config(test_context_config(200_000, ContextLimits::default()));
+            let cfg = if let Some(snapshot) = restored {
+                cfg.with_reconstructed_context(snapshot).with_initial_run_seq(2)
+            } else { cfg };
+            SessionActorHandle::spawn(cfg, backend.clone(), tools.clone()).unwrap()
+        };
+        let actor = spawn(None);
+        let first = actor.submit_turn(TurnRequest::new("original request")).await.unwrap();
+        assert_eq!(first.status, status);
+        assert_eq!(first.assistant_text, "before tool\nvisible tail");
+        assert_eq!(tools.executed_calls().len(), 1);
+        let live = actor.context_snapshot().await.unwrap();
+        let restored = reconstruct_session_context_from_events(&store, &sid).unwrap();
+        assert_eq!(live.window_messages, restored.window_messages);
+        assert!(!live.window_messages.last().unwrap().complete);
+        let actor = if status == RunStatus::Failed {
+            actor.shutdown().await.unwrap();
+            spawn(Some(restored))
+        } else { actor };
+        let second = actor.submit_turn(TurnRequest::new("1")).await.unwrap();
+        assert_eq!(second.assistant_text, "resumed");
+        let request = backend.recorded_requests().pop().unwrap();
+        let blocks: Vec<_> = request.messages.iter().flat_map(|m| &m.blocks).collect();
+        for expected in ["original request", "before tool", "visible tail"] {
+            assert_eq!(blocks.iter().filter(|b| matches!(b, Block::Text { text } if text == expected)).count(), 1, "{status:?}: {expected}: {blocks:?}");
+        }
+        assert_eq!(blocks.iter().filter(|b| matches!(b, Block::ToolUse { call_id, .. } if call_id.as_str() == "done")).count(), 1);
+        assert_eq!(blocks.iter().filter(|b| matches!(b, Block::ToolResult { call_id, content, is_error: false, .. }
+            if call_id.as_str() == "done" && content == "stored result")).count(), 1);
+        let sent = serde_json::to_string(&request.messages).unwrap();
+        assert!(!sent.contains("unfinished") && !sent.contains("discard "));
+        actor.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_api_step_retries_without_repeating_tools_or_replaying_bridge() {
+    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, InputBoundary};
+    for boundary in [InputBoundary::Api, InputBoundary::ClaudeSdk, InputBoundary::NextTurn] {
+        let sid = SessionId::new("stream-retry");
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)).with_input_boundary(boundary));
+        backend.push_scripts([
+            FakeStepScript::tool_calls(vec![(CallId::new("done"), "read".into(), json!({}))]),
+            interrupted_attempt("discard this", stream_reset()), FakeStepScript::text("fresh answer"),
+        ]);
+        let tools = Arc::new(FakeToolRunner::new());
+        tools.push_result(ToolExecResult::ok_readonly("read once"));
+        let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid));
+        let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools.clone()).unwrap();
+        let started = tokio::time::Instant::now();
+        let result = actor.submit_turn(TurnRequest::new("test")).await.unwrap();
+        let requests = backend.recorded_requests();
+        assert_eq!(tools.executed_calls().len(), 1);
+        if boundary == InputBoundary::Api {
+            assert_eq!(result.status, RunStatus::Succeeded);
+            assert_eq!(result.assistant_text, "fresh answer");
+            assert_eq!(result.steps_executed, 2);
+            assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[1].messages, requests[2].messages);
+        } else {
+            assert_eq!(result.status, RunStatus::Failed);
+            assert_eq!(requests.len(), 2);
+        }
+        actor.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn cancelled_turn_keeps_user_input_in_context_online_and_after_restart() {
     let tmp = TempDir::new().unwrap();
