@@ -73,7 +73,7 @@ pub(super) fn definitions() -> Vec<Value> {
                 "status": {"enum":["in_progress","done","blocked","superseded"]},
                 "text": byte_string(TEXT_MAX_BYTES),
                 "next_step": byte_string(NEXT_STEP_MAX_BYTES),
-                "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
+                "continue_after_turn": {"type":"boolean","description":"Only for an unfinished, already authorized next_step: request a fresh window after this turn if context is high. It is honored only when context is already high at call time; otherwise the reply says continue_after_turn_not_armed and no wake will follow, so keep working on next_step in this same turn and do not stop early. Never use when done, blocked or awaiting a decision. Each further wake requires a new checkpoint and concrete progress."},
                 "work_style": {"type":"string","description":format!("Optional working method for the next window. Describe which operations can be batched or run in parallel, and which need ordered execution or their own result. Record what worked here, not a fixed batch size. Maximum {NEXT_STEP_MAX_BYTES} UTF-8 bytes.")},
                 "anchors": {"type":"array","items":{"type":"object","properties":{
                     "path": byte_string(ANCHOR_PATH_MAX_BYTES),
@@ -1295,6 +1295,10 @@ impl WindowTurn {
                         "context.bridge_ledger",
                         json!({"note_id":id,"native":state.window.native,"task_id":entry.task_id}),
                     )?;
+                    // Same test plan_auto_handoff applies at turn end: a wake that
+                    // would be dropped there must not be promised here.
+                    let requested = armed;
+                    let armed = armed && self.level(state.window.tokens) != 0;
                     state.continue_after_turn = armed;
                     // Only a durable, meaningful change can re-arm an explicit retry.
                     // A duplicate note or a failed write must not create a retry loop.
@@ -1309,6 +1313,9 @@ impl WindowTurn {
                     let mut result = json!({"recorded":true,"seq":seq,"note_id":id});
                     if armed {
                         result["continue_after_turn_requested"] = json!(true);
+                    } else if requested {
+                        result["continue_after_turn_requested"] = json!(false);
+                        result["continue_after_turn_note"] = json!("Not armed: context is not high, so no automatic continuation will follow this turn. Keep working on next_step in this turn; do not stop early.");
                     } else if entry.status == "in_progress" {
                         if let Some(hint) = self.cost_advice(&mut state) { result["cost_hint"] = json!(hint); }
                     }

@@ -977,6 +977,18 @@ impl RuntimeService {
 
 /// User turns and explicit continuations share the same cancellable delay and
 /// delivery guards. Other background notifications never start a handoff chain.
+/// Tell clients that wait for a continuation (the CLI) that none was scheduled.
+/// Only runs that wrote a ledger entry can be continued, so only they get the event.
+fn note_handoff_skipped(store: &Store, dispatcher: &Dispatcher, sid: &str, run: &str) {
+    let had_ledger = store.read_with(|c| Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_ledger')",
+        [sid, run], |r| r.get::<_, bool>(0))?)).unwrap_or(false);
+    if had_ledger {
+        append_observed_event(dispatcher, sid, "context.bridge_auto_handoff_skipped",
+            Some(run), json!({"source":"claude_sdk"}), None, auth::now_ms());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn consider_auto_handoff(
     registry: &ProviderRegistry,
@@ -993,9 +1005,13 @@ pub(super) async fn consider_auto_handoff(
     let Some(window) = registry.agy_mcp.idle_claude_window(sid) else { return };
     let wake = match window.plan_auto_handoff(run, input, outcome.status, &outcome.assistant_text).await {
         Ok(Some(wake)) => wake,
-        Ok(None) => return,
+        Ok(None) => {
+            note_handoff_skipped(store, dispatcher, sid, run);
+            return;
+        }
         Err(error) => {
             eprintln!("automatic handoff check for {sid}: {error}");
+            note_handoff_skipped(store, dispatcher, sid, run);
             return;
         }
     };

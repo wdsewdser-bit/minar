@@ -480,8 +480,40 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
     }
     chat(rpc, input, &session).await
 }
+/// Follows the server's automatic fresh-window continuation after a finished run.
+/// The server appends `context.bridge_auto_handoff_planned` (wake in ~5s),
+/// `..._skipped` or `..._cancelled` under the finished run; a run that never wrote
+/// a ledger entry cannot be continued, so it exits at once as before.
+#[derive(Default)]
+struct WakeWatch {
+    ledger_seen: bool,
+    deadline: Option<tokio::time::Instant>,
+}
+impl WakeWatch {
+    /// Upper bounds only for servers that never answer; normal paths end on an event.
+    const DECISION: std::time::Duration = std::time::Duration::from_secs(15);
+    const WAKE: std::time::Duration = std::time::Duration::from_secs(90);
+    fn note(&mut self, kind: &str) { if kind == "context.bridge_ledger" { self.ledger_seen = true; } }
+    /// True when the CLI must keep listening for a continuation after a clean finish.
+    fn finished(&mut self, clean: bool, now: tokio::time::Instant) -> bool {
+        self.deadline = (clean && self.ledger_seen).then(|| now + Self::DECISION);
+        self.deadline.is_some()
+    }
+    /// True when waiting is over without a continuation.
+    fn settled(&mut self, kind: &str, now: tokio::time::Instant) -> bool {
+        if self.deadline.is_none() { return false; }
+        match kind {
+            "context.bridge_auto_handoff_planned" => { self.deadline = Some(now + Self::WAKE); false }
+            "context.bridge_auto_handoff_skipped" | "context.bridge_auto_handoff_cancelled" => true,
+            _ => false,
+        }
+    }
+    fn resumed(&mut self) { *self = Self::default(); }
+}
+
 #[derive(Default)]
 struct Output {
+    wake: WakeWatch,
     run: Option<String>,
     rendered: HashMap<String, String>,
     thinking: HashSet<String>,
@@ -706,6 +738,7 @@ async fn turn(
                     eprintln!("Stopping turn; Ctrl+C again exits.");
                 } else { eprintln!("Stopping as soon as the queued turn starts; Ctrl+C again exits."); }
             }
+            _ = tokio::time::sleep_until(output.wake.deadline.unwrap_or_else(tokio::time::Instant::now)), if output.wake.deadline.is_some() => break,
             line = input.lines.recv(), if !input.eof && !approvals.is_empty() => {
                 let Some(line) = line else {
                     input.eof = true;
@@ -753,10 +786,19 @@ async fn turn(
                     if kind == "input.rejected" && data["input_id"] == input_id { return Err(Error::client(format!("Input rejected: {}", one_line(&string(data,"reason"))))); }
                     if kind == "input.cancelled" && data["input_id"] == input_id { return Ok(130); }
                     if kind == "input.uncertain" && data["input_id"] == input_id { return Err(Error::client("Input delivery was not confirmed; it was not retried")); }
+                    if output.wake.deadline.is_some() && kind == "run.started" && output.run.as_deref() != data["run_id"].as_str()
+                        && data["input_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id.as_str().is_some_and(|id| id.starts_with("jinp_context-wake-")))) {
+                        // The server's automatic continuation: follow it as the same task.
+                        output.run = Some(string(data,"run_id"));
+                        output.wake.resumed();
+                        output.terminal = None;
+                    }
                     if output.run.is_none() { continue; }
                     // Durable events carry run_id at the top level; permission events do not.
                     if let Some(run) = params["run_id"].as_str().or_else(||data["run_id"].as_str()) { if Some(run) != output.run.as_deref() { continue; } }
                     if json_output { println!("{event}"); std::io::stdout().flush()?; }
+                    output.wake.note(&kind);
+                    if output.wake.settled(&kind, tokio::time::Instant::now()) { break; }
                     match kind.as_str() {
                         "permission.requested" => {
                             if input.eof || output.stopped { output.denied |= endpoint.reply(rpc, data, "reject").await?; }
@@ -782,7 +824,7 @@ async fn turn(
                             } else if data["status"] != "succeeded" {
                                 eprintln!("Run {}: {}", one_line(&string(data,"status")), one_line(&string(data,"reason")));
                             }
-                            break;
+                            if !output.wake.finished(code == 0, tokio::time::Instant::now()) { break; }
                         }
                         "error" if data["terminal"] == true => return Err(Error::client("Terminal server error")),
                         _ => {}
@@ -817,6 +859,34 @@ fn run_exit_code(data: &Value, stopped: bool, denied: bool) -> i32 {
     if data["status"] == "cancelled" { return 130; }
     if denied { return 3; }
     if data["status"] == "succeeded" { 0 } else { 1 }
+}
+
+#[test]
+fn wake_watch_waits_only_for_a_planned_continuation() {
+    let now = tokio::time::Instant::now();
+    // No ledger written in the run: nothing can be scheduled, exit immediately.
+    let mut w = WakeWatch::default();
+    assert!(!w.finished(true, now));
+    // Non-clean finish never waits.
+    let mut w = WakeWatch::default();
+    w.note("context.bridge_ledger");
+    assert!(!w.finished(false, now));
+    // Ledger written and clean finish: wait for the server's decision.
+    let mut w = WakeWatch::default();
+    w.note("context.bridge_ledger");
+    assert!(w.finished(true, now));
+    assert!(!w.settled("message.finalized", now));
+    assert!(!w.settled("context.bridge_auto_handoff_planned", now));
+    assert!(w.deadline.unwrap() > now + WakeWatch::DECISION);
+    assert!(w.settled("context.bridge_auto_handoff_cancelled", now));
+    // An explicit skip ends the wait.
+    let mut w = WakeWatch::default();
+    w.note("context.bridge_ledger");
+    assert!(w.finished(true, now));
+    assert!(w.settled("context.bridge_auto_handoff_skipped", now));
+    // The continuation run starts fresh.
+    w.resumed();
+    assert!(w.deadline.is_none() && !w.ledger_seen);
 }
 
 #[test]

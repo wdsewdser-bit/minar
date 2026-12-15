@@ -1231,6 +1231,52 @@ async fn boundary_rejection_is_explained_once_and_does_not_switch_a_later_batch(
 }
 
 #[tokio::test]
+async fn continue_after_turn_is_armed_only_when_the_turn_end_would_honor_it() {
+    use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
+        SessionActorHandle, TierRouterConfig, TurnRequest};
+    use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
+    use tokio::sync::Notify;
+
+    let (_dir, mut turn) = fixture();
+    let sid = SessionId::new(&turn.session);
+    let router = TierRouterConfig { session_id: sid.clone(), baseline_tier: Tier::Low,
+        tier_bindings: vec![TierBindingInfo { tier: Tier::Low, primary: TierBindingTarget {
+            provider_id: ProviderId::new("fixture"), model_id: "fixture".into(),
+            default_thinking: ThinkingLevel::Off }, fallback: None }], enabled_pool: vec![] };
+    let config = SessionActorConfig::new(sid, HarnessFeatures::default(), router)
+        .with_store(Arc::new(turn.store.clone()))
+        .with_context_config(ContextAssemblyConfig::default());
+    let backend = Arc::new(FakeBackend::default());
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let ready = started.notified();
+    backend.push_script(FakeStepScript::text("done").with_barriers(started.clone(), release.clone()));
+    let actor = SessionActorHandle::spawn(config, backend.clone(), Arc::new(FakeToolRunner::new())).unwrap();
+    let _done = actor.submit_turn_channel(TurnRequest::new("Keep working")).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), ready).await.expect("fake turn started");
+    turn.run = backend.recorded_requests()[0].run_id.to_string();
+    let mut reg = review_registration();
+    reg.actor = Some(actor.downgrade());
+    let ledger = |step: &str| json!({"task_id":"task","title":"Work","status":"in_progress",
+        "text":"A real checkpoint","next_step":step,"continue_after_turn":true});
+
+    // 27% of the window: the turn end would drop the wake, so it must not be promised.
+    turn.observe(&json!({"native":"old","request":"m1","tokens":27})).await.unwrap();
+    let low = turn.execute_tool(&reg, "ledger_append", ledger("Run wave 10")).await.unwrap();
+    assert_eq!(low["recorded"], true);
+    assert_eq!(low["continue_after_turn_requested"], false);
+    assert!(low["continue_after_turn_note"].as_str().unwrap().contains("Keep working on next_step"));
+    assert!(!turn.state.lock().await.continue_after_turn);
+
+    // High context: still armed and promised.
+    turn.observe(&json!({"native":"old","request":"m2","tokens":75})).await.unwrap();
+    let high = turn.execute_tool(&reg, "ledger_append", ledger("Run wave 11")).await.unwrap();
+    assert_eq!(high["continue_after_turn_requested"], true);
+    assert!(high.get("continue_after_turn_note").is_none());
+    assert!(turn.state.lock().await.continue_after_turn);
+    release.notify_waiters();
+}
+
+#[tokio::test]
 async fn failed_handoff_retries_only_once_after_a_changed_ledger_and_resets_on_commit() {
     use harness_runtime::{FakeBackend, FakeStepScript, FakeToolRunner, SessionActorConfig,
         SessionActorHandle, TierRouterConfig, TurnRequest};
