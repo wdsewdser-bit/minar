@@ -135,13 +135,13 @@ impl ProviderRegistry {
         self.catalog.states.lock().unwrap().clear();
     }
     pub(crate) fn runtime_model_ids(&self,id:&str,kind:&str,configured:&[String],discovered:&[String])->Vec<String> {
-        let _=kind; // Configured and already-used models survive incomplete discovery for every provider.
+        // Configured and already-used models survive incomplete discovery for every provider.
         let mut ids:std::collections::BTreeSet<String>=configured.iter().chain(discovered).cloned().collect();
         if let Some(store)=self.store() {
             if let Ok(saved)=store.read_with(|c|{
                 let mut q=c.prepare("SELECT model_id FROM session WHERE backend_id=?1 UNION SELECT substr(json_extract(settings_json,'$.explicit_model'),length(?1)+2) FROM session WHERE substr(json_extract(settings_json,'$.explicit_model'),1,length(?1)+1)=?1||'/' UNION SELECT primary_model_id FROM tier_binding WHERE primary_provider_id=?1 UNION SELECT fallback_model_id FROM tier_binding WHERE fallback_provider_id=?1")?;
                 let rows=q.query_map([id],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;Ok(rows)
-            }) {ids.extend(saved.into_iter().filter(|s|!s.is_empty()));}
+            }) {ids.extend(saved.into_iter().filter(|s|!s.is_empty() && !foreign_saved_model(kind,s)));}
         }
         ids.into_iter().collect()
     }
@@ -604,4 +604,17 @@ claude-opus-5-5-low	Claude Opus 5.5 (Low)
         let after_models: Vec<String> = serde_json::from_value(after_fail["providers"][0]["models"].clone()).unwrap();
         assert_eq!(after_models, saved_models);
     }
+}
+
+/// A session row can carry a model its backend never served (a misrouted dispatch); the official
+/// ChatGPT channel only offers OpenAI models, so such a row must not resurface in the pool.
+fn foreign_saved_model(kind:&str,model:&str)->bool { kind=="chatgpt" && model.starts_with("claude-") }
+
+#[cfg(test)]
+#[test]
+fn foreign_saved_model_only_drops_claude_on_chatgpt(){
+    assert!(foreign_saved_model("chatgpt","claude-opus-5-5"));
+    assert!(!foreign_saved_model("chatgpt","gpt-6.3-astra"));
+    assert!(!foreign_saved_model("responses","claude-opus-5-5"));
+    assert!(!foreign_saved_model("claude-bridge","claude-opus-5-5"));
 }
