@@ -214,6 +214,59 @@ fn set_dispatch_seq(registry: &ProviderRegistry, child: &str, seq: Option<u64>) 
     }
 }
 
+fn resolve_subagent_model(
+    registry: &ProviderRegistry,
+    bound_provider: &str,
+    requested: &str,
+) -> std::result::Result<(String, String), String> {
+    let (provider, model) = requested.split_once('/')
+        .map_or((None, requested), |(pid, mid)| (Some(pid), mid));
+    let mut matches = Vec::new();
+    let mut examples = Vec::new();
+    for entry in registry.list_entries() {
+        let pid = entry.id.as_str();
+        if registry.catalog_available(pid) == Some(false) {
+            continue;
+        }
+        // The UI pool folds effort variants. Keep exact wire IDs (e.g. AGY -low) valid too.
+        let state = registry.catalog.state_of(pid);
+        let discovered = state.as_ref().and_then(|s| s["models"].as_array())
+            .into_iter().flatten().filter_map(Value::as_str);
+        let mut ids = entry.models.iter().map(String::as_str).chain(discovered);
+        let offered = ids.any(|id| id == model || harness_providers::fold_model_id(id) == model);
+        if !offered || provider.is_some_and(|p| p != pid) || !registry.model_enabled(pid, model) {
+            if examples.len() < 5 {
+                if let Some(id) = entry.models.iter().find(|id| registry.model_enabled(pid, id)) {
+                    examples.push(format!("{pid}/{id}"));
+                }
+            }
+            continue;
+        }
+        if provider.is_some() || pid == bound_provider {
+            return Ok((pid.to_owned(), model.to_owned()));
+        }
+        matches.push((entry.id, matches!(entry.kind.as_str(), "claude" | "claude-bridge")));
+    }
+    // Several providers offer it: a single native Claude channel wins (relays stay explicit).
+    let native: Vec<String> = matches.iter().filter(|(_, n)| *n).map(|(p, _)| p.clone()).collect();
+    let matches: Vec<String> = if native.len() == 1 { native } else { matches.into_iter().map(|(p, _)| p).collect() };
+    match matches.as_slice() {
+        [pid] => Ok((pid.clone(), model.to_owned())),
+        [] => {
+            let hint = if examples.is_empty() {
+                "enable a provider and model first".to_owned()
+            } else {
+                examples.join(", ")
+            };
+            Err(format!("Unknown or unavailable subagent model '{requested}'. Use provider/model: {hint}"))
+        }
+        _ => {
+            let choices = matches.iter().map(|pid| format!("{pid}/{model}")).collect::<Vec<_>>().join(", ");
+            Err(format!("Ambiguous subagent model '{requested}'. Choose provider/model: {choices}"))
+        }
+    }
+}
+
 fn subagent_error(error: impl ToString) -> ToolExecResult {
     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error.to_string()) }
 }
@@ -1331,15 +1384,9 @@ output,
                         (snap.thinking, Some(snap.system_layers), Some(snap.tools_schema), snap.supports_effort, snap.catalog, prompt)
                     } else {
                         if let Some(explicit_model) = explicit_model_opt.as_deref() {
-                            if let Some((pid, mid)) = explicit_model.split_once('/') {
-                                if registry.get_provider(pid).is_some() {
-                                    provider_id = pid.to_owned();
-                                    model_id = mid.to_owned();
-                                } else {
-                                    model_id = explicit_model.to_owned();
-                                }
-                            } else {
-                                model_id = explicit_model.to_owned();
+                            match resolve_subagent_model(&registry, &provider_id, explicit_model) {
+                                Ok(route) => (provider_id, model_id) = route,
+                                Err(error) => return (subagent_error(error), SubagentRunMeta::default()),
                             }
                         }
                         let t: ThinkingLevel = thinking_override.unwrap_or_else(|| {

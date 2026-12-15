@@ -679,7 +679,10 @@ pub fn subagent_tool_schema() -> Value {
                     "type": "string",
                     "enum": ["low", "med", "high", "xhigh"]
                 },
-                "model": { "type": "string" },
+                "model": {
+                    "type": "string",
+                    "description": "For context=fresh, prefer provider/model. A bare model uses the tier provider if supported, otherwise it must match exactly one available provider."
+                },
                 "thinking": {
                     "type": "string",
                     "enum": ["off", "low", "medium", "high", "xhigh", "max"]
