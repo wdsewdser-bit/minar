@@ -496,11 +496,30 @@ impl SessionRunCodeHost {
             // 阻塞调用：kit 子进程在本线程跑，取消或超时由 run_step 终止。
             // Blocking: the kit subprocess runs on this thread; cancel/timeout kill it in run_step.
             let repo = super::makefun_deliver::repo_arg(&args)?;
-            let cfg = super::makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
+            let mut cfg = super::makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
+            let sid = self.session_id.clone();
+            let repo_for_plan = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+            let repo_for_plan = PathBuf::from(repo_for_plan.to_string_lossy().trim_start_matches(r"\\?\"));
+            let data_root = self.store.root_dir().to_path_buf();
+            let claude_dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
+            cfg.sessions = Some(
+                self.store
+                    .read_with(move |c| Ok(super::makefun_deliver::plan_sessions(c, &data_root, &sid, claude_dir.as_deref(), Some(repo_for_plan.as_path()))))
+                    .map_err(|e| ToolsError::InvalidArgument(format!("makefun_deliver: cannot read session family: {e}")))?,
+            );
             let token = cancel.clone();
             let async_cancel = self.async_cancel.clone();
             let cancelled = move || async_cancel.is_cancelled() || token.as_ref().is_some_and(CancelToken::is_cancelled);
-            return super::makefun_deliver::deliver(&args, &cfg, &cancelled);
+            let result = super::makefun_deliver::deliver(&args, &cfg, &cancelled)?;
+            if result.get("session_notice").is_some() {
+                let slug = args["competition"].as_str().unwrap_or("?");
+                let log = result["log"].as_str().unwrap_or("?");
+                super::makefun_deliver::record_failure(
+                    &self.store,
+                    &format!("makefun_deliver {slug}: 会话记录检查未通过，详见日志 {log}"),
+                );
+            }
+            return Ok(result);
         }
         if name == "evidence_slice" {
             let gw = self.gateway.lock().expect("gateway");

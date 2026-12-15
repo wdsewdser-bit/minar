@@ -14,7 +14,115 @@ const SESSION_MSG: &str = "会话记录检查未通过，已记录并通知用�
 const STRICT_MSG: &str = "本场需要录制，已转人工";
 const MAX_FIX_CHARS: usize = 1500;
 
+/// 由后端确定的会话清单：调用会话所在的整个会话家族里，能定位到 Claude 会话文件的那些。
+/// Backend-determined sessions: the caller's whole family, those with a locatable Claude session file.
+#[derive(Default, Debug)]
+pub(super) struct SessionPlan {
+    pub files: Vec<PathBuf>,
+    /// Minar 自己导出的 ATIF 轨迹（文件名, JSON 文本）；运行时写进临时目录，用完删除。
+    pub atif: Vec<(String, String)>,
+    pub skipped: Vec<String>,
+    pub effort: Option<String>,
+}
+
+const CLAUDE_BACKEND_KINDS: [&str; 2] = ["claude-bridge", "claude"];
+
+/// 家族 = 根会话下 parent_session_id 递归得到的全部会话（含根）。只查库，不碰文件内容。
+/// Family = root plus every descendant via parent_session_id. Store lookups only.
+pub(super) fn family_ids(db: &rusqlite::Connection, session_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut root = session_id.to_owned();
+    for _ in 0..64 {
+        let parent: Option<String> = db
+            .query_row("SELECT parent_session_id FROM session WHERE id=?1", [&root], |r| r.get(0))
+            .unwrap_or(None);
+        match parent {
+            Some(p) if !p.is_empty() => root = p,
+            _ => break,
+        }
+    }
+    let mut q = db.prepare(
+        "WITH RECURSIVE t(id) AS (SELECT ?1 UNION SELECT s.id FROM session s JOIN t ON s.parent_session_id=t.id) SELECT id FROM t",
+    )?;
+    let ids = q.query_map([&root], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Minar 存的 Claude SDK session uuid（provider_resume 元数据里的 native_ref）。
+pub(super) fn claude_uuid(db: &rusqlite::Connection, session_id: &str) -> Option<String> {
+    for kind in CLAUDE_BACKEND_KINDS {
+        let raw: Option<String> = db
+            .query_row("SELECT value_json FROM meta WHERE key=?1", [format!("provider_resume:{kind}:{session_id}")], |r| r.get(0))
+            .ok();
+        let v: Value = serde_json::from_str(raw.as_deref()?).ok()?;
+        if let Some(u) = v["native_ref"].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
+            return Some(u.to_owned());
+        }
+    }
+    None
+}
+
+/// ~/.claude/projects/*/<uuid>.jsonl：只看文件是否存在。
+pub(super) fn locate_session_file(projects: &Path, uuid: &str) -> Option<PathBuf> {
+    let name = format!("{uuid}.jsonl");
+    std::fs::read_dir(projects).ok()?.flatten().map(|e| e.path().join(&name)).find(|p| p.is_file())
+}
+
+pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &str, claude_dir: Option<&Path>, repo: Option<&Path>) -> SessionPlan {
+    let mut plan = SessionPlan::default();
+    plan.effort = db
+        .query_row("SELECT current_thinking FROM session WHERE id=?1", [session_id], |r| r.get::<_, Option<String>>(0))
+        .ok()
+        .flatten()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| ["low", "medium", "high", "xhigh", "max"].contains(&s.as_str()));
+    let ids = family_ids(db, session_id).unwrap_or_else(|_| vec![session_id.to_owned()]);
+    let projects = claude_dir.map(|d| d.join("projects"));
+    for id in ids {
+        // Claude 通道的回合走 Claude 的 jsonl（只定位路径）；其余通道的回合由 Minar 导出 ATIF。两者时间段不重叠。
+        let mut included = false;
+        if let (Some(u), Some(p)) = (claude_uuid(db, &id), &projects) {
+            match locate_session_file(p, &u) {
+                Some(file) => {
+                    plan.files.push(file);
+                    included = true;
+                }
+                None => plan.skipped.push(format!("{id}: Claude 会话文件未找到")),
+            }
+        }
+        let atif = super::makefun_atif::fetch_input(db, root_dir, &id).ok().flatten().and_then(|mut i| {
+            // 只保留作品仓库里的文件改动，仓库外的临时文件不进记录。
+            if let Some(repo) = repo {
+                let prefix = format!("{}/", repo.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase());
+                i.changes.retain(|c| c.path.replace('\\', "/").to_ascii_lowercase().starts_with(&prefix));
+            }
+            super::makefun_atif::build_atif(&i)
+        });
+        if let Some(doc) = atif {
+            plan.atif.push((format!("minar-{id}.atif.json"), doc.to_string()));
+            included = true;
+        }
+        if !included && !plan.skipped.iter().any(|s| s.starts_with(&format!("{id}:"))) {
+            plan.skipped.push(format!("{id}: 无可导出的会话记录，未包含"));
+        }
+    }
+    plan
+}
+
+/// 会话记录类失败写入 meta makefun:last_failure（与 auto_makefun 的 makefun_failure 同一个键，设置页可见）。
+pub(super) fn record_failure(store: &harness_store::Store, reason: &str) {
+    eprintln!("make.fun: {reason}");
+    let raw = json!(reason).to_string();
+    if let Err(err) = store.write_with(move |tx, _| {
+        tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES('makefun:last_failure',?1)", [raw])?;
+        Ok(())
+    }) {
+        eprintln!("make.fun status: {err}");
+    }
+}
+
 pub(super) struct DeliverConfig {
+    /// None = 交给 kit 自动发现（仅测试用）；生产总是 Some。
+    pub sessions: Option<SessionPlan>,
     pub keypair: PathBuf,
     pub log_dir: PathBuf,
     pub secrets: Vec<String>,
@@ -27,6 +135,7 @@ impl DeliverConfig {
     pub fn production(repo: &Path, secrets: Vec<String>) -> Self {
         let auto = find_auto_dir(repo);
         Self {
+            sessions: None,
             keypair: auto.join("makefun-keypair.json"),
             log_dir: auto.join("deliver-logs"),
             secrets,
@@ -318,6 +427,15 @@ fn fail(log: &mut Log, commit: Option<&str>, mode: &str, error: &str) -> Value {
 }
 
 pub(super) fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
+    let mut v = deliver_inner(args, cfg, cancelled)?;
+    if let (Some(plan), Some(o)) = (&cfg.sessions, v.as_object_mut()) {
+        o.insert("sessions_included".into(), json!(plan.files.len() + plan.atif.len()));
+        o.insert("sessions_skipped".into(), json!(plan.skipped.len()));
+    }
+    Ok(v)
+}
+
+fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
     let slug = args["competition"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad("'competition' is required"))?;
     if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(bad("'competition' must be a slug"));
@@ -337,6 +455,14 @@ pub(super) fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() ->
         secrets: cfg.secrets.clone(),
     };
     log.add("request", &format!("competition={slug} mode={mode} repo={}", repo.display()));
+    if let Some(plan) = &cfg.sessions {
+        for s in &plan.skipped {
+            log.add("session not included", s);
+        }
+        let mut names: Vec<String> = plan.files.iter().map(|p| p.display().to_string()).collect();
+        names.extend(plan.atif.iter().map(|(n, _)| format!("(minar atif) {n}")));
+        log.add("sessions included", &names.join("\n"));
+    }
 
     // 1. 工作区必须干净（含未跟踪文件），取 HEAD。
     let status = match git(&repo, &["status", "--porcelain", "--untracked-files=normal"]) {
@@ -400,8 +526,34 @@ pub(super) fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() ->
         Ok(out)
     };
 
-    // 3. bundle
-    let o = match step("bundle", vec!["bundle".into(), "--repo".into(), r.clone(), "--out".into(), b.clone(), "--redact-secret-file".into(), s.clone(), "--json".into()], &mut log) {
+    // 3. bundle：会话由后端显式给出，不让 kit 自动发现。
+    let mut bundle_args: Vec<String> = vec!["bundle".into(), "--repo".into(), r.clone(), "--out".into(), b.clone(), "--redact-secret-file".into(), s.clone(), "--json".into()];
+    if let Some(plan) = &cfg.sessions {
+        if plan.files.is_empty() && plan.atif.is_empty() {
+            let mut v = fail(&mut log, Some(&commit), mode, SESSION_MSG);
+            v["session_notice"] = json!(SESSION_MSG);
+            return Ok(v);
+        }
+        bundle_args.push("--no-discover".into());
+        for f in &plan.files {
+            bundle_args.extend(["--session".into(), f.to_string_lossy().into_owned()]);
+        }
+        for (name, doc) in &plan.atif {
+            let p = tmp.0.join(name);
+            if let Err(e) = std::fs::write(&p, doc) {
+                return Ok(fail(&mut log, Some(&commit), mode, &format!("无法写导出文件：{e}")));
+            }
+            bundle_args.extend(["--session".into(), p.to_string_lossy().into_owned()]);
+        }
+        if !plan.atif.is_empty() {
+            // Minar 的 Claude 会话经 stdio MCP 服务器 "harness" 用 Minar 的工具；ATIF 不带 MCP 记录，要显式声明同一个服务器。
+            bundle_args.extend(["--mcp".into(), "harness=stdio:node bridge/mcp/harness-tools.mjs".into()]);
+        }
+        if let Some(e) = &plan.effort {
+            bundle_args.extend(["--effort".into(), e.clone()]);
+        }
+    }
+    let o = match step("bundle", bundle_args, &mut log) {
         Ok(o) => o,
         Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
     };
@@ -530,6 +682,7 @@ if (a[0] === 'bundle') {
         sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]);
         extra(&kit);
         let cfg = DeliverConfig {
+            sessions: None,
             keypair: root.join("auto/makefun-keypair.json"),
             log_dir: root.join("auto/deliver-logs"),
             secrets: vec!["sk-provider-secret-value".to_owned()],
@@ -555,6 +708,59 @@ if (a[0] === 'bundle') {
             { "check": "transcripts_present", "status": "fail", "reason": "r", "fix": "SESSION-FIX-TEXT bundle again" },
             { "check": "license_osi", "status": "pass", "fix": null }
         ]})
+    }
+
+    #[test]
+    fn explicit_sessions_are_passed_with_no_discover_and_counted() {
+        let mut fx = fixture(ok_report(), |_| {});
+        let sf = fx._tmp.path().join("s1.jsonl");
+        std::fs::write(&sf, "x").unwrap();
+        fx.cfg.sessions = Some(SessionPlan { files: vec![sf.clone()], atif: vec![("minar-x.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()) });
+        let v = call(&fx, "check");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["sessions_included"], 2);
+        assert_eq!(v["sessions_skipped"], 1);
+        let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
+        let bundle = calls.lines().find(|l| l.starts_with("bundle ")).unwrap();
+        assert!(bundle.contains("--no-discover") && bundle.contains("--session") && bundle.contains("s1.jsonl") && bundle.contains("--effort high") && bundle.contains("minar-x.atif.json"));
+        // 导出文件在临时目录，用完删除，且不进日志。
+        let log0 = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
+        assert!(!log0.contains("\"{}\""));
+        let log = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
+        assert!(log.contains("未包含"));
+        // 没有任何会话文件：不跑 bundle，按会话类失败处理。
+        fx.cfg.sessions = Some(SessionPlan::default());
+        let v = call(&fx, "check");
+        assert_eq!(v["session_notice"], SESSION_MSG);
+    }
+
+    #[test]
+    fn family_and_claude_uuid_lookup() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE session(id TEXT, parent_session_id TEXT, current_thinking TEXT);
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value_json TEXT);
+             INSERT INTO session VALUES('root',NULL,'high'),('kid',  'root','low'),('grand','kid','low'),('other',NULL,'low'),('codex-kid','root','low');
+             INSERT INTO meta VALUES('provider_resume:claude-bridge:root','{\"native_ref\":\"aaaa-1111\"}'),
+               ('provider_resume:claude-bridge:kid','{\"native_ref\":\"bbbb-2222\"}'),
+               ('provider_resume:claude-bridge:grand','{\"native_ref\":\"cccc-3333\"}'),
+               ('provider_resume:claude-bridge:other','{\"native_ref\":\"dddd-4444\"}');",
+        )
+        .unwrap();
+        let mut fam = family_ids(&db, "grand").unwrap();
+        fam.sort();
+        assert_eq!(fam, vec!["codex-kid", "grand", "kid", "root"]);
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("projects/p1");
+        std::fs::create_dir_all(&proj).unwrap();
+        for u in ["aaaa-1111", "cccc-3333"] {
+            std::fs::write(proj.join(format!("{u}.jsonl")), "").unwrap();
+        }
+        let plan = plan_sessions(&db, dir.path(), "root", Some(dir.path()), None);
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.skipped.len(), 2); // kid 文件缺失 + codex-kid 非 Claude
+        assert_eq!(plan.effort.as_deref(), Some("high"));
+        assert!(plan.skipped.iter().any(|s| s.contains("codex-kid") && s.contains("未包含")));
     }
 
     #[test]
@@ -674,7 +880,17 @@ if (a[0] === 'bundle') {
     fn real_kit_check() {
         let Ok(repo) = std::env::var("MAKEFUN_REAL_REPO") else { return };
         let slug = std::env::var("MAKEFUN_REAL_SLUG").unwrap();
-        let cfg = DeliverConfig::production(Path::new(&repo), super::super::super::provider_catalog::known_secrets());
+        let mut cfg = DeliverConfig::production(Path::new(&repo), super::super::super::provider_catalog::known_secrets());
+        if let Ok(db) = std::env::var("MAKEFUN_REAL_DB") {
+            // 以真实 Minar 会话身份：MAKEFUN_REAL_DB=<harness sqlite>，MAKEFUN_REAL_SESSION=<session id>
+            let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let sid = std::env::var("MAKEFUN_REAL_SESSION").unwrap();
+            let dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
+            let root = std::path::PathBuf::from(std::env::var("MAKEFUN_REAL_DATA").unwrap());
+            let plan = plan_sessions(&conn, &root, &sid, dir.as_deref(), Some(Path::new(&repo)));
+            println!("PLAN jsonl={} atif={} skipped={} effort={:?}", plan.files.len(), plan.atif.len(), plan.skipped.len(), plan.effort);
+            cfg.sessions = Some(plan);
+        }
         let v = deliver(&json!({ "competition": slug, "repo": repo, "mode": "check" }), &cfg, &|| false).unwrap();
         println!("RESULT {}", v);
     }
