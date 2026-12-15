@@ -37,3 +37,17 @@ test('full disk is reported as such',async()=>{
  assert.match(uploadError(500,'{"error":{"code":-1,"message":"STORAGE_FULL"}}'),/磁盘空间不足/);
  assert.match(uploadError(500,'<html>'),/上传失败（500）/);
 });
+
+test('turn.send retries DRAINING with the same command id, then succeeds',async()=>{
+ const {RpcError}=await import('../src/rpcCore.ts');
+ const ids:string[]=[];let n=0,waits=0,cleared=false;
+ const client={mutate:async(_m:string,_p:any,o:any)=>{ids.push(o.commandId);if(++n<3)throw new RpcError(-32006,'HOT_DEPLOY_DRAINING','turn.send');}}as any;
+ assert.equal(await sendComposerDraft(client,{session_id:'s',expected_seq:'0',text:'x',delivery:'queue'},()=>{cleared=true;},'cmd-1',{sleep:async()=>{},onWaiting:()=>{waits++;}}),true);
+ assert.deepEqual(ids,['cmd-1','cmd-1','cmd-1']);assert.equal(waits,2);assert.equal(cleared,true);
+});
+test('turn.send gives up after the retry budget and keeps the draft',async()=>{
+ const {RpcError}=await import('../src/rpcCore.ts');
+ let cleared=false;const client={mutate:async()=>{throw new RpcError(-32006,'HOT_DEPLOY_DRAINING','turn.send');}}as any;
+ await assert.rejects(sendComposerDraft(client,{session_id:'s',expected_seq:'0',text:'x',delivery:'queue'},()=>{cleared=true;},'c',{maxMs:3000,sleep:async()=>{}}));
+ assert.equal(cleared,false);
+});

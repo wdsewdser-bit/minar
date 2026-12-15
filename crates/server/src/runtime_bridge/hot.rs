@@ -529,6 +529,7 @@ impl RuntimeService {
         errors.extend(actors.into_iter().chain(bridges).filter_map(|r| r.err()));
         self.registry.cache_keepalive.hot_probes.reopen();
         self.hot_drain.store(false, Ordering::Release);
+        self.hot_drain_notify.notify_waiters();
         self.hot_deployer.lock().unwrap().take();
         for (_, _, runner) in self.hot_sessions() {
             runner.jobs.wake_notifications();
@@ -773,6 +774,7 @@ impl RuntimeService {
         self.registry.agy_mcp().hot_set_admission(true);
         self.registry.cache_keepalive.hot_probes.reopen();
         self.hot_drain.store(false, Ordering::Release);
+        self.hot_drain_notify.notify_waiters();
         // Restore only durable idle Claude baselines, never synthesize
         // registration-bound API wire/cache state. A keeper failure must
         // not turn a committed hot switch into a failed admission.

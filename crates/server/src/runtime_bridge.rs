@@ -117,6 +117,8 @@ use run_code_host::format_run_code_failure_json;
 mod session_actor;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod background_tests;
+#[cfg(test)]
+mod drain_wait_tests;
 mod sessions;
 use sessions::derive_session_title;
 use sessions::is_placeholder_session_title;
@@ -472,6 +474,10 @@ pub struct RuntimeService {
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     startup_warnings: Vec<String>,
     hot_drain: Arc<AtomicBool>,
+    /// Woken when a drain attempt is abandoned; admission waits on it instead of failing at once.
+    hot_drain_notify: Arc<tokio::sync::Notify>,
+    /// Upper bound (ms) a send waits for the drain to end before HOT_DEPLOY_DRAINING.
+    hot_drain_wait_ms: Arc<std::sync::atomic::AtomicU64>,
     hot_user_turns: Arc<Mutex<HashMap<(String,String), turns::TrackedUserTurn>>>,
     hot_native_prepared: Arc<Mutex<Option<(u64, Vec<hot::NativePrepared>)>>>,
     hot_prepared: Arc<Mutex<Option<(u64, Vec<hot::Prepared>)>>>,
@@ -567,6 +573,8 @@ impl RuntimeService {
             rewinding: Default::default(),
             startup_warnings,
             hot_drain: Arc::new(AtomicBool::new(false)),
+            hot_drain_notify: Default::default(),
+            hot_drain_wait_ms: Arc::new(std::sync::atomic::AtomicU64::new(90_000)),
             hot_deployer: Default::default(),
             hot_detached_tools: Default::default(),
             hot_user_turns: Default::default(),
