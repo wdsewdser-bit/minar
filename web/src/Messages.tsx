@@ -582,6 +582,9 @@ function WindowSwitchCard(props: { detail: string }) {
   );
 }
 
+/** 步骤列表的滚动位置，跨重新挂载保留；Infinity 表示停在底部 / Step list scroll offsets kept across remounts; Infinity means pinned to the bottom. */
+const flowGroupScroll = new Map<string, number>();
+
 function ToolGroup(props: {
   foldId: string;
   items: GroupChildSegment[];
@@ -599,6 +602,27 @@ function ToolGroup(props: {
   const foldId = () => props.foldId;
   const open = createMemo(() => isFoldOpen(foldId()));
   const [toggled, setToggled] = createSignal(false);
+  // 展开后的步骤在固定高度的内部区域里滚动：停在底部时跟随新步骤，往上翻时保持位置
+  // Open steps scroll inside a bounded viewport: follow new steps when pinned to the bottom, hold still otherwise.
+  const bindBody = (el: HTMLDivElement) => {
+    if (isServer) return;
+    const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight <= 4;
+    const restore = () => {
+      const saved = flowGroupScroll.get(foldId());
+      if (saved === undefined || saved === Infinity) el.scrollTop = el.scrollHeight;
+      else el.scrollTop = saved;
+    };
+    let restoring = true;
+    const onScroll = () => { if (!restoring) flowGroupScroll.set(foldId(), atBottom() ? Infinity : el.scrollTop); };
+    el.addEventListener("scroll", onScroll, { passive: true });
+    const follow = () => { if (flowGroupScroll.get(foldId()) === Infinity || flowGroupScroll.get(foldId()) === undefined) el.scrollTop = el.scrollHeight; };
+    const mo = new MutationObserver(follow);
+    mo.observe(el, { childList: true, subtree: true, characterData: true });
+    const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(follow);
+    ro?.observe(el);
+    queueMicrotask(() => { restore(); requestAnimationFrame(() => { restore(); restoring = false; }); });
+    onCleanup(() => { el.removeEventListener("scroll", onScroll); mo.disconnect(); ro?.disconnect(); });
+  };
   const settled = (callId: string) => props.idle || !!props.runEnded?.(callId);
   const toolFor = (callId: string) => {
     const t = toolActivity(props.callData.get(callId) ?? [])[0];
@@ -646,7 +670,7 @@ function ToolGroup(props: {
           <Show when={timeline().totalMs > 0}><span class="t tl-total">{formatDurationMs(Math.round(timeline().totalMs))}</span></Show>
         </summary>
         <Show when={isServer || toggled() || open()}>
-          <div class="flow-group-body">
+          <div class="flow-group-body" ref={bindBody}>
             <For each={props.items}>
               {(item, idx) => (
                 <Show
