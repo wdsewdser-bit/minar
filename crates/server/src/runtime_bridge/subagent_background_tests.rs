@@ -227,6 +227,53 @@ fn notice(f: &Fixture, parent: &str, status: &str) -> Option<Value> {
     f.events(parent, "input.enqueued").into_iter().find(|e| e["notification"]["status"] == status)
 }
 
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_deploy_parks_background_api_subagent_and_notifies_parent_once_on_new_version() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let old = f.service.clone();
+    old.registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::new(Default::default())));
+    let release = Arc::new(tokio::sync::Notify::new());
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Wait(release.clone(),
+        tool_call_events("child-read", "read", json!({"path":"missing.txt", "rationale":"inspect a file before the hot switch"}))));
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Events(vec![ModelEvent::TextDelta { text: "CHILD_DONE_ON_NEW".into() }]));
+    provider.push_low(tool_call_events("bg-hot", "subagent", json!({"brief":"scan", "context":"fresh"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent idle".into() }]);
+    send(&f, &sid, "hot-bg-parent").await;
+    f.finalized(&sid).await;
+    let child = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    let child_requests = || provider.requests.lock().unwrap().iter().filter(|r| r.session_id.as_str() == child).count();
+    wait_for(|| (child_requests() == 1).then_some(())).await;
+    // The old gate would refuse here with "subagent job has not settled".
+    let fence = { let old = old.clone(); tokio::spawn(async move { old.hot_fence_manifest(61, &crate::HotWriteGate::default()).await }) };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    release.notify_one();
+    let manifest = tokio::time::timeout(Duration::from_secs(20), fence).await.unwrap().unwrap().unwrap();
+    let packed: Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(packed["native_turns"][0]["child"]["child_id"], child.as_str());
+    assert_eq!(child_requests(), 1, "the next step must wait for the new version");
+    assert!(notice(&f, &sid, "succeeded").is_none());
+    old.hot_commit_detach(61, &manifest).await.unwrap();
+    let dispatcher = Dispatcher::new(old.store.clone()).unwrap();
+    let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+    registry.register(old.registry.get_provider("tiered").unwrap());
+    registry.set_claude_bridge(Arc::new(harness_providers::ClaudeBridge::new(Default::default())));
+    let new = Arc::new(RuntimeService::assemble_pre_resume(old.store.clone(), dispatcher, registry,
+        old.default_bindings.lock().unwrap().clone()));
+    new.hot_bind_manifest(&manifest).await.unwrap();
+    new.hot_attach_after_go(&manifest).await.unwrap();
+    provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_SAW_CHILD".into() }]);
+    new.hot_resume_native(61, None, Some("[部署 61] 已切换到 next。")).await.unwrap();
+    let done = wait_for(|| notice(&f, &sid, "succeeded")).await;
+    assert!(done["notification"]["output"].as_str().unwrap().contains("CHILD_DONE_ON_NEW"));
+    wait_for(|| (f.events(&sid, "run.finished").len() >= 2).then_some(())).await;
+    assert_eq!(child_requests(), 2);
+    assert_eq!(f.events(&sid, "input.enqueued").iter().filter(|e| e["notification"]["status"] == "succeeded").count(), 1);
+    assert_eq!(f.events(&sid, "subagent.completed").iter().filter(|e| e["child_id"] == child.as_str()).count(), 1);
+    assert!(new.registry.subagent_runs.lock().unwrap().is_empty());
+    assert!(new.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+    new.shutdown().await;
+}
+
 #[harness_fixture_test::test]
 async fn running_subagent_reads_the_quota_notice_with_its_next_tool_result() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
@@ -408,7 +455,7 @@ readline.createInterface({input:process.stdin}).on('line', async line => {
             assert!(live.iter().any(|(s, _)| s == &child));
             wait_for(|| (!f.service.hot_user_epilogue_unsettled(&live)).then_some(())).await;
             let blocker = f.service.transient_hot_blocker(&live).await.unwrap().unwrap();
-            assert!(blocker.starts_with("subagent job has not settled: ")
+            assert!(blocker.starts_with("subagent cannot be hot-migrated: ")
                 && blocker.contains(&format!("session_id={child}")) && blocker.contains("kind=subagent"), "{blocker}");
             std::fs::write(f._dir.path().join("allow-meter-final"), b"").unwrap();
             wait_for(|| (!f.events(&sid, "subagent.completed").is_empty()).then_some(())).await;
