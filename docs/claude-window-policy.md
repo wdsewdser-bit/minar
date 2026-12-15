@@ -38,6 +38,10 @@
   有过成功工具记录且下一步不同。一条链最多自动唤醒三次，每次保留 5 秒撤销窗口。
   只有正常完成、高上下文、账本新鲜、无待决用户指令/审批/任务或额度等待时才可执行；
   有疑问、等待确认、已完成、异常或中断时不续。
+  上下文尚未升高时 ledger_append 不会 arm，回包为
+  `continue_after_turn_requested:false` 并说明不会接续，模型须在本回合继续做 next_step。
+  CLI `harness run` 在本轮正常结束且写过账本时，等待服务端的
+  `context.bridge_auto_handoff_planned/skipped/cancelled` 决定，已安排则跟随接续回合直到链结束。
 
 ## CLI 与订阅额度
 
