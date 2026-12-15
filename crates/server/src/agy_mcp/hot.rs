@@ -11,29 +11,57 @@ use harness_store::Store;
 pub(super) struct Admission {
     closed: bool,
     pending: usize,
+    /// Sessions whose Claude stream was cut mid-flight. New keyed tool calls from them are
+    /// deferred (resend not_started); calls admitted earlier are counted in `by_session`.
+    blocked: std::collections::HashSet<String>,
+    by_session: HashMap<String, usize>,
     keeper: Option<String>,
     deploy: Option<u64>,
 }
 
-struct Admitted(Arc<AgyMcpInner>);
+struct Admitted(Arc<AgyMcpInner>, Option<String>);
 
 impl Drop for Admitted {
     fn drop(&mut self) {
-        self.0.hot_admission.lock().expect("MCP admission").pending -= 1;
+        let mut state = self.0.hot_admission.lock().expect("MCP admission");
+        state.pending -= 1;
+        if let Some(sid) = &self.1 {
+            if let Some(n) = state.by_session.get_mut(sid) {
+                *n -= 1;
+                if *n == 0 {
+                    state.by_session.remove(sid);
+                }
+            }
+        }
     }
 }
 
 impl Admitted {
-    fn try_enter(inner: Arc<AgyMcpInner>) -> Option<Self> {
+    /// `tool_session` is set only for keyed tool calls of an authenticated session.
+    fn try_enter(inner: Arc<AgyMcpInner>, tool_session: Option<String>) -> Option<Self> {
         {
             let mut state = inner.hot_admission.lock().expect("MCP admission");
-            if state.closed {
+            if state.closed || tool_session.as_ref().is_some_and(|sid| state.blocked.contains(sid)) {
                 return None;
             }
             state.pending += 1;
+            if let Some(sid) = &tool_session {
+                *state.by_session.entry(sid.clone()).or_default() += 1;
+            }
         }
-        Some(Self(inner))
+        Some(Self(inner, tool_session))
     }
+}
+
+fn keyed_tool_session(inner: &AgyMcpInner, request: &Request) -> Option<String> {
+    if request.method() != axum::http::Method::POST
+        || request.uri().path() != "/mcp/tool"
+        || !request.headers().contains_key("x-harness-mcp-call-key")
+    {
+        return None;
+    }
+    let token = request.headers().get("x-harness-mcp-token")?.to_str().ok()?.trim().to_owned();
+    inner.token_index.lock().expect("token_index").get(&token).cloned()
 }
 
 pub(super) async fn admit_request(
@@ -41,7 +69,8 @@ pub(super) async fn admit_request(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(_admitted) = Admitted::try_enter(inner.clone()) else {
+    let tool_session = keyed_tool_session(&inner, &request);
+    let Some(_admitted) = Admitted::try_enter(inner.clone(), tool_session) else {
         // Legacy calls and other callback routes keep the existing 503 behavior. An adapter
         // that receives handoff.not_started can safely send its not-yet-admitted call after GO.
         if request.method() == axum::http::Method::POST
@@ -413,7 +442,18 @@ impl AgyMcpServer {
         admission.closed = !open;
         if open {
             admission.deploy = None;
+            admission.blocked.clear();
         }
+    }
+
+    /// Defer new keyed tool calls of one session whose stream was cut for a hot handoff.
+    pub(crate) fn hot_block_session(&self, sid: &str) {
+        self.inner.hot_admission.lock().expect("MCP admission").blocked.insert(sid.to_owned());
+    }
+
+    /// Tool calls of this session admitted before the block and not yet finished or frozen.
+    pub(crate) fn hot_session_inflight(&self, sid: &str) -> usize {
+        self.inner.hot_admission.lock().expect("MCP admission").by_session.get(sid).copied().unwrap_or(0)
     }
 
     pub(crate) fn hot_requests_pending(&self) -> usize {
@@ -679,13 +719,29 @@ mod tests {
     #[test]
     fn hot_mcp_close_preserves_admitted_request_until_settled() {
         let server = AgyMcpServer::new();
-        let request = Admitted::try_enter(server.inner.clone()).unwrap();
+        let request = Admitted::try_enter(server.inner.clone(), None).unwrap();
         server.hot_set_admission(false);
-        assert!(Admitted::try_enter(server.inner.clone()).is_none());
+        assert!(Admitted::try_enter(server.inner.clone(), None).is_none());
         assert_eq!(server.hot_requests_pending(), 1);
         drop(request);
         assert_eq!(server.hot_requests_pending(), 0);
         server.hot_set_admission(true);
-        assert!(Admitted::try_enter(server.inner.clone()).is_some());
+        assert!(Admitted::try_enter(server.inner.clone(), None).is_some());
+    }
+
+    #[test]
+    fn stream_cut_blocks_only_new_keyed_calls_and_counts_earlier_ones() {
+        let server = AgyMcpServer::new();
+        let early = Admitted::try_enter(server.inner.clone(), Some("s".into())).unwrap();
+        server.hot_block_session("s");
+        assert_eq!(server.hot_session_inflight("s"), 1);
+        assert!(Admitted::try_enter(server.inner.clone(), Some("s".into())).is_none());
+        // Another session and non-tool callbacks keep running while only "s" is cut.
+        assert!(Admitted::try_enter(server.inner.clone(), Some("other".into())).is_some());
+        assert!(Admitted::try_enter(server.inner.clone(), None).is_some());
+        drop(early);
+        assert_eq!(server.hot_session_inflight("s"), 0);
+        server.hot_set_admission(true);
+        assert!(Admitted::try_enter(server.inner.clone(), Some("s".into())).is_some());
     }
 }

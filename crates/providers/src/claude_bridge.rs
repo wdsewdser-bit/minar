@@ -3334,6 +3334,13 @@ impl ClaudeBridge {
         client.call_rpc("hot_park_wait",json!({"deploy_id":deploy,"tool_use_ids":tools}),self.config.rpc_timeout).await?;
         Ok(())
     }
+    /// Park a turn that is still inside one model stream. False means the bridge saw open tools,
+    /// nested work or host calls, or is an older bridge without the op; the caller keeps waiting.
+    pub async fn hot_park_stream(&self, sid: &str, run: &str, deploy: u64) -> Result<bool,ProviderError> {
+        let (client, _) = self.hot_turn(sid, run)?;
+        let reply = client.call_rpc("hot_park_stream",json!({"deploy_id":deploy}),self.config.rpc_timeout).await?;
+        Ok(reply["parked"] == true)
+    }
     fn hot_turn(&self, sid:&str, run:&str) -> Result<(Arc<BridgeProcessClient>, Arc<tokio::sync::watch::Sender<Option<u64>>>),ProviderError> {
         self.active_turns.lock().unwrap().get(sid)
             .filter(|t| t.run_id == run && !t.cancel_started.load(Ordering::Acquire))

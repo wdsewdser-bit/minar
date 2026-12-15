@@ -229,6 +229,68 @@ test('waiting batch parks only after message_stop and exact SDK wait ID coverage
   } finally {armed.resolve();stop.resolve();release.resolve();await session.stop();}
 });
 
+test('a turn inside one model stream can be cut once, and only with nothing open', {timeout:3000}, async () => {
+  const armed=Promise.withResolvers(), streaming=Promise.withResolvers(), tool=Promise.withResolvers(),
+    toolSeen=Promise.withResolvers(), release=Promise.withResolvers();
+  const params={deploy_id:11, turn_id:'stream-run'};
+  const events=[];
+  const session=new ClaudeBridgeSession({channel:'sdk',selfCheckFn:async()=>({preferred_transport:'sdk'}),
+    emitEvent:e=>events.push(e), sdkQuery:()=> (async function*(){
+      yield {type:'system',subtype:'init',session_id:'fixture-native'};
+      await armed.promise;
+      yield {type:'stream_event', event:{type:'message_start',message:{id:'m1'}}};
+      yield {type:'stream_event', event:{type:'content_block_delta',index:0,delta:{type:'thinking_delta',thinking:'...'}}};
+      streaming.resolve();
+      await tool.promise;
+      yield {type:'assistant',message:{id:'m1',content:[{type:'tool_use',id:'late',name:'mcp__harness__read'}]}};
+      toolSeen.resolve();
+      await release.promise;
+      yield {type:'result',subtype:'success',session_id:'fixture-native',is_error:false};
+    })()});
+  try {
+    await session.initialize();
+    const turn=await session.sendTurn({turn_id:'stream-run',prompt:'Fixture',poll_quota:false});
+    assert.deepEqual(session.hotParkStream(params),{parked:false},'not armed yet');
+    assert.ok(session.hotArm(params).armed);
+    armed.resolve(); await streaming.promise;
+    assert.deepEqual(session.hotParkStream({...params,deploy_id:12}),{parked:false},'another deployment');
+    assert.deepEqual(session.hotParkStream(params),{parked:true});
+    assert.deepEqual(session.hotParkStream(params),{parked:false},'cut only once');
+    assert.equal(events.filter(e=>e.event==='hot_parked').length,1);
+    session.hotCanFence(params);
+    await session.hotFreeze(params);
+    tool.resolve(); await toolSeen.promise;
+    assert.equal(events.filter(e=>e.event==='hot_parked').length,1,'later tool events stay behind the fence');
+    session.hotRelease(params); release.resolve();
+    await turn.completion;
+  } finally {armed.resolve();tool.resolve();release.resolve();await session.stop();}
+});
+
+test('a stream with an open tool cannot be cut', {timeout:3000}, async () => {
+  const armed=Promise.withResolvers(), opened=Promise.withResolvers(), release=Promise.withResolvers();
+  const params={deploy_id:13, turn_id:'open-tool-run'};
+  const session=new ClaudeBridgeSession({channel:'sdk',selfCheckFn:async()=>({preferred_transport:'sdk'}),
+    emitEvent:()=>{}, sdkQuery:()=> (async function*(){
+      yield {type:'system',subtype:'init',session_id:'fixture-native'};
+      await armed.promise;
+      yield {type:'stream_event', event:{type:'message_start',message:{id:'m1'}}};
+      yield {type:'assistant',message:{id:'m1',content:[{type:'tool_use',id:'open',name:'mcp__harness__bash'}]}};
+      opened.resolve();
+      await release.promise;
+      yield {type:'result',subtype:'success',session_id:'fixture-native',is_error:false};
+    })()});
+  try {
+    await session.initialize();
+    const turn=await session.sendTurn({turn_id:'open-tool-run',prompt:'Fixture',poll_quota:false});
+    assert.ok(session.hotArm(params).armed);
+    armed.resolve(); await opened.promise;
+    assert.deepEqual(session.hotParkStream(params),{parked:false});
+    assert.throws(() => session.hotCanFence(params), {code:'HOT_NOT_PARKED'});
+    session.hotRelease(params); release.resolve();
+    await turn.completion;
+  } finally {armed.resolve();release.resolve();await session.stop();}
+});
+
 test('hot replacement waits for the SDK result tail and background work', { timeout: 3000 }, async () => {
   const sessionId = 'native-fixture';
   const finishTurn = Promise.withResolvers();

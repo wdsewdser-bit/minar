@@ -158,6 +158,9 @@ export function createBridgeServer({
         case 'hot_arm':
           await sendResponse(id, session.hotArm(params));
           break;
+        case 'hot_park_stream':
+          await sendResponse(id, session.hotParkStream(params));
+          break;
         case 'hot_park_wait':
           await sendResponse(id, session.hotParkWait(params));
           break;
