@@ -146,7 +146,7 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
     let props = &schema["inputSchema"]["properties"];
     let valid = json!({
         "task_id": "t", "title": "Work", "status": "in_progress", "text": "progress",
-        "next_step": "verify", "work_style": "Inspect independent files together.", "anchors": [{"path": "f", "text": "target"}]
+        "next_step": "verify", "work_style": "Inspect independent files together.", "standing": "Run lint.", "anchors": [{"path": "f", "text": "target"}]
     });
     for (property, field, limit) in [
         ("/task_id", "/task_id", 100),
@@ -154,6 +154,7 @@ fn ledger_schema_advertises_the_validator_utf8_byte_boundaries() {
         ("/text", "/text", 1800),
         ("/next_step", "/next_step", 1200),
         ("/work_style", "/work_style", NEXT_STEP_MAX_BYTES),
+        ("/standing", "/standing", NEXT_STEP_MAX_BYTES),
         ("/anchors/items/properties/path", "/anchors/0/path", 350),
         ("/anchors/items/properties/text", "/anchors/0/text", 600),
     ] {
@@ -394,6 +395,7 @@ async fn history_evidence_and_freshness_use_durable_session_numbers() {
         text: "Read source".into(),
         next_step: next_step.into(),
         work_style: String::new(),
+        standing: String::new(),
         progress_seq: None,
         anchors: vec![],
         evidence,
@@ -474,6 +476,7 @@ async fn active_window_fixture() -> (
 
 #[tokio::test]
 async fn window_cost_switch_requires_a_fresh_open_task_and_honors_legacy_hot_state() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     let (_dir, mut turn, reg, finish) = active_window_fixture().await;
     turn.limit = 256_000;
     turn.observe(&json!({"native":"old","request":"m","tokens":100_000})).await.unwrap();
@@ -497,6 +500,7 @@ async fn window_cost_switch_requires_a_fresh_open_task_and_honors_legacy_hot_sta
 
 #[tokio::test]
 async fn recent_main_window_can_request_another_switch_at_the_force_line() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     let (_dir, turn, reg, finish) = active_window_fixture().await;
     // Really switch once, so the next native window is subject to the main-session cooldown.
     let observe = |native, request, tokens| json!({"op":"observe","native":native,"request":request,"tokens":tokens});
@@ -532,6 +536,7 @@ async fn recent_main_window_can_request_another_switch_at_the_force_line() {
 
 #[tokio::test]
 async fn failed_ledger_vetoes_only_this_batch_but_not_the_hard_limit() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     let (_dir, turn, reg, finish) = active_window_fixture().await;
     let request = || json!({"action":"new"});
     let boundary = |native| json!({"op":"prepare","native":native});
@@ -760,6 +765,7 @@ fn history_page_schema_and_errors_do_not_fall_back_to_unbounded_reads() {
 
 #[tokio::test]
 async fn force_asks_for_ledger_once_then_obeys_the_hard_limit() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     let (_dir, turn) = fixture();
     let reg = review_registration();
     for (id, tokens, ask) in [("a", 75, false), ("b", 90, true), ("c", 91, false)] {
@@ -798,6 +804,7 @@ fn review_registration() -> SessionMcpRegistration {
 
 #[tokio::test]
 async fn review_fresh_request_precedes_prompt_to_refresh_ledger() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     let (_dir, turn) = fixture();
     let reg = review_registration();
     turn.observe(&json!({"native":"old","request":"m","tokens":95})).await.unwrap();
@@ -950,6 +957,85 @@ async fn child_ledger_only_advances_on_changes_and_stall_survives_a_native_chang
     turn.state.lock().await.window.stalled = 1;
     turn.observe(&json!({"native":"other","request":"r","tokens":50})).await.unwrap();
     assert_eq!(turn.state.lock().await.window.stalled, 1);
+}
+
+#[tokio::test]
+async fn economic_handoff_is_off_by_default_and_never_emits_its_event() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(false)));
+    let (_dir, mut turn, reg, finish) = active_window_fixture().await;
+    turn.limit = 256_000;
+    turn.observe(&json!({"native":"old","request":"m","tokens":100_000})).await.unwrap();
+    let entry = json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
+    turn.execute_tool(&reg, "ledger_append", entry).await.unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap()["switch"], false);
+    let n: i64 = turn.store.read_with(|c| Ok(c.query_row("SELECT COUNT(*) FROM event WHERE type='context.economic_handoff'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(n, 0);
+    finish.await;
+}
+
+#[test]
+fn economic_flag_only_accepts_explicit_opt_in() {
+    assert!(!economic_flag(None));
+    assert!(!economic_flag(Some("0")));
+    assert!(!economic_flag(Some("")));
+    assert!(economic_flag(Some("1")));
+    assert!(economic_flag(Some("true")));
+}
+
+#[tokio::test]
+async fn standing_is_sticky_replaced_only_by_the_model_and_flags_dropped_items() {
+    let (_dir, turn, reg, finish) = active_window_fixture().await;
+    let entry = |extra: Value| {
+        let mut v = json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
+        if let Some(s) = extra.as_str() { v["standing"] = json!(s); }
+        v
+    };
+    let first = turn.execute_tool(&reg, "ledger_append", entry(json!("- run lint at every milestone\n- constraints are in CONSTRAINTS.md"))).await.unwrap();
+    assert!(first.get("standing_removed").is_none());
+    let second = turn.execute_tool(&reg, "ledger_append", entry(Value::Null)).await.unwrap();
+    assert!(second.get("standing_removed").is_none());
+    let latest = turn.entries(Some("task")).unwrap();
+    assert_eq!(latest[0]["standing"], "- run lint at every milestone\n- constraints are in CONSTRAINTS.md");
+    let third = turn.execute_tool(&reg, "ledger_append", entry(json!("1. constraints are in CONSTRAINTS.md\n2. run tests before commit"))).await.unwrap();
+    assert_eq!(third["standing_removed"], json!(["run lint at every milestone"]));
+    assert!(third["standing_note"].as_str().unwrap().contains("rewrite standing"));
+    let latest = turn.entries(Some("task")).unwrap();
+    assert_eq!(latest[0]["standing"], "1. constraints are in CONSTRAINTS.md\n2. run tests before commit");
+    turn.execute_tool(&reg, "ledger_append", entry(Value::Null)).await.unwrap();
+    assert_eq!(turn.entries(Some("task")).unwrap()[0]["standing"], "1. constraints are in CONSTRAINTS.md\n2. run tests before commit");
+    finish.await;
+}
+
+#[tokio::test]
+async fn handoff_shows_standing_verbatim_before_next_step_and_omits_it_when_absent() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
+    for with in [true, false] {
+        let (_dir, mut turn, reg, finish) = active_window_fixture().await;
+        turn.limit = 256_000;
+        turn.observe(&json!({"native":"old","request":"m","tokens":100_000})).await.unwrap();
+        let mut entry = json!({"task_id":"task", "title":"Work", "status":"in_progress", "text":"Ready", "next_step":"Verify changes"});
+        if with { entry["standing"] = json!("ALWAYS run cargo clippy before each commit"); }
+        turn.execute_tool(&reg, "ledger_append", entry).await.unwrap();
+        let plan = turn.prepare(&reg, &json!({"native":"old"})).await.unwrap();
+        let prompt = plan["prompt"].as_str().unwrap();
+        if with {
+            let at = prompt.find("ALWAYS run cargo clippy before each commit").unwrap();
+            assert!(prompt.contains("Standing requirements you wrote earlier"));
+            assert!(at < prompt.rfind("Verify changes").unwrap());
+            assert!(at < prompt.find("Current disk anchors").unwrap());
+            assert!(at < prompt.find("Task ledger (latest per task)").unwrap());
+        } else {
+            assert!(!prompt.contains("Standing requirements"));
+        }
+        finish.await;
+    }
+}
+
+#[test]
+fn standing_block_is_counted_in_first_request_metrics() {
+    let (prompt, metrics) = prepare_prompt_with_standing(["request", "tower", "[]", "", "[]"], "keep X", None, 0);
+    assert!(prompt.contains("keep X"));
+    assert_eq!(metrics.unwrap().text_utf8_bytes, prompt.len() as u64);
 }
 
 #[test]
@@ -1217,6 +1303,7 @@ async fn stale_request_does_not_disable_the_later_after_turn_wake() {
 
 #[tokio::test]
 async fn boundary_rejection_is_explained_once_and_does_not_switch_a_later_batch() {
+    ECONOMIC_OVERRIDE.with(|c| c.set(Some(true)));
     let (_dir, turn) = fixture();
     let reg = review_registration();
     turn.observe(&json!({"native":"old","request":"m","tokens":70})).await.unwrap();
