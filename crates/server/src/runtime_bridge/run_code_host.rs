@@ -502,9 +502,20 @@ impl SessionRunCodeHost {
             let repo_for_plan = PathBuf::from(repo_for_plan.to_string_lossy().trim_start_matches(r"\\?\"));
             let data_root = self.store.root_dir().to_path_buf();
             let claude_dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
+            // 与 claude bridge 拼 MCP 配置时一样：node 可执行文件 + 规范化后的 harness-tools.mjs 路径。
+            let mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|script| {
+                let node = harness_providers::claude_bridge::resolve_node_bin(None);
+                let node = harness_process::path_for_node(&node);
+                let script = harness_process::path_for_node(&script);
+                format!("harness=stdio:{} {}", node.to_string_lossy(), script.to_string_lossy())
+            });
             cfg.sessions = Some(
                 self.store
-                    .read_with(move |c| Ok(super::makefun_deliver::plan_sessions(c, &data_root, &sid, claude_dir.as_deref(), Some(repo_for_plan.as_path()))))
+                    .read_with(move |c| {
+                        let mut plan = super::makefun_deliver::plan_sessions(c, &data_root, &sid, claude_dir.as_deref(), Some(repo_for_plan.as_path()));
+                        plan.mcp_server = mcp_server;
+                        Ok(plan)
+                    })
                     .map_err(|e| ToolsError::InvalidArgument(format!("makefun_deliver: cannot read session family: {e}")))?,
             );
             let token = cancel.clone();

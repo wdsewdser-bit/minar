@@ -43,8 +43,6 @@ pub(super) struct ChangeRow {
     pub change_id: String,
     pub path: String,
     pub content: String,
-    /// 改动发生在 Claude 通道的运行窗口里（该段对话在 Claude 的 jsonl 里，其嵌套的 h.write 等调用 kit 看不到）。
-    pub model: Option<String>,
 }
 
 fn eligible_provider(row: &MsgRow) -> Option<String> {
@@ -226,6 +224,7 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
                     "timestamp": iso(ts),
                     "source": "user",
                     "message": text,
+                    "extra": { "message_id": row.body["id"].as_str().unwrap_or("") },
                 }));
                 step_ms.push(ts);
             }
@@ -236,58 +235,31 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
         return None;
     }
     // Minar 记录的文件改动：挂到改动发生时正在进行的那一步，作为 write 调用（路径 + 写入后的全文）。
-    // Claude 窗口里的改动：没有对应的 ATIF 回合，按相隔不超过 60 秒的连续改动归成一步，只含这些写入调用。
-    let mut cluster_end = i64::MIN;
-    for ch in input.changes.iter().filter(|c| c.model.is_some()) {
+    // 派生写入：只挂到真正发起它的那次 run_code 调用上（改动发生在该调用的执行窗口内，且窗口内只有这一个调用）；
+    // 定位不到唯一的调用就不导出。不新增 step，也不挂到别的步骤。
+    for ch in &input.changes {
+        let hits: Vec<(&String, usize)> = pending
+            .iter()
+            .filter(|(id, idx)| {
+                let is_run_code = steps[**idx]["tool_calls"].as_array().is_some_and(|cs| cs.iter().any(|c| c["tool_call_id"] == id.as_str() && c["function_name"] == "run_code"));
+                let start = input.call_ms.get(*id).copied();
+                let end = input.call_end_ms.get(*id).copied();
+                is_run_code && matches!((start, end), (Some(a), Some(b)) if a <= ch.at_ms && ch.at_ms <= b)
+            })
+            .map(|(id, idx)| (id, *idx))
+            .collect();
+        let [(parent, idx)] = hits.as_slice() else { continue };
+        let (parent, idx) = (parent.to_string(), *idx);
         let call = json!({
             "tool_call_id": format!("minar-change-{}", ch.change_id),
             "function_name": "write",
             "arguments": { "file_path": ch.path, "content": ch.content },
-            "extra": { "derived_from": "minar file.change event", "change_id": ch.change_id, "timestamp": iso(ch.at_ms) },
-        });
-        if cluster_end != i64::MIN && ch.at_ms - cluster_end <= 60_000 {
-            if let Some(last_step) = steps.last_mut() {
-                last_step["tool_calls"].as_array_mut().expect("calls").push(call);
-                cluster_end = ch.at_ms;
-                continue;
-            }
-        }
-        cluster_end = ch.at_ms;
-        steps.push(json!({
-            "step_id": 0,
-            "timestamp": iso(ch.at_ms),
-            "source": "agent",
-            "model_name": ch.model.clone().unwrap_or_default(),
-            "message": "",
-            "tool_calls": [call],
-            "extra": { "model_provider": "claude-bridge", "derived_from": "minar file.change events" },
-        }));
-        step_ms.push(ch.at_ms);
-        last = last.max(ch.at_ms);
-        first = first.min(ch.at_ms);
-    }
-    for ch in input.changes.iter().filter(|c| c.model.is_none()) {
-        let Some(idx) = (0..steps.len()).rev().find(|&i| steps[i]["source"] == "agent" && step_ms[i] <= ch.at_ms) else { continue };
-        let call = json!({
-            "tool_call_id": format!("minar-change-{}", ch.change_id),
-            "function_name": "write",
-            "arguments": { "file_path": ch.path, "content": ch.content },
-            "extra": { "derived_from": "minar file.change event", "change_id": ch.change_id, "timestamp": iso(ch.at_ms) },
+            "extra": { "derived_from": "minar file.change event", "change_id": ch.change_id, "parent_call_id": parent, "timestamp": iso(ch.at_ms) },
         });
         let step = steps[idx].as_object_mut().expect("step object");
         step.entry("tool_calls").or_insert_with(|| json!([])).as_array_mut().expect("calls").push(call);
         last = last.max(ch.at_ms);
     }
-    // 按时间排序后重新编号（排序稳定；观察结果已挂在各自的步骤上）。
-    let mut order: Vec<usize> = (0..steps.len()).collect();
-    order.sort_by_key(|&i| step_ms[i]);
-    let mut sorted: Vec<Value> = Vec::with_capacity(steps.len());
-    for (n, &i) in order.iter().enumerate() {
-        let mut s = steps[i].take();
-        s["step_id"] = json!(n + 1);
-        sorted.push(s);
-    }
-    let steps = sorted;
     let mut mk = json!({ "cwd": input.cwd, "first_at": iso(first), "last_at": iso(last) });
     if let Some(p) = &input.parent_session_id {
         mk["parent_session_id"] = json!(p);
@@ -314,12 +286,7 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
         let rows = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         rows
     };
-    let claude_windows: Vec<(i64, i64, String)> = {
-        let mut q = db.prepare("SELECT started_at_ms, COALESCE(ended_at_ms, 9000000000000000), model_id FROM run WHERE session_id=?1 AND backend_id LIKE 'claude%' ORDER BY started_at_ms")?;
-        let rows = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
-        rows
-    };
-    if windows.is_empty() && claude_windows.is_empty() {
+    if windows.is_empty() {
         return Ok(None);
     }
     let (parent, cwd): (Option<String>, String) = db.query_row(
@@ -360,19 +327,16 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
     let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='file.change' AND json_extract(payload_json,'$.phase')='applied' ORDER BY seq")?;
     let evs = q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
     for (at_ms, raw) in evs {
-        let in_plain = windows.iter().any(|(a, b)| at_ms >= *a && at_ms <= *b);
-        let model = claude_windows.iter().find(|(a, b, _)| at_ms >= *a && at_ms <= *b).map(|(_, _, m)| m.clone());
-        if !in_plain && model.is_none() {
+        if !windows.iter().any(|(a, b)| at_ms >= *a && at_ms <= *b) {
             continue;
         }
-        let model = if in_plain { None } else { model };
         let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
         let (Some(after), Some(key)) = (p["after_blake3"].as_str(), p["path_key"].as_str()) else { continue };
         let Ok(Some(bytes)) = harness_store::blobs::get_blob_with_conn(db, root_dir, after) else { continue };
         let Ok(content) = String::from_utf8(bytes) else { continue };
         let base = p["workspace_id"].as_str().unwrap_or("").replace('\\', "/");
         let path = format!("{}/{}", base.trim_end_matches('/'), key.replace('\\', "/"));
-        changes.push(ChangeRow { at_ms, change_id: p["change_id"].as_str().unwrap_or("").to_owned(), path, content, model });
+        changes.push(ChangeRow { at_ms, change_id: p["change_id"].as_str().unwrap_or("").to_owned(), path, content });
     }
     Ok(Some(ExportInput { session_id: session_id.to_owned(), parent_session_id: parent, cwd, rows, call_ms, call_end_ms, usage, changes }))
 }
@@ -393,7 +357,7 @@ mod tests {
                 UsageRow { at_ms: 1_000_400, provider: "chatgpt".into(), prompt: 100, completion: 10, cached: 40 },
                 UsageRow { at_ms: 1_004_100, provider: "ds".into(), prompt: 7, completion: 3, cached: 0 },
             ],
-            changes: vec![ChangeRow { at_ms: 1_000_600, change_id: "c1".into(), path: "D:/w/repo/a.js".into(), content: "console.log(1)\n".into(), model: None }],
+            changes: vec![ChangeRow { at_ms: 1_000_600, change_id: "c1".into(), path: "D:/w/repo/a.js".into(), content: "console.log(1)\n".into() }],
             rows: vec![
                 row("user", 1_000_000, json!({"source":{"kind":"user"},"blocks":[{"type":"text","text":"hi"}]})),
                 row("assistant", 1_000_900, json!({"id":"m1","source":{"kind":"model","provider_id":"chatgpt","model_id":"gpt-x","tier":"high"},"blocks":[
@@ -415,7 +379,7 @@ mod tests {
         assert!(!v["agent"]["version"].as_str().unwrap().is_empty());
         assert_eq!(v["agent"]["extra"]["model_providers"], "chatgpt,ds");
         let steps = v["steps"].as_array().unwrap();
-        assert_eq!(steps.len(), 3); // user, chatgpt agent, ds agent（claude 与合成消息不导出）
+        assert_eq!(steps.len(), 3); // user, chatgpt agent, ds agent（claude 与合成消息不导出，也不增加任何额外 step）
         for (i, s) in steps.iter().enumerate() {
             assert_eq!(s["step_id"], i + 1);
             assert!(["user", "agent"].contains(&s["source"].as_str().unwrap()));
@@ -443,6 +407,50 @@ mod tests {
         // 时间戳不倒退
         let ts: Vec<&str> = steps.iter().map(|s| s["timestamp"].as_str().unwrap()).collect();
         assert!(ts.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn every_step_maps_to_a_real_request_or_user_input() {
+        let i = input();
+        let v = build_atif(&i).unwrap();
+        let model_ids: Vec<&str> = i.rows.iter().filter(|r| eligible_provider(r).is_some()).map(|r| r.body["id"].as_str().unwrap_or("")).collect();
+        let user_texts: Vec<String> = i.rows.iter().filter(|r| r.role == "user" && r.body["source"]["kind"] == "user").map(|r| join_text(&blocks_of(&r.body), &["text"])).collect();
+        let steps = v["steps"].as_array().unwrap();
+        assert_eq!(steps.iter().filter(|s| s["source"] == "agent").count(), model_ids.len());
+        for s in steps {
+            match s["source"].as_str().unwrap() {
+                "agent" => {
+                    assert!(model_ids.contains(&s["extra"]["message_id"].as_str().unwrap()), "agent step without a real model message");
+                    assert!(s["model_name"].as_str().is_some_and(|m| !m.is_empty()));
+                }
+                "user" => assert!(user_texts.iter().any(|t| t == s["message"].as_str().unwrap())),
+                other => panic!("unexpected step source {other}"),
+            }
+        }
+        // 派生写入只出现在发起它的 run_code 调用所在的步骤里，且标注来源。
+        for s in steps {
+            for c in s["tool_calls"].as_array().into_iter().flatten().filter(|c| c["function_name"] == "write") {
+                assert_eq!(c["extra"]["derived_from"], "minar file.change event");
+                let parent = c["extra"]["parent_call_id"].as_str().unwrap();
+                assert!(s["tool_calls"].as_array().unwrap().iter().any(|p| p["tool_call_id"] == parent && p["function_name"] == "run_code"));
+            }
+        }
+    }
+
+    #[test]
+    fn derived_write_is_dropped_when_no_single_call_owns_it() {
+        let mut i = input();
+        i.changes[0].at_ms = 5_000_000; // 不在任何调用的执行窗口内
+        let v = build_atif(&i).unwrap();
+        assert!(v["steps"].as_array().unwrap().iter().all(|s| s["tool_calls"].as_array().into_iter().flatten().all(|c| c["function_name"] != "write")));
+        let mut i = input();
+        i.call_ms.insert("call_2".into(), 1_000_450);
+        i.call_end_ms.insert("call_2".into(), 1_000_900);
+        i.rows.push(MsgRow { role: "assistant".into(), at_ms: 1_000_950, body: json!({"id":"m9","source":{"kind":"model","provider_id":"chatgpt","model_id":"gpt-x"},"blocks":[{"type":"tool_use","call_id":"call_2","name":"run_code","input":{}}]}) });
+        i.usage.insert(1, UsageRow { at_ms: 1_000_950, provider: "chatgpt".into(), prompt: 5, completion: 2, cached: 0 });
+        let v = build_atif(&i).unwrap();
+        // 窗口内有两个 run_code 调用：归属不唯一，不导出。
+        assert!(v["steps"].as_array().unwrap().iter().all(|s| s["tool_calls"].as_array().into_iter().flatten().all(|c| c["function_name"] != "write")));
     }
 
     #[test]

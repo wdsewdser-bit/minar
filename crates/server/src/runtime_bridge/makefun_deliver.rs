@@ -23,6 +23,8 @@ pub(super) struct SessionPlan {
     pub atif: Vec<(String, String)>,
     pub skipped: Vec<String>,
     pub effort: Option<String>,
+    /// bundle 的 --mcp 值：Minar 实际用来启动 "harness" MCP 服务器的命令（与 claude bridge 拼装的一致）。
+    pub mcp_server: Option<String>,
 }
 
 const CLAUDE_BACKEND_KINDS: [&str; 2] = ["claude-bridge", "claude"];
@@ -545,9 +547,9 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
             }
             bundle_args.extend(["--session".into(), p.to_string_lossy().into_owned()]);
         }
-        if !plan.atif.is_empty() {
-            // Minar 的 Claude 会话经 stdio MCP 服务器 "harness" 用 Minar 的工具；ATIF 不带 MCP 记录，要显式声明同一个服务器。
-            bundle_args.extend(["--mcp".into(), "harness=stdio:node bridge/mcp/harness-tools.mjs".into()]);
+        if let (false, Some(m)) = (plan.atif.is_empty(), &plan.mcp_server) {
+            // ATIF 不带 MCP 记录，要显式声明 Claude 会话用过的同一个 "harness" stdio 服务器。
+            bundle_args.extend(["--mcp".into(), m.clone()]);
         }
         if let Some(e) = &plan.effort {
             bundle_args.extend(["--effort".into(), e.clone()]);
@@ -715,14 +717,14 @@ if (a[0] === 'bundle') {
         let mut fx = fixture(ok_report(), |_| {});
         let sf = fx._tmp.path().join("s1.jsonl");
         std::fs::write(&sf, "x").unwrap();
-        fx.cfg.sessions = Some(SessionPlan { files: vec![sf.clone()], atif: vec![("minar-x.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()) });
+        fx.cfg.sessions = Some(SessionPlan { files: vec![sf.clone()], atif: vec![("minar-x.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()), mcp_server: Some("harness=stdio:node /x/harness-tools.mjs".into()) });
         let v = call(&fx, "check");
         assert_eq!(v["ok"], true);
         assert_eq!(v["sessions_included"], 2);
         assert_eq!(v["sessions_skipped"], 1);
         let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
         let bundle = calls.lines().find(|l| l.starts_with("bundle ")).unwrap();
-        assert!(bundle.contains("--no-discover") && bundle.contains("--session") && bundle.contains("s1.jsonl") && bundle.contains("--effort high") && bundle.contains("minar-x.atif.json"));
+        assert!(bundle.contains("--no-discover") && bundle.contains("--session") && bundle.contains("s1.jsonl") && bundle.contains("--effort high") && bundle.contains("minar-x.atif.json") && bundle.contains("--mcp harness=stdio:node /x/harness-tools.mjs"));
         // 导出文件在临时目录，用完删除，且不进日志。
         let log0 = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
         assert!(!log0.contains("\"{}\""));
@@ -887,7 +889,13 @@ if (a[0] === 'bundle') {
             let sid = std::env::var("MAKEFUN_REAL_SESSION").unwrap();
             let dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
             let root = std::path::PathBuf::from(std::env::var("MAKEFUN_REAL_DATA").unwrap());
-            let plan = plan_sessions(&conn, &root, &sid, dir.as_deref(), Some(Path::new(&repo)));
+            let mut plan = plan_sessions(&conn, &root, &sid, dir.as_deref(), Some(Path::new(&repo)));
+            plan.mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|s| {
+                let node_bin = harness_providers::claude_bridge::resolve_node_bin(None);
+                let node = harness_process::path_for_node(&node_bin);
+                format!("harness=stdio:{} {}", node.to_string_lossy(), harness_process::path_for_node(&s).to_string_lossy())
+            });
+            println!("MCP {:?}", plan.mcp_server);
             println!("PLAN jsonl={} atif={} skipped={} effort={:?}", plan.files.len(), plan.atif.len(), plan.skipped.len(), plan.effort);
             cfg.sessions = Some(plan);
         }
