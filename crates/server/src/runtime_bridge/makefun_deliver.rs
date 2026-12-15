@@ -702,7 +702,8 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     }
 
     // submit
-    let mut sub = vec!["submit".into(), "--competition".into(), slug.to_owned(), "--source".into(), r.clone(), "--commit".into(), commit.clone(), "--bundle".into(), b.clone(), "--keypair".into(), cfg.keypair.to_string_lossy().into_owned(), "--kit".into(), k.clone(), "--redact-secret-file".into(), s.clone(), "--json".into()];
+    let mut sub = vec!["submit".into(), "--competition".into(), slug.to_owned(), "--source".into(), r.clone(), "--commit".into(), commit.clone(), "--bundle".into(), b.clone(), "--keypair".into(), cfg.keypair.to_string_lossy().into_owned(), "--kit".into(), k.clone(), "--json".into()];
+    // The bundle was redacted when made; kit refuses --redact-secret(-file) next to --bundle.
     if let Some(t) = title {
         sub.extend(["--title".into(), t.to_owned()]);
     }
@@ -1001,9 +1002,10 @@ if (a[0] === 'bundle') {
         assert_eq!(v["commit"].as_str().unwrap().len(), 40);
         let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
         let submit = calls.lines().find(|l| l.starts_with("submit ")).unwrap();
-        for part in ["--competition demo-comp", "--source", "--commit", "--bundle", "--keypair", "--kit", "--redact-secret-file", "--title T"] {
+        for part in ["--competition demo-comp", "--source", "--commit", "--bundle", "--keypair", "--kit", "--title T"] {
             assert!(submit.contains(part), "{part} missing in {submit}");
         }
+        assert!(!submit.contains("--redact-secret"), "submit with --bundle must not pass redaction flags: {submit}");
     }
 
     #[test]
