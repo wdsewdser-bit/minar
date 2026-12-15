@@ -23,6 +23,8 @@ pub(super) struct SessionPlan {
     pub atif: Vec<(String, String)>,
     pub skipped: Vec<String>,
     pub effort: Option<String>,
+    /// 每个被纳入的会话家族及原因（写入日志）。
+    pub family_notes: Vec<String>,
     /// bundle 的 --mcp 值：Minar 实际用来启动 "harness" MCP 服务器的命令（与 claude bridge 拼装的一致）。
     pub mcp_server: Option<String>,
 }
@@ -69,6 +71,68 @@ pub(super) fn locate_session_file(projects: &Path, uuid: &str) -> Option<PathBuf
     std::fs::read_dir(projects).ok()?.flatten().map(|e| e.path().join(&name)).find(|p| p.is_file())
 }
 
+/// 规范化路径用于比较：统一分隔符、去掉尾部斜杠、忽略大小写。
+pub(super) fn norm_path(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// 真实写过 repo 目录下文件的会话：type='file.change' 且 phase='applied' 的事件，按会话统计不同文件数。
+/// Sessions that really wrote files under the repo: applied file.change events, distinct files per session.
+pub(super) fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<Vec<(String, usize)>> {
+    let prefix = format!("{}/", norm_path(&repo.to_string_lossy()));
+    let mut q = db.prepare("SELECT stream_id, payload_json FROM event WHERE type='file.change' AND json_extract(payload_json,'$.phase')='applied' ORDER BY gseq")?;
+    let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let mut by: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
+    for (sid, raw) in rows {
+        let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
+        let Some(key) = p["path_key"].as_str() else { continue };
+        let key = key.replace('\\', "/");
+        let abs = if key.starts_with('/') || key.as_bytes().get(1) == Some(&b':') {
+            key
+        } else {
+            format!("{}/{}", p["workspace_id"].as_str().unwrap_or("").replace('\\', "/").trim_end_matches('/'), key)
+        };
+        let abs = norm_path(&abs);
+        if !abs.starts_with(&prefix) {
+            continue;
+        }
+        match by.iter_mut().find(|(s, _)| *s == sid) {
+            Some((_, set)) => {
+                set.insert(abs);
+            }
+            None => by.push((sid, std::collections::BTreeSet::from([abs]))),
+        }
+    }
+    Ok(by.into_iter().map(|(s, set)| (s, set.len())).collect())
+}
+
+/// 调用者的家族，加上所有真实写过 repo 的会话所在的家族（按根会话去重）。
+pub(super) fn families_to_include(db: &rusqlite::Connection, session_id: &str, repo: Option<&Path>) -> (Vec<String>, Vec<String>) {
+    let mut ids = family_ids(db, session_id).unwrap_or_else(|_| vec![session_id.to_owned()]);
+    let caller_ids = ids.clone();
+    let mut notes = vec![format!("家族 {session_id}：调用者所在的会话家族（{} 个会话）", ids.len())];
+    let Some(repo) = repo else { return (ids, notes) };
+    for (author, files) in repo_authors(db, repo).unwrap_or_default() {
+        if ids.contains(&author) {
+            // 已被调用者的家族或前面纳入的家族覆盖；只有调用者家族里的作者才记到调用者那一行。
+            if caller_ids.contains(&author) {
+                if let Some(n) = notes.first_mut() {
+                    n.push_str(&format!("；{author} 写过 {files} 个仓库文件"));
+                }
+            }
+            continue;
+        }
+        let fam = family_ids(db, &author).unwrap_or_else(|_| vec![author.clone()]);
+        notes.push(format!("家族（经 {author}）：写过 {files} 个仓库文件，共 {} 个会话", fam.len()));
+        for id in fam {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    (ids, notes)
+}
+
 pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &str, claude_dir: Option<&Path>, repo: Option<&Path>) -> SessionPlan {
     let mut plan = SessionPlan::default();
     plan.effort = db
@@ -77,7 +141,8 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
         .flatten()
         .map(|s| s.to_ascii_lowercase())
         .filter(|s| ["low", "medium", "high", "xhigh", "max"].contains(&s.as_str()));
-    let ids = family_ids(db, session_id).unwrap_or_else(|_| vec![session_id.to_owned()]);
+    let (ids, notes) = families_to_include(db, session_id, repo);
+    plan.family_notes = notes;
     let projects = claude_dir.map(|d| d.join("projects"));
     for id in ids {
         // Claude 通道的回合走 Claude 的 jsonl（只定位路径）；其余通道的回合由 Minar 导出 ATIF。两者时间段不重叠。
@@ -461,6 +526,9 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
         for s in &plan.skipped {
             log.add("session not included", s);
         }
+        for n in &plan.family_notes {
+            log.add("family included", n);
+        }
         let mut names: Vec<String> = plan.files.iter().map(|p| p.display().to_string()).collect();
         names.extend(plan.atif.iter().map(|(n, _)| format!("(minar atif) {n}")));
         log.add("sessions included", &names.join("\n"));
@@ -717,7 +785,7 @@ if (a[0] === 'bundle') {
         let mut fx = fixture(ok_report(), |_| {});
         let sf = fx._tmp.path().join("s1.jsonl");
         std::fs::write(&sf, "x").unwrap();
-        fx.cfg.sessions = Some(SessionPlan { files: vec![sf.clone()], atif: vec![("minar-x.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()), mcp_server: Some("harness=stdio:node /x/harness-tools.mjs".into()) });
+        fx.cfg.sessions = Some(SessionPlan { files: vec![sf.clone()], atif: vec![("minar-x.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()), family_notes: vec!["家族 x：测试".into()], mcp_server: Some("harness=stdio:node /x/harness-tools.mjs".into()) });
         let v = call(&fx, "check");
         assert_eq!(v["ok"], true);
         assert_eq!(v["sessions_included"], 2);
@@ -763,6 +831,51 @@ if (a[0] === 'bundle') {
         assert_eq!(plan.skipped.len(), 2); // kid 文件缺失 + codex-kid 非 Claude
         assert_eq!(plan.effort.as_deref(), Some("high"));
         assert!(plan.skipped.iter().any(|s| s.contains("codex-kid") && s.contains("未包含")));
+    }
+
+    #[test]
+    fn author_families_are_included_and_other_dirs_are_not() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE session(id TEXT, parent_session_id TEXT, current_thinking TEXT);
+             CREATE TABLE meta(key TEXT PRIMARY KEY, value_json TEXT);
+             CREATE TABLE event(gseq INTEGER PRIMARY KEY AUTOINCREMENT, stream_id TEXT, type TEXT, payload_json TEXT);
+             INSERT INTO session VALUES('a',NULL,'high'),('a1','a','low'),('b',NULL,'high'),('c',NULL,'low'),('c1','c','low');
+             INSERT INTO meta VALUES('provider_resume:claude-bridge:a','{\"native_ref\":\"aaaa-1\"}'),
+               ('provider_resume:claude-bridge:a1','{\"native_ref\":\"aaaa-2\"}'),
+               ('provider_resume:claude-bridge:b','{\"native_ref\":\"bbbb-1\"}'),
+               ('provider_resume:claude-bridge:c','{\"native_ref\":\"cccc-1\"}'),
+               ('provider_resume:claude-bridge:c1','{\"native_ref\":\"cccc-2\"}');
+             INSERT INTO event(stream_id,type,payload_json) VALUES
+               ('a1','file.change','{\"phase\":\"applied\",\"workspace_id\":\"D:\\\\Make.fun\\\\W\",\"path_key\":\"Comp/REPO/game/x.js\"}'),
+               ('a1','file.change','{\"phase\":\"applied\",\"workspace_id\":\"D:\\\\Make.fun\\\\W\",\"path_key\":\"Comp\\\\repo\\\\game\\\\y.js\"}'),
+               ('a1','file.change','{\"phase\":\"prepared\",\"workspace_id\":\"D:\\\\Make.fun\\\\W\",\"path_key\":\"Comp/repo/game/z.js\"}'),
+               ('b','file.change','{\"phase\":\"applied\",\"workspace_id\":\"D:\\\\Make.fun\\\\W\",\"path_key\":\"Comp/repo/main.ts\"}'),
+               ('c1','file.change','{\"phase\":\"applied\",\"workspace_id\":\"D:\\\\Make.fun\\\\W\",\"path_key\":\"Comp/repo-other/q.js\"}'),
+               ('c','file.change','{\"phase\":\"applied\",\"workspace_id\":\"D:\\\\Make.fun\\\\W\",\"path_key\":\".tmp/scratch.js\"}');",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("projects/p");
+        std::fs::create_dir_all(&proj).unwrap();
+        for u in ["aaaa-1", "aaaa-2", "bbbb-1", "cccc-1", "cccc-2"] {
+            std::fs::write(proj.join(format!("{u}.jsonl")), "").unwrap();
+        }
+        let repo = Path::new("d:/make.fun/w/comp/repo");
+        let authors = repo_authors(&db, repo).unwrap();
+        assert_eq!(authors, vec![("a1".to_owned(), 2), ("b".to_owned(), 1)]);
+        let plan = plan_sessions(&db, dir.path(), "b", Some(dir.path()), Some(repo));
+        let names: Vec<String> = plan.files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        for n in ["aaaa-1.jsonl", "aaaa-2.jsonl", "bbbb-1.jsonl"] {
+            assert!(names.contains(&n.to_owned()), "{n} missing");
+        }
+        assert!(!names.iter().any(|n| n.starts_with("cccc")));
+        assert!(plan.family_notes.iter().any(|n| n.contains("a1") && n.contains("2 个仓库文件")));
+        assert!(plan.family_notes.iter().any(|n| n.contains("b 写过 1 个仓库文件")));
+        // 不给 repo 时只带调用者自己的家族。
+        let solo = plan_sessions(&db, dir.path(), "b", Some(dir.path()), None);
+        assert_eq!(solo.files.len(), 1);
     }
 
     #[test]
