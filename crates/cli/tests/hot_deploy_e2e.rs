@@ -280,6 +280,14 @@ async fn hot_deploy_background_child_finishes_original_job_and_notifies_idle_own
     run_hot_deploy(FixtureMode::BackgroundChild).await;
 }
 
+// The child never reaches a tool-batch boundary: it sits inside one streamed message while the
+// deploy rendezvous runs, so only a mid-stream adoption by the new brain can switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, bridge npm ci and a local IPC endpoint; no real upstream calls"]
+async fn hot_deploy_adopts_a_claude_child_stalled_inside_one_model_message() {
+    run_hot_deploy(FixtureMode::ThinkingChild).await;
+}
+
 async fn external_hot(new: &Path, endpoint: &str) {
     let output = Command::new(HARNESS).args(["deploy", "--hot"]).arg(new)
         .args(["--keeper-ipc", endpoint]).output().unwrap();
@@ -313,14 +321,16 @@ enum FixtureMode {
     TimerKeeperRunCode,
     Child,
     BackgroundChild,
+    ThinkingChild,
 }
 
 async fn run_hot_deploy(mode: FixtureMode) {
     let with_processes = mode == FixtureMode::KeeperProcesses;
     let with_approval = mode == FixtureMode::Approval;
     let with_refresh = mode == FixtureMode::BridgeRefresh;
-    let with_child = matches!(mode, FixtureMode::Child | FixtureMode::BackgroundChild);
-    let background = mode == FixtureMode::BackgroundChild;
+    let thinking = mode == FixtureMode::ThinkingChild;
+    let with_child = matches!(mode, FixtureMode::Child | FixtureMode::BackgroundChild | FixtureMode::ThinkingChild);
+    let background = mode == FixtureMode::BackgroundChild || thinking;
     let with_keeper_wait = mode == FixtureMode::KeeperWait;
     let cancel_run_code = mode == FixtureMode::CancelKeeperRunCode;
     let timer = mode == FixtureMode::TimerKeeperRunCode;
@@ -410,7 +420,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         }
     }
     if with_child {
-        upstream_cmd.arg(if background { "--background-child" } else { "--child" }).arg(harness_process::path_for_node(&after_gate).as_os_str());
+        upstream_cmd.arg(if thinking { "--thinking-child" } else if background { "--background-child" } else { "--child" }).arg(harness_process::path_for_node(&after_gate).as_os_str());
     }
     if with_refresh {
         upstream_cmd.arg("--bridge-refresh");
@@ -844,6 +854,10 @@ async fn run_hot_deploy(mode: FixtureMode) {
     }
     if with_child {
         assert_eq!(wire["child_read_after_go"], true, "{wire}");
+        if thinking {
+            assert_eq!(wire["stalled_mid_message"], true, "{wire}");
+            assert_eq!(wire["stalled_stream_finished"], true, "{wire}");
+        }
         let tools = wire["tools"].as_array().unwrap();
         assert_eq!(tools.iter().filter(|t| **t == "mcp__harness__subagent").count(), 1, "{wire}");
     }
@@ -1004,6 +1018,16 @@ async fn run_hot_deploy(mode: FixtureMode) {
         assert_eq!((runs.len(), terminals.len()), (1, 1), "{child:?}");
         assert_eq!(terminals[0].0, "run.finished");
         assert_eq!(runs[0].1, terminals[0].1);
+        if thinking {
+            // No streamed delta lost or repeated across the cut, and the post-cut tool ran once.
+            let texts: Vec<String> = child.iter().filter(|(kind, _, _)| kind == "message.finalized")
+                .filter_map(|(_, _, payload)| {
+                    let hash = serde_json::from_str::<Value>(payload).ok()?["content_ref"]["blake3"].as_str()?.to_owned();
+                    String::from_utf8(store.get_blob(&hash).ok()??).ok()
+                }).collect();
+            let joined = texts.join("\n");
+            assert_eq!(joined.matches("thinking-part-one thinking-part-two").count(), 1, "{texts:?}");
+        }
     }
     if let Some(permission_id) = permission_id {
         let events_of = |name: &str| {

@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 pub const HOT_HANDOFF_VERSION: u32 = 6;
 type Hot<T> = std::result::Result<T, String>;
+/// A Claude turn that has not reached a tool-batch boundary this long is cut mid-stream.
+const STREAM_CUT_AFTER: Duration = Duration::from_secs(3);
+const STREAM_CUT_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Serialize, Deserialize)]
 struct Parked {
@@ -356,15 +359,31 @@ impl RuntimeService {
                 waiting = format!("park session_id={sid} run_id={run}");
                 let parked = bridge.hot_wait_parked(sid, run, id);
                 tokio::pin!(parked);
+                let began = tokio::time::Instant::now();
+                let mut last_cut = began;
+                let (mut is_parked, mut stream_cut) = (false, false);
                 loop {
+                    // A turn cut mid-stream is only settled once tool calls admitted before the
+                    // block have finished or frozen; later ones wait for GO via not_started.
+                    if is_parked && (!stream_cut || mcp.hot_session_inflight(sid) == 0) { break; }
                     tokio::select! {
                         biased;
-                        p = &mut parked => { p.map_err(serr)?; break; }
+                        p = &mut parked, if !is_parked => { p.map_err(serr)?; is_parked = true; }
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {
                             // The hook was armed above. The SDK confirms every still-open tool
                             // is one of these *same* durable waits after the model stream ended.
                             if mcp.freeze_hot_waits(sid).await > 0 {
                                 bridge.hot_park_wait(sid, run, id, mcp.hot_wait_ids(sid)).await.map_err(serr)?;
+                            } else if !is_parked && !stream_cut
+                                && began.elapsed() >= STREAM_CUT_AFTER
+                                && last_cut.elapsed() >= STREAM_CUT_RETRY {
+                                // Still inside one model stream with nothing open: hand the live
+                                // stream to the new brain instead of waiting for a step boundary.
+                                last_cut = tokio::time::Instant::now();
+                                if bridge.hot_park_stream(sid, run, id).await.unwrap_or(false) {
+                                    mcp.hot_block_session(sid);
+                                    stream_cut = true;
+                                }
                             }
                         }
                     }

@@ -5,6 +5,7 @@
     "initialize",
     "start",
     "hot_arm",
+    "hot_park_stream",
     "hot_park_wait",
     "hot_fence",
     "hot_release",

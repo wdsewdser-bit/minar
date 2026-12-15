@@ -12,7 +12,9 @@ const withTimer = beforeGate === '--timer-keeper-runcode';
 const withKeeperRunCode = withTimer || beforeGate === '--keeper-runcode' || beforeGate === '--cancel-keeper-runcode';
 const cancelRunCode = beforeGate === '--cancel-keeper-runcode';
 const withKeeperBash = beforeGate === '--keeper-bash' || withKeeperRunCode;
-const backgroundChild = beforeGate === '--background-child';
+// The child is held inside one model message (no tool-batch boundary) until the new brain serves.
+const thinkingChild = beforeGate === '--thinking-child';
+const backgroundChild = beforeGate === '--background-child' || thinkingChild;
 const withChild = beforeGate === '--child' || backgroundChild;
 const withProcesses = Boolean(beforeGate && afterGate && !withChild && !withKeeperBash);
 if (!reportPath || !releaseDir) throw Error('usage: hot-deploy-e2e-upstream.mjs <report-path> <candidate-release-dir>');
@@ -111,6 +113,36 @@ function reply(res, model, index, tool, answer = 'hot deploy verified') {
   res.end();
 }
 
+// Streams one text message, then stalls mid-message until the gate file appears.
+async function stallingReply(res, model, index) {
+  const sse = { 'content-type': 'text/event-stream', 'request-id': `req_minar_hot_${index}` };
+  res.writeHead(200, sse);
+  emit(res, { type: 'message_start', message: {
+    id: `msg_minar_hot_${index}`, model, type: 'message', role: 'assistant',
+    content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 80, output_tokens: 1 } } });
+  emit(res, { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+  emit(res, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'thinking-part-one ' } });
+  report.gate = 'child_live';
+  report.stalled_mid_message = true;
+  save();
+  const deadline = Date.now() + 200_000;
+  while (!existsSync(afterGate)) {
+    if (Date.now() >= deadline) throw Error('stalled stream was never released');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  emit(res, { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'thinking-part-two' } });
+  emit(res, { type: 'content_block_stop', index: 0 });
+  emit(res, { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: childAfterGo.id, name: childAfterGo.name, input: {} } });
+  emit(res, { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: JSON.stringify(childAfterGo.input) } });
+  emit(res, { type: 'content_block_stop', index: 1 });
+  emit(res, { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { output_tokens: 20 } });
+  emit(res, { type: 'message_stop' });
+  res.end();
+  report.tools.push(childAfterGo.name);
+  report.stalled_stream_finished = true;
+  save();
+}
+
 function resultFor(messages, id) {
   for (const [index, message] of messages.entries()) {
     if (message.role !== 'user' || !Array.isArray(message.content)) continue;
@@ -205,8 +237,13 @@ function childPair(body, res, index) {
     report.child_pair_finished = true;
   } else {
     if (!names.includes(read.name)) throw Error('fresh child lacks Harness read');
+    if (thinkingChild && !report.stalled_mid_message) return stallingReply(res, body.model, index);
     report.gate = 'child_live';
     if (existsSync(afterGate)) {
+      // Exactly one executed result must exist for the call issued after the stall.
+      const results = body.messages.flatMap(m => Array.isArray(m.content) ? m.content : [])
+        .filter(b => b.type === 'tool_result' && b.tool_use_id === childAfterGo.id);
+      if (thinkingChild && results.length !== 1) throw Error('stalled message tool ran ' + results.length + ' times');
       if (textOf(resultFor(body.messages, childAfterGo.id)?.result?.content).includes('after-go fixture')) {
         report.child_read_after_go = true;
         answer = 'synthetic child original report';
@@ -251,7 +288,7 @@ async function request(req, res) {
       throw Error('unexpected request');
     }
     report.models.push(body.model);
-    if (withChild) return childPair(body, res, index);
+    if (withChild) return await childPair(body, res, index);
     if (withRefresh && index === 4) {
       const history = body.messages.map(m => textOf(m.content)).join('\n');
       report.resumed_history = history.includes('hot deploy verified') && history.includes('Ask for the synthetic codeword again');

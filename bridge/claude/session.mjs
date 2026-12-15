@@ -732,9 +732,26 @@ export class ClaudeBridgeSession {
     return { parked: true };
   }
 
+  // Cut a turn that is still inside one model stream (long thinking/text). The brain has
+  // already seen every event up to this point, and nothing is open on the host side, so
+  // the keeper can hold the rest of stdout for the new brain; later tool calls are
+  // deferred by the MCP admission block and replayed after GO.
+  hotParkStream({ deploy_id }) {
+    const turn = this.activeTurn;
+    const gate = turn?.hotGate;
+    if (!gate || gate.id !== deploy_id || gate.resume || gate.waitBlocked || gate.streamBlocked) return { parked: false };
+    if (this.state !== SessionState.REQUESTING || turn.hotNested || turn.interrupted || turn.windowTransition ||
+        turn.hotVerdict || this.pendingTools.hasOpenTools() || turn.hostCalls?.size) {
+      return { parked: false };
+    }
+    gate.streamBlocked = true;
+    this.emit('hot_parked', { deploy_id });
+    return { parked: true };
+  }
+
   hotCanFence({ deploy_id }) {
     const gate = this.activeTurn?.hotGate;
-    if (!gate || gate.id !== deploy_id || !(gate.resume || gate.waitBlocked)) throw new BridgeError('HOT_NOT_PARKED', 'No matching parked batch');
+    if (!gate || gate.id !== deploy_id || !(gate.resume || gate.waitBlocked || gate.streamBlocked)) throw new BridgeError('HOT_NOT_PARKED', 'No matching parked batch');
   }
 
   async hotFreeze(params) {
