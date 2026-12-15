@@ -2893,6 +2893,55 @@ END_OF_SUBAGENT_REPORT";
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_bare_model_routes_to_matching_provider_instead_of_tier() {
+    let (f, parent, sid) = setup_tiered_fixture("auto_approve").await;
+    let other = Arc::new(RecordingSubagentProvider::default());
+    f.service.registry.register(ProviderEntry {
+        id: "other".into(),
+        kind: "anthropic".into(),
+        base_url: String::new(),
+        models: vec!["claude-opus-5-5".into()],
+        has_key: true,
+        provider: Some(other.clone()),
+    });
+    parent.push_low(tool_call_events("delegate", "subagent", json!({
+        "background":false, "context":"fresh", "task":"check route", "tier":"xhigh", "model":"claude-opus-5-5"
+    })));
+    parent.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
+    f.service.turn_send(&f.admin, command("bare-route", json!({
+        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"delegate"}]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
+    assert!(parent.take_requests().iter().all(|r| r.session_id.as_str() == sid));
+    let requests = other.take_requests();
+    assert!(requests.iter().any(|r| r.provider_id.as_str() == "other" && r.model_id == "claude-opus-5-5"));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_unknown_model_or_provider_fails_before_dispatch() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let invalid = ["no-such-model", "missing/model-high", "tiered/no-such-model"];
+    for model in invalid {
+        provider.push_low(tool_call_events(model, "subagent", json!({
+            "background":false, "context":"fresh", "task":"check route", "tier":"high", "model":model
+        })));
+    }
+    provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
+    f.service.turn_send(&f.admin, command("bad-route", json!({
+        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"delegate"}]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "PARENT_DONE");
+    assert!(f.events(&sid, "subagent.started").is_empty());
+    let requests = provider.take_requests();
+    assert!(requests.iter().all(|r| r.session_id.as_str() == sid));
+    let received = serde_json::to_string(&requests.last().unwrap().messages).unwrap();
+    for model in invalid {
+        assert!(received.contains(&format!("Unknown or unavailable subagent model '{model}'")), "{received}");
+    }
+    assert!(received.contains("provider/model"));
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_fork_rejects_conflicting_route_options_before_starting_child() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_low(tool_call_events("bad-fork", "subagent", json!({
