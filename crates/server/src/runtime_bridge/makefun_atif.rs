@@ -53,7 +53,7 @@ fn eligible_provider(row: &MsgRow) -> Option<String> {
     (!is_claude(p)).then(|| p.to_owned())
 }
 
-fn iso(ms: i64) -> String {
+pub(super) fn iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     let z = days + 719_468;
@@ -278,6 +278,33 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
     }))
 }
 
+/// 已生效（phase='applied'）的文件改动及写入后的全文；只取落在给定运行窗口内的。
+pub(super) fn load_changes(db: &Connection, root_dir: &std::path::Path, session_id: &str, windows: &[(i64, i64)]) -> rusqlite::Result<Vec<ChangeRow>> {
+    let mut changes = Vec::new();
+    let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='file.change' AND json_extract(payload_json,'$.phase')='applied' ORDER BY seq")?;
+    let evs = q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    for (at_ms, raw) in evs {
+        if !windows.iter().any(|(a, b)| at_ms >= *a && at_ms <= *b) {
+            continue;
+        }
+        let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
+        let (Some(after), Some(key)) = (p["after_blake3"].as_str(), p["path_key"].as_str()) else { continue };
+        let Ok(Some(bytes)) = harness_store::blobs::get_blob_with_conn(db, root_dir, after) else { continue };
+        let Ok(content) = String::from_utf8(bytes) else { continue };
+        let base = p["workspace_id"].as_str().unwrap_or("").replace('\\', "/");
+        let path = format!("{}/{}", base.trim_end_matches('/'), key.replace('\\', "/"));
+        changes.push(ChangeRow { at_ms, change_id: p["change_id"].as_str().unwrap_or("").to_owned(), path, content });
+    }
+    Ok(changes)
+}
+
+/// 某会话在 Claude 通道（backend 以 claude 开头）的运行窗口。
+pub(super) fn claude_windows(db: &Connection, session_id: &str) -> rusqlite::Result<Vec<(i64, i64)>> {
+    let mut q = db.prepare("SELECT started_at_ms, COALESCE(ended_at_ms, 9000000000000000) FROM run WHERE session_id=?1 AND backend_id LIKE 'claude%' ORDER BY started_at_ms")?;
+    let rows = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// 从库里取出一个会话的导出数据：只取非 Claude 通道运行窗口里的消息。
 /// Pull one session's export data: only messages inside non-Claude run windows.
 pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_id: &str) -> rusqlite::Result<Option<ExportInput>> {
@@ -323,21 +350,7 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
     for item in q.query_map([session_id], |r| Ok(UsageRow { at_ms: r.get(0)?, provider: r.get::<_, Option<String>>(1)?.unwrap_or_default(), prompt: r.get(2)?, completion: r.get(3)?, cached: r.get(4)? }))? {
         usage.push(item?);
     }
-    let mut changes = Vec::new();
-    let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='file.change' AND json_extract(payload_json,'$.phase')='applied' ORDER BY seq")?;
-    let evs = q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-    for (at_ms, raw) in evs {
-        if !windows.iter().any(|(a, b)| at_ms >= *a && at_ms <= *b) {
-            continue;
-        }
-        let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
-        let (Some(after), Some(key)) = (p["after_blake3"].as_str(), p["path_key"].as_str()) else { continue };
-        let Ok(Some(bytes)) = harness_store::blobs::get_blob_with_conn(db, root_dir, after) else { continue };
-        let Ok(content) = String::from_utf8(bytes) else { continue };
-        let base = p["workspace_id"].as_str().unwrap_or("").replace('\\', "/");
-        let path = format!("{}/{}", base.trim_end_matches('/'), key.replace('\\', "/"));
-        changes.push(ChangeRow { at_ms, change_id: p["change_id"].as_str().unwrap_or("").to_owned(), path, content });
-    }
+    let changes = load_changes(db, root_dir, session_id, &windows)?;
     Ok(Some(ExportInput { session_id: session_id.to_owned(), parent_session_id: parent, cwd, rows, call_ms, call_end_ms, usage, changes }))
 }
 

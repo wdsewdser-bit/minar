@@ -18,8 +18,7 @@ const MAX_FIX_CHARS: usize = 1500;
 /// Backend-determined sessions: the caller's whole family, those with a locatable Claude session file.
 #[derive(Default, Debug)]
 pub(super) struct SessionPlan {
-    pub files: Vec<PathBuf>,
-    /// Minar 自己导出的 ATIF 轨迹（文件名, JSON 文本）；运行时写进临时目录，用完删除。
+    /// Minar 导出的 ATIF 轨迹（文件名, JSON 文本）：Claude 通道的回合由 jsonl 解析而来，其余通道的回合取自事件库；运行时写进临时目录，用完删除。
     pub atif: Vec<(String, String)>,
     pub skipped: Vec<String>,
     pub effort: Option<String>,
@@ -147,11 +146,30 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
     for id in ids {
         // Claude 通道的回合走 Claude 的 jsonl（只定位路径）；其余通道的回合由 Minar 导出 ATIF。两者时间段不重叠。
         let mut included = false;
+        let prefix = repo.map(|r| format!("{}/", norm_path(&r.to_string_lossy())));
+        let keep_repo = |changes: &mut Vec<super::makefun_atif::ChangeRow>| {
+            if let Some(prefix) = &prefix {
+                changes.retain(|c| norm_path(&c.path).starts_with(prefix.as_str()));
+            }
+        };
         if let (Some(u), Some(p)) = (claude_uuid(db, &id), &projects) {
             match locate_session_file(p, &u) {
                 Some(file) => {
-                    plan.files.push(file);
-                    included = true;
+                    // Claude 通道的回合：解析 jsonl（只用代码，不输出内容），把 Minar 的文件改动挂到发起它的 run_code 调用上。
+                    let (parent, cwd): (Option<String>, String) = db
+                        .query_row("SELECT s.parent_session_id, COALESCE(w.path_display,'') FROM session s LEFT JOIN workspace w ON w.id=s.workspace_id WHERE s.id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .unwrap_or((None, String::new()));
+                    let windows = super::makefun_atif::claude_windows(db, &id).unwrap_or_default();
+                    let mut changes = super::makefun_atif::load_changes(db, root_dir, &id, &windows).unwrap_or_default();
+                    keep_repo(&mut changes);
+                    match super::makefun_claude::build_claude_atif(&file, &id, parent.as_deref(), &cwd, &changes) {
+                        Some((doc, stats)) => {
+                            plan.atif.push((format!("minar-{id}.claude.atif.json"), doc.to_string()));
+                            plan.family_notes.push(format!("{id}: Claude 会话导出为 ATIF（assistant {} 条，用户输入 {} 条，派生写入 {}，丢弃归属不唯一的改动 {}）", stats.assistant, stats.user, stats.derived, stats.dropped_changes));
+                            included = true;
+                        }
+                        None => plan.skipped.push(format!("{id}: Claude 会话文件无可导出的回合")),
+                    }
                 }
                 None => plan.skipped.push(format!("{id}: Claude 会话文件未找到")),
             }
@@ -173,6 +191,22 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
         }
     }
     plan
+}
+
+/// bundle 的指令文件声明：Minar 的 Claude 通道只加载 project 级设置（cwd 里的 CLAUDE.md 等），不读用户级配置。
+/// 工作区里有 CLAUDE.md / AGENTS.md 就逐个 --context 带上；没有任何指令文件才声明 --instructions none；有 .claude 目录则不替模型下结论。
+pub(super) fn instruction_args(workspace: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    for name in ["CLAUDE.md", "AGENTS.md"] {
+        let p = workspace.join(name);
+        if p.is_file() {
+            args.extend(["--context".to_owned(), p.to_string_lossy().into_owned()]);
+        }
+    }
+    if args.is_empty() && !workspace.join(".claude").exists() {
+        args.extend(["--instructions".to_owned(), "none".to_owned()]);
+    }
+    args
 }
 
 /// 会话记录类失败写入 meta makefun:last_failure（与 auto_makefun 的 makefun_failure 同一个键，设置页可见）。
@@ -496,7 +530,7 @@ fn fail(log: &mut Log, commit: Option<&str>, mode: &str, error: &str) -> Value {
 pub(super) fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
     let mut v = deliver_inner(args, cfg, cancelled)?;
     if let (Some(plan), Some(o)) = (&cfg.sessions, v.as_object_mut()) {
-        o.insert("sessions_included".into(), json!(plan.files.len() + plan.atif.len()));
+        o.insert("sessions_included".into(), json!(plan.atif.len()));
         o.insert("sessions_skipped".into(), json!(plan.skipped.len()));
     }
     Ok(v)
@@ -529,8 +563,7 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
         for n in &plan.family_notes {
             log.add("family included", n);
         }
-        let mut names: Vec<String> = plan.files.iter().map(|p| p.display().to_string()).collect();
-        names.extend(plan.atif.iter().map(|(n, _)| format!("(minar atif) {n}")));
+        let names: Vec<String> = plan.atif.iter().map(|(n, _)| format!("(minar atif) {n}")).collect();
         log.add("sessions included", &names.join("\n"));
     }
 
@@ -599,15 +632,12 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     // 3. bundle：会话由后端显式给出，不让 kit 自动发现。
     let mut bundle_args: Vec<String> = vec!["bundle".into(), "--repo".into(), r.clone(), "--out".into(), b.clone(), "--redact-secret-file".into(), s.clone(), "--json".into()];
     if let Some(plan) = &cfg.sessions {
-        if plan.files.is_empty() && plan.atif.is_empty() {
+        if plan.atif.is_empty() {
             let mut v = fail(&mut log, Some(&commit), mode, SESSION_MSG);
             v["session_notice"] = json!(SESSION_MSG);
             return Ok(v);
         }
         bundle_args.push("--no-discover".into());
-        for f in &plan.files {
-            bundle_args.extend(["--session".into(), f.to_string_lossy().into_owned()]);
-        }
         for (name, doc) in &plan.atif {
             let p = tmp.0.join(name);
             if let Err(e) = std::fs::write(&p, doc) {
@@ -618,6 +648,9 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
         if let (false, Some(m)) = (plan.atif.is_empty(), &plan.mcp_server) {
             // ATIF 不带 MCP 记录，要显式声明 Claude 会话用过的同一个 "harness" stdio 服务器。
             bundle_args.extend(["--mcp".into(), m.clone()]);
+        }
+        if let Some(ws) = repo.parent() {
+            bundle_args.extend(instruction_args(ws));
         }
         if let Some(e) = &plan.effort {
             bundle_args.extend(["--effort".into(), e.clone()]);
@@ -699,6 +732,12 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 最小的合法 Claude jsonl：一条用户输入加一条 assistant 消息。
+    const VALID_JSONL: &str = concat!(
+        r#"{"type":"user","uuid":"u","sessionId":"s","timestamp":"2026-12-15T05:00:01.000Z","message":{"role":"user","content":"hi"}}"#, "\n",
+        r#"{"type":"assistant","uuid":"a","sessionId":"s","timestamp":"2026-12-15T05:00:02.000Z","message":{"id":"m","model":"claude-x","usage":{"input_tokens":1,"output_tokens":1},"content":[{"type":"text","text":"ok"}]}}"#, "\n",
+    );
 
     const FAKE_CLI: &str = r#"
 import fs from 'node:fs';
@@ -783,16 +822,14 @@ if (a[0] === 'bundle') {
     #[test]
     fn explicit_sessions_are_passed_with_no_discover_and_counted() {
         let mut fx = fixture(ok_report(), |_| {});
-        let sf = fx._tmp.path().join("s1.jsonl");
-        std::fs::write(&sf, "x").unwrap();
-        fx.cfg.sessions = Some(SessionPlan { files: vec![sf.clone()], atif: vec![("minar-x.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()), family_notes: vec!["家族 x：测试".into()], mcp_server: Some("harness=stdio:node /x/harness-tools.mjs".into()) });
+        fx.cfg.sessions = Some(SessionPlan { atif: vec![("minar-x.claude.atif.json".into(), "{}".into()), ("minar-y.atif.json".into(), "{}".into())], skipped: vec!["c: 非 Claude 通道，未包含".into()], effort: Some("high".into()), family_notes: vec!["家族 x：测试".into()], mcp_server: Some("harness=stdio:node /x/harness-tools.mjs".into()) });
         let v = call(&fx, "check");
         assert_eq!(v["ok"], true);
         assert_eq!(v["sessions_included"], 2);
         assert_eq!(v["sessions_skipped"], 1);
         let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
         let bundle = calls.lines().find(|l| l.starts_with("bundle ")).unwrap();
-        assert!(bundle.contains("--no-discover") && bundle.contains("--session") && bundle.contains("s1.jsonl") && bundle.contains("--effort high") && bundle.contains("minar-x.atif.json") && bundle.contains("--mcp harness=stdio:node /x/harness-tools.mjs"));
+        assert!(bundle.contains("--no-discover") && bundle.contains("--session") && bundle.contains("--effort high") && bundle.contains("minar-x.claude.atif.json") && bundle.contains("minar-y.atif.json") && !bundle.contains(".jsonl") && bundle.contains("--mcp harness=stdio:node /x/harness-tools.mjs"));
         // 导出文件在临时目录，用完删除，且不进日志。
         let log0 = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
         assert!(!log0.contains("\"{}\""));
@@ -824,10 +861,10 @@ if (a[0] === 'bundle') {
         let proj = dir.path().join("projects/p1");
         std::fs::create_dir_all(&proj).unwrap();
         for u in ["aaaa-1111", "cccc-3333"] {
-            std::fs::write(proj.join(format!("{u}.jsonl")), "").unwrap();
+            std::fs::write(proj.join(format!("{u}.jsonl")), VALID_JSONL).unwrap();
         }
         let plan = plan_sessions(&db, dir.path(), "root", Some(dir.path()), None);
-        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.atif.len(), 2);
         assert_eq!(plan.skipped.len(), 2); // kid 文件缺失 + codex-kid 非 Claude
         assert_eq!(plan.effort.as_deref(), Some("high"));
         assert!(plan.skipped.iter().any(|s| s.contains("codex-kid") && s.contains("未包含")));
@@ -859,23 +896,36 @@ if (a[0] === 'bundle') {
         let proj = dir.path().join("projects/p");
         std::fs::create_dir_all(&proj).unwrap();
         for u in ["aaaa-1", "aaaa-2", "bbbb-1", "cccc-1", "cccc-2"] {
-            std::fs::write(proj.join(format!("{u}.jsonl")), "").unwrap();
+            std::fs::write(proj.join(format!("{u}.jsonl")), VALID_JSONL).unwrap();
         }
         let repo = Path::new("d:/make.fun/w/comp/repo");
         let authors = repo_authors(&db, repo).unwrap();
         assert_eq!(authors, vec![("a1".to_owned(), 2), ("b".to_owned(), 1)]);
         let plan = plan_sessions(&db, dir.path(), "b", Some(dir.path()), Some(repo));
-        let names: Vec<String> = plan.files.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> = plan.atif.iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(names.len(), 3, "{names:?}");
-        for n in ["aaaa-1.jsonl", "aaaa-2.jsonl", "bbbb-1.jsonl"] {
+        for n in ["minar-a.claude.atif.json", "minar-a1.claude.atif.json", "minar-b.claude.atif.json"] {
             assert!(names.contains(&n.to_owned()), "{n} missing");
         }
-        assert!(!names.iter().any(|n| n.starts_with("cccc")));
+        assert!(!names.iter().any(|n| n.starts_with("minar-c")));
         assert!(plan.family_notes.iter().any(|n| n.contains("a1") && n.contains("2 个仓库文件")));
         assert!(plan.family_notes.iter().any(|n| n.contains("b 写过 1 个仓库文件")));
         // 不给 repo 时只带调用者自己的家族。
         let solo = plan_sessions(&db, dir.path(), "b", Some(dir.path()), None);
-        assert_eq!(solo.files.len(), 1);
+        assert_eq!(solo.atif.len(), 1);
+    }
+
+    #[test]
+    fn instruction_args_follow_what_the_workspace_really_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(instruction_args(dir.path()), vec!["--instructions", "none"]);
+        std::fs::write(dir.path().join("CLAUDE.md"), "x").unwrap();
+        let a = instruction_args(dir.path());
+        assert_eq!(a[0], "--context");
+        assert!(a[1].ends_with("CLAUDE.md"));
+        let other = tempfile::tempdir().unwrap();
+        std::fs::create_dir(other.path().join(".claude")).unwrap();
+        assert!(instruction_args(other.path()).is_empty());
     }
 
     #[test]
@@ -1009,7 +1059,7 @@ if (a[0] === 'bundle') {
                 format!("harness=stdio:{} {}", node.to_string_lossy(), harness_process::path_for_node(&s).to_string_lossy())
             });
             println!("MCP {:?}", plan.mcp_server);
-            println!("PLAN jsonl={} atif={} skipped={} effort={:?}", plan.files.len(), plan.atif.len(), plan.skipped.len(), plan.effort);
+            println!("PLAN jsonl={} atif={} skipped={} effort={:?}", 0, plan.atif.len(), plan.skipped.len(), plan.effort);
             cfg.sessions = Some(plan);
         }
         let v = deliver(&json!({ "competition": slug, "repo": repo, "mode": "check" }), &cfg, &|| false).unwrap();
