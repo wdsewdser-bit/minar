@@ -1495,6 +1495,12 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   content: ""; position: absolute; z-index: -1; left: calc(6px + 1px + var(--act-pad-x) + var(--act-dot-col) / 2 - 0.5px);
   top: 16px; bottom: 16px; width: 1px; background: var(--line);
 }
+/* 展开后组头吸顶，步骤在限高区域内滚动 / When open the header sticks and steps scroll inside a bounded area. */
+.fold.act.flow-group[open] > summary { position: sticky; top: 0; z-index: 2; background: var(--surface); }
+.fold.act .fold.act.flow-group[open] > summary { background: var(--bg); }
+.fold.act.flow-group[open] > summary:hover { background: linear-gradient(var(--hover), var(--hover)), var(--surface); }
+.fold.act .fold.act.flow-group[open] > summary:hover { background: linear-gradient(var(--hover), var(--hover)), var(--bg); }
+.fold.act > .flow-group-body { max-height: 60vh; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .fold.act > .flow-group-body .act-dot.is-stopped::before { background: var(--bg); }
 .fold.act .group-fail-badge { padding: 0 7px; border-radius: 999px; background: var(--danger-soft); font-size: var(--fs-xs); }
 .flow-group-alerts { margin-left: 0; padding-left: 0; }
