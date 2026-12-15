@@ -32,13 +32,19 @@ struct NativeParked {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     persistent: Option<HotPersistentState>,
     live: TurnLiveState,
-    user: turns::HotUserEpilogue,
+    // Exactly one of these owns the turn's terminal: a user input, or a private
+    // background API subagent whose original job/notification must still complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<turns::HotUserEpilogue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    child: Option<subagent::api::HotChild>,
 }
 pub(super) struct NativePrepared {
     actor: ActorHandoff,
     live: TurnLiveState,
     handle: SessionActorHandle,
-    user: Arc<turns::UserEpilogue>,
+    user: Option<Arc<turns::UserEpilogue>>,
+    child: Option<subagent::api::PreparedChild>,
 }
 pub(super) struct Prepared {
     actor: ActorHandoff,
@@ -86,7 +92,9 @@ fn decode(bytes: &[u8]) -> Hot<Manifest> {
     }
     if m.native_turns.iter().any(|t| !t.actor.is_native_boundary()
         || t.live.session_id != t.actor.session_id.as_str() || t.live.hot_persist_failed
-        || t.actor.is_hot_persistent() != t.persistent.is_some()) {
+        || t.actor.is_hot_persistent() != t.persistent.is_some()
+        || t.user.is_some() == t.child.is_some()
+        || t.child.as_ref().is_some_and(|c| c.child_id != t.actor.session_id.as_str())) {
         return Err("invalid native turn continuation".into());
     }
     validate_child_waits(&m.turns)?;
@@ -201,16 +209,25 @@ impl RuntimeService {
         // an AGY child, a preparatory step or an idle lead finalizing member results stays
         // a blocker even if some other Claude session is already parked.
         let children = self.registry.hot_child_actors();
-        let mut unsettled: Vec<String> = self.registry.subagent_runs.lock().unwrap().keys()
-            .filter(|sid| {
-                !children.iter().any(|(child, _, _)| child == *sid)
-                    || !live.iter().any(|(active, _)| active == *sid)
-            })
+        // Subagents that own a hot-capable actor are parked and carried over like any other turn.
+        // Only a child with no migratable owner (foreground, team member/lead/resident, or a Claude
+        // transport that cannot re-attach) genuinely blocks, and the reason says so.
+        let runs: Vec<String> = self.registry.subagent_runs.lock().unwrap().keys().cloned().collect();
+        let mut stuck: Vec<String> = runs.iter()
+            .filter(|sid| !children.iter().any(|(child, _, _)| child == *sid))
             .map(|sid| format!("session_id={sid} kind=subagent"))
             .collect();
-        if !unsettled.is_empty() {
-            unsettled.sort();
-            return Ok(Some(format!("subagent job has not settled: {}", blocker_detail(&unsettled))));
+        if !stuck.is_empty() {
+            stuck.sort();
+            return Ok(Some(format!("subagent cannot be hot-migrated: {}", blocker_detail(&stuck))));
+        }
+        let mut waiting: Vec<String> = runs.iter()
+            .filter(|sid| !live.iter().any(|(active, _)| active == *sid))
+            .map(|sid| format!("session_id={sid} kind=subagent"))
+            .collect();
+        if !waiting.is_empty() {
+            waiting.sort();
+            return Ok(Some(format!("subagent has not reached a step boundary: {}", blocker_detail(&waiting))));
         }
         if !self.registry.prefetch_controls.lock().unwrap().is_empty() {
             return Ok(Some("prefetch has not settled".to_owned()));
@@ -413,13 +430,19 @@ impl RuntimeService {
                         actor.mark_hot_persistent();
                         Some(state)
                     } else { None };
-                    let user = self.hot_user_epilogue(&sid, actor.input_id())?;
+                    let (user, child) = if self.registry.hot_child_actors().iter().any(|(c, _, _)| c == &sid) {
+                        let child = self.registry.hot_child_snapshot(&sid)
+                            .ok_or("native child supervisor stopped before the fence")?;
+                        (None, Some(child))
+                    } else {
+                        (Some(self.hot_user_epilogue(&sid, actor.input_id())?), None)
+                    };
                     let live = self.registry.run_live_states.lock().unwrap()
                         .get(actor.run_id().as_str())
                         .map(|state| state.lock().unwrap().clone())
                         .filter(|state| !state.hot_persist_failed)
                         .ok_or("native run persistence did not settle")?;
-                    native_turns.push(NativeParked { actor, persistent, live, user });
+                    native_turns.push(NativeParked { actor, persistent, live, user, child });
                 } else if handle.hot_snapshot(id).await.map_err(serr)?.is_some() {
                     return Err("unregistered running actor".into());
                 }
@@ -652,12 +675,21 @@ impl RuntimeService {
                 }
             }
             let sid = actor.session_id.as_str();
-            let handle = self.ensure_session(sid).map_err(serr)?;
+            let (handle, user, child) = match (turn.user, turn.child) {
+                (_, Some(child)) => {
+                    let owner = self.hot_prepare_child(child)?;
+                    (owner.handle.clone(), None, Some(owner))
+                }
+                (Some(user), None) => {
+                    let handle = self.ensure_session(sid).map_err(serr)?;
+                    (handle, Some(self.restore_user_epilogue(sid, user)?), None)
+                }
+                (None, None) => return Err("native turn has no completion supervisor".into()),
+            };
             if handle.snapshot().await.map_err(serr)?.state != harness_runtime::actor::SessionActorState::Idle {
                 return Err("candidate native session was not idle".into());
             }
-            let user = self.restore_user_epilogue(sid, turn.user)?;
-            native.push(NativePrepared { actor, live: turn.live, handle, user });
+            native.push(NativePrepared { actor, live: turn.live, handle, user, child });
         }
         *self.hot_native_prepared.lock().unwrap() = Some((manifest.deploy, native));
         *self.hot_prepared.lock().unwrap() = Some((manifest.deploy, prepared));
@@ -689,6 +721,14 @@ impl RuntimeService {
             if matches!(turn.supervisor, Supervisor::Child { .. }) {
                 // Detaching drops the old TurnReply; it is not a failed child or a reason
                 // to close the keeper-owned process. Mark this before detaching any actor.
+                self.registry.hot_detach_child(turn.actor.session_id.as_str())?;
+            }
+        }
+        for turn in &m.native_turns {
+            if turn.child.is_some() {
+                if self.registry.hot_child_snapshot(turn.actor.session_id.as_str()).is_none() {
+                    return Err("child supervisor stopped before commit".into());
+                }
                 self.registry.hot_detach_child(turn.actor.session_id.as_str())?;
             }
         }
@@ -750,7 +790,7 @@ impl RuntimeService {
     }
 
     async fn attach_native(&self, deploy: u64, turn: NativePrepared) -> Hot<()> {
-        let NativePrepared { actor, live, handle, user } = turn;
+        let NativePrepared { actor, live, handle, user, child } = turn;
         let sid = actor.session_id.0.clone();
         let input = actor.new_input_control();
         let cancel = CancellationToken::new();
@@ -765,8 +805,14 @@ impl RuntimeService {
         );
         let pending = turns::PendingSubmission::new(self.pending_submissions.clone(), sid.clone());
         let reply = handle.hot_attach_native(deploy, actor, cancel, input).await.map_err(serr)?;
-        let svc = self.clone();
-        tokio::spawn(async move { svc.finish_user_reply(sid, handle, user, pending, reply).await; });
+        match (user, child) {
+            (_, Some(child)) => self.hot_finish_child(child, pending, reply),
+            (Some(user), None) => {
+                let svc = self.clone();
+                tokio::spawn(async move { svc.finish_user_reply(sid, handle, user, pending, reply).await; });
+            }
+            (None, None) => return Err("native turn has no completion supervisor".into()),
+        }
         Ok(())
     }
 

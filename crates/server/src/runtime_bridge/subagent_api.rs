@@ -523,7 +523,11 @@ impl SessionToolRunner {
             timeout_at:None,dispatch_seq:None };
         let state=Arc::new(OwnedChild {saved:Mutex::new(saved),handle:handle.clone(),runner,execution:execution.clone(),phase:tokio::sync::watch::channel(DeadlineGate::Monitoring).0,detached});
         // Only callbacks whose caller can explicitly join the original UUID can cross.
-        if is_claude && registry.manages_child_handoffs() && (dispatch.background.is_some() || self.hot_child_replies.lock().unwrap().contains_key(dispatch.call_id.as_str())) {
+        // A plain background API subagent has no live caller to rejoin: its terminal is the job
+        // notification, which the same HotChild snapshot re-issues on the new version.
+        let native_background = !is_claude && dispatch.background.is_some() && team_job.is_none() && !team_lead
+            && dispatch.team_kind != Some(TeamKind::Resident);
+        if native_background || (is_claude && registry.manages_child_handoffs() && (dispatch.background.is_some() || self.hot_child_replies.lock().unwrap().contains_key(dispatch.call_id.as_str()))) {
             if let Some(slot)=registry.subagent_runs.lock().unwrap().get_mut(child_id) { slot.hot=Some(state.clone()); }
         }
         self.supervise_child(registry,state,dispatch.cancel,first_pending.take().expect("first pending"),First::Start(request)).await
@@ -998,11 +1002,12 @@ impl RuntimeService {
         let id=&saved.child_id;
         let permissions=if saved.job.is_some() {Arc::new(parent.permissions.for_background_child(&saved.parent_id,id))}
             else {parent.permissions.clone()};
+        let is_claude=r.settings.native_claude;
         let execution=Arc::new(Execution {team_lead:r.team_lead,resident:saved.resident,
-            claude:Some(ClaudeChild {team:r.team_job.is_some(),team_resume:r.team_resume,max_rollovers:r.settings.max_rollovers,
+            claude:is_claude.then(||ClaudeChild {team:r.team_job.is_some(),team_resume:r.team_resume,max_rollovers:r.settings.max_rollovers,
                 fork_catalog:r.fork_catalog.as_ref().map(|(id,tools)|crate::agy_mcp::PinnedBridgeCatalog { id:id.clone(),tools:tools.clone().into()}),
                 readonly:r.settings.readonly,parent_browser_enabled:r.parent_browser_enabled}),
-            meter:Some(ChildUsageMeter {store:self.store.clone(),parent:saved.parent_id.clone(),job:saved.job.as_ref().map(|(id,_)|id.clone()),
+            meter:is_claude.then(||ChildUsageMeter {store:self.store.clone(),parent:saved.parent_id.clone(),job:saved.job.as_ref().map(|(id,_)|id.clone()),
                 identity:json!({"call_id":t.call_id,"usage_request_key":t.usage_request_key,"trigger":t.trigger,"tier":t.resolved_tier,
                     "provider":t.resolved_provider,"model":t.resolved_model}),started_at:saved.started_at}),
             partial:Mutex::new(saved.partial.clone()),..Execution::default()});
