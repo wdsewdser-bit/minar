@@ -18,7 +18,7 @@ Errors and time: a rejected call throws an error with err.code (e.g. STALE_REVIS
 
 Working rules:
 - One program per phase: locate, read, edit and verify inside the same run_code call, joined with variables and if. When information is missing, keep looking in the same program instead of stopping after one lookup.
-- Batch as many ready, independent lookups and checks as practical in the same response. Use h.read_many for independent file excerpts, or Promise.all for other independent lookups. Aim for combined results within about 30% of the remaining context; size by output, not a fixed count. Order dependent steps, writes and shell commands.
+- Batch as many ready, independent lookups and checks as practical in the same response. Use h.read_many for independent file excerpts, or Promise.all for other independent lookups. Aim for combined results within about 30% of the remaining context; size by output, not a fixed count. Calls in one response run one at a time in the order you send them, so ordered steps (for example numbered items from a gate) are safe to send together. Order dependent steps, writes and shell commands.
 - When items need separate complete results or the task requires one call per item, send all ready independent calls together in the same assistant response, one item per call, up to 16. Do not split them into smaller batches or wait for another response between independent items.
 - Print excerpts by default, but include the full relevant text when required. Do not print an entire helper result object: content overlaps numbered_content and stdout overlaps output (applied_changes is already attached on completion).
 - Locate with h.grep / h.glob first, then read only the start..end range you need.
