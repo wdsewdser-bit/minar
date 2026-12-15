@@ -16,7 +16,7 @@ test('synthetic packet labels and intro agree with the production Claude handoff
   const [intro, ...parts] = packet('outside-last-eight').split(/\n\n(?=[A-Z])/);
   assert.ok(source.includes(JSON.stringify(intro)), 'update fixture for changed handoff intro');
   assert.equal(parts.length, 5);
-  const shape = '{INTRO}' + parts.map(part => '\n\n' + part.split('\n')[0] + '\n{}').join('');
+  const shape = '{INTRO}' + parts.map((part, i) => '\n\n' + part.split('\n')[0] + (i === 1 ? '\n{}{}' : '\n{}')).join('');
   assert.ok(source.includes(JSON.stringify(shape)), 'update fixture for changed handoff framing');
 });
 

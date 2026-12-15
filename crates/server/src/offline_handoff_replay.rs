@@ -31,7 +31,8 @@ pub fn compatible_wire_template() -> bool {
     // window.rs keeps the intro in a const and interpolates it as {INTRO}.
     let intro = format!("const INTRO: &str = \"{}\";", HANDOFF_INTRO.replace('\n', "\\n"));
     let template = std::iter::once("{INTRO}".to_owned())
-        .chain(HANDOFF_SECTIONS.iter().take(5).map(|(_, label)| format!("{label}{{}}")))
+        // The tower slot is followed by the optional standing block ({}{}); replay sizes ignore it.
+        .chain(HANDOFF_SECTIONS.iter().take(5).map(|(name, label)| if *name == "tower" { format!("{label}{{}}{{}}") } else { format!("{label}{{}}") }))
         .collect::<String>().replace('\n', "\\n");
     source.contains(&intro)
         && source.contains(&template)

@@ -1076,7 +1076,7 @@ mod patch_completeness_tests {
         assert_eq!(off.contains("persist:true"), cfg!(any(windows, target_os = "linux")));
         assert_eq!(off.contains("GNU /usr/bin/timeout"), cfg!(target_os = "linux"));
         assert_eq!(off.contains("pipefail:true"), !cfg!(windows));
-        assert!(off.contains("10% of the remaining context"));
+        assert!(off.contains("30% of the remaining context"));
         assert!(RUN_CODE_DESCRIPTION.contains("accept only workspace paths") && RUN_CODE_DESCRIPTION.contains("./.tmp/"));
         let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
             (|f| f.edit_by_string = true, "h.edit(path, [{old, new}])"),
