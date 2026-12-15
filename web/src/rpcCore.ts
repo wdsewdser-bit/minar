@@ -1282,9 +1282,42 @@ export async function sendComposerDraft(
   params: ComposerSendParams,
   onClear: () => void,
   commandId = randomUuid(),
+  retry: SendRetryOptions = {},
 ): Promise<boolean> {
   const trimmed = params.text.trim();
   if (!trimmed && !params.attachments?.length) return false;
+  const started = Date.now();
+  const maxMs = retry.maxMs ?? SEND_RETRY_MAX_MS;
+  const sleep = retry.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await sendTurnOnce(client, params, trimmed, commandId);
+      break;
+    } catch (err) {
+      // Same command id every time: the server replays an already-accepted send.
+      const retryable = (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError;
+      const delay = Math.min(500 * 2 ** attempt, 8000);
+      if (!retryable || Date.now() - started + delay > maxMs) throw err;
+      retry.onWaiting?.();
+      await sleep(delay);
+    }
+  }
+  onClear();
+  return true;
+}
+
+/** Total time a send keeps retrying a hot-deploy drain or lost connection before it fails. */
+export const SEND_RETRY_MAX_MS = 120_000;
+export interface SendRetryOptions {
+  maxMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** Called before each wait so the UI can show "deploy switching, will send shortly". */
+  onWaiting?: () => void;
+}
+
+async function sendTurnOnce(
+  client: HarnessRpcClient, params: ComposerSendParams, trimmed: string, commandId: string,
+): Promise<void> {
   await client.mutate("turn.send", {
     session_id: params.session_id,
     expected_seq: params.expected_seq,
@@ -1294,8 +1327,6 @@ export async function sendComposerDraft(
     ...(params.tier_override ? {tier_override:params.tier_override} : {}),
     ...(params.model_override ? {model_override:params.model_override} : {}),
   }, { dedupeKey: `turn.send:${commandId}`, commandId });
-  onClear();
-  return true;
 }
 
 // Stop must work without the timeline socket. A lost HTTP reply is retried

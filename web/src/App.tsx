@@ -1086,7 +1086,9 @@ export function App() {
       try {
         await sendComposerDraft(client, attempt.params, () => {
           if (sendOwner === draftOwner) composerDrafts.confirm(draft, attachmentDrafts.remove);
-        }, attempt.commandId);
+        }, attempt.commandId, {
+          onWaiting: () => { if (sendOwner === draftOwner) setActionFeedback("部署切换中，稍后自动发送"); },
+        });
         if (sendOwner !== draftOwner) return;
         remember(false);
         setActionFeedback(prev => prev === SLOW_SEND_HINT || prev === blockedSendMessage("sending") ? "" : prev);

@@ -101,8 +101,34 @@ impl Drop for PendingSubmission {
 }
 
 impl RuntimeService {
+    /// Wait (bounded, no polling) for an in-progress hot drain to end. Never call while holding
+    /// update_gate. Err means the drain outlasted the bound or the switch is still pending.
+    pub(crate) async fn wait_hot_drain(&self) -> Result<()> {
+        let limit = Duration::from_millis(self.hot_drain_wait_ms.load(Ordering::Relaxed));
+        let wait = async {
+            loop {
+                let notified = self.hot_drain_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.hot_drain.load(Ordering::Acquire) { return; }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(limit, wait).await.map_err(|_| Error::rpc(-32006, "HOT_DEPLOY_DRAINING"))
+    }
+
+    /// Take update_gate only when no drain is active; waits outside the lock and re-checks after.
+    pub(crate) async fn lock_gate_undrained(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        loop {
+            self.wait_hot_drain().await?;
+            let guard = self.update_gate.clone().lock_owned().await;
+            if !self.hot_drain.load(Ordering::Acquire) { return Ok(guard); }
+            drop(guard);
+        }
+    }
+
     pub async fn turn_send(&self, device: &Device, params: Value) -> Result<Value> {
-        if self.hot_drain.load(Ordering::Acquire) { return Err(Error::rpc(-32006, "HOT_DEPLOY_DRAINING")); }
+        self.wait_hot_drain().await?;
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;
 
         let session_id = params
@@ -157,8 +183,7 @@ impl RuntimeService {
         }).await?;
         // The global gate only covers admission. Cold start (session history replay) above ran
         // under the per-session init lock, so it never blocks other sessions' sends.
-        let update_guard = self.update_gate.clone().lock_owned().await;
-        if self.hot_drain.load(Ordering::Acquire) { return Err(Error::rpc(-32006, "HOT_DEPLOY_DRAINING")); }
+        let update_guard = self.lock_gate_undrained().await?;
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
