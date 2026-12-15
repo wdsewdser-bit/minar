@@ -378,6 +378,43 @@ impl ProviderRegistry {
     }
 }
 
+/// 已注册的密钥来源（弱引用）：脱敏用，makefun_deliver 从这里取供应商 key。
+/// Registered secret sources (weak): used for redaction by makefun_deliver.
+static SECRET_SOURCES: Mutex<Vec<(std::sync::Weak<Catalog>, std::sync::Weak<harness_providers::decision::DecisionBackend>)>> = Mutex::new(Vec::new());
+
+pub(crate) fn register_secret_source(catalog: &Arc<Catalog>, decision: &Arc<harness_providers::decision::DecisionBackend>) {
+    if let Ok(mut v) = SECRET_SOURCES.lock() {
+        v.retain(|(c, _)| c.strong_count() > 0);
+        v.push((Arc::downgrade(catalog), Arc::downgrade(decision)));
+    }
+}
+
+/// Minar 已知的全部密钥值：供应商配置（直存或环境引用）、决策 key 槽、进程里名字带 KEY/TOKEN/SECRET 的变量。
+/// Every secret value Minar knows: provider keys (stored or env-referenced), decision key slots, and key-like process env vars.
+pub(crate) fn known_secrets() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let sources: Vec<_> = SECRET_SOURCES.lock().map(|v| v.iter().filter_map(|(c, d)| Some((c.upgrade()?, d.upgrade()))).collect()).unwrap_or_default();
+    for (catalog, decision) in sources {
+        let specs: Vec<ProviderConfig> = catalog.specs.lock().map(|s| s.values().cloned().collect()).unwrap_or_default();
+        out.extend(specs.iter().filter_map(|p| catalog.key(p)));
+        if let Some(d) = decision {
+            let prefix = d.stored_config().api_key_env;
+            let prefix = if prefix.is_empty() { "GEMINI_API_KEY".to_owned() } else { prefix };
+            out.extend(harness_providers::catalog::user_key_names(&prefix).iter().filter_map(|n| user_key(n)));
+        }
+    }
+    for (name, value) in std::env::vars() {
+        let n = name.to_ascii_uppercase();
+        if n.contains("API_KEY") || n.contains("TOKEN") || n.contains("SECRET") || n.ends_with("_KEY") {
+            out.push(value);
+        }
+    }
+    out.retain(|s| !s.trim().is_empty());
+    out.sort();
+    out.dedup();
+    out
+}
+
 impl Catalog {
     fn key(&self, p: &ProviderConfig) -> Option<String> {
         if direct(p) {

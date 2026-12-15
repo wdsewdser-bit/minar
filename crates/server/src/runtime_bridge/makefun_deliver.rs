@@ -1,0 +1,681 @@
+//! h.makefun_deliver：一次调用完成 make.fun 出件（脱敏、打包、检查、可选提交）。
+//! h.makefun_deliver: one call to deliver a make.fun entry (redact, bundle, check, optionally submit).
+//! 模型不读会话记录；kit 的原始输出只进日志文件，返回给模型的结果只含结论和作品类修复说明。
+//! The model never reads transcripts; raw kit output goes to a log file only.
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use harness_tools::ToolsError;
+use serde_json::{json, Value};
+
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
+const SESSION_MSG: &str = "会话记录检查未通过，已记录并通知用户";
+const STRICT_MSG: &str = "本场需要录制，已转人工";
+const MAX_FIX_CHARS: usize = 1500;
+
+pub(super) struct DeliverConfig {
+    pub keypair: PathBuf,
+    pub log_dir: PathBuf,
+    pub secrets: Vec<String>,
+    pub timeout: Duration,
+    pub node: String,
+}
+
+impl DeliverConfig {
+    /// 生产配置：.auto 目录取仓库祖先里含 keypair 的那个，否则 MAKEFUN_AUTO_DIR / D:/Make.fun/.auto。
+    pub fn production(repo: &Path, secrets: Vec<String>) -> Self {
+        let auto = find_auto_dir(repo);
+        Self {
+            keypair: auto.join("makefun-keypair.json"),
+            log_dir: auto.join("deliver-logs"),
+            secrets,
+            timeout: TOTAL_TIMEOUT,
+            node: "node".to_owned(),
+        }
+    }
+}
+
+fn find_auto_dir(repo: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("MAKEFUN_AUTO_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    for dir in repo.ancestors().skip(1) {
+        let cand = dir.join(".auto");
+        if cand.join("makefun-keypair.json").is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from("D:/Make.fun/.auto")
+}
+
+pub(super) fn repo_arg(args: &Value) -> Result<PathBuf, ToolsError> {
+    let repo = args["repo"].as_str().filter(|s| !s.trim().is_empty());
+    repo.map(PathBuf::from)
+        .ok_or_else(|| ToolsError::InvalidArgument("makefun_deliver: 'repo' is required".into()))
+}
+
+fn bad(msg: &str) -> ToolsError {
+    ToolsError::InvalidArgument(format!("makefun_deliver: {msg}"))
+}
+
+struct StepOut {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+    cancelled: bool,
+}
+
+fn run_step(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<StepOut> {
+    let mut child = harness_process::command(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut out = child.stdout.take().expect("piped");
+    let mut err = child.stderr.take().expect("piped");
+    let t_out = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = out.read_to_end(&mut b);
+        b
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = err.read_to_end(&mut b);
+        b
+    });
+    let (mut timed_out, mut was_cancelled) = (false, false);
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break Some(s);
+        }
+        if cancelled() {
+            was_cancelled = true;
+        } else if Instant::now() >= deadline {
+            timed_out = true;
+        }
+        if timed_out || was_cancelled {
+            harness_process::kill_process_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = String::from_utf8_lossy(&t_out.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&t_err.join().unwrap_or_default()).into_owned();
+    Ok(StepOut { code: status.and_then(|s| s.code()), stdout, stderr, timed_out, cancelled: was_cancelled })
+}
+
+/// 临时目录守卫：Drop 时连同 secret 文件和 bundle 一起删除。
+/// Temp dir guard: removed on drop, secret file and bundle included.
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn unique_temp_dir() -> std::io::Result<TempDir> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("minar-makefun-deliver-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(TempDir(dir))
+}
+
+/// 一行一个值（kit 的 --redact-secret-file 格式）：去重，丢掉过短值，值内换行拆成多行。
+/// One value per line (the kit's --redact-secret-file format).
+pub(super) fn assemble_secret_lines(keypair_text: Option<&str>, extra: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut push = |s: &str| {
+        for l in s.lines() {
+            let l = l.trim();
+            if l.len() >= 8 && !lines.iter().any(|x| x == l) {
+                lines.push(l.to_owned());
+            }
+        }
+    };
+    if let Some(text) = keypair_text {
+        match serde_json::from_str::<Value>(text) {
+            Ok(v) => {
+                push(&v.to_string());
+                fn leaves(v: &Value, out: &mut Vec<String>) {
+                    match v {
+                        Value::String(s) => out.push(s.clone()),
+                        Value::Array(a) => a.iter().for_each(|x| leaves(x, out)),
+                        Value::Object(o) => o.values().for_each(|x| leaves(x, out)),
+                        _ => {}
+                    }
+                }
+                let mut strs = Vec::new();
+                leaves(&v, &mut strs);
+                strs.iter().for_each(|s| push(s));
+            }
+            Err(_) => push(text),
+        }
+    }
+    extra.iter().for_each(|s| push(s));
+    lines
+}
+
+fn write_secret_file(path: &Path, lines: &[String]) -> std::io::Result<()> {
+    std::fs::write(path, lines.join("\n") + "\n")
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+    let out = harness_process::command("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git failed to start: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn discover_kit(repo: &Path) -> Option<PathBuf> {
+    for dir in repo.ancestors().skip(1).take(3) {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        let mut names: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        names.sort();
+        for p in names {
+            let is_kit = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with("-kit") || n == "kit");
+            if is_kit && p.join("cli/makefun.mjs").is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn is_strict(kit: &Path) -> bool {
+    std::fs::read_to_string(kit.join("competition.yaml")).is_ok_and(|text| {
+        text.lines().any(|l| {
+            let l = l.trim();
+            l.strip_prefix("strict_transcripts:")
+                .is_some_and(|v| v.split('#').next().unwrap_or("").trim().eq_ignore_ascii_case("true"))
+        })
+    })
+}
+
+fn parse_json(text: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(text.trim()) {
+        return Some(v);
+    }
+    let (a, b) = (text.find('{')?, text.rfind('}')?);
+    serde_json::from_str(text.get(a..=b)?).ok()
+}
+
+/// 会话记录类检查项：模型不能看到修复说明。
+/// Transcript-class checks: their fix text never reaches the model.
+pub(super) fn is_session_check(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    id.starts_with("thinking_")
+        || id.starts_with("transcripts_")
+        || ["session", "transcript", "recording"].iter().any(|w| id.contains(w))
+}
+
+pub(super) struct Classified {
+    pub work: Vec<Value>,
+    pub session_failed: bool,
+}
+
+pub(super) fn classify_checks(report: &Value) -> Classified {
+    let mut work = Vec::new();
+    let mut session_failed = false;
+    for c in report["checks"].as_array().into_iter().flatten() {
+        if c["status"] != "fail" {
+            continue;
+        }
+        let id = c["check"].as_str().unwrap_or("unknown");
+        if is_session_check(id) {
+            session_failed = true;
+            continue;
+        }
+        let fix = c["fix"].as_str().or_else(|| c["reason"].as_str()).unwrap_or("");
+        let fix: String = fix.chars().take(MAX_FIX_CHARS).collect();
+        work.push(json!({ "check": id, "fix": fix }));
+    }
+    Classified { work, session_failed }
+}
+
+fn find_id(v: &Value) -> Option<String> {
+    let keys = ["submission_id", "entry_id", "id"];
+    let get = |o: &Value| keys.iter().find_map(|k| o[k].as_str().map(str::to_owned));
+    if let Some(id) = get(v) {
+        return Some(id);
+    }
+    v.as_object()?.values().filter(|x| x.is_object()).find_map(get)
+}
+
+fn stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // civil-from-days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+struct Log {
+    path: PathBuf,
+    text: String,
+    secrets: Vec<String>,
+}
+impl Log {
+    fn add(&mut self, title: &str, body: &str) {
+        let mut body = body.to_owned();
+        for s in &self.secrets {
+            body = body.replace(s.as_str(), "[REDACTED]");
+        }
+        self.text.push_str(&format!("==== {title}\n{body}\n"));
+    }
+    fn flush(&self) {
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&self.path, &self.text);
+    }
+    fn path(&self) -> String {
+        self.path.to_string_lossy().replace('\\', "/")
+    }
+}
+
+fn fail(log: &mut Log, commit: Option<&str>, mode: &str, error: &str) -> Value {
+    log.add("result", error);
+    log.flush();
+    let mut v = json!({ "ok": false, "mode": mode, "error": error, "log": log.path() });
+    if let Some(c) = commit {
+        v["commit"] = json!(c);
+    }
+    v
+}
+
+pub(super) fn deliver(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool) -> Result<Value, ToolsError> {
+    let slug = args["competition"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| bad("'competition' is required"))?;
+    if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(bad("'competition' must be a slug"));
+    }
+    let mode = args["mode"].as_str().unwrap_or("check");
+    if mode != "check" && mode != "submit" {
+        return Err(bad("'mode' must be \"check\" or \"submit\""));
+    }
+    let repo = repo_arg(args)?;
+    let repo = repo.canonicalize().map_err(|_| bad("'repo' does not exist"))?;
+    let repo = PathBuf::from(repo.to_string_lossy().trim_start_matches(r"\\?\"));
+    let title = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty());
+
+    let mut log = Log {
+        path: cfg.log_dir.join(format!("{}-{slug}.log", stamp())),
+        text: String::new(),
+        secrets: cfg.secrets.clone(),
+    };
+    log.add("request", &format!("competition={slug} mode={mode} repo={}", repo.display()));
+
+    // 1. 工作区必须干净（含未跟踪文件），取 HEAD。
+    let status = match git(&repo, &["status", "--porcelain", "--untracked-files=normal"]) {
+        Ok(s) => s,
+        Err(e) => return Ok(fail(&mut log, None, mode, &format!("无法读取仓库状态：{e}"))),
+    };
+    if !status.trim().is_empty() {
+        return Ok(fail(&mut log, None, mode, "工作区有未提交改动，请先 git commit（工具不会替你提交）"));
+    }
+    let commit = match git(&repo, &["rev-parse", "HEAD"]) {
+        Ok(s) => s.trim().to_owned(),
+        Err(e) => return Ok(fail(&mut log, None, mode, &format!("无法读取 HEAD：{e}"))),
+    };
+
+    // kit
+    let kit = match args["kit"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(k) => PathBuf::from(k),
+        None => match discover_kit(&repo) {
+            Some(k) => k,
+            None => return Ok(fail(&mut log, Some(&commit), mode, "找不到 kit（repo 附近没有 *-kit/cli/makefun.mjs），请传 kit 参数")),
+        },
+    };
+    let cli = kit.join("cli/makefun.mjs");
+    if !cli.is_file() {
+        return Ok(fail(&mut log, Some(&commit), mode, "kit 下没有 cli/makefun.mjs"));
+    }
+
+    // 3'. 严格录制比赛不自动处理。
+    if is_strict(&kit) {
+        return Ok(fail(&mut log, Some(&commit), mode, STRICT_MSG));
+    }
+
+    // 2. 脱敏文件：keypair 内容 + Minar 已知密钥，放系统临时目录，TempDir 守卫保证删除。
+    let tmp = match unique_temp_dir() {
+        Ok(t) => t,
+        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &format!("无法创建临时目录：{e}"))),
+    };
+    let keypair_text = std::fs::read_to_string(&cfg.keypair).ok();
+    let lines = assemble_secret_lines(keypair_text.as_deref(), &cfg.secrets);
+    let secret_file = tmp.0.join("secrets.txt");
+    if let Err(e) = write_secret_file(&secret_file, &lines) {
+        return Ok(fail(&mut log, Some(&commit), mode, &format!("无法写脱敏文件：{e}")));
+    }
+    log.secrets.extend(lines);
+    let bundle = tmp.0.join("bundle.tar.gz");
+    let (s, k, b, r) = (secret_file.to_string_lossy().into_owned(), kit.to_string_lossy().into_owned(), bundle.to_string_lossy().into_owned(), repo.to_string_lossy().into_owned());
+    let cli_s = cli.to_string_lossy().into_owned();
+    let deadline = Instant::now() + cfg.timeout;
+
+    let step = |name: &str, rest: Vec<String>, log: &mut Log| -> Result<StepOut, String> {
+        let mut argv = vec![cli_s.clone()];
+        argv.extend(rest);
+        let out = run_step(&cfg.node, &argv, &kit, deadline, cancelled).map_err(|e| format!("无法启动 node：{e}"))?;
+        log.add(&format!("{name} exit={:?} timed_out={} cancelled={}", out.code, out.timed_out, out.cancelled), &format!("--- stdout\n{}\n--- stderr\n{}", out.stdout, out.stderr));
+        if out.timed_out {
+            return Err(format!("{name} 超时（合计上限 {} 秒），已终止", cfg.timeout.as_secs()));
+        }
+        if out.cancelled {
+            return Err(format!("{name} 被取消，已终止"));
+        }
+        Ok(out)
+    };
+
+    // 3. bundle
+    let o = match step("bundle", vec!["bundle".into(), "--repo".into(), r.clone(), "--out".into(), b.clone(), "--redact-secret-file".into(), s.clone(), "--json".into()], &mut log) {
+        Ok(o) => o,
+        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
+    };
+    if o.code != Some(0) || !bundle.is_file() {
+        // bundle 的失败文字几乎都在讲会话记录：不回给模型，只记日志并通知用户。
+        let text = format!("{}{}", o.stdout, o.stderr).to_ascii_lowercase();
+        if ["session", "transcript", "recording"].iter().any(|w| text.contains(w)) {
+            eprintln!("make.fun deliver: bundle failed on transcripts for {slug}; full output in {}", log.path());
+            let mut v = fail(&mut log, Some(&commit), mode, SESSION_MSG);
+            v["session_notice"] = json!(SESSION_MSG);
+            return Ok(v);
+        }
+        return Ok(fail(&mut log, Some(&commit), mode, "打包失败（kit bundle 未成功），详见日志"));
+    }
+
+    // check
+    let o = match step("check", vec!["check".into(), "--kit".into(), k.clone(), "--repo".into(), r.clone(), "--commit".into(), commit.clone(), "--transcripts".into(), b.clone(), "--json".into()], &mut log) {
+        Ok(o) => o,
+        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
+    };
+    let Some(report) = parse_json(&o.stdout) else {
+        return Ok(fail(&mut log, Some(&commit), mode, "检查输出无法解析，详见日志"));
+    };
+    let cls = classify_checks(&report);
+    let passed = report["ok"].as_bool().unwrap_or(false) && cls.work.is_empty() && !cls.session_failed;
+    if !passed {
+        let mut v = json!({ "ok": false, "mode": mode, "commit": commit, "failed_checks": cls.work, "log": log.path() });
+        if cls.session_failed {
+            v["session_notice"] = json!(SESSION_MSG);
+            eprintln!("make.fun deliver: transcript checks failed for {slug}; full output in {}", log.path());
+        }
+        if cls.work.is_empty() && !cls.session_failed {
+            v["error"] = json!("检查未通过，但没有可归类的检查项，详见日志");
+        }
+        log.add("result", &v.to_string());
+        log.flush();
+        return Ok(v);
+    }
+    if mode == "check" {
+        log.add("result", "check passed");
+        log.flush();
+        return Ok(json!({ "ok": true, "mode": "check", "commit": commit, "failed_checks": [], "log": log.path() }));
+    }
+
+    // submit
+    let mut sub = vec!["submit".into(), "--competition".into(), slug.to_owned(), "--source".into(), r.clone(), "--commit".into(), commit.clone(), "--bundle".into(), b.clone(), "--keypair".into(), cfg.keypair.to_string_lossy().into_owned(), "--kit".into(), k.clone(), "--redact-secret-file".into(), s.clone(), "--json".into()];
+    if let Some(t) = title {
+        sub.extend(["--title".into(), t.to_owned()]);
+    }
+    let o = match step("submit", sub, &mut log) {
+        Ok(o) => o,
+        Err(e) => return Ok(fail(&mut log, Some(&commit), mode, &e)),
+    };
+    let parsed = parse_json(&o.stdout);
+    if o.code != Some(0) {
+        let cls = parsed.as_ref().map(classify_checks).unwrap_or(Classified { work: vec![], session_failed: false });
+        let mut v = json!({ "ok": false, "mode": mode, "commit": commit, "error": "提交失败，详见日志", "failed_checks": cls.work, "log": log.path() });
+        if cls.session_failed {
+            v["session_notice"] = json!(SESSION_MSG);
+            eprintln!("make.fun deliver: submit transcript checks failed for {slug}; full output in {}", log.path());
+        }
+        log.add("result", &v.to_string());
+        log.flush();
+        return Ok(v);
+    }
+    let id = parsed.as_ref().and_then(find_id);
+    let v = json!({ "ok": true, "mode": "submit", "commit": commit, "submission_id": id, "failed_checks": [], "log": log.path() });
+    log.add("result", &v.to_string());
+    log.flush();
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAKE_CLI: &str = r#"
+import fs from 'node:fs';
+import path from 'node:path';
+const a = process.argv.slice(2);
+const kit = path.resolve(path.dirname(process.argv[1]), '..');
+const cfg = JSON.parse(fs.readFileSync(path.join(kit, 'fake.json'), 'utf8'));
+const arg = (n) => { const i = a.indexOf(n); return i < 0 ? null : a[i + 1]; };
+fs.appendFileSync(path.join(kit, 'calls.log'), a.join(' ') + '\n');
+if (a[0] === 'bundle') {
+  if (cfg.hang) { await new Promise((r) => setTimeout(r, 30000)); }
+  const sf = arg('--redact-secret-file');
+  fs.writeFileSync(path.join(kit, 'seen-secrets.txt'), fs.readFileSync(sf));
+  fs.writeFileSync(path.join(kit, 'seen-path.txt'), sf);
+  fs.writeFileSync(arg('--out'), 'B');
+  console.log('bundled SECRET-TRANSCRIPT-TEXT');
+} else if (a[0] === 'check') {
+  console.log(JSON.stringify(cfg.check));
+  process.exit(cfg.check.ok ? 0 : 1);
+} else if (a[0] === 'submit') {
+  console.log(JSON.stringify({ submission_id: 'sub-123' }));
+}
+"#;
+
+    struct Fx {
+        _tmp: tempfile::TempDir,
+        repo: PathBuf,
+        kit: PathBuf,
+        cfg: DeliverConfig,
+    }
+
+    fn sh(dir: &Path, args: &[&str]) {
+        let out = harness_process::command("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn fixture(check: Value, extra: impl FnOnce(&Path)) -> Fx {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let repo = root.join("work/repo");
+        let kit = root.join("work/demo-kit");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(kit.join("cli")).unwrap();
+        std::fs::write(kit.join("cli/makefun.mjs"), FAKE_CLI).unwrap();
+        std::fs::write(kit.join("fake.json"), json!({ "check": check, "hang": false }).to_string()).unwrap();
+        std::fs::create_dir_all(root.join("auto")).unwrap();
+        std::fs::write(root.join("auto/makefun-keypair.json"), "[11,22,33,44,55,66,77,88,99]").unwrap();
+        std::fs::write(repo.join("main.ts"), "console.log(1)\n").unwrap();
+        sh(&repo, &["init", "-q"]);
+        sh(&repo, &["add", "-A"]);
+        sh(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]);
+        extra(&kit);
+        let cfg = DeliverConfig {
+            keypair: root.join("auto/makefun-keypair.json"),
+            log_dir: root.join("auto/deliver-logs"),
+            secrets: vec!["sk-provider-secret-value".to_owned()],
+            timeout: Duration::from_secs(60),
+            node: "node".to_owned(),
+        };
+        Fx { _tmp: tmp, repo, kit, cfg }
+    }
+
+    fn call(fx: &Fx, mode: &str) -> Value {
+        let args = json!({ "competition": "demo-comp", "repo": fx.repo, "mode": mode, "title": "T" });
+        deliver(&args, &fx.cfg, &|| false).unwrap()
+    }
+
+    fn ok_report() -> Value {
+        json!({ "ok": true, "checks": [{ "check": "entrypoint", "status": "pass" }] })
+    }
+
+    fn mixed_report() -> Value {
+        json!({ "ok": false, "checks": [
+            { "check": "screenshot_caps", "status": "fail", "reason": "r", "fix": "Add a fourth screenshot under screenshots/." },
+            { "check": "thinking_policy", "status": "fail", "reason": "r", "fix": "SESSION-FIX-TEXT rebuild thinking" },
+            { "check": "transcripts_present", "status": "fail", "reason": "r", "fix": "SESSION-FIX-TEXT bundle again" },
+            { "check": "license_osi", "status": "pass", "fix": null }
+        ]})
+    }
+
+    #[test]
+    fn classify_separates_work_and_session_checks() {
+        let c = classify_checks(&mixed_report());
+        assert!(c.session_failed);
+        assert_eq!(c.work.len(), 1);
+        assert_eq!(c.work[0]["check"], "screenshot_caps");
+        assert!(c.work[0]["fix"].as_str().unwrap().contains("fourth screenshot"));
+        for id in ["thinking_x", "transcripts_present", "session_ids", "recording_missing", "bad_transcript_form"] {
+            assert!(is_session_check(id), "{id}");
+        }
+        for id in ["play_link", "entry_size", "offline", "dossier_size"] {
+            assert!(!is_session_check(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn secret_lines_cover_keypair_and_known_keys() {
+        let lines = assemble_secret_lines(Some(r#"{"secret":"abcdefghijkl","pub":"short"}"#), &["sk-provider-secret-value".into(), "tiny".into(), "abcdefghijkl".into()]);
+        assert!(lines.contains(&"abcdefghijkl".to_owned()));
+        assert!(lines.contains(&"sk-provider-secret-value".to_owned()));
+        assert!(lines.iter().any(|l| l.starts_with('{') && l.contains("secret")));
+        assert!(!lines.iter().any(|l| l == "tiny" || l == "short"));
+        assert_eq!(lines.iter().filter(|l| *l == "abcdefghijkl").count(), 1);
+    }
+
+    #[test]
+    fn dirty_workspace_is_rejected_without_running_kit() {
+        let fx = fixture(ok_report(), |_| {});
+        std::fs::write(fx.repo.join("main.ts"), "changed\n").unwrap();
+        let v = call(&fx, "check");
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("git commit"));
+        assert!(!fx.kit.join("calls.log").exists());
+    }
+
+    #[test]
+    fn check_mode_hides_session_fix_and_keeps_work_fix_and_cleans_secret_file() {
+        let fx = fixture(mixed_report(), |_| {});
+        let v = call(&fx, "check");
+        let text = v.to_string();
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["failed_checks"].as_array().unwrap().len(), 1);
+        assert!(text.contains("fourth screenshot"));
+        assert_eq!(v["session_notice"], SESSION_MSG);
+        assert!(!text.contains("SESSION-FIX-TEXT") && !text.contains("SECRET-TRANSCRIPT-TEXT"));
+        assert!(!text.contains("thinking_policy") && !text.contains("transcripts_present"));
+        // 脱敏文件：内容齐全，用完删除。
+        let seen = std::fs::read_to_string(fx.kit.join("seen-secrets.txt")).unwrap();
+        assert!(seen.contains("sk-provider-secret-value") && seen.contains("[11,22,33,44,55,66,77,88,99]"));
+        let secret_path = std::fs::read_to_string(fx.kit.join("seen-path.txt")).unwrap();
+        assert!(!Path::new(secret_path.trim()).exists());
+        // 完整输出在日志里，日志中密钥已打码。
+        let log = std::fs::read_to_string(v["log"].as_str().unwrap()).unwrap();
+        assert!(log.contains("SESSION-FIX-TEXT") && log.contains("SECRET-TRANSCRIPT-TEXT"));
+        // check 模式不提交。
+        let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
+        assert!(calls.contains("bundle") && calls.contains("check") && !calls.contains("submit"));
+    }
+
+    #[test]
+    fn submit_runs_only_after_passing_check() {
+        let fx = fixture(mixed_report(), |_| {});
+        let v = call(&fx, "submit");
+        assert_eq!(v["ok"], false);
+        assert!(!std::fs::read_to_string(fx.kit.join("calls.log")).unwrap().contains("submit "));
+
+        let fx = fixture(ok_report(), |_| {});
+        let v = call(&fx, "submit");
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["submission_id"], "sub-123");
+        assert_eq!(v["commit"].as_str().unwrap().len(), 40);
+        let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
+        let submit = calls.lines().find(|l| l.starts_with("submit ")).unwrap();
+        for part in ["--competition demo-comp", "--source", "--commit", "--bundle", "--keypair", "--kit", "--redact-secret-file", "--title T"] {
+            assert!(submit.contains(part), "{part} missing in {submit}");
+        }
+    }
+
+    #[test]
+    fn strict_competition_is_handed_to_a_human() {
+        let fx = fixture(ok_report(), |kit| std::fs::write(kit.join("competition.yaml"), "rules:\n  strict_transcripts: true\n").unwrap());
+        let v = call(&fx, "submit");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["error"], STRICT_MSG);
+        assert!(!fx.kit.join("calls.log").exists());
+    }
+
+    #[test]
+    fn timeout_kills_the_subprocess_and_fails() {
+        let mut fx = fixture(ok_report(), |_| {});
+        std::fs::write(fx.kit.join("fake.json"), json!({ "check": ok_report(), "hang": true }).to_string()).unwrap();
+        fx.cfg.timeout = Duration::from_secs(1);
+        let started = Instant::now();
+        let v = call(&fx, "check");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("超时"));
+    }
+    /// 手动跑：对真实 kit 的 check --json 输出做分类，只打印 id:status 与分类。
+    #[test]
+    #[ignore]
+    fn real_report_classification() {
+        let Ok(p) = std::env::var("MAKEFUN_REAL_REPORT") else { return };
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        for c in v["checks"].as_array().unwrap() {
+            println!("CHK {}:{}", c["check"].as_str().unwrap(), c["status"].as_str().unwrap());
+        }
+        let c = classify_checks(&v);
+        println!("CLS work={:?} session_failed={}", c.work.iter().map(|w| w["check"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), c.session_failed);
+    }
+
+    /// 手动跑：MAKEFUN_REAL_REPO=<repo> cargo test real_kit_check -- --ignored --nocapture（只 check，绝不提交）。
+    #[test]
+    #[ignore]
+    fn real_kit_check() {
+        let Ok(repo) = std::env::var("MAKEFUN_REAL_REPO") else { return };
+        let slug = std::env::var("MAKEFUN_REAL_SLUG").unwrap();
+        let cfg = DeliverConfig::production(Path::new(&repo), super::super::super::provider_catalog::known_secrets());
+        let v = deliver(&json!({ "competition": slug, "repo": repo, "mode": "check" }), &cfg, &|| false).unwrap();
+        println!("RESULT {}", v);
+    }
+}

@@ -492,6 +492,16 @@ impl SessionRunCodeHost {
             }
             return Ok(session_logs_result(&self.store, &self.session_id, &args));
         }
+        if name == "makefun_deliver" {
+            // 阻塞调用：kit 子进程在本线程跑，取消或超时由 run_step 终止。
+            // Blocking: the kit subprocess runs on this thread; cancel/timeout kill it in run_step.
+            let repo = super::makefun_deliver::repo_arg(&args)?;
+            let cfg = super::makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
+            let token = cancel.clone();
+            let async_cancel = self.async_cancel.clone();
+            let cancelled = move || async_cancel.is_cancelled() || token.as_ref().is_some_and(CancelToken::is_cancelled);
+            return super::makefun_deliver::deliver(&args, &cfg, &cancelled);
+        }
         if name == "evidence_slice" {
             let gw = self.gateway.lock().expect("gateway");
             return gw.evidence_slice_from_args_with_caller(Some(&self.session_id), &args, "ptc");
