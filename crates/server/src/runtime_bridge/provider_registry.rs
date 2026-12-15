@@ -22,10 +22,13 @@ pub(crate) fn session_agy_gateway_from_store(store: &Store, session_id: &str) ->
 
 impl ProviderRegistry {
     pub fn new(dispatcher: Dispatcher) -> Self {
+        let catalog: Arc<crate::provider_catalog::Catalog> = Default::default();
+        let decision: Arc<harness_providers::decision::DecisionBackend> = Default::default();
+        crate::provider_catalog::register_secret_source(&catalog, &decision);
         Self {
             chatgpt: Default::default(),
-            catalog: Default::default(),
-            decision: Default::default(),
+            catalog,
+            decision,
             cache_keepalive: Default::default(),
             providers: Mutex::new(BTreeMap::new()),
             dispatcher,

@@ -492,6 +492,46 @@ impl SessionRunCodeHost {
             }
             return Ok(session_logs_result(&self.store, &self.session_id, &args));
         }
+        if name == "makefun_deliver" {
+            // 阻塞调用：kit 子进程在本线程跑，取消或超时由 run_step 终止。
+            // Blocking: the kit subprocess runs on this thread; cancel/timeout kill it in run_step.
+            let repo = super::makefun_deliver::repo_arg(&args)?;
+            let mut cfg = super::makefun_deliver::DeliverConfig::production(&repo, crate::provider_catalog::known_secrets());
+            let sid = self.session_id.clone();
+            let repo_for_plan = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+            let repo_for_plan = PathBuf::from(repo_for_plan.to_string_lossy().trim_start_matches(r"\\?\"));
+            let data_root = self.store.root_dir().to_path_buf();
+            let claude_dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
+            // 与 claude bridge 拼 MCP 配置时一样：node 可执行文件 + 规范化后的 harness-tools.mjs 路径。
+            let mcp_server = harness_providers::agy_bridge::default_mcp_server_script().map(|script| {
+                let node = harness_providers::claude_bridge::resolve_node_bin(None);
+                let node = harness_process::path_for_node(&node);
+                let script = harness_process::path_for_node(&script);
+                format!("harness=stdio:{} {}", node.to_string_lossy(), script.to_string_lossy())
+            });
+            cfg.sessions = Some(
+                self.store
+                    .read_with(move |c| {
+                        let mut plan = super::makefun_deliver::plan_sessions(c, &data_root, &sid, claude_dir.as_deref(), Some(repo_for_plan.as_path()));
+                        plan.mcp_server = mcp_server;
+                        Ok(plan)
+                    })
+                    .map_err(|e| ToolsError::InvalidArgument(format!("makefun_deliver: cannot read session family: {e}")))?,
+            );
+            let token = cancel.clone();
+            let async_cancel = self.async_cancel.clone();
+            let cancelled = move || async_cancel.is_cancelled() || token.as_ref().is_some_and(CancelToken::is_cancelled);
+            let result = super::makefun_deliver::deliver(&args, &cfg, &cancelled)?;
+            if result.get("session_notice").is_some() {
+                let slug = args["competition"].as_str().unwrap_or("?");
+                let log = result["log"].as_str().unwrap_or("?");
+                super::makefun_deliver::record_failure(
+                    &self.store,
+                    &format!("makefun_deliver {slug}: 会话记录检查未通过，详见日志 {log}"),
+                );
+            }
+            return Ok(result);
+        }
         if name == "evidence_slice" {
             let gw = self.gateway.lock().expect("gateway");
             return gw.evidence_slice_from_args_with_caller(Some(&self.session_id), &args, "ptc");
