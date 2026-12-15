@@ -613,14 +613,26 @@ fn append_paused_subagents(summary: &mut String, paused: &[String]) {
     }
 }
 
+/// Wake text. When the session itself runs on another provider, only its subagents were paused:
+/// say so, instead of the generic "resume from the ledger" that reads as if the main session stopped.
+fn resume_summary(own_route: bool, paused: &[String]) -> String {
+    if !own_route && !paused.is_empty() {
+        return format!("子代理 {} 之前因额度用完收尾暂停，现在额度已恢复；本会话自身没有暂停，照常继续当前工作即可。核对这些子代理的报告后，对还有未完成事项的逐个用 subagent 的 resume 唤醒继续；已完成的不用唤醒。", paused.join("、"));
+    }
+    let mut summary = RESUME.to_owned();
+    append_paused_subagents(&mut summary, paused);
+    summary
+}
+
 fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<()> {
-    let paused: Vec<String> = store.read_with(|c| {
+    let (paused, own_route): (Vec<String>, bool) = store.read_with(|c| {
         let mut q = c.prepare(PAUSED_SUBAGENTS)?;
         let rows = q.query_map(paused_subagent_params(target, reset, false), |r| r.get(0))?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let paused = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        let backend: Option<String> = c.query_row("SELECT backend_id FROM session WHERE id=?1", [&target.sid], |r| r.get(0)).ok();
+        Ok((paused, backend.is_none_or(|b| b == target.provider)))
     })?;
-    let mut summary = RESUME.to_owned();
-    append_paused_subagents(&mut summary, &paused);
+    let summary = resume_summary(own_route, &paused);
     let (id, payload) = notification(target, "quota.resume", reset, &summary);
     let target = target.clone();
     store.write_with(move |tx, _| {
@@ -957,4 +969,16 @@ impl RuntimeService {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn resume_summary_names_subagents_when_only_they_paused() {
+    let names = vec!["art12".to_owned()];
+    let child_only = resume_summary(false, &names);
+    assert!(child_only.starts_with("子代理 art12") && child_only.contains("本会话自身没有暂停") && child_only.contains("resume"), "{child_only}");
+    assert!(!child_only.contains("请读账本继续"));
+    let own = resume_summary(true, &names);
+    assert!(own.starts_with(RESUME) && own.contains("以下子代理因额度收尾暂停：art12"));
+    assert_eq!(resume_summary(false, &[]), RESUME);
 }
