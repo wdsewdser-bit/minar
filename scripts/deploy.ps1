@@ -216,10 +216,31 @@ function BuildRelease([string]$Hash) {
                 Native 'npm.cmd' @('--prefix','web','ci','--no-audit','--no-fund')
                 Native 'npm.cmd' @('--prefix','bridge/claude','ci','--no-audit','--no-fund')
                 Native 'npm.cmd' @('--prefix','web','run','build')
+            } finally { Pop-Location }
+            # Compile from one reused checkout so cargo's fingerprints and incremental cache survive
+            # between deploys; a per-release path made every deploy rebuild all workspace crates.
+            # At runtime the service finds bridge scripts relative to its working dir (the release).
+            $buildSrc = Join-Path $TargetDir 'deploy-src'
+            if (Test-Path -LiteralPath (Join-Path $buildSrc '.git')) {
+                Native 'git' @('-C',$buildSrc,'checkout','--quiet','--detach','--force',$Hash)
+                Native 'git' @('-C',$buildSrc,'clean','-fdq')
+            } else {
+                if (Test-Path -LiteralPath $buildSrc) { throw "Build checkout $buildSrc exists but is not a git worktree; remove it" }
+                Native 'git' @('-C',$Repo,'worktree','prune')
+                Native 'git' @('-C',$Repo,'worktree','add','--detach',$buildSrc,$Hash)
+            }
+            $built = (& git -C $buildSrc rev-parse HEAD | Select-Object -Last 1)
+            if ($LASTEXITCODE -ne 0 -or !$built) { throw "git rev-parse failed in $buildSrc" }
+            $built = $built.Trim()
+            if ($built -ne $Hash) { throw "Build checkout is at $built, expected $Hash" }
+            Push-Location $buildSrc
+            $oldIncremental = $env:CARGO_PROFILE_RELEASE_INCREMENTAL
+            try {
+                $env:CARGO_PROFILE_RELEASE_INCREMENTAL = 'true'
                 # Never launch the shared target executable (Windows locks running EXEs).
                 Native 'cargo' @('build','--locked','--release','-p','harness-cli','--target-dir',$TargetDir)
                 Copy-Item -LiteralPath (Join-Path $TargetDir 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
-            } finally { Pop-Location }
+            } finally { $env:CARGO_PROFILE_RELEASE_INCREMENTAL = $oldIncremental; Pop-Location }
         } finally { $buildLock.Dispose() }
         AssertReleaseBuild $Hash $dir
         CheckBridge $dir
