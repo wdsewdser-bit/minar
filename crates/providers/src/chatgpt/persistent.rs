@@ -64,8 +64,14 @@ pub(super) fn encode(payload: &mut Value, deadline: DateTime<Utc>) -> Result<(),
     }
     let deadline = deadline.to_rfc3339_opts(SecondsFormat::Secs, true);
     input.insert(0, json!({
+        "type":"message", "role":"developer", "content":[{"type":"input_text","text":
+            "<developer_instructions>Work persistently on the user's task within their scope. Verify meaningful results before finishing; stop when done or cancelled.</developer_instructions>"}],
+    }));
+    // The deadline moves whenever the policy refreshes it. Keep it after the append-only
+    // history so a change never invalidates the cached prefix (it is always the last item).
+    input.push(json!({
         "type":"message", "role":"developer", "content":[{"type":"input_text","text":format!(
-            "<developer_instructions>Work persistently on the user's task within their scope. Verify meaningful results before finishing; stop when done or cancelled.</developer_instructions>\n\nThe task deadline is {deadline}.")}],
+            "The task deadline is {deadline}.")}],
     }));
     if let Some(text) = instructions.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty()) {
         let content = json!([{"type":"input_text","text":text}]);
@@ -112,8 +118,28 @@ mod tests {
         assert!(is_wire(&p));
         assert!(p.get("tools").is_none());
         assert_eq!(p["input"][0]["tools"][0]["tools"][0]["name"], "read");
-        assert!(p["input"][1]["content"][0]["text"].as_str().unwrap().contains("1970-01-02T00:00:00Z"));
+        assert!(p["input"][1]["content"][0]["text"].as_str().unwrap().contains("developer_instructions"));
         assert_eq!(p["input"][2]["namespace"], "functions");
         assert_eq!(p["input"][3]["output"], "saved");
+        assert!(p["input"][4]["content"][0]["text"].as_str().unwrap().contains("1970-01-02T00:00:00Z"));
+    }
+
+    #[test]
+    fn consecutive_steps_keep_a_byte_stable_prefix_when_deadline_refreshes() {
+        let call = json!({"type":"function_call","call_id":"c1","name":"read","arguments":"{}"});
+        let out = json!({"type":"function_call_output","call_id":"c1","output":"saved"});
+        let tools = json!([{"type":"function","name":"read","parameters":{"type":"object"}}]);
+        let mk = |input: Vec<Value>| json!({"model":MODEL,"reasoning":{"effort":"max"},
+            "instructions":"sys","input":input,"tools":tools});
+        let mut a = mk(vec![json!({"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}), call.clone()]);
+        let mut b = mk(vec![a["input"][0].clone(), call, out,
+            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]})]);
+        encode(&mut a, DateTime::from_timestamp(86_400, 0).unwrap()).unwrap();
+        // Deadline differs (refresh) between the two steps.
+        encode(&mut b, DateTime::from_timestamp(86_460, 0).unwrap()).unwrap();
+        let (ia, ib) = (a["input"].as_array().unwrap(), b["input"].as_array().unwrap());
+        let prefix = &ia[..ia.len() - 1]; // everything except the trailing deadline item
+        assert_eq!(prefix, &ib[..prefix.len()]);
+        assert!(ib.last().unwrap()["content"][0]["text"].as_str().unwrap().contains("deadline"));
     }
 }
