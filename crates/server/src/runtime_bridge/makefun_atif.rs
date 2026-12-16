@@ -45,6 +45,18 @@ pub(super) struct ChangeRow {
     pub content: String,
 }
 
+/// Minar message ids look like `msg-<16 hex digits of unix ns>-…`; returns that time in ms.
+fn id_time_ms(id: &str) -> Option<i64> {
+    let hex = id.strip_prefix("msg-")?.split('-').next()?;
+    if hex.len() != 16 {
+        return None;
+    }
+    let ns = u64::from_str_radix(hex, 16).ok()?;
+    let ms = i64::try_from(ns / 1_000_000).ok()?;
+    // 只接受 2020 年之后、2100 年之前的值，避免把别的编号当成时间。
+    (1_577_836_800_000..4_102_444_800_000).contains(&ms).then_some(ms)
+}
+
 fn eligible_provider(row: &MsgRow) -> Option<String> {
     if row.role != "assistant" || row.body["source"]["kind"] != "model" {
         return None;
@@ -347,6 +359,8 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
             }
             let Ok(Some(bytes)) = harness_store::blobs::get_blob_with_conn(db, root_dir, &hash) else { continue };
             let Ok(body) = serde_json::from_slice::<Value>(&bytes) else { continue };
+            // 消息落库常成批同一毫秒，改用消息 id 里的创建时间（纳秒）作为它的真实时间。
+            let at_ms = id_time_ms(body["id"].as_str().unwrap_or("")).unwrap_or(at_ms);
             rows.push(MsgRow { role, at_ms, body });
         }
     }
@@ -370,6 +384,14 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_id_time_is_read_from_minar_ids() {
+        assert_eq!(id_time_ms("msg-18f1a7ab89b4f7e4-1670-1"), Some(0x18f1a7ab89b4f7e4_i64 / 1_000_000));
+        assert_eq!(id_time_ms("msg_ses_abc-run-1"), None);
+        assert_eq!(id_time_ms("msg-0000000000000001-1"), None);
+        assert_eq!(id_time_ms("msg-zz"), None);
+    }
 
     fn input() -> ExportInput {
         let row = |role: &str, at_ms: i64, body: Value| MsgRow { role: role.into(), at_ms, body };
