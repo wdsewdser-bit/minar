@@ -26,6 +26,7 @@ pub(super) struct ExportInput {
     pub call_end_ms: HashMap<String, i64>,
     /// 非 Claude 通道的逐请求用量（usage 表，按完成时间排序）。
     pub usage: Vec<UsageRow>,
+    pub system_prompts: Vec<SystemPromptRow>,
     /// Minar 记录的、已生效的文件改动（file.change applied 事件及其写入后的内容）。
     pub changes: Vec<ChangeRow>,
 }
@@ -36,6 +37,13 @@ pub(super) struct UsageRow {
     pub prompt: i64,
     pub completion: i64,
     pub cached: i64,
+}
+
+pub(super) struct SystemPromptRow {
+    pub at_ms: i64,
+    pub message: String,
+    /// Insert before this message in durable event order (not millisecond order).
+    pub before_row: usize,
 }
 
 pub(super) struct ChangeRow {
@@ -138,7 +146,29 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
     // that finished within 5 s of it, and none when that is ambiguous.
     let exact: std::collections::HashSet<String> = usage_q.iter()
         .filter(|(p, q)| msg_count.get(*p) == Some(&q.len())).map(|(p, _)| p.clone()).collect();
-    for row in &input.rows {
+    let mut prompts = input.system_prompts.iter();
+    let mut next_prompt = prompts.next();
+    // The first instruction precedes all user/agent steps, even if the request was
+    // sent after the initial user input was recorded. Later changes follow request time.
+    if let Some(prompt) = next_prompt {
+        let ts = input.rows.first().map_or(prompt.at_ms, |r| prompt.at_ms.min(r.at_ms));
+        steps.push(json!({"step_id":1,"timestamp":iso(ts),"source":"system",
+            "message":prompt.message,"extra":{"system_prompt":true}}));
+        step_ms.push(ts);
+        first = first.min(ts);
+        last_ts = ts;
+        next_prompt = prompts.next();
+    }
+    for (row_index, row) in input.rows.iter().enumerate() {
+        while let Some(prompt) = next_prompt.filter(|p| p.before_row <= row_index) {
+            let ts = prompt.at_ms.max(last_ts);
+            steps.push(json!({"step_id":steps.len()+1,"timestamp":iso(ts),"source":"system",
+                "message":prompt.message,"extra":{"system_prompt":true}}));
+            step_ms.push(ts);
+            last_ts = ts;
+            last = last.max(ts);
+            next_prompt = prompts.next();
+        }
         let blocks = blocks_of(&row.body);
         match row.role.as_str() {
             "assistant" => {
@@ -250,6 +280,15 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
             _ => {}
         }
     }
+    while let Some(prompt) = next_prompt {
+        let ts = prompt.at_ms.max(last_ts);
+        steps.push(json!({"step_id":steps.len()+1,"timestamp":iso(ts),"source":"system",
+            "message":prompt.message,"extra":{"system_prompt":true}}));
+        step_ms.push(ts);
+        last_ts = ts;
+        last = last.max(ts);
+        next_prompt = prompts.next();
+    }
     if !steps.iter().any(|s| s["source"] == "agent") {
         return None;
     }
@@ -347,13 +386,14 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let mut rows = Vec::new();
+    let mut row_seqs = Vec::new();
     {
         let mut q = db.prepare(
-            "SELECT m.role, COALESCE(e.at_ms,0), m.body_hash FROM message m LEFT JOIN event e ON e.event_id=m.source_event_id WHERE m.session_id=?1 AND m.role IN ('user','assistant','tool') ORDER BY m.finalized_seq",
+            "SELECT m.role, COALESCE(e.at_ms,0), m.body_hash, m.finalized_seq FROM message m LEFT JOIN event e ON e.event_id=m.source_event_id WHERE m.session_id=?1 AND m.role IN ('user','assistant','tool') ORDER BY m.finalized_seq",
         )?;
-        let it = q.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
+        let it = q.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)))?;
         for item in it {
-            let (role, at_ms, hash) = item?;
+            let (role, at_ms, hash, seq) = item?;
             if !windows.iter().any(|(a, b)| at_ms >= *a && at_ms <= *b) {
                 continue;
             }
@@ -362,6 +402,7 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
             // 消息落库常成批同一毫秒，改用消息 id 里的创建时间（纳秒）作为它的真实时间。
             let at_ms = id_time_ms(body["id"].as_str().unwrap_or("")).unwrap_or(at_ms);
             rows.push(MsgRow { role, at_ms, body });
+            row_seqs.push(seq);
         }
     }
     let mut call_ms = HashMap::new();
@@ -372,13 +413,26 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
         call_ms.insert(k.clone(), a);
         call_end_ms.insert(k, b);
     }
+    let mut system_prompts = Vec::new();
+    {
+        let mut q = db.prepare("SELECT e.at_ms, json_extract(e.payload_json,'$.prompt_hash'), e.seq FROM event e JOIN run r ON r.id=e.run_id WHERE e.stream_id=?1 AND e.type='system.prompt' AND r.backend_id NOT LIKE 'claude%' ORDER BY e.seq")?;
+        for item in q.query_map([session_id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?)))? {
+            let (at_ms, hash, seq) = item?;
+            if let Ok(Some(bytes)) = harness_store::blobs::get_blob_with_conn(db, root_dir, &hash) {
+                if let Ok(message) = String::from_utf8(bytes) {
+                    let before_row = row_seqs.iter().position(|s| *s > seq).unwrap_or(rows.len());
+                    system_prompts.push(SystemPromptRow { at_ms, message, before_row });
+                }
+            }
+        }
+    }
     let mut usage = Vec::new();
-    let mut q = db.prepare("SELECT u.finalized_at_ms, u.provider_id, u.input_uncached + u.cache_read + COALESCE(u.cache_write_total,0), u.output_total, u.cache_read FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1 AND r.backend_id NOT LIKE 'claude%' AND u.output_total>0 ORDER BY u.finalized_at_ms, u.id")?;
-    for item in q.query_map([session_id], |r| Ok(UsageRow { at_ms: r.get(0)?, provider: r.get::<_, Option<String>>(1)?.unwrap_or_default(), prompt: r.get(2)?, completion: r.get(3)?, cached: r.get(4)? }))? {
+    let mut q = db.prepare("SELECT u.finalized_at_ms, u.provider_id, u.input_uncached + u.cache_read + COALESCE(u.cache_write_total,0), u.output_total, u.cache_read FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1 AND r.backend_id NOT LIKE 'claude%' AND ((?2 AND u.purpose='subagent' AND json_extract(u.cost_policy_json,'$.covered_by')='parent_subagent_aggregate') OR (NOT ?2 AND u.purpose='main')) AND u.output_total>0 ORDER BY u.finalized_at_ms, u.id")?;
+    for item in q.query_map(rusqlite::params![session_id, parent.is_some() && session_id.contains("-subagent-")], |r| Ok(UsageRow { at_ms: r.get(0)?, provider: r.get::<_, Option<String>>(1)?.unwrap_or_default(), prompt: r.get(2)?, completion: r.get(3)?, cached: r.get(4)? }))? {
         usage.push(item?);
     }
     let changes = load_changes(db, root_dir, session_id, &windows)?;
-    Ok(Some(ExportInput { session_id: session_id.to_owned(), parent_session_id: parent, cwd, rows, call_ms, call_end_ms, usage, changes }))
+    Ok(Some(ExportInput { session_id: session_id.to_owned(), parent_session_id: parent, cwd, rows, call_ms, call_end_ms, usage, system_prompts, changes }))
 }
 
 #[cfg(test)]
@@ -401,6 +455,7 @@ mod tests {
             cwd: "D:/w".into(),
             call_ms: HashMap::from([("call_1".to_owned(), 1_000_500)]),
             call_end_ms: HashMap::from([("call_1".to_owned(), 1_000_800)]),
+            system_prompts: vec![],
             usage: vec![
                 UsageRow { at_ms: 1_000_400, provider: "chatgpt".into(), prompt: 100, completion: 10, cached: 40 },
                 UsageRow { at_ms: 1_004_100, provider: "ds".into(), prompt: 7, completion: 3, cached: 0 },
@@ -515,6 +570,137 @@ mod tests {
         let mut i = input();
         i.rows.retain(|r| r.body["source"]["provider_id"] == "claude-bridge");
         assert!(build_atif(&i).is_none());
+    }
+
+
+    // Exercise the same wire prompt capture and per-request meter against a migrated,
+    // temporary SQLite store, not hand-built ATIF inputs.
+    fn export_fixture() -> (tempfile::TempDir, harness_store::Store, super::super::Dispatcher) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = harness_store::StoreConfig::new(tmp.path().join("data"));
+        cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
+        let store = harness_store::Store::open(cfg).unwrap();
+        let dispatcher = super::super::Dispatcher::new(store.clone()).unwrap();
+        store.write_with(|tx, _| {
+            tx.execute("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES ('w','D:/work','d:/work',1)", [])?;
+            for (id, parent) in [("parent", None), ("parent-subagent-abc", Some("parent"))] {
+                tx.execute("INSERT INTO stream(id,kind) VALUES (?1,'session')", [id])?;
+                tx.execute("INSERT INTO session(id,workspace_id,parent_session_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES (?1,'w',?2,'test','test','one','{}','{}','{}','idle',1,1)", rusqlite::params![id,parent])?;
+            }
+            Ok(())
+        }).unwrap();
+        (tmp, store, dispatcher)
+    }
+
+    fn export_reply(store: &harness_store::Store, sid: &str, run: &str, key: &str, at_ms: i64, text: &str) {
+        let body = json!({"id":format!("msg-{:016x}-1", (at_ms as u64) * 1_000_000),
+            "source":{"kind":"model","provider_id":"test","model_id":"one"},
+            "blocks":[{"type":"text","text":text}]}).to_string();
+        let hash = store.put_blob(body.as_bytes(), "application/json").unwrap().blake3;
+        let sid = sid.to_owned(); let run = run.to_owned(); let key = key.to_owned();
+        store.write_with(move |tx, _| {
+            let seq: i64 = tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [&sid], |r| r.get(0))?;
+            let event = format!("event-{sid}-{key}");
+            tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES (?1,?2,?3,'message.finalized',1,?4,?5,'{}')", rusqlite::params![event,sid,seq,at_ms,run])?;
+            tx.execute("INSERT INTO message(id,session_id,run_id,role,finalized_seq,body_hash,skeletal_summary,complete,source_event_id) VALUES (?1,?2,?3,'assistant',?4,?5,'',1,?6)", rusqlite::params![format!("message-{sid}-{key}"),sid,run,seq,hash,event])?;
+            Ok(())
+        }).unwrap();
+    }
+
+    fn metered_reply(store: &harness_store::Store, sid: &str, run: &str, key: &str, tokens: u64, text: &str) {
+        use harness_types::backend::PreparedRequest;
+        let req = PreparedRequest {
+            session_id: sid.into(), run_id: run.into(), step_id: key.into(), provider_id: "test".into(), model_id: "one".into(),
+            tier: harness_types::Tier::Low, thinking: harness_types::ThinkingLevel::Low,
+            quota_bucket_id: "test".into(), system_layers: vec![], messages: vec![],
+            tools_schema: json!([]), max_output_tokens: 20,
+        };
+        let mut meter = harness_store::metering::RequestMeter::new(Some(std::sync::Arc::new(store.clone())), &req, 1);
+        meter.usage = Some(harness_types::TokenUsage { input_tokens: tokens * 2, output_tokens: tokens, ..Default::default() });
+        meter.checkpoint();
+        drop(meter);
+        let at_ms = store.read_with(|db| Ok(db.query_row("SELECT finalized_at_ms FROM usage WHERE run_id=?1 AND request_key=?2", (run,key), |r| r.get::<_,i64>(0))?)).unwrap();
+        export_reply(store, sid, run, key, at_ms, text);
+    }
+
+    #[test]
+    fn makefun_system_prompt_persists_wire_text_and_exports_changes() {
+        let (_tmp, store, dispatcher) = export_fixture();
+        let sid = "parent"; let run = "parent-run";
+        let prompt = super::super::provider_backend::wire_system_prompt(&json!({"system":[{"type":"text","text":"follow real rules"}]})).unwrap();
+        super::super::persistence::append_internal_event(&dispatcher, sid, "run.started", Some(run),
+            json!({"backend":"test","model":"one","tier":"low"}), None, 1_600_000_000_000).unwrap();
+        super::super::provider_backend::record_wire_system_prompt(&store, &dispatcher, sid, run, "step-1", &prompt).unwrap();
+        metered_reply(&store, sid, run, "step-1", 7, "first");
+        super::super::provider_backend::record_wire_system_prompt(&store, &dispatcher, sid, run, "step-2", &prompt).unwrap();
+        let second = super::super::provider_backend::wire_system_prompt(&json!({"instructions":"new instructions"})).unwrap();
+        super::super::provider_backend::record_wire_system_prompt(&store, &dispatcher, sid, run, "step-3", &second).unwrap();
+        metered_reply(&store, sid, run, "step-2", 8, "second");
+        let doc = store.read_with(|db| {
+            let i = fetch_input(db, store.root_dir(), sid)?.unwrap();
+            assert_eq!(i.system_prompts.len(), 2);
+            Ok(build_atif(&i).unwrap())
+        }).unwrap();
+        let steps = doc["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["source"], "system");
+        assert_eq!(steps[0]["message"], "follow real rules");
+        assert_eq!(steps[0]["extra"]["system_prompt"], true);
+        let system: Vec<_> = steps.iter().filter(|s| s["source"] == "system").collect();
+        assert_eq!(system.len(), 2);
+        assert_eq!(system[1]["message"], "new instructions");
+        assert_eq!(steps.iter().map(|s| s["source"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["system", "agent", "system", "agent"]);
+        assert!(super::super::makefun_deliver::carries_system_prompt(doc.to_string().as_bytes()));
+        let old = input();
+        assert!(!super::super::makefun_deliver::carries_system_prompt(build_atif(&old).unwrap().to_string().as_bytes()));
+    }
+
+    #[test]
+    fn makefun_subagent_per_request_usage_isolated_from_parent() {
+        let (_tmp, store, _dispatcher) = export_fixture();
+        let child = "parent-subagent-abc";
+        for n in 1..=3 {
+            metered_reply(&store, child, "child-run", &format!("step-{n}"), n, &format!("reply {n}"));
+        }
+        metered_reply(&store, "parent", "parent-run", "main-1", 17, "parent reply");
+        // Keep the legacy billable aggregate on the parent, alongside child evidence rows.
+        store.write_with(|tx, _| harness_store::metering::record_usage_in_tx(tx, "parent-run", "legacy-child", "subagent", "test", "one", "subagent", Some(&harness_types::TokenUsage { input_tokens: 50, output_tokens: 50, ..Default::default() }), 1_800_000_000_000)).unwrap();
+        store.read_with(|db| {
+            let i = fetch_input(db, store.root_dir(), child)?.unwrap();
+            assert_eq!(i.usage.len(), 3);
+            assert_eq!(i.usage.iter().map(|u| u.completion).collect::<Vec<_>>(), [1,2,3]);
+            let doc = build_atif(&i).unwrap();
+            let agents: Vec<_> = doc["steps"].as_array().unwrap().iter().filter(|s| s["source"] == "agent").collect();
+            assert_eq!(agents.len(), 3);
+            assert_eq!(agents.iter().map(|s| s["metrics"]["completion_tokens"].as_i64().unwrap()).collect::<Vec<_>>(), [1,2,3]);
+            let parent = fetch_input(db, store.root_dir(), "parent")?.unwrap();
+            assert_eq!(parent.usage.len(), 1);
+            assert_eq!(parent.usage[0].completion, 17);
+            assert_eq!(build_atif(&parent).unwrap()["steps"][0]["metrics"]["completion_tokens"], 17);
+            let marked: i64 = db.query_row("SELECT count(*) FROM usage WHERE run_id='child-run' AND purpose='subagent' AND json_extract(cost_policy_json,'$.billable')=0", [], |r| r.get(0))?;
+            assert_eq!(marked, 3);
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn makefun_old_child_with_parent_aggregate_still_skipped() {
+        let (_tmp, store, _dispatcher) = export_fixture();
+        let child = "parent-subagent-abc";
+        store.write_with(move |tx, _| {
+            tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms) VALUES (?1,?2,1,'low','test','one','low','succeeded','{}','{}',1600000000000,1900000000000)", ("child-run", child))?;
+            tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms) VALUES (?1,?2,1,'low','test','one','low','succeeded','{}','{}',1600000000000,1900000000000)", ("parent-run", "parent"))?;
+            harness_store::metering::record_usage_in_tx(tx, "parent-run", child, "subagent", "test", "one", "subagent", Some(&harness_types::TokenUsage { input_tokens: 2, output_tokens: 2, ..Default::default() }), 1_800_000_000_000)
+        }).unwrap();
+        export_reply(&store, child, "child-run", "old-reply", 1_800_000_000_001, "legacy");
+        store.read_with(|db| {
+            let i = fetch_input(db, store.root_dir(), child)?.unwrap();
+            assert!(i.usage.is_empty());
+            assert!(build_atif(&i).is_none());
+            let parent = fetch_input(db, store.root_dir(), "parent")?.unwrap();
+            assert!(parent.usage.is_empty());
+            Ok(())
+        }).unwrap();
     }
 
     #[test]

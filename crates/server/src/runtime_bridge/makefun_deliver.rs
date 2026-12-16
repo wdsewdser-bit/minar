@@ -197,7 +197,7 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
 /// 工作区里有 CLAUDE.md / AGENTS.md 就逐个 --context 带上；没有任何指令文件才声明 --instructions none；有 .claude 目录则不替模型下结论。
 const SYSTEM_PROMPT_GAP: &str = "the Minar harness does not record the assembled system prompt in its session log";
 
-fn carries_system_prompt(doc: &[u8]) -> bool {
+pub(super) fn carries_system_prompt(doc: &[u8]) -> bool {
     serde_json::from_slice::<Value>(doc).ok().and_then(|v| v["steps"].as_array().map(|steps|
         steps.iter().any(|s| s["source"] == "system"))).unwrap_or(false)
 }
@@ -652,8 +652,8 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
             }
             bundle_args.extend(["--session".into(), p.to_string_lossy().into_owned()]);
         }
-        // Minar keeps no copy of the assembled system prompt in its own session log, so an
-        // upload made only of Minar exports carries none: declare that gap instead of failing.
+        // Legacy exports without a captured system step still need the missing-prompt
+        // declaration; recorded API wire prompts suppress it.
         if !plan.atif.iter().any(|(_, doc)| carries_system_prompt(doc.as_ref())) {
             bundle_args.extend(["--gap".into(), format!("system-prompt={SYSTEM_PROMPT_GAP}")]);
         }
@@ -852,6 +852,20 @@ if (a[0] === 'bundle') {
         fx.cfg.sessions = Some(SessionPlan::default());
         let v = call(&fx, "check");
         assert_eq!(v["session_notice"], SESSION_MSG);
+    }
+
+    #[test]
+    fn makefun_system_step_omits_missing_prompt_gap() {
+        let mut fx = fixture(ok_report(), |_| {});
+        let prompt = json!({"steps":[{"step_id":1,"source":"system","message":"real prompt","extra":{"system_prompt":true}}]});
+        fx.cfg.sessions = Some(SessionPlan { atif: vec![("minar-s.atif.json".into(), prompt.to_string())], ..Default::default() });
+        assert_eq!(call(&fx, "check")["ok"], true);
+        let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
+        assert!(!calls.lines().find(|l| l.starts_with("bundle ")).unwrap().contains("--gap system-prompt="));
+        fx.cfg.sessions = Some(SessionPlan { atif: vec![("minar-s.atif.json".into(), json!({"steps":[]}).to_string())], ..Default::default() });
+        assert_eq!(call(&fx, "check")["ok"], true);
+        let calls = std::fs::read_to_string(fx.kit.join("calls.log")).unwrap();
+        assert!(calls.lines().rev().find(|l| l.starts_with("bundle ")).unwrap().contains("--gap system-prompt="));
     }
 
     #[test]
