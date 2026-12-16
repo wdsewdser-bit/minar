@@ -1211,11 +1211,11 @@ mod tests {
         assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let parent = CancellationToken::new();
         srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new());
-        // A durable owner is present: reject the conflicting options before starting a job.
-        let conflict = post(json!({"tool":"run_code",
-            "arguments":{"code":"return 'held'","background":true,"foreground_wait_ms":180}})).await;
-        assert_eq!(conflict["is_error"], true);
-        assert_eq!(conflict["output"], "foreground_wait_ms cannot be combined with background");
+        // A wait budget next to background:true is the auto-promoting foreground wait, not an error.
+        assert!(jobs::dispatch(runner.clone(), None, &CallId::new("combo"), "run_code",
+            &mut json!({"code":"return 'held'","background":true,"foreground_wait_ms":180}),
+            CancellationToken::new(), std::time::Duration::from_millis(1)).await
+            .is_some_and(|(r, _)| !format!("{r:?}").contains("cannot be combined")));
         assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
         let explicit = tokio::time::timeout(std::time::Duration::from_secs(5), invoke(json!({"tool":"run_code",
             "arguments":{"code":"return 'held'","background":true}}))).await.unwrap();
