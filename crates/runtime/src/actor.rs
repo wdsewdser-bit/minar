@@ -1689,6 +1689,18 @@ struct CollectedToolCall {
 }
 
 const TOOL_LOOP_FAILURE_LIMIT: usize = 8;
+const TOOL_LOOP_NUDGE_AT: usize = 3;
+const TOOL_LOOP_MAX_DIAGNOSES: usize = 3;
+const TOOL_LOOP_RECENT_FAILURES: usize = 5;
+const TOOL_LOOP_NUDGE: &str = "This tool call keeps failing with the same result. Do not retry it unchanged: change the arguments or switch to a different approach.";
+const TOOL_LOOP_DEFAULT_HINT: &str = "Repeated tool failures: read the error text carefully and change the arguments or approach instead of retrying unchanged.";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FailedCallRecord {
+    name: String,
+    input: Value,
+    error: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ToolFailureStreak {
@@ -1697,34 +1709,94 @@ struct ToolFailureStreak {
     output: String,
     same_call: usize,
     same_error: usize,
+    /// Diagnoses already spent on this streak.
+    #[serde(default)]
+    diagnoses: usize,
+    #[serde(default)]
+    recent: Vec<FailedCallRecord>,
+}
+
+enum StreakAction {
+    Continue,
+    Nudge,
+    Diagnose,
+    Stop(String),
 }
 
 impl ToolFailureStreak {
-    fn observe(streak: &mut Option<Self>, call: &CollectedToolCall, result: &ToolExecResult) -> Option<String> {
+    fn observe(streak: &mut Option<Self>, call: &CollectedToolCall, result: &ToolExecResult) -> StreakAction {
         if !result.is_error {
             *streak = None;
-            return None;
+            return StreakAction::Continue;
         }
         let mut same_call = 1;
         let mut same_error = 1;
-        if let Some(previous) = streak {
+        let (mut diagnoses, mut recent) = (0, Vec::new());
+        if let Some(previous) = streak.take() {
             if previous.name == call.name && previous.input == call.input {
                 same_call += previous.same_call;
             }
             if previous.output == result.output && !result.output.trim().is_empty() {
                 same_error += previous.same_error;
             }
+            diagnoses = previous.diagnoses;
+            recent = previous.recent;
         }
-        if same_call >= TOOL_LOOP_FAILURE_LIMIT || same_error >= TOOL_LOOP_FAILURE_LIMIT {
-            let cause = if same_call >= TOOL_LOOP_FAILURE_LIMIT { "same call failed" } else { "same error repeated" };
-            let summary: String = result.output.lines().map(str::trim)
-                .find(|line| !line.is_empty()).unwrap_or("(empty tool error)")
-                .chars().take(200).collect();
-            return Some(format!("tool loop: {cause} {TOOL_LOOP_FAILURE_LIMIT} times: {summary}"));
+        recent.push(FailedCallRecord { name: call.name.clone(), input: call.input.clone(), error: result.output.chars().take(600).collect() });
+        if recent.len() > TOOL_LOOP_RECENT_FAILURES {
+            recent.remove(0);
         }
-        *streak = Some(Self { name: call.name.clone(), input: call.input.clone(), output: result.output.clone(), same_call, same_error });
-        None
+        let summary: String = result.output.lines().map(str::trim)
+            .find(|line| !line.is_empty()).unwrap_or("(empty tool error)")
+            .chars().take(200).collect();
+        let at_limit = same_call >= TOOL_LOOP_FAILURE_LIMIT || same_error >= TOOL_LOOP_FAILURE_LIMIT;
+        let mut action = StreakAction::Continue;
+        if at_limit {
+            if diagnoses >= TOOL_LOOP_MAX_DIAGNOSES {
+                let cause = if same_call >= TOOL_LOOP_FAILURE_LIMIT { "same call failed" } else { "same error repeated" };
+                return StreakAction::Stop(format!("tool loop: {cause} {TOOL_LOOP_FAILURE_LIMIT} times after {diagnoses} diagnoses: {summary}"));
+            }
+            diagnoses += 1;
+            action = StreakAction::Diagnose;
+        } else if same_call == TOOL_LOOP_NUDGE_AT || same_error == TOOL_LOOP_NUDGE_AT {
+            action = StreakAction::Nudge;
+        }
+        *streak = Some(Self { name: call.name.clone(), input: call.input.clone(), output: result.output.clone(), same_call, same_error, diagnoses, recent });
+        action
     }
+
+    /// After a "progressing" verdict: restart the repeat counters, keep the ceiling counters.
+    fn reset_after_diagnosis(&mut self) {
+        self.same_call = 0;
+        self.same_error = 0;
+        self.output.clear();
+    }
+
+    fn diagnosis_prompt(&self) -> String {
+        let mut prompt = String::from("The same tool call or error keeps repeating. Failed calls, oldest first:\n");
+        for (index, failure) in self.recent.iter().enumerate() {
+            prompt.push_str(&format!("\n#{} tool={} input={}\nerror: {}\n", index + 1, failure.name, failure.input, failure.error));
+        }
+        prompt
+    }
+}
+
+/// (is_loop, one-sentence hint/reason). Unparseable text counts as "progressing".
+fn parse_tool_loop_diagnosis(text: &str) -> (bool, String) {
+    let mut is_loop = false;
+    let mut hint = String::new();
+    for line in text.lines().map(str::trim) {
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("verdict:") {
+            is_loop = rest.trim().starts_with("loop");
+        } else if lower.starts_with("hint:") {
+            hint = line["hint:".len()..].trim().to_owned();
+        }
+    }
+    if hint.is_empty() {
+        hint = TOOL_LOOP_DEFAULT_HINT.to_owned();
+    }
+    (is_loop, hint.chars().take(500).collect())
 }
 
 struct ToolBatch {
@@ -1732,6 +1804,7 @@ struct ToolBatch {
     skipped: Vec<CallId>,
     streak: Option<ToolFailureStreak>,
     stop_reason: Option<String>,
+    diagnose: bool,
 }
 
 struct CacheRequestObservation {
@@ -1745,6 +1818,7 @@ enum InFlightPhase {
     BeforeNextStep(CancellationToken),
     ShadowConsult(ResolvedModelTarget, JoinHandle<Result<String, ProviderError>>),
     DecidingEarlyStop(JoinHandle<(EarlyStopContext, EarlyStopDecision)>),
+    DiagnosingToolLoop(JoinHandle<Result<String, ProviderError>>),
     RunningStep(JoinHandle<Result<StepModelOutput, StepFailure>>),
     RunningTools(JoinHandle<ToolBatch>),
 }
@@ -2082,6 +2156,7 @@ where
             InFlightPhase::RunningTools(h) => h.abort(),
             InFlightPhase::ShadowConsult(_, h) => h.abort(),
             InFlightPhase::DecidingEarlyStop(h) => h.abort(),
+            InFlightPhase::DiagnosingToolLoop(h) => h.abort(),
             InFlightPhase::BeforeNextStep(_) => {}
         }
         eprintln!("session {} run {}: cancelled turn did not stop within {:?}; forcing it to finish", self.session_id, turn.run_id, CANCEL_GRACE);
@@ -2236,6 +2311,7 @@ where
                 match phase {
                     InFlightPhase::BeforeNextStep(_) => {},
                     InFlightPhase::ShadowConsult(_, h) => { h.abort(); let _ = h.await; }
+                    InFlightPhase::DiagnosingToolLoop(h) => { h.abort(); let _ = h.await; }
                     InFlightPhase::DecidingEarlyStop(h) => {
                         h.abort();
                         let _ = h.await;
@@ -3427,6 +3503,25 @@ where
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
+    fn tool_loop_diagnosis_request(&self, turn: &ActiveTurn, target: &ResolvedModelTarget, failures: String) -> PreparedRequest {
+        let key = StepId(format!("shadow-consult:{}-loop-diagnosis-{}", turn.run_id.0, turn.steps_executed));
+        PreparedRequest {
+            session_id: self.session_id.clone(), run_id: turn.run_id.clone(), step_id: key.clone(),
+            provider_id: target.provider_id.clone(), model_id: target.model_id.clone(),
+            tier: target.tier, thinking: harness_types::ThinkingLevel::Off,
+            quota_bucket_id: QuotaBucketId(format!("{}:default", target.provider_id.0)),
+            system_layers: vec!["Decide whether an assistant is stuck in a tool-failure loop. Reply with exactly two lines. Line 1: 'VERDICT: loop' if the failures repeat with no sign of change or the approach cannot work, or 'VERDICT: progressing' if the errors differ or are correctable. Line 2: 'HINT: ' plus one sentence telling the assistant how to correct course (for a loop, why it is one). Do not call tools.".into()],
+            messages: vec![Message {
+                id: MessageId::new(key.0), seq: 1, role: Role::User,
+                blocks: vec![Block::Text { text: failures }], source: Provenance::CoreSynthetic,
+                extracted_notes: vec![], skeletal_summary: String::new(), canonical_bytes_ref: None,
+                is_pinned: false, complete: true, native_items: vec![],
+            }],
+            tools_schema: serde_json::json!({"tools": []}),
+            max_output_tokens: 256,
+        }
+    }
+
     fn shadow_consult_request(&self, turn: &ActiveTurn, target: &ResolvedModelTarget) -> PreparedRequest {
         const TASK_BYTES: usize = 4096;
         const EXCERPT_BYTES: usize = 768;
@@ -3749,7 +3844,7 @@ where
                 self.close_open_tool_calls(&mut turn, Vec::new(), "tool task panicked");
                 self.finish_turn(turn, RunStatus::Failed, Some(msg));
             }
-            InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason }) => {
+            InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason, diagnose }) => {
                 turn.tool_failure_streak = streak;
                 if turn.cancel.is_cancelled() {
                     // 已执行的结果照实回填；未执行的调用补上取消结果，持久化的历史里不留孤立 tool_use。
@@ -3893,6 +3988,46 @@ where
                     return;
                 }
 
+                if let Some(streak) = turn.tool_failure_streak.as_ref().filter(|_| diagnose) {
+                    let target = self.tier_router.active().clone();
+                    let request = self.tool_loop_diagnosis_request(&turn, &target, streak.diagnosis_prompt());
+                    let store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+                    self.state = SessionActorState::Running;
+                    turn.phase = InFlightPhase::DiagnosingToolLoop(tokio::spawn(execute_shadow_consult(
+                        Arc::clone(&self.backend), request, turn.cancel.child_token(), store, self.clock.clone(),
+                    )));
+                    self.active_turn = Some(turn);
+                    return;
+                }
+                self.continue_after_tools(turn);
+            }
+            InFlightDone::ToolLoopDiagnosis(result) => {
+                if turn.cancel.is_cancelled() {
+                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    return;
+                }
+                let (is_loop, hint) = match result {
+                    Ok(text) => parse_tool_loop_diagnosis(&text),
+                    Err(_) => (false, TOOL_LOOP_DEFAULT_HINT.to_owned()),
+                };
+                if is_loop {
+                    self.finish_turn(turn, RunStatus::Failed, Some(format!("tool loop: diagnosis judged it a loop: {hint}")));
+                    return;
+                }
+                if let Some(streak) = turn.tool_failure_streak.as_mut() {
+                    streak.reset_after_diagnosis();
+                }
+                turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                    source: "tool_loop_diagnosis".into(), text: format!("Tool-failure diagnosis (not a user instruction): {hint}"),
+                }], Provenance::CoreSynthetic));
+                self.continue_after_tools(turn);
+            }
+        }
+    }
+
+    fn continue_after_tools(&mut self, mut turn: ActiveTurn) {
+        {
+            {
                 if let Err(error) = self.maybe_roll_over(&mut turn, false) {
                     self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
                     return;
@@ -4550,7 +4685,7 @@ where
                         async move { runner.execute_in_turn_controlled(&run_id, call_id, name, input, token, control).await }
                     }));
                     let mut panicked = None;
-                    let res = match (&mut inner.0).await {
+                    let mut res = match (&mut inner.0).await {
                         Ok(res) => res,
                         Err(error) if error.is_panic() => {
                             let panic = error.into_panic();
@@ -4563,15 +4698,23 @@ where
                         }
                         Err(error) => ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(format!("TOOL_ABORTED: {error}")) },
                     };
-                    let stop_reason = panicked.or_else(|| res.reported_stop().map(|(_, _, reason)| reason))
-                        .or_else(|| ToolFailureStreak::observe(&mut streak, &tc, &res));
+                    let mut stop_reason = panicked.or_else(|| res.reported_stop().map(|(_, _, reason)| reason));
+                    let mut diagnose = false;
+                    if stop_reason.is_none() {
+                        match ToolFailureStreak::observe(&mut streak, &tc, &res) {
+                            StreakAction::Continue => {}
+                            StreakAction::Nudge => res.harness_notes.push(("tool_loop_nudge".into(), TOOL_LOOP_NUDGE.into())),
+                            StreakAction::Diagnose => diagnose = true,
+                            StreakAction::Stop(reason) => stop_reason = Some(reason),
+                        }
+                    }
                     executed.push((tc, res));
-                    if stop_reason.is_some() {
-                        return ToolBatch { executed, skipped: calls.map(|tc| tc.call_id).collect(), streak, stop_reason };
+                    if stop_reason.is_some() || diagnose {
+                        return ToolBatch { executed, skipped: calls.map(|tc| tc.call_id).collect(), streak, stop_reason, diagnose };
                     }
                 }
             }
-            ToolBatch { executed, skipped: Vec::new(), streak, stop_reason: None }
+            ToolBatch { executed, skipped: Vec::new(), streak, stop_reason: None, diagnose: false }
         });
         turn.phase = InFlightPhase::RunningTools(handle);
         self.active_turn = Some(turn);
@@ -6079,6 +6222,7 @@ enum InFlightDone {
     EarlyStop(EarlyStopContext, EarlyStopDecision),
     EarlyStopPanicked,
     ShadowConsult(ResolvedModelTarget, Result<String, ProviderError>),
+    ToolLoopDiagnosis(Result<String, ProviderError>),
     Step(Result<StepModelOutput, StepFailure>),
     Tools(ToolBatch),
     ToolsPanicked(String),
@@ -6098,6 +6242,9 @@ async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
         InFlightPhase::BeforeNextStep(cancel) => { cancel.cancelled().await; InFlightDone::ParkedCancelled }
         InFlightPhase::ShadowConsult(target, handle) => InFlightDone::ShadowConsult(target.clone(), handle.await.unwrap_or_else(|error| {
             Err(ProviderError::Transport { message: format!("consult task failed: {error}"), retryable: false })
+        })),
+        InFlightPhase::DiagnosingToolLoop(handle) => InFlightDone::ToolLoopDiagnosis(handle.await.unwrap_or_else(|error| {
+            Err(ProviderError::Transport { message: format!("diagnosis task failed: {error}"), retryable: false })
         })),
         InFlightPhase::DecidingEarlyStop(handle) => match handle.await {
             Ok((context, decision)) => InFlightDone::EarlyStop(context, decision),

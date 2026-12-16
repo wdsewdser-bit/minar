@@ -290,24 +290,105 @@ fn tool_loop_call(id: usize, input: usize) -> (CallId, String, serde_json::Value
     (CallId(format!("loop-{id}")), "run_code".to_owned(), json!({"input": input}))
 }
 
+fn loop_actor(backend: Arc<ConsultBackend>, tools: Arc<FakeToolRunner>) -> SessionActorHandle {
+    let mut cfg = SessionActorConfig::new(SessionId("loop-test".into()), HarnessFeatures::vanilla_classic(), test_router_config(Tier::Med));
+    cfg.auto_retry_safety_block = true;
+    SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
+}
+
+fn push_failing_steps(backend: &ConsultBackend, tools: &FakeToolRunner, from: usize, to: usize) {
+    backend.0.push_scripts((from..=to).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, 0)])));
+    tools.push_results((from..=to).map(|n| tool_loop_failure(&format!("bad input {n}"))));
+}
+
 #[tokio::test]
-async fn tool_loop_stops_at_eight_across_steps_and_skips_the_rest_of_the_batch() {
+async fn tool_loop_diagnosis_error_counts_as_progressing_until_three_diagnoses_are_spent() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
-    backend.push_scripts((1..=7).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, 0)])));
+    backend.push_scripts((1..=31).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, 0)])));
     backend.push_scripts([
-        FakeStepScript::tool_calls(vec![tool_loop_call(8, 0), tool_loop_call(9, 1)]),
+        FakeStepScript::tool_calls(vec![tool_loop_call(32, 0), tool_loop_call(33, 1)]),
         FakeStepScript::text("model must not be called again"),
     ]);
-    tools.push_results((1..=8).map(|n| tool_loop_failure(&format!("bad input {n}"))));
+    tools.push_results((1..=32).map(|n| tool_loop_failure(&format!("bad input {n}"))));
     let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools.clone());
     let outcome = actor.submit_turn(TurnRequest::new("try the tool")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Failed);
     assert!(outcome.events.iter().any(|event| matches!(event, PersistentEvent::RunFinished { reason, .. }
-        if reason == "tool loop: same call failed 8 times: bad input 8")));
-    assert_eq!(backend.recorded_requests().len(), 8);
+        if reason == "tool loop: same call failed 8 times after 3 diagnoses: bad input 32")));
+    assert_eq!(backend.recorded_requests().len(), 32);
+    assert_eq!(tools.executed_calls().len(), 32);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_loop_progressing_verdict_injects_the_hint_and_continues() {
+    let backend = Arc::new(ConsultBackend(FakeBackend::default()));
+    let tools = Arc::new(FakeToolRunner::new());
+    push_failing_steps(&backend, &tools, 1, 7);
+    backend.0.push_scripts([
+        FakeStepScript::tool_calls(vec![tool_loop_call(8, 0), tool_loop_call(9, 1)]),
+        FakeStepScript::text("VERDICT: progressing\nHINT: use the absolute path instead"),
+        FakeStepScript::text("recovered"),
+    ]);
+    tools.push_results([tool_loop_failure("bad input 8")]);
+    let actor = loop_actor(backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("try the tool")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert_eq!(outcome.assistant_text, "recovered");
+    let requests = backend.0.recorded_requests();
+    assert_eq!(requests.len(), 10);
+    assert!(requests[8].step_id.0.starts_with("shadow-consult:"));
+    assert_eq!(requests[8].tools_schema["tools"], json!([]));
+    assert!(matches!(&requests[9].messages.last().unwrap().blocks[0], harness_types::Block::HarnessNote { source, text }
+        if source == "tool_loop_diagnosis" && text.contains("use the absolute path instead")));
+    // The nudge rides along with the third identical failure.
+    assert!(serde_json::to_string(&requests[3].messages).unwrap().contains("keeps failing with the same result"));
+    assert!(!serde_json::to_string(&requests[2].messages).unwrap().contains("keeps failing with the same result"));
     assert_eq!(tools.executed_calls().len(), 8);
-    assert_eq!(outcome.tool_outputs.len(), 8);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_loop_loop_verdict_fails_the_run_with_the_diagnosis_reason() {
+    let backend = Arc::new(ConsultBackend(FakeBackend::default()));
+    let tools = Arc::new(FakeToolRunner::new());
+    push_failing_steps(&backend, &tools, 1, 7);
+    backend.0.push_scripts([
+        FakeStepScript::tool_calls(vec![tool_loop_call(8, 0), tool_loop_call(9, 1)]),
+        FakeStepScript::text("VERDICT: loop\nHINT: the same missing file is requested every time"),
+        FakeStepScript::text("model must not be called again"),
+    ]);
+    tools.push_results([tool_loop_failure("bad input 8")]);
+    let actor = loop_actor(backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("try the tool")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert!(outcome.events.iter().any(|event| matches!(event, PersistentEvent::RunFinished { reason, .. }
+        if reason.contains("diagnosis judged it a loop") && reason.contains("same missing file"))));
+    assert_eq!(backend.0.recorded_requests().len(), 9);
+    assert_eq!(tools.executed_calls().len(), 8);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tool_loop_ceiling_fails_after_three_progressing_diagnoses() {
+    let backend = Arc::new(ConsultBackend(FakeBackend::default()));
+    let tools = Arc::new(FakeToolRunner::new());
+    push_failing_steps(&backend, &tools, 1, 8);
+    backend.0.push_script(FakeStepScript::text("VERDICT: progressing\nHINT: try another argument"));
+    push_failing_steps(&backend, &tools, 9, 16);
+    backend.0.push_script(FakeStepScript::text("VERDICT: progressing\nHINT: try yet another argument"));
+    push_failing_steps(&backend, &tools, 17, 24);
+    backend.0.push_script(FakeStepScript::text("VERDICT: progressing\nHINT: one more argument"));
+    push_failing_steps(&backend, &tools, 25, 32);
+    backend.0.push_script(FakeStepScript::text("model must not be called again"));
+    let actor = loop_actor(backend.clone(), tools.clone());
+    let outcome = actor.submit_turn(TurnRequest::new("try the tool")).await.unwrap();
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert!(outcome.events.iter().any(|event| matches!(event, PersistentEvent::RunFinished { reason, .. }
+        if reason == "tool loop: same call failed 8 times after 3 diagnoses: bad input 32")));
+    assert_eq!(backend.0.recorded_requests().len(), 35);
+    assert_eq!(tools.executed_calls().len(), 32);
     actor.shutdown().await.unwrap();
 }
 
@@ -360,14 +441,14 @@ async fn tool_loop_success_resets_the_streak() {
 async fn tool_loop_repeated_error_stops_even_when_inputs_change() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
-    backend.push_scripts((1..=9).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, n)])));
-    tools.push_results((1..=8).map(|_| tool_loop_failure("service unavailable")));
+    backend.push_scripts((1..=33).map(|n| FakeStepScript::tool_calls(vec![tool_loop_call(n, n)])));
+    tools.push_results((1..=32).map(|_| tool_loop_failure("service unavailable")));
     let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend.clone(), tools);
     let outcome = actor.submit_turn(TurnRequest::new("vary the input")).await.unwrap();
     assert_eq!(outcome.status, RunStatus::Failed);
     assert!(outcome.events.iter().any(|event| matches!(event, PersistentEvent::RunFinished { reason, .. }
-        if reason == "tool loop: same error repeated 8 times: service unavailable")));
-    assert_eq!(backend.recorded_requests().len(), 8);
+        if reason == "tool loop: same error repeated 8 times after 3 diagnoses: service unavailable")));
+    assert_eq!(backend.recorded_requests().len(), 32);
     actor.shutdown().await.unwrap();
 }
 
