@@ -10,6 +10,7 @@ mod rotation {
         sent: Mutex<Vec<String>>,
         tiers: Mutex<Vec<Option<String>>>,
         lite: Mutex<Vec<bool>>,
+        affinity: Mutex<Vec<Vec<(String, String)>>>,
         fail: Vec<&'static str>,
     }
     struct Empty;
@@ -25,6 +26,8 @@ mod rotation {
             self.sent.lock().unwrap().push(id.clone());
             self.lite.lock().unwrap().push(req.headers.iter().any(|(k, v)|
                 k == crate::chatgpt::persistent::LITE_HEADER && v == "true"));
+            self.affinity.lock().unwrap().push(req.headers.iter().filter(|(k, _)|
+                k == crate::chatgpt::persistent::SESSION_HEADER || k == crate::chatgpt::persistent::CONVERSATION_HEADER).cloned().collect());
             self.tiers.lock().unwrap().push(req.body["service_tier"].as_str().map(str::to_owned));
             let exhausted = self.fail.contains(&id.as_str());
             Box::pin(async move {
@@ -175,9 +178,27 @@ mod rotation {
         request.step_id = "two".into();
         let followup = p.prepare(request.clone()).unwrap();
         assert_eq!(first.payload["input"][0], followup.payload["input"][0]);
+        // Step 2 appends reasoning/tool history; everything before the trailing deadline must be a byte-stable prefix.
+        let mut later = request.clone();
+        later.step_id = "three".into();
+        let msg = |role, blocks, native_items| Message { id: "m".into(), seq: 1, role, blocks, extracted_notes: vec![],
+            skeletal_summary: String::new(), canonical_bytes_ref: None, source: Provenance::User { device_id: "d".into() },
+            is_pinned: false, complete: true, native_items };
+        request.messages = vec![msg(Role::User, vec![Block::Text { text: "hi".into() }], vec![])];
+        later.messages = vec![request.messages[0].clone(),
+            msg(Role::Assistant, vec![Block::ToolUse { call_id: "c1".into(), name: "read".into(), input: json!({}), rationale: None }],
+                vec![NativeItem { backend: "responses".into(), kind: "reasoning".into(),
+                    payload: json!({"id":"rs_1","summary":[],"encrypted_content":"AAAA"}) }]),
+            msg(Role::Tool, vec![Block::ToolResult { call_id: "c1".into(), content: "saved".into(), images: vec![], is_error: false, artifact_ref: None }], vec![])];
+        let (a, b) = (p.prepare(request.clone()).unwrap(), p.prepare(later).unwrap());
+        let (ia, ib) = (a.payload["input"].as_array().unwrap(), b.payload["input"].as_array().unwrap());
+        assert_eq!(&ia[..ia.len() - 1], &ib[..ia.len() - 1]);
+        assert!(ib.iter().any(|i| i["type"] == "reasoning" && i["encrypted_content"] == "AAAA"));
+        assert!(ib.iter().any(|i| i["type"] == "function_call" && i["namespace"] == "functions"));
         assert!(matches!(p.start(followup, CancellationToken::new()).await, Err(ProviderError::RateLimited { .. })));
         assert_eq!(*http.sent.lock().unwrap(), ["alice"]);
         assert_eq!(*http.lite.lock().unwrap(), [true]);
+        assert_eq!(http.affinity.lock().unwrap()[0], [("session_id".to_string(), "s".to_string()), ("conversation_id".to_string(), "s".to_string())]);
         request.thinking = ThinkingLevel::Max;
         assert_eq!(p.prepare(request.clone()).unwrap().payload["reasoning"]["effort"], "max");
         request.thinking = ThinkingLevel::Persistent;

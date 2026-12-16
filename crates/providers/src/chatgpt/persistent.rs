@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 
 pub const MODEL: &str = "gpt-6.3-astra";
 pub const LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
+pub const SESSION_HEADER: &str = "session_id";
+pub const CONVERSATION_HEADER: &str = "conversation_id";
 const NAMESPACE: &str = "functions";
 
 pub(super) fn unavailable() -> ProviderError {
