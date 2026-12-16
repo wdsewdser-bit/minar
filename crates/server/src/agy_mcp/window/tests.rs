@@ -749,15 +749,15 @@ fn history_page_schema_and_errors_do_not_fall_back_to_unbounded_reads() {
         json!({"action":"read","seq":seq,"offset_bytes":1.5}),
         json!({"action":"read","seq":seq,"offset_bytes":u64::MAX}),
         json!({"action":"read","seq":seq,"offset_bytes":null}),
-        json!({"action":"read","seq":seq,"query":"b"}),
-        json!({"action":"read","seq":seq,"before_seq":seq}),
         json!({"action":"read","seq":u64::MAX}),
-        json!({"action":"search","query":"a","seq":seq}),
-        json!({"action":"search","query":"a","max_bytes":4}),
         json!({"action":"search","query":"字".repeat(67)}),
     ] {
         assert!(turn.history(&args).is_err(), "{args}");
     }
+    // Strict-schema models send every declared field; the other action's fields are ignored.
+    let filled = turn.history(&json!({"action":"read","seq":seq,"query":"","before_seq":seq+1,"max_bytes":4096,"offset_bytes":0})).unwrap();
+    assert_eq!(filled["records"][0]["seq"], seq);
+    assert!(turn.history(&json!({"action":"search","query":"a b","seq":seq,"max_bytes":4,"offset_bytes":0})).is_ok());
     let empty = turn.history(&json!({"action":"search","query":"a.*c"})).unwrap();
     assert_eq!(empty["records"], json!([]));
     assert!(empty["hint"].as_str().unwrap().contains("shorter"));
