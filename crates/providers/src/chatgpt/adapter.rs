@@ -103,6 +103,9 @@ impl RequestProvider for ChatGptProvider {
                     .into(),
             });
         }
+        // Route every request of a session to the same cache shard, as Codex does;
+        // without it most requests land on a cold machine and miss the prefix cache.
+        let cache_key = request.session_id.to_string();
         let mut wire = self.codec.prepare_with_capability_table(request, table)?;
         let payload = wire
             .payload
@@ -118,6 +121,7 @@ impl RequestProvider for ChatGptProvider {
             .entry("instructions")
             .or_insert(serde_json::json!(""));
         payload.insert("parallel_tool_calls".into(), serde_json::json!(true));
+        payload.insert("prompt_cache_key".into(), serde_json::json!(cache_key));
         wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
         Ok(wire)
     }

@@ -482,6 +482,7 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1]["max_output_tokens"], 1);
     assert_eq!(sent[1]["store"], false);
+    assert_eq!(sent[0]["prompt_cache_key"], "s");
     let mut expected = sent[0].clone();
     expected["max_output_tokens"] = json!(1);
     assert_eq!(sent[1], expected);
