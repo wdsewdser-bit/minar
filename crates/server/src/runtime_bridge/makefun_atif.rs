@@ -122,7 +122,10 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
     for u in &input.usage {
         usage_q.entry(u.provider.clone()).or_default().push_back(u);
     }
-    usage_q.retain(|p, q| msg_count.get(p) == Some(&q.len()));
+    // Exact counts pair in order; otherwise a reply takes the one unused request of its provider
+    // that finished within 5 s of it, and none when that is ambiguous.
+    let exact: std::collections::HashSet<String> = usage_q.iter()
+        .filter(|(p, q)| msg_count.get(*p) == Some(&q.len())).map(|(p, _)| p.clone()).collect();
     for row in &input.rows {
         let blocks = blocks_of(&row.body);
         match row.role.as_str() {
@@ -151,7 +154,11 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
                     continue;
                 }
                 let call_t = calls.iter().filter_map(|c| input.call_ms.get(c["tool_call_id"].as_str()?).copied()).min();
-                let usage = usage_q.get_mut(provider).and_then(|q| q.pop_front());
+                let usage = usage_q.get_mut(provider).and_then(|q| if exact.contains(provider) { q.pop_front() } else {
+                    let near: Vec<usize> = q.iter().enumerate()
+                        .filter(|(_, u)| (u.at_ms - row.at_ms).abs() <= 5_000).map(|(i, _)| i).collect();
+                    (near.len() == 1).then(|| near[0]).and_then(|i| q.remove(i))
+                });
                 // 真实时间：请求完成时间 > 工具调用开始时间 > 消息落库时间。
                 let ts = usage.map(|u| u.at_ms).or(call_t).unwrap_or(row.at_ms).max(last_ts);
                 last_ts = ts;
