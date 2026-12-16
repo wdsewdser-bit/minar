@@ -195,6 +195,13 @@ pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_
 
 /// bundle 的指令文件声明：Minar 的 Claude 通道只加载 project 级设置（cwd 里的 CLAUDE.md 等），不读用户级配置。
 /// 工作区里有 CLAUDE.md / AGENTS.md 就逐个 --context 带上；没有任何指令文件才声明 --instructions none；有 .claude 目录则不替模型下结论。
+const SYSTEM_PROMPT_GAP: &str = "the Minar harness does not record the assembled system prompt in its session log";
+
+fn carries_system_prompt(doc: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(doc).ok().and_then(|v| v["steps"].as_array().map(|steps|
+        steps.iter().any(|s| s["source"] == "system"))).unwrap_or(false)
+}
+
 pub(super) fn instruction_args(workspace: &Path) -> Vec<String> {
     let mut args = Vec::new();
     for name in ["CLAUDE.md", "AGENTS.md"] {
@@ -644,6 +651,11 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
                 return Ok(fail(&mut log, Some(&commit), mode, &format!("无法写导出文件：{e}")));
             }
             bundle_args.extend(["--session".into(), p.to_string_lossy().into_owned()]);
+        }
+        // Minar keeps no copy of the assembled system prompt in its own session log, so an
+        // upload made only of Minar exports carries none: declare that gap instead of failing.
+        if !plan.atif.iter().any(|(_, doc)| carries_system_prompt(doc.as_ref())) {
+            bundle_args.extend(["--gap".into(), format!("system-prompt={SYSTEM_PROMPT_GAP}")]);
         }
         if let (false, Some(m)) = (plan.atif.is_empty(), &plan.mcp_server) {
             // ATIF 不带 MCP 记录，要显式声明 Claude 会话用过的同一个 "harness" stdio 服务器。
