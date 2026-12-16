@@ -379,7 +379,9 @@ impl TowerEngine {
         } else if let Some((_, layers, _)) = self.epoch_prefix.as_ref().filter(|p| p.0 == self.state.epoch_no) {
             // Layers stay byte-stable within an epoch; the tool catalog must follow live
             // MCP changes (reconnect adding a tool has to reach the model immediately).
-            let schema = assembled.tools_schema.clone();
+            // A delegated child keeps its dispatch catalog: the session surface would drop
+            // run_code and expose subagent/effort from the second step on.
+            let schema = self.delegation_tools_schema.clone().unwrap_or_else(|| assembled.tools_schema.clone());
             harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers.clone(), schema);
         } else if let Some(schema) = &self.delegation_tools_schema {
             let layers = assembled.system_layers.clone();

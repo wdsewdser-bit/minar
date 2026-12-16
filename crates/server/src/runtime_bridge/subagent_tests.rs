@@ -1343,6 +1343,24 @@ fn initialize_rollover_file(f: &Fixture) {
 }
 
 #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn writable_child_keeps_run_code_after_first_tool_step() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_med(tool_call_events("child-rc", "run_code", json!({"code":"console.log(1)"})));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "child-done".into() }]);
+    let child = dispatch_rollover_test(&f, &provider, &sid,
+        json!({"brief":"Write a file", "context":"fresh", "allow_write":true})).await;
+    let requests = provider.take_requests();
+    let names: Vec<Vec<String>> = requests.iter().filter(|r| r.session_id.as_str() == child)
+        .map(|r| r.tools_schema["tools"].as_array().unwrap().iter()
+            .map(|t| t["name"].as_str().unwrap_or_default().to_owned()).collect())
+        .collect();
+    assert!(names.len() >= 2, "{names:?}");
+    for step in &names {
+        assert!(step.iter().any(|n| n == "run_code"), "{names:?}");
+    }
+}
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_window_readonly_child_has_its_own_ledger() {
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     provider.push_med(tool_call_events("child-note", "ledger_append", json!({
