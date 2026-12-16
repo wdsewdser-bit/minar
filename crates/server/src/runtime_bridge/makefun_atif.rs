@@ -199,11 +199,14 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
                     continue;
                 }
                 let call_t = calls.iter().filter_map(|c| input.call_ms.get(c["tool_call_id"].as_str()?).copied()).min();
-                let usage = usage_q.get_mut(provider).filter(|_| row.body["synthetic_inflight"] != true).and_then(|q| if exact.contains(provider) { q.pop_front() } else {
+                let own_usage = (row.body["synthetic_inflight"] == true).then(|| &row.body["synthetic_usage"]).filter(|u| u.is_object()).map(|u| UsageRow {
+                    at_ms: u["at_ms"].as_i64().unwrap_or(0), provider: provider.to_owned(), prompt: u["prompt"].as_i64().unwrap_or(0),
+                    completion: u["completion"].as_i64().unwrap_or(0), cached: u["cached"].as_i64().unwrap_or(0) });
+                let usage = if row.body["synthetic_inflight"] == true { own_usage.as_ref() } else { usage_q.get_mut(provider).and_then(|q| if exact.contains(provider) { q.pop_front() } else {
                     let near: Vec<usize> = q.iter().enumerate()
                         .filter(|(_, u)| (u.at_ms - row.at_ms).abs() <= 5_000).map(|(i, _)| i).collect();
                     (near.len() == 1).then(|| near[0]).and_then(|i| q.remove(i))
-                });
+                }) };
                 // 真实时间：请求完成时间 > 工具调用开始时间 > 消息落库时间。
                 let ts = usage.map(|u| u.at_ms).or(call_t).unwrap_or(row.at_ms).max(last_ts);
                 last_ts = ts;
@@ -375,6 +378,7 @@ fn synthesize_inflight(
     rows: &mut Vec<MsgRow>,
     call_ms: &mut HashMap<String, i64>,
     call_end_ms: &mut HashMap<String, i64>,
+    usage: &mut Vec<UsageRow>,
 ) -> rusqlite::Result<()> {
     struct Call { id: String, name: String, provider: String, start: i64, end: i64, output: String, failed: bool }
     let mut calls: Vec<Call> = Vec::new();
@@ -438,21 +442,52 @@ fn synthesize_inflight(
             }
         }
     }
-    let mut prev_start = 0i64;
+    // A call follows the request that produced it by a few ms: pair each with the unused-by-
+    // finalized-rows usage row just before its start; calls of one request share a step.
+    let mut groups: Vec<(Option<usize>, Vec<Call>)> = Vec::new();
     for c in calls {
-        let near: Vec<&Value> = actions.iter().filter(|(at, p)| (*at - c.end).abs() <= 100 && p["name"] == c.name.as_str()).map(|(_, p)| p).collect();
-        let input = match near.as_slice() {
-            [p] if p["input"].is_object() => p["input"].clone(),
-            _ => json!({}),
-        };
-        let output = if c.output.is_empty() { near.first().and_then(|p| p["output"].as_str()).unwrap_or("").to_owned() } else { c.output.clone() };
-        let mut blocks: Vec<Value> = parts.iter().filter(|(at, _)| *at > prev_start && *at <= c.start).map(|(_, t)| json!({"type":"reasoning","text":t})).collect();
-        prev_start = c.start;
-        blocks.push(json!({"type":"tool_use","call_id":c.id,"name":c.name,"input":input}));
-        rows.push(MsgRow { role: "assistant".into(), at_ms: c.start, body: json!({"id":format!("inflight-{}", c.id),"synthetic_inflight":true,"source":{"kind":"model","provider_id":c.provider,"model_id":""},"blocks":blocks}) });
-        rows.push(MsgRow { role: "tool".into(), at_ms: c.end, body: json!({"id":format!("inflight-result-{}", c.id),"blocks":[{"type":"tool_result","call_id":c.id,"content":output,"is_error":c.failed}]}) });
-        call_ms.insert(c.id.clone(), c.start);
-        call_end_ms.insert(c.id, c.end);
+        let u = usage.iter().enumerate()
+            .filter(|(_, u)| u.provider == c.provider && u.at_ms <= c.start && c.start - u.at_ms <= 2_000)
+            .max_by_key(|(_, u)| u.at_ms).map(|(i, _)| i);
+        match (u, groups.last_mut()) {
+            (Some(i), Some((Some(j), g))) if i == *j => g.push(c),
+            _ => groups.push((u, vec![c])),
+        }
+    }
+    let mut prev_start = 0i64;
+    let mut claimed: Vec<usize> = Vec::new();
+    for (u, group) in groups {
+        let first = &group[0];
+        let provider = first.provider.clone();
+        let mut blocks: Vec<Value> = parts.iter().filter(|(at, _)| *at > prev_start && *at <= first.start).map(|(_, t)| json!({"type":"reasoning","text":t})).collect();
+        prev_start = first.start;
+        let mut results: Vec<Value> = Vec::new();
+        for c in &group {
+            let near: Vec<&Value> = actions.iter().filter(|(at, p)| (*at - c.end).abs() <= 100 && p["name"] == c.name.as_str()).map(|(_, p)| p).collect();
+            let input = match near.as_slice() {
+                [p] if p["input"].is_object() => p["input"].clone(),
+                _ => json!({}),
+            };
+            let output = if c.output.is_empty() { near.first().and_then(|p| p["output"].as_str()).unwrap_or("").to_owned() } else { c.output.clone() };
+            blocks.push(json!({"type":"tool_use","call_id":c.id,"name":c.name,"input":input}));
+            results.push(json!({"type":"tool_result","call_id":c.id,"content":output,"is_error":c.failed}));
+            call_ms.insert(c.id.clone(), c.start);
+            call_end_ms.insert(c.id.clone(), c.end);
+        }
+        let mut body = json!({"id":format!("inflight-{}", first.id),"synthetic_inflight":true,"source":{"kind":"model","provider_id":provider,"model_id":""},"blocks":blocks});
+        if let Some(i) = u {
+            let r = &usage[i];
+            body["synthetic_usage"] = json!({"at_ms":r.at_ms,"prompt":r.prompt,"completion":r.completion,"cached":r.cached});
+            claimed.push(i);
+        }
+        let end = group.iter().map(|c| c.end).max().unwrap_or(first.start);
+        rows.push(MsgRow { role: "assistant".into(), at_ms: first.start, body });
+        rows.push(MsgRow { role: "tool".into(), at_ms: end, body: json!({"id":format!("inflight-result-{}", first.id),"blocks":results}) });
+    }
+    claimed.sort_unstable();
+    claimed.dedup();
+    for i in claimed.into_iter().rev() {
+        usage.remove(i);
     }
     Ok(())
 }
@@ -529,7 +564,7 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
     // Messages are only finalized in a batch when a turn ends, so a delivery run from inside
     // the turn that wrote the code would see none of it. Rebuild those calls from the events.
     let known: std::collections::HashSet<String> = rows.iter().flat_map(|r| blocks_of(&r.body)).filter(|b| b["type"] == "tool_use").filter_map(|b| b["call_id"].as_str().map(str::to_owned)).collect();
-    synthesize_inflight(db, session_id, &windows, &known, &mut rows, &mut call_ms, &mut call_end_ms)?;
+    synthesize_inflight(db, session_id, &windows, &known, &mut rows, &mut call_ms, &mut call_end_ms, &mut usage)?;
     let changes = load_changes(db, root_dir, session_id, &windows)?;
     Ok(Some(ExportInput { session_id: session_id.to_owned(), parent_session_id: parent, cwd, rows, call_ms, call_end_ms, usage, system_prompts, changes }))
 }
@@ -820,15 +855,18 @@ mod tests {
         ins(1_000_500, "tool.state", json!({"call_id":"call_x","name":"run_code","state":"completed","output":"ok"}));
         ins(1_000_505, "context.bridge_action", json!({"name":"run_code","input":{"code":"await h.apply_patch(`*** Begin Patch\n*** End Patch`)"},"output":"ok"}));
         let (mut rows, mut cm, mut ce) = (Vec::new(), HashMap::new(), HashMap::new());
-        synthesize_inflight(&db, "s", &[(0, i64::MAX)], &Default::default(), &mut rows, &mut cm, &mut ce).unwrap();
+        let mut usage = vec![UsageRow { at_ms: 1_000_090, provider: "chatgpt".into(), prompt: 700, completion: 40, cached: 500 }, UsageRow { at_ms: 900_000, provider: "chatgpt".into(), prompt: 1, completion: 1, cached: 0 }];
+        synthesize_inflight(&db, "s", &[(0, i64::MAX)], &Default::default(), &mut rows, &mut cm, &mut ce, &mut usage).unwrap();
+        assert_eq!(usage.len(), 1, "claimed usage row is removed so finalized rows cannot reuse it");
         assert_eq!(rows.len(), 2);
         assert_eq!((cm["call_x"], ce["call_x"]), (1_000_100, 1_000_500));
-        let input = ExportInput { session_id: "s".into(), parent_session_id: None, cwd: "D:/w".into(), rows, call_ms: cm, call_end_ms: ce, usage: vec![], system_prompts: vec![],
+        let input = ExportInput { session_id: "s".into(), parent_session_id: None, cwd: "D:/w".into(), rows, call_ms: cm, call_end_ms: ce, usage, system_prompts: vec![],
             changes: vec![ChangeRow { at_ms: 1_000_300, change_id: "c1".into(), path: "D:/w/repo/a.js".into(), content: "x\n".into() }] };
         let doc = build_atif(&input).expect("atif");
         let calls = doc["steps"][0]["tool_calls"].as_array().unwrap();
         assert!(calls.iter().any(|c| c["function_name"] == "write" && c["arguments"]["file_path"] == "D:/w/repo/a.js"));
         assert!(calls[0]["arguments"]["code"].as_str().unwrap().contains("apply_patch"));
         assert_eq!(doc["steps"][0]["reasoning_content"], "plan the patch");
+        assert_eq!(doc["steps"][0]["metrics"]["prompt_tokens"], 700);
     }
 }
