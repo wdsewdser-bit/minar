@@ -778,10 +778,14 @@ impl RuntimeService {
         let tracked = self.hot_user_turns.lock().expect("hot supervisors")
             .get(&(sid.to_owned(), input.to_owned())).map(|turn| Arc::clone(&turn.user));
         let user = if let Some(user) = tracked { user } else {
+            // Any wake from this session's own notification queue (job results, quota, deploy)
+            // finishes through the same notification epilogue, so the next brain can adopt it.
+            // Long-running sessions wake on background jobs constantly; refusing those turns
+            // kept hot deploys from ever switching.
             let notification = input.strip_prefix("jinp_").ok_or(unsupported)?;
             let supported = self.store.read_with(|db| Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2
-                    AND kind IN ('deploy.continue','quota.resume'))", (notification,sid), |r| r.get::<_,bool>(0),
+                "SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2)",
+                (notification,sid), |r| r.get::<_,bool>(0),
             )?)).map_err(|e| e.to_string())?;
             if !supported { return Err(unsupported.into()); }
             let features = self.sessions.lock().unwrap().get(sid)
@@ -1581,6 +1585,10 @@ mod hot_epilogue_tests {
         let live = vec![(sid.clone(), "synthetic-run".to_owned())];
         assert!(!f.service.hot_user_epilogue_unsettled(&live));
         assert!(f.service.hot_user_epilogue(&sid, Some("unrelated-wake")).is_err());
+        f.service.store.enqueue_job_notification("job-wake", &sid, "job.bridge", "{}", 1).unwrap();
+        let wake = f.service.hot_user_epilogue(&sid, Some("jinp_job-wake")).unwrap();
+        assert_eq!(wake.user.input_id, "jinp_job-wake");
+        assert!(f.service.hot_user_epilogue(&sid, Some("jinp_missing")).is_err());
         let saved = f.service.hot_user_epilogue(&sid, Some(&input)).unwrap();
         let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
         let restored = f.service.restore_user_epilogue(&sid, saved).unwrap();
