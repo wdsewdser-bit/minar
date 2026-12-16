@@ -234,6 +234,12 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
     if !steps.iter().any(|s| s["source"] == "agent") {
         return None;
     }
+    // The kit fails an upload whose session has replies but no usage at all. A child whose
+    // usage was never recorded under its own runs and that changed no file adds nothing to
+    // authorship, so leave it out rather than send unpriced replies.
+    if input.changes.is_empty() && !steps.iter().any(|s| s.get("metrics").is_some()) {
+        return None;
+    }
     // Minar 记录的文件改动：挂到改动发生时正在进行的那一步，作为 write 调用（路径 + 写入后的全文）。
     // 派生写入：只挂到真正发起它的那次 run_code 调用上（改动发生在该调用的执行窗口内，且窗口内只有这一个调用）；
     // 定位不到唯一的调用就不导出。不新增 step，也不挂到别的步骤。
