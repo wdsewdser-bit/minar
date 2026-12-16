@@ -3,6 +3,65 @@
 use super::*;
 use harness_types::backend::StableDeveloperPrefix;
 
+/// Take only the system/developer text actually present on the prepared API wire.
+pub(super) fn wire_system_prompt(payload: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut add = |text: &str| {
+        if !text.is_empty() { parts.push(text.to_owned()); }
+    };
+    if let Some(messages) = payload["messages"].as_array() {
+        for m in messages.iter().filter(|m| m["role"] == "system" || m["role"] == "developer") {
+            if let Some(text) = m["content"].as_str() { add(text); }
+            else if let Some(blocks) = m["content"].as_array() {
+                for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
+            }
+        }
+    }
+    if let Some(blocks) = payload["system"].as_array() {
+        for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
+    } else if let Some(text) = payload["system"].as_str() { add(text); }
+    if let Some(blocks) = payload.pointer("/systemInstruction/parts").and_then(Value::as_array) {
+        for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
+    }
+    if let Some(input) = payload["input"].as_array() {
+        for m in input.iter().filter(|m| m["role"] == "system" || m["role"] == "developer") {
+            if let Some(text) = m["content"].as_str() { add(text); }
+            else if let Some(blocks) = m["content"].as_array() {
+                for b in blocks { if let Some(text) = b["text"].as_str() { add(text); } }
+            }
+        }
+    }
+    if let Some(text) = payload["instructions"].as_str() { add(text); }
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+pub(super) fn record_wire_system_prompt(store: &Store, dispatcher: &Dispatcher, session: &str, run: &str, step: &str, prompt: &str) -> Result<()> {
+    let hash = harness_types::BlobRef::from_bytes(prompt.as_bytes(), "text/plain").blake3;
+    let previous: Option<String> = store.read_with(|db| {
+        use rusqlite::OptionalExtension;
+        Ok(db.query_row("SELECT json_extract(payload_json,'$.prompt_hash') FROM event WHERE stream_id=?1 AND type='system.prompt' ORDER BY seq DESC LIMIT 1", [session], |r| r.get(0)).optional()?)
+    })?;
+    if previous.as_deref() == Some(hash.as_str()) { return Ok(()); }
+    let blob = store.put_blob(prompt.as_bytes(), "text/plain")?;
+    append_internal_event(dispatcher, session, "system.prompt", Some(run),
+        json!({"prompt_hash":blob.blake3,"output_ref":blob,"step_id":step}), None, auth::now_ms())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod wire_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn makefun_wire_prompt_reads_native_api_system_fields() {
+        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"system","content":"primary"},{"role":"user","content":"not system"}]})).as_deref(), Some("primary"));
+        assert_eq!(wire_system_prompt(&json!({"system":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})).as_deref(), Some("a\n\nb"));
+        assert_eq!(wire_system_prompt(&json!({"input":[{"role":"developer","content":[{"type":"input_text","text":"standing"}]}],"instructions":"run specific"})).as_deref(), Some("standing\n\nrun specific"));
+        assert_eq!(wire_system_prompt(&json!({"systemInstruction":{"parts":[{"text":"Gemini rules"}]}})).as_deref(), Some("Gemini rules"));
+        assert_eq!(wire_system_prompt(&json!({"messages":[{"role":"user","content":"hi"}]})), None);
+    }
+}
+
 fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     let classic = request.tools_schema["mode"] == "classic_tools";
     if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
@@ -1354,10 +1413,15 @@ impl ProviderRegistry {
                 );
                 let provider: Arc<dyn RequestProvider> = agy_gateway_provider;
                 let wire = provider.prepare_with_capability_table(request, &cap_table)?;
+                let sent_prompt = wire_system_prompt(&wire.payload);
                 // AGY explicitly disallows cache keepalive, including on this gateway.
                 // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
                 if let Some(dispatch) = &dispatch { dispatch.begin()?; }
                 let inner = ready_deltas::model(provider.start(wire, cancel).await?);
+                if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
+                    record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt)
+                        .map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })?;
+                }
                 let mut gw_identity = cache_identity;
                 gw_identity["route"] = json!("agy_gateway");
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
@@ -1677,6 +1741,7 @@ impl ProviderRegistry {
                 ("responses", Some(prefix)) => provider.prepare_with_stable_developer_prefix(request, &cap_table, &prefix)?,
                 _ => provider.prepare_with_capability_table(request, &cap_table)?,
             };
+            let sent_prompt = wire_system_prompt(&wire.payload);
             crate::cache_keepalive::set_wire_ttl(
                 &entry.kind, &mut wire.payload, keeper_policy.ttl_secs,
             );
@@ -1715,6 +1780,10 @@ impl ProviderRegistry {
                     return Err(error);
                 }
             };
+            if let (Some(store), Some(prompt)) = (resume_store.as_ref(), sent_prompt.as_deref()) {
+                record_wire_system_prompt(store, &dispatcher, &session_id, &run_id_ev, &step_id, prompt)
+                    .map_err(|e| ProviderError::Protocol { message: format!("system prompt was sent but not saved: {e}") })?;
+            }
             if let Some(exact_wire) = exact_wire {
                 keeper.remember_native(session_id.clone(), cache_registration, exact_wire);
             }

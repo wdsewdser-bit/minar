@@ -149,6 +149,14 @@ pub fn project_subagent_usage_in_tx(
     Ok(())
 }
 
+fn request_purpose(store: Option<&Store>, session: &str) -> &'static str {
+    use rusqlite::OptionalExtension;
+    if session.contains("-subagent-") && store.is_some_and(|store| store.read_with(|db| Ok(db.query_row(
+        "SELECT parent_session_id FROM session WHERE id=?1", [session],
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?)).ok().flatten().flatten().is_some()) { "subagent" } else { "main" }
+}
+
 /// Owns the request snapshot even if the stream errors, is cancelled, or its future is dropped.
 /// Effective route metadata is captured at dispatch, not inferred from a historical
 /// provider name or current connection settings. An absent route is not billable evidence.
@@ -171,6 +179,8 @@ pub struct RequestMeter {
     write_failed: std::cell::Cell<bool>,
     store: Option<std::sync::Arc<Store>>,
     request: PreparedRequest,
+    /// Child request rows are evidence; the parent aggregate remains the billable row.
+    purpose: &'static str,
     pub usage: Option<TokenUsage>,
     pub usage_is_partial: bool,
     pub actual_model: Option<String>,
@@ -185,6 +195,7 @@ impl RequestMeter {
         request: &PreparedRequest,
         epoch: u64,
     ) -> Self {
+        let purpose = request_purpose(store.as_deref(), request.session_id.as_str());
         let meter = Self {
             dispatch_ms: now_ms(),
             responses: Default::default(),
@@ -192,6 +203,7 @@ impl RequestMeter {
             write_failed: false.into(),
             store,
             request: request.clone(),
+            purpose,
             usage: None,
             usage_is_partial: false,
             actual_model: None,
@@ -206,7 +218,7 @@ impl RequestMeter {
                 let p=json!({"tier":req.tier,"backend":req.provider_id,"model":req.model_id,"thinking":req.thinking});
                 project_event_in_tx(tx,req.session_id.as_str(),"run.started",Some(req.run_id.as_str()),&p,now_ms())?;
                 tx.execute("UPDATE run SET epoch_no=?2 WHERE id=?1",params![req.run_id.as_str(),epoch as i64])?;
-                record_usage_in_tx(tx,req.run_id.as_str(),req.step_id.as_str(),"main",req.provider_id.as_str(),&req.model_id,req.quota_bucket_id.as_str(),None,now_ms())
+                record_usage_in_tx(tx,req.run_id.as_str(),req.step_id.as_str(),purpose,req.provider_id.as_str(),&req.model_id,req.quota_bucket_id.as_str(),None,now_ms())
             }) {meter.write_failed.set(true); eprintln!("metering request start failed for {}: {e}",request.run_id.as_str());}
         }
         meter
@@ -251,10 +263,11 @@ impl RequestMeter {
                 |row| row.get::<_, String>(0),
             ).optional()?)).ok().flatten()
         }).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()).unwrap_or_default();
+        let purpose = request_purpose(store.as_deref(), request.session_id.as_str());
         Self {
             dispatch_ms: saved["dispatch_ms"].as_i64().unwrap_or_else(now_ms),
             responses: serde_json::from_value(saved["response_samples"].clone()).unwrap_or_default(),
-            shadow_started_at: None, write_failed: false.into(), store, request, usage,
+            shadow_started_at: None, write_failed: false.into(), store, request, purpose, usage,
             usage_is_partial, actual_model,
             effective_route: serde_json::from_value(saved["effective_route"].clone()).ok(),
             effective_account_ref: opaque_account_ref(saved["effective_account_ref"].as_str()),
@@ -314,6 +327,7 @@ impl RequestMeter {
             let response_facts = (!publish && !self.responses.samples.is_empty()).then(||
                 (self.dispatch_ms,json!(&self.responses).to_string()));
             let req = self.request.clone();
+            let purpose = self.purpose;
             let mut usage = self.usage.clone();
             let partial = self.usage_is_partial;
             let service_tier = self.service_tier.clone();
@@ -355,13 +369,17 @@ impl RequestMeter {
                     tx,
                     req.run_id.as_str(),
                     req.step_id.as_str(),
-                    "main",
+                    purpose,
                     &effective_provider,
                     &model,
                     effective_bucket,
                     usage.as_ref(),
                     at,
                 )?;
+                if purpose == "subagent" {
+                    tx.execute("UPDATE usage SET cost_policy_json=json_set(cost_policy_json,'$.billable',json('false'),'$.covered_by','parent_subagent_aggregate') WHERE run_id=?1 AND request_key=?2",
+                        params![req.run_id.as_str(),req.step_id.as_str()])?;
+                }
                 let requested_route = json!({"provider_id": req.provider_id, "model_id": req.model_id});
                 tx.execute(
                     "UPDATE usage SET native_json=json_set(native_json,'$.requested_route',json(?3),'$.effective_route',json(?4),'$.effective_account_ref',?5) WHERE run_id=?1 AND request_key=?2",
