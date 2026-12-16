@@ -135,6 +135,9 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
     let mut usage_q: HashMap<String, std::collections::VecDeque<&UsageRow>> = HashMap::new();
     let mut msg_count: HashMap<String, usize> = HashMap::new();
     for r in &input.rows {
+        if r.body["synthetic_inflight"] == true {
+            continue;
+        }
         if let Some(p) = eligible_provider(r) {
             *msg_count.entry(p).or_default() += 1;
         }
@@ -196,7 +199,7 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
                     continue;
                 }
                 let call_t = calls.iter().filter_map(|c| input.call_ms.get(c["tool_call_id"].as_str()?).copied()).min();
-                let usage = usage_q.get_mut(provider).and_then(|q| if exact.contains(provider) { q.pop_front() } else {
+                let usage = usage_q.get_mut(provider).filter(|_| row.body["synthetic_inflight"] != true).and_then(|q| if exact.contains(provider) { q.pop_front() } else {
                     let near: Vec<usize> = q.iter().enumerate()
                         .filter(|(_, u)| (u.at_ms - row.at_ms).abs() <= 5_000).map(|(i, _)| i).collect();
                     (near.len() == 1).then(|| near[0]).and_then(|i| q.remove(i))
@@ -362,6 +365,98 @@ pub(super) fn load_changes(db: &Connection, root_dir: &std::path::Path, session_
     Ok(changes)
 }
 
+/// Calls whose turn has not been finalized yet: rebuild an assistant/tool row pair per call from
+/// tool.state, context.bridge_action (full input, paired by completion time) and reasoning parts.
+fn synthesize_inflight(
+    db: &Connection,
+    session_id: &str,
+    windows: &[(i64, i64)],
+    known: &std::collections::HashSet<String>,
+    rows: &mut Vec<MsgRow>,
+    call_ms: &mut HashMap<String, i64>,
+    call_end_ms: &mut HashMap<String, i64>,
+) -> rusqlite::Result<()> {
+    struct Call { id: String, name: String, provider: String, start: i64, end: i64, output: String, failed: bool }
+    let mut calls: Vec<Call> = Vec::new();
+    {
+        // tool.state events carry no run id: the run is the latest one whose window holds the event.
+        let mut rq = db.prepare("SELECT backend_id, started_at_ms, COALESCE(ended_at_ms, 9000000000000000) FROM run WHERE session_id=?1 ORDER BY started_at_ms")?;
+        let runs = rq.query_map([session_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+        let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='tool.state' ORDER BY seq")?;
+        let it = q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for item in it {
+            let (at, raw) = item?;
+            let backend = runs.iter().rev().find(|(_, a, b)| at >= *a && at <= *b).map(|r| r.0.clone()).unwrap_or_default();
+            let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
+            let Some(id) = p["call_id"].as_str() else { continue };
+            if known.contains(id) || is_claude(&backend) || backend.is_empty() {
+                continue;
+            }
+            let pos = match calls.iter().position(|c| c.id == id) {
+                Some(i) => i,
+                None => {
+                    calls.push(Call { id: id.to_owned(), name: p["name"].as_str().unwrap_or("unknown").to_owned(), provider: backend, start: at, end: at, output: String::new(), failed: false });
+                    calls.len() - 1
+                }
+            };
+            let c = &mut calls[pos];
+            c.end = c.end.max(at);
+            let state = p["state"].as_str().unwrap_or("");
+            if state != "running" {
+                c.failed = state == "failed";
+                if let Some(o) = p["output"].as_str() {
+                    c.output = o.to_owned();
+                }
+            }
+        }
+    }
+    calls.retain(|c| windows.iter().any(|(a, b)| c.start >= *a && c.start <= *b));
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let mut actions: Vec<(i64, Value)> = Vec::new();
+    {
+        let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='context.bridge_action' ORDER BY seq")?;
+        for item in q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (at, raw) = item?;
+            if let Ok(p) = serde_json::from_str::<Value>(&raw) {
+                actions.push((at, p));
+            }
+        }
+    }
+    let mut parts: Vec<(i64, String)> = Vec::new();
+    {
+        let mut q = db.prepare("SELECT at_ms, payload_json FROM event WHERE stream_id=?1 AND type='message.part' ORDER BY seq")?;
+        for item in q.query_map([session_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (at, raw) = item?;
+            if let Ok(p) = serde_json::from_str::<Value>(&raw) {
+                if p["kind"] == "reasoning" {
+                    if let Some(t) = p["text"].as_str().filter(|t| !t.is_empty()) {
+                        parts.push((at, t.to_owned()));
+                    }
+                }
+            }
+        }
+    }
+    let mut prev_start = 0i64;
+    for c in calls {
+        let near: Vec<&Value> = actions.iter().filter(|(at, p)| (*at - c.end).abs() <= 100 && p["name"] == c.name.as_str()).map(|(_, p)| p).collect();
+        let input = match near.as_slice() {
+            [p] if p["input"].is_object() => p["input"].clone(),
+            _ => json!({}),
+        };
+        let output = if c.output.is_empty() { near.first().and_then(|p| p["output"].as_str()).unwrap_or("").to_owned() } else { c.output.clone() };
+        let mut blocks: Vec<Value> = parts.iter().filter(|(at, _)| *at > prev_start && *at <= c.start).map(|(_, t)| json!({"type":"reasoning","text":t})).collect();
+        prev_start = c.start;
+        blocks.push(json!({"type":"tool_use","call_id":c.id,"name":c.name,"input":input}));
+        rows.push(MsgRow { role: "assistant".into(), at_ms: c.start, body: json!({"id":format!("inflight-{}", c.id),"synthetic_inflight":true,"source":{"kind":"model","provider_id":c.provider,"model_id":""},"blocks":blocks}) });
+        rows.push(MsgRow { role: "tool".into(), at_ms: c.end, body: json!({"id":format!("inflight-result-{}", c.id),"blocks":[{"type":"tool_result","call_id":c.id,"content":output,"is_error":c.failed}]}) });
+        call_ms.insert(c.id.clone(), c.start);
+        call_end_ms.insert(c.id, c.end);
+    }
+    Ok(())
+}
+
 /// 某会话在 Claude 通道（backend 以 claude 开头）的运行窗口。
 pub(super) fn claude_windows(db: &Connection, session_id: &str) -> rusqlite::Result<Vec<(i64, i64)>> {
     let mut q = db.prepare("SELECT started_at_ms, COALESCE(ended_at_ms, 9000000000000000) FROM run WHERE session_id=?1 AND backend_id LIKE 'claude%' ORDER BY started_at_ms")?;
@@ -431,6 +526,10 @@ pub(super) fn fetch_input(db: &Connection, root_dir: &std::path::Path, session_i
     for item in q.query_map(rusqlite::params![session_id, parent.is_some() && session_id.contains("-subagent-")], |r| Ok(UsageRow { at_ms: r.get(0)?, provider: r.get::<_, Option<String>>(1)?.unwrap_or_default(), prompt: r.get(2)?, completion: r.get(3)?, cached: r.get(4)? }))? {
         usage.push(item?);
     }
+    // Messages are only finalized in a batch when a turn ends, so a delivery run from inside
+    // the turn that wrote the code would see none of it. Rebuild those calls from the events.
+    let known: std::collections::HashSet<String> = rows.iter().flat_map(|r| blocks_of(&r.body)).filter(|b| b["type"] == "tool_use").filter_map(|b| b["call_id"].as_str().map(str::to_owned)).collect();
+    synthesize_inflight(db, session_id, &windows, &known, &mut rows, &mut call_ms, &mut call_end_ms)?;
     let changes = load_changes(db, root_dir, session_id, &windows)?;
     Ok(Some(ExportInput { session_id: session_id.to_owned(), parent_session_id: parent, cwd, rows, call_ms, call_end_ms, usage, system_prompts, changes }))
 }
@@ -706,5 +805,30 @@ mod tests {
     #[test]
     fn iso_formats_milliseconds() {
         assert_eq!(iso(1_797_327_990_442), "2026-12-15T09:46:30.442Z");
+    }
+
+    #[test]
+    fn unfinalized_turn_calls_are_rebuilt_from_events_and_carry_derived_writes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE event(seq INTEGER PRIMARY KEY, stream_id TEXT, run_id TEXT, type TEXT, at_ms INTEGER, payload_json TEXT); CREATE TABLE run(id TEXT, session_id TEXT, backend_id TEXT, started_at_ms INTEGER, ended_at_ms INTEGER);").unwrap();
+        db.execute("INSERT INTO run VALUES('r1','s','chatgpt',900000,NULL)", []).unwrap();
+        let mut ins = |at: i64, ty: &str, p: Value| {
+            db.execute("INSERT INTO event(stream_id,run_id,type,at_ms,payload_json) VALUES('s','r1',?1,?2,?3)", rusqlite::params![ty, at, p.to_string()]).unwrap();
+        };
+        ins(1_000_000, "message.part", json!({"kind":"reasoning","text":"plan the patch"}));
+        ins(1_000_100, "tool.state", json!({"call_id":"call_x","name":"run_code","state":"running"}));
+        ins(1_000_500, "tool.state", json!({"call_id":"call_x","name":"run_code","state":"completed","output":"ok"}));
+        ins(1_000_505, "context.bridge_action", json!({"name":"run_code","input":{"code":"await h.apply_patch(`*** Begin Patch\n*** End Patch`)"},"output":"ok"}));
+        let (mut rows, mut cm, mut ce) = (Vec::new(), HashMap::new(), HashMap::new());
+        synthesize_inflight(&db, "s", &[(0, i64::MAX)], &Default::default(), &mut rows, &mut cm, &mut ce).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!((cm["call_x"], ce["call_x"]), (1_000_100, 1_000_500));
+        let input = ExportInput { session_id: "s".into(), parent_session_id: None, cwd: "D:/w".into(), rows, call_ms: cm, call_end_ms: ce, usage: vec![], system_prompts: vec![],
+            changes: vec![ChangeRow { at_ms: 1_000_300, change_id: "c1".into(), path: "D:/w/repo/a.js".into(), content: "x\n".into() }] };
+        let doc = build_atif(&input).expect("atif");
+        let calls = doc["steps"][0]["tool_calls"].as_array().unwrap();
+        assert!(calls.iter().any(|c| c["function_name"] == "write" && c["arguments"]["file_path"] == "D:/w/repo/a.js"));
+        assert!(calls[0]["arguments"]["code"].as_str().unwrap().contains("apply_patch"));
+        assert_eq!(doc["steps"][0]["reasoning_content"], "plan the patch");
     }
 }
