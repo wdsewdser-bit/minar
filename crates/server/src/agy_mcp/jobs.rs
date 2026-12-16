@@ -260,12 +260,10 @@ pub(crate) async fn dispatch(
     let fail = |msg| Some((failure(msg), false));
     if background.as_ref().is_some_and(|v| !v.is_boolean()) { return fail("background must be a boolean"); }
     let wait = args.as_object_mut().and_then(|a| a.remove("foreground_wait_ms"));
-    // Strict-schema models fill every optional field, so `background:false` arrives with a wait budget.
-    // `false` only restates the default; treat it as omitted when a wait budget is given.
-    let background = if wait.is_some() && background == Some(Value::Bool(false)) { None } else { background };
-    if wait.is_some() && background.is_some() {
-        return fail("foreground_wait_ms cannot be combined with background");
-    }
+    // Strict-schema models fill every optional field, so a wait budget arrives next to `background`.
+    // `false` restates the default, and `true` plus a wait means "wait this long, then keep it in the
+    // background" — exactly what the wait budget already does. Refusing it looped GPT turns to failure.
+    let background = if wait.is_some() && background.as_ref().is_some_and(Value::is_boolean) { None } else { background };
     let wait_budget = match wait {
         Some(ref value) => match value.as_u64().filter(|ms| (1..=MAX_FOREGROUND_WAIT_MS).contains(ms)) {
             Some(ms) => Duration::from_millis(ms),
