@@ -234,13 +234,14 @@ function BuildRelease([string]$Hash) {
             $built = $built.Trim()
             if ($built -ne $Hash) { throw "Build checkout is at $built, expected $Hash" }
             Push-Location $buildSrc
-            $oldIncremental = $env:CARGO_PROFILE_RELEASE_INCREMENTAL
+            $oldIncremental = $env:CARGO_INCREMENTAL
             try {
-                $env:CARGO_PROFILE_RELEASE_INCREMENTAL = 'true'
+                # Cargo.toml sets incremental = false for release; only CARGO_INCREMENTAL overrides it.
+                $env:CARGO_INCREMENTAL = '1'
                 # Never launch the shared target executable (Windows locks running EXEs).
                 Native 'cargo' @('build','--locked','--release','-p','harness-cli','--target-dir',$TargetDir)
                 Copy-Item -LiteralPath (Join-Path $TargetDir 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
-            } finally { $env:CARGO_PROFILE_RELEASE_INCREMENTAL = $oldIncremental; Pop-Location }
+            } finally { $env:CARGO_INCREMENTAL = $oldIncremental; Pop-Location }
         } finally { $buildLock.Dispose() }
         AssertReleaseBuild $Hash $dir
         CheckBridge $dir
