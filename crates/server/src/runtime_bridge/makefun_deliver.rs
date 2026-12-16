@@ -1088,9 +1088,23 @@ if (a[0] === 'bundle') {
             });
             println!("MCP {:?}", plan.mcp_server);
             println!("PLAN jsonl={} atif={} skipped={} effort={:?}", 0, plan.atif.len(), plan.skipped.len(), plan.effort);
+            if let Ok(dump) = std::env::var("MAKEFUN_REAL_DUMP") {
+                for (name, doc) in &plan.atif {
+                    std::fs::write(Path::new(&dump).join(name), doc).unwrap();
+                }
+            }
             cfg.sessions = Some(plan);
         }
-        let v = deliver(&json!({ "competition": slug, "repo": repo, "mode": "check" }), &cfg, &|| false).unwrap();
+        let mut args = json!({ "competition": slug, "repo": repo, "mode": "check" });
+        if let Ok(kit) = std::env::var("MAKEFUN_REAL_KIT") {
+            args["kit"] = json!(kit);
+        }
+        let v = deliver(&args, &cfg, &|| false).unwrap();
         println!("RESULT {}", v);
+        if let Some(log) = v["log"].as_str().and_then(|p| std::fs::read_to_string(p).ok()) {
+            for l in log.lines().filter(|l| l.contains("the agent's own writing accounts for")) {
+                println!("AUTHORED {}", l.trim());
+            }
+        }
     }
 }
