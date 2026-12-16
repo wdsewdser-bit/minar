@@ -1521,14 +1521,20 @@ impl WindowTurn {
         let action = required(input, "action", 10)?;
         // Raw MCP calls can bypass the catalog's additionalProperties check. A misspelled
         // page option must not accidentally turn into an unbounded read.
-        let fields: &[&str] = match action {
-            "read" => &["action", "seq", "offset_bytes", "max_bytes"],
-            "search" => &["action", "query", "before_seq"],
+        let (fields, other): (&[&str], &[&str]) = match action {
+            "read" => (&["action", "seq", "offset_bytes", "max_bytes"], &["query", "before_seq"]),
+            "search" => (&["action", "query", "before_seq"], &["seq", "offset_bytes", "max_bytes"]),
             _ => return Err("Expected action read or search".into()),
         };
-        if input.as_object().is_some_and(|args| args.keys().any(|k| !fields.contains(&k.as_str()))) {
-            return Err("Use read with seq and optional offset_bytes/max_bytes, or search with query and optional before_seq.".into());
+        // Strict-schema models (e.g. GPT on Responses) fill every declared property, so the
+        // other action's fields arrive as "" / 0 / a stray number. Those are schema-known and
+        // irrelevant here: drop them. Only undeclared keys (typos) are rejected.
+        let mut cleaned = input.as_object().cloned().unwrap_or_default();
+        cleaned.retain(|k, _| !other.contains(&k.as_str()));
+        if let Some(bad) = cleaned.keys().find(|k| !fields.contains(&k.as_str())) {
+            return Err(format!("Unknown history field `{bad}`. Use read with seq and optional offset_bytes/max_bytes, or search with query and optional before_seq."));
         }
+        let input = &Value::Object(cleaned);
         let seq = if action == "read" {
             Some(
                 input["seq"]
