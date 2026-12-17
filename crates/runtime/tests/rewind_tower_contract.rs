@@ -4863,3 +4863,54 @@ async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
     handle.shutdown().await.unwrap();
     store.shutdown().unwrap();
 }
+
+/// Mid-turn window switch is gated by input_boundary (capability), not by provider kind.
+struct BoundaryKindBackend(RecordingBackend, &'static str, harness_runtime::InputBoundary);
+impl RuntimeBackend for BoundaryKindBackend {
+    fn capabilities(&self) -> RequestCapabilities { self.0.capabilities() }
+    fn tier_cache_provider_kind(&self, _: &harness_types::ProviderId) -> String { self.1.into() }
+    fn input_boundary(&self, _: &SessionId, _: &harness_types::ProviderId, _: &harness_types::RunId) -> harness_runtime::InputBoundary { self.2 }
+    fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.0.run_step(request, cancel)
+    }
+}
+
+async fn midturn_epoch_for(kind: &'static str, boundary: harness_runtime::InputBoundary) -> u64 {
+    let steps = vec![
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "<note kind=\"progress\" task=\"check\" status=\"active\">GATE_NEXT</note>".into() },
+            ModelEvent::ToolCall { call_id: CallId::new("inspect"), name: "read".into(), input: json!({"path":"fixture.txt"}) },
+            ModelEvent::ContextSnapshot { input_tokens: 99_000 },
+            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+        ] },
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "done".into() },
+            ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+        ] },
+    ];
+    let inner = RecordingBackend::new(RequestCapabilities::native_api(100_000), steps);
+    let backend = Arc::new(BoundaryKindBackend(inner, kind, boundary));
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("gate-midturn");
+    let wid = WorkspaceId::new("gate-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid, root)
+        .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true));
+    let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![
+        ToolExecResult::ok_readonly("TOOL_EVIDENCE"),
+    ]))).unwrap();
+    let _ = handle.submit_turn(TurnRequest::new("gate task")).await.unwrap();
+    let epoch = handle.context_snapshot().await.unwrap().tower_state.epoch_no;
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+    epoch as u64
+}
+
+#[tokio::test]
+async fn midturn_window_switch_follows_input_boundary_not_kind() {
+    assert_eq!(midturn_epoch_for("agy", harness_runtime::InputBoundary::Api).await, 2, "agy gateway (Api) switches");
+    assert_eq!(midturn_epoch_for("agy", harness_runtime::InputBoundary::NextTurn).await, 1, "agy native (NextTurn) does not");
+}

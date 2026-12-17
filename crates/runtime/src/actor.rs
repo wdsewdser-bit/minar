@@ -4218,8 +4218,9 @@ where
         if self.is_claude_window(provider) { return Ok(false); }
         let Some(engine) = self.tower_engine.as_ref() else { return Ok(false); };
         if limit.is_none() && (!engine.config().auto_handoff_on_force || turn.cancel.is_cancelled()
-            || !matches!(self.backend.tier_cache_provider_kind(provider).as_str(),
-                "anthropic" | "responses" | "chat_completions" | "deepseek" | "chatgpt")) {
+            // Capability, not a kind list: only routes where the actor owns the tool loop (Api)
+            // can be cut mid-turn; agy native (NextTurn) and Claude bridges cannot.
+            || self.backend.input_boundary(&self.session_id, provider, &turn.run_id) != InputBoundary::Api) {
             return Ok(false);
         }
         let caps = self.backend.capabilities_for(provider);

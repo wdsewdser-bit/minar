@@ -856,6 +856,7 @@ impl ProviderRegistry {
                     &cap_table,
                     &entry,
                     &request.model_id,
+                    false,
                 )
             };
             let vision = vision && (child.as_ref().is_none_or(|child| child.claude.is_none())
