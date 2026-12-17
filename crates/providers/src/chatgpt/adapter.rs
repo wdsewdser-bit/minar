@@ -174,12 +174,13 @@ impl RequestProvider for ChatGptProvider {
                 };
                 if persistent {
                     spec.headers.push((super::persistent::LITE_HEADER.into(), "true".into()));
-                    // Live probe: the lite/persistent route only hits the prefix cache when the
-                    // Codex affinity headers carry the cache key (0% without, ~99% with).
-                    if let Some(key) = request.payload["prompt_cache_key"].as_str().filter(|k| !k.is_empty()) {
-                        spec.headers.push((super::persistent::SESSION_HEADER.into(), key.into()));
-                        spec.headers.push((super::persistent::CONVERSATION_HEADER.into(), key.into()));
-                    }
+                }
+                // Live probes (12-16 Persistent, 12-17 max): without the Codex affinity headers
+                // carrying the cache key, requests land on random shards and mostly miss the
+                // prefix cache (0% in probes, ~20% live); with them ~99% from the second step.
+                if let Some(key) = request.payload["prompt_cache_key"].as_str().filter(|k| !k.is_empty()) {
+                    spec.headers.push((super::persistent::SESSION_HEADER.into(), key.into()));
+                    spec.headers.push((super::persistent::CONVERSATION_HEADER.into(), key.into()));
                 }
                 match post_preserving_auth_status(&transport, spec, &retry_policy, cancel.clone()).await {
                     Ok(r) => break r,
