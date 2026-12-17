@@ -300,6 +300,26 @@ impl ChatGptSession {
         }
     }
 
+    /// Refresh one account's usage cache, sharing the per-account 60s throttle with
+    /// request_usage: the caller that wins the CAS fetches, concurrent callers wait
+    /// for the cache to change. Callers bound the wait with their own timeout.
+    pub async fn refresh_usage_for_key(&self, key: &str) {
+        let account = self.accounts.lock().unwrap().entries.iter().find(|a| a.record.key == key).cloned();
+        let Some(account) = account else { return };
+        let before = account.quota.lock().unwrap().observed_at_ms;
+        let now = auth::unix_now();
+        let last = account.usage_attempt.load(Ordering::Acquire);
+        if now.saturating_sub(last) >= 60 && account.usage_attempt.compare_exchange(
+            last, now, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok() {
+            let _ = Self::refresh_usage(&account).await;
+            return;
+        }
+        while account.quota.lock().unwrap().observed_at_ms == before {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     async fn refresh_usage(account: &Account) -> Result<(), AuthError> {
         let auth = &account.auth;
         let token = auth.access_token(auth::unix_now()).await?;

@@ -30,6 +30,20 @@ fn enabled_db(store: &Store, sid: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Return the cached quota; if its newest observation is older than MAX_AGE_MS,
+/// run one bounded refresh first. A failed or timed-out refresh keeps the stale cache.
+async fn fresh_quota<G, F, Fut>(get: G, refresh: F, timeout: Duration) -> Option<harness_providers::chatgpt::quota::QuotaSnapshot>
+where G: Fn() -> Option<harness_providers::chatgpt::quota::QuotaSnapshot>, F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()> {
+    let fresh = |q: &Option<harness_providers::chatgpt::quota::QuotaSnapshot>| q.as_ref()
+        .and_then(|q| q.observed_at_ms).is_some_and(|t| auth::now_ms().saturating_sub(t) <= MAX_AGE_MS);
+    let q = get();
+    if fresh(&q) { return q; }
+    let _ = tokio::time::timeout(timeout, refresh()).await;
+    get()
+}
+
 /// Map the official ChatGPT (Codex) windows onto the shared window ids.
 fn chatgpt_raw(q: &harness_providers::chatgpt::quota::QuotaSnapshot) -> Value {
     let windows: Vec<_> = q.windows.iter().filter(|w| w.limit_id == "codex").filter_map(|w| {
@@ -145,14 +159,23 @@ pub(super) fn on_turn_start(
     };
     if events.iter().filter_map(kind_of).any(|k| k == "chatgpt") {
         if registry.store().is_some_and(|s| enabled_db(&s, Some(sid))) {
-            let at = auth::now_ms();
-            let key = registry.chatgpt.current_account_key();
-            let raw = key.as_deref().and_then(|k| registry.chatgpt.quota_snapshot_for_key(k))
-                .map(|q| chatgpt_raw(&q)).unwrap_or_default();
-            let mut start = snapshot(&raw, at, false);
-            start["source"] = json!("chatgpt");
-            start["account_key"] = json!(key);
-            append_observed_event(&registry.dispatcher, sid, STARTED, Some(run), start, None, at);
+            // Never block the turn: a stale cache is refreshed (bounded) off-thread.
+            let (reg, sid, run) = (registry.chatgpt.clone(), sid.to_owned(), run.to_owned());
+            let dispatcher = registry.dispatcher.clone();
+            let key = reg.current_account_key();
+            tokio::spawn(async move {
+                let q = match key.clone() {
+                    Some(k) => fresh_quota(|| reg.quota_snapshot_for_key(&k),
+                        || { let (reg, k) = (reg.clone(), k.clone()); async move { reg.refresh_usage_for_key(&k).await } },
+                        REFRESH_TIMEOUT).await,
+                    None => None,
+                };
+                let at = auth::now_ms();
+                let mut start = snapshot(&q.map(|q| chatgpt_raw(&q)).unwrap_or_default(), at, false);
+                start["source"] = json!("chatgpt");
+                start["account_key"] = json!(key);
+                append_observed_event(&dispatcher, &sid, STARTED, Some(&run), start, None, at);
+            });
         }
         return;
     }
@@ -333,6 +356,34 @@ pub(super) fn recent(store: &Store, sid: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chatgpt_start_refreshes_only_stale_cache_and_failure_is_stale() {
+        use harness_providers::chatgpt::quota::QuotaSnapshot;
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+        let cache = |age: i64| {
+            let mut q = QuotaSnapshot::default();
+            q.observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":auth::now_ms()/1000+3600}}}), auth::now_ms() - age);
+            Arc::new(Mutex::new(q))
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let run = |cell: Arc<Mutex<QuotaSnapshot>>, succeed: bool, calls: Arc<AtomicUsize>| async move {
+            let c = cell.clone();
+            fresh_quota(move || Some(c.lock().unwrap().clone()), || { let cell = cell.clone(); async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if succeed { cell.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":6,"limit_window_seconds":18000,"reset_at":auth::now_ms()/1000+3600}}}), auth::now_ms()); }
+                else { std::future::pending::<()>().await }
+            } }, Duration::from_millis(50)).await
+        };
+        run(cache(1_000), true, calls.clone()).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "fresh cache must not refresh");
+        let q = run(cache(120_000), true, calls.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(snapshot(&chatgpt_raw(&q), auth::now_ms(), false)["status"], "ok");
+        let q = run(cache(120_000), false, calls.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(snapshot(&chatgpt_raw(&q), auth::now_ms(), false)["status"], "stale");
+    }
 
     #[test]
     fn chatgpt_turn_quota_maps_windows_and_rejects_account_switch() {
