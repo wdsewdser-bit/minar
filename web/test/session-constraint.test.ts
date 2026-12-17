@@ -31,9 +31,9 @@ test("only a valid server revision and explicit capability enable constraint edi
 
 import { constraintRoute } from "../src/sessionConstraintCore.ts";
 test("the selected route, not a provider name, controls whether constraint changes can apply", () => {
-  for (const kind of ["anthropic", "responses", "chat_completions", "deepseek", "gemini_native"])
+  for (const kind of ["anthropic", "responses", "chat_completions", "deepseek", "chatgpt"])
     assert.equal(constraintRoute(kind), "supported");
-  for (const kind of ["chatgpt", "claude-bridge", "agy", "unfamiliar"])
+  for (const kind of ["gemini_native", "claude-bridge", "agy", "unfamiliar"])
     assert.equal(constraintRoute(kind), "unsupported");
   assert.equal(constraintRoute(undefined), "unknown");
 });

@@ -211,7 +211,8 @@ pub async fn validate_model(
         .registry
         .get_provider(&provider)
         .ok_or_else(Error::not_found)?;
-    if entry.kind == "agy" {
+    // AGY native batches cannot carry images; only the gateway route can.
+    if entry.kind == "agy" && !service.registry.session_agy_gateway_enabled(&session) {
         return Ok("skipped");
     }
     let table = service.registry.capability_table();

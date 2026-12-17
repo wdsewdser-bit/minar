@@ -173,7 +173,6 @@ impl RequestProvider for ChatCompletionsProvider {
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
         if self.config.dialect == ChatCompletionsDialect::DeepSeek {
-            caps.supports_vision = false;
             caps.thinking_text_available = ThinkingTextAvailability::Always;
         }
         caps

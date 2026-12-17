@@ -1665,6 +1665,7 @@ output,
                                     &registry.capability_table(),
                                     &entry,
                                     &model_id,
+                                    false,
                                 )
                             }
                         } else {

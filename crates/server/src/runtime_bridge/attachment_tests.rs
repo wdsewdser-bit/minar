@@ -175,7 +175,7 @@ async fn cross_session_refs_and_unsupported_vision_rejected_before_acceptance() 
         auth::now_ms()
     )
     .is_err());
-    let err=f.service.turn_send(&f.admin,command("novision",json!({"session_id":sid,"content":[],"attachments":[a.id],"model_override":"test/deepseek-flash","skip_prefetch":true}))).await.unwrap_err();
+    let err=f.service.turn_send(&f.admin,command("novision",json!({"session_id":sid,"content":[],"attachments":[a.id],"model_override":"test/plain-text-model","skip_prefetch":true}))).await.unwrap_err();
     assert!(err.message.contains("VISION_UNSUPPORTED"));
     assert!(f.events(&sid, "input.enqueued").is_empty());
     assert!(

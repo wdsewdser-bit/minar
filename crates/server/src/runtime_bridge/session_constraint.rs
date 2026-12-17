@@ -10,7 +10,7 @@ const MAX_TEXT_BYTES: usize = 1_200;
 pub(super) fn compatible_route(kind: &str) -> bool {
     matches!(
         kind,
-        "anthropic" | "responses" | "chat_completions" | "deepseek" | "gemini_native"
+        "anthropic" | "responses" | "chat_completions" | "deepseek" | "chatgpt"
     )
 }
 
@@ -145,18 +145,18 @@ mod tests {
     use harness_types::DeviceScope::{Manage, Read, Send};
 
     #[test]
-    fn session_constraint_route_scope_excludes_subscription_and_unknown_adapters() {
+    fn session_constraint_route_scope_includes_chatgpt_excludes_bridges_and_unknown_adapters() {
         for kind in [
             "anthropic",
             "responses",
             "chat_completions",
             "deepseek",
-            "gemini_native",
+            "chatgpt",
         ] {
             assert!(compatible_route(kind), "{kind}");
         }
         for kind in [
-            "chatgpt",
+            "gemini_native",
             "codex",
             "claude",
             "claude-bridge",

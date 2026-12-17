@@ -737,7 +737,6 @@ impl CapabilityTable {
         ) in deepseek_models
         {
             let mut caps = RequestCapabilities::native_api(ttl.deepseek_cache_ttl_secs);
-            caps.supports_vision = false;
             caps.supports_explicit_cache_breakpoints = false;
             caps.reports_cache_write = false;
             caps.lossless_thinking_switch = false;
@@ -1408,16 +1407,12 @@ fn default_entry_for_kind(
     };
     caps.cache_ttl_secs = base_ttl;
     if provider_kind == "deepseek" {
-        caps.supports_vision = false;
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.thinking_text_available = ThinkingTextAvailability::Always;
     } else if matches!(provider_kind, "responses" | "chatgpt" | "chat_completions") {
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
-        if model_id.to_ascii_lowercase().contains("deepseek") {
-            caps.supports_vision = false;
-        }
     }
     let thinking_mode = match provider_kind {
         "agy" => ProviderThinkingMode::Agy,
@@ -1573,6 +1568,13 @@ pub fn validate_anthropic_effort(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deepseek_models_keep_vision_on_every_kind() {
+        for kind in ["anthropic", "responses", "chatgpt", "chat_completions", "deepseek"] {
+            let e = super::default_entry_for_kind("p", kind, "deepseek-v4", None);
+            assert!(e.supports_vision(), "{kind}");
+        }
+    }
     use super::*;
 
     #[test]

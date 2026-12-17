@@ -15,8 +15,10 @@ pub fn visible_with_table(
     table: &harness_providers::CapabilityTable,
     entry: &ProviderEntry,
     model: &str,
+    agy_gateway: bool,
 ) -> bool {
-    if entry.kind == "agy" {
+    // AGY native batches carry no images; only the Gemini gateway route does.
+    if entry.kind == "agy" && !agy_gateway {
         return false;
     }
     table
@@ -33,7 +35,7 @@ pub fn visible_with_table(
 #[allow(dead_code)]
 pub fn visible(entry: &ProviderEntry, model: &str) -> bool {
     let table = harness_providers::capabilities::CapabilityTable::default();
-    visible_with_table(&table, entry, model)
+    visible_with_table(&table, entry, model, false)
 }
 pub fn downgrade(request: &mut PreparedRequest) {
     for message in &mut request.messages {
@@ -162,4 +164,21 @@ pub fn mcp_content(
         }
     }
     Ok(content)
+}
+
+#[cfg(test)]
+mod gateway_tests {
+    use super::*;
+    #[test]
+    fn agy_images_follow_the_gateway_switch() {
+        let table = harness_providers::capabilities::CapabilityTable::default();
+        let entry = ProviderEntry {
+            id: "agy".into(), kind: "agy".into(), base_url: String::new(),
+            models: vec![], has_key: true, provider: None,
+        };
+        assert!(!visible_with_table(&table, &entry, "gemini-3-pro", false));
+        // Gateway on: resolution falls through to the normal model lookup.
+        let expected = table.resolve("agy", "agy", "gemini-3-pro").map(|m| m.supports_vision()).unwrap_or(false);
+        assert_eq!(visible_with_table(&table, &entry, "gemini-3-pro", true), expected);
+    }
 }
