@@ -421,6 +421,8 @@ export interface SessionView {
   model?: string;
   thinking?: ThinkingLevel;
   explicit_model?: string | null;
+  /** 本会话每个模型最后一次使用的思考档位 / Last thinking level used per provider/model in this session. */
+  thinkingByModel?: Record<string, string>;
   events: DurableEvent[];
   historyBeforeSeq?: string;
   seenGseqs: Record<string, true>;

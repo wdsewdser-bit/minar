@@ -182,6 +182,12 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
   const fallback = highest ?? (defaultLevel && levels.includes(defaultLevel) ? defaultLevel : levels[0] ?? "off");
   return {...t, model_id:model, default_thinking:levels.includes(level) ? level : fallback};
 }
+/** 记住的档位在目标模型上可用就沿用，否则保持归一化结果 / Reuse a remembered level when the target offers it. */
+export function restoreThinking(t: TierBindingTarget, remembered: string | undefined, p?: ProviderStatus, pool?: ModelPoolItem[]): TierBindingTarget {
+  if (!remembered || remembered === t.default_thinking) return t;
+  const candidate = normalizeTarget({ ...t, default_thinking: remembered as ThinkingLevel }, p, pool);
+  return candidate.default_thinking === remembered ? candidate : t;
+}
 /** 已归档会话不能发送：发送前的本地提示和服务端拒绝用同一句话 / One wording for the local pre-check and the server's rejection. */
 export const ARCHIVED_SEND_HINT = "会话已归档，请先取消归档再发送";
 /** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */
