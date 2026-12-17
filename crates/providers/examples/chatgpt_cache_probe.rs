@@ -54,7 +54,7 @@ async fn main() {
     let tools = json!([{"type":"function","name":"lookup","description":"lookup","parameters":{"type":"object","properties":{}}}]);
     let sys = long_prefix(&salt);
     let mut hist: Vec<Value> = vec![];
-    for n in 1..=3 {
+    for n in 1..=6 {
         hist.push(json!({"type":"message","role":"user","content":[{"type":"input_text","text":format!("Step {n}: reply with the word ok.")}]}));
         let body = if mode == "persistent" {
             let ns = json!([{"type":"namespace","name":"functions","description":"Minar session tools","tools":tools}]);
@@ -68,7 +68,11 @@ async fn main() {
             input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"The task deadline is 2030-01-01T00:00:00Z."}]}));
             json!({"model":"gpt-6.3-astra","input":input,"reasoning":{"effort":"disabled","context":"all_turns","summary":"auto"},"tool_choice":"auto","parallel_tool_calls":false,"include":["reasoning.encrypted_content"],"store":false,"stream":true,"prompt_cache_key":key})
         } else {
-            json!({"model":"gpt-6.3-astra","instructions":sys,"input":hist,"tools":tools,"reasoning":{"effort":"max","summary":"auto"},"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"store":false,"stream":true,"prompt_cache_key":key})
+            { // Mirrors Minar since e9616a0: system prompt as the leading developer input item.
+            let mut input = vec![json!({"type":"message","role":"developer","content":[{"type":"input_text","text":sys}]})];
+            input.extend(hist.iter().cloned());
+            json!({"model":"gpt-6.3-astra","instructions":"","input":input,"tools":tools,"reasoning":{"effort":"max","summary":"auto"},"tool_choice":"auto","parallel_tool_calls":true,"include":["reasoning.encrypted_content"],"store":false,"stream":true,"prompt_cache_key":key})
+        }
         };
         match step(&client, &tok, &body, mode == "persistent", affinity.then_some(key.as_str())).await {
             Ok((items, input, cached)) => {
