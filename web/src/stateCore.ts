@@ -749,6 +749,8 @@ function projectEvent(session: SessionView, events: DurableEvent[], evt: Durable
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };
+      if (typeof next.explicit_model === "string" && typeof next.thinking === "string")
+        next = { ...next, thinkingByModel: { ...next.thinkingByModel, [next.explicit_model]: next.thinking } };
       next = applyUltra(next, patch.ultra, evt.seq);
       break;
     }

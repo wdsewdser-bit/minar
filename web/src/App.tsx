@@ -21,7 +21,7 @@ import { PersistentCompanion } from "./PersistentCompanion.tsx";
 import { AuthGeneration, SessionRevisions, type SessionChoiceOverride, acquireSendSlot, isChoiceOverrideActive, isSendSlotActive, permissionReplyFeedback, reconcilePendingSends, releaseSendSlot, requireCookie } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import { claimBuildReload, createBuildVersionCheck, watchBuildVisibility, webCommit } from "./buildVersion.ts";
-import { ARCHIVED_SEND_HINT, displayTarget, explainError, modelLabel, modelVisionSupport, providerAvailability, type ProviderStatus } from "./providerCore.ts";
+import { ARCHIVED_SEND_HINT, displayTarget, restoreThinking, explainError, modelLabel, modelVisionSupport, providerAvailability, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions, LogoutButton } from "./Sidebar.tsx";
 import { ApprovalInbox } from "./ApprovalInbox.tsx";
 import { approvalInboxAvailable, type InboxSession } from "./approvalInboxCore.ts";
@@ -1770,7 +1770,12 @@ export function App() {
     policyId: activeSession()?.policyId,
     delivery: delivery(),
     onTier: (v: string) => void (v === "auto" ? changeSession({ auto_tier_selection: { ...selection(), tier_auto: true } }) : changeSession({ baseline_tier: v, explicit_model: null, thinking: null })),
-    onModel: (t: TierBindingTarget) => void changeSession({ explicit_model: t.provider_id + "/" + t.model_id, thinking: t.default_thinking }, t),
+    onModel: (picked: TierBindingTarget) => {
+      // 切回某个模型时恢复本会话在它上面最后用的档位（如 Persistent），不沿用别的模型被降级后的档位。
+      const key = picked.provider_id + "/" + picked.model_id;
+      const t = restoreThinking(picked, activeSession()?.thinkingByModel?.[key], providers().find(p => p.provider_id === picked.provider_id), state().availableModels);
+      void changeSession({ explicit_model: key, thinking: t.default_thinking }, t);
+    },
     onAutoThinking: () => void changeSession({ auto_tier_selection: { ...selection(), effort_auto: true } }),
     onBaseline: (v: string) => { const s = selection(); void changeSession({ auto_tier_selection: { ...s, ...(autoConfig()?.auto_tier_mode === "tier" ? { baseline_tier: v } : { baseline_effort: v }) } }); },
     onPolicy: (v: string) => void changeSession({ policy_id: v }),
