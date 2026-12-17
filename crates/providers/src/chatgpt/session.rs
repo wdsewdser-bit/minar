@@ -1064,6 +1064,8 @@ impl RequestProvider for SessionProvider {
         };
         if let Some(deadline) = deadline {
             super::persistent::encode(&mut wire.payload, deadline)?;
+        } else {
+            super::adapter::instructions_as_developer(&mut wire.payload);
         }
         self.session.apply_service_tier(&mut wire, &account)?;
         let key = format!("{}:{}", wire.request_key, wire.wire_hash);
