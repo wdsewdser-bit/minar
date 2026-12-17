@@ -329,3 +329,34 @@ fn provider_auth(e: AuthError) -> ProviderError {
         }
     }
 }
+
+/// Live probe (12-17): on the ChatGPT subscription route, a system prompt sent as top-level
+/// `instructions` gets ~0% prefix cache for gpt-6.3-astra (max/high alike), while the same text
+/// as the leading developer message in `input` hits ~99%. Persistent already does this.
+pub(super) fn instructions_as_developer(payload: &mut serde_json::Value) {
+    let Some(object) = payload.as_object_mut() else { return };
+    let text = match object.get("instructions").and_then(serde_json::Value::as_str) {
+        Some(t) if !t.is_empty() => t.to_owned(),
+        _ => return,
+    };
+    let Some(input) = object.get_mut("input").and_then(serde_json::Value::as_array_mut) else { return };
+    input.insert(0, serde_json::json!({"type":"message","role":"developer","content":[{"type":"input_text","text":text}]}));
+    object.insert("instructions".into(), serde_json::json!(""));
+}
+
+#[cfg(test)]
+mod instructions_tests {
+    use serde_json::json;
+    #[test]
+    fn system_prompt_moves_to_leading_developer_message() {
+        let mut p = json!({"instructions":"sys","input":[{"type":"message","role":"user","content":[]}]});
+        super::instructions_as_developer(&mut p);
+        assert_eq!(p["instructions"], "");
+        assert_eq!(p["input"][0]["role"], "developer");
+        assert_eq!(p["input"][0]["content"][0]["text"], "sys");
+        assert_eq!(p["input"][1]["role"], "user");
+        let mut empty = json!({"instructions":"","input":[]});
+        super::instructions_as_developer(&mut empty);
+        assert_eq!(empty["input"], json!([]));
+    }
+}
