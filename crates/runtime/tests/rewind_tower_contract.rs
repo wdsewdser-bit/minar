@@ -4817,3 +4817,49 @@ async fn assert_safety_retry_stops_in_new_window(mut blocked: harness_runtime::F
     assert!(out.events.iter().any(|e| matches!(e, harness_types::events::PersistentEvent::ProviderWarning { message, .. }
         if message.contains("新窗口仍被拦截，已停止"))));
 }
+
+/// Official ChatGPT subscription host: same in-turn window switch as the other native API kinds.
+struct ChatgptKindBackend(RecordingBackend);
+impl RuntimeBackend for ChatgptKindBackend {
+    fn capabilities(&self) -> RequestCapabilities { self.0.capabilities() }
+    fn tier_cache_provider_kind(&self, _: &harness_types::ProviderId) -> String { "chatgpt".into() }
+    fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.0.run_step(request, cancel)
+    }
+}
+
+#[tokio::test]
+async fn chatgpt_kind_switches_window_inside_the_turn_at_the_force_line() {
+    let inner = RecordingBackend::new(RequestCapabilities::native_api(100_000), vec![
+        ScriptedStep { events: vec![
+            ModelEvent::TextDelta { text: "<note kind=\"progress\" task=\"check\" status=\"active\">CHATGPT_NEXT</note>".into() },
+            ModelEvent::ToolCall { call_id: CallId::new("inspect"), name: "read".into(), input: json!({"path":"fixture.txt"}) },
+            ModelEvent::ContextSnapshot { input_tokens: 99_000 },
+            ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None },
+        ] },
+    ]);
+    let backend = Arc::new(ChatgptKindBackend(inner));
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("chatgpt-midturn");
+    let wid = WorkspaceId::new("chatgpt-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid, root)
+        .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true));
+    let handle = SessionActorHandle::spawn(cfg, backend.clone(), Arc::new(ScriptedToolRunner::new(vec![
+        ToolExecResult::ok_readonly("TOOL_EVIDENCE"),
+    ]))).unwrap();
+    let out = handle.submit_turn(TurnRequest::new("long chatgpt task")).await.unwrap();
+    assert_eq!(out.status, RunStatus::Succeeded);
+    let requests = backend.0.requests();
+    assert_eq!(requests.len(), 2, "the turn continues with a second step");
+    let wire = serde_json::to_string(&requests[1]).unwrap();
+    assert!(wire.contains("CHATGPT_NEXT"), "new window carries the note");
+    assert!(wire.contains("TOOL_EVIDENCE"));
+    let snap = handle.context_snapshot().await.unwrap();
+    assert_eq!(snap.tower_state.epoch_no, 2, "window switched inside the turn");
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
+}

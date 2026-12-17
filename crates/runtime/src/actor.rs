@@ -4219,7 +4219,7 @@ where
         let Some(engine) = self.tower_engine.as_ref() else { return Ok(false); };
         if limit.is_none() && (!engine.config().auto_handoff_on_force || turn.cancel.is_cancelled()
             || !matches!(self.backend.tier_cache_provider_kind(provider).as_str(),
-                "anthropic" | "responses" | "chat_completions" | "deepseek")) {
+                "anthropic" | "responses" | "chat_completions" | "deepseek" | "chatgpt")) {
             return Ok(false);
         }
         let caps = self.backend.capabilities_for(provider);
