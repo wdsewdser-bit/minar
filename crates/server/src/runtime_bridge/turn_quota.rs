@@ -20,9 +20,47 @@ const ENABLED_SQL: &str =
 /// The machine switch applies to existing sessions too; a session may also opt out.
 pub(crate) fn enabled(store: &Store, sid: Option<&str>) -> bool {
     if harness_providers::claude_bridge::claude_api_key_mode() { return false; }
+    enabled_db(store, sid)
+}
+
+/// Switch state only; the official ChatGPT channel does not depend on Claude's key mode.
+fn enabled_db(store: &Store, sid: Option<&str>) -> bool {
     store
         .read_with(|c| Ok(c.query_row(ENABLED_SQL, [sid], |r| r.get(0))?))
         .unwrap_or(false)
+}
+
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Return the cached quota; if its newest observation is older than MAX_AGE_MS,
+/// run one bounded refresh first. A failed or timed-out refresh keeps the stale cache.
+async fn fresh_quota<G, F, Fut>(get: G, refresh: F, timeout: Duration) -> Option<harness_providers::chatgpt::quota::QuotaSnapshot>
+where G: Fn() -> Option<harness_providers::chatgpt::quota::QuotaSnapshot>, F: FnOnce() -> Fut, Fut: std::future::Future<Output = ()> {
+    let fresh = |q: &Option<harness_providers::chatgpt::quota::QuotaSnapshot>| q.as_ref()
+        .and_then(|q| q.observed_at_ms).is_some_and(|t| auth::now_ms().saturating_sub(t) <= MAX_AGE_MS);
+    let q = get();
+    if fresh(&q) { return q; }
+    let _ = tokio::time::timeout(timeout, refresh()).await;
+    get()
+}
+
+/// Map the official ChatGPT (Codex) windows onto the shared window ids.
+fn chatgpt_raw(q: &harness_providers::chatgpt::quota::QuotaSnapshot) -> Value {
+    let windows: Vec<_> = q.windows.iter().filter(|w| w.limit_id == "codex").filter_map(|w| {
+        let id = match w.window_minutes { 300 => "five_hour", 10080 => "seven_day", _ => return None };
+        Some(json!({"id":id,"used_percent":w.used_percent,"reset_at_ms":w.reset_at_ms,"observed_at_ms":w.observed_at_ms}))
+    }).collect();
+    json!({"stale":false,"windows":windows})
+}
+
+/// End reading: only the account that started the run is comparable. A switch
+/// (or an unknown account) yields an unavailable end instead of a fake delta.
+fn chatgpt_end(q: Option<&harness_providers::chatgpt::quota::QuotaSnapshot>, start_key: Option<&str>,
+    current_key: Option<&str>, started_at: i64) -> Value {
+    match (q, start_key) {
+        (Some(q), Some(k)) if current_key == Some(k) => snapshot(&chatgpt_raw(q), started_at + 1, true),
+        _ => snapshot(&Value::Null, auth::now_ms(), true),
+    }
 }
 
 fn snapshot(raw: &Value, boundary_ms: i64, fresh: bool) -> Value {
@@ -115,8 +153,33 @@ pub(super) fn on_turn_start(
     run: &str,
     events: &[PersistentEvent],
 ) {
-    if !events.iter().any(|ev| matches!(ev, PersistentEvent::RunStarted { backend, .. }
-        if registry.get_provider(backend).is_some_and(|p| matches!(p.kind.as_str(), "claude" | "claude-bridge")))) {
+    let kind_of = |ev: &PersistentEvent| match ev {
+        PersistentEvent::RunStarted { backend, .. } => registry.get_provider(backend).map(|p| p.kind.clone()),
+        _ => None,
+    };
+    if events.iter().filter_map(kind_of).any(|k| k == "chatgpt") {
+        if registry.store().is_some_and(|s| enabled_db(&s, Some(sid))) {
+            // Never block the turn: a stale cache is refreshed (bounded) off-thread.
+            let (reg, sid, run) = (registry.chatgpt.clone(), sid.to_owned(), run.to_owned());
+            let dispatcher = registry.dispatcher.clone();
+            let key = reg.current_account_key();
+            tokio::spawn(async move {
+                let q = match key.clone() {
+                    Some(k) => fresh_quota(|| reg.quota_snapshot_for_key(&k),
+                        || { let (reg, k) = (reg.clone(), k.clone()); async move { reg.refresh_usage_for_key(&k).await } },
+                        REFRESH_TIMEOUT).await,
+                    None => None,
+                };
+                let at = auth::now_ms();
+                let mut start = snapshot(&q.map(|q| chatgpt_raw(&q)).unwrap_or_default(), at, false);
+                start["source"] = json!("chatgpt");
+                start["account_key"] = json!(key);
+                append_observed_event(&dispatcher, &sid, STARTED, Some(&run), start, None, at);
+            });
+        }
+        return;
+    }
+    if !events.iter().filter_map(kind_of).any(|k| matches!(k.as_str(), "claude" | "claude-bridge")) {
         return;
     }
     if !registry.store().is_some_and(|s| enabled(&s, Some(sid))) {
@@ -176,10 +239,21 @@ pub(super) fn request_end_sample(
     sid: &str,
     run: &str,
 ) -> Option<EndSample> {
-    if !enabled(store, Some(sid)) {
+    if !enabled_db(store, Some(sid)) {
         return None;
     }
     let start = load_start(store, sid, run)?;
+    if start["source"] == "chatgpt" {
+        let key = start["account_key"].as_str().map(str::to_owned);
+        let cur = registry.chatgpt.current_account_key();
+        let q = key.as_deref().and_then(|k| registry.chatgpt.quota_snapshot_for_key(k));
+        let at = start["boundary_at_ms"].as_i64().unwrap_or(0);
+        let end = chatgpt_end(q.as_ref(), key.as_deref(), cur.as_deref(), at);
+        return Some(EndSample { start, sampled: tokio::spawn(async move { end }) });
+    }
+    if !enabled(store, Some(sid)) {
+        return None;
+    }
     let bridge = registry.claude_bridge();
     let sid = sid.to_owned();
     let run = run.to_owned();
@@ -257,7 +331,7 @@ fn load_end(store: &Store, sid: &str, run: &str) -> Option<Value> {
 /// usage.get already polls around run.finished; carry only the recent side-table rows
 /// for clients that saw a terminal event before its independent sample completed.
 pub(super) fn recent(store: &Store, sid: &str) -> Option<Value> {
-    if !enabled(store, Some(sid)) {
+    if !enabled_db(store, Some(sid)) {
         return None;
     }
     let now = auth::now_ms();
@@ -282,6 +356,58 @@ pub(super) fn recent(store: &Store, sid: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chatgpt_start_refreshes_only_stale_cache_and_failure_is_stale() {
+        use harness_providers::chatgpt::quota::QuotaSnapshot;
+        use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+        let cache = |age: i64| {
+            let mut q = QuotaSnapshot::default();
+            q.observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":5,"limit_window_seconds":18000,"reset_at":auth::now_ms()/1000+3600}}}), auth::now_ms() - age);
+            Arc::new(Mutex::new(q))
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let run = |cell: Arc<Mutex<QuotaSnapshot>>, succeed: bool, calls: Arc<AtomicUsize>| async move {
+            let c = cell.clone();
+            fresh_quota(move || Some(c.lock().unwrap().clone()), || { let cell = cell.clone(); async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if succeed { cell.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":6,"limit_window_seconds":18000,"reset_at":auth::now_ms()/1000+3600}}}), auth::now_ms()); }
+                else { std::future::pending::<()>().await }
+            } }, Duration::from_millis(50)).await
+        };
+        run(cache(1_000), true, calls.clone()).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "fresh cache must not refresh");
+        let q = run(cache(120_000), true, calls.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(snapshot(&chatgpt_raw(&q), auth::now_ms(), false)["status"], "ok");
+        let q = run(cache(120_000), false, calls.clone()).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(snapshot(&chatgpt_raw(&q), auth::now_ms(), false)["status"], "stale");
+    }
+
+    #[test]
+    fn chatgpt_turn_quota_maps_windows_and_rejects_account_switch() {
+        use harness_providers::chatgpt::quota::QuotaSnapshot;
+        let now = auth::now_ms();
+        let usage = |used: f64| {
+            let mut q = QuotaSnapshot::default();
+            q.observe_usage(&json!({"rate_limit":{
+                "primary_window":{"used_percent":used,"limit_window_seconds":18000,"reset_at":(now/1000)+3600},
+                "secondary_window":{"used_percent":used+1.0,"limit_window_seconds":604800,"reset_at":(now/1000)+86400}}}), now - 10);
+            q
+        };
+        let start = snapshot(&chatgpt_raw(&usage(10.0)), now, false);
+        assert_eq!(start["status"], "ok");
+        assert_eq!(start["windows"].as_array().unwrap().len(), 2);
+        let end = chatgpt_end(Some(&usage(13.0)), Some("a"), Some("a"), now - 100);
+        let cmp = comparison(&start, &end);
+        assert_eq!(cmp["windows"][0]["id"], "five_hour");
+        assert_eq!(cmp["windows"][0]["delta_percent"], 3.0);
+        let switched = chatgpt_end(Some(&usage(13.0)), Some("a"), Some("b"), now - 100);
+        let cmp = comparison(&start, &switched);
+        assert_eq!(switched["status"], "unavailable");
+        assert!(cmp["windows"][0]["delta_percent"].is_null());
+    }
 
     #[test]
     fn compares_only_fresh_readings_from_the_same_window() {
