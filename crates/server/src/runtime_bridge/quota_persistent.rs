@@ -98,7 +98,7 @@ const READY: &str = "
           OR (later.type='run.finished' AND later.seq>e.seq AND json_extract(later.payload_json,'$.status')!='succeeded')))
       AND NOT EXISTS (SELECT 1 FROM run busy WHERE busy.backend_id='chatgpt' AND busy.thinking_level='persistent'
                       AND busy.state IN ('starting','running','gated','stopping'))
-      AND NOT EXISTS (SELECT 1 FROM meta WHERE key='job_wake_paused:'||s.id)
+      AND NOT EXISTS (SELECT 1 FROM meta WHERE key='job_wake_paused:'||s.id AND value_json<>json_quote('quota'))
       AND NOT EXISTS (SELECT 1 FROM job_notification n WHERE n.session_id=s.id AND n.kind='quota.resume'
                       AND (?4 IS NULL OR n.id!=?4)
                       AND ((n.delivered_at IS NULL AND NOT EXISTS (

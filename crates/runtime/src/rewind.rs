@@ -3845,7 +3845,8 @@ pub(crate) fn persist_turn_commit_with_notifications(
             let pause_wakes = notification.as_ref().is_some_and(|wake| wake.pause_wakes);
             let pause_key = format!("job_wake_paused:{sid}");
             if pause_wakes {
-                tx.execute("INSERT OR IGNORE INTO meta(key,value_json) VALUES (?1,'true')", [&pause_key])?;
+                // A fresh provider-fault pause re-arms a pause that quota recovery had taken over ('"quota"').
+                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,'true') ON CONFLICT(key) DO UPDATE SET value_json='true'", [&pause_key])?;
             }
             let deferred = deferred_job_receipts.as_ref().map(|(message_id, ids)| (Some(message_id), ids));
             let automatic = notification.as_ref().map(|wake| (None, &wake.ids));

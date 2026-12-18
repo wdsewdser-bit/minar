@@ -22,6 +22,17 @@ pub fn job_wakes_paused(conn: &rusqlite::Connection, sid: &str) -> Result<bool, 
     Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1)", [sid], |r| r.get(0))?)
 }
 
+/// A failed-wake pause that a later typed quota rejection handed to quota recovery (value "quota").
+/// Only quota.* notifications may wake the session then; job/daemon wakes stay paused.
+pub fn job_wake_pause_quota_owned(conn: &rusqlite::Connection, sid: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1 AND value_json=json_quote('quota'))", [sid], |r| r.get(0))?)
+}
+
+/// Pause check for quota automation: a quota-owned pause does not block quota recovery.
+pub fn job_wakes_paused_for_quota(conn: &rusqlite::Connection, sid: &str) -> Result<bool, StoreError> {
+    Ok(job_wakes_paused(conn, sid)? && !job_wake_pause_quota_owned(conn, sid)?)
+}
+
 pub fn pending_receipt_indices(conn:&rusqlite::Connection, sid:&str, ids:&[String]) -> Result<Vec<usize>,StoreError> {
     let mut query=conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM job_notification WHERE session_id=?1 AND id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))")?;
     let mut keep=Vec::new();
@@ -36,7 +47,8 @@ pub fn job_wake_allowed(
     conn: &rusqlite::Connection, sid: &str, ids: &[String], route: Option<(&str, &str, &str)>,
     is_resume: bool, now: i64,
 ) -> Result<bool, StoreError> {
-    if job_wakes_paused(conn, sid)? { return Ok(false); }
+    let quota_only = job_wakes_paused(conn, sid)?;
+    if quota_only && !job_wake_pause_quota_owned(conn, sid)? { return Ok(false); }
     // Receipt-only turns must not spend the old account between a native
     // Persistent wrap and its durable resume. The same check runs again at
     // actor start, including for receipts queued before the pause.
@@ -46,6 +58,7 @@ pub fn job_wake_allowed(
     for id in ids {
         let kind: Option<String> = pending.query_row((id, sid), |r| r.get(0)).optional()?;
         let Some(kind) = kind else { return Ok(false); };
+        if quota_only && !kind.starts_with("quota.") { return Ok(false); }
         receipt |= kind == "daemon" || kind.starts_with("job.");
     }
     // route = (account, provider, model). A session's own rejection covers its account; a peer's only the same model.
