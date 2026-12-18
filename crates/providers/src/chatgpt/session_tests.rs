@@ -206,6 +206,41 @@ mod rotation {
         assert!(p.prepare(request).is_err());
     }
 
+    #[tokio::test]
+    async fn persistent_request_stops_before_sending_once_the_window_is_full() {
+        use harness_types::*;
+        use crate::chatgpt::persistent::{MODEL, Policy};
+        let (s, http) = fixture(vec!["alice"]).await;
+        let account_key = ChatGptSession::key(&tokens("alice"));
+        let p = s.provider(None);
+        let request = PreparedRequest {
+            session_id: "s".into(), run_id: "r".into(), step_id: "one".into(),
+            provider_id: "chatgpt".into(), model_id: MODEL.into(), tier: Tier::XHigh,
+            thinking: ThinkingLevel::Persistent, quota_bucket_id: native::QUOTA_BUCKET.into(),
+            system_layers: vec![], messages: vec![], tools_schema: json!([]), max_output_tokens: 16,
+        };
+        s.model_capabilities.lock().unwrap().insert(MODEL.into(), json!({"effort_levels":["low","max"]}));
+        *s.persistent_policy.lock().unwrap() = Some((account_key, Policy { budget_seconds:86_400, refresh_seconds:Some(43_200) }));
+        let wire = p.prepare(request).unwrap();
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        sample_usage(&entries[0], 100, quota_now_ms());
+        let Err(ProviderError::RateLimited { message, retry_after_ms: Some(delay) }) =
+            p.start(wire, CancellationToken::new()).await else { panic!("full window must stop the run"); };
+        assert!(message.contains("\"quota_exhausted\":true") && message.contains("reset_at_ms"), "{message}");
+        assert!(delay > 0);
+        assert!(http.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ordinary_request_moves_to_another_account_when_the_window_fills_mid_run() {
+        let (s, http) = fixture(vec![]).await;
+        assert!(start(&s).await.is_ok());
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        sample_usage(&entries[0], 100, quota_now_ms());
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob"]);
+    }
+
     fn observe(s: &ChatGptSession) {
         for (account, used) in s.accounts.lock().unwrap().entries.iter().zip([90, 20]) {
             account.quota.lock().unwrap().observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":used,"limit_window_seconds":18000}}}), quota_now_ms());

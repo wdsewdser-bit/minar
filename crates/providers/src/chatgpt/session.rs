@@ -1123,6 +1123,21 @@ impl RequestProvider for SessionProvider {
                     return Err(super::persistent::unavailable());
                 }
             }
+            if persistent {
+                // A persistent run is pinned to its account (no state moves between accounts), so a
+                // full subscription window must stop the request here: the next request would be
+                // billed as credits. The quota flow wraps the run and hands off to another account.
+                let now = quota_now_ms();
+                let full = account.usage_pressure(now).is_some_and(|used| used >= 100.0);
+                let cooling = account.cooldown(now).map(|c| c.until);
+                if full || cooling.is_some() {
+                    let reset = account.quota_reset(now).or(cooling);
+                    return Err(ProviderError::RateLimited {
+                        message: format!("HTTP 429 {}", json!({"type":"subscription_reset","quota_exhausted":true,"reset_at_ms":reset})),
+                        retry_after_ms: reset.and_then(|at| u64::try_from(at.saturating_sub(now)).ok()),
+                    });
+                }
+            }
             let replacement = if persistent { None } else { session.replacement_for(&account).await? };
             if let Some(next) = replacement {
                 provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
