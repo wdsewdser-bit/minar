@@ -1192,12 +1192,36 @@ async fn persistent_quota_wrap_holds_background_receipts_until_switch_resume() {
     }).await.unwrap();
     gate.notify_one();
     let runs = finished(&f, &sid, 2).await;
-    assert_eq!(runs[1]["status"], "succeeded");
+    // The paused original and the wrap turn can record run.finished in either order.
+    assert!(runs.iter().any(|r| r["status"] == "succeeded" && r["reason"] == "quota_paused"), "{runs:?}");
     let wrap_run = f.model.requests.lock().unwrap()[1].run_id.as_str().to_string();
     reg.chatgpt.pin_test_persistent_run(&wrap_run);
     assert_eq!(wait_reset(&rt.store, &sid),Some(reset));
     assert_eq!(notices(&f, &sid, "quota.wrap")[0]["notification"]["summary"], persistent::SWITCH_NOTICE);
     assert!(rt.persistent_boundary(now).unwrap().is_some());
+    // An older switch's quota.resume that already opened its turn (and failed, so it was
+    // never acknowledged) is spent. It must not hold every later wrap forever.
+    let stale = json!({"job_id":"quota.resume:old","job_kind":"quota.resume","quota_account":"gpt:other"});
+    rt.store.enqueue_job_notification("quota.resume:old", &sid, "quota.resume", &stale.to_string(), 1).unwrap();
+    assert!(rt.persistent_boundary(now).unwrap().is_none(), "an unconsumed resume still holds the switch");
+    // Mark the session's first turn as the one that consumed the old resume.
+    let owner = sid.clone();
+    let original: String = rt.store.write_with(move |tx, _| {
+        let (seq, payload): (i64, String) = tx.query_row("SELECT seq,payload_json FROM event
+            WHERE stream_id=?1 AND type='run.started' ORDER BY seq LIMIT 1", [&owner], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        tx.execute("UPDATE event SET payload_json=json_insert(payload_json,'$.input_ids[#]','jinp_quota.resume:old')
+            WHERE stream_id=?1 AND seq=?2", (&owner, seq))?;
+        Ok(payload)
+    }).unwrap();
+    assert!(rt.persistent_boundary(now).unwrap().is_some(), "a consumed resume does not block the next switch");
+    let owner = sid.clone();
+    rt.store.write_with(move |tx, _| {
+        let seq: i64 = tx.query_row("SELECT seq FROM event WHERE stream_id=?1 AND type='run.started'
+            ORDER BY seq LIMIT 1", [&owner], |r| r.get(0))?;
+        tx.execute("UPDATE event SET payload_json=?3 WHERE stream_id=?1 AND seq=?2", (&owner, seq, &original))?;
+        tx.execute("DELETE FROM job_notification WHERE session_id=?1 AND id='quota.resume:old'", [&owner])?;
+        Ok(())
+    }).unwrap();
     let row = json!({"job_id":"finished-daemon","job_kind":"daemon","summary":"daemon complete","status":"succeeded"});
     rt.store.enqueue_job_notification("receipt", &sid, "daemon", &row.to_string(),auth::now_ms()).unwrap();
 

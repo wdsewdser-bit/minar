@@ -101,7 +101,12 @@ const READY: &str = "
       AND NOT EXISTS (SELECT 1 FROM meta WHERE key='job_wake_paused:'||s.id)
       AND NOT EXISTS (SELECT 1 FROM job_notification n WHERE n.session_id=s.id AND n.kind='quota.resume'
                       AND (?4 IS NULL OR n.id!=?4)
-                      AND (n.delivered_at IS NULL OR json_extract(n.payload,'$.team_retry_account')=w.account))
+                      AND ((n.delivered_at IS NULL AND NOT EXISTS (
+                              SELECT 1 FROM event used INDEXED BY event_stream_type_seq
+                              WHERE used.stream_id=s.id AND used.type='run.started'
+                                AND EXISTS (SELECT 1 FROM json_each(used.payload_json,'$.input_ids')
+                                            WHERE value='jinp_'||n.id)))
+                           OR json_extract(n.payload,'$.team_retry_account')=w.account))
     ORDER BY e.gseq LIMIT 1";
 
 #[cfg(test)]
