@@ -748,7 +748,7 @@ export function Settings(props: SettingsProps) {
                   <>
                     <div class="row">
                       <div class="row-l"><div>自动记错</div><div class="row-d">
-                        仅「{session().title}」。Claude SDK 执行模型验证修正后自行写笔记，只在同一次运行换窗时保留。需要开启 Claude 回合内换窗和长对话历史压缩。可以和子代理同时开启，但不会直接记入子代理的报告。保存后下次运行生效。
+                        只影响这个会话。Claude SDK 执行模型验证修正后自行写笔记，只在同一次运行换窗时保留。需要开启 Claude 回合内换窗和长对话历史压缩。可以和子代理同时开启，但不会直接记入子代理的报告。保存后下次运行生效。
                       </div></div>
                       <Toggle label="自动记错" checked={currentSessionFlags()?.enable_mistake_notes === true}
                         disabled={featuresUnavailable() || !session().editable || saving() || !currentSessionFlags()}

@@ -500,9 +500,6 @@ impl RuntimeService {
             let patch: HarnessFeaturesPatch = serde_json::from_value(patch_val.clone())?;
             features.apply_patch(&patch);
         }
-        if scope != "session" {
-            features.enable_mistake_notes = false;
-        }
         let mut next_global_window: Option<Option<u64>> = None;
         if scope == "machine" {
             if let Some(gw) = params.get("global_context_window") {
