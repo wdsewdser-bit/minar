@@ -35,6 +35,11 @@
 ## 热部署超时
 
 - 旧实例的围栏请求总预算 150 秒（内部预排空 120 秒及批次会合 20 秒）。超时时不发送 detach，确认 abort 后才复用原控制链路。
-- GO 后确认慢时继续等同一份回复（30 秒 + 最多 30 秒宽限），不重复发 GO 或恢复指令。仅确认进程退出后才走原有故障恢复。进程仍在但控制回复不明时，会返回 `committed_unconfirmed`，保留实例、禁止复用该控制通道，不代表已安全切换或可重试。
+- GO 后确认慢时继续等同一份回复（30 秒 + 最多 30 秒宽限），不重复发 GO 或恢复指令。仅确认进程退出后才走原有故障恢复。进程仍在但控制回复不明时，keeper 会再用真实的 HTTP `/healthz`（每次请求 3 秒超时，约 0.5 秒间隔）对 GO 接收方探测最多 30 秒（合计约 90 秒）：
+  - 有响应：返回 `committed_unconfirmed`，保留实例、禁止复用该控制通道，不代表已安全切换或可重试。
+  - 始终无响应（例如启动死锁）：判定新实例失活，结束它并确认退出，状态为 `rolled_back`，随后用旧 release 冷启动（旧实例在 GO 前已交出写入权，不会再被交回；清单已用掉，不会重放 GO）；若 `-Hot` 已写入新 release 的 deploy state，会改回旧 release。无法确认其退出则为 `recovery_failed`，不会启动第二个写入者。
+  - keeper 启动参数没有 `--port` 时无法探测，保持原有 `committed_unconfirmed` 行为。
 - 记录 deploy_id，执行 `harness keeper status <endpoint>`，结合实际监听 PID、`/healthz` 的 backend_commit 和会话进度核对；先让现有工作结束，再进行受控冷启动。若监听者与 keeper 不一致，先核实归属，不强制替换。
+- keeper 重拉起退出的实例时：同一 release 连续 3 次起不来（进程退出，或启动后 20 秒内 `/healthz` 不响应）就不再重拉，改启动上一个已知健康的 release（`keeper status` 的 `previous_brain_*`），原因记入日志和 `restart_fallback_reason`，失败的 release 不再作为回滚目标；没有上一个 release 或它也失败时停止重试，需要冷部署。
+- 冷部署接管（仅 `-Force`）：keeper 报告 `deployment_in_progress` 时，若 `last_deploy_status` 为 `committed_unconfirmed`，或监听口的 `/healthz` 3 秒内无响应，则停止整个 keeper 进程树后冷启动；服务健康且部署正常进行时仍然拒绝（"hot deployment in progress"）。出现 "An unexpected process owns the listener" 时，若监听进程是 releases 目录下的 `harness.exe` 且 `/healthz` 无响应，`-Force` 会在停止 keeper 后结束它。其他情况（非 `-Force`、进程不在 releases 下、服务健康）保持拒绝。
 - 热接管后只按原有冷启动规则恢复已持久化、仍有资格的空闲 Claude 缓存基线。活跃会话、仅绑定进程内适配器的 API 基线不会被推断或重建。

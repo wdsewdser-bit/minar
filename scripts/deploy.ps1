@@ -572,6 +572,7 @@ function Wait-DeployIdle($Owner, [int]$Seconds) {
 }
 function StopOwned($Owner) {
     if (!$Owner) { return }
+    $stray = if ($Owner.PSObject.Properties['stray']) { $Owner.stray } else { $null }
     $keeper = RunningKeeper $Owner
     if ($keeper) { $Owner = $keeper }
     $p = Get-Process -Id $Owner.id -ErrorAction SilentlyContinue
@@ -590,6 +591,19 @@ function StopOwned($Owner) {
         Start-Sleep -Milliseconds 100
     }
     if ($killExit -ne 0) { Log "taskkill exit $killExit, but PID $($Owner.id) has exited; continuing" }
+    if ($stray) {
+        # Stopped after the keeper so it cannot be relaunched in between.
+        $s = Get-Process -Id $stray.id -ErrorAction SilentlyContinue
+        if ($s) {
+            if ($s.StartTime.ToUniversalTime().Ticks -ne $stray.ticks) { throw 'PID reused; refusing to terminate it' }
+            Log "Stop unresponsive release process PID $($stray.id) holding port $Port"
+            & taskkill.exe /PID "$($stray.id)" /T /F | Out-Host
+            while (Get-Process -Id $stray.id -ErrorAction SilentlyContinue) {
+                if ([DateTime]::UtcNow -gt $until) { throw "PID $($stray.id) is still running after taskkill" }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
     while (Test-HarnessPortInUse $Port) {
         if ([DateTime]::UtcNow -gt $until) { throw "Port $Port did not become free" }
         Start-Sleep -Milliseconds 100
@@ -704,11 +718,27 @@ function InspectManaged($State, $KeeperProcess) {
     }
     $status = InvokeKeeper $keeper.exe @('keeper','status',$keeper.endpoint)
     if ($status.keeper_pid -ne $keeper.id -or !$status.live_deploy_enabled) { throw 'Managed keeper status does not match deploy state' }
+    $takeover = $false
+    $stray = $null
+    $forced = [bool](Get-Variable -Name Force -ValueOnly -ErrorAction SilentlyContinue)
     if ($status.PSObject.Properties['deployment_in_progress'] -and $status.deployment_in_progress) {
-        throw 'Keeper has a hot deployment in progress; cold deployment postponed'
+        # A hot deployment stuck after GO (committed_unconfirmed, or a brain that no longer answers
+        # /healthz) must not block recovery forever. Only -Force may take it over.
+        $last = if ($status.PSObject.Properties['last_deploy_status']) { [string]$status.last_deploy_status } else { '' }
+        if (!$forced -or ($last -ne 'committed_unconfirmed' -and (Test-HarnessResponsive $Port))) {
+            throw 'Keeper has a hot deployment in progress; cold deployment postponed'
+        }
+        Log "WARNING: -Force takes over a stuck hot deployment (keeper status '$last', healthz responsive: $(Test-HarnessResponsive $Port)); the whole keeper process tree will be stopped"
+        $takeover = $true
     }
     $ids = @(Get-HarnessListenerIds $Port)
-    if ($status.brain_pid) {
+    $brainId = $status.brain_pid
+    if ($takeover) {
+        # The keeper (or its brain) cannot be trusted to answer; the whole keeper tree is stopped.
+        $brainId = $null
+        $current = ResolveKeeperRelease $status.last_brain_commit $status.last_brain_release $State.current
+        $brainTicks = $null
+    } elseif ($status.brain_pid) {
         if ($ids.Count -ne 1 -or $ids[0] -ne $status.brain_pid) { throw 'Keeper brain does not own the listener' }
         $brain = Get-CimInstance Win32_Process -Filter "ProcessId=$($status.brain_pid)"
         if (!$brain -or !$brain.ExecutablePath -or !$brain.CommandLine -or
@@ -722,7 +752,22 @@ function InspectManaged($State, $KeeperProcess) {
         if ($brain.ExecutablePath -ine $current.exe) { throw 'Keeper brain executable does not match its reported release' }
         $brainTicks = (Get-Process -Id $status.brain_pid).StartTime.ToUniversalTime().Ticks
     } else {
-        if ($ids.Count -ne 0) { throw 'An unexpected process owns the listener' }
+        if ($ids.Count -ne 0) {
+            # -Force may kill a dead brain from this deployment's releases directory: a harness.exe
+            # that holds the port but does not answer /healthz, unknown to the keeper and deploy state.
+            $stray = $null
+            if ($forced -and $ids.Count -eq 1) {
+                $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($ids[0])"
+                $releases = $ReleaseRoot.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+                if ($proc -and $proc.Name -ieq 'harness.exe' -and $proc.ExecutablePath -and
+                    $proc.ExecutablePath.StartsWith($releases, [StringComparison]::OrdinalIgnoreCase) -and
+                    !(Test-HarnessResponsive $Port)) {
+                    $stray = [pscustomobject]@{id=[int]$ids[0]; ticks=(Get-Process -Id $ids[0]).StartTime.ToUniversalTime().Ticks}
+                    Log "WARNING: -Force will stop unresponsive release process PID $($ids[0]) that owns port $Port"
+                }
+            }
+            if (!$stray) { throw 'An unexpected process owns the listener' }
+        }
         if (!$status.PSObject.Properties['last_brain_commit']) { throw 'Managed keeper has no serving brain or recoverable release identity' }
         $current = ResolveKeeperRelease $status.last_brain_commit $status.last_brain_release $State.current
         $brainTicks = $null
@@ -736,7 +781,7 @@ function InspectManaged($State, $KeeperProcess) {
     # An older keeper may verify the listener without reporting hot history.
     # If it disagrees with state and supplies no predecessor, don't guess rollback.
     return [pscustomobject]@{id=$keeper.id; ticks=$keeper.ticks; descriptor=$current; previous=$previous;
-        keeper=$keeper; brain_id=$status.brain_pid; brain_ticks=$brainTicks;
+        keeper=$keeper; brain_id=$brainId; brain_ticks=$brainTicks; stray=$stray;
         keeper_writes_deploy_state=($status.PSObject.Properties['keeper_writes_deploy_state'] -and $status.keeper_writes_deploy_state)}
 }
 function HasKeeperProtocol($Desc) {
@@ -821,7 +866,7 @@ function AssertHotDeploymentState($Current, $Previous, $Running) {
 function WaitHotResult($Keeper, $Id) {
     # Keeper's prepare/drain/ready/refusal budgets run independently of this command.
     # Worst case before a verdict: prepare 60 + fence 150 + validate 10 + detach 30 +
-    # candidate attach 30 + reap 5 + previous attach 30 + confirmation 30 + grace 30 + exit 1 = 376 s.
+    # candidate attach 30 + reap 5 + previous attach 30 + confirmation 30 + grace 30 + exit 1 + healthz grace 30 = 406 s.
     $clock = [Diagnostics.Stopwatch]::StartNew()
     do {
         try { $status = InvokeKeeper $Keeper.exe @('keeper','status',$Keeper.endpoint,[string]$Id) }
@@ -835,6 +880,7 @@ function WaitHotResult($Keeper, $Id) {
             'switched' { return $status }
             'not_switched' { return $status }
             'recovery_failed' { return $status }
+            'rolled_back' { return $status }
             'committed_unconfirmed' { return $status }
             default { throw "Hot deploy $Id returned an unexpected status; no cold fallback" }
         }

@@ -17,7 +17,7 @@ test.after(() => rmSync(root, {recursive:true, force:true}));
 function shell(commands, fns = []) {
   const code = `$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
     . ${q(path.join(repo, 'scripts', 'instance-tools.ps1'))}
-    $Port=18899; $HarnessHome=${q(path.join(root,'profile with spaces'))}; $LanAddress=@('none')
+    $Force=$false; $ReleaseRoot=${q(path.join(root,'releases'))}; $Port=18899; $HarnessHome=${q(path.join(root,'profile with spaces'))}; $LanAddress=@('none')
     $Utf8=[Text.UTF8Encoding]::new($false)
     $ast=[Management.Automation.Language.Parser]::ParseFile(${q(deploy)},[ref]$null,[ref]$null)
     foreach ($name in @(${fns.map(q).join(',')})) {
@@ -105,6 +105,78 @@ test('managed inspection reconciles stale disk state, then stops the keeper rath
   assert.match(result,/OWNERSHIP_OK/);
 });
 
+test('-Force takes over a stuck hot deployment or a dead release listener; a healthy service keeps every guard', () => {
+  const releases = path.join(root, 'releases');
+  const brainDir = path.join(releases, 'bbbbbbbbbbbb');
+  mkdirSync(brainDir, {recursive:true});
+  writeFileSync(path.join(brainDir,'deploy-release.json'), JSON.stringify({commit:'b'.repeat(40),hot_protocol:1}));
+  const result = shell(String.raw`
+    $epoch=[datetime]::new(1970,1,1,0,0,0,[DateTimeKind]::Utc)
+    $keeper=[pscustomobject]@{id=101;ticks=$epoch.Ticks;exe=(Join-Path $HarnessHome 'keeper/harness.exe');endpoint='test-endpoint'}
+    $state=[pscustomobject]@{current=(NewReleaseDescriptor ('a'*40) (Join-Path $HarnessHome 'a'));previous=$null;keeper=$keeper}
+    $script:alive=@{101=$true;202=$true;303=$false}
+    $script:busy=$true; $script:last='queued'; $script:healthy=$false; $script:brain=202; $script:listener=@(202)
+    $script:stray='harness.exe'; $script:strayDir=${q(brainDir)}
+    $script:killed=@()
+    function InvokeKeeper($exe,$argv) {
+      [pscustomobject]@{keeper_pid=101;live_deploy_enabled=$true;deployment_in_progress=$script:busy;last_deploy_status=$script:last;
+        brain_pid=$script:brain;brain_commit=('b'*40);brain_release=${q(brainDir)};
+        last_brain_commit=('b'*40);last_brain_release=${q(brainDir)}}
+    }
+    function Test-HarnessResponsive($Port) {$script:healthy}
+    function Get-Process([int]$Id,$ErrorAction) { if ($script:alive[$Id]) {[pscustomobject]@{StartTime=$epoch}} }
+    function Get-HarnessListenerIds($Port) {$script:listener}
+    function Get-CimInstance($Class,$Filter) {
+      if ($Filter -eq 'ProcessId=101') {[pscustomobject]@{ExecutablePath=$keeper.exe}}
+      else {[pscustomobject]@{Name=$script:stray;ParentProcessId=101;ExecutablePath=(Join-Path $script:strayDir 'harness.exe');CommandLine=''}}
+    }
+    function Log($text){}
+    function Test-HarnessPortInUse($Port) {$script:alive[303] -or $script:alive[202]}
+    function taskkill.exe {
+      $id=[int]($args[1]); $script:killed+=$id; $script:alive[$id]=$false
+      if ($id -eq 101) {$script:alive[202]=$false}
+      $global:LASTEXITCODE=0
+    }
+    function Rejects($pattern) {
+      try { InspectCurrent $state | Out-Null } catch { if ($_.Exception.Message -like $pattern) {return $true}; throw }
+      return $false
+    }
+    $Force=$false
+    $script:last='committed_unconfirmed'
+    if (!(Rejects '*deployment in progress*')) {throw 'unforced takeover'}
+    $Force=$true; $script:last='queued'; $script:healthy=$true
+    if (!(Rejects '*deployment in progress*')) {throw 'healthy deployment was taken over'}
+    $script:last='committed_unconfirmed'
+    $owner=InspectCurrent $state
+    if ($owner.brain_id -or $owner.descriptor.commit -ne ('b'*40) -or $owner.keeper.id -ne 101) {throw 'takeover owner wrong'}
+    $script:last='queued'; $script:healthy=$false
+    if ((InspectCurrent $state).brain_id) {throw 'unresponsive takeover wrong'}
+    StopOwned $owner
+    if (($script:killed -join ',') -ne '101') {throw "killed $($script:killed)"}
+    $script:alive=@{101=$true;202=$false;303=$true}; $script:killed=@()
+    $script:busy=$false; $script:brain=$null; $script:listener=@(303)
+    $Force=$false
+    if (!(Rejects '*unexpected process owns the listener*')) {throw 'unforced stray kill'}
+    $Force=$true; $script:healthy=$true
+    if (!(Rejects '*unexpected process owns the listener*')) {throw 'responsive listener killed'}
+    $script:healthy=$false; $script:stray='other.exe'
+    if (!(Rejects '*unexpected process owns the listener*')) {throw 'non-harness process killed'}
+    $script:stray='harness.exe'; $script:strayDir=Join-Path $HarnessHome 'elsewhere'
+    if (!(Rejects '*unexpected process owns the listener*')) {throw 'process outside releases killed'}
+    $script:strayDir=${q(brainDir)}
+    $owner=InspectCurrent $state
+    if ($owner.stray.id -ne 303) {throw 'stray not recorded'}
+    StopOwned $owner
+    if (($script:killed -join ',') -ne '101,303') {throw "kill order: $($script:killed)"}
+    Write-Output 'TAKEOVER_OK'
+  `, ['NewReleaseDescriptor','OptionValue','ResolveKeeperRelease','InspectManaged','InspectCurrent','RunningKeeper','StopOwned']);
+  assert.match(result,/TAKEOVER_OK/);
+});
+
+test('hot verdict polling accepts rolled_back as a terminal verdict', () => {
+  assert.match(readFileSync(deploy, 'utf8'), /'rolled_back' \{ return \$status \}/);
+});
+
 test('explicit same-release managed cold restart keeps the real prior release available for rollback', () => {
   const result = shell(`
     $b=NewReleaseDescriptor ('b'*40) (Join-Path $HarnessHome 'b')
@@ -178,7 +250,7 @@ test('hot verdict polling outlasts the keeper worst-case rollback path', () => {
   // prepare, fence, validate, detach, candidate attach + reap, previous attach,
   // confirmation + grace after GO, then the 1 s confirmed-exit probe.
   const worst = prepare + cutover('fence') + cutover('validate') + cutover('detach') + attach + reap + attach +
-    cutover('confirmation') + cutover('grace') + 1;
+    cutover('confirmation') + cutover('grace') + cutover('health_grace') + 1;
   const bound = secs(readFileSync(deploy, 'utf8'), /function WaitHotResult[\s\S]*?TotalSeconds -lt (\d+)\)/);
   assert.ok(bound > worst, `WaitHotResult polls ${bound}s; keeper may need ${worst}s`);
 });

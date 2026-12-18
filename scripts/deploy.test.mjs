@@ -122,7 +122,7 @@ function isolatedFunctionCheck(name, setup, expression, expected) {
 }
 test('CLI install stages binary, renames old file, and modifies only mocked user PATH without duplicates', () => {
   const source=readFileSync(script,'utf8');
-  const func=source.slice(source.indexOf('function InstallCli('),source.indexOf('function StartRelease('));
+  const func=source.slice(source.indexOf('function InstallCli('),source.indexOf('function KeeperEndpoint'));
   const bin=path.join(root,'cli-install','bin');mkdirSync(bin,{recursive:true});
   const exe=path.join(root,'cli-install','release.exe');writeFileSync(exe,'new executable');
   writeFileSync(path.join(bin,'harness.exe'),'old locked executable placeholder');

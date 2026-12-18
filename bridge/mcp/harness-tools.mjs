@@ -112,6 +112,7 @@ async function waitForHandoff(handoff, signal) {
       case 'queued': await delay(200); break;
       case 'switched':
       case 'not_switched': return;
+      case 'rolled_back': throw new Error('HOT_ROLLED_BACK: ' + reply.status.reason);
       case 'recovery_failed': throw new Error('HOT_RECOVERY_FAILED: ' + reply.status.reason);
       default: throw new Error('keeper returned no verdict for this hot deploy');
     }

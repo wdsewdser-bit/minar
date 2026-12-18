@@ -5,7 +5,7 @@ mod deploy_state;
 use crate::{
     hot_bridge::{BridgeBroker, GateDecision},
     hot_process::ProcessBroker,
-    hot_switch::{self, Brain, DeployStatus, Participants, StatusBook},
+    hot_switch::{self, Brain, DeployStatus, Health, Participants, StatusBook},
 };
 use serde_json::{json, Value};
 use std::{
@@ -28,6 +28,11 @@ type Phase<T = ()> = Result<T, String>;
 /// but bounded: cold deployment stays refused while this holds the slot.
 const RECOVERY_START: Duration = Duration::from_secs(180);
 const BRAIN_REAP: Duration = Duration::from_secs(5);
+/// A release that failed to stay up this many restarts in a row is abandoned for the previous one.
+const RESTARTS_PER_RELEASE: u32 = 3;
+/// A restarted brain must also answer healthz within this long, or it counts as a failed start.
+const RESTART_HEALTH: Duration = Duration::from_secs(20);
+const HEALTH_REQUEST: Duration = Duration::from_secs(3);
 
 struct CutoverTimeouts {
     arm: Duration,
@@ -35,6 +40,8 @@ struct CutoverTimeouts {
     fence: Duration,
     confirmation: Duration,
     grace: Duration,
+    /// Extra real healthz probing after confirmation + grace ran out; then roll back.
+    health_grace: Duration,
     validate: Duration,
     detach: Duration,
 }
@@ -48,6 +55,7 @@ impl Default for CutoverTimeouts {
             fence: Duration::from_secs(150),
             confirmation: Duration::from_secs(30),
             grace: Duration::from_secs(30),
+            health_grace: Duration::from_secs(30),
             validate: Duration::from_secs(10),
             detach: Duration::from_secs(30),
         }
@@ -59,6 +67,30 @@ pub(crate) struct Launch {
     endpoint: String,
     args: Vec<String>,
     deploy_state: Option<PathBuf>,
+    /// Where the brain answers /healthz; None when the port is not known.
+    health_url: Option<String>,
+}
+
+/// One real HTTP probe; only a 2xx answer counts. A deadlocked brain accepts nothing or never replies.
+async fn healthz_ok(url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder().no_proxy().timeout(HEALTH_REQUEST).build() else {
+        return false;
+    };
+    matches!(client.get(url).send().await, Ok(r) if r.status().is_success())
+}
+
+/// Poll until the first answer or the deadline.
+async fn probe_healthz(url: &str, within: Duration) -> Health {
+    let deadline = Instant::now() + within;
+    loop {
+        if healthz_ok(url).await {
+            return Health::Responsive;
+        }
+        if Instant::now() >= deadline {
+            return Health::Unresponsive;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 impl Launch {
@@ -67,6 +99,7 @@ impl Launch {
         let mut iter = args.iter();
         let mut out = Vec::new();
         let mut deploy_state = None;
+        let (mut port, mut host) = (None, None);
         while let Some(flag) = iter.next() {
             match flag.as_str() {
                 "--save-lan" | "--web-dist" | "--keeper-ipc" => {
@@ -92,6 +125,11 @@ impl Launch {
                     } else {
                         v.clone()
                     };
+                    match flag.as_str() {
+                        "--port" => port = value.parse::<u16>().ok(),
+                        "--host" => host = Some(value.clone()),
+                        _ => (),
+                    }
                     out.extend([flag.clone(), value]);
                 }
                 _ => return Err(format!("unknown managed serve option {flag}")),
@@ -105,10 +143,19 @@ impl Launch {
         } else {
             endpoint.to_owned()
         };
+        let health_url = port.map(|port| {
+            let host = match host.as_deref() {
+                None | Some("0.0.0.0") | Some("::") | Some("[::]") | Some("") => "127.0.0.1".to_owned(),
+                Some(h) if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
+                Some(h) => h.to_owned(),
+            };
+            format!("http://{host}:{port}/healthz")
+        });
         Ok(Self {
             endpoint,
             args: out,
             deploy_state,
+            health_url,
         })
     }
 }
@@ -268,6 +315,8 @@ struct Serving {
     // Retain successful release identities while the listener is between brains.
     current: ReleaseIdentity,
     previous: Option<ReleaseIdentity>,
+    // Why the keeper started a different release than the one that was serving.
+    fallback_reason: Option<String>,
 }
 
 pub(crate) struct Manager {
@@ -295,7 +344,7 @@ impl Manager {
             book,
             broker,
             processes,
-            serving: std::sync::RwLock::new(Serving { pid: Some(pid), current: identity, previous: None }),
+            serving: std::sync::RwLock::new(Serving { pid: Some(pid), current: identity, previous: None, fallback_reason: None }),
             cutover_timeouts: CutoverTimeouts::default(),
         }))
     }
@@ -318,21 +367,58 @@ impl Manager {
                     Err(e) => { eprintln!("Cannot verify brain exit: {e}"); continue; }
                     Ok(Some(status)) => eprintln!("Serving brain exited: {status}"),
                 }
-                let release = peer.release.clone();
+                let mut release = peer.release.clone();
+                let mut fell_back = false;
                 *slot = None;
                 manager.serving.write().unwrap().pid = None;
                 manager.broker.stop_all().await;
                 loop {
-                    if failures >= 5 {
-                        eprintln!("Brain restart limit reached; cold deployment required");
-                        return;
+                    if failures >= RESTARTS_PER_RELEASE {
+                        // The same release keeps failing: stop relaunching it and use the
+                        // release that served before it (once).
+                        let fallback = manager.serving.read().unwrap().previous.clone()
+                            .filter(|f| !fell_back && f.release != release);
+                        let Some(fallback) = fallback else {
+                            eprintln!("Brain restart limit reached; cold deployment required");
+                            return;
+                        };
+                        let reason = format!(
+                            "release {} failed to stay up in {failures} consecutive restarts; starting previous release {}",
+                            release.display(), fallback.commit
+                        );
+                        eprintln!("{reason}");
+                        manager.serving.write().unwrap().fallback_reason = Some(reason);
+                        release = fallback.release;
+                        fell_back = true;
+                        failures = 0;
                     }
                     tokio::time::sleep(Duration::from_secs(1 << failures)).await;
                     failures += 1;
                     manager.processes.stop_all().await;
                     match timeout(RECOVERY_START, boot(&release, &manager.launch)).await {
-                        Ok(Ok((peer, pid))) => {
+                        Ok(Ok((mut peer, pid))) => {
+                            // Booted is not healthy: a restarted brain must answer healthz too.
+                            if let Some(url) = &manager.launch.health_url {
+                                if probe_healthz(url, RESTART_HEALTH).await == Health::Unresponsive {
+                                    eprintln!("Brain restart {failures}: {} did not answer healthz; killing it", peer.commit);
+                                    if let Err(e) = peer.reap().await {
+                                        eprintln!("Unresponsive restarted brain not confirmed dead: {e}; restart loop stopped");
+                                        return;
+                                    }
+                                    continue;
+                                }
+                            }
                             eprintln!("Restarted serving brain {pid} ({})", peer.commit);
+                            if fell_back {
+                                let identity = ReleaseIdentity::from(&peer);
+                                // The failed release is not a rollback target.
+                                {
+                                    let mut serving = manager.serving.write().unwrap();
+                                    serving.current = identity.clone();
+                                    serving.previous = None;
+                                }
+                                manager.save_state(&identity, &identity, pid);
+                            }
                             manager.serving.write().unwrap().pid = Some(pid);
                             *slot = Some(peer);
                             stable_since = Instant::now();
@@ -344,6 +430,16 @@ impl Manager {
                 }
             }
         });
+    }
+
+    /// Rewrite the cold-launch descriptor after the keeper itself changed the serving release.
+    fn save_state(&self, current: &ReleaseIdentity, previous: &ReleaseIdentity, pid: u32) {
+        let Some(path) = self.launch.deploy_state.as_deref() else { return };
+        let saved = deploy_state::DeployState::load(path, &self.launch.endpoint)
+            .and_then(|state| state.save(current, previous, pid));
+        if let Err(error) = saved {
+            eprintln!("Cannot record the restored release in deploy state: {error}");
+        }
     }
 
     pub(crate) fn status(&self) -> Value {
@@ -360,6 +456,8 @@ impl Manager {
             "brain_release":serving.pid.map(|_| &serving.current.release),
             "last_brain_commit":serving.current.commit,
             "last_brain_release":serving.current.release,
+            "restart_fallback_reason":serving.fallback_reason,
+            "last_deploy_status":self.book.latest().map(|s| s.name()),
             "previous_brain_commit":serving.previous.as_ref().map(|r|&r.commit),
             "previous_brain_release":serving.previous.as_ref().map(|r|&r.release),
         })
@@ -466,11 +564,19 @@ impl Manager {
                 pending_confirmation: None,
             };
             let result = hot_switch::switch(&manager.book, id, &mut p).await;
-            if let DeployStatus::RecoveryFailed { reason } = &result {
+            if let DeployStatus::RecoveryFailed { reason } | DeployStatus::RolledBack { reason } = &result {
                 // Do not cold-start over a brain whose exit could not be confirmed.
                 match p.reap_failed_brains().await {
                     Ok(()) => {
-                        *slot = manager.recover(id, &p.previous_release, current, previous).await;
+                        let state_was_saved = p.deploy_state.is_none() && manager.launch.deploy_state.is_some();
+                        *slot = manager.recover(id, &p.previous_release, current.clone(), previous.clone()).await;
+                        if let (true, Some(peer)) = (state_was_saved, slot.as_ref()) {
+                            // The hot path had already recorded the new release; undo that.
+                            if let Some(pid) = peer.process.id() {
+                                let prior = previous.as_ref().unwrap_or(&current);
+                                manager.save_state(&current, prior, pid);
+                            }
+                        }
                     }
                     Err(error) => {
                         let reason = format!("{reason}; {error}; automatic restart skipped");
@@ -583,7 +689,7 @@ impl Manager {
                 (None, None)
             }
         };
-        *self.serving.write().unwrap() = Serving { pid, current, previous };
+        *self.serving.write().unwrap() = Serving { pid, current, previous, fallback_reason: None };
         peer
     }
 }
@@ -804,6 +910,16 @@ impl Participants for Deployment {
     }
     fn abort_grace(&self) -> Duration {
         self.manager.cutover_timeouts.abort_grace
+    }
+    async fn probe_after_go(&mut self) -> Health {
+        let Some(url) = self.manager.launch.health_url.clone() else { return Health::Unprobed };
+        let grace = self.manager.cutover_timeouts.health_grace;
+        eprintln!("Hot deployment {}: no confirmation after GO; probing {url} for {grace:?}", self.id);
+        probe_healthz(&url, grace).await
+    }
+    async fn abandon_unresponsive(&mut self) -> Phase {
+        eprintln!("Hot deployment {}: new brain unresponsive after GO; killing it and restoring the previous release", self.id);
+        reap_peer(&mut self.active).await
     }
     fn confirmation_budgets(&self) -> (Duration, Duration) {
         let limits = &self.manager.cutover_timeouts;
