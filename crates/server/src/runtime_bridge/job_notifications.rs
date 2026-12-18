@@ -150,12 +150,16 @@ impl Drain {
             // A result the running turn already read does not cut that turn short.
             !(scope == Scope::Running && payload["result_read"] == true) && payload["deferred_until_user"] != true
         });
+        // A quota-owned pause lets only quota.* cues wake (or ride along); job/daemon notices stay held.
+        if self.store.read_with(|conn| harness_store::job_notifications::job_wake_pause_quota_owned(conn, &self.sid))? {
+            rows.retain(|row| row.kind.starts_with("quota."));
+        }
         Ok(rows)
     }
 
     async fn round(&self, scope: Scope) -> Result<()> {
         let (store, sid) = (&self.store, &self.sid);
-        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { return Ok(()); }
+        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? { return Ok(()); }
         // Coalesce bursts and give an active wait first use of its child report.
         let mut rows = self.pending(scope)?;
         if rows.iter().any(|row| row.kind == "job.bridge" || (scope == Scope::Running && row.kind == "job.subagent")) {
@@ -284,7 +288,7 @@ impl Drain {
             }.await;
             { let mut inflight = self.inflight.lock().unwrap(); for id in &ids { inflight.remove(id); } }
             settled?;
-            if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { break; }
+            if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused_for_quota(conn, sid))? { break; }
         }
         if !retry {
             self.retry_attempt.store(0, Ordering::Release);

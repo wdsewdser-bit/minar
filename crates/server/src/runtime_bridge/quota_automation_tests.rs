@@ -444,6 +444,26 @@ async fn rejected_turn_persists_across_restart_and_obeys_pause_and_deadline() {
 }
 
 #[harness_fixture_test::test]
+async fn quota_rejection_after_failed_wake_pause_hands_recovery_to_quota_but_keeps_job_wakes_paused() {
+    let (f, sid, _, reset, _) = fixture().await;
+    let key = format!("job_wake_paused:{sid}");
+    let k2 = key.clone();
+    f.service.store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,'true')", [&k2])?;
+        Ok(())
+    }).unwrap();
+    send(&f, &f.service, &sid, "reject").await;
+    assert_eq!(finished(&f, &sid, 1).await[0]["status"], "failed");
+    assert_eq!(wait_reset(&f.service.store, &sid), Some(reset));
+    // Ordinary job notifications stay held by the pause.
+    assert!(f.service.store.read_with(|c| harness_store::job_notifications::job_wakes_paused(c, &sid)).unwrap());
+    f.service.quota_tick(reset + RESUME_SAFETY_MS).unwrap();
+    assert_eq!(finished(&f, &sid, 2).await[1]["status"], "succeeded");
+    assert_eq!(notices(&f, &sid, "quota.resume").len(), 1);
+    assert!(f.service.store.read_with(|c| harness_store::job_notifications::job_wakes_paused(c, &sid)).unwrap());
+}
+
+#[harness_fixture_test::test]
 async fn gpt_reads_only_five_hour_and_weekly_codex_windows() {
     let f = Fixture::new();
     f.service.registry.chatgpt.set_test_account("fixture");

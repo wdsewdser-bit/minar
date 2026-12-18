@@ -133,7 +133,7 @@ pub(super) fn release(store: &Store, due: Vec<(Target, i64)>, now: i64) -> Resul
     for ((root, _), waits) in groups {
         store.write_with(move |tx, _| {
             if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))?
-                || harness_store::job_notifications::job_wakes_paused(tx, &root)? { return Ok(()); }
+                || harness_store::job_notifications::job_wakes_paused_for_quota(tx, &root)? { return Ok(()); }
             let own = waits.iter().any(|(target, _)| target.sid == root);
             let mut branches = std::collections::BTreeMap::<String, String>::new();
             let mut paused = Vec::new();

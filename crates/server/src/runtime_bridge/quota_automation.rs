@@ -572,6 +572,10 @@ pub(super) fn schedule_rejection(
             }
         };
         tx.execute(WAIT, (&sid,&account,&provider,&model,reset,true))?;
+        // A typed quota rejection after a failed-wake pause means quota (not the earlier provider
+        // fault) is what blocks the session now: hand the pause to quota recovery. The pause stays
+        // (job notifications remain held); only quota READY/due checks stop honouring it.
+        tx.execute("UPDATE meta SET value_json='\"quota\"' WHERE key=?1", [format!("job_wake_paused:{sid}")])?;
         if confirmed {
             tx.execute("INSERT INTO meta(key,value_json)
                 SELECT ?1,json_object('run',?2,'account',?3,'reset',reset_at_ms) FROM quota_wait
@@ -637,7 +641,7 @@ fn release_due(store: &Store, target: &Target, reset: i64, now: i64) -> Result<(
     let target = target.clone();
     store.write_with(move |tx, _| {
         if !tx.query_row(ENABLED, [], |r| r.get::<_, bool>(0))?
-            || harness_store::job_notifications::job_wakes_paused(tx, &target.sid)?
+            || harness_store::job_notifications::job_wakes_paused_for_quota(tx, &target.sid)?
         {
             return Ok(());
         }
@@ -860,7 +864,7 @@ impl RuntimeService {
                 FROM quota_wait w JOIN session s ON s.id=w.session_id WHERE w.reset_at_ms<=?1
                 AND s.state IN ('idle','running')
                 AND (EXISTS(SELECT 1 FROM team_card WHERE child=w.session_id)
-                    OR NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id))",
+                    OR NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||w.session_id AND value_json<>json_quote('quota')))",
             )?;
             let rows = q.query_map([now.saturating_sub(RESUME_SAFETY_MS)], |r| {
                 Ok((
@@ -895,7 +899,7 @@ impl RuntimeService {
         team::release(&self.store, due, now)?;
         let pending = self.store.read_with(|c| {
             let mut q = c.prepare("SELECT n.session_id,n.payload,n.id,
-               NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||n.session_id)
+               NOT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||n.session_id AND value_json<>json_quote('quota'))
                AND NOT EXISTS(SELECT 1 FROM quota_wait w WHERE w.session_id=n.session_id AND w.rejected=1
                    AND w.account=json_extract(n.payload,'$.quota_account'))
                FROM job_notification n JOIN session s ON s.id=n.session_id
