@@ -54,8 +54,11 @@ pub fn job_wake_allowed(
             FROM meta WHERE key='quota_automation_settings'),1) AND (
             EXISTS(SELECT 1 FROM quota_wait WHERE account=?2 AND rejected=1 AND (session_id=?1
                 OR (provider_id=?5 AND model_id=?6 AND reset_at_ms>?3)))
-            OR (NOT ?4 AND EXISTS(SELECT 1 FROM job_notification WHERE session_id=?1 AND kind='quota.resume'
-                AND delivered_at IS NULL AND json_extract(payload,'$.quota_account')=?2))
+            OR (NOT ?4 AND EXISTS(SELECT 1 FROM job_notification n WHERE n.session_id=?1 AND n.kind='quota.resume'
+                AND n.delivered_at IS NULL AND json_extract(n.payload,'$.quota_account')=?2
+                AND NOT EXISTS(SELECT 1 FROM event e INDEXED BY event_stream_type_seq
+                    WHERE e.stream_id=?1 AND e.type='run.started'
+                    AND EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value='jinp_'||n.id))))
             OR (NOT ?4 AND ?7 AND ?5='chatgpt' AND EXISTS(SELECT 1 FROM quota_wait w
                 JOIN session s ON s.id=w.session_id
                 WHERE w.session_id=?1 AND w.account=?2 AND w.provider_id=?5 AND w.model_id=?6
@@ -65,6 +68,16 @@ pub fn job_wake_allowed(
         if blocked { return Ok(false); }
     }
     Ok(true)
+}
+
+/// A quota.resume whose input already opened a run has been consumed, even if that run
+/// failed and left it unacknowledged. Settle it so it no longer pends.
+pub fn settle_consumed_quota_resumes_in_tx(tx: &Transaction<'_>, sid: &str, at_ms: i64) -> Result<usize, StoreError> {
+    Ok(tx.execute("UPDATE job_notification AS n SET delivered_at=?2
+        WHERE n.session_id=?1 AND n.kind='quota.resume' AND n.delivered_at IS NULL
+          AND EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?1 AND e.type='run.started'
+            AND EXISTS(SELECT 1 FROM json_each(e.payload_json,'$.input_ids') WHERE value='jinp_'||n.id))",
+        params![sid, at_ms])?)
 }
 
 /// Keep old receipts in the inbox after a user stop without allowing them to open a turn.
@@ -377,4 +390,50 @@ impl Store {
         })
     }
 
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn db() -> rusqlite::Connection {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::migrate::apply_migrations(&mut db).unwrap();
+        db.pragma_update(None, "foreign_keys", false).unwrap();
+        db
+    }
+
+    fn seed(db: &rusqlite::Connection, started: bool) {
+        db.execute("INSERT INTO stream(id,kind,last_seq) VALUES ('s','session',1)", []).unwrap();
+        db.execute("INSERT INTO job_notification(id,session_id,kind,payload,created_at) VALUES
+            ('res','s','quota.resume','{\"quota_account\":\"gpt:new\"}',1),
+            ('dc','s','deploy.continue','{}',2)", []).unwrap();
+        if started {
+            db.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                VALUES ('e1','s',1,'run.started',1,3,'r1','{\"input_ids\":[\"jinp_res\"]}')", []).unwrap();
+        }
+    }
+
+    fn allowed(db: &rusqlite::Connection) -> bool {
+        job_wake_allowed(db, "s", &["dc".into()], Some(("gpt:new", "chatgpt", "m")), false, 10).unwrap()
+    }
+
+    #[test]
+    fn pending_resume_blocks_other_wakes_until_consumed() {
+        let db = db();
+        seed(&db, false);
+        assert!(!allowed(&db), "an unconsumed resume still holds other wakes");
+    }
+
+    #[test]
+    fn resume_that_already_started_a_run_does_not_block_other_wakes() {
+        let mut db = db();
+        seed(&db, true);
+        assert!(allowed(&db), "a resume whose input opened a run is spent");
+        let tx = db.transaction().unwrap();
+        assert_eq!(settle_consumed_quota_resumes_in_tx(&tx, "s", 20).unwrap(), 1);
+        tx.commit().unwrap();
+        let at: Option<i64> = db.query_row("SELECT delivered_at FROM job_notification WHERE id='res'", [], |r| r.get(0)).unwrap();
+        assert_eq!(at, Some(20));
+    }
 }
