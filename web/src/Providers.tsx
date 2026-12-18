@@ -80,6 +80,8 @@ function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSav
         <label class="field"><span>密钥{d().keepKey ? "（留空保持不变）" : ""}</span><input aria-label="密钥" type="password" autocomplete="new-password" value={d().key ?? ""} onInput={(e) => setD({ ...d(), key: e.currentTarget.value })} /></label>
       </Show>
       <div class="field"><span>协议</span><Select ariaLabel="协议" value={d().kind} options={KIND_OPTIONS} onChange={(v) => setD({ ...d(), kind: v })} /></div>
+      <label class="field row"><input type="checkbox" aria-label="自动获取模型列表" checked={d().discoverModels !== false} onChange={(e) => setD({ ...d(), discoverModels: e.currentTarget.checked })} /><span>自动获取模型列表</span>
+        <small class="muted">{d().discoverModels === false ? "已关闭：不再请求 /models，自动拉取的模型不显示，只使用下面手动添加的模型。" : "开启时从上游 /models 拉取模型，并与手动添加的模型并存。"}</small></label>
       <fieldset class="field custom-models">
         <legend>手动添加模型 ID</legend>
         <div class="row">
@@ -187,7 +189,7 @@ export function ProvidersSection(props: {
                   <dd>请在电脑终端登录：<code>{p.kind === "agy" ? "agy login" : "claude auth login"}</code>；退出：<code>{p.kind === "agy" ? "agy logout" : "claude auth logout"}</code>，然后重新检测。</dd>
                 </Show>
                 <dt>模型来源</dt><dd>{SOURCE[p.models_source] ?? p.models_source}</dd>
-                <dt>模型</dt><dd>{p.models.length} 个<span class="muted">（启用与隐藏在“模型档位 · 可用模型”里设置）</span></dd>
+                <dt>模型</dt><dd>{p.models.length} 个<Show when={p.discover_models === false}><span class="muted">（自动获取已关闭，仅手动模型）</span></Show><span class="muted">（启用与隐藏在“模型档位 · 可用模型”里设置）</span></dd>
                 <Show when={p.models_supplemental?.length}><dt>补充</dt><dd>{p.models_supplemental?.join(", ")}：列表未收录，按已知可用加入</dd></Show>
               </dl>
               <Show when={p.last_error}><details class="raw"><summary>对话失败原因</summary><pre>{p.last_error}</pre></details></Show>

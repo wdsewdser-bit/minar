@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::{RequestProvider, AnthropicConfig, AnthropicProvider, ResponsesConfig, ResponsesProvider, ChatCompletionsConfig, ChatCompletionsProvider, ChatCompletionsDialect};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
     pub kind: String,
@@ -22,6 +22,22 @@ pub struct ProviderConfig {
     /// 模型级自定义请求 JSON，优先于渠道级 / Per-model custom request body; wins over channel.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub model_extra_body: std::collections::BTreeMap<String, Value>,
+    /// false 时不调用 /models，运行时模型仅取 custom_models 与配置里的 models / When false, /models is never called; runtime models are custom_models + configured models only.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub discover_models: bool,
+}
+
+fn default_true() -> bool { true }
+fn is_true(v: &bool) -> bool { *v }
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(), kind: String::new(), base_url: String::new(), api_key_env: String::new(),
+            models: Vec::new(), custom_models: Vec::new(), extra_body: None,
+            model_extra_body: Default::default(), discover_models: true,
+        }
+    }
 }
 
 /// Windows 用户级密钥优先，显式重检能看到重新导入的值；进程变量仅兜底。
@@ -410,6 +426,19 @@ pub async fn inspect_with_key(p: &ProviderConfig, clock: &dyn harness_types::Clo
     };
     result["key_set"]=json!(true);
     let client=match reqwest::Client::builder().timeout(Duration::from_secs(12)).redirect(reqwest::redirect::Policy::none()).build() {Ok(c)=>c,Err(_)=>return result};
+    if !p.discover_models {
+        // Connectivity only: an unauthenticated HEAD to the base URL (no key sent, no /models request).
+        result["discover_models"]=json!(false);
+        result["models_source"]=json!("config");
+        match client.head(&p.base_url).send().await {
+            Ok(_) => {
+                result["connectivity"]=json!("reachable");result["available"]=json!(true);result["conversation_status"]=json!("unverified");
+                result["reason"]=json!("可连通（已关闭自动获取模型列表），对话权限待首次真实对话验证 / Reachable; model discovery is off");
+            }
+            Err(_) => { result["connectivity"]=json!("unreachable");result["reason"]=json!("连通检测失败，请检查地址或网络 / Connectivity check failed"); }
+        }
+        return result;
+    }
     let mut url = models_url(p);
     let request = |url: &str, fallback: bool| {
         let mut req = client.get(url);
@@ -557,6 +586,19 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
 }
 
 #[cfg(test)] mod tests {
+    #[test]
+    fn discover_models_defaults_on_and_round_trips() {
+        let old: ProviderConfig = serde_json::from_str(r#"{"id":"a","kind":"responses","base_url":"https://x.test"}"#).unwrap();
+        assert!(old.discover_models);
+        assert!(ProviderConfig::default().discover_models);
+        assert!(!serde_json::to_string(&old).unwrap().contains("discover_models"));
+        let mut off = old.clone();
+        off.discover_models = false;
+        let text = serde_json::to_string(&off).unwrap();
+        assert!(text.contains("\"discover_models\":false"));
+        assert!(!serde_json::from_str::<ProviderConfig>(&text).unwrap().discover_models);
+    }
+
     #[test]
     fn custom_fields_round_trip_and_old_config_still_reads() {
         let old: ProviderConfig = serde_json::from_str(r#"{"id":"a","kind":"responses","base_url":"https://x.test","models":["m"]}"#).unwrap();
