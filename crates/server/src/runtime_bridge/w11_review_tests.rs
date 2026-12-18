@@ -4162,6 +4162,12 @@ async fn hot_deploy_continue_retries_when_terminal_not_yet_durable() {
     }).await.expect("deploy.continue stayed undelivered");
 }
 
+#[test]
+fn resume_cue_retry_backs_off_one_two_four_capped_at_thirty_seconds() {
+    let secs: Vec<u64> = (0..8).map(|n| super::job_notifications::backoff(n, 1_000, 30_000).as_secs()).collect();
+    assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30, 30]);
+}
+
 /// No keeper socket or real model: run the same fence/bind/GO calls as the keeper.
 #[harness_fixture_test::test]
 async fn hot_handoff_preserves_only_session_always_approval() {
