@@ -474,6 +474,56 @@ mod rotation {
     }
 
     #[tokio::test]
+    async fn persistent_handoff_goes_to_credits_then_back_to_recovered_subscription() {
+        let confirm = |_| async { Ok(persistent_catalog()) };
+        let blocked = Default::default();
+        // Switch off: every account full means no handoff target, as before.
+        let (s, _) = fixture(vec![]).await;
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        for a in &entries { sample_usage(a, 100, quota_now_ms()); }
+        sample_credits(&entries[1], json!({"has_credits": true}));
+        let alice = entries[0].record.key.clone();
+        let bob = entries[1].record.key.clone();
+        assert!(s.reserve_with(&alice, 90, &blocked, confirm).await.is_none());
+        // Switch on: the source has no credits and nobody has subscription quota -> credit account.
+        s.set_credits_fallback(true);
+        let reserve = s.reserve_with(&alice, 90, &blocked, confirm).await.unwrap();
+        assert_eq!(reserve.target_key(), bob);
+        assert!(s.activate_persistent_handoff(reserve).unwrap());
+        assert!(s.active_on_credits() && !s.credits_switch_back_ready());
+        // No move between credit accounts while the source can still continue on credits.
+        assert!(s.reserve_with(&bob, 90, &blocked, confirm).await.is_none());
+        // A subscription account recovers: wrap up, then hand off back to it.
+        sample_usage(&entries[0], 15, quota_now_ms());
+        assert!(s.credits_switch_back_ready());
+        let reserve = s.reserve_with(&bob, 90, &blocked, confirm).await.unwrap();
+        assert_eq!(reserve.target_key(), alice);
+        assert!(s.activate_persistent_handoff(reserve).unwrap());
+        assert!(!s.active_on_credits());
+    }
+
+    #[tokio::test]
+    async fn rejection_despite_credits_marks_credits_unavailable() {
+        let (s, http) = fixture(vec![]).await;
+        s.set_credits_fallback(true);
+        let entries = s.accounts.lock().unwrap().entries.clone();
+        for a in &entries { sample_usage(a, 100, quota_now_ms()); }
+        sample_credits(&entries[1], json!({"has_credits": true, "balance": "3"}));
+        assert!(s.has_available_account());
+        s.deny_credits(&entries[1], "HTTP 429 {\"quota_exhausted\":true}", Some(600_000));
+        assert!(!entries[1].credits_ok(quota_now_ms()));
+        assert!(!s.has_available_account());
+        assert!(matches!(start(&s).await, Err(ProviderError::RateLimited { .. })));
+        assert!(http.sent.lock().unwrap().is_empty());
+        // Switch off: deny is a no-op.
+        let (s2, _) = fixture(vec![]).await;
+        let e2 = s2.accounts.lock().unwrap().entries.clone();
+        sample_credits(&e2[1], json!({"has_credits": true}));
+        s2.deny_credits(&e2[1], "HTTP 429 {}", None);
+        assert_eq!(e2[1].credits_denied_until.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
     async fn credits_fallback_stops_without_known_credits() {
         let (s, http) = fixture(vec![]).await;
         s.set_credits_fallback(true);

@@ -769,11 +769,20 @@ impl RuntimeService {
             .into_iter()
             .flatten()
             .filter_map(|account| {
-                // Running on credits by choice: the subscription threshold must not wrap the job up.
-                if config.credits_fallback && is_chatgpt_route(&self.registry, "chatgpt", &account)
-                    && self.registry.chatgpt.active_on_credits() { return None; }
                 let mut windows = cached_windows(&self.registry, &account, now);
                 windows.retain(|w| w.used >= f64::from(config.threshold_percent));
+                if config.credits_fallback && is_chatgpt_route(&self.registry, "chatgpt", &account)
+                    && self.registry.chatgpt.active_on_credits() {
+                    // Running on credits by choice: the subscription threshold must not wrap the job up,
+                    // unless a subscription account has quota again. Then wrap up at the next safe
+                    // boundary and resume on it (the 5h row carries the persistent switch).
+                    if !self.registry.chatgpt.credits_switch_back_ready() { return None; }
+                    if !windows.iter().any(|w| w.period == Period::FiveHour) {
+                        let used = windows.iter().map(|w| w.used).fold(0.0, f64::max);
+                        let reset = windows.iter().map(|w| w.reset).min()?;
+                        windows.push(Window { period: Period::FiveHour, used, reset });
+                    }
+                }
                 (!windows.is_empty()).then_some((account, windows))
             })
             .collect();
