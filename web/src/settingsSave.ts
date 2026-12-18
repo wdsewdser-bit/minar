@@ -108,6 +108,8 @@ export interface ProviderDraft {
   kind: string;
   /** 手动添加的模型 ID（与自动拉取的分开） / Manually added model ids. */
   customModels?: string[];
+  /** 自动获取模型列表，缺省为开启 / Auto-discover models from /models; default on. */
+  discoverModels?: boolean;
   /** 渠道级自定义请求参数（JSON 文本） / Channel-level custom request JSON text. */
   extraBodyText?: string;
   /** 模型级自定义请求参数：{模型ID: {...}} 的 JSON 文本 / Per-model custom JSON text. */
@@ -164,8 +166,9 @@ export function parseModelExtraBody(text: string | undefined): JsonObjectResult 
 }
 
 /** 编辑已有供应商时，把后端状态转成表单里的三项自定义字段。 */
-export function customDraftFields(p: { custom_models?: string[]; extra_body?: Record<string, unknown>; model_extra_body?: Record<string, unknown> }) {
+export function customDraftFields(p: { discover_models?: boolean; custom_models?: string[]; extra_body?: Record<string, unknown>; model_extra_body?: Record<string, unknown> }) {
   return {
+    discoverModels: p.discover_models !== false,
     customModels: [...(p.custom_models ?? [])],
     extraBodyText: p.extra_body && Object.keys(p.extra_body).length ? JSON.stringify(p.extra_body, null, 2) : "",
     modelExtraText: p.model_extra_body && Object.keys(p.model_extra_body).length ? JSON.stringify(p.model_extra_body, null, 2) : "",
@@ -185,7 +188,9 @@ export function usePastedKey(d: ProviderDraft): ProviderDraft {
 export function providerPayload(d: ProviderDraft, models: string[]) {
   const direct = d.keyMode === "direct";
   return {
-    id: d.id.trim(), kind: d.kind, base_url: d.url.trim(), models,
+    id: d.id.trim(), kind: d.kind, base_url: d.url.trim(),
+    // With discovery off the cached/discovered list is not configuration: send none.
+    models: d.discoverModels === false ? [] : models,
     api_key_env: direct ? "" : d.keyEnv.trim(),
     ...(direct && d.key?.trim() ? { api_key: d.key.trim() } : {}),
     ...customPayload(d),
@@ -196,6 +201,7 @@ function customPayload(d: ProviderDraft) {
   const perModel = parseModelExtraBody(d.modelExtraText);
   return {
     custom_models: d.customModels ?? [],
+    ...(d.discoverModels === false ? { discover_models: false } : {}),
     ...(extra.ok && extra.value ? { extra_body: extra.value } : {}),
     ...(perModel.ok && perModel.value ? { model_extra_body: perModel.value } : {}),
   };
@@ -214,6 +220,7 @@ export function validateProviderDraft(d: ProviderDraft): string | null {
   if (!extra.ok) return extra.error;
   const perModel = parseModelExtraBody(d.modelExtraText);
   if (!perModel.ok) return perModel.error;
+  if (d.discoverModels === false && !(d.customModels ?? []).length) return "已关闭自动获取模型列表，请至少手动添加一个模型 ID";
   if ((d.customModels ?? []).some((m) => !isValidModelId(m))) return "存在无效的手动模型 ID";
   if (d.keyMode === "direct") return d.key?.trim() || d.keepKey ? null : "请填写密钥";
   if (looksLikeKey(d.keyEnv)) return "这里需要环境变量名，粘贴密钥请改用直接填写密钥";

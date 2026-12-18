@@ -38,6 +38,19 @@ test("payload carries custom fields; invalid JSON blocks save; empty fields are 
   assert.equal(validateProviderDraft({ ...base, extraBodyText: '{"a":1}' }), null);
 });
 
+test("discovery switch: default on, off drops discovered models and needs a manual id", () => {
+  assert.equal(customDraftFields({}).discoverModels, true);
+  assert.equal(customDraftFields({ discover_models: false }).discoverModels, false);
+  const on = providerPayload({ ...base, customModels: ["m"] }, ["api-a"]) as any;
+  assert.equal("discover_models" in on, false);
+  assert.deepEqual(on.models, ["api-a"]);
+  const off = providerPayload({ ...base, discoverModels: false, customModels: ["m"] }, ["api-a"]) as any;
+  assert.equal(off.discover_models, false);
+  assert.deepEqual(off.models, []);
+  assert.match(validateProviderDraft({ ...base, discoverModels: false, customModels: [] }) ?? "", /手动添加/);
+  assert.equal(validateProviderDraft({ ...base, discoverModels: false, customModels: ["m"] }), null);
+});
+
 test("customDraftFields round-trips backend state", () => {
   const f = customDraftFields({ custom_models: ["m"], extra_body: { a: 1 }, model_extra_body: {} });
   assert.deepEqual(f.customModels, ["m"]);

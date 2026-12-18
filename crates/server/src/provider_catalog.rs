@@ -136,8 +136,9 @@ impl ProviderRegistry {
     }
     pub(crate) fn runtime_model_ids(&self,id:&str,kind:&str,configured:&[String],discovered:&[String])->Vec<String> {
         // Configured and already-used models survive incomplete discovery for every provider.
+        let discovery_off = self.catalog.specs.lock().unwrap().get(id).is_some_and(|p| !p.discover_models);
         let mut ids:std::collections::BTreeSet<String>=configured.iter().chain(discovered).cloned().collect();
-        if let Some(store)=self.store() {
+        if let Some(store)=self.store().filter(|_| !discovery_off) {
             if let Ok(saved)=store.read_with(|c|{
                 let mut q=c.prepare("SELECT model_id FROM session WHERE backend_id=?1 UNION SELECT substr(json_extract(settings_json,'$.explicit_model'),length(?1)+2) FROM session WHERE substr(json_extract(settings_json,'$.explicit_model'),1,length(?1)+1)=?1||'/' UNION SELECT primary_model_id FROM tier_binding WHERE primary_provider_id=?1 UNION SELECT fallback_model_id FROM tier_binding WHERE fallback_provider_id=?1")?;
                 let rows=q.query_map([id],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;Ok(rows)
@@ -330,6 +331,7 @@ impl ProviderRegistry {
         };
         if supplied.is_some() { p.api_key_env.clear(); }
         if p.id=="chatgpt" || p.id.is_empty() || p.id.len()>80 || !p.id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') || !native(&p) || !p.api_key_env.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') || !(p.base_url.starts_with("http://")||p.base_url.starts_with("https://")) || p.base_url.contains('@') || p.base_url.contains('?') || p.base_url.contains('#') {return Err(Error::invalid());}
+        if !p.discover_models && p.custom_models.is_empty() && p.models.is_empty() {return Err(Error::rpc(-32602, "已关闭自动获取模型列表，请至少手动添加一个模型 ID，否则该渠道没有可用模型"));}
         if p.custom_models.len()>200 || p.model_extra_body.len()>200 || !p.validate_custom() {return Err(Error::rpc(-32602, "自定义模型 ID 或请求参数无效：参数必须是 JSON 对象，且不能含 model/messages/input/tools/stream/stream_options/tool_choice 等受保护键"));}
         {
             let mut save=self.catalog.save_lock.lock().unwrap();
@@ -628,6 +630,53 @@ mod tests {
             for (k, v) in bad.as_object().unwrap() { p[k] = v.clone(); }
             assert!(registry.provider_save(&device, json!({"provider":p})).await.is_err(), "{bad}");
         }
+        std::env::remove_var(key);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_off_never_requests_models_and_lists_only_custom() {
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let registry = Arc::new(ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap()));
+        let device = Device {
+            id:"fixture".into(), label:"fixture".into(), scopes:vec![harness_types::DeviceScope::Manage],
+            auth_revision:1, created_at_ms:1, expires_at_ms:None, revoked_at_ms:None,
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let app = Router::new().route("/v1/models", get(move || { let h = h.clone(); async move { h.fetch_add(1, Ordering::SeqCst); Json(json!({"data":[{"id":"api-a"},{"id":"api-b"}]})) } }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = "HARNESS_FIXTURE_NO_DISCOVER_KEY";
+        std::env::set_var(key, "no-discover-fixture-key");
+        registry.configure_catalog(path.clone(), vec![]);
+        let mut provider = json!({"id":"or","kind":"responses","base_url":url,"api_key_env":key,"custom_models":["@preset/dsk"]});
+        // Discovery on: api models are listed.
+        registry.provider_save(&device, json!({"provider":provider})).await.unwrap();
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+        let models = |r: &ProviderRegistry| { let mut m = r.get_provider("or").unwrap().models; m.sort(); m };
+        assert_eq!(models(&registry), vec!["@preset/dsk", "api-a", "api-b"]);
+        // Turn discovery off: cached models disappear and /models is never hit again.
+        provider["discover_models"] = json!(false);
+        let before = hits.load(Ordering::SeqCst);
+        let saved = registry.provider_save(&device, json!({"provider":provider})).await.unwrap();
+        registry.recheck_provider("or").await.unwrap();
+        registry.check_provider("or").await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        assert_eq!(models(&registry), vec!["@preset/dsk"]);
+        assert_eq!(saved["models"], json!(["@preset/dsk"]));
+        assert_eq!(saved["available"], true);
+        assert_eq!(registry.catalog_list()["items"][0]["models"], json!(["@preset/dsk"]));
+        let file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(file["providers"][0]["discover_models"], false);
+        // Nothing usable left: rejected.
+        provider["custom_models"] = json!([]);
+        assert!(registry.provider_save(&device, json!({"provider":provider})).await.is_err());
         std::env::remove_var(key);
         server.abort();
     }
