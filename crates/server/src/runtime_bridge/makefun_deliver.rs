@@ -132,14 +132,20 @@ pub(super) fn families_to_include(db: &rusqlite::Connection, session_id: &str, r
     (ids, notes)
 }
 
+/// The session's own thinking level is a real provider effort (ChatGPT lists `persistent`
+/// beside `max`); declare it as is. Only the kit's placeholder words declare nothing.
+fn effort_declarable(level: &str) -> bool {
+    !level.is_empty() && !["auto", "custom", "default", "unknown", "null", "n/a"].contains(&level)
+}
+
 pub(super) fn plan_sessions(db: &rusqlite::Connection, root_dir: &Path, session_id: &str, claude_dir: Option<&Path>, repo: Option<&Path>) -> SessionPlan {
     let mut plan = SessionPlan::default();
     plan.effort = db
         .query_row("SELECT current_thinking FROM session WHERE id=?1", [session_id], |r| r.get::<_, Option<String>>(0))
         .ok()
         .flatten()
-        .map(|s| s.to_ascii_lowercase())
-        .filter(|s| ["low", "medium", "high", "xhigh", "max"].contains(&s.as_str()));
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| effort_declarable(s));
     let (ids, notes) = families_to_include(db, session_id, repo);
     plan.family_notes = notes;
     let projects = claude_dir.map(|d| d.join("projects"));
@@ -890,6 +896,12 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_thinking_level_is_declared_as_effort_unless_placeholder() {
+        for level in ["persistent", "max", "high", "none", "minimal"] { assert!(effort_declarable(level), "{level}"); }
+        for level in ["", "auto", "default", "unknown", "custom", "null", "n/a"] { assert!(!effort_declarable(level), "{level}"); }
+    }
+
     /// 最小的合法 Claude jsonl：一条用户输入加一条 assistant 消息。
     const VALID_JSONL: &str = concat!(
         r#"{"type":"user","uuid":"u","sessionId":"s","timestamp":"2026-12-15T05:00:01.000Z","message":{"role":"user","content":"hi"}}"#, "\n",
@@ -1305,6 +1317,8 @@ if (a[0] === 'init') {
         if let Ok(db) = std::env::var("MAKEFUN_REAL_DB") {
             // 以真实 Minar 会话身份：MAKEFUN_REAL_DB=<harness sqlite>，MAKEFUN_REAL_SESSION=<session id>
             let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            // The live server writes the same WAL database; wait instead of reading a busy error as None.
+            conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
             let sid = std::env::var("MAKEFUN_REAL_SESSION").unwrap();
             let dir = harness_providers::claude_bridge::resolve_claude_config_dir(None);
             let root = std::path::PathBuf::from(std::env::var("MAKEFUN_REAL_DATA").unwrap());
