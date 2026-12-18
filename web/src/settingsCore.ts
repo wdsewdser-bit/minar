@@ -167,6 +167,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "object_object_hint", zh: "对象转字符串提示", en: "Object Stringification Hint", group: "experimental" },
   { key: "edit_by_string", zh: "字符串编辑", en: "Edit by String", group: "experimental" },
   { key: "agy_resident", zh: "AGY 后台常驻交互模式", en: "AGY Resident Interactive Mode", group: "experimental" },
+  { key: "enable_mistake_notes", zh: "自动记错", en: "Auto Mistake Notes", descZh: "Claude SDK 执行模型验证修正后自行写笔记，只在同一次运行换窗时保留。需要开启 Claude 回合内换窗和长对话历史压缩。可以和子代理同时开启，但不会直接记入子代理的报告。新会话继承此设置，单个会话可以覆盖；保存后下次运行生效。", group: "experimental" },
   { key: "agy_gateway", zh: "AGY 本地 Gemini 原生网关", en: "AGY Local Gemini Native Gateway", group: "experimental" },
 ];
 
