@@ -94,10 +94,14 @@ const activeWriter = () => {
         if (scenario === 'late_serving') await new Promise(resolve => setTimeout(resolve, 400));
         await yes('serving'); break;
       case 'resume_native':
-        if (scenario === 'late_resume' || scenario === 'missing_resume') {
+        if (scenario === 'late_resume' || scenario === 'missing_resume' || scenario === 'late_refuse_resume') {
           log('resume_native');
           if (scenario === 'missing_resume') break;
-          await new Promise(resolve => setTimeout(resolve, 400));
+          await new Promise(resolve => setTimeout(resolve, scenario === 'late_refuse_resume' ? 1500 : 400));
+        }
+        if (scenario === 'refuse_resume' || scenario === 'late_refuse_resume') {
+          if (scenario === 'refuse_resume') log('resume_native');
+          await send({ok:false,error:'session actor is busy executing a turn'}); break;
         }
         await send({ok:true}); break;
       default: throw Error('unexpected keeper phase '+m.op);
@@ -290,9 +294,9 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
     match scenario {
         "abort_timeout" => deadlines.abort_grace = Duration::from_millis(100),
         "late_fence" | "late_fence_error" | "fence_timeout" => deadlines.fence = Duration::from_millis(150),
-        "late_serving" | "late_resume" | "missing_resume" => {
+        "late_serving" | "late_resume" | "missing_resume" | "late_refuse_resume" => {
             deadlines.confirmation = Duration::from_millis(150);
-            deadlines.grace = if scenario == "missing_resume" { Duration::from_millis(500) } else { Duration::from_secs(5) };
+            deadlines.grace = if scenario == "missing_resume" || scenario == "late_refuse_resume" { Duration::from_millis(500) } else { Duration::from_secs(5) };
         }
         "validate_timeout" => deadlines.validate = Duration::from_secs(1),
         "detach_ack_timeout" | "detach_exit_timeout" => deadlines.detach = Duration::from_secs(1),
@@ -312,7 +316,19 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         .expect("managed deployment did not settle");
     let terminal = book.status(id).unwrap();
     let saved = read_state();
-    if scenario == "missing_resume" {
+    if scenario == "refuse_resume" {
+        // The refusal was read: nothing outstanding, so the keeper must not lock.
+        assert!(slot.as_ref().is_some_and(|p| !p.control_uncertain));
+    } else if scenario == "late_refuse_resume" {
+        assert!(slot.as_ref().is_some_and(|p| p.control_uncertain));
+        drop(slot);
+        timeout(Duration::from_secs(5), async {
+            while manager.active.lock().await.as_ref().unwrap().control_uncertain {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("consumed late refusal left the keeper locked");
+        slot = manager.active.lock().await;
+    } else if scenario == "missing_resume" {
         assert!(slot.as_ref().is_some_and(|p| p.control_uncertain));
         assert_eq!(saved["current"]["commit"], manager.status()["brain_commit"]);
         assert_eq!(saved["process_id"], manager.status()["brain_pid"]);
@@ -499,9 +515,9 @@ async fn hot_managed_missing_or_late_fence_still_waits_for_abort() {
 
 #[tokio::test]
 async fn hot_managed_late_acknowledgements_preserve_the_committed_writer() {
-    for scenario in ["late_serving", "late_resume", "missing_resume"] {
+    for scenario in ["late_serving", "late_resume", "missing_resume", "refuse_resume", "late_refuse_resume"] {
         let (status, phases, writes) = exercise(scenario, None).await;
-        if scenario == "missing_resume" {
+        if scenario == "missing_resume" || scenario == "refuse_resume" || scenario == "late_refuse_resume" {
             assert!(matches!(status, DeployStatus::CommittedUnconfirmed { .. }));
         } else {
             assert_eq!(status, DeployStatus::Switched);

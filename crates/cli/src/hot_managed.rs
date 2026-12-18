@@ -192,6 +192,15 @@ impl Peer {
             .ok_or("brain control EOF")?;
         serde_json::from_str(&line).map_err(|e| e.to_string())
     }
+    /// Outer Err: no complete line was consumed (IO error or EOF).
+    /// Inner Err: a line was consumed but is not valid JSON.
+    async fn read_frame(output: &Replies) -> Phase<Phase<Value>> {
+        let line = output.lock().await.next_line()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("brain control EOF")?;
+        Ok(serde_json::from_str(&line).map_err(|e| e.to_string()))
+    }
     async fn ack(&mut self) -> Phase<Value> {
         Self::check_ack(self.read().await?)
     }
@@ -471,8 +480,11 @@ impl Manager {
                 }
             } else if let DeployStatus::CommittedUnconfirmed { reason } = &result {
                 // Keep the same stream and never replay GO or resume_native.
+                // Only an outstanding, unread reply makes the stream uncertain.
+                // With none pending (the reply was read and refused, or the
+                // frame never left), nothing can misorder the next command.
                 let peer = p.active.as_mut().unwrap();
-                peer.control_uncertain = true;
+                peer.control_uncertain = p.pending_confirmation.is_some();
                 eprintln!("Hot deployment {id} committed but unconfirmed: {reason}; no rollback");
                 if manager.serving.read().unwrap().pid.is_some() {
                     let line = format!("[部署 {id}] 监听已就绪，恢复确认未到；请核对，不要重复部署。");
@@ -484,7 +496,11 @@ impl Manager {
                     // until the outstanding frame has actually been consumed.
                     let replies = slot.as_ref().unwrap().output.clone();
                     drop(slot);
-                    let late = Peer::read_from(&replies).await.and_then(Peer::check_ack);
+                    let frame = Peer::read_frame(&replies).await;
+                    // A complete line was consumed (even a refusal or garbage):
+                    // the stream is back in step. Only EOF/IO errors leave it unknown.
+                    let consumed = frame.is_ok();
+                    let late = frame.and_then(|f| f).and_then(Peer::check_ack);
                     let mut slot = manager.active.lock().await;
                     // The supervisor may already have replaced an exited writer.
                     if !slot.as_ref().is_some_and(|peer| Arc::ptr_eq(&peer.output, &replies)) { return; }
@@ -512,7 +528,12 @@ impl Manager {
                                 manager.broker.release_all(id, p.deployer.as_deref(), line, GateDecision::Release).await;
                             }
                         }
-                        Err(e) => eprintln!("Late deployment {id} confirmation failed: {e}"),
+                        Err(e) => {
+                            if consumed {
+                                p.active.as_mut().unwrap().control_uncertain = false;
+                            }
+                            eprintln!("Late deployment {id} confirmation failed: {e}");
+                        }
                     }
                     *slot = p.active.take();
                 }
