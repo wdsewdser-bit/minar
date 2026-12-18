@@ -18,6 +18,32 @@ pub(crate) enum DeployStatus {
     // GO was sent and the recipient has not been observed to exit. Never
     // translate a missing acknowledgement into permission to replace it.
     CommittedUnconfirmed { reason: String },
+    // GO was sent, the new brain never confirmed and then failed every real
+    // healthz probe for the whole grace period. The keeper killed it and restarts
+    // the previous release (cold, since the old writer already handed over).
+    RolledBack { reason: String },
+}
+
+/// Result of probing the brain that received GO over its public listener.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Health {
+    Responsive,
+    Unresponsive,
+    /// No probe configured (no known port): keep the pre-probe behaviour.
+    Unprobed,
+}
+
+impl DeployStatus {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Switched => "switched",
+            Self::NotSwitched { .. } => "not_switched",
+            Self::RecoveryFailed { .. } => "recovery_failed",
+            Self::CommittedUnconfirmed { .. } => "committed_unconfirmed",
+            Self::RolledBack { .. } => "rolled_back",
+        }
+    }
 }
 
 // Entries live in the keeper, including when *neither* brain can answer status requests.
@@ -34,6 +60,11 @@ impl StatusBook {
 
     pub(crate) fn status(&self, id: u64) -> Option<DeployStatus> {
         self.0.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Newest deployment, whatever its state; lets an operator tool see a stuck verdict.
+    pub(crate) fn latest(&self) -> Option<DeployStatus> {
+        self.0.lock().unwrap().last_key_value().map(|(_, status)| status.clone())
     }
 
     pub(crate) fn finish(&self, id: u64, status: DeployStatus) {
@@ -89,6 +120,15 @@ pub(crate) trait Participants: Send {
     fn confirmed_exit(&mut self) -> impl Future<Output = bool> + Send {
         async { false }
     }
+    /// After a confirmation deadline: really probe the GO recipient's listener
+    /// (bounded). Never resends GO or any control frame.
+    fn probe_after_go(&mut self) -> impl Future<Output = Health> + Send {
+        async { Health::Unprobed }
+    }
+    /// Kill the unresponsive GO recipient and wait for its exit. Err means exit is unconfirmed.
+    fn abandon_unresponsive(&mut self) -> impl Future<Output = Phase> + Send {
+        async { Ok(()) }
+    }
     fn terminate_bridges(&mut self) -> impl Future<Output = ()> + Send;
 }
 
@@ -105,7 +145,7 @@ async fn until<T>(
 pub(crate) async fn switch(book: &StatusBook, id: u64, p: &mut impl Participants) -> DeployStatus {
     let result = handoff(p).await;
     book.finish(id, result.clone());
-    if matches!(result, DeployStatus::RecoveryFailed { .. }) {
+    if matches!(result, DeployStatus::RecoveryFailed { .. } | DeployStatus::RolledBack { .. }) {
         // No brain to announce this. Publish the offline status *before* tearing down bridges.
         p.terminate_bridges().await;
     }
@@ -137,7 +177,19 @@ async fn confirm_go(p: &mut impl Participants, refusal: Option<&str>) -> DeployS
             Some(reason) => DeployStatus::NotSwitched { reason: reason.into() },
         },
         Err(reason) if p.confirmed_exit().await => DeployStatus::RecoveryFailed { reason },
-        Err(reason) => DeployStatus::CommittedUnconfirmed { reason },
+        Err(reason) => match p.probe_after_go().await {
+            // A live listener means the switch happened; only the control reply is late.
+            Health::Responsive | Health::Unprobed => DeployStatus::CommittedUnconfirmed { reason },
+            Health::Unresponsive => match p.abandon_unresponsive().await {
+                Ok(()) => DeployStatus::RolledBack {
+                    reason: format!("{reason}; new brain never answered healthz, killed; previous release restart follows"),
+                },
+                // Exit unconfirmed: the caller will not start a second writer.
+                Err(e) => DeployStatus::RecoveryFailed {
+                    reason: format!("{reason}; new brain unresponsive but not confirmed dead: {e}"),
+                },
+            },
+        },
     }
 }
 

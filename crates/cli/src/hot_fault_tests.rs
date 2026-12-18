@@ -30,6 +30,7 @@ const activeWriter = () => {
   const commands = createInterface({input:process.stdin})[Symbol.asyncIterator]();
   const first = JSON.parse((await commands.next()).value);
   if (first.op !== 'start') throw Error('missing post-Job start barrier');
+  if (initial && label === 'new' && scenario === 'crash_loop') { log('crash'); process.exit(3); }
   if (initial) {
     const pidFile = path.join(root, 'initial.pid');
     if (fs.existsSync(pidFile)) {
@@ -92,6 +93,8 @@ const activeWriter = () => {
         if (scenario === 'post_go' && label === 'new') process.exit(23);
         if (scenario === 'very_late' && label === 'new') await new Promise(resolve => setTimeout(resolve, 1700));
         if (scenario === 'late_serving') await new Promise(resolve => setTimeout(resolve, 400));
+        // Deadlocked after GO: never acknowledges, never answers healthz.
+        if (scenario === 'go_deadlock' && label === 'new') await new Promise(() => {});
         await yes('serving'); break;
       case 'resume_native':
         if (scenario === 'late_resume' || scenario === 'missing_resume' || scenario === 'late_refuse_resume') {
@@ -254,7 +257,34 @@ async fn hot_late_confirmation_allows_next_deployment() {
     }).await.unwrap();
 }
 
-async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<String>, Vec<String>) {
+/// Nothing listens: connections are refused, like a brain that never bound its port.
+fn dead_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// A listener that really answers /healthz with 200.
+async fn serve_healthz() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut conn, _)) = listener.accept().await else { return };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = conn.read(&mut buf).await;
+                let _ = conn
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+async fn exercise(requested: &str, deployer: Option<&str>) -> (DeployStatus, Vec<String>, Vec<String>) {
+    // "<scenario>_healthz" runs the same fixture behaviour with a real answering listener.
+    let scenario = requested.trim_end_matches("_healthz");
     let tmp = tempfile::tempdir().unwrap();
     let node = fixture_node();
     let old = stage(tmp.path(), "old", &"a".repeat(40), &node);
@@ -273,7 +303,12 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
     });
     let read_state = || serde_json::from_slice::<serde_json::Value>(&fs::read(&state_path).unwrap()).unwrap();
     fs::write(&state_path, cold.to_string()).unwrap();
-    let launch = Launch::new(endpoint, &["--deploy-state".into(), state_path.display().to_string()]).unwrap();
+    let mut launch_args = vec!["--deploy-state".into(), state_path.display().to_string()];
+    if scenario == "go_deadlock" || requested.ends_with("_healthz") {
+        let port = if requested.ends_with("_healthz") { serve_healthz().await } else { dead_port() };
+        launch_args.extend(["--port".into(), port.to_string()]);
+    }
+    let launch = Launch::new(endpoint, &launch_args).unwrap();
     let processes = ProcessBroker::default();
     // Stands in for a keeper-owned browser or daemon that outlives its brain.
     processes
@@ -294,6 +329,11 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
     match scenario {
         "abort_timeout" => deadlines.abort_grace = Duration::from_millis(100),
         "late_fence" | "late_fence_error" | "fence_timeout" => deadlines.fence = Duration::from_millis(150),
+        "go_deadlock" => {
+            deadlines.confirmation = Duration::from_millis(150);
+            deadlines.grace = Duration::from_millis(300);
+            deadlines.health_grace = Duration::from_secs(1);
+        }
         "late_serving" | "late_resume" | "missing_resume" | "late_refuse_resume" => {
             deadlines.confirmation = Duration::from_millis(150);
             deadlines.grace = if scenario == "missing_resume" || scenario == "late_refuse_resume" { Duration::from_millis(500) } else { Duration::from_secs(5) };
@@ -351,7 +391,7 @@ async fn exercise(scenario: &str, deployer: Option<&str>) -> (DeployStatus, Vec<
         assert_eq!(saved, cold, "an unsuccessful switch must not replace the recorded release");
     }
     let kept = processes.status("browser");
-    if matches!(terminal, DeployStatus::RecoveryFailed { .. }) {
+    if matches!(terminal, DeployStatus::RecoveryFailed { .. } | DeployStatus::RolledBack { .. }) {
         assert!(kept.is_err(), "a cold-started brain must not inherit keeper processes");
         let status = manager.status();
         assert!(slot.is_some() && status["brain_pid"].is_u64(), "{status}");
@@ -529,4 +569,64 @@ async fn hot_managed_late_acknowledgements_preserve_the_committed_writer() {
         }
         assert_eq!(writes, ["new"]);
     }
+}
+
+#[tokio::test]
+async fn hot_managed_unresponsive_new_brain_after_go_rolls_back_to_the_old_release() {
+    let (status, phases, writes) = exercise("go_deadlock", Some("synthetic-deployer")).await;
+    assert!(matches!(&status, DeployStatus::RolledBack { reason } if reason.contains("healthz")), "{status:?}: {phases:?}");
+    // exercise() already asserts: the old release is serving again under a new pid, the deploy
+    // state still names the old release, and the dead new brain is gone (its writer lock too,
+    // or the cold old:boot below could not have taken the database).
+    assert_eq!(
+        phases,
+        ["old:boot", "old:arm", "new:prepared", "old:fence", "new:validate", "old:detach",
+         "new:attached", "new:go", "old:boot"]
+    );
+    assert_eq!(writes, ["new"]);
+}
+
+#[tokio::test]
+async fn hot_managed_unconfirmed_but_answering_healthz_is_kept_as_switched() {
+    let (status, phases, writes) = exercise("missing_resume_healthz", None).await;
+    assert!(matches!(status, DeployStatus::CommittedUnconfirmed { .. }), "{status:?}");
+    assert_eq!(phases.iter().filter(|s| *s == "old:boot").count(), 1, "{phases:?}");
+    assert_eq!(phases.iter().filter(|s| *s == "new:go").count(), 1);
+    assert_eq!(writes, ["new"]);
+}
+
+#[tokio::test]
+async fn hot_supervisor_abandons_a_release_that_keeps_failing_for_the_previous_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = stage(tmp.path(), "old", &"a".repeat(40), &fixture_node());
+    let new = stage(tmp.path(), "new", &"b".repeat(40), &fixture_node());
+    fs::write(tmp.path().join("scenario"), "crash_loop").unwrap();
+    let book = Arc::new(StatusBook::default());
+    let mut manager = Manager::start(Launch::new("fixture", &[]).unwrap(), &old,
+        book.clone(), BridgeBroker::default(), ProcessBroker::default()).await.unwrap();
+    manager.supervise();
+    // A healthy hot switch to "new" (it only crashes when cold-started), so "old" becomes previous.
+    manager.queue(&new, None).await.unwrap();
+    timeout(Duration::from_secs(20), async {
+        while book.status(1) != Some(DeployStatus::Switched) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("hot switch did not settle");
+    assert_eq!(manager.status()["previous_brain_commit"], "a".repeat(40));
+    // The new brain dies; every cold restart of it crashes before serving.
+    manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
+    timeout(Duration::from_secs(45), async {
+        loop {
+            let status = manager.status();
+            if status["brain_pid"].is_u64() && status["brain_commit"] == "a".repeat(40).as_str() { break; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("previous release was not started after repeated failures");
+    let audit = fs::read_to_string(tmp.path().join("audit")).unwrap();
+    let crashes = audit.lines().filter(|l| *l == "new:crash").count();
+    assert_eq!(crashes, RESTARTS_PER_RELEASE as usize, "{audit}");
+    let status = manager.status();
+    assert!(status["restart_fallback_reason"].as_str().is_some_and(|r| r.contains("consecutive restarts")), "{status}");
+    assert!(status["previous_brain_commit"].is_null(), "the failed release must not stay a rollback target: {status}");
+    manager.active.lock().await.as_mut().unwrap().reap().await.unwrap();
 }

@@ -72,6 +72,23 @@ function Wait-HarnessPortBindable([int]$InstancePort, [int]$TimeoutSeconds = 30)
         Start-Sleep -Milliseconds 200
     }
 }
+function Test-HarnessResponsive([int]$InstancePort, [int]$TimeoutMs = 3000) {
+    # One real /healthz request with a hard timeout. A brain that holds the port but is
+    # deadlocked accepts the connection and never answers, so a bound port is not health.
+    $response = $null
+    try {
+        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$InstancePort/healthz")
+        $request.Proxy = $null
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = $TimeoutMs
+        $request.ReadWriteTimeout = $TimeoutMs
+        $response = $request.GetResponse()
+        return ([int]$response.StatusCode -eq 200)
+    } catch {
+        if ($_.Exception.Response) { $_.Exception.Response.Dispose() }
+        return $false
+    } finally { if ($response) { $response.Dispose() } }
+}
 function Get-HarnessListenerIds([int]$InstancePort) {
     # Do not suppress provider/access errors: a failed inspection must not mean 'port free'.
     Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $InstancePort | Select-Object -ExpandProperty OwningProcess -Unique
