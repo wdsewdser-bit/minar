@@ -1,6 +1,6 @@
 import { For, Show, createSignal } from "solid-js";
 import { providerAvailability, unavailableProviderLabel, type ProviderStatus } from "./providerCore.ts";
-import { looksLikeKey, providerPayload, usePastedKey, validateProviderDraft, type ProviderDraft, type ProviderSave } from "./settingsSave.ts";
+import { addCustomModel, customDraftFields, looksLikeKey, providerPayload, usePastedKey, validateProviderDraft, type ProviderDraft, type ProviderSave } from "./settingsSave.ts";
 import type { ProviderDeleteResult } from "./types.ts";
 import { Dialog, Icon, Select } from "./ui.tsx";
 import { zhOnly, zhReason } from "./prefs.ts";
@@ -14,6 +14,12 @@ const KIND_OPTIONS = [
   { value: "deepseek", label: "DeepSeek" },
   { value: "anthropic", label: "Anthropic" },
 ];
+
+/** 保存时只回传自动拉取的模型；手动模型单独保存，避免删除后残留 / Send only discovered models; manual ones travel separately. */
+export function discoveredModels(p: ProviderStatus | undefined): string[] {
+  const custom = new Set(p?.custom_models ?? []);
+  return (p?.models ?? []).filter((m) => !custom.has(m));
+}
 
 export const EMPTY_PROVIDER_DRAFT: ProviderDraft = { id: "", url: "", keyEnv: "", keyMode: "direct", kind: "chat_completions" };
 
@@ -32,6 +38,13 @@ export function providerDeleteError(err: unknown): string {
 function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSave: (d: ProviderDraft) => Promise<string>; onCancel?: () => void; submitLabel?: string }) {
   const [d, setD] = createSignal<ProviderDraft>({ ...props.initial });
   const [busy, setBusy] = createSignal(false);
+  const [newModel, setNewModel] = createSignal("");
+  const [modelErr, setModelErr] = createSignal("");
+  const addModel = () => {
+    const r = addCustomModel(d().customModels ?? [], newModel());
+    if (r.error) { setModelErr(r.error); return; }
+    setD({ ...d(), customModels: r.list }); setNewModel(""); setModelErr("");
+  };
   const [msg, setMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
   const submit = async (e: Event) => {
     e.preventDefault();
@@ -67,6 +80,27 @@ function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSav
         <label class="field"><span>密钥{d().keepKey ? "（留空保持不变）" : ""}</span><input aria-label="密钥" type="password" autocomplete="new-password" value={d().key ?? ""} onInput={(e) => setD({ ...d(), key: e.currentTarget.value })} /></label>
       </Show>
       <div class="field"><span>协议</span><Select ariaLabel="协议" value={d().kind} options={KIND_OPTIONS} onChange={(v) => setD({ ...d(), kind: v })} /></div>
+      <fieldset class="field custom-models">
+        <legend>手动添加模型 ID</legend>
+        <div class="row">
+          <input aria-label="手动模型 ID" value={newModel()} placeholder="如 @preset/dsk 或 deepseek/deepseek-v4:floor" onInput={(e) => { setNewModel(e.currentTarget.value); setModelErr(""); }}
+            onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addModel(); } }} />
+          <button type="button" class="btn-secondary btn-sm" onClick={addModel}>添加</button>
+        </div>
+        <Show when={modelErr()}><p class="inline-alert" role="alert">{modelErr()}</p></Show>
+        <ul class="ref-list">
+          <For each={d().customModels ?? []}>{(m) => (
+            <li><code>{m}</code> <small class="menu-hint">自定义</small>
+              <button type="button" class="btn-ghost btn-sm" aria-label={"删除模型 " + m} onClick={() => setD({ ...d(), customModels: (d().customModels ?? []).filter((x) => x !== m) })}>删除</button></li>
+          )}</For>
+        </ul>
+        <small class="muted">与自动拉取的模型并存，重新检测不会删除；不要求出现在上游 /models 列表中。</small>
+      </fieldset>
+      <label class="field"><span>自定义请求参数（JSON，渠道级）</span>
+        <textarea aria-label="渠道级自定义请求参数" rows="4" spellcheck={false} placeholder={'{"provider":{"order":["fireworks"],"allow_fallbacks":false}}'} value={d().extraBodyText ?? ""} onInput={(e) => setD({ ...d(), extraBodyText: e.currentTarget.value })} /></label>
+      <label class="field"><span>自定义请求参数（JSON，模型级，优先于渠道级）</span>
+        <textarea aria-label="模型级自定义请求参数" rows="4" spellcheck={false} placeholder={'{"模型ID":{"service_tier":"flex"}}'} value={d().modelExtraText ?? ""} onInput={(e) => setD({ ...d(), modelExtraText: e.currentTarget.value })} /></label>
+      <small class="muted">深度合并进请求体。model、messages、input、tools、stream、stream_options、tool_choice 由系统管理，不能覆盖。请勿在此填写密钥。</small>
       <Show when={msg()}><p class={msg()!.ok ? "form-msg ok" : "inline-alert"} role="status">{msg()!.text}</p></Show>
       <div class="form-actions">
         <Show when={props.onCancel}><button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={props.onCancel}>取消</button></Show>
@@ -96,7 +130,7 @@ export function ProvidersSection(props: {
     p.conversation_status === "ready" ? ["ok", "可对话"] : p.available ? ["ac", "可连通 · 对话待验证"] :
       [providerAvailability(p) === "unavailable" ? "warn" : "ac", unavailableProviderLabel(p)];
   const save = (d: ProviderDraft) =>
-    props.onSave(providerPayload(d, props.items.find((p) => p.provider_id === d.id)?.models ?? []));
+    props.onSave(providerPayload(d, discoveredModels(props.items.find((p) => p.provider_id === d.id))));
   const native = (p: ProviderStatus) => KIND_OPTIONS.some((k) => k.value === p.kind);
   const builtin = (p: ProviderStatus) => p.provider_id === "chatgpt" || p.kind === "chatgpt";
   // 第一次确认后才调用；服务端若要求确认（有引用），列出引用再二次确认并 force / Confirm first; force only after showing references.
@@ -140,7 +174,7 @@ export function ProvidersSection(props: {
               </div>
               <p class="provider-reason" title={p.reason}>{zhReason(p.reason, p.available)}</p>
               <Show when={editing() === p.provider_id}>
-                <ProviderForm initial={{ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"), keepKey: !p.api_key_env && p.key_set, kind: p.kind }} idLocked onSave={save} onCancel={() => setEditing("")} />
+                <ProviderForm initial={{ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"), keepKey: !p.api_key_env && p.key_set, kind: p.kind, ...customDraftFields(p) }} idLocked onSave={save} onCancel={() => setEditing("")} />
               </Show>
               <dl class="facts">
                 <dt>地址</dt><dd class="mono wrap">{p.base_url || "—"}</dd>

@@ -8,6 +8,7 @@ pub mod agy_fork;
 pub mod agy_usage;
 pub mod claude_bridge;
 pub mod catalog;
+pub mod extra_body;
 pub mod decision;
 mod tool_images;
 pub mod anthropic;

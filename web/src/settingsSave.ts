@@ -106,6 +106,70 @@ export interface ProviderDraft {
   key?: string;
   keepKey?: boolean;
   kind: string;
+  /** 手动添加的模型 ID（与自动拉取的分开） / Manually added model ids. */
+  customModels?: string[];
+  /** 渠道级自定义请求参数（JSON 文本） / Channel-level custom request JSON text. */
+  extraBodyText?: string;
+  /** 模型级自定义请求参数：{模型ID: {...}} 的 JSON 文本 / Per-model custom JSON text. */
+  modelExtraText?: string;
+}
+
+/** 由 harness 管理、不允许自定义覆盖的顶层键 / Harness-owned keys that custom parameters may not set. */
+export const PROTECTED_BODY_KEYS = ["model", "messages", "input", "tools", "stream", "stream_options", "tool_choice", "system", "instructions"];
+
+/** 模型 ID：非空、至多 200 字符、不含空白和控制字符；允许 @ / : . 等。 */
+export function isValidModelId(id: string): boolean {
+  return id.length > 0 && [...id].length <= 200 && !/[\s\u0000-\u001f\u007f]/.test(id);
+}
+
+/** 添加一个手动模型 ID；返回新列表或错误 / Add one manual model id. */
+export function addCustomModel(list: string[], raw: string): { list: string[]; error?: string } {
+  const id = raw.trim();
+  if (!isValidModelId(id)) return { list, error: "模型 ID 不能为空、不能含空白或控制字符，最长 200 个字符" };
+  if (list.includes(id)) return { list, error: "该模型 ID 已添加" };
+  return { list: [...list, id] };
+}
+
+export type JsonObjectResult = { ok: true; value: Record<string, unknown> | undefined } | { ok: false; error: string };
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+function protectedKey(o: Record<string, unknown>): string | undefined { return Object.keys(o).find((k) => PROTECTED_BODY_KEYS.includes(k)); }
+
+/** 渠道级参数：空文本表示未设置；必须是 JSON 对象且不含受保护键。 */
+export function parseExtraBody(text: string | undefined): JsonObjectResult {
+  const t = (text ?? "").trim();
+  if (!t) return { ok: true, value: undefined };
+  let v: unknown;
+  try { v = JSON.parse(t); } catch { return { ok: false, error: "自定义请求参数不是有效的 JSON" }; }
+  if (!isPlainObject(v)) return { ok: false, error: "自定义请求参数必须是 JSON 对象，例如 {\"service_tier\":\"flex\"}" };
+  const bad = protectedKey(v);
+  if (bad) return { ok: false, error: `参数 ${bad} 由系统管理，不能自定义` };
+  return { ok: true, value: v };
+}
+
+/** 模型级参数：{模型ID: {...}}，每项都是不含受保护键的对象。 */
+export function parseModelExtraBody(text: string | undefined): JsonObjectResult {
+  const t = (text ?? "").trim();
+  if (!t) return { ok: true, value: undefined };
+  let v: unknown;
+  try { v = JSON.parse(t); } catch { return { ok: false, error: "模型级参数不是有效的 JSON" }; }
+  if (!isPlainObject(v)) return { ok: false, error: "模型级参数必须是 {\"模型ID\": {...}} 形式的 JSON 对象" };
+  for (const [id, body] of Object.entries(v)) {
+    if (!isValidModelId(id)) return { ok: false, error: `模型 ID「${id}」无效` };
+    if (!isPlainObject(body)) return { ok: false, error: `模型「${id}」的参数必须是 JSON 对象` };
+    const bad = protectedKey(body);
+    if (bad) return { ok: false, error: `模型「${id}」的参数 ${bad} 由系统管理，不能自定义` };
+  }
+  return { ok: true, value: v };
+}
+
+/** 编辑已有供应商时，把后端状态转成表单里的三项自定义字段。 */
+export function customDraftFields(p: { custom_models?: string[]; extra_body?: Record<string, unknown>; model_extra_body?: Record<string, unknown> }) {
+  return {
+    customModels: [...(p.custom_models ?? [])],
+    extraBodyText: p.extra_body && Object.keys(p.extra_body).length ? JSON.stringify(p.extra_body, null, 2) : "",
+    modelExtraText: p.model_extra_body && Object.keys(p.model_extra_body).length ? JSON.stringify(p.model_extra_body, null, 2) : "",
+  };
 }
 
 export function looksLikeKey(value: string): boolean {
@@ -124,6 +188,16 @@ export function providerPayload(d: ProviderDraft, models: string[]) {
     id: d.id.trim(), kind: d.kind, base_url: d.url.trim(), models,
     api_key_env: direct ? "" : d.keyEnv.trim(),
     ...(direct && d.key?.trim() ? { api_key: d.key.trim() } : {}),
+    ...customPayload(d),
+  };
+}
+function customPayload(d: ProviderDraft) {
+  const extra = parseExtraBody(d.extraBodyText);
+  const perModel = parseModelExtraBody(d.modelExtraText);
+  return {
+    custom_models: d.customModels ?? [],
+    ...(extra.ok && extra.value ? { extra_body: extra.value } : {}),
+    ...(perModel.ok && perModel.value ? { model_extra_body: perModel.value } : {}),
   };
 }
 export type ProviderSave = ReturnType<typeof providerPayload>;
@@ -136,6 +210,11 @@ export function validateProviderDraft(d: ProviderDraft): string | null {
   } catch {
     return "地址不是有效的 URL";
   }
+  const extra = parseExtraBody(d.extraBodyText);
+  if (!extra.ok) return extra.error;
+  const perModel = parseModelExtraBody(d.modelExtraText);
+  if (!perModel.ok) return perModel.error;
+  if ((d.customModels ?? []).some((m) => !isValidModelId(m))) return "存在无效的手动模型 ID";
   if (d.keyMode === "direct") return d.key?.trim() || d.keepKey ? null : "请填写密钥";
   if (looksLikeKey(d.keyEnv)) return "这里需要环境变量名，粘贴密钥请改用直接填写密钥";
   if (!/^[A-Za-z0-9_]+$/.test(d.keyEnv.trim())) return "密钥环境变量名只能包含字母、数字和下划线（填变量名，不是密钥值）";

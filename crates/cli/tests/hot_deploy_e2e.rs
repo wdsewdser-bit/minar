@@ -461,7 +461,7 @@ async fn run_hot_deploy(mode: FixtureMode) {
         kind: "claude-bridge".into(),
         base_url: "cli://claude-bridge".into(),
         api_key_env: String::new(),
-        models: vec!["claude-haiku-5-5".into()],
+        models: vec!["claude-haiku-5-5".into()], ..Default::default()
     }];
     for tier in [
         &mut config.tiers.low,

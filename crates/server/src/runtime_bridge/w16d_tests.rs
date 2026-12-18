@@ -216,7 +216,7 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();
     let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
     let worker=std::thread::spawn(move||{for _ in 0..2 {let(mut s,_)=listener.accept().unwrap();let mut b=[0;8192];let n=s.read(&mut b).unwrap();assert!(String::from_utf8_lossy(&b[..n]).starts_with("GET /v1/models "));let body=r#"{"data":[{"id":"flash"}]}"#;write!(s,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();}});
-    let p=harness_providers::catalog::ProviderConfig{id:"command".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}/v1"),api_key_env:"PATH".into(),models:vec![]};
+    let p=harness_providers::catalog::ProviderConfig{id:"command".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}/v1"),api_key_env:"PATH".into(),models:vec![], ..Default::default()};
     f.service.registry.configure_catalog(f._dir.path().join("catalog.json"),vec![p]);
     let checked=f.service.registry.check_provider("command").await.unwrap();assert_eq!(checked["connectivity"],"reachable");assert_eq!(checked["conversation_status"],"unverified");
     let fingerprint=f.service.registry.catalog.fingerprint("command");
@@ -231,7 +231,7 @@ async fn native_http_401_preserves_input_and_marks_provider_auth_invalid(){
     let f=super::w11_review_tests::Fixture::new();let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
     let (done, done_rx) = tokio::sync::oneshot::channel();
     let worker=std::thread::spawn(move||{for step in 0..2 {let(mut s,_)=listener.accept().unwrap();let mut b=[0;32768];let n=s.read(&mut b).unwrap();let request=String::from_utf8_lossy(&b[..n]);let (status,body)=if step==0 {assert!(request.starts_with("GET /v1/models "));("200 OK",r#"{"data":[{"id":"one"}]}"#)}else{assert!(request.starts_with("POST /v1/chat/completions "));("401 Unauthorized",r#"{"error":{"message":"API key expired"}}"#)};write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();} let _ = done.send(());});
-    let provider=harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}/v1"),api_key_env:"PATH".into(),models:vec!["one".into()]};
+    let provider=harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}/v1"),api_key_env:"PATH".into(),models:vec!["one".into()], ..Default::default()};
     f.service.registry.configure_catalog(f._dir.path().join("catalog.json"),vec![provider]);f.service.registry.check_provider("test").await.unwrap();let sid=f.create();
     f.service.turn_send(&f.admin,super::w11_review_tests::command("auth-401-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"preserve my message"}]}))).await.unwrap();f.finalized(&sid).await;
     if let Err(error) = tokio::time::timeout(Duration::from_secs(5), done_rx).await {

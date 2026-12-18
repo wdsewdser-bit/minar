@@ -332,7 +332,7 @@ async fn claude_live_turn_continuation_and_rewind() {
         kind: "claude-bridge".to_owned(),
         base_url: "cli://claude-bridge".to_owned(),
         api_key_env: String::new(),
-        models: vec!["haiku".to_owned()],
+        models: vec!["haiku".to_owned()], ..Default::default()
     }];
     cfg.tiers.low.primary.provider_id = "claude-bridge".to_owned();
     cfg.tiers.low.primary.model_id = "haiku".to_owned();

@@ -16,6 +16,9 @@ export interface ProviderStatus {
   key_source?: "direct" | "env" | null;
   provider_id: string; kind: string; base_url: string; api_key_env: string;
   models_supplemental?: string[];
+  custom_models?: string[];
+  extra_body?: Record<string, unknown>;
+  model_extra_body?: Record<string, unknown>;
   thinking_capabilities?: Record<string, ProviderModelCapability>;
   folded_models?: string[];
   resolved_model_capabilities?: Record<string, ProviderModelCapability>;

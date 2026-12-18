@@ -53,6 +53,8 @@ pub struct ChatCompletionsConfig {
     pub default_quota_bucket_id: QuotaBucketId,
     pub retry_policy: RetryPolicy,
     pub http_timeouts: HttpTimeoutConfig,
+    /// Custom request JSON (channel + per-model), merged last.
+    pub extra_body: crate::extra_body::ExtraBody,
 }
 
 impl fmt::Debug for ChatCompletionsConfig {
@@ -84,6 +86,7 @@ impl ChatCompletionsConfig {
             default_quota_bucket_id: QuotaBucketId::new("openai:api"),
             retry_policy: RetryPolicy::default(),
             http_timeouts: HttpTimeoutConfig::default(),
+            extra_body: Default::default(),
         }
     }
 
@@ -99,6 +102,7 @@ impl ChatCompletionsConfig {
             default_quota_bucket_id: QuotaBucketId::new("deepseek:api"),
             retry_policy: RetryPolicy::default(),
             http_timeouts: HttpTimeoutConfig::default(),
+            extra_body: Default::default(),
         }
     }
 }
@@ -326,7 +330,9 @@ pub fn build_chat_completions_payload_with_options(
     )?;
     payload.insert("messages".to_owned(), Value::Array(messages));
 
-    Ok(Value::Object(payload))
+    let mut payload = Value::Object(payload);
+    config.extra_body.apply(&mut payload, &req.model_id);
+    Ok(payload)
 }
 
 fn apply_chat_thinking_config(

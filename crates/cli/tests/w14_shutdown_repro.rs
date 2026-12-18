@@ -183,7 +183,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
         kind: kind.to_owned(),
         base_url: base_url.to_owned(),
         api_key_env: String::new(),
-        models: vec![model.to_owned()],
+        models: vec![model.to_owned()], ..Default::default()
     }];
     for tier in [
         &mut cfg.tiers.low,

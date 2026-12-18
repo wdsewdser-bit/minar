@@ -395,7 +395,7 @@ fn configure_revoke_fixture(f: &Fixture) {
         kind: "anthropic".into(),
         base_url: REVOKE_OLD_URL.into(),
         api_key_env: String::new(),
-        models: vec!["gpt-test".into()],
+        models: vec!["gpt-test".into()], ..Default::default()
     };
     let path = f._dir.path().join("keeper-revoke.json");
     std::fs::write(&path, json!({"providers":[spec]}).to_string()).unwrap();

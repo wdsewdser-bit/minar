@@ -246,6 +246,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                         <span class="select-label">{shortModelLabel(m, props.pool, g.p.provider_id, g.p)}</span>
                         <Show when={on() && props.invalid}><small class="warn-text">已失效</small></Show>
                         <Show when={g.p.models_supplemental?.includes(m)}><small class="menu-hint">列表未收录</small></Show>
+                        <Show when={g.p.custom_models?.includes(m)}><small class="menu-hint">自定义</small></Show>
                         <Show when={on()}><Icon name="check" size={14} class="select-check" /></Show>
                       </button>
                     );

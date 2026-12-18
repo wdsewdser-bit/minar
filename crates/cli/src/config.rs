@@ -143,42 +143,42 @@ impl Default for AppConfig {
                 kind: "chat_completions".into(),
                 base_url: "http://127.0.0.1:8788/v1".into(),
                 api_key_env: "HARNESS_KEY_WORKBUDDY".into(),
-                models: caps.provider_wire_models("workbuddy"),
+                models: caps.provider_wire_models("workbuddy"), ..Default::default()
             },
             ProviderConfig {
                 id: "deepseek".into(),
                 kind: "deepseek".into(),
                 base_url: "https://api.deepseek.com".into(),
                 api_key_env: "HARNESS_KEY_DEEPSEEK".into(),
-                models: caps.provider_wire_models("deepseek"),
+                models: caps.provider_wire_models("deepseek"), ..Default::default()
             },
             ProviderConfig {
                 id: "command".into(),
                 kind: "chat_completions".into(),
                 base_url: "https://api.commandcode.ai/provider/v1".into(),
                 api_key_env: "HARNESS_KEY_COMMAND".into(),
-                models: caps.provider_wire_models("command"),
+                models: caps.provider_wire_models("command"), ..Default::default()
             },
             ProviderConfig {
                 id: "moyuu".into(),
                 kind: "responses".into(),
                 base_url: "https://moyuu.cc/v1".into(),
                 api_key_env: "HARNESS_KEY_MOYUU".into(),
-                models: caps.provider_wire_models("moyuu"),
+                models: caps.provider_wire_models("moyuu"), ..Default::default()
             },
             ProviderConfig {
                 id: "claude-bridge".into(),
                 kind: "claude-bridge".into(),
                 base_url: "cli://claude".into(),
                 api_key_env: String::new(),
-                models: caps.provider_wire_models("claude-bridge"),
+                models: caps.provider_wire_models("claude-bridge"), ..Default::default()
             },
             ProviderConfig {
                 id: "agy".into(),
                 kind: "agy".into(),
                 base_url: "cli://agy".into(),
                 api_key_env: String::new(),
-                models: caps.provider_wire_models("agy"),
+                models: caps.provider_wire_models("agy"), ..Default::default()
             },
         ];
         Self {

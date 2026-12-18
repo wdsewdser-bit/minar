@@ -373,7 +373,7 @@ async fn tier_list_returns_only_saved_overrides_for_requested_workspace() {
 async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     let f=Fixture::new();let sid=f.create();
     let path=f._dir.path().join("config.json");
-    let spec=harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"anthropic".into(),base_url:"https://example.invalid".into(),api_key_env:"HARNESS_UI2_DELETE_FIXTURE".into(),models:vec!["one".into()]};
+    let spec=harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"anthropic".into(),base_url:"https://example.invalid".into(),api_key_env:"HARNESS_UI2_DELETE_FIXTURE".into(),models:vec!["one".into()], ..Default::default()};
     std::fs::write(&path,json!({"providers":[spec]}).to_string()).unwrap();
     f.service.registry.configure_catalog(path.clone(),vec![spec]);
     f.service.store.write_with({let sid=sid.clone();move|tx,_|{tx.execute("UPDATE session SET settings_json=json_set(settings_json,'$.explicit_model','test/one') WHERE id=?1",[sid])?;Ok(())}}).unwrap();
@@ -409,7 +409,7 @@ async fn provider_delete_keeps_key_shared_with_decision_backend() {
     let f=Fixture::new();
     let path=f._dir.path().join("config.json");
     let env=format!("HARNESS_SHARED_DECISION_FIXTURE_{}",std::process::id());
-    let spec=harness_providers::catalog::ProviderConfig{id:"shared".into(),kind:"chat_completions".into(),base_url:"https://example.invalid".into(),api_key_env:format!("{env}_2"),models:vec!["one".into()]};
+    let spec=harness_providers::catalog::ProviderConfig{id:"shared".into(),kind:"chat_completions".into(),base_url:"https://example.invalid".into(),api_key_env:format!("{env}_2"),models:vec!["one".into()], ..Default::default()};
     std::fs::write(&path,json!({"providers":[spec]}).to_string()).unwrap();
     f.service.registry.configure_catalog(path,vec![spec]);
     f.service.registry.configure_decision(harness_providers::decision::DecisionConfig{api_key_env:env.clone(),..Default::default()});

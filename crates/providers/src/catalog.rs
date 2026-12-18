@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::{RequestProvider, AnthropicConfig, AnthropicProvider, ResponsesConfig, ResponsesProvider, ChatCompletionsConfig, ChatCompletionsProvider, ChatCompletionsDialect};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
     pub kind: String,
@@ -13,6 +13,15 @@ pub struct ProviderConfig {
     pub api_key_env: String,
     #[serde(default)]
     pub models: Vec<String>,
+    /// 手动添加的模型 ID，与自动拉取的 models 分开保存，刷新不会被覆盖 / Manually added model ids, kept apart from discovered `models`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_models: Vec<String>,
+    /// 渠道级自定义请求 JSON（对象） / Channel-level custom request body (JSON object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<Value>,
+    /// 模型级自定义请求 JSON，优先于渠道级 / Per-model custom request body; wins over channel.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_extra_body: std::collections::BTreeMap<String, Value>,
 }
 
 /// Windows 用户级密钥优先，显式重检能看到重新导入的值；进程变量仅兜底。
@@ -50,6 +59,25 @@ pub fn delete_user_key(name:&str)->std::result::Result<(),String> {
     std::env::remove_var(name);Ok(())
 }
 impl ProviderConfig {
+    pub fn extra_body_set(&self) -> crate::extra_body::ExtraBody {
+        crate::extra_body::ExtraBody::new(self.extra_body.clone(), self.model_extra_body.clone())
+    }
+
+    /// Save-time validation of the custom-model fields (kinds that accept them only).
+    pub fn validate_custom(&self) -> bool {
+        use crate::extra_body::{valid_model_id, validate_body};
+        self.custom_models.iter().all(|m| valid_model_id(m))
+            && self.model_extra_body.keys().all(|m| valid_model_id(m))
+            && self.extra_body.iter().chain(self.model_extra_body.values()).all(validate_body)
+    }
+
+    /// Discovered/configured models plus manual ones, stable order, no duplicates.
+    pub fn with_custom_models(&self, models: &[String]) -> Vec<String> {
+        let mut out = models.to_vec();
+        for m in &self.custom_models { if !out.contains(m) { out.push(m.clone()); } }
+        out
+    }
+
     /// Process-local opt-in for the native API adapter, not a saved provider field.
     pub fn same_origin(&self, other: &Self) -> bool {
         match (reqwest::Url::parse(&self.base_url), reqwest::Url::parse(&other.base_url)) {
@@ -70,6 +98,7 @@ impl ProviderConfig {
             api_key: Some(api_key),
             stable_developer_prefix: enabled && self.kind == "responses" && self.id != "chatgpt"
                 && crate::responses::is_official_responses_endpoint(&self.base_url),
+            extra_body: self.extra_body_set(),
             ..ResponsesConfig::default()
         }
     }
@@ -86,9 +115,9 @@ pub fn assemble_with_key(p: &ProviderConfig, key: String) -> Option<Arc<dyn Requ
 /// Assemble a native adapter; pass the store-backed resolver so image blobs can be sent.
 pub fn assemble_with_images(p: &ProviderConfig, key: String, images: Option<Arc<dyn crate::ImageResolver>>) -> Option<Arc<dyn RequestProvider>> {
     match p.kind.as_str() {
-        "anthropic" => { let mut c=AnthropicConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); let mut a=AnthropicProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
+        "anthropic" => { let mut c=AnthropicConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); c.extra_body=p.extra_body_set(); let mut a=AnthropicProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
         "responses" => { let mut a=ResponsesProvider::new(p.responses_config(key)); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
-        "chat_completions" | "deepseek" => { let mut c=ChatCompletionsConfig::openai(); c.base_url=p.base_url.clone(); c.api_key=Some(key); if p.kind=="deepseek" {c.dialect=ChatCompletionsDialect::DeepSeek;} let mut a=ChatCompletionsProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
+        "chat_completions" | "deepseek" => { let mut c=ChatCompletionsConfig::openai(); c.base_url=p.base_url.clone(); c.api_key=Some(key); c.extra_body=p.extra_body_set(); if p.kind=="deepseek" {c.dialect=ChatCompletionsDialect::DeepSeek;} let mut a=ChatCompletionsProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
         _ => None,
     }
 }
@@ -299,7 +328,11 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
 
 pub async fn inspect_with_key(p: &ProviderConfig, clock: &dyn harness_types::Clock, discover_agy: bool, channel: crate::ClaudeChannel, key: Option<String>) -> Value {
     let checked = clock.now_ms();
-    let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
+    let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.with_custom_models(&p.models),"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
+    if !p.custom_models.is_empty() { result["custom_models"]=json!(p.custom_models); }
+    // Echoed for the editor only; the UI warns not to put credentials in custom parameters.
+    if let Some(b)=&p.extra_body { result["extra_body"]=b.clone(); }
+    if !p.model_extra_body.is_empty() { result["model_extra_body"]=json!(p.model_extra_body); }
     if p.kind=="agy" {
         let mut command=tokio::process::Command::from(harness_process::command(crate::agy_bridge::resolve_agy_bin(None)));
         command.arg("--version").kill_on_drop(true);
@@ -441,7 +474,7 @@ pub async fn inspect_with_key(p: &ProviderConfig, clock: &dyn harness_types::Clo
                 if models.is_empty() {
                     result["models_error"] = json!("模型列表为空或格式不支持 / Empty or unsupported model list");
                     result["reason"] = json!("未取得模型列表，无法自动选模；可用已配置模型发起对话验证权限");
-                } else { result["models"]=json!(models); result["models_source"]=json!("api"); }
+                } else { result["models"]=json!(p.with_custom_models(&models)); result["models_source"]=json!("api"); }
             } else if p.kind == "anthropic" && status == 404 {
                 result["available"] = json!(true);
                 result["conversation_status"] = json!("unverified");
@@ -525,11 +558,31 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
 
 #[cfg(test)] mod tests {
     #[test]
+    fn custom_fields_round_trip_and_old_config_still_reads() {
+        let old: ProviderConfig = serde_json::from_str(r#"{"id":"a","kind":"responses","base_url":"https://x.test","models":["m"]}"#).unwrap();
+        assert!(old.custom_models.is_empty() && old.extra_body.is_none() && old.model_extra_body.is_empty());
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("custom_models") && !text.contains("extra_body"));
+        let mut p = old.clone();
+        p.custom_models = vec!["@preset/dsk".into(), "deepseek/deepseek-v4:floor".into()];
+        p.extra_body = Some(json!({"provider":{"order":["fireworks"]}}));
+        p.model_extra_body.insert("@preset/dsk".into(), json!({"service_tier":"flex"}));
+        assert!(p.validate_custom());
+        let back: ProviderConfig = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.custom_models, p.custom_models);
+        assert_eq!(back.extra_body, p.extra_body);
+        assert_eq!(back.model_extra_body, p.model_extra_body);
+        assert_eq!(p.with_custom_models(&["m".into(), "@preset/dsk".into()]), vec!["m", "@preset/dsk", "deepseek/deepseek-v4:floor"]);
+        p.extra_body = Some(json!([1]));
+        assert!(!p.validate_custom());
+    }
+
+    #[test]
     fn stable_developer_prefix_local_config_does_not_opt_in_non_api_routes() {
         let mut provider = ProviderConfig {
             id: "direct".into(), kind: "responses".into(),
             base_url: "https://api.openai.com/v1".into(),
-            api_key_env: "FIXTURE_KEY_NAME".into(), models: vec![],
+            api_key_env: "FIXTURE_KEY_NAME".into(), models: vec![], ..Default::default()
         };
         assert!(!provider.responses_config_with_opt_in("fixture".into(), false).stable_developer_prefix);
         assert!(provider.responses_config_with_opt_in("fixture".into(), true).stable_developer_prefix);
@@ -604,7 +657,7 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
             stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
         }
     });
-    let p = ProviderConfig { id:"fixture".into(), kind:"anthropic".into(), base_url:format!("http://{addr}/proxy/anthropic"), api_key_env:String::new(), models:vec!["saved-model".into()] };
+    let p = ProviderConfig { id:"fixture".into(), kind:"anthropic".into(), base_url:format!("http://{addr}/proxy/anthropic"), api_key_env:String::new(), models:vec!["saved-model".into()], ..Default::default() };
     let state = inspect_with_key(&p, &harness_types::SystemClock, false, Default::default(), Some("fixture-api-key".into())).await;
     assert_eq!(state["available"], true);
     assert_eq!(state["conversation_status"], "unverified");
@@ -634,7 +687,7 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
                 stream.write_all(reply.as_bytes()).await.unwrap();
             }
         });
-        let p = ProviderConfig { id: "fixture".into(), kind: "anthropic".into(), base_url: format!("http://{addr}"), api_key_env: "PATH".into(), models: vec![] };
+        let p = ProviderConfig { id: "fixture".into(), kind: "anthropic".into(), base_url: format!("http://{addr}"), api_key_env: "PATH".into(), models: vec![], ..Default::default() };
         let result = tokio::time::timeout(Duration::from_secs(5), inspect(&p)).await.unwrap();
         assert_eq!(result["models"], if second_ok {json!(["first", "second"])} else {json!(["first"])});
         assert_eq!(result["models_error"].is_null(), second_ok);
@@ -646,7 +699,7 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
     use std::io::{Read,Write};
     let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
     let worker=std::thread::spawn(move||{let(mut s,_)=listener.accept().unwrap();let mut buf=[0;8192];let n=s.read(&mut buf).unwrap();let request=String::from_utf8_lossy(&buf[..n]);assert!(request.starts_with("GET /v1/models "));let body=r#"{"data":[{"id":"fixture-flash"}]}"#;write!(s,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();});
-    let mut p=ProviderConfig{id:"fixture".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}"),api_key_env:"PATH".into(),models:vec![]};
+    let mut p=ProviderConfig{id:"fixture".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}"),api_key_env:"PATH".into(),models:vec![], ..Default::default()};
     let ready=inspect(&p).await;worker.join().unwrap();assert_eq!(ready["available"],true);assert_eq!(ready["models"][0],"fixture-flash");assert_eq!(ready["models_source"],"api");
     p.api_key_env="HARNESS_MISSING_FIXTURE_W16D".into();let missing=inspect(&p).await;assert_eq!(missing["available"],false);assert!(missing["reason"].as_str().unwrap().contains("HARNESS_MISSING_FIXTURE_W16D"));
  }
@@ -655,7 +708,7 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
  #[tokio::test]
  async fn r2_workbuddy_unlistening_bridge_has_specific_reason() {
     let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let port=listener.local_addr().unwrap().port();drop(listener);
-    let p=ProviderConfig{id:"workbuddy".into(),kind:"chat_completions".into(),base_url:format!("http://127.0.0.1:{port}/v1"),api_key_env:"PATH".into(),models:vec!["deepseek-v4.1-flash".into()]};
+    let p=ProviderConfig{id:"workbuddy".into(),kind:"chat_completions".into(),base_url:format!("http://127.0.0.1:{port}/v1"),api_key_env:"PATH".into(),models:vec!["deepseek-v4.1-flash".into()], ..Default::default()};
     let status=inspect(&p).await;
     assert_eq!(status["available"],false);assert!(status["reason"].as_str().unwrap().contains("不可用：workbuddy 桥接未启动"));
  }
@@ -685,7 +738,7 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
         assert_eq!(user_key(&name).as_deref(),Some(value));
     }
  }
- #[test] fn discovery_paths_and_agy_single_source(){let mut p=ProviderConfig{id:"x".into(),kind:"responses".into(),base_url:"https://example.test/provider/v1/".into(),api_key_env:"X".into(),models:vec![]};assert_eq!(models_url(&p),"https://example.test/provider/v1/models");p.kind="deepseek".into();p.base_url="https://api.deepseek.com".into();assert_eq!(models_url(&p),"https://api.deepseek.com/models");assert_eq!(agy_model("gemini-4-hydrogen-medium",harness_types::ThinkingLevel::High),"gemini-4-hydrogen-high");}
+ #[test] fn discovery_paths_and_agy_single_source(){let mut p=ProviderConfig{id:"x".into(),kind:"responses".into(),base_url:"https://example.test/provider/v1/".into(),api_key_env:"X".into(),models:vec![], ..Default::default()};assert_eq!(models_url(&p),"https://example.test/provider/v1/models");p.kind="deepseek".into();p.base_url="https://api.deepseek.com".into();assert_eq!(models_url(&p),"https://api.deepseek.com/models");assert_eq!(agy_model("gemini-4-hydrogen-medium",harness_types::ThinkingLevel::High),"gemini-4-hydrogen-high");}
  #[test] fn agy_models_parse_filters_gemini4_and_merges_without_duplicates() {
     let fake_stdout = "gemini-4-neon-high\tGemini 4 Neon (High)
 gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
