@@ -65,6 +65,11 @@ pub async fn upload(
         .unwrap()
         .trim();
     let id = format!("att_{}", auth::random_secret()?);
+    // The permit covers only the durable write, never the body upload above.
+    let _admission = match &server.hot_ingress {
+        Some(gate) => Some(gate.admit(format!("POST attachments/upload {session}")).await?),
+        None => None,
+    };
     // A paired device may have been revoked while the request body was arriving.
     server.auth.current(&device, auth::now_ms())?;
     let a = server

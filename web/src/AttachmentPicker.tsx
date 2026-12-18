@@ -1,6 +1,7 @@
 import {For,Show,createSignal,onCleanup} from "solid-js";
 import {randomUuid} from "./uuid.ts";
 import {fileError,uploadFile,attachmentUrl,type AttachmentDraft,type UploadedAttachment} from "./attachmentsCore.ts";
+import {DRAINING_NOTICE} from "./hotRetry.ts";
 import {Icon} from "./ui.tsx";
 import "./attachments.css";
 export function createAttachmentDrafts(session:()=>string|undefined,csrf:()=>string,notice:(s:string)=>void){
@@ -10,7 +11,7 @@ export function createAttachmentDrafts(session:()=>string|undefined,csrf:()=>str
  const patch=(key:string,value:Partial<AttachmentDraft>)=>setAll(a=>a.map(x=>x.key===key?{...x,...value}:x));
  const upload=(a:AttachmentDraft):Promise<UploadedAttachment>=>{
   patch(a.key,{status:"uploading",error:undefined,progress:0});
-  const task=uploadFile(a.session,a.file,csrf(),n=>patch(a.key,{progress:n}));aborters.set(a.key,task.abort);
+  const task=uploadFile(a.session,a.file,csrf(),n=>patch(a.key,{progress:n}),waiting=>patch(a.key,{waiting}));aborters.set(a.key,task.abort);
   return task.promise.then(uploaded=>{patch(a.key,{uploaded,status:"ready",progress:100});return uploaded;},e=>{patch(a.key,{status:"failed",error:String(e.message??e)});throw e;}).finally(()=>aborters.delete(a.key));
  };
  const add=(files:File[])=>{
@@ -44,7 +45,8 @@ export function AttachmentPicker(props:{items:AttachmentDraft[];onFiles:(f:File[
  <Show when={a.preview} fallback={<span class="attachment-icon"><Icon name="file" size={18}/></span>}><img src={a.preview} alt={a.file.name}/></Show>
  <span class="attachment-meta"><span class="attachment-name" title={a.file.name}>{a.file.name}</span>
  <span class="attachment-state">
- <Show when={a.status==="uploading"}><progress max="100" value={a.progress}/><span>上传中 {a.progress}%</span></Show>
+ <Show when={a.status==="uploading"&&a.waiting}><Icon name="clock" size={12}/><span role="status">{DRAINING_NOTICE}</span></Show>
+  <Show when={a.status==="uploading"&&!a.waiting}><progress max="100" value={a.progress}/><span>上传中 {a.progress}%</span></Show>
  <Show when={a.status==="staged"}><Icon name="clock" size={12}/><span>发送时上传 · {fmtSize(a.file.size)}</span></Show>
  <Show when={a.status==="ready"}><Icon name="check" size={12}/><span>已上传 · {fmtSize(a.file.size)}</span></Show>
  <Show when={a.status==="failed"}><span role="alert" class="warn-text">上传失败：{a.error}</span><button type="button" class="btn-link" onClick={()=>props.onRetry(a)}>重试</button></Show>

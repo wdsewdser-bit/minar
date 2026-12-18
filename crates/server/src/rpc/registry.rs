@@ -151,7 +151,11 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
     // Reuse the existing known-pure read list. Read scope alone is insufficient
     // (session.get can enqueue a decision warm-up).
     let write=if !super::is_parallel_read(method) {
-        match &server.hot_ingress {Some(g)=>Some(g.enter().await?), None=>None}
+        // These wait for a hot drain to end; do that before taking a permit, never while holding one.
+        if matches!(method,"turn.send"|"input.cancel") {
+            if let Some(rt)=&server.runtime { rt.wait_hot_drain().await?; }
+        }
+        match &server.hot_ingress {Some(g)=>Some(g.admit(format!("rpc {method}")).await?), None=>None}
     } else {None};
     match route.handler {
         Some(Handler::Blocking(handler)) => {
@@ -159,7 +163,11 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
             let device = device.clone();
             crate::blocking(move || {let _permit=write;handler(&server, &device, method, params)}).await
         }
-        Some(Handler::Async(handler)) => {let _permit=write;handler(server, device, method, params).await},
+        Some(Handler::Async(handler)) => {
+            let held=write.is_some();
+            let _permit=write;
+            crate::HOLDS_HOT_PERMIT.scope(held,handler(server, device, method, params)).await
+        },
         None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     }
 }

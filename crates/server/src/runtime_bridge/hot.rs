@@ -496,7 +496,9 @@ impl RuntimeService {
         tokio::time::timeout(deadline, rendezvous)
             .await
             .map_err(|_| {
-                let mut blockers = vec![waiting];
+                let mut blockers = vec![if waiting == "ingress drain" {
+                    format!("ingress drain: permits still held: {}", ingress.inflight_report(5))
+                } else { waiting }];
                 for (sid, _, runner) in self.hot_sessions() {
                     for (job, kind) in runner.jobs.hot_job_blockers_except(&runner.keeper_programs(true)) {
                         blockers.push(format!("session_id={sid} job_id={job} kind={}",kind.as_str()));

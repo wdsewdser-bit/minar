@@ -1,4 +1,5 @@
 import type { ProviderStatus } from "./providerCore.ts";
+import {HotDrainingError,isDrainingStatus,retryWhileDraining} from "./hotRetry.ts";
 import { randomUuid } from "./uuid.ts";
 import type {
   AuthSessionInfo,
@@ -810,7 +811,7 @@ export class HarnessRpcClient {
   mutate<T = unknown>(
     method: string,
     businessParams: Record<string, unknown>,
-    options?: { dedupeKey?: string; commandId?: string },
+    options?: { dedupeKey?: string; commandId?: string; retryDraining?: boolean },
   ): Promise<T> {
     const dedupeKey = options?.dedupeKey ?? `${method}:${canonicalJson(businessParams)}`;
     const existing = this.inFlightMutations.get(dedupeKey);
@@ -825,7 +826,9 @@ export class HarnessRpcClient {
         created_at_ms: Date.now(),
       },
     };
-    const promise = this.call<T>(method, params).finally(() => {
+    // Same command id on every retry, so the server replays an already-accepted command.
+    const issue = options?.retryDraining === false ? this.call<T>(method, params) : retryWhileDraining(() => this.call<T>(method, params));
+    const promise = issue.finally(() => {
       if (this.inFlightMutations.get(dedupeKey) === promise) this.inFlightMutations.delete(dedupeKey);
     });
     this.inFlightMutations.set(dedupeKey, promise);
@@ -1326,13 +1329,18 @@ async function sendTurnOnce(
     delivery: params.delivery,
     ...(params.tier_override ? {tier_override:params.tier_override} : {}),
     ...(params.model_override ? {model_override:params.model_override} : {}),
-  }, { dedupeKey: `turn.send:${commandId}`, commandId });
+  }, { dedupeKey: `turn.send:${commandId}`, commandId, retryDraining: false });
 }
 
 // Stop must work without the timeline socket. A lost HTTP reply is retried
 // with the same command envelope, never as a second stop.
-export async function interruptTurn(
+export function interruptTurn(
   sessionId: string, runId: string, csrfToken: string, send: typeof fetch = fetch,
+): Promise<{ status: "requested" | "already_terminal" }> {
+  return retryWhileDraining(() => interruptTurnOnce(sessionId, runId, csrfToken, send));
+}
+async function interruptTurnOnce(
+  sessionId: string, runId: string, csrfToken: string, send: typeof fetch,
 ): Promise<{ status: "requested" | "already_terminal" }> {
   const body = JSON.stringify({
     session_id: sessionId, run_id: runId, reason: "user_stop",
@@ -1351,7 +1359,11 @@ export async function interruptTurn(
       await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
       continue;
     }
-    if (!response.ok) throw new Error("停止请求失败（HTTP " + response.status + "）");
+    if (!response.ok) {
+      const text = await response.text().catch(() => "");
+      if (isDrainingStatus(response.status, text)) throw new HotDrainingError();
+      throw new Error("停止请求失败（HTTP " + response.status + "）");
+    }
     return await response.json();
   }
 }

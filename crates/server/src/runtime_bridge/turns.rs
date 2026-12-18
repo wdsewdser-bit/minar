@@ -104,6 +104,11 @@ impl RuntimeService {
     /// Wait (bounded, no polling) for an in-progress hot drain to end. Never call while holding
     /// update_gate. Err means the drain outlasted the bound or the switch is still pending.
     pub(crate) async fn wait_hot_drain(&self) -> Result<()> {
+        // Under an ingress permit, waiting would stall `HotWriteGate::close()` (the drain waits for
+        // this very permit). Fail fast; the client retries after the drain.
+        if self.hot_drain.load(Ordering::Acquire) && crate::HOLDS_HOT_PERMIT.try_with(|held| *held).unwrap_or(false) {
+            return Err(Error::rpc(-32006, "HOT_DEPLOY_DRAINING"));
+        }
         let limit = Duration::from_millis(self.hot_drain_wait_ms.load(Ordering::Relaxed));
         let wait = async {
             loop {
