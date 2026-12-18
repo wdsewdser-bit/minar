@@ -399,6 +399,24 @@ fn build_responses_payload_inner(
     }
     payload.insert("input".to_owned(), Value::Array(input));
 
+    // OpenAI (and relays forwarding it) route cache lookups by prompt_cache_key; without it
+    // multi-node relays never hit. Session-scoped, hashed so the raw id is not exposed.
+    // chatgpt adds its own key in its adapter; endpoints resolved to a non-OpenAI thinking
+    // mode (same signal as openai_extensions above) are compatible-only and may reject it.
+    let openai_semantics = req.provider_id.as_str() != "chatgpt"
+        && !matches!(
+            table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
+                .map(|e| e.thinking_mode),
+            Some(t) if !matches!(t, ProviderThinkingMode::OpenAi(_))
+        );
+    if openai_semantics {
+        let digest = blake3::hash(format!("minar-prompt-cache:{}", req.session_id).as_bytes());
+        payload.insert(
+            "prompt_cache_key".to_owned(),
+            json!(format!("minar-{}", &digest.to_hex()[..32])),
+        );
+    }
+
     Ok(Value::Object(payload))
 }
 

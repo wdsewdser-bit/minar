@@ -247,6 +247,22 @@ fn w17_system_squash_is_present_in_all_native_wire_prefixes() {
     assert!(anthropic["system"].as_array().unwrap().iter().any(|b|b["text"].as_str().is_some_and(|t|t.contains(marker))));
 }
 
+#[test]
+fn responses_payload_carries_stable_hashed_session_prompt_cache_key() {
+    let p = ResponsesProvider::new(ResponsesConfig::default());
+    let mut a = base_prepared_request("2438", "gpt-6.3-astra");
+    let k1 = p.build_payload(&a).unwrap()["prompt_cache_key"].as_str().unwrap().to_owned();
+    a.run_id = RunId::new("run_other");
+    a.step_id = StepId::new("step_other");
+    assert_eq!(p.build_payload(&a).unwrap()["prompt_cache_key"], k1.as_str());
+    assert!(!k1.contains("sess_w07"));
+    let mut b = base_prepared_request("2438", "gpt-6.3-astra");
+    b.session_id = SessionId::new("sess_other");
+    assert_ne!(p.build_payload(&b).unwrap()["prompt_cache_key"], k1.as_str());
+    let c = base_prepared_request("chatgpt", "gpt-6.3-astra");
+    assert!(p.build_payload(&c).unwrap().get("prompt_cache_key").is_none());
+}
+
 fn base_prepared_request(provider: &str, model: &str) -> PreparedRequest {
     PreparedRequest {
         session_id: SessionId::new("sess_w07"),
@@ -2349,7 +2365,9 @@ async fn stable_developer_prefix_preserves_literal_guidance_and_history() {
         assert_eq!(captured.body, wire.payload);
         assert_eq!(serde_json::to_vec(&captured.body["input"][0]).unwrap(), expected_prefix.as_bytes());
         assert!(captured.body.get("prompt_cache_options").is_none());
-        assert!(captured.body.get("prompt_cache_key").is_none());
+        let key = captured.body["prompt_cache_key"].as_str().unwrap();
+        assert!(key.starts_with("minar-") && key.len() == 38);
+        assert_eq!(captured.body["prompt_cache_key"], first.payload["prompt_cache_key"]);
         assert_eq!(captured.body["reasoning"]["effort"], "max");
         assert_eq!(captured.body["reasoning"], legacy.payload["reasoning"]);
         assert_eq!(captured.body["tools"], legacy.payload["tools"]);
