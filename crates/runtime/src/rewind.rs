@@ -3888,6 +3888,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
             }
             let job_wakes_resumed = deferred_job_receipts.is_some() && tx.execute("DELETE FROM meta WHERE key=?1", [&pause_key])? != 0;
             if job_wakes_resumed {
+                harness_store::job_notifications::settle_consumed_quota_resumes_in_tx(tx, sid.as_str(), now_ms)?;
                 // Rows left over from the paused backlog stay queued for the next real input.
                 // A new result enqueued after this transaction can use the normal wake path.
                 tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
