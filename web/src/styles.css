@@ -1630,3 +1630,5 @@ fieldset[data-region="sidebar"][data-offline] .new-session { opacity: 0.6; }
 /* 槽位之间外边距不再折叠：用户消息的上边距相应收一点，节奏与原来一致 / Margins no longer collapse across slots; trim the user gap to keep the rhythm. */
 .msg-slot > .msg-user:first-child { margin-top: var(--s3); }
 .msg-slot-idle { contain: size layout paint; }
+.pool-output-default{display:flex;align-items:center;gap:8px;padding:6px 4px;flex-wrap:wrap}
+.pool-output-default label{font-weight:600}

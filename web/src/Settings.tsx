@@ -180,6 +180,8 @@ export interface SettingsProps {
   setModelEnabled?: (providerId: string, modelId: string, enabled: boolean) => Promise<void>;
   setProviderContextWindow?: (providerId: string, contextWindow: number | null) => Promise<void>;
   setModelContextWindow?: (providerId: string, modelId: string, contextWindow: number | null) => Promise<void>;
+  setModelMaxOutput?: (providerId: string, modelId: string, tokens: number | null) => Promise<void>;
+  setGlobalMaxOutput?: (tokens: number | null) => Promise<void>;
   globalContextWindow?: number;
   onSaveGlobalContextWindow?: (tokens: number | null) => Promise<void>;
   deleteProvider?: (providerId: string, force: boolean) => Promise<ProviderDeleteResult>;
@@ -797,7 +799,7 @@ export function Settings(props: SettingsProps) {
               <Show when={props.listModels && props.setModelEnabled}>
                 <h3 class="group-h">模型池</h3>
                 <div class="row">
-                  <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} keepalive={keepalive} fields={fields} saving={saving()} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
+                  <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} setModelMaxOutput={props.setModelMaxOutput} setGlobalMaxOutput={props.setGlobalMaxOutput} keepalive={keepalive} fields={fields} saving={saving()} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
                 </div>
               </Show>
 

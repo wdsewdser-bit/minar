@@ -433,6 +433,18 @@ fn default_thinking_for(levels: &[ThinkingLevel], preferred: ThinkingLevel) -> T
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapabilityTable {
     entries: Vec<ModelCapabilityEntry>,
+    #[serde(default, skip_serializing)]
+    output_defaults: OutputDefaults,
+}
+
+/// 未知模型输出上限兜底值（全局默认，可在设置里修改）/ Fallback output cap for models with no known capability data.
+pub const DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS: u64 = 131_072;
+
+/// 记录兜底值，以及哪些模型的输出上限来自该兜底 / Fallback cap plus the models whose cap came from it.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+struct OutputDefaults {
+    limit: Option<u64>,
+    defaulted: std::collections::BTreeSet<(String, String)>,
 }
 
 #[test]
@@ -843,7 +855,7 @@ impl CapabilityTable {
             });
         }
 
-        Self { entries }
+        Self { entries, output_defaults: OutputDefaults::default() }
     }
 
     /// 按 `provider_id` 与 `model_id`（含折叠基础名或别名）查询能力项。
@@ -913,6 +925,22 @@ impl CapabilityTable {
             }
         }
         updated
+    }
+
+    /// 设置“未知模型默认输出上限”（0 视为恢复内置默认）/ Set the fallback output cap for unknown models.
+    pub fn set_default_max_output_tokens(&mut self, tokens: u64) {
+        self.output_defaults.limit = (tokens > 0).then_some(tokens);
+    }
+
+    /// 当前未知模型默认输出上限 / Current fallback output cap for unknown models.
+    pub fn default_max_output_tokens(&self) -> u64 {
+        self.output_defaults.limit.unwrap_or(DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
+    }
+
+    /// 该模型的输出上限是否来自全局默认（没有已知能力数据）/ Whether this model's cap is the global fallback.
+    pub fn max_output_is_default(&self, provider_id: &str, model_id: &str) -> bool {
+        let canonical = self.get(provider_id, model_id).map_or(model_id, |e| e.model_id.as_str());
+        self.output_defaults.defaulted.contains(&(provider_id.to_owned(), canonical.to_owned()))
     }
 
     /// 注册或覆盖一条模型能力项 / Register or replace a model capability entry.
@@ -1070,12 +1098,17 @@ impl CapabilityTable {
 
         for (base_id, group) in grouped {
             // 优先查找已有的同 provider/model，否则按协议族克隆默认模板或新建动态条目
+            let mut output_defaulted = false;
             let mut entry = if let Some(existing) = self
                 .entries
                 .iter()
                 .find(|e| e.provider_id.as_str() == provider_id && e.model_id == base_id)
                 .cloned()
             {
+                output_defaulted = self
+                    .output_defaults
+                    .defaulted
+                    .contains(&(provider_id.to_owned(), base_id.clone()));
                 existing
             } else if let Some(template) = self.resolve(provider_id, provider_kind, &base_id).cloned()
             {
@@ -1089,7 +1122,14 @@ impl CapabilityTable {
                 cloned.variant_context_windows.clear();
                 cloned
             } else {
-                default_entry_for_kind(provider_id, provider_kind, &base_id, channel_ttl_override)
+                output_defaulted = true;
+                default_entry_for_kind(
+                    provider_id,
+                    provider_kind,
+                    &base_id,
+                    channel_ttl_override,
+                    self.default_max_output_tokens(),
+                )
             };
 
             // 合并变体折叠结果
@@ -1133,6 +1173,7 @@ impl CapabilityTable {
                 }
                 if let Some(mot) = patch.max_output_tokens.filter(|&m| m > 0) {
                     entry.max_output_tokens = mot;
+                    output_defaulted = false;
                     touched = true;
                 }
                 if let Some(levels) = patch.supported_thinking_levels.filter(|l| !l.is_empty()) {
@@ -1176,6 +1217,12 @@ impl CapabilityTable {
             if let Some(ttl) = channel_ttl_override {
                 entry.capabilities.cache_ttl_secs = ttl;
             }
+            let key = (provider_id.to_owned(), entry.model_id.clone());
+            if output_defaulted {
+                self.output_defaults.defaulted.insert(key);
+            } else {
+                self.output_defaults.defaulted.remove(&key);
+            }
             self.register(entry);
         }
     }
@@ -1190,6 +1237,10 @@ impl CapabilityTable {
     ) {
         let base_id = self.get(provider_id, model_id).map_or_else(|| model_id.to_owned(), |e| e.model_id.clone());
         let base_id = base_id.as_str();
+        let mut output_defaulted = self
+            .output_defaults
+            .defaulted
+            .contains(&(provider_id.to_owned(), base_id.to_owned()));
         let mut entry = if let Some(existing) = self
             .entries
             .iter()
@@ -1206,7 +1257,14 @@ impl CapabilityTable {
             cloned.variant_context_windows.clear();
             cloned
         } else {
-            default_entry_for_kind(provider_id, provider_kind, base_id, None)
+            output_defaulted = true;
+            default_entry_for_kind(
+                provider_id,
+                provider_kind,
+                base_id,
+                None,
+                self.default_max_output_tokens(),
+            )
         };
 
         if let Some(name) = patch.display_name.as_ref().filter(|s| !s.trim().is_empty()) {
@@ -1220,6 +1278,7 @@ impl CapabilityTable {
         }
         if let Some(mot) = patch.max_output_tokens.filter(|&m| m > 0) {
             entry.max_output_tokens = mot;
+            output_defaulted = false;
         }
         if let Some(levels) = patch.supported_thinking_levels.as_ref().filter(|l| !l.is_empty()) {
             let levels = entry.routable_levels(levels.iter().copied());
@@ -1240,6 +1299,12 @@ impl CapabilityTable {
             entry.capabilities.cache_ttl_secs = ttl;
         }
         entry.source = ModelCapabilitySource::Override;
+        let key = (provider_id.to_owned(), entry.model_id.clone());
+        if output_defaulted {
+            self.output_defaults.defaulted.insert(key);
+        } else {
+            self.output_defaults.defaulted.remove(&key);
+        }
         self.register(entry);
     }
 
@@ -1395,6 +1460,7 @@ fn default_entry_for_kind(
     provider_kind: &str,
     model_id: &str,
     channel_ttl_override: Option<u64>,
+    default_max_output_tokens: u64,
 ) -> ModelCapabilityEntry {
     let base_ttl = channel_ttl_override.unwrap_or(match provider_kind {
         "claude" | "claude-bridge" | "chatgpt" => 3600,
@@ -1454,7 +1520,9 @@ fn default_entry_for_kind(
     } else {
         0
     };
-    let max_output_tokens = 8_192;
+    // 没有任何已知能力数据的模型：用全局默认输出上限（原先写死 8192，会让 max 档思考被截断）。
+    // Unknown model: use the configurable global default instead of the old hard-coded 8192.
+    let max_output_tokens = default_max_output_tokens;
     ModelCapabilityEntry {
         provider_id: ProviderId::new(provider_id),
         model_id: model_id.to_owned(),
@@ -1571,7 +1639,7 @@ mod tests {
     #[test]
     fn deepseek_models_keep_vision_on_every_kind() {
         for kind in ["anthropic", "responses", "chatgpt", "chat_completions", "deepseek"] {
-            let e = super::default_entry_for_kind("p", kind, "deepseek-v4", None);
+            let e = super::default_entry_for_kind("p", kind, "deepseek-v4", None, DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS);
             assert!(e.supports_vision(), "{kind}");
         }
     }
@@ -1700,7 +1768,7 @@ mod tests {
 
     #[test]
     fn changing_one_builtin_id_updates_openai_moyuu_and_wire_lists() {
-        let mut table = CapabilityTable { entries: openai_capability_rows(
+        let mut table = CapabilityTable { output_defaults: OutputDefaults::default(), entries: openai_capability_rows(
             "gpt-6.2-sol", None, true, 384_000, 32_768,
             OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true }, 900,
         ) };
@@ -1800,4 +1868,60 @@ mod tests {
             assert_eq!(entry.max_output_tokens, 128_000);
         }
     }
+
+    fn unknown_table(default: Option<u64>) -> CapabilityTable {
+        let mut table = CapabilityTable::default();
+        if let Some(n) = default {
+            table.set_default_max_output_tokens(n);
+        }
+        table.register_or_fold_provider_models(
+            "custom", "chat_completions", &["@preset/dsk".into()], &BTreeMap::new(), None,
+        );
+        table
+    }
+
+    #[test]
+    fn unknown_model_gets_128k_output_default() {
+        let table = unknown_table(None);
+        let cap = table.get("custom", "@preset/dsk").unwrap();
+        assert_eq!(cap.max_output_tokens, 131_072);
+        assert!(table.max_output_is_default("custom", "@preset/dsk"));
+    }
+
+    #[test]
+    fn global_output_default_change_takes_effect() {
+        let table = unknown_table(Some(65_536));
+        assert_eq!(table.get("custom", "@preset/dsk").unwrap().max_output_tokens, 65_536);
+        assert_eq!(table.default_max_output_tokens(), 65_536);
+    }
+
+    #[test]
+    fn per_model_override_beats_global_default() {
+        let mut table = unknown_table(Some(65_536));
+        table.apply_override("custom", "chat_completions", "@preset/dsk", &ModelCapabilityOverride {
+            max_output_tokens: Some(32_000), ..Default::default()
+        });
+        assert_eq!(table.get("custom", "@preset/dsk").unwrap().max_output_tokens, 32_000);
+        assert!(!table.max_output_is_default("custom", "@preset/dsk"));
+    }
+
+    #[test]
+    fn known_and_dynamic_models_ignore_global_default() {
+        let mut table = CapabilityTable::default();
+        table.set_default_max_output_tokens(999_999);
+        let known = table.entries().iter().find(|e| e.provider_id.as_str() == "openai").cloned();
+        let mut dynamic = BTreeMap::new();
+        dynamic.insert("dyn-model".to_owned(), DynamicModelCapabilities {
+            max_output_tokens: Some(4_096), ..Default::default()
+        });
+        table.register_or_fold_provider_models("custom", "chat_completions", &["dyn-model".into()], &dynamic, None);
+        assert_eq!(table.get("custom", "dyn-model").unwrap().max_output_tokens, 4_096);
+        assert!(!table.max_output_is_default("custom", "dyn-model"));
+        if let Some(k) = known {
+            let cap = table.get("openai", &k.model_id).unwrap();
+            assert_eq!(cap.max_output_tokens, k.max_output_tokens);
+            assert!(!table.max_output_is_default("openai", &k.model_id));
+        }
+    }
+
 }

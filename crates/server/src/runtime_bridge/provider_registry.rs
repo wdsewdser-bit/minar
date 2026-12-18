@@ -400,6 +400,7 @@ impl ProviderRegistry {
     /// 物理能力表快照（仅 Builtin + Dynamic，不含用户覆盖）。
     pub fn physical_capability_table(&self) -> CapabilityTable {
         let mut table = CapabilityTable::default();
+        table.set_default_max_output_tokens(self.global_default_max_output_tokens());
         let entries = self.list_entries();
         let keepalive_providers = self
             .cache_keepalive
@@ -566,6 +567,17 @@ impl ProviderRegistry {
             v["supported_thinking_levels"] = json!(cap.supported_thinking_levels);
             v["default_cache_ttl_secs"] = json!(cap.default_cache_ttl_secs());
             v["source"] = json!(cap.source);
+            // 输出上限：按模型覆盖 > 已知能力 > 全局默认 / Output cap: per-model override > known capability > global default.
+            let ovr = self.model_max_output_override(item.provider_id.as_str(), &item.model_id);
+            v["max_output_tokens"] = json!(cap.max_output_tokens);
+            v["max_output_override"] = json!(ovr);
+            v["max_output_source"] = json!(if ovr.is_some() {
+                "override"
+            } else if table.max_output_is_default(item.provider_id.as_str(), &item.model_id) {
+                "default"
+            } else {
+                "known"
+            });
             if let Some(prices) = &cap.prices {
                 v["prices"] = json!(prices);
             }
@@ -761,6 +773,7 @@ impl RuntimeService {
             "source": "config",
             "stale": false,
             "global_context_window": global_window,
+            "global_max_output_tokens": self.registry.global_default_max_output_tokens(),
             "provider_windows": provider_windows,
         })
     }

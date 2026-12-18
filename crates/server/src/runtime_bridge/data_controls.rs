@@ -63,7 +63,7 @@ impl RuntimeService {
             if let Some(cw) = patch.context_window {
                 crate::runtime_bridge::context_usage::validate_context_window(cw)?;
             }
-            if patch.max_output_tokens == Some(0) || patch.prices.as_ref().is_some_and(|p| !p.valid()) {
+            if patch.max_output_tokens.is_some_and(|n| crate::runtime_bridge::context_usage::validate_output_tokens(n).is_err()) || patch.prices.as_ref().is_some_and(|p| !p.valid()) {
                 return Err(Error::invalid());
             }
             if let Some(prev) = existing_override.as_ref() {
@@ -123,7 +123,11 @@ impl RuntimeService {
             "capability": cap,
             "context_window": resolved.tokens,
             "context_window_source": resolved.source.as_str(),
-            "context_window_override": cw_override
+            "context_window_override": cw_override,
+            "max_output_tokens": cap.as_ref().map(|c| c.max_output_tokens),
+            "max_output_override": self.registry.model_max_output_override(provider, &model),
+            "max_output_source": if self.registry.model_max_output_override(provider, &model).is_some() { "override" }
+                else if table.max_output_is_default(provider, &model) { "default" } else { "known" }
         }))
     }
     pub async fn provider_set_context_window(&self, device: &Device, params: Value) -> Result<Value> {

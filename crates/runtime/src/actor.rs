@@ -3578,7 +3578,9 @@ where
         if self.pending_turns.is_empty() { return None; }
         let usage = turn.last_usage.as_ref().map(compute_handoff_input_usage).map_or(0, |u| u.total_input_tokens);
         let budget = window.map_or(MAX_STEP_INPUT_BYTES, |limit| {
-            limit.saturating_sub(base_estimate.max(usage)).saturating_sub(turn.request.max_output_tokens)
+            // 输出预留最多占窗口一半：默认输出上限 128k 时，256k 窗口仍有余量，小窗口不会被预留吃光。
+            // Reserve at most half the window for output so a 128k default cannot starve small windows.
+            limit.saturating_sub(base_estimate.max(usage)).saturating_sub(turn.request.max_output_tokens.min(limit / 2))
                 .min(MAX_STEP_INPUT_BYTES as u64) as usize
         });
         let mut selected = Vec::new();

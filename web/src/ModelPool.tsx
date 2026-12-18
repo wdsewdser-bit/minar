@@ -12,6 +12,7 @@ import {
 import { modelLabel } from "./providerCore.ts";
 import { fmtTokens, parseContextWindowInput } from "./turnCore.ts";
 import { Icon, Popover, Toggle } from "./ui.tsx";
+import { DEFAULT_OUTPUT_TOKENS, formatOutputLimit, outputSourceLabel, parseOutputLimitInput } from "./outputLimitCore.ts";
 
 /** 启用开关的错误码转成可操作的中文 / Actionable Chinese text for model.set_enabled errors. */
 export function modelToggleError(err: unknown): string {
@@ -37,6 +38,10 @@ export function ModelPoolDropdown(props: {
   setEnabled: (providerId: string, modelId: string, enabled: boolean) => Promise<void>;
   setProviderContextWindow?: (providerId: string, contextWindow: number | null) => Promise<void>;
   setModelContextWindow?: (providerId: string, modelId: string, contextWindow: number | null) => Promise<void>;
+  /** 保存某模型单独输出上限；null 清除 / Save a per-model output limit; null clears. */
+  setModelMaxOutput?: (providerId: string, modelId: string, tokens: number | null) => Promise<void>;
+  /** 保存全局默认输出上限；null 恢复默认 128k / Save the global default output limit; null restores 128k. */
+  setGlobalMaxOutput?: (tokens: number | null) => Promise<void>;
   fields: FieldDrafts;
   saving: boolean;
   keepalive: ReturnType<typeof createKeepaliveDraft>;
@@ -45,6 +50,7 @@ export function ModelPoolDropdown(props: {
 }) {
   const [items, setItems] = createSignal<ModelPoolItem[] | null>(null);
   const [globalWindow, setGlobalWindow] = createSignal<number>(256_000);
+  const [globalOutput, setGlobalOutput] = createSignal<number>(DEFAULT_OUTPUT_TOKENS);
   const [providerWindows, setProviderWindows] = createSignal<Record<string, ProviderWindowInfo>>({});
   const keepalive = createMemo(props.keepalive.preview);
   void props.keepalive.load();
@@ -59,6 +65,7 @@ export function ModelPoolDropdown(props: {
       } else {
         setItems(res.items ?? []);
         if (typeof res.global_context_window === "number") setGlobalWindow(res.global_context_window);
+        if (typeof res.global_max_output_tokens === "number") setGlobalOutput(res.global_max_output_tokens);
         if (res.provider_windows) setProviderWindows(res.provider_windows);
       }
       setLoadError("");
@@ -101,6 +108,22 @@ export function ModelPoolDropdown(props: {
     setError("");
     props.fields.edit("provider:" + provider, provider + " 通用上下文上限", providerWindows()[provider]?.context_window ?? null,
       parsed.value, () => props.setProviderContextWindow!(provider, parsed.value), modelToggleError);
+  };
+  const modelOutput = (m: ModelPoolItem) => props.fields.read("output:" + modelKey(m), m.max_output_override ?? null);
+  const saveModelOutput = (m: ModelPoolItem, raw: string) => {
+    const parsed = parseOutputLimitInput(raw);
+    if (!parsed.ok) { setError(m.model_id + "：" + parsed.error); return; }
+    setError("");
+    props.fields.edit("output:" + modelKey(m), m.model_id + " 输出上限", m.max_output_override ?? null,
+      parsed.value, () => props.setModelMaxOutput!(m.provider_id, m.model_id, parsed.value), modelToggleError);
+  };
+  const globalOutputValue = () => props.fields.read("output:global", globalOutput() === DEFAULT_OUTPUT_TOKENS ? null : globalOutput());
+  const saveGlobalOutput = (raw: string) => {
+    const parsed = parseOutputLimitInput(raw);
+    if (!parsed.ok) { setError("默认输出上限：" + parsed.error); return; }
+    setError("");
+    const saved = globalOutput() === DEFAULT_OUTPUT_TOKENS ? null : globalOutput();
+    props.fields.edit("output:global", "默认输出上限", saved, parsed.value, () => props.setGlobalMaxOutput!(parsed.value), modelToggleError);
   };
   const saveModelWindow = (m: ModelPoolItem, raw: string) => {
     const parsed = parseContextWindowInput(raw);
@@ -193,6 +216,24 @@ export function ModelPoolDropdown(props: {
         {() => (
           <div class="pool-panel">
             <input class="mt-search" type="search" aria-label="搜索模型" placeholder="搜索模型或供应商" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+            <Show when={props.setGlobalMaxOutput}>
+              <div class="pool-output-default">
+                <label for="pool-default-output">默认输出上限</label>
+                <input
+                  id="pool-default-output"
+                  class="ctx-win-input"
+                  type="text"
+                  aria-label="默认输出上限"
+                  title="仅作用于没有已知输出上限数据的模型；单个模型可在下方单独设置（支持 k 后缀，留空恢复 128k）"
+                  placeholder={formatOutputLimit(DEFAULT_OUTPUT_TOKENS)}
+                  value={formatOutputLimit(globalOutputValue())}
+                  disabled={props.saving}
+                  onBlur={(e) => saveGlobalOutput(e.currentTarget.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveGlobalOutput(e.currentTarget.value); } }}
+                />
+                <span class="muted">当前 {fmtTokens(globalOutput())}；优先级：模型单独设置 &gt; 已知能力 &gt; 此默认值</span>
+              </div>
+            </Show>
             <Show when={error()}><p class="inline-alert" role="alert"><Icon name="alert" size={14} />{error()}</p></Show>
             <Show when={loadError()}><p class="inline-alert" role="alert">读取失败：{loadError()}</p></Show>
             <div class="pool-list">
@@ -278,6 +319,20 @@ export function ModelPoolDropdown(props: {
                                 onBlur={(e) => void saveModelWindow(m, e.currentTarget.value)}
                                 onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void saveModelWindow(m, e.currentTarget.value); } }}
                               />
+                            </Show>
+                            <Show when={props.setModelMaxOutput}>
+                              <input
+                                class="ctx-win-input"
+                                type="text"
+                                aria-label={`${m.model_id} 输出上限`}
+                                title={`模型单独输出上限（支持 k 后缀，留空使用${m.max_output_override == null ? "当前来源" : "已知能力/全局默认"}）。当前生效 ${fmtTokens(m.max_output_tokens)}，来源：${outputSourceLabel(m.max_output_source)}`}
+                                placeholder={`输出 ${fmtTokens(m.max_output_tokens)}`}
+                                value={formatOutputLimit(modelOutput(m))}
+                                disabled={props.saving}
+                                onBlur={(e) => saveModelOutput(m, e.currentTarget.value)}
+                                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); saveModelOutput(m, e.currentTarget.value); } }}
+                              />
+                              <span class="tag" data-testid="output-source">输出 {fmtTokens(m.max_output_tokens)} · {outputSourceLabel(m.max_output_source)}</span>
                             </Show>
                             <Show when={props.keepalive.canSave() && Boolean(keepalive())}>
                               <span class="pool-ka-group">
