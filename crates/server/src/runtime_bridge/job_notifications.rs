@@ -6,6 +6,7 @@ use harness_store::JobNotificationRecord;
 use rusqlite::OptionalExtension;
 use harness_types::{tiers::{ModelSelector, OverrideDuration}, JobNotificationPayload, MessageId};
 use std::collections::BTreeSet;
+use std::sync::atomic::AtomicU32;
 use tokio::sync::mpsc;
 
 impl RuntimeService {
@@ -57,6 +58,42 @@ struct Drain {
     features: Arc<Mutex<HarnessFeatures>>,
     /// Notification IDs admitted by either loop and not yet settled.
     inflight: Mutex<BTreeSet<String>>,
+    /// A delayed re-wake for a skipped resume cue is pending (at most one per session).
+    retry_armed: Arc<AtomicBool>,
+    retry_attempt: AtomicU32,
+}
+
+/// Resume cues are retried until this long after creation.
+const RETRY_WINDOW_MS: i64 = 30 * 60_000;
+
+pub(super) fn backoff(attempt: u32, base_ms: u64, cap_ms: u64) -> Duration {
+    Duration::from_millis(base_ms.saturating_mul(1u64 << attempt.min(16)).min(cap_ms))
+}
+
+/// 1s, 2s, 4s ... capped at 30s (shortened under test).
+fn retry_delay(attempt: u32) -> Duration {
+    if cfg!(test) { backoff(attempt, 20, 100) } else { backoff(attempt, 1_000, 30_000) }
+}
+
+/// Best-effort diagnosis of why admission declined a resume cue, for the server log.
+fn admission_skip_reason(store: &Store, sid: &str, row: &JobNotificationRecord) -> String {
+    let diag = || -> Result<String> {
+        if store.read_with(|c| harness_store::job_notifications::job_wakes_paused(c, sid))? { return Ok("job_wake_paused".into()); }
+        if row.kind == "deploy.continue" {
+            let source = serde_json::from_str::<Value>(&row.payload)?["source_run"].as_str().unwrap_or_default().to_owned();
+            let (terminal, state, later): (Option<i64>, Option<String>, i64) = store.read_with(|c| Ok((
+                c.query_row("SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished'", (sid, &source), |r| r.get(0))?,
+                c.query_row("SELECT state FROM session WHERE id=?1", [sid], |r| r.get(0)).ok(),
+                c.query_row("SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type IN ('run.started','input.uncertain')
+                    AND seq>COALESCE((SELECT MAX(seq) FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.finished'),1<<60)", (sid, &source), |r| r.get(0))?,
+            )))?;
+            if terminal.is_none() { return Ok("terminal_missing".into()); }
+            let state = state.unwrap_or_default();
+            if state != "idle" || later > 0 { return Ok(format!("not_fresh(state={state})")); }
+        }
+        Ok("route_or_quota_blocked".into())
+    };
+    diag().unwrap_or_else(|e| format!("unknown({e})"))
 }
 
 /// Which pending notices one delivery round may admit.
@@ -142,28 +179,41 @@ impl Drain {
             }
         }
         if !finished.is_empty() { groups.push(finished); }
+        // A hot-deploy or quota resume cue can be woken before its actor is idle or its source terminal is durable.
+        // Nothing else is guaranteed to wake the worker again, so retry such a cue for a bounded time.
+        let mut retry = false;
         for rows in groups {
+            let cue = matches!(rows[0].kind.as_str(), "quota.resume" | "deploy.continue");
+            let resumable = cue && auth::now_ms() - rows[0].created_at < RETRY_WINDOW_MS;
+            let (cue_id, cue_kind) = (rows[0].id.clone(), rows[0].kind.clone());
+            let skipped = |reason: &str| if cue {
+                eprintln!("job wake skipped: session={sid} notification={cue_id} kind={cue_kind} reason={reason}");
+            };
             let gate = self.update_gate.lock().await;
-            if self.hot_drain.load(Ordering::Acquire) || self.rewinding.lock().unwrap().contains(sid) { break; }
+            if self.hot_drain.load(Ordering::Acquire) || self.rewinding.lock().unwrap().contains(sid) {
+                skipped(if self.hot_drain.load(Ordering::Acquire) { "hot_drain" } else { "rewinding" });
+                break;
+            }
             let rows: Vec<_> = if rows[0].kind == "quota.resume" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { skipped("not_ready"); retry |= resumable; continue; }
                 let children: BTreeSet<_> = store.pending_subagent_notifications(sid, auth::now_ms())?
                     .into_iter().map(|child| child.id).collect();
                 let inflight = self.inflight.lock().unwrap().clone();
                 let pending = self.pending(Scope::All)?;
                 let Some(resume) = pending.iter().find(|row| row.id == rows[0].id && !inflight.contains(&row.id)).cloned()
-                    else { continue; };
+                    else { skipped("inflight_or_gone"); continue; };
                 std::iter::once(resume).chain(pending.into_iter().filter(|row| !inflight.contains(&row.id)
                     && ((row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind)) || children.contains(&row.id)))).collect()
             } else if rows[0].kind == "deploy.continue" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { skipped("not_ready"); retry |= resumable; continue; }
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
                 if self.registry.chatgpt.current_account_key().as_deref() != payload["account"].as_str() {
                     let id = rows[0].id.clone();
                     store.write_with(move |tx, _| harness_store::mark_job_notification_delivered_in_tx(tx, &id, auth::now_ms()).map(|_| ()))?;
+                    skipped("account_mismatch");
                     continue;
                 }
-                if self.inflight.lock().unwrap().contains(&rows[0].id) { continue; }
+                if self.inflight.lock().unwrap().contains(&rows[0].id) { skipped("inflight"); continue; }
                 rows
             } else if rows[0].kind == "job.subagent" {
                 let children = store.pending_subagent_notifications(sid, auth::now_ms())?;
@@ -209,6 +259,8 @@ impl Drain {
             if !available { break; }
             let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
             let Some(request) = accept_notifications(store, &self.dispatcher, &rows, route)? else {
+                if cue { skipped(&admission_skip_reason(store, sid, &rows[0])); }
+                retry |= resumable;
                 continue;
             };
             let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
@@ -233,6 +285,18 @@ impl Drain {
             { let mut inflight = self.inflight.lock().unwrap(); for id in &ids { inflight.remove(id); } }
             settled?;
             if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { break; }
+        }
+        if !retry {
+            self.retry_attempt.store(0, Ordering::Release);
+        } else if !self.retry_armed.swap(true, Ordering::AcqRel) {
+            // One pending retry per session; each skipped round backs off further.
+            let delay = retry_delay(self.retry_attempt.fetch_add(1, Ordering::AcqRel));
+            let (jobs, armed) = (self.jobs.clone(), Arc::clone(&self.retry_armed));
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                armed.store(false, Ordering::Release);
+                jobs.wake_notifications();
+            });
         }
         Ok(())
     }
@@ -276,6 +340,8 @@ impl NotificationWorker {
             jobs,
             features,
             inflight: Mutex::new(BTreeSet::new()),
+            retry_armed: Arc::new(AtomicBool::new(false)),
+            retry_attempt: AtomicU32::new(0),
         });
         #[cfg(test)]
         let (round_tx, rounds) = tokio::sync::watch::channel(0);
@@ -1012,6 +1078,7 @@ mod tests {
             submissions: f.service.pending_submissions.clone(), update_gate: f.service.update_gate.clone(),
             rewinding: f.service.rewinding.clone(), sid: sid.clone(), handle: handle.clone(),
             jobs: jobs.clone(), features: runner.features.clone(), inflight: Default::default(),
+            retry_armed: Default::default(), retry_attempt: Default::default(),
         };
         tokio::time::timeout(Duration::from_secs(5), async {
             while jobs.keeper_daemon(&id).unwrap().borrow().state == harness_types::events::DaemonState::Running {
