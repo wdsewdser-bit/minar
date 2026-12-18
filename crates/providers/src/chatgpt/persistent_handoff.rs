@@ -16,6 +16,8 @@ pub struct PersistentHandoff {
     epoch: u64,
     catalog: Vec<Value>,
     threshold: u8,
+    /// Chosen only because no subscription account has quota: the target runs on credits.
+    credits: bool,
 }
 
 impl PersistentHandoff {
@@ -85,7 +87,7 @@ impl ChatGptSession {
         accounts.auto_rotate
             && accounts.active().is_some_and(|account| {
                 account.record.key == key
-                    && account.eligible(quota_now_ms())
+                    && accounts.usable(account, quota_now_ms())
                     && self.persistent_policy_for(account).is_some()
             })
     }
@@ -150,13 +152,13 @@ impl ChatGptSession {
         F: FnMut(Account) -> Fut,
         Fut: std::future::Future<Output = Result<Value, AuthError>>,
     {
-        let (mut candidates, epoch) = {
+        let (mut candidates, epoch, credits) = {
             let accounts = self.accounts.lock().unwrap();
             if !accounts.auto_rotate || accounts.active.as_deref() != Some(source) {
                 return None;
             }
             let now = quota_now_ms();
-            let candidates: Vec<_> = accounts
+            let mut candidates: Vec<_> = accounts
                 .entries
                 .iter()
                 .filter(|a| {
@@ -165,8 +167,18 @@ impl ChatGptSession {
                         && below_threshold(a, now, threshold)
                 })
                 .map(|a| (a.usage_pressure(now).unwrap_or(100.0), a.clone()))
-                .collect();
-            (candidates, self.discovery_epoch.load(Ordering::Acquire))
+                .collect::<Vec<_>>();
+            // Credits only when the source itself cannot continue and no subscription account can take over.
+            let mut credits = false;
+            if candidates.is_empty() && accounts.credits_fallback
+                && accounts.entries.iter().find(|a| a.record.key == source).is_some_and(|s| !accounts.usable(s, now))
+            {
+                candidates = accounts.entries.iter()
+                    .filter(|a| a.record.key != source && !blocked.contains(&a.record.key) && a.credits_ok(now))
+                    .map(|a| (100.0, a.clone())).collect();
+                credits = !candidates.is_empty();
+            }
+            (candidates, self.discovery_epoch.load(Ordering::Acquire), credits)
         };
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
         // Bound the whole catalog pass as well as each account. No inference probes.
@@ -193,6 +205,7 @@ impl ChatGptSession {
                     epoch,
                     catalog: catalog.clone(),
                     threshold,
+                    credits,
                 });
             }
         }
@@ -219,7 +232,8 @@ impl ChatGptSession {
             .entries
             .iter()
             .find(|a| Arc::ptr_eq(&a.auth, &reservation.target.auth))
-            .filter(|t| below_threshold(t, quota_now_ms(), reservation.threshold))
+            .filter(|t| below_threshold(t, quota_now_ms(), reservation.threshold)
+                || (reservation.credits && accounts.credits_fallback && t.credits_ok(quota_now_ms())))
         else {
             return Ok(false);
         };

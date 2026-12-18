@@ -623,7 +623,7 @@ async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
 #[harness_fixture_test::test]
 async fn settings_are_enabled_by_default_and_patch_persisted() {
     let f = Fixture::new();
-    let defaults = json!({"config":{"enabled":true,"threshold_percent":90}});
+    let defaults = json!({"config":{"enabled":true,"threshold_percent":90,"credits_fallback":false}});
     assert_eq!(f.service.quota_automation_get().unwrap(), defaults);
     assert!(f
         .service
@@ -635,9 +635,12 @@ async fn settings_are_enabled_by_default_and_patch_persisted() {
     f.service
         .quota_automation_set(&f.admin, json!({"config":{"threshold_percent":93}}))
         .unwrap();
+    f.service
+        .quota_automation_set(&f.admin, json!({"config":{"credits_fallback":true}}))
+        .unwrap();
     assert_eq!(
         f.restart().quota_automation_get().unwrap(),
-        json!({"config":{"enabled":false,"threshold_percent":93}})
+        json!({"config":{"enabled":false,"threshold_percent":93,"credits_fallback":true}})
     );
     f.shutdown().await;
 }
