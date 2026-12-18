@@ -16,6 +16,7 @@ export interface ChatGptAccount {
   workspace_name: string | null;
   cooldown_until: number | null;
   cooldown_estimated: boolean;
+  using_credits?: boolean;
   quota: { windows: { limit_id: string; window_minutes: number; used_percent: number; reset_at_ms: number | null }[] };
 }
 

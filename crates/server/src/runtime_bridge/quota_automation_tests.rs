@@ -623,7 +623,7 @@ async fn chatgpt_quota_wrap_is_ignored_after_account_switch_but_resume_runs() {
 #[harness_fixture_test::test]
 async fn settings_are_enabled_by_default_and_patch_persisted() {
     let f = Fixture::new();
-    let defaults = json!({"config":{"enabled":true,"threshold_percent":90}});
+    let defaults = json!({"config":{"enabled":true,"threshold_percent":90,"credits_fallback":false}});
     assert_eq!(f.service.quota_automation_get().unwrap(), defaults);
     assert!(f
         .service
@@ -635,9 +635,12 @@ async fn settings_are_enabled_by_default_and_patch_persisted() {
     f.service
         .quota_automation_set(&f.admin, json!({"config":{"threshold_percent":93}}))
         .unwrap();
+    f.service
+        .quota_automation_set(&f.admin, json!({"config":{"credits_fallback":true}}))
+        .unwrap();
     assert_eq!(
         f.restart().quota_automation_get().unwrap(),
-        json!({"config":{"enabled":false,"threshold_percent":93}})
+        json!({"config":{"enabled":false,"threshold_percent":93,"credits_fallback":true}})
     );
     f.shutdown().await;
 }
@@ -1362,4 +1365,46 @@ async fn persistent_quota_only_an_acknowledged_ultra_root_wrap_allows_the_bounda
     assert_eq!(wait_reset(&rt.store,&sid),Some(reset));
     assert_eq!(f.model.requests.lock().unwrap().len(),1);
     f.shutdown().await;
+}
+
+/// Persistent run bound to a full account; returns (quota_notice rows, wait reset) after one tick.
+async fn credits_persistent_tick(fallback: bool, credits: bool, alternate: bool, switch: bool) -> (i64, Option<i64>) {
+    let f = Fixture::new();
+    let rt = &f.service;
+    let reg = rt.registry.clone();
+    reg.chatgpt.set_test_account("source");
+    reg.chatgpt.set_test_quota_alternate(alternate);
+    if fallback {
+        rt.quota_automation_set(&f.admin, json!({"config":{"credits_fallback":true}})).unwrap();
+    }
+    let sid = persistent_session(&f, "native-credits");
+    let (_, gate) = start_pinned(&f, &sid, "continue-long-work").await;
+    let now = auth::now_ms();
+    let reset = (now / 1000 + 600) * 1000;
+    reg.chatgpt.test_quota().lock().unwrap().observe_usage(&json!({
+        "credits":{"has_credits":credits,"unlimited":false,"balance":"5"},
+        "rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_at":reset/1000}}
+    }), now);
+    let account = gpt_account(&rt.registry).unwrap();
+    rt.quota_tick_with_switch(now, switch.then_some(account.as_str())).unwrap();
+    let owner = sid.clone();
+    let rows = rt.store.read_with(|db| Ok(db.query_row("SELECT count(*) FROM quota_notice WHERE session_id=?1", [&owner], |r| r.get::<_, i64>(0))?)).unwrap();
+    let wait = wait_reset(&rt.store, &sid);
+    gate.notify_one();
+    f.shutdown().await;
+    (rows, wait)
+}
+
+#[harness_fixture_test::test]
+async fn persistent_run_on_credits_stays_until_subscription_recovers() {
+    // Switch off: a full account stops the run exactly as before, credits or not.
+    assert_eq!(credits_persistent_tick(false, true, false, false).await.0, 1);
+    // Switch on, credits, no subscription account with quota: keep running on credits.
+    assert_eq!(credits_persistent_tick(true, true, false, false).await, (0, None));
+    // Switch on but credits unknown/none: the run stops.
+    assert_eq!(credits_persistent_tick(true, false, false, false).await.0, 1);
+    // Switch on, on credits, a subscription account recovered: wrap up for a switch-back.
+    let (rows, wait) = credits_persistent_tick(true, true, true, true).await;
+    assert_eq!(rows, 1);
+    assert!(wait.is_some());
 }

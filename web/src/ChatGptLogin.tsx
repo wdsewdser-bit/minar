@@ -82,6 +82,7 @@ export function ChatGptLogin(props: { action: ChatGptAction; canManage: boolean;
           <Show when={account.display_name && account.email}><div class="row-d">{account.email}</div></Show>
           <Show when={account.needs_login}><div class="row-d">此账号需要重新登录，暂不作为自动轮换目标。</div></Show>
           <Show when={account.cooldown_until}>{until => <div class="row-d">冷却至 {new Date(until()).toLocaleString()}{account.cooldown_estimated ? "（本地估计）" : ""}</div>}</Show>
+          <Show when={account.using_credits}><div class="row-d">订阅额度已用尽，当前正在使用积分</div></Show>
           <div class="row-d chatgpt-quota-windows">
             <span>{chatGptWindowLabel(account, 300)}</span>
             <span>{chatGptWindowLabel(account, 10080)}</span>

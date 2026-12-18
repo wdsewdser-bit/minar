@@ -40,6 +40,8 @@ struct Account {
     quota: Arc<Mutex<QuotaSnapshot>>,
     usage_attempt: Arc<AtomicU64>,
     needs_login: Arc<AtomicBool>,
+    /// The backend refused a request although credits were reported: ignore credits until then.
+    credits_denied_until: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Account {
@@ -61,6 +63,14 @@ impl Account {
     fn eligible(&self, now: i64) -> bool {
         !self.needs_login.load(Ordering::Acquire) && self.cooldown(now).is_none()
             && self.usage_pressure(now).is_none_or(|used| used < 100.0)
+    }
+
+    /// Credits explicitly reported usable recently; unknown or stale never counts.
+    fn credits_ok(&self, now: i64) -> bool {
+        !self.needs_login.load(Ordering::Acquire)
+            && now >= self.credits_denied_until.load(Ordering::Acquire)
+            && self.quota.lock().unwrap().credits.as_ref()
+                .is_some_and(|c| c.usable() && (0..=3_600_000).contains(&now.saturating_sub(c.observed_at_ms)))
     }
 
     fn quota_reset(&self, now: i64) -> Option<i64> {
@@ -88,10 +98,12 @@ struct Accounts {
     active: Option<String>,
     auto_rotate: bool,
     fast_mode: FastMode,
+    /// Runtime-only switch (server settings): use credit-bearing accounts when no subscription quota is left.
+    credits_fallback: bool,
 }
 impl Default for Accounts {
     fn default() -> Self {
-        Self { entries: vec![], active: None, auto_rotate: true, fast_mode: FastMode::default() }
+        Self { entries: vec![], active: None, auto_rotate: true, fast_mode: FastMode::default(), credits_fallback: false }
     }
 }
 impl Accounts {
@@ -101,6 +113,18 @@ impl Accounts {
     /// Choose only from configured accounts. Prefer a fresh low reading over an
     /// unknown one; ties retain the user's configured order.
     fn alternate(&self, failed: &Account, now: i64) -> Option<&Account> {
+        self.alternate_subscription(failed, now).or_else(|| self.alternate_credits(failed, now))
+    }
+    /// Only reachable when the switch is on: an account with explicit credits, in configured order.
+    fn alternate_credits(&self, failed: &Account, now: i64) -> Option<&Account> {
+        if !self.credits_fallback { return None; }
+        self.entries.iter().find(|a| a.record.key != failed.record.key && a.credits_ok(now))
+    }
+    /// Subscription quota or credits keep this account usable (credits only with the switch on).
+    fn usable(&self, account: &Account, now: i64) -> bool {
+        account.eligible(now) || (self.credits_fallback && account.credits_ok(now))
+    }
+    fn alternate_subscription(&self, failed: &Account, now: i64) -> Option<&Account> {
         self.entries.iter()
             .filter(|candidate| candidate.record.key != failed.record.key && candidate.eligible(now))
             .map(|candidate| (candidate, candidate.usage_pressure(now).unwrap_or(f64::INFINITY)))
@@ -208,7 +232,7 @@ impl ChatGptSession {
             auth,
             quota: Default::default(),
             usage_attempt: Default::default(),
-            needs_login: Default::default(),
+            needs_login: Default::default(), credits_denied_until: Default::default(),
         })
     }
 
@@ -422,10 +446,59 @@ impl ChatGptSession {
         let accounts = self.accounts.lock().unwrap();
         let now = quota_now_ms();
         if accounts.auto_rotate {
-            accounts.entries.iter().any(|account| account.eligible(now))
+            accounts.entries.iter().any(|account| accounts.usable(account, now))
         } else {
-            accounts.active().is_some_and(|account| account.eligible(now))
+            accounts.active().is_some_and(|account| accounts.usable(account, now))
         }
+    }
+
+    /// Server setting `credits_fallback`; off keeps behaviour identical to before.
+    pub fn set_credits_fallback(&self, on: bool) {
+        self.accounts.lock().unwrap().credits_fallback = on;
+    }
+
+    /// The active account is currently being used on credits (switch on, no subscription quota).
+    pub fn active_on_credits(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.test_account.lock().unwrap().is_some() { return self.test_on_credits(); }
+        let accounts = self.accounts.lock().unwrap();
+        let now = quota_now_ms();
+        accounts.active().is_some_and(|a| Self::on_credits(&accounts, a, now))
+    }
+
+    /// On credits and a subscription account has quota again: a persistent run should wrap up and switch back.
+    pub fn credits_switch_back_ready(&self) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.test_account.lock().unwrap().is_some() {
+            return self.test_on_credits() && self.test_quota_alternate.load(Ordering::Relaxed);
+        }
+        let accounts = self.accounts.lock().unwrap();
+        let now = quota_now_ms();
+        accounts.active().is_some_and(|a| Self::on_credits(&accounts, a, now) && accounts.alternate_subscription(a, now).is_some())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn test_on_credits(&self) -> bool {
+        let quota = self.test_quota.lock().unwrap();
+        self.accounts.lock().unwrap().credits_fallback
+            && quota.credits.as_ref().is_some_and(|c| c.usable())
+            && quota.windows.iter().any(|w| w.used_percent >= 100.0)
+    }
+
+    /// A quota rejection although credits were reported: stop trusting them until the estimated recovery.
+    fn deny_credits(&self, failed: &Account, message: &str, retry_after_ms: Option<u64>) {
+        let now = quota_now_ms();
+        if !self.accounts.lock().unwrap().credits_fallback || !failed.credits_ok(now) { return; }
+        let until = crate::quota_reset_from_message(message, now)
+            .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
+            .or_else(|| failed.quota_reset(now))
+            .unwrap_or_else(|| now.saturating_add(crate::quota_backoff_ms(1)));
+        failed.credits_denied_until.store(until, Ordering::Release);
+    }
+
+    /// True when the switch is on, this account has no subscription quota and runs on credits.
+    fn on_credits(accounts: &Accounts, account: &Account, now: i64) -> bool {
+        accounts.credits_fallback && !account.eligible(now) && account.credits_ok(now)
     }
 
     pub fn current_account_key(&self) -> Option<String> {
@@ -466,6 +539,7 @@ impl ChatGptSession {
             "quota": *a.quota.lock().unwrap(),
             "cooldown_until": cooldown.map(|c| c.until),
             "cooldown_estimated": cooldown.is_some_and(|c| c.estimated),
+            "using_credits": Self::on_credits(&accounts, a, now) && Some(&a.record.key) == accounts.active.as_ref(),
         })}).collect();
         Ok(json!({"logged_in": accounts.active.is_some(), "login_state": *self.login_state.lock().unwrap(), "models": self.models(), "accounts": list, "auto_rotate": accounts.auto_rotate, "fast_mode": accounts.fast_mode}))
     }
@@ -713,9 +787,12 @@ impl ChatGptSession {
         if !accounts.auto_rotate { return Ok(()); }
         let now = quota_now_ms();
         let Some(active) = accounts.active() else { return Ok(()); };
-        let Some(used) = active.usage_pressure(now).filter(|used| *used >= 90.0) else { return Ok(()); };
-        if let Some(next) = accounts.alternate(active, now)
-            .filter(|a| a.usage_pressure(now).is_some_and(|pressure| pressure < used))
+        // Running on credits: go back to a subscription account as soon as one has quota again.
+        let back = if Self::on_credits(&accounts, active, now) { accounts.alternate_subscription(active, now) } else { None };
+        let used = active.usage_pressure(now).filter(|used| *used >= 90.0);
+        if used.is_none() && back.is_none() { return Ok(()); }
+        if let Some(next) = back.or_else(|| accounts.alternate(active, now)
+            .filter(|a| a.usage_pressure(now).is_some_and(|pressure| used.is_some_and(|used| pressure < used))))
         {
             let mut index = accounts.index();
             index.active = Some(next.record.key.clone());
@@ -735,6 +812,10 @@ impl ChatGptSession {
             return Err(provider_error(AuthError::LoginRequired));
         };
         if current.eligible(now) { return Ok(None); }
+        // Out of subscription quota: stay on credits unless a subscription account has recovered.
+        if accounts.credits_fallback && current.credits_ok(now) && accounts.alternate_subscription(current, now).is_none() {
+            return Ok(None);
+        }
         let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
         if current.needs_login.load(Ordering::Acquire) {
             eprintln!("[chatgpt] 当前账号需要重新登录，已跳过并切换至可用账号");
@@ -753,6 +834,7 @@ impl ChatGptSession {
         let ProviderError::RateLimited { message, retry_after_ms } = error else { return Ok(None); };
         if !message.split_once('{').and_then(|(_, json)| serde_json::from_str::<Value>(&format!("{{{json}")).ok())
             .is_some_and(|value| value["quota_exhausted"] == true) { return Ok(None); }
+        self.deny_credits(failed, message, *retry_after_ms);
         let _op = self.operation.lock().await;
         let mut accounts = self.accounts.lock().unwrap();
         if !accounts.auto_rotate { return Ok(None); }
@@ -933,7 +1015,7 @@ impl ChatGptSession {
             if tokens.expires_at_secs <= auth::unix_now() + 180 { continue; }
             account.auth = Arc::new(AuthManager::new(true, native::ISSUER.into(), tokens.account_id.clone(), Arc::new(ReadOnly(tokens)), Arc::new(NoRefresh))?);
             let isolated = Arc::new(Self { accounts: Mutex::new(Accounts {
-                active: Some(account.record.key.clone()), entries: vec![account], auto_rotate: false, fast_mode: mode,
+                active: Some(account.record.key.clone()), entries: vec![account], auto_rotate: false, fast_mode: mode, credits_fallback: false,
             }), loaded: AtomicBool::new(true), ..Default::default() });
             return Ok(isolated.provider(None));
         }
@@ -1130,7 +1212,11 @@ impl RequestProvider for SessionProvider {
                 let now = quota_now_ms();
                 let full = account.usage_pressure(now).is_some_and(|used| used >= 100.0);
                 let cooling = account.cooldown(now).map(|c| c.until);
-                if full || cooling.is_some() {
+                let on_credits = {
+                    let accounts = session.accounts.lock().unwrap();
+                    accounts.credits_fallback && account.credits_ok(now)
+                };
+                if (full || cooling.is_some()) && !on_credits {
                     let reset = account.quota_reset(now).or(cooling);
                     return Err(ProviderError::RateLimited {
                         message: format!("HTTP 429 {}", json!({"type":"subscription_reset","quota_exhausted":true,"reset_at_ms":reset})),
@@ -1153,7 +1239,12 @@ impl RequestProvider for SessionProvider {
                 };
                 let login = matches!(error, ProviderError::AuthRequired { .. });
                 if login { account.needs_login.store(true, Ordering::Release); }
-                if persistent { return Err(error); }
+                if persistent {
+                    if let ProviderError::RateLimited { message, retry_after_ms } = &error {
+                        if message.contains("quota_exhausted") { session.deny_credits(&account, message, *retry_after_ms); }
+                    }
+                    return Err(error);
+                }
                 let next = if login {
                     session.replacement_for(&account).await?
                 } else {

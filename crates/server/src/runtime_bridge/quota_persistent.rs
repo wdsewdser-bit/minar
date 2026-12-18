@@ -197,7 +197,8 @@ impl RuntimeService {
         }
         let Some(from) = gpt_account(&self.registry) else { return Ok(None); };
         let Some(source) = from.strip_prefix("gpt:") else { return Ok(None); };
-        if !cached_windows(&self.registry, &from, now).iter().any(|window|
+        let credits_back = config.credits_fallback && self.registry.chatgpt.credits_switch_back_ready();
+        if !credits_back && !cached_windows(&self.registry, &from, now).iter().any(|window|
             window.period == Period::FiveHour && window.used >= f64::from(config.threshold_percent)) {
             return Ok(None);
         }

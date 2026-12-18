@@ -111,7 +111,7 @@ render(() => <>
             loadCacheKeepalive={async () => ({ enabled: true, max_idle_keepalives: 1, subagent_max_idle_keepalives: 1, min_prefix_tokens: 1,
               max_consecutive_failures: 1, max_rate_limit_percent: 90, providers: {}, models: {}, provider_max_idle_keepalives: {}, model_max_idle_keepalives: {} })}
             saveCacheKeepalive={async config => { probe.keep.push(config.max_idle_keepalives); return config; }}
-            loadQuotaAutomation={async () => ({ enabled: true, threshold_percent: 90 })}
+            loadQuotaAutomation={async () => ({ enabled: true, threshold_percent: 90, credits_fallback: false })}
             saveQuotaAutomation={async config => { probe.quota.push(config.threshold_percent); return config; }} />
         </fieldset>
       </fieldset>

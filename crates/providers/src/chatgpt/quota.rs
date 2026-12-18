@@ -5,6 +5,49 @@ use serde::{Deserialize, Serialize};
 pub struct QuotaSnapshot {
     pub windows: Vec<QuotaWindow>,
     pub observed_at_ms: Option<i64>,
+    /// Credit balance snapshot; `None` means never reported (unknown, not "no credits").
+    #[serde(default)]
+    pub credits: Option<CreditsSnapshot>,
+}
+/// Each field is `None` when the backend did not report it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CreditsSnapshot {
+    pub has_credits: Option<bool>,
+    pub unlimited: Option<bool>,
+    pub balance: Option<String>,
+    pub observed_at_ms: i64,
+}
+impl CreditsSnapshot {
+    /// Credits are known usable only if the backend said so explicitly.
+    pub fn usable(&self) -> bool {
+        self.has_credits == Some(true) || self.unlimited == Some(true)
+    }
+    fn from_json(value: &serde_json::Value, now: i64) -> Option<Self> {
+        let object = value.as_object()?;
+        let balance = match object.get("balance") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() && s.len() <= 64 => Some(s.clone()),
+            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        let snapshot = Self {
+            has_credits: object.get("has_credits").and_then(|v| v.as_bool()),
+            unlimited: object.get("unlimited").and_then(|v| v.as_bool()),
+            balance, observed_at_ms: now,
+        };
+        (snapshot.has_credits.is_some() || snapshot.unlimited.is_some() || snapshot.balance.is_some()).then_some(snapshot)
+    }
+    fn from_headers(headers: &HeaderMap, now: i64) -> Option<Self> {
+        let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+        let flag = |name: &str| get(name).and_then(|s| match s.to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true), "false" | "0" => Some(false), _ => None });
+        let snapshot = Self {
+            has_credits: flag("x-codex-credits-has-credits"),
+            unlimited: flag("x-codex-credits-unlimited"),
+            balance: get("x-codex-credits-balance").filter(|s| !s.is_empty() && s.len() <= 64).map(str::to_owned),
+            observed_at_ms: now,
+        };
+        (snapshot.has_credits.is_some() || snapshot.unlimited.is_some() || snapshot.balance.is_some()).then_some(snapshot)
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuotaWindow {
@@ -62,6 +105,7 @@ impl QuotaSnapshot {
     /// 每次 /wham/usage 都是完整快照：有有效窗口时整体替换，套餐变化（如 Plus 升 Pro 只剩周窗口）不留旧窗口。
     /// Each /wham/usage response is a full snapshot; replace wholesale so a plan change leaves no stale windows.
     pub fn observe_usage(&mut self, value: &serde_json::Value, now: i64) {
+        self.observe_credits(CreditsSnapshot::from_json(&value["credits"], now));
         let mut fresh = QuotaSnapshot::default();
         fresh.observe_usage_into(value, now);
         if !fresh.windows.is_empty() {
@@ -82,6 +126,14 @@ impl QuotaSnapshot {
                 !self.windows.iter().any(|old| old.limit_id == new.limit_id && old.window_kind == new.window_kind));
             self.windows.extend(fresh.windows);
             self.observed_at_ms = self.windows.iter().map(|w| w.observed_at_ms).max();
+        }
+    }
+    fn observe_credits(&mut self, credits: Option<CreditsSnapshot>) {
+        // Never let an older sample overwrite a newer one (overlapping header/usage reads).
+        if let Some(new) = credits {
+            if self.credits.as_ref().is_none_or(|old| old.observed_at_ms <= new.observed_at_ms) {
+                self.credits = Some(new);
+            }
         }
     }
     fn observe_usage_into(&mut self, value: &serde_json::Value, now: i64) {
@@ -126,6 +178,7 @@ impl QuotaSnapshot {
     }
     /// codex-api/src/rate_limits.rs parse_all_rate_limits, including model-specific limits.
     pub fn observe(&mut self, headers: &HeaderMap, now: i64) {
+        self.observe_credits(CreditsSnapshot::from_headers(headers, now));
         let mut limits = std::collections::BTreeSet::from(["codex".to_owned()]);
         for name in headers.keys() {
             if let Some(limit) = name

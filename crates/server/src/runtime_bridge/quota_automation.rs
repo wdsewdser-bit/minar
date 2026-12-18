@@ -28,12 +28,14 @@ const RESUME: &str = "额度已恢复，请读账本继续。先核对台账或�
 struct Settings {
     enabled: bool,
     threshold_percent: u8,
+    credits_fallback: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
             threshold_percent: 90,
+            credits_fallback: false,
         }
     }
 }
@@ -43,6 +45,7 @@ impl Default for Settings {
 struct SettingsPatch {
     enabled: Option<bool>,
     threshold_percent: Option<u8>,
+    credits_fallback: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -729,13 +732,17 @@ impl RuntimeService {
         }
         self.store.write_with(move |tx, _| {
             tx.execute("INSERT INTO meta(key,value_json) VALUES ('quota_automation_settings',json_object(
-                'enabled',COALESCE(json(?1),json('true')),'threshold_percent',COALESCE(?2,90)))
+                'enabled',COALESCE(json(?1),json('true')),'threshold_percent',COALESCE(?2,90),'credits_fallback',COALESCE(json(?3),json('false'))))
                 ON CONFLICT(key) DO UPDATE SET value_json=json_set(value_json,
-                '$.enabled',COALESCE(json(?1),value_json -> '$.enabled'),'$.threshold_percent',COALESCE(?2,json_extract(value_json,'$.threshold_percent')))",
-                (patch.enabled.map(|enabled| if enabled { "true" } else { "false" }),patch.threshold_percent))?;
+                '$.enabled',COALESCE(json(?1),value_json -> '$.enabled'),'$.threshold_percent',COALESCE(?2,json_extract(value_json,'$.threshold_percent')),
+                '$.credits_fallback',COALESCE(json(?3),value_json -> '$.credits_fallback',json('false')))",
+                (patch.enabled.map(|enabled| if enabled { "true" } else { "false" }),patch.threshold_percent,
+                patch.credits_fallback.map(|on| if on { "true" } else { "false" })))?;
             Ok(())
         })?;
-        self.quota_automation_get()
+        let current = self.quota_automation_get()?;
+        self.registry.chatgpt.set_credits_fallback(current["config"]["credits_fallback"] == true);
+        Ok(current)
     }
 
     #[cfg(test)]
@@ -748,6 +755,7 @@ impl RuntimeService {
             .store
             .read_with(|c| Ok(c.query_row(SETTINGS, [], |r| r.get(0))?))?;
         let config: Settings = serde_json::from_str(&raw)?;
+        self.registry.chatgpt.set_credits_fallback(config.credits_fallback);
         if !config.enabled {
             return Ok(());
         }
@@ -763,6 +771,18 @@ impl RuntimeService {
             .filter_map(|account| {
                 let mut windows = cached_windows(&self.registry, &account, now);
                 windows.retain(|w| w.used >= f64::from(config.threshold_percent));
+                if config.credits_fallback && is_chatgpt_route(&self.registry, "chatgpt", &account)
+                    && self.registry.chatgpt.active_on_credits() {
+                    // Running on credits by choice: the subscription threshold must not wrap the job up,
+                    // unless a subscription account has quota again. Then wrap up at the next safe
+                    // boundary and resume on it (the 5h row carries the persistent switch).
+                    if !self.registry.chatgpt.credits_switch_back_ready() { return None; }
+                    if !windows.iter().any(|w| w.period == Period::FiveHour) {
+                        let used = windows.iter().map(|w| w.used).fold(0.0, f64::max);
+                        let reset = windows.iter().map(|w| w.reset).min()?;
+                        windows.push(Window { period: Period::FiveHour, used, reset });
+                    }
+                }
                 (!windows.is_empty()).then_some((account, windows))
             })
             .collect();
