@@ -3121,7 +3121,7 @@ async fn agy_gateway_prefetch_uses_parent_session_flag_with_isolated_classifier_
 async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
  let f=Fixture::new();let mock=Arc::new(AgyMock::new());install_agy(&f.service.registry,mock.clone());
  let sid=f.create();
- f.service.registry.configure_catalog(f._dir.path().join("config.json"),vec![harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"anthropic".into(),base_url:"http://127.0.0.1:1".into(),api_key_env:"PATH".into(),models:vec!["one".into()]}]);
+ f.service.registry.configure_catalog(f._dir.path().join("config.json"),vec![harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"anthropic".into(),base_url:"http://127.0.0.1:1".into(),api_key_env:"PATH".into(),models:vec!["one".into()], ..Default::default()}]);
  f.service.registry.set_test_availability("test",false);f.service.registry.set_test_availability("agy",true);
  f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
  f.service.store.write_with(|tx,_|{tx.execute("UPDATE tier_binding SET fallback_provider_id='agy',fallback_model_id='gemini-4-hydrogen-low',fallback_thinking='low'",[])?;Ok(())}).unwrap();

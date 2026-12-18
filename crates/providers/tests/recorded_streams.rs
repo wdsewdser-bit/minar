@@ -2050,7 +2050,7 @@ async fn anthropic_compatible_directory_falls_back_without_changing_messages_url
             stream.write_all(&body).await.unwrap();
         }
     });
-    let p = ProviderConfig { id: "anthropic".into(), kind: "anthropic".into(), base_url: format!("http://{addr}/anthropic/"), api_key_env: String::new(), models: vec![] };
+    let p = ProviderConfig { id: "anthropic".into(), kind: "anthropic".into(), base_url: format!("http://{addr}/anthropic/"), api_key_env: String::new(), models: vec![], ..Default::default() };
     let state = inspect_with_key(&p, &harness_types::SystemClock, false, Default::default(), Some("sk-fixture".into())).await;
     assert_eq!(state["models"], json!(["deepseek-flash"]));
     let cap = &state["model_capabilities"]["deepseek-flash"];
@@ -2081,7 +2081,7 @@ async fn anthropic_discovery_and_messages_share_normalized_endpoints() {
     ] {
         let catalog = ProviderConfig {
             id: "anthropic".into(), kind: "anthropic".into(), base_url: base.into(),
-            api_key_env: String::new(), models: vec![],
+            api_key_env: String::new(), models: vec![], ..Default::default()
         };
         assert_eq!(models_url(&catalog), format!("{version_root}/models"), "{base}");
         let mut config = anthropic_test_config();
@@ -2425,4 +2425,83 @@ fn stable_developer_prefix_is_gated_by_opt_in_endpoint_wire_model_and_verified_b
         }
     }
     assert!(!ResponsesConfig::default().stable_developer_prefix);
+}
+
+fn custom_body_set() -> harness_providers::extra_body::ExtraBody {
+    harness_providers::extra_body::ExtraBody::new(
+        Some(json!({"provider":{"order":["fireworks"],"allow_fallbacks":false},"service_tier":"flex","temperature":0.2,"model":"evil","stream":false,"messages":[],"tools":[],"stream_options":{"include_usage":false}})),
+        [("deepseek/deepseek-v4:floor".to_owned(), json!({"provider":{"allow_fallbacks":true,"sort":"price"},"service_tier":"spot"}))].into(),
+    )
+}
+
+fn usage_debug(events: Vec<Result<ModelEvent, ProviderError>>) -> (String, usize) {
+    let events: Vec<ModelEvent> = events.into_iter().map(Result::unwrap).collect();
+    let usage = events.iter().find_map(|e| match e { ModelEvent::Usage { usage } => Some(format!("{usage:?}")), _ => None }).unwrap();
+    (usage, events.len())
+}
+
+#[tokio::test]
+async fn custom_extra_body_merges_into_chat_payload_and_stream_still_parses() {
+    let model = "deepseek/deepseek-v4:floor";
+    let mut cfg = openai_chat_test_config();
+    cfg.extra_body = custom_body_set();
+    let custom = ChatCompletionsProvider::with_transport(cfg, MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6));
+    let plain = ChatCompletionsProvider::with_transport(openai_chat_test_config(), MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6));
+    let mut req = base_prepared_request("openai", "gpt-5");
+    req.model_id = model.to_owned();
+    let wire = custom.prepare(req.clone()).unwrap();
+    let p = &wire.payload;
+    assert_eq!(p["provider"], json!({"order":["fireworks"],"allow_fallbacks":true,"sort":"price"}));
+    assert_eq!(p["service_tier"], "spot");
+    assert_eq!(p["temperature"], 0.2);
+    assert_eq!(p["model"], model);
+    assert_eq!(p["stream"], true);
+    assert_eq!(p["stream_options"], json!({"include_usage": true}));
+    assert!(p["messages"].as_array().is_some_and(|m| !m.is_empty()));
+    assert_eq!(p["reasoning_effort"], "high");
+    let events = collect_model_events(custom.start(wire, CancellationToken::new()).await.unwrap()).await;
+    let plain_wire = plain.prepare(req).unwrap();
+    assert!(plain_wire.payload.get("provider").is_none());
+    let plain_events = collect_model_events(plain.start(plain_wire, CancellationToken::new()).await.unwrap()).await;
+    assert_eq!(usage_debug(events), usage_debug(plain_events));
+}
+
+#[tokio::test]
+async fn custom_extra_body_merges_into_responses_payload_and_stream_still_parses() {
+    let mut cfg = responses_test_config();
+    cfg.extra_body = custom_body_set();
+    let custom = ResponsesProvider::with_transport(cfg, MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64));
+    let plain = ResponsesProvider::with_transport(responses_test_config(), MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64));
+    let mut req = base_prepared_request("custom", "gpt-6.3-astra");
+    let wire = custom.prepare(req.clone()).unwrap();
+    let plain_wire = plain.prepare(req.clone()).unwrap();
+    let p = &wire.payload;
+    assert_eq!(p["provider"], json!({"order":["fireworks"],"allow_fallbacks":false}));
+    assert_eq!(p["service_tier"], "flex");
+    assert_eq!(p["model"], "gpt-6.3-astra");
+    assert_eq!(p["stream"], true);
+    assert_eq!(p["input"], plain_wire.payload["input"]);
+    assert_eq!(p["tools"], plain_wire.payload["tools"]);
+    // Cache key and reasoning stay harness-derived unless explicitly overridden by the user.
+    assert_eq!(p["prompt_cache_key"], plain_wire.payload["prompt_cache_key"]);
+    assert_eq!(p["reasoning"], plain_wire.payload["reasoning"]);
+    let events = collect_model_events(custom.start(wire, CancellationToken::new()).await.unwrap()).await;
+    let plain_events = collect_model_events(plain.start(plain_wire, CancellationToken::new()).await.unwrap()).await;
+    assert_eq!(usage_debug(events), usage_debug(plain_events));
+    req.model_id = "@preset/dsk".into();
+    assert_eq!(custom.build_payload(&req).unwrap()["model"], "@preset/dsk");
+}
+
+#[test]
+fn custom_extra_body_applies_to_anthropic_payload() {
+    let mut cfg = anthropic_test_config();
+    cfg.extra_body = custom_body_set();
+    let mut req = base_prepared_request("anthropic", "claude-haiku-4-5");
+    let base = AnthropicProvider::new(anthropic_test_config()).build_payload(&req).unwrap();
+    let p = AnthropicProvider::new(cfg).build_payload(&req).unwrap();
+    assert_eq!(p["service_tier"], "flex");
+    assert_eq!(p["messages"], base["messages"]);
+    assert_eq!(p["model"], "claude-haiku-4-5");
+    assert_eq!(p["stream"], true);
+    req.model_id = "x".into();
 }

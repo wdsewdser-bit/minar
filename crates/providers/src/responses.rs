@@ -45,6 +45,8 @@ pub struct ResponsesConfig {
     pub default_quota_bucket_id: QuotaBucketId,
     pub retry_policy: RetryPolicy,
     pub http_timeouts: HttpTimeoutConfig,
+    /// Custom request JSON (channel + per-model), merged last.
+    pub extra_body: crate::extra_body::ExtraBody,
 }
 
 impl fmt::Debug for ResponsesConfig {
@@ -76,6 +78,7 @@ impl Default for ResponsesConfig {
             default_quota_bucket_id: QuotaBucketId::new("openai:api"),
             retry_policy: RetryPolicy::default(),
             http_timeouts: HttpTimeoutConfig::default(),
+            extra_body: Default::default(),
         }
     }
 }
@@ -417,7 +420,9 @@ fn build_responses_payload_inner(
         );
     }
 
-    Ok(Value::Object(payload))
+    let mut payload = Value::Object(payload);
+    config.extra_body.apply(&mut payload, &req.model_id);
+    Ok(payload)
 }
 
 fn nonempty_layers(layers: &[String]) -> impl Iterator<Item = &str> {

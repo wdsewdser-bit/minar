@@ -104,6 +104,8 @@ pub struct AnthropicConfig {
     pub thinking_budgets: ThinkingBudgetConfig,
     pub retry_policy: RetryPolicy,
     pub http_timeouts: HttpTimeoutConfig,
+    /// Custom request JSON (channel + per-model), merged last.
+    pub extra_body: crate::extra_body::ExtraBody,
 }
 
 impl fmt::Debug for AnthropicConfig {
@@ -141,6 +143,7 @@ impl Default for AnthropicConfig {
             thinking_budgets: ThinkingBudgetConfig::default(),
             retry_policy: RetryPolicy::default(),
             http_timeouts: HttpTimeoutConfig::default(),
+            extra_body: Default::default(),
         }
     }
 }
@@ -407,7 +410,9 @@ pub fn build_anthropic_payload_with_options(
     }
     payload.insert("messages".to_owned(), Value::Array(wire_messages));
 
-    Ok(Value::Object(payload))
+    let mut payload = Value::Object(payload);
+    config.extra_body.apply(&mut payload, &req.model_id);
+    Ok(payload)
 }
 
 fn apply_anthropic_thinking_config(

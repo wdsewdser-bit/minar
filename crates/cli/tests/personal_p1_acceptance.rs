@@ -1850,7 +1850,7 @@ async fn live_backend(kind: &str, model: &str) {
         } else {
             String::new()
         },
-        models: vec![model.into()],
+        models: vec![model.into()], ..Default::default()
     }];
     for t in [
         &mut cfg.tiers.low,

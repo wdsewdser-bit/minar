@@ -115,7 +115,7 @@ impl ProviderRegistry {
 
     pub fn configure_catalog(&self,path:PathBuf,mut specs:Vec<ProviderConfig>){
         specs.retain(|p| p.id != "chatgpt");
-        specs.push(ProviderConfig { id:"chatgpt".into(), kind:"chatgpt".into(), base_url:harness_providers::chatgpt::native::BASE_URL.into(), api_key_env:String::new(), models:vec![] });
+        specs.push(ProviderConfig { id:"chatgpt".into(), kind:"chatgpt".into(), base_url:harness_providers::chatgpt::native::BASE_URL.into(), api_key_env:String::new(), models:vec![], ..Default::default() });
         let mut save = self.catalog.save_lock.lock().unwrap();
         save.by_id.clear();
         for p in &specs { save.advance(&p.id); }
@@ -126,7 +126,7 @@ impl ProviderRegistry {
             let key = self.catalog.key(p);
             self.register(ProviderEntry {
                 id: p.id.clone(), kind: p.kind.clone(), base_url: p.base_url.clone(),
-                models: p.models.clone(), has_key: key.is_some(),
+                models: p.with_custom_models(&p.models), has_key: key.is_some(),
                 provider: key.and_then(|key| assemble_with_images(p, key, self.image_resolver())),
             });
         }
@@ -301,7 +301,8 @@ impl ProviderRegistry {
         // In particular provider.save may change the kind of an existing API provider.
         entry.kind = p.kind.clone();
         entry.base_url = p.base_url.clone();
-        entry.models=self.runtime_model_ids(&entry.id,&entry.kind,&p.models,&discovered);
+        // Runtime picker = discovered ∪ configured ∪ manual custom_models; custom ids are never refreshed away.
+        entry.models=self.runtime_model_ids(&entry.id,&entry.kind,&p.with_custom_models(&p.models),&discovered);
         entry.has_key=state["key_set"]==true;
         entry.provider = key.and_then(|key| assemble_with_images(&p, key, self.image_resolver()));
         self.register(entry);
@@ -329,6 +330,7 @@ impl ProviderRegistry {
         };
         if supplied.is_some() { p.api_key_env.clear(); }
         if p.id=="chatgpt" || p.id.is_empty() || p.id.len()>80 || !p.id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') || !native(&p) || !p.api_key_env.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') || !(p.base_url.starts_with("http://")||p.base_url.starts_with("https://")) || p.base_url.contains('@') || p.base_url.contains('?') || p.base_url.contains('#') {return Err(Error::invalid());}
+        if p.custom_models.len()>200 || p.model_extra_body.len()>200 || !p.validate_custom() {return Err(Error::rpc(-32602, "自定义模型 ID 或请求参数无效：参数必须是 JSON 对象，且不能含 model/messages/input/tools/stream/stream_options/tool_choice 等受保护键"));}
         {
             let mut save=self.catalog.save_lock.lock().unwrap();
             let path=self.catalog.path.lock().unwrap().clone().ok_or_else(Error::internal)?;
@@ -557,7 +559,7 @@ mod tests {
         std::env::set_var(key, "catalog-race-fixture-key");
         let mut spec = ProviderConfig {
             id:"example".into(), kind:"responses".into(), base_url:urls[0].clone(),
-            api_key_env:key.into(), models:vec![],
+            api_key_env:key.into(), models:vec![], ..Default::default()
         };
         registry.configure_catalog(path.clone(), vec![spec.clone()]);
         let pending = tokio::spawn({ let registry = registry.clone(); async move { registry.recheck_provider("example").await } });
@@ -581,6 +583,55 @@ mod tests {
         for job in servers { job.abort(); let _ = job.await; }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_models_and_extra_body_persist_survive_recheck_and_validate() {
+        use axum::{routing::get, Json, Router};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let registry = Arc::new(ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap()));
+        let device = Device {
+            id:"fixture".into(), label:"fixture".into(), scopes:vec![harness_types::DeviceScope::Manage],
+            auth_revision:1, created_at_ms:1, expires_at_ms:None, revoked_at_ms:None,
+        };
+        let app = Router::new().route("/v1/models", get(|| async { Json(json!({"data":[{"id":"api-a"}]})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let key = "HARNESS_FIXTURE_CUSTOM_MODELS_KEY";
+        std::env::set_var(key, "custom-models-fixture-key");
+        registry.configure_catalog(path.clone(), vec![]);
+        let provider = json!({
+            "id":"or","kind":"responses","base_url":url,"api_key_env":key,
+            "custom_models":["@preset/dsk","deepseek/deepseek-v4:floor"],
+            "extra_body":{"provider":{"order":["fireworks"],"allow_fallbacks":false}},
+            "model_extra_body":{"@preset/dsk":{"service_tier":"flex"}}
+        });
+        let saved = registry.provider_save(&device, json!({"provider":provider})).await.unwrap();
+        let models = |r: &ProviderRegistry| r.get_provider("or").unwrap().models;
+        for m in ["api-a","@preset/dsk","deepseek/deepseek-v4:floor"] { assert!(models(&registry).contains(&m.to_owned()), "{m}"); }
+        assert!(saved["models"].as_array().unwrap().contains(&json!("@preset/dsk")));
+        registry.recheck_provider("or").await.unwrap();
+        registry.check_provider("or").await.unwrap();
+        assert!(models(&registry).contains(&"@preset/dsk".to_owned()));
+        let file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(file["providers"][0]["custom_models"], json!(["@preset/dsk","deepseek/deepseek-v4:floor"]));
+        assert_eq!(file["providers"][0]["extra_body"]["provider"]["order"], json!(["fireworks"]));
+        assert_eq!(file["providers"][0]["model_extra_body"]["@preset/dsk"]["service_tier"], "flex");
+        // Validation: non-object body, protected key, bad ids.
+        for bad in [
+            json!({"extra_body":[1]}), json!({"extra_body":{"tools":[]}}),
+            json!({"model_extra_body":{"m":{"stream":false}}}), json!({"custom_models":["a b"]}),
+            json!({"custom_models":["x".repeat(201)]}), json!({"custom_models":[""]}),
+        ] {
+            let mut p = provider.clone();
+            for (k, v) in bad.as_object().unwrap() { p[k] = v.clone(); }
+            assert!(registry.provider_save(&device, json!({"provider":p})).await.is_err(), "{bad}");
+        }
+        std::env::remove_var(key);
+        server.abort();
+    }
+
     #[test]
     fn agy_merge_and_persist_updates_config_json_and_preserves_existing_on_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -593,7 +644,7 @@ mod tests {
             models: vec![
                 "gemini-4-hydrogen-low".into(),
                 "gemini-4-argon-low".into(),
-            ],
+            ], ..Default::default()
         };
         std::fs::write(
             &cfg_path,

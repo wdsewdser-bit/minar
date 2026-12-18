@@ -229,7 +229,7 @@ async fn agy_live_mcp_permission_sandbox_steer_and_usage() {
         kind: "agy".to_owned(),
         base_url: "cli://agy".to_owned(),
         api_key_env: String::new(),
-        models: vec!["gemini-4-hydrogen-low".to_owned()],
+        models: vec!["gemini-4-hydrogen-low".to_owned()], ..Default::default()
     }];
     cfg.tiers.low.primary.provider_id = "agy".to_owned();
     cfg.tiers.low.primary.model_id = "gemini-4-hydrogen-low".to_owned();

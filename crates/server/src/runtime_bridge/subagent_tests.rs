@@ -1009,6 +1009,7 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
         default_quota_bucket_id: QuotaBucketId::new("q1"),
         retry_policy: Default::default(),
         http_timeouts: Default::default(),
+        extra_body: Default::default(),
     });
     let mut r_chat = mk_req(with_note_msgs);
     r_chat.model_id = "deepseek-v4.1-flash".into();
