@@ -33,6 +33,9 @@ fn log_claude_self_check(report: harness_providers::claude_bridge::ClaudeSelfChe
 #[derive(Default)]
 pub struct Catalog {
     specs:Mutex<BTreeMap<String,ProviderConfig>>,
+    // Mirror of ids whose discovery is off. Read without the specs lock: startup primes the
+    // ChatGPT route (which lists runtime models) while holding specs.
+    discovery_off:Mutex<std::collections::BTreeSet<String>>,
     states:Mutex<BTreeMap<String,Value>>,
     pub(crate) path:Mutex<Option<PathBuf>>,
     pub(crate) save_lock:Mutex<ConfigGenerations>,
@@ -104,7 +107,7 @@ impl ProviderRegistry {
         // The database tombstone has committed even if the following file rename fails.
         self.revoke_provider_keeper(id);
         std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
-        specs.remove(id);save.by_id.remove(id);self.catalog.states.lock().unwrap().remove(id);self.catalog.auth_failures.lock().unwrap().remove(id);
+        specs.remove(id);self.catalog.mirror_discovery(&specs);save.by_id.remove(id);self.catalog.states.lock().unwrap().remove(id);self.catalog.auth_failures.lock().unwrap().remove(id);
         Ok(())
     }
 
@@ -132,11 +135,12 @@ impl ProviderRegistry {
         }
         let mut current = self.catalog.specs.lock().unwrap();
         *current=specs.into_iter().map(|p|(p.id.clone(),p)).collect();
+        self.catalog.mirror_discovery(&current);
         self.catalog.states.lock().unwrap().clear();
     }
     pub(crate) fn runtime_model_ids(&self,id:&str,kind:&str,configured:&[String],discovered:&[String])->Vec<String> {
         // Configured and already-used models survive incomplete discovery for every provider.
-        let discovery_off = self.catalog.specs.lock().unwrap().get(id).is_some_and(|p| !p.discover_models);
+        let discovery_off = self.catalog.discovery_off.lock().unwrap().contains(id);
         let mut ids:std::collections::BTreeSet<String>=configured.iter().chain(discovered).cloned().collect();
         if let Some(store)=self.store().filter(|_| !discovery_off) {
             if let Ok(saved)=store.read_with(|c|{
@@ -260,6 +264,7 @@ impl ProviderRegistry {
             std::fs::rename(&tmp, &path).map_err(|_| Error::internal())?;
         }
         *specs = next;
+        self.catalog.mirror_discovery(&specs);
         Ok(())
     }
 
@@ -372,6 +377,7 @@ impl ProviderRegistry {
             {
                 let mut specs = self.catalog.specs.lock().unwrap();
                 *specs = providers;
+                self.catalog.mirror_discovery(&specs);
                 self.catalog.states.lock().unwrap().remove(&p.id);
                 save.advance(&p.id);
             }
@@ -420,6 +426,9 @@ pub(crate) fn known_secrets() -> Vec<String> {
 }
 
 impl Catalog {
+    fn mirror_discovery(&self, specs:&BTreeMap<String,ProviderConfig>) {
+        *self.discovery_off.lock().unwrap() = specs.values().filter(|p| !p.discover_models).map(|p| p.id.clone()).collect();
+    }
     fn key(&self, p: &ProviderConfig) -> Option<String> {
         if direct(p) {
             let path = self.path.lock().ok()?.clone()?;
@@ -632,6 +641,20 @@ mod tests {
         }
         std::env::remove_var(key);
         server.abort();
+    }
+
+    #[test]
+    fn runtime_model_ids_does_not_take_the_specs_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let registry = Arc::new(ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap()));
+        registry.configure_catalog(dir.path().join("config.json"), vec![]);
+        // Startup primes the ChatGPT route while holding specs; this must not self-deadlock.
+        let _held = registry.catalog.specs.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = registry.clone();
+        std::thread::spawn(move || { let _ = tx.send(r.runtime_model_ids("chatgpt", "chatgpt", &[], &[])); });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "runtime_model_ids blocked on the specs lock");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
