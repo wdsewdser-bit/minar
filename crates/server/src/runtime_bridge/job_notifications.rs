@@ -142,11 +142,17 @@ impl Drain {
             }
         }
         if !finished.is_empty() { groups.push(finished); }
+        // A hot-deploy or quota resume cue can be woken before its actor is idle or its source terminal is durable.
+        // Nothing else is guaranteed to wake the worker again, so retry such a cue for a bounded time.
+        let mut retry = false;
+        let retry_window_ms = 60_000;
         for rows in groups {
+            let resumable = matches!(rows[0].kind.as_str(), "quota.resume" | "deploy.continue")
+                && auth::now_ms() - rows[0].created_at < retry_window_ms;
             let gate = self.update_gate.lock().await;
             if self.hot_drain.load(Ordering::Acquire) || self.rewinding.lock().unwrap().contains(sid) { break; }
             let rows: Vec<_> = if rows[0].kind == "quota.resume" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { retry |= resumable; continue; }
                 let children: BTreeSet<_> = store.pending_subagent_notifications(sid, auth::now_ms())?
                     .into_iter().map(|child| child.id).collect();
                 let inflight = self.inflight.lock().unwrap().clone();
@@ -156,7 +162,7 @@ impl Drain {
                 std::iter::once(resume).chain(pending.into_iter().filter(|row| !inflight.contains(&row.id)
                     && ((row.kind != "job.subagent" && delivers_at_tool_boundary(&row.kind)) || children.contains(&row.id)))).collect()
             } else if rows[0].kind == "deploy.continue" {
-                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { continue; }
+                if !self.handle.ready_for_job_wake().await.map_err(runtime_rpc_error)? { retry |= resumable; continue; }
                 let payload: Value = serde_json::from_str(&rows[0].payload)?;
                 if self.registry.chatgpt.current_account_key().as_deref() != payload["account"].as_str() {
                     let id = rows[0].id.clone();
@@ -209,6 +215,7 @@ impl Drain {
             if !available { break; }
             let pending = turns::PendingSubmission::new(Arc::clone(&self.submissions), sid.clone());
             let Some(request) = accept_notifications(store, &self.dispatcher, &rows, route)? else {
+                retry |= resumable;
                 continue;
             };
             let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
@@ -233,6 +240,13 @@ impl Drain {
             { let mut inflight = self.inflight.lock().unwrap(); for id in &ids { inflight.remove(id); } }
             settled?;
             if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, sid))? { break; }
+        }
+        if retry {
+            let jobs = self.jobs.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                jobs.wake_notifications();
+            });
         }
         Ok(())
     }
