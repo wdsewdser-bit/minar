@@ -338,6 +338,7 @@ pub(crate) async fn dispatch(
     let exec_status = Arc::new(Mutex::new(None));
     let queue = QueueWait::default();
     let context = RunningJob { queue: queue.clone(), id: id.clone(), origin: turn.run_id(), execution, progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
+    let name_is_run_code = name == "run_code";
     let call_id = call_id.clone();
     let name = name.to_owned();
     let mut args = args.clone();
@@ -389,6 +390,10 @@ pub(crate) async fn dispatch(
         // off at that instant. It is tried again, with the delay doubling up to half a second,
         // while the tool's end and the foreground limit are still watched.
         let mut refused: u32 = 0;
+        let mut retry_reason = "user_steer";
+        // A hot drain moves a foreground run_code to the background only when a keeper owns its guest:
+        // those programs park and migrate. Brain-owned jobs would not survive the handoff, so they stay put.
+        let hot_yield = name_is_run_code && jobs.keeper_for_promotable_run_code(&id).is_some();
         loop {
             let steered = async {
                 if refused > 0 {
@@ -401,19 +406,26 @@ pub(crate) async fn dispatch(
                     if events.changed().await.is_err() { return; }
                 }
             };
+            // While a refused promotion waits out its retry delay, `steered` is that delay.
+            let hot_drain = async {
+                if !hot_yield || refused > 0 { return std::future::pending::<()>().await; }
+                jobs.hot_drain_started().await
+            };
             reason = tokio::select! {
                 biased;
                 outcome = &mut worker => return Some((outcome.unwrap_or_else(|_| failure("Tool worker failed")), false)),
-                _ = steered => "user_steer",
+                _ = hot_drain => "hot_update",
+                _ = steered => if refused > 0 { retry_reason } else { "user_steer" },
                 _ = tokio::time::sleep_until(started + wait_budget) => "foreground_timeout",
             };
+            retry_reason = reason;
             if cancel.is_cancelled() || turn.parent.is_cancelled() { jobs.cancel_if_foreground(&id); }
             let promotion = if reason == "user_steer" {
                 turn.input_control.as_ref().and_then(|control| control.promote(|| jobs.promote_with_reason(&id, reason))).unwrap_or(Ok(false))
             } else { jobs.promote_with_reason(&id, reason) };
             match promotion {
                 Ok(true) => break,
-                Ok(false) if reason == "user_steer" => refused += 1,
+                Ok(false) if matches!(reason, "user_steer" | "hot_update") => refused += 1,
                 Ok(false) => {
                     queue.promotion_failed.cancel();
                     return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false));
@@ -432,6 +444,10 @@ pub(crate) async fn dispatch(
         "origin_run_id":turn.run_id(), "elapsed_ms":started.elapsed().as_millis(),
         "output_summary":progress.summary(),
         "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."});
+    if reason == "hot_update" {
+        receipt["hot_update"] = json!(true);
+        receipt["reason"] = json!("The service is hot-updating. The job was moved to the background and keeps running; you will be notified when it finishes, or use job(action: wait, job_id) to check on it.");
+    }
     if reason == "foreground_timeout" {
         if let Some(blocker) = queue.blocker() {
             receipt["blocked_by"] = json!(blocker);

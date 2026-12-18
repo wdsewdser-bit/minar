@@ -450,3 +450,49 @@ async fn hot_keeper_run_code_retains_verification_lease_and_daemon_readiness() {
     assert_eq!(wire.replies.lock().unwrap().len(), 2);
     next.shutdown().await;
 }
+
+// A foreground keeper run_code is moved to the background when a hot drain begins, so the pre-drain
+// can pause and hand it off. The program keeps running and is not cancelled.
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hot_drain_moves_foreground_keeper_run_code_to_background() {
+    let f = Fixture::new();
+    let wire = Arc::new(Wire::default());
+    let (_sid, runner) = setup(&f, &wire);
+    let _guard = ResumeOnDrop(runner.clone());
+    *runner.policy_id.lock().unwrap() = "default".into();
+    let call = {
+        let runner = runner.clone();
+        tokio::spawn(async move {
+            runner.execute_in_turn(
+                &RunId::new("original-run"), CallId::new("fg-approval"), "run_code".into(),
+                json!({"code":"return 1", "rationale":"foreground approval"}),
+                CancellationToken::new(),
+            ).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!call.is_finished(), "foreground call blocks on approval before the drain");
+    f.service.hot_drain.store(true, Ordering::Release);
+    f.service.hot_drain_started.notify_waiters();
+    let result = tokio::time::timeout(Duration::from_secs(3), call).await.expect("foreground call yields on drain").unwrap();
+    assert!(!result.is_error, "{}", result.output);
+    let receipt: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(receipt["detach_reason"], "hot_update", "{receipt}");
+    assert_eq!(receipt["background"], true);
+    assert!(receipt["reason"].as_str().unwrap().contains("keeps running"));
+    let job = JobId::new(receipt["job_id"].as_str().unwrap());
+    assert!(runner.jobs.is_bridge_background(&job));
+    assert!(!runner.jobs.is_settled(&job), "the job is not cancelled");
+    // A foreground call that starts during the drain is moved to the background too.
+    let late = runner.execute_in_turn(
+        &RunId::new("original-run"), CallId::new("fg-late"), "run_code".into(),
+        json!({"code":"return 2", "rationale":"late foreground"}), CancellationToken::new(),
+    ).await;
+    let late: Value = serde_json::from_str(&late.output).unwrap();
+    assert_eq!(late["detach_reason"], "hot_update", "{late}");
+    f.service.hot_drain.store(false, Ordering::Release);
+    f.service.hot_drain_notify.notify_waiters();
+    // Only the test ends the job; the drain never did.
+    assert!(!runner.jobs.is_settled(&job));
+    runner.jobs.cancel(&job);
+}
