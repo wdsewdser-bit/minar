@@ -608,7 +608,9 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
                     (type IN ('run.started','input.uncertain') OR (type='input.enqueued' AND
                     COALESCE(json_extract(payload_json,'$.role'),'user')<>'system_notification'))))
                 ", (&sid,seq,harness_providers::chatgpt::persistent::MODEL), |r| r.get(0))?;
-            if reason != "hot_deploy_continued" || !fresh {
+            // A parked run whose terminal landed as batch_boundary (the new actor was busy, so the finish
+            // was not committed as hot_deploy_continued) still owes its continuation turn.
+            if !matches!(reason.as_str(), "hot_deploy_continued" | "batch_boundary") || !fresh {
                 for id in &ids { harness_store::mark_job_notification_delivered_in_tx(tx, id, now)?; }
                 return Ok(false);
             }

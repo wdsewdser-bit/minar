@@ -4162,6 +4162,48 @@ async fn hot_deploy_continue_retries_when_terminal_not_yet_durable() {
     }).await.expect("deploy.continue stayed undelivered");
 }
 
+/// A deploy.continue cue whose source run ended as batch_boundary (hot deploy lost the race with a
+/// busy actor) must still open a turn rather than be marked delivered without one.
+#[harness_fixture_test::test(flavor="multi_thread",worker_threads=2)]
+async fn hot_deploy_continue_opens_turn_after_batch_boundary_terminal() {
+    let f = Fixture::new();
+    let model_id = harness_providers::chatgpt::persistent::MODEL;
+    let svc = &f.service;
+    svc.registry.register(ProviderEntry {
+        id:"chatgpt".into(),kind:"chatgpt".into(),base_url:String::new(),
+        models:vec![model_id.into()],has_key:true,provider:Some(f.model.clone()),
+    });
+    svc.registry.chatgpt.set_test_account("persistent-owner");
+    let workspace = f._dir.path().join("batch-boundary-workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let sid = svc.session_create(&f.admin, command("batch-boundary-create", json!({
+        "workspace_path":workspace, "policy_id":"auto_approve", "thinking":"persistent",
+        "explicit_model":format!("chatgpt/{model_id}"),
+        "features_override":{"tool_surface_mode":"classic_tools","enable_prefetch":false,
+            "enable_rationale":false,"enable_turn_quota":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta {text:"continued".into()}]);
+    let run = "run_batch_boundary";
+    let notification = format!("deploy.continue:{run}");
+    let payload = json!({"job_id":notification,"job_kind":"deploy.continue","status":"ready",
+        "summary":"[deploy] continue","source_run":run,"account":svc.registry.chatgpt.current_account_key()});
+    svc.store.enqueue_job_notification(&notification, &sid, "deploy.continue", &payload.to_string(), auth::now_ms()).unwrap();
+    let runner = svc.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+    runner.jobs.wake_notifications();
+    // The first worker round sees no durable terminal and must not drop the cue.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    append_observed_event(&svc.dispatcher, &sid, "run.finished", Some(run),
+        json!({"status":"succeeded","reason":"batch_boundary"}), None, auth::now_ms());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.started").is_empty() { tokio::time::sleep(Duration::from_millis(20)).await; }
+    }).await.expect("deploy.continue marked delivered without opening a turn");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !svc.store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("deploy.continue stayed undelivered");
+}
+
 #[test]
 fn resume_cue_retry_backs_off_one_two_four_capped_at_thirty_seconds() {
     let secs: Vec<u64> = (0..8).map(|n| super::job_notifications::backoff(n, 1_000, 30_000).as_secs()).collect();
