@@ -405,6 +405,20 @@ pub struct HttpStatusFailure {
     pub body: String,
 }
 
+/// 判断 4xx 响应体是否在抱怨 max_tokens 过大 / Whether a 4xx body complains that the requested max_tokens is too large.
+pub(crate) fn is_max_tokens_rejection(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let names_field = lower.contains("max_tokens")
+        || lower.contains("max_completion_tokens")
+        || lower.contains("max_output_tokens")
+        || lower.contains("max tokens")
+        || lower.contains("maxoutputtokens");
+    let too_large = ["too large", "too high", "exceed", "greater than", "larger than", "maximum", "at most", "less than or equal", "must be <=", "out of range", "invalid"]
+        .iter()
+        .any(|w| lower.contains(w));
+    names_field && too_large
+}
+
 /// 将 HTTP 非 2xx 状态码映射为 `(ProviderError, retryable, retry_after_ms)`。
 /// Classify a non-2xx HTTP status into `(ProviderError, retryable, retry_after_ms)`.
 pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
@@ -468,6 +482,16 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             true,
             failure.retry_after_ms,
         ),
+        400 | 413 | 422 if is_max_tokens_rejection(&failure.body) => (
+            ProviderError::Protocol {
+                message: format!(
+                    "上游拒绝了请求的输出上限（max_tokens 过大，HTTP {}）。请在 设置 > 可用模型 中为该模型单独设置较小的“输出上限”，或调低全局默认输出上限。上游返回：{summary}",
+                    failure.status
+                ),
+            },
+            false,
+            None,
+        ),
         status => (
             ProviderError::Protocol {
                 message: format!("HTTP {status} client error: {summary}"),
@@ -476,6 +500,18 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             None,
         ),
     }
+}
+
+#[test]
+fn oversized_max_tokens_400_gets_a_clear_message() {
+    let (error, retryable, _) = classify_http_failure(HttpStatusFailure {
+        status: 400, retry_after_ms: None,
+        body: r#"{"error":{"message":"max_tokens: 131072 > 65536, which is the maximum allowed"}}"#.into(),
+    });
+    assert!(!retryable);
+    assert!(matches!(error, ProviderError::Protocol { message } if message.contains("输出上限") && message.contains("131072")));
+    let (plain, _, _) = classify_http_failure(HttpStatusFailure { status: 400, retry_after_ms: None, body: "bad tools".into() });
+    assert!(matches!(plain, ProviderError::Protocol { message } if message.contains("client error")));
 }
 
 #[test]

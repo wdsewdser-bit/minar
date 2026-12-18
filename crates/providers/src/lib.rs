@@ -55,7 +55,7 @@ pub use capabilities::{
     fold_model_id, resolve_openai_reasoning_effort, split_effort_variant,
     validate_anthropic_effort, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode,
     CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode, DynamicModelCapabilities,
-    ModelCapabilityEntry, ModelCapabilityOverride, ModelCapabilitySource, OpenAiReasoningMode,
+    ModelCapabilityEntry, ModelCapabilityOverride, DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS, ModelCapabilitySource, OpenAiReasoningMode,
     ProviderThinkingMode, CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE, DEEPSEEK_FREE_POOL_MODELS,
     DEFAULT_NATIVE_CACHE_TTL_SECS,
 };

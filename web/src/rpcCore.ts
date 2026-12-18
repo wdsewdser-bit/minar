@@ -774,6 +774,7 @@ export class HarnessRpcClient {
   setModelEnabled(providerId:string,modelId:string,enabled:boolean) {return this.call("model.set_enabled",{provider_id:providerId,model_id:modelId,enabled});}
   setProviderContextWindow(providerId:string,contextWindow:number|null) {return this.call("provider.set_context_window",{provider_id:providerId,context_window:contextWindow});}
   setModelContextWindow(providerId:string,modelId:string,contextWindow:number|null) {return this.call("model.set_enabled",{provider_id:providerId,model_id:modelId,override:{context_window:contextWindow}});}
+  setModelMaxOutput(providerId:string,modelId:string,maxOutputTokens:number|null) {return this.call("model.set_enabled",{provider_id:providerId,model_id:modelId,override:{max_output_tokens:maxOutputTokens}});}
   deleteProvider(providerId:string,force=false) {return this.call<import("./types.ts").ProviderDeleteResult>("provider.delete",{provider_id:providerId,force});}
   deleteDecisionKey(keyId:string) {return this.call("decision.key.delete",{key_id:keyId});}
   usage(sessionId:string) {return this.call<import("./types.ts").UsageResult>("usage.get",{session_id:sessionId});}

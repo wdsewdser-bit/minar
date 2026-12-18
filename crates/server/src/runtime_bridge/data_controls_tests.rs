@@ -816,3 +816,64 @@ async fn mistake_notes_global_setting_is_inherited_and_session_can_override() {
     assert_eq!(get(&b)["enable_mistake_notes"], Value::Null);
     f.shutdown().await;
 }
+
+
+#[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_output_limit_precedence_override_known_global() {
+    let f = Fixture::new();
+    f.service.registry.register(ProviderEntry {
+        id: "claude-bridge".into(),
+        kind: "claude-bridge".into(),
+        base_url: "".into(),
+        models: vec!["claude-sonnet-5-5".into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
+    });
+    let item = |svc: &RuntimeService, p: &str, m: &str| {
+        let ml = svc.model_list(json!({"include_disabled": true}));
+        let it = ml["items"].as_array().unwrap().iter().find(|i| i["provider_id"] == p && i["model_id"] == m).unwrap().clone();
+        (ml["global_max_output_tokens"].clone(), it)
+    };
+    // 未知模型：默认 131072，来源 default；已知模型保持目录值
+    let (g, one) = item(&f.service, "test", "one");
+    assert_eq!(g, 131_072);
+    assert_eq!(one["max_output_tokens"], 131_072);
+    assert_eq!(one["max_output_source"], "default");
+    let (_, known) = item(&f.service, "claude-bridge", "claude-sonnet-5-5");
+    let known_out = known["max_output_tokens"].clone();
+    assert_eq!(known["max_output_source"], "known");
+
+    // 范围校验
+    assert!(f.service.features_set(&f.admin, ui2_command("mo-low", json!({"scope": "machine", "default_max_output_tokens": 10}))).await.is_err());
+    assert!(f.service.model_set_enabled(&f.admin, json!({"provider_id": "test", "model_id": "one", "override": {"max_output_tokens": 0}})).await.is_err());
+
+    // 全局改值：未知模型跟随，已知模型不变
+    f.service.features_set(&f.admin, ui2_command("mo-64k", json!({"scope": "machine", "default_max_output_tokens": 65_536}))).await.unwrap();
+    assert_eq!(f.service.features_get(json!({"scope": "machine"})).unwrap()["default_max_output_tokens"], 65_536);
+    let (_, one) = item(&f.service, "test", "one");
+    assert_eq!(one["max_output_tokens"], 65_536);
+    let (_, known) = item(&f.service, "claude-bridge", "claude-sonnet-5-5");
+    assert_eq!(known["max_output_tokens"], known_out);
+
+    // 按模型覆盖优先于全局默认；同供应商另一模型仍用全局
+    f.service.model_set_enabled(&f.admin, json!({"provider_id": "test", "model_id": "one", "override": {"max_output_tokens": 32_000}})).await.unwrap();
+    let (_, one) = item(&f.service, "test", "one");
+    assert_eq!(one["max_output_tokens"], 32_000);
+    assert_eq!(one["max_output_source"], "override");
+    assert_eq!(one["max_output_override"], 32_000);
+    let (_, two) = item(&f.service, "test", "two");
+    assert_eq!(two["max_output_tokens"], 65_536);
+
+    // 重启后保留；清除覆盖回落到全局；清除全局回到 131072
+    let restarted = f.restart();
+    let (g, one) = item(&restarted, "test", "one");
+    assert_eq!(g, 65_536);
+    assert_eq!(one["max_output_tokens"], 32_000);
+    restarted.model_set_enabled(&f.admin, json!({"provider_id": "test", "model_id": "one", "override": {"max_output_tokens": null}})).await.unwrap();
+    let (_, one) = item(&restarted, "test", "one");
+    assert_eq!(one["max_output_tokens"], 65_536);
+    restarted.features_set(&f.admin, ui2_command("mo-clear", json!({"scope": "machine", "default_max_output_tokens": null}))).await.unwrap();
+    let (_, one) = item(&restarted, "test", "one");
+    assert_eq!(one["max_output_tokens"], 131_072);
+    assert_eq!(one["max_output_source"], "default");
+}

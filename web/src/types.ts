@@ -103,12 +103,15 @@ export interface ModelPoolItem {
   clamped?: boolean;
   context_window_override?: number | null;
   max_output_tokens: number;
+  /** 优先级：override（按模型设置） > known（目录/动态已知） > default（全局默认输出上限） */
+  max_output_source?: "override" | "known" | "default";
+  max_output_override?: number | null;
   default_cache_ttl_secs?: number;
   prices?: ModelPrices;
   source?: "builtin" | "dynamic" | "override";
 }
 export interface ProviderWindowInfo { context_window: number | null; effective_window: number; source: "provider" | "global"; }
-export interface ModelListResponse { items: ModelPoolItem[]; global_context_window?: number; provider_windows?: Record<string, ProviderWindowInfo>; }
+export interface ModelListResponse { items: ModelPoolItem[]; global_context_window?: number; global_max_output_tokens?: number; provider_windows?: Record<string, ProviderWindowInfo>; }
 
 export interface Cursor {
   subscription_key: string;

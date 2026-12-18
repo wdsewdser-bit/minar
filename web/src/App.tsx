@@ -2144,6 +2144,8 @@ export function App() {
                 setModelEnabled={async (providerId, modelId, enabled) => { await client.setModelEnabled(providerId, modelId, enabled); await refreshProviders(); }}
                 setProviderContextWindow={async (providerId, cw) => { await client.setProviderContextWindow(providerId, cw); await refreshProviders(); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
                 setModelContextWindow={async (providerId, modelId, cw) => { await client.setModelContextWindow(providerId, modelId, cw); await refreshProviders(); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
+                setModelMaxOutput={async (providerId, modelId, tokens) => { await client.setModelMaxOutput(providerId, modelId, tokens); await refreshProviders(); }}
+                setGlobalMaxOutput={async (tokens) => { await client.mutate("features.set", { scope: "machine", default_max_output_tokens: tokens }); await refreshProviders(); }}
                 globalContextWindow={globalContextWindow()}
                 onSaveGlobalContextWindow={async (tokens) => { await client.mutate("features.set", { scope: "machine", global_context_window: tokens }); setGlobalContextWindow(tokens ?? 256_000); const sid = state().activeSessionId; if (sid) void safeRpc(async () => applyUsage(await client.usage(sid))); }}
                 deleteProvider={async (providerId, force) => { const r = await client.deleteProvider(providerId, force); if (r.deleted) await refreshProviders(); return r; }}

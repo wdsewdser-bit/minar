@@ -4,6 +4,17 @@ pub(crate) const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
 pub(crate) const MAX_CONTEXT_WINDOW_TOKENS: u64 = 10_000_000;
 pub(crate) const AGY_DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 512_000;
 
+pub(crate) const MIN_OUTPUT_TOKENS: u64 = 256;
+pub(crate) const MAX_OUTPUT_TOKENS: u64 = 2_000_000;
+
+pub(crate) fn validate_output_tokens(tokens: u64) -> Result<u64> {
+    if (MIN_OUTPUT_TOKENS..=MAX_OUTPUT_TOKENS).contains(&tokens) {
+        Ok(tokens)
+    } else {
+        Err(Error::invalid())
+    }
+}
+
 pub(crate) fn validate_context_window(tokens: u64) -> Result<u64> {
     if (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(&tokens) {
         Ok(tokens)
@@ -38,6 +49,70 @@ pub(crate) struct ResolvedContextWindow {
 }
 
 impl ProviderRegistry {
+    /// 未知模型的全局默认输出上限（meta 表，缺省 131072）/ Global fallback output cap for models without known capability data.
+    pub(crate) fn global_default_max_output_tokens(&self) -> u64 {
+        self.store()
+            .and_then(|s| {
+                s.read_with(|c| {
+                    Ok(c.query_row(
+                        "SELECT value_json FROM meta WHERE key='default_max_output_tokens'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok())
+                })
+                .ok()
+                .flatten()
+            })
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_u64())
+            .filter(|n| (MIN_OUTPUT_TOKENS..=MAX_OUTPUT_TOKENS).contains(n))
+            .unwrap_or(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
+    }
+
+    pub(crate) fn set_global_default_max_output_tokens(&self, tokens: Option<u64>) -> Result<u64> {
+        let store = self.store().ok_or_else(Error::internal)?;
+        match tokens {
+            Some(n) => {
+                let valid = validate_output_tokens(n)?;
+                store.write_with(move |tx, _| {
+                    tx.execute(
+                        "INSERT INTO meta(key,value_json) VALUES('default_max_output_tokens',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                        [valid.to_string()],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(valid)
+            }
+            None => {
+                store.write_with(|tx, _| {
+                    tx.execute("DELETE FROM meta WHERE key='default_max_output_tokens'", [])?;
+                    Ok(())
+                })?;
+                Ok(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
+            }
+        }
+    }
+
+    /// 用户给某模型单独设置的输出上限（meta 优先于配置文件）/ Per-model output cap set by the user (meta beats config file).
+    pub(crate) fn model_max_output_override(&self, provider: &str, model: &str) -> Option<u64> {
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        let table = self.capability_table();
+        let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
+        let canonical = table.resolve(provider, &kind, model).map(|e| e.model_id.as_str()).unwrap_or(model);
+        let pick = |map: &BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>| {
+            map.get(provider).and_then(|m| {
+                m.get(model)
+                    .and_then(|o| o.max_output_tokens)
+                    .or_else(|| m.get(canonical).and_then(|o| o.max_output_tokens))
+                    .filter(|n| *n > 0)
+            })
+        };
+        pick(&self.meta_model_overrides()).or_else(|| pick(&self.config_model_overrides.lock().expect("config_model_overrides")))
+    }
+
     pub(crate) fn global_context_window(&self) -> u64 {
         let configured = self
             .store()

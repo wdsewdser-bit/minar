@@ -441,6 +441,7 @@ impl RuntimeService {
             out["ultra_default_tiers"] = json!(ultra_default_tiers(&self.store)?);
             out["model_overrides"] = json!(self.registry.meta_model_overrides());
             out["global_context_window"] = json!(self.registry.global_context_window());
+            out["default_max_output_tokens"] = json!(self.registry.global_default_max_output_tokens());
         }
         Ok(out)
     }
@@ -501,7 +502,16 @@ impl RuntimeService {
             features.apply_patch(&patch);
         }
         let mut next_global_window: Option<Option<u64>> = None;
+        let mut next_default_output: Option<Option<u64>> = None;
         if scope == "machine" {
+            if let Some(v) = params.get("default_max_output_tokens") {
+                if v.is_null() {
+                    next_default_output = Some(None);
+                } else {
+                    let tokens = v.as_u64().ok_or_else(Error::invalid)?;
+                    next_default_output = Some(Some(crate::runtime_bridge::context_usage::validate_output_tokens(tokens)?));
+                }
+            }
             if let Some(gw) = params.get("global_context_window") {
                 if gw.is_null() {
                     next_global_window = Some(None);
@@ -522,6 +532,9 @@ impl RuntimeService {
 
         if let Some(gw_opt) = next_global_window {
             self.registry.set_global_context_window(gw_opt)?;
+        }
+        if let Some(out_opt) = next_default_output {
+            self.registry.set_global_default_max_output_tokens(out_opt)?;
         }
         if scope == "session" {
             browser::validate_feature_change(initial_browser, &features)?;
