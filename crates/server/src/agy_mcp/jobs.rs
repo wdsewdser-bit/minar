@@ -11,6 +11,7 @@ const FRONT_RUN_CODE_MS: u64 = 600_000;
 const MAX_FOREGROUND_WAIT_MS: u64 = 600_000;
 const DEFAULT_JOB_WAIT_MS: u64 = 30_000;
 const MAX_JOB_WAIT_MS: u64 = 600_000;
+pub(super) const HOT_UPDATE_REASON: &str = "The wait ended early because the service is hot-updating. The job is still running and was not cancelled; call wait again to keep waiting.";
 const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -224,6 +225,14 @@ pub(crate) async fn control_keyed_in_turn(store: Option<&harness_store::Store>, 
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return failure("Turn cancelled"),
+            _ = jobs.hot_drain_started() => {
+                if jobs.is_settled(&id) { continue; }
+                return match jobs.get(&id) {
+                    Some(record) => ToolExecResult::ok_readonly(json!({"job":record,"output":null,"wait_interrupted":true,"hot_update":true,
+                        "reason":HOT_UPDATE_REASON}).to_string()),
+                    None => durable_control(store, sid, &id, action),
+                };
+            },
             _ = &mut steered => {
                 if jobs.is_settled(&id) { continue; }
                 return match jobs.get(&id) {

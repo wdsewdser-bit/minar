@@ -145,6 +145,7 @@ async fn observe(
                 Err(_) => failure("Keeper launch no longer retained"),
             };
         },
+        _ = jobs.hot_drain_started() => "hot_update",
         _ = &mut steer => "wait_interrupted",
         _ = &mut deadline => "wait_timed_out",
     };
@@ -154,6 +155,10 @@ async fn observe(
     }
     let mut value = result(&s);
     value[flag] = json!(true);
+    if flag == "hot_update" {
+        value["wait_interrupted"] = json!(true);
+        value["reason"] = json!(super::HOT_UPDATE_REASON);
+    }
     ToolExecResult::ok_readonly(value.to_string())
 }
 

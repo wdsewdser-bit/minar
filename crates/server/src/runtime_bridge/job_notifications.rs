@@ -1025,6 +1025,48 @@ mod tests {
         f.shutdown().await;
     }
 
+    /// A blocked job wait returns at once when a hot drain begins (and for waits started during
+    /// the drain); the job keeps running and is not cancelled.
+    #[harness_fixture_test::test]
+    async fn job_wait_returns_early_on_hot_drain_and_keeps_the_job_running() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        let (jobs, _rounds) = worker_state(&f.service, &sid);
+        jobs.attach_hot_drain(harness_tools::HotDrainSignal {
+            flag: f.service.hot_drain.clone(), started: f.service.hot_drain_started.clone(),
+        });
+        seed_origin(&f, &sid, "detached-origin");
+        let token = CancelToken::new();
+        let id = jobs.register_bridge_job(JobKind::Exec, "long job".into(), token.clone(), "detached-origin");
+        assert!(jobs.promote(&id).unwrap());
+        let wait = |jobs: JobRegistry, store: harness_store::Store, sid: String, id: harness_types::JobId| tokio::spawn(async move {
+            crate::agy_mcp::jobs::control(Some(&store), &sid, &jobs,
+                &json!({"job_id":id,"action":"wait","wait_ms":600000}), CancellationToken::new()).await
+        });
+        let blocked = wait(jobs.clone(), f.service.store.clone(), sid.clone(), id.clone());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!blocked.is_finished(), "wait must block while no drain is running");
+        f.service.hot_drain.store(true, Ordering::Release);
+        f.service.hot_drain_started.notify_waiters();
+        let early = tokio::time::timeout(Duration::from_secs(2), blocked).await.expect("wait returns on drain").unwrap();
+        assert!(!early.is_error, "{}", early.output);
+        let value: Value = serde_json::from_str(&early.output).unwrap();
+        assert_eq!(value["hot_update"], true, "{value}");
+        assert_eq!(value["wait_interrupted"], true);
+        assert_eq!(value["job"]["state"], "running", "{value}");
+        assert!(value["reason"].as_str().unwrap().contains("still running"));
+        // A wait that starts after the drain began also returns immediately.
+        let late = tokio::time::timeout(Duration::from_secs(2),
+            wait(jobs.clone(), f.service.store.clone(), sid.clone(), id.clone())).await.expect("late wait returns").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&late.output).unwrap()["hot_update"], true);
+        assert!(!token.is_cancelled(), "the job must not be cancelled");
+        assert!(!jobs.is_settled(&id));
+        f.service.hot_drain.store(false, Ordering::Release);
+        f.service.hot_drain_notify.notify_waiters();
+        f.shutdown().await;
+    }
+
     #[harness_fixture_test::test]
     async fn hot_keeper_daemon_terminal_wait_settles_notice_without_waking_owner() {
         use harness_process::keeper::*;

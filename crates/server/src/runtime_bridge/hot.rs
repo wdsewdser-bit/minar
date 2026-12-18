@@ -309,6 +309,7 @@ impl RuntimeService {
         {
             let _gate = self.update_gate.lock().await;
             self.hot_drain.store(true, Ordering::Release);
+            self.hot_drain_started.notify_waiters();
         }
         let native = self.hot_native_armed(id).await?;
         let mut last_blocker = "work is still running".to_owned();
@@ -594,6 +595,7 @@ impl RuntimeService {
     /// terminal supervisors before reporting READY. No reader or collector runs until GO.
     pub async fn hot_bind_manifest(&self, bytes: &[u8]) -> Hot<()> {
         self.hot_drain.store(true, Ordering::Release);
+        self.hot_drain_started.notify_waiters();
         let manifest = decode(bytes)?;
         // Cold startup primes this adapter synchronously before recovering inputs.
         // Do the same before binding hot actors: after GO they may dispatch before
