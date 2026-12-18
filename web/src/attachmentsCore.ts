@@ -1,7 +1,8 @@
+import {HotDrainingError,isDrainingStatus,retryWhileDraining} from "./hotRetry.ts";
 export interface UploadedAttachment {
  id:string; session_id:string; name:string; blob:{blake3:string;bytes:number;media_type:string}; url?:string;
 }
-export interface AttachmentDraft {key:string;session:string;file:File;preview?:string;progress:number;status:"staged"|"uploading"|"ready"|"failed";uploaded?:UploadedAttachment;error?:string}
+export interface AttachmentDraft {key:string;session:string;file:File;preview?:string;progress:number;status:"staged"|"uploading"|"ready"|"failed";uploaded?:UploadedAttachment;error?:string;waiting?:boolean}
 export function fileError(file:Pick<File,"size"|"type"|"name">):string|undefined {
  if(file.size===0)return "不能上传空文件";
  const image=file.type.startsWith("image/");
@@ -21,16 +22,25 @@ export function uploadError(status:number,body:string):string {
  if(code==="STORAGE_FULL")return "服务端磁盘空间不足（数据盘需保留至少 1 GB），请清理后重试";
  return "上传失败（"+status+"），请检查登录、文件类型与配额后重试";
 }
-export function uploadFile(session:string,file:File,csrf:string,onProgress:(n:number)=>void):{promise:Promise<UploadedAttachment>;abort:()=>void}{
- const xhr=new XMLHttpRequest();
- const promise=new Promise<UploadedAttachment>((resolve,reject)=>{
-  xhr.open("POST","/api/sessions/"+encodeURIComponent(session)+"/attachments/upload/"+encodeURIComponent(file.name));
-  xhr.withCredentials=true;xhr.setRequestHeader("Content-Type",file.type||"application/octet-stream");xhr.setRequestHeader("X-Harness-CSRF",csrf);
-  xhr.upload.onprogress=e=>{if(e.lengthComputable)onProgress(Math.round(e.loaded/e.total*100));};
-  xhr.onerror=()=>reject(new Error("网络错误，点击重试"));xhr.onabort=()=>reject(new Error("上传已取消"));
-  xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300){try{resolve(JSON.parse(xhr.responseText));}catch{reject(new Error("上传响应无效"));}}else reject(new Error(uploadError(xhr.status,xhr.responseText)));};
-  xhr.send(file);
- });return {promise,abort:()=>xhr.abort()};
+/** 单次上传；服务端排空时抛 HotDrainingError 供外层退避 / One attempt; a draining server rejects with HotDrainingError. */
+function uploadOnce(session:string,file:File,csrf:string,onProgress:(n:number)=>void,register:(abort:()=>void)=>void):Promise<UploadedAttachment>{
+  const xhr=new XMLHttpRequest();register(()=>xhr.abort());
+  return new Promise<UploadedAttachment>((resolve,reject)=>{
+   xhr.open("POST","/api/sessions/"+encodeURIComponent(session)+"/attachments/upload/"+encodeURIComponent(file.name));
+   xhr.withCredentials=true;xhr.setRequestHeader("Content-Type",file.type||"application/octet-stream");xhr.setRequestHeader("X-Harness-CSRF",csrf);
+   xhr.upload.onprogress=e=>{if(e.lengthComputable)onProgress(Math.round(e.loaded/e.total*100));};
+   xhr.onerror=()=>reject(new Error("网络错误，点击重试"));xhr.onabort=()=>reject(new Error("上传已取消"));
+   xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300){try{resolve(JSON.parse(xhr.responseText));}catch{reject(new Error("上传响应无效"));}}
+    else if(isDrainingStatus(xhr.status,xhr.responseText))reject(new HotDrainingError());
+    else reject(new Error(uploadError(xhr.status,xhr.responseText)));};
+   xhr.send(file);
+  });
+}
+/** 热部署排空（503 / HOT_DEPLOY_DRAINING）时自动退避重试约 3 分钟，期间 onWaiting(true) / Auto-retries a draining server for ~3 minutes. */
+export function uploadFile(session:string,file:File,csrf:string,onProgress:(n:number)=>void,onWaiting?:(waiting:boolean)=>void):{promise:Promise<UploadedAttachment>;abort:()=>void}{
+  let cancelled=false;let current=()=>{};
+  const promise=retryWhileDraining(()=>{onProgress(0);return uploadOnce(session,file,csrf,onProgress,a=>{current=a;});},undefined,{onWaiting,cancelled:()=>cancelled});
+  return {promise,abort:()=>{cancelled=true;current();}};
 }
 
 /**

@@ -492,13 +492,10 @@ pub(crate) async fn handle(
     };
     let Json(action) = action.map_err(|_| Error::invalid())?;
     let stop_or_status = matches!(action, Action::Status | Action::Stop { .. });
-    let _admission = if !stop_or_status {
-        match &server.hot_ingress {
-            Some(gate) => Some(gate.enter().await?),
-            None => None,
-        }
-    } else {
-        None
+    // Self-admitted (see lib.rs self_admitted): the middleware does not hold a permit for this route.
+    let _admission = match &server.hot_ingress {
+        Some(gate) => Some(gate.admit(format!("POST /api/local/codex-persistent {}", if stop_or_status {"stop/status"} else {"write"})).await?),
+        None => None,
     };
     let readable = companion.clone();
     let mut config = crate::blocking(move || Ok(readable.config())).await?;

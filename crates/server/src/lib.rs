@@ -105,6 +105,7 @@ impl From<serde_json::Error> for Error {
 }
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        if self.message=="HOT_DEPLOY_DRAINING" { return draining_response(); }
         let status = match self.code {
             -32001 => StatusCode::UNAUTHORIZED,
             -32002 => StatusCode::FORBIDDEN,
@@ -128,18 +129,76 @@ pub struct Ingress {
 
 /// Admission for external requests at the *final* rendezvous only. A permit
 /// spans an in-flight mutation so a settings change cannot cross the snapshot.
+///
+/// A permit must cover only the short write that has to be exclusive with the
+/// snapshot. Never hold one while reading a request body, waiting for a turn,
+/// a hot drain or a stream: `close()` waits for every permit, so a long-held one
+/// stalls the whole rendezvous. Each permit is recorded (label + start time) so a
+/// stalled drain can name the holders.
 #[derive(Default, Clone)]
 pub struct HotWriteGate {
     closed: Arc<std::sync::atomic::AtomicBool>,
     writers: Arc<tokio::sync::RwLock<()>>,
+    reopened: Arc<tokio::sync::Notify>,
+    inflight: Arc<std::sync::Mutex<std::collections::HashMap<u64,(String,std::time::Instant)>>>,
+    next_id: Arc<std::sync::atomic::AtomicU64>,
+    wait_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+/// Read permit that unregisters itself from the in-flight table on drop.
+pub struct HotPermit {
+    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
+    id: u64,
+    inflight: Arc<std::sync::Mutex<std::collections::HashMap<u64,(String,std::time::Instant)>>>,
+}
+impl Drop for HotPermit {
+    fn drop(&mut self) {
+        if let Ok(mut m)=self.inflight.lock() { m.remove(&self.id); }
+    }
+}
+tokio::task_local! {
+    /// True while an RPC handler runs under an ingress permit; such a handler must not wait for a hot drain.
+    pub(crate) static HOLDS_HOT_PERMIT: bool;
+}
+const HOT_ADMIT_WAIT_MS: u64 = 30_000;
+fn draining_error() -> Error { Error::rpc(-32006,"HOT_DEPLOY_DRAINING") }
+/// 503 with Retry-After and a recognisable body so clients can back off and retry.
+fn draining_response() -> Response {
+    let mut response=(StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"code":-32006,"message":"HOT_DEPLOY_DRAINING","data":{"code_name":"HOT_DEPLOY_DRAINING"}}}))).into_response();
+    response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    response
 }
 impl HotWriteGate {
-    async fn enter(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+    /// Immediate admission: fails at once while closed (background probes, never user requests).
+    pub async fn enter(&self) -> Result<HotPermit> { self.try_enter("internal".into()).await }
+    async fn try_enter(&self, label: String) -> Result<HotPermit> {
         use std::sync::atomic::Ordering;
-        if self.closed.load(Ordering::Acquire) {return Err(Error::rpc(-32006,"HOT_DEPLOY_DRAINING"))}
-        let permit=self.writers.clone().read_owned().await;
-        if self.closed.load(Ordering::Acquire) {return Err(Error::rpc(-32006,"HOT_DEPLOY_DRAINING"))}
-        Ok(permit)
+        if self.closed.load(Ordering::Acquire) {return Err(draining_error())}
+        let guard=self.writers.clone().read_owned().await;
+        if self.closed.load(Ordering::Acquire) {return Err(draining_error())}
+        let id=self.next_id.fetch_add(1,Ordering::Relaxed);
+        self.inflight.lock().unwrap().insert(id,(label,std::time::Instant::now()));
+        Ok(HotPermit{_guard:guard,id,inflight:self.inflight.clone()})
+    }
+    /// Admission for external requests. While closed this waits (holding NO permit, so it
+    /// cannot stall `close()`) for `reopen()`, up to a bound, then reports HOT_DEPLOY_DRAINING.
+    pub async fn admit(&self, label: String) -> Result<HotPermit> {
+        use std::sync::atomic::Ordering;
+        let wait=match self.wait_ms.load(Ordering::Relaxed){0=>HOT_ADMIT_WAIT_MS,n=>n};
+        let deadline=tokio::time::Instant::now()+std::time::Duration::from_millis(wait);
+        loop {
+            let notified=self.reopened.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match tokio::time::timeout_at(deadline,self.try_enter(label.clone())).await {
+                Ok(Ok(permit))=>return Ok(permit),
+                Ok(Err(_))=>{}
+                Err(_)=>return Err(draining_error()),
+            }
+            if tokio::time::timeout_at(deadline,notified).await.is_err() {return Err(draining_error())}
+        }
+    }
+    pub fn set_max_wait(&self, wait: std::time::Duration) {
+        self.wait_ms.store(wait.as_millis().max(1) as u64,std::sync::atomic::Ordering::Relaxed);
     }
     pub async fn close(&self) {
         self.closed.store(true,std::sync::atomic::Ordering::Release);
@@ -147,6 +206,16 @@ impl HotWriteGate {
     }
     pub fn reopen(&self) {
         self.closed.store(false,std::sync::atomic::Ordering::Release);
+        self.reopened.notify_waiters();
+    }
+    /// Oldest-first description of permits not yet released, at most `max` entries.
+    pub fn inflight_report(&self, max: usize) -> String {
+        let m=self.inflight.lock().unwrap();
+        let mut items:Vec<_>=m.values().collect();
+        items.sort_by_key(|(_,t)|*t);
+        let mut parts:Vec<String>=items.iter().take(max).map(|(l,t)|format!("{l} held {}s",t.elapsed().as_secs())).collect();
+        if items.len()>max {parts.push(format!("(+{} more)",items.len()-max));}
+        if parts.is_empty() {"none".into()} else {parts.join("; ")}
     }
 }
 
@@ -443,6 +512,14 @@ impl Server {
 mod pairing_entry_tests;
 #[cfg(test)]
 mod hot_go_tests;
+#[cfg(test)]
+mod hot_admission_tests;
+
+/// Handlers that admit themselves (around only the write that must not cross the snapshot).
+fn self_admitted(path: &str) -> bool {
+    path=="/api/turn/interrupt" || path=="/api/local/codex-persistent"
+        || (path.starts_with("/api/sessions/") && path.contains("/attachments/upload/"))
+}
 
 async fn boundary(State(server): State<Server>, mut request: Request, next: Next) -> Response {
     if let Err(e) = server.allowlist.check(request.headers()) {
@@ -456,9 +533,13 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
         return Error::invalid().into_response();
     }
     let _write = if let Some(gate)=&server.hot_ingress {
-        // GET /auth/session and /rpc may renew a cookie after the handler.
-        if request.method()==axum::http::Method::POST || matches!(request.uri().path(),"/auth/session"|"/rpc") {
-            match gate.enter().await {Ok(permit)=>Some(permit),Err(_)=>return StatusCode::SERVICE_UNAVAILABLE.into_response()}
+        // GET /auth/session and /rpc may renew a cookie after the handler. /rpc only holds the
+        // permit for the upgrade itself; frames are admitted per call in rpc::registry.
+        // Routes in `self_admitted` take the permit around their own short write: holding it here
+        // would span the body upload, and a nested enter would deadlock behind a pending close().
+        let path=request.uri().path();
+        if !self_admitted(path) && (request.method()==axum::http::Method::POST || matches!(path,"/auth/session"|"/rpc")) {
+            match gate.admit(format!("{} {}",request.method(),path)).await {Ok(permit)=>Some(permit),Err(_)=>return draining_response()}
         }else{None}
     }else{None};
     let renew_headers = matches!(request.uri().path(), "/auth/session" | "/rpc").then(|| request.headers().clone());
