@@ -479,6 +479,8 @@ pub struct RuntimeService {
     hot_drain: Arc<AtomicBool>,
     /// Woken when a drain attempt is abandoned; admission waits on it instead of failing at once.
     hot_drain_notify: Arc<tokio::sync::Notify>,
+    /// Woken when a drain begins so blocked job waits return early (hot_drain_notify fires on release only).
+    hot_drain_started: Arc<tokio::sync::Notify>,
     /// Upper bound (ms) a send waits for the drain to end before HOT_DEPLOY_DRAINING.
     hot_drain_wait_ms: Arc<std::sync::atomic::AtomicU64>,
     hot_user_turns: Arc<Mutex<HashMap<(String,String), turns::TrackedUserTurn>>>,
@@ -577,6 +579,7 @@ impl RuntimeService {
             startup_warnings,
             hot_drain: Arc::new(AtomicBool::new(false)),
             hot_drain_notify: Default::default(),
+            hot_drain_started: Default::default(),
             hot_drain_wait_ms: Arc::new(std::sync::atomic::AtomicU64::new(90_000)),
             hot_deployer: Default::default(),
             hot_detached_tools: Default::default(),

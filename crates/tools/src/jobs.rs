@@ -385,6 +385,14 @@ pub struct JobRegistry {
     keeper_daemons: Arc<std::sync::OnceLock<crate::daemon::KeeperDaemonJobs>>,
     keeper_waits: JobWaits,
     keeper_processes: Arc<std::sync::OnceLock<Arc<dyn harness_process::keeper::KeeperProcesses>>>,
+    hot_drain: Arc<std::sync::OnceLock<HotDrainSignal>>,
+}
+
+/// 热部署排空信号：flag 为 true 表示正在排空，started 在排空开始时唤醒阻塞中的 wait。
+#[derive(Clone)]
+pub struct HotDrainSignal {
+    pub flag: Arc<std::sync::atomic::AtomicBool>,
+    pub started: Arc<tokio::sync::Notify>,
 }
 
 impl Default for JobRegistry {
@@ -407,6 +415,22 @@ impl JobRegistry {
             keeper_daemons: Default::default(),
             keeper_waits: Default::default(),
             keeper_processes: Default::default(),
+            hot_drain: Default::default(),
+        }
+    }
+
+    /// 挂接服务级热部署排空信号（只能设置一次，重复调用忽略）。
+    pub fn attach_hot_drain(&self, signal: HotDrainSignal) { let _ = self.hot_drain.set(signal); }
+
+    /// 热部署排空开始后返回；未挂接信号则永不返回。已在排空时立即返回。
+    pub async fn hot_drain_started(&self) {
+        let Some(signal) = self.hot_drain.get() else { return std::future::pending().await };
+        loop {
+            let notified = signal.started.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if signal.flag.load(std::sync::atomic::Ordering::Acquire) { return; }
+            notified.await;
         }
     }
 

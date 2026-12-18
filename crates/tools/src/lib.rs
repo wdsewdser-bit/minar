@@ -67,7 +67,7 @@ pub use exec::{
     BashResult, BashShell, ErrorExtract, ErrorSnippet, ExecStatus, DEFAULT_BASH_TIMEOUT,
     DEFAULT_ERROR_CONTEXT_RADIUS,
 };
-pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
+pub use jobs::{CancelToken, HotDrainSignal, JobKind, JobRecord, JobRegistry, JobState};
 pub use model_view::{
     classic_read_preview, compact_file_mutation_ack,
     logs_truncated_hint, object_object_log_hint, project_file_mutation_ack,
