@@ -266,7 +266,7 @@ export function createMcpHandler(env = process.env) {
     if (!msg || typeof msg !== 'object') return null;
     const { id, method, params } = msg;
     if (method === 'notifications/cancelled') {
-      pending.get(params?.requestId)?.abort();
+      pending.get(params?.requestId)?.controller.abort();
       return null;
     }
     if (id === undefined || id === null) return null;
@@ -290,7 +290,7 @@ export function createMcpHandler(env = process.env) {
     if (method === 'tools/list') {
       const catalog = env.HARNESS_MCP_CATALOG;
       const controller = new AbortController();
-      pending.set(id, controller);
+      pending.set(id, { method, controller });
       try {
         if (!hasHarnessEnv(env)) throw new Error('HARNESS_MCP_UNAVAILABLE: HARNESS_MCP_ENDPOINT and HARNESS_MCP_TOKEN are required');
         if (server && !catalog) throw new Error('MCP_CATALOG_REQUIRED: scoped tool discovery requires a pinned catalog');
@@ -339,7 +339,7 @@ export function createMcpHandler(env = process.env) {
       const name = String(params?.name ?? '');
       const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
       const controller = new AbortController();
-      pending.set(id, controller);
+      pending.set(id, { method, controller });
       try {
         const result = await forwardToolCall(
           endpoint,
@@ -368,8 +368,16 @@ export function createMcpHandler(env = process.env) {
   }
 
   handleMessage.abortAll = () => {
-    for (const controller of [...pending.values()]) {
-      controller.abort();
+    for (const entry of [...pending.values()]) {
+      entry.controller.abort();
+    }
+  };
+
+  handleMessage.abortCalls = () => {
+    for (const entry of [...pending.values()]) {
+      if (entry.method === 'tools/call') {
+        entry.controller.abort();
+      }
     }
   };
 
@@ -462,7 +470,9 @@ export function runStdioServer({
   const onStdinClosed = () => {
     if (ended) return;
     ended = true;
-    handle.abortAll();
+    // Abort long-running tool calls when the client closes stdin, while allowing
+    // bounded one-shot discovery requests (tools/list via piped stdio) to reply.
+    handle.abortCalls();
     maybeExit();
   };
 

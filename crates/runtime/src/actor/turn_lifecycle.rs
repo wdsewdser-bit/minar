@@ -1725,19 +1725,10 @@ where
                 continue;
             }
             let mut note_idx = 0usize;
-            let mut msg_modified = false;
-            let mut empty_text_indices = Vec::new();
-            for (blk_idx, blk) in msg.blocks.iter_mut().enumerate() {
+            for blk in &msg.blocks {
                 if let Block::Text { text } = blk {
                     let res = extract_notes_with_seqs(text, &self.features, &valid_seqs);
                     rejections.extend(res.diagnostics);
-                    if res.cleaned_text != *text {
-                        *text = res.cleaned_text;
-                        msg_modified = true;
-                        if text.trim().is_empty() {
-                            empty_text_indices.push(blk_idx);
-                        }
-                    }
                     for mut tag in res.notes {
                         // 与服务端旧路径一致地规范化枚举，避免笔记使整回合事务失败。
                         // Normalize enums like the legacy server path so notes cannot abort a turn transaction.
@@ -1757,15 +1748,6 @@ where
                         });
                     }
                 }
-            }
-            if msg_modified {
-                // Only drop emptied text blocks when other blocks remain (e.g. ToolUse), keeping non-empty messages.
-                if empty_text_indices.len() < msg.blocks.len() {
-                    for idx in empty_text_indices.into_iter().rev() {
-                        msg.blocks.remove(idx);
-                    }
-                }
-                msg.canonical_bytes_ref = None;
             }
         }
         extracted_notes
@@ -1987,7 +1969,11 @@ where
                     if !res
                         .harness_notes
                         .iter()
-                        .any(|(src, _)| src == "slump_guard_subagent" || src == "anti_slump_subagent")
+                        .any(|(src, _)| {
+                            src == "harness_runtime"
+                                || src == "slump_guard_subagent"
+                                || src == "anti_slump_subagent"
+                        })
                     {
                         res.harness_notes.push((
                             "slump_guard_subagent".into(),

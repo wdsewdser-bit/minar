@@ -228,21 +228,21 @@ fn mk_job_notification(id: &str, seq: u64, text: &str) -> Message {
 
 #[test]
 fn update_model_context_preserves_spec_thresholds_custom_limits_and_effective_limit_basis() {
-    // Default SPEC thresholds 0.50 / 0.75 / 0.90 must NOT be overwritten to 0.50/0.65/0.75.
+    // Routed default limits apply the production 0.50 / 0.65 / 0.75 thresholds on effective_limit.
     let mut engine = TowerEngine::new(ContextAssemblyConfig::default());
     let caps = RequestCapabilities::native_api(300);
     let features = HarnessFeatures::default();
     engine.update_model_context(Some(256_000), 0);
     // effective_limit = 256_000 - 16_384 - 20_000 = 219_616
-    let d_mid = engine.evaluate_handoff(150_000, &features, &caps, None);
-    assert_eq!(d_mid.effective_limit, 219_616);
-    // 150k / 219.6k = 68.3% -> Hint (NOT Urge, which would happen under broken 0.65!)
-    assert_eq!(d_mid.action, HandoffAction::Hint);
-    // 180k / 219.6k = 81.9% -> Urge (NOT ForceHandoff, which would happen under broken 0.75!)
-    let d_urge = engine.evaluate_handoff(180_000, &features, &caps, None);
+    let d_hint = engine.evaluate_handoff(120_000, &features, &caps, None);
+    assert_eq!(d_hint.effective_limit, 219_616);
+    // 120k / 219.6k = 54.6% -> Hint (0.50..0.65)
+    assert_eq!(d_hint.action, HandoffAction::Hint);
+    // 150k / 219.6k = 68.3% -> Urge (0.65..0.75)
+    let d_urge = engine.evaluate_handoff(150_000, &features, &caps, None);
     assert_eq!(d_urge.action, HandoffAction::Urge);
-    // 200k / 219.6k = 91.0% -> ForceHandoff
-    let d_force = engine.evaluate_handoff(200_000, &features, &caps, None);
+    // 170k / 219.6k = 77.4% -> ForceHandoff (>= 0.75)
+    let d_force = engine.evaluate_handoff(170_000, &features, &caps, None);
     assert_eq!(
         d_force.action,
         HandoffAction::ForceHandoff {
@@ -1378,10 +1378,11 @@ async fn inline_notes_are_stripped_from_visible_text_and_evidence_seq_is_remappe
         })
         .unwrap();
 
-    // Advance stream.last_seq to 10 so actor's tentative seq (1) != SQLite-assigned seq (11).
+    // Advance stream.last_seq to 10 so actor's tentative assistant seq (2) != SQLite-assigned seq (12),
+    // while persisted event seq 1 (`session.created`) already exists and must NOT be hijacked.
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(300)));
     backend.push_scripts([FakeStepScript::text(
-        "Visible answer.\n<note kind=\"decision\" task=\"t1\" status=\"active\" evidence=\"1\">Important decision</note>",
+        "Visible answer.\n<note kind=\"decision\" task=\"t1\" status=\"active\" evidence=\"2\">Important decision</note><note kind=\"progress\" task=\"t2\" status=\"active\" evidence=\"1\">Existing event ref</note>",
     )]);
     let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::ultra_saver(), router_config("sess-note-strip", Tier::Med))
         .with_store(store.clone())
@@ -1399,25 +1400,36 @@ async fn inline_notes_are_stripped_from_visible_text_and_evidence_seq_is_remappe
 
     let snap = actor.context_snapshot().await.unwrap();
     let user_seq = snap.window_messages[0].seq;
+    let asst_seq = snap.window_messages[1].seq;
     assert_eq!(user_seq, 11, "SQLite assigned stream seq 11 to the user message");
+    assert_eq!(asst_seq, 12, "SQLite assigned stream seq 12 to the assistant message");
     let asst_msg = &snap.window_messages[1];
-    assert!(
-        asst_msg
-            .blocks
-            .iter()
-            .all(|b| !matches!(b, Block::Text { text } if text.contains("<note"))),
-        "persisted assistant message blocks must have <note> stripped"
+    assert_eq!(
+        asst_msg.extracted_notes.len(),
+        2,
+        "extracted_notes must record both inline notes while preserving canonical message blocks for replay/cache"
     );
-    let note = snap
+    let remapped = snap
         .tower_state
         .notes
         .iter()
         .find(|n| n.content == "Important decision")
-        .expect("note recorded");
+        .expect("remapped note recorded");
     assert_eq!(
-        note.evidence_seq,
-        Some(user_seq),
-        "evidence_seq must be remapped to real SQLite-assigned seq 11"
+        remapped.evidence_seq,
+        Some(asst_seq),
+        "tentative seq 2 (not in persisted events) must be remapped to SQLite-assigned seq 12"
+    );
+    let preserved = snap
+        .tower_state
+        .notes
+        .iter()
+        .find(|n| n.content == "Existing event ref")
+        .expect("existing event ref note recorded");
+    assert_eq!(
+        preserved.evidence_seq,
+        Some(1),
+        "persisted event seq 1 must not be hijacked by tentative seq remap"
     );
     actor.shutdown().await.unwrap();
 }

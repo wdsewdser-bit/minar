@@ -420,8 +420,14 @@ fn slow_write_line(total: Duration, at: &Location<'_>) -> Option<String> {
         .then(|| format!("Store write slow: total_ms={} at={}:{}", total.as_millis(), at.file(), at.line()))
 }
 
+struct ReadPoolState {
+    conns: Vec<Connection>,
+    in_use: usize,
+    closed: bool,
+}
+
 struct ReadPool {
-    conns: Mutex<Vec<Connection>>,
+    state: Mutex<ReadPoolState>,
     cv: Condvar,
     size: usize,
     quiet: bool,
@@ -435,9 +441,15 @@ struct PooledConnGuard<'a> {
 impl Drop for PooledConnGuard<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
-            let mut guard = self.pool.conns.lock().unwrap_or_else(|e| e.into_inner());
-            guard.push(conn);
-            self.pool.cv.notify_one();
+            let mut guard = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.in_use = guard.in_use.saturating_sub(1);
+            if guard.closed {
+                drop(conn);
+                self.pool.cv.notify_all();
+            } else {
+                guard.conns.push(conn);
+                self.pool.cv.notify_one();
+            }
         }
     }
 }
@@ -469,11 +481,25 @@ impl ReadPool {
             conns.push(conn);
         }
         Ok(Self {
-            conns: Mutex::new(conns),
+            state: Mutex::new(ReadPoolState {
+                conns,
+                in_use: 0,
+                closed: false,
+            }),
             cv: Condvar::new(),
             size,
             quiet: immutable,
         })
+    }
+
+    fn close(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.conns.clear();
+        self.cv.notify_all();
+        while guard.in_use > 0 {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     fn with_conn<F, T>(&self, at: &'static Location<'static>, f: F) -> Result<T, StoreError>
@@ -481,11 +507,15 @@ impl ReadPool {
         F: FnOnce(&Connection) -> Result<T, StoreError>,
     {
         let asked = Instant::now();
-        let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_empty() {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !guard.closed && guard.conns.is_empty() {
             guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        let conn = guard.pop().expect("non-empty read pool");
+        if guard.closed {
+            return Err(StoreError::ChannelClosed);
+        }
+        let conn = guard.conns.pop().expect("non-empty read pool");
+        guard.in_use += 1;
         drop(guard);
 
         let conn_guard = PooledConnGuard {
@@ -619,6 +649,9 @@ struct StoreInner {
 
 impl Drop for StoreInner {
     fn drop(&mut self) {
+        // Close read-only pool connections before the writer closes so SQLite can
+        // checkpoint and unlink WAL/SHM sidecars when the last writer exits.
+        self.read_pool.close();
         let sender = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = sender {
             let (ack_tx, ack_rx) = sync_channel(1);
@@ -955,6 +988,9 @@ impl Store {
             .shutdown_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Release read-only pool connections (which map SHM under mmap_size) before
+        // checkpointing and closing the writer so SQLite unlinks -wal/-shm cleanly.
+        self.inner.read_pool.close();
         let sender = self
             .inner
             .tx

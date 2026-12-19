@@ -832,8 +832,11 @@ async fn run_full_chain_for_preset(
     assert_eq!(second["snippet"], "Turn while offline");
     assert_eq!(older["result"]["through_seq"], found["result"]["through_seq"]);
 
-    // 8. 未接线方法仍返回 CAPABILITY_UNSUPPORTED (-32007)
-    let (unwired, _) = rpc_call(&mut ws_resumed, "unwired-1", "ledger.get", json!({})).await;
+    // 8. 已接线的 ledger.get 可查询；未接线方法仍返回 CAPABILITY_UNSUPPORTED (-32007)
+    let (ledger, _) = rpc_call(&mut ws_resumed, "ledger-1", "ledger.get", json!({"session_id": session_id})).await;
+    assert!(ledger["error"].is_null(), "[{preset}] ledger.get failed: {ledger}");
+    assert!(ledger["result"]["notes"].is_array(), "[{preset}] ledger.get notes missing: {ledger}");
+    let (unwired, _) = rpc_call(&mut ws_resumed, "unwired-1", "artifact.get", json!({})).await;
     assert_eq!(unwired["error"]["code"], -32007);
 }
 

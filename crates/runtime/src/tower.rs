@@ -370,6 +370,7 @@ pub struct TowerEngine {
     config: ContextAssemblyConfig,
     base_config: ContextAssemblyConfig,
     local_data_bytes: u64,
+    resolved_window: Option<u64>,
     prefix_version: u64,
     allow_canonical_prefix_hydration: bool,
     // Retain standing layers and the matching tool catalog together. The canonical
@@ -385,6 +386,7 @@ impl TowerEngine {
             base_config: config.clone(),
             config,
             local_data_bytes: 0,
+            resolved_window: None,
             prefix_version: 0,
             allow_canonical_prefix_hydration: true,
             epoch_prefix: None,
@@ -398,6 +400,7 @@ impl TowerEngine {
             base_config: config.clone(),
             config,
             local_data_bytes: 0,
+            resolved_window: None,
             prefix_version: 0,
             allow_canonical_prefix_hydration: true,
             state,
@@ -406,24 +409,36 @@ impl TowerEngine {
         }
     }
 
-    /// 每次路由后更新容量，离开 AGY 时恢复原配置；严格保留 SPEC 默认阈值（0.50/0.75/0.90）与自定义 ContextLimits。
-    /// Refresh model window after routing while preserving SPEC default thresholds (0.50/0.75/0.90) and custom ContextLimits.
+    /// 每次路由后更新容量，离开 AGY 时恢复原配置；默认阈值沿用路由窗口 0.50/0.65/0.75，并保留显式自定义 ContextLimits。
+    /// Refresh model window after routing (0.50/0.65/0.75 for default limits) while preserving explicit custom ContextLimits.
     pub fn update_model_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
+        self.resolved_window = None;
         self.config = self.base_config.clone();
         self.local_data_bytes = 0;
         if let Some(window) = window.filter(|n| *n > 0) {
             self.config.model_window = window;
-            let default_limit = harness_types::features::ContextLimits::default().limit_tokens;
-            if self.base_config.limits.limit_tokens == default_limit {
+            let default_limits = harness_types::features::ContextLimits::default();
+            if self.base_config.limits.limit_tokens == default_limits.limit_tokens {
                 self.config.limits.limit_tokens = window;
+            }
+            if self.base_config.limits.thresholds == default_limits.thresholds {
+                self.config.limits.thresholds.hint = 0.50;
+                self.config.limits.thresholds.urge = 0.65;
+                self.config.limits.thresholds.force = 0.75;
             }
             self.local_data_bytes = local_data_bytes;
         }
     }
 
-    /// Update routed model window using the exact same `effective_context_limit` basis as `tower_budget()`.
+    /// Unlike a raw model capacity, a registry window is already resolved against
+    /// physical capacity and model/provider/global overrides (context.usage).
     pub(crate) fn update_routed_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
         self.update_model_context(window, local_data_bytes);
+        // Private delegations have no main-window meter and explicitly reserve
+        // output space in their own rollover contract (including tiny windows).
+        if self.delegation_tools_schema.is_none() {
+            self.resolved_window = window.filter(|&n| n > 0);
+        }
     }
 
     /// 失效缓存的纪元系统前缀，确保开关变更、Pin/Layer 3 重建、RewindSquash 或回退立即生效。
@@ -688,11 +703,13 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         last_cache_write_elapsed_secs: Option<u64>,
     ) -> HandoffDecision {
-        let limit = effective_context_limit(
-            &self.config.limits,
-            self.config.model_window,
-            self.config.max_output_reserve,
-        );
+        let limit = self.resolved_window.unwrap_or_else(|| {
+            effective_context_limit(
+                &self.config.limits,
+                self.config.model_window,
+                self.config.max_output_reserve,
+            )
+        });
         let mut decision = evaluate_handoff_at_limit(
             &self.config.limits, capabilities, features, limit, current_usage_tokens,
             last_cache_write_elapsed_secs.unwrap_or(0),

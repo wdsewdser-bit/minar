@@ -108,12 +108,18 @@ pub(crate) fn persist_input_dispatch(
             Some(insert_blob_in_tx!(tx, tx_root_dir, &serde_json::to_vec(&messages)?, "application/json", now_ms)?)
         } else { None };
         if phase == crate::input_dispatch::DispatchPhase::Commit {
-            // Remap tentative message seqs -> SQLite-assigned stream seqs inside message extracted_notes & notes.
+            // Remap tentative message seqs -> SQLite-assigned stream seqs inside message extracted_notes & notes,
+            // never hijacking seqs that already exist in persisted session events or messages.
             let mut seq_remap: BTreeMap<u64, u64> = BTreeMap::new();
             let mut existing_seqs: BTreeSet<u64> = BTreeSet::new();
             if !extracted_notes.is_empty()
                 || messages.iter().any(|m| !m.extracted_notes.is_empty())
             {
+                existing_seqs.extend(harness_store::part_compaction::session_seqs(
+                    tx,
+                    sid.as_str(),
+                    u64::MAX,
+                )?);
                 let mut q = tx.prepare("SELECT finalized_seq FROM message WHERE session_id = ?1")?;
                 let rows = q.query_map([sid.as_str()], |r| r.get::<_, i64>(0))?;
                 for seq in rows {
@@ -298,13 +304,21 @@ pub(crate) fn persist_turn_commit_with_notifications(
                 |r| r.get::<_, i64>(0),
             )? as u64;
 
-            // Pre-compute tentative seq -> SQLite-assigned stream.last_seq mapping (never remapping prior window seqs)
-            // so `evidence_seq` inside both message blobs and ledger_note/NoteRecorded points to real SQLite seqs.
-            let prior_seqs: BTreeSet<u64> = prior_messages.iter().map(|m| m.seq).collect();
+            // Pre-compute tentative seq -> SQLite-assigned stream.last_seq mapping (never remapping prior
+            // window seqs or already-persisted session event seqs) so `evidence_seq` pointing to a tentative
+            // in-turn message seq resolves to its real SQLite seq without hijacking existing event seqs.
+            let mut existing_seqs: BTreeSet<u64> = prior_messages.iter().map(|m| m.seq).collect();
+            if !notes.is_empty() || messages.iter().any(|m| !m.extracted_notes.is_empty()) {
+                existing_seqs.extend(harness_store::part_compaction::session_seqs(
+                    tx,
+                    sid.as_str(),
+                    u64::MAX,
+                )?);
+            }
             let mut seq_remap: BTreeMap<u64, u64> = BTreeMap::new();
             for (idx, msg) in messages.iter().enumerate() {
                 let assigned = next_seq + 1 + idx as u64;
-                if msg.seq != assigned && !prior_seqs.contains(&msg.seq) {
+                if msg.seq != assigned && !existing_seqs.contains(&msg.seq) {
                     seq_remap.insert(msg.seq, assigned);
                 }
             }

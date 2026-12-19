@@ -694,8 +694,8 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     let harness_home_str = harness_home_dir.to_string_lossy().into_owned();
     let bridge_script = {
         let local = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/main.mjs");
-        if local.parent().is_some_and(|d| d.join("node_modules").is_dir()) {
-            None
+        if local.is_file() && local.parent().is_some_and(|d| d.join("node_modules").is_dir()) {
+            Some(local)
         } else {
             harness_process::command("git")
                 .args(["rev-parse", "--git-common-dir"])

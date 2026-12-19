@@ -105,7 +105,7 @@ where
         let is_empty_response = status == RunStatus::Succeeded
             && turn.assistant_text.trim().is_empty()
             && turn.tool_outputs.is_empty();
-        if self.features.enable_inline_notes {
+        if self.features.enable_inline_notes && self.tower_engine.is_some() {
             if turn.assistant_text.contains("<note") {
                 turn.assistant_text =
                     harness_context::extract_notes(&turn.assistant_text, &self.features)

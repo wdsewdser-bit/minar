@@ -344,9 +344,9 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
             Err(error) => return Err(error),
         };
         if options.command == "tui" {
-            return tui::terminal(rpc, options.session, options.new, options.cwd).await;
+            return Box::pin(tui::terminal(rpc, options.session, options.new, options.cwd)).await;
         }
-        execute(options, &token, &mut rpc, &mut input).await
+        Box::pin(execute(options, &token, &mut rpc, &mut input)).await
     }
     .await;
     match result {
@@ -476,9 +476,9 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
     eprintln!("Session: {}", one_line(&session));
     if options.command == "run" {
         let endpoint = RunEndpoint { url: &options.url, token };
-        return turn(rpc, input, &session, options.prompt.unwrap(), options.json, options.no_stream, endpoint).await;
+        return Box::pin(turn(rpc, input, &session, options.prompt.unwrap(), options.json, options.no_stream, endpoint)).await;
     }
-    chat(rpc, input, &session).await
+    Box::pin(chat(rpc, input, &session)).await
 }
 /// Follows the server's automatic fresh-window continuation after a finished run.
 /// The server appends `context.bridge_auto_handoff_planned` (wake in ~5s),
@@ -803,7 +803,7 @@ async fn turn(
             }
             event = next_run_event(rpc, &mut timeline) => {
                 let Some(event) = event else {
-                    endpoint.resubscribe(rpc, sid, &mut cursor).await?;
+                    Box::pin(endpoint.resubscribe(rpc, sid, &mut cursor)).await?;
                     live_blocks = LiveBlocks::default();
                     continue;
                 };

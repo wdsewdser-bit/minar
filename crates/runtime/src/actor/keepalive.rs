@@ -71,7 +71,18 @@ where
     }
 
     pub(super) fn publish_cache_status(&self,running:bool) {
-        let Some((req,_))=&self.cache_request else{return;};
+        let Some(req) = self
+            .cache_request
+            .as_ref()
+            .map(|(req, _)| req)
+            .or_else(|| {
+                running
+                    .then(|| self.pending_cache_request.as_ref().map(|(req, _, _)| req))
+                    .flatten()
+            })
+        else {
+            return;
+        };
         let Some(p)=self.backend.cache_keepalive_policy(req) else{return;};
         let reason=self.cache_keeper.reason_with(&p,running,self.backend.cache_keepalive_quota(req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t));
         let elapsed = |t| crate::clock_util::elapsed(self.clock.as_ref(), t).as_millis() as i64;

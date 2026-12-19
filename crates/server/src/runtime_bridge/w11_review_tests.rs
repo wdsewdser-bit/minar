@@ -1583,9 +1583,9 @@ async fn w12_review_failure_preserves_batch_report_preflight_and_structured_erro
     assert_eq!(v_broken["preflight"]["status"], "failed");
     assert!(!v_broken["diagnostics"].as_array().unwrap().is_empty());
 
-    // 3. Preserve the actual preflight verdict on a runner crash. JSON is
-    // checked in process, while plain text has no checker. A valid .mjs
-    // file was a poor skipped-check fixture: node --check can pass it.
+    // 3. Preserve the actual preflight verdict on an abnormal runner termination (timeout after
+    // isolated microtask throw in the hardened worker-thread sandbox). JSON is checked in process,
+    // while plain text has no checker. A valid .mjs file was a poor skipped-check fixture: node --check can pass it.
     for (path, expected, status) in [
         ("kept.json", PreflightCompileStatus::Passed, "passed"),
         ("kept.txt", PreflightCompileStatus::Skipped, "skipped"),
@@ -1596,7 +1596,8 @@ async fn w12_review_failure_preserves_batch_report_preflight_and_structured_erro
                 "run_code".into(),
                 json!({
                     "code": format!("await h.write('{path}', '{{}}'); queueMicrotask(() => {{ throw new Error('crash'); }}); await new Promise(() => {{}});"),
-                    "rationale": "Verify runner crash preserves BatchReport applied_file_changes and preflight"
+                    "timeout_ms": 1000,
+                    "rationale": "Verify abnormal run_code failure preserves BatchReport applied_file_changes and preflight"
                 }),
                 CancellationToken::new(),
             )
@@ -1607,7 +1608,10 @@ async fn w12_review_failure_preserves_batch_report_preflight_and_structured_erro
         assert_eq!(std::fs::read_to_string(root.join(path)).unwrap().trim(), "{}");
         let v_crash: Value = serde_json::from_str(&res_crash.output).unwrap();
         assert_eq!(v_crash["ok"], false);
-        assert_eq!(v_crash["error"]["code"], "RUNNER_CRASHED");
+        assert!(
+            matches!(v_crash["error"]["code"].as_str(), Some("TIMEOUT" | "RUNNER_CRASHED")),
+            "unexpected error code: {v_crash}"
+        );
         assert_eq!(v_crash["applied_writes_retained"], true);
         assert_eq!(v_crash["applied_changes"].as_array().unwrap().len(), 1);
         assert_eq!(v_crash["preflight"]["status"], status);

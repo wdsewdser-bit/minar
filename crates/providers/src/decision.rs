@@ -283,7 +283,15 @@ impl DecisionBackend {
     pub fn configure(&self,config:DecisionConfig) {
         let should_warm = (config.prefetch_backend == "gemini" || config.early_stop) && config.valid();
         let warm_cfg = config.clone();
-        *self.config.lock().expect("decision config")=config;
+        let endpoint_changed = {
+            let mut guard = self.config.lock().expect("decision config");
+            let changed = guard.endpoint != config.endpoint;
+            *guard = config;
+            changed
+        };
+        if endpoint_changed {
+            self.states.lock().expect("key states").clear();
+        }
         *self.reason.lock().expect("decision status")=None;
         let gen = self.config_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         *self.key_cache.lock().expect("key cache")=None;
