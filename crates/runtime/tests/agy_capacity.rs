@@ -28,9 +28,11 @@ fn soft_watermarks_preserve_status_without_advice_and_hard_watermark_still_force
     let caps = RequestCapabilities::agy_cli();
     let mut features = HarnessFeatures::default();
     engine.update_model_context(Some(256_000), 0);
+    // effective_limit = 256_000 - 16_384 - 20_000 = 219_616; SPEC thresholds 0.50 / 0.75 / 0.90:
+    // Hint >= 109_808, Urge >= 164_712, ForceHandoff >= 197_655.
     for (tokens, expected) in [(110_000, HandoffAction::Hint), (1, HandoffAction::None),
-        (110_000, HandoffAction::Hint), (145_000, HandoffAction::Urge), (145_000, HandoffAction::Urge),
-        (180_000, HandoffAction::ForceHandoff { reason: harness_context::HandoffReason::ForceThreshold })] {
+        (110_000, HandoffAction::Hint), (165_000, HandoffAction::Urge), (165_000, HandoffAction::Urge),
+        (200_000, HandoffAction::ForceHandoff { reason: harness_context::HandoffReason::ForceThreshold })] {
         assert_eq!(engine.evaluate_handoff(tokens, &features, &caps, None).action, expected);
         assert!(engine.state().handoff_advice_prompt.is_none());
     }

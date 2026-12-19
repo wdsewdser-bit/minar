@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use harness_context::{
-    assemble_sandwich, build_skeletal_tower, compress_messages_to_chapter_card,
+    assemble_sandwich_with_prefix_and_patch, build_skeletal_tower, compress_messages_to_chapter_card,
     effective_context_limit, normalize_newlines, AssembledContext, ChapterCard,
     HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
     SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
@@ -11,7 +11,8 @@ use harness_context::{
 use harness_context::skeletal_tower::{build_skeletal_tower_with_live_pins, evaluate_handoff_at_limit};
 use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
 use harness_types::{
-    BlobRef, EpochId, HarnessFeatures, Message, RequestCapabilities, Role, Tier,
+    BlobRef, EpochId, HarnessFeatures, Message, MessageId, Provenance, RequestCapabilities, Role,
+    Tier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -185,16 +186,195 @@ pub struct SkeletalHandoffResult {
     pub retained_messages: Vec<Message>,
 }
 
+#[derive(Clone, Debug)]
+struct EpochPrefixCache {
+    epoch_no: u64,
+    prefix_version: u64,
+    features_hash: Option<String>,
+    sealed_layer3_hash: Option<Option<String>>,
+    system_layers: Vec<String>,
+}
+
+fn hash_features_for_prefix(features: &HarnessFeatures) -> String {
+    let bytes = serde_json::to_vec(features).unwrap_or_default();
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+fn hash_sealed_layer3(features: &HarnessFeatures, sealed_layer3: Option<&str>) -> Option<String> {
+    if !features.enable_skeletal_handoff {
+        return None;
+    }
+    sealed_layer3.map(|s| blake3::hash(s.as_bytes()).to_hex().to_string())
+}
+
+fn is_job_notification_message(msg: &Message) -> bool {
+    msg.role == Role::User
+        && msg
+            .native_items
+            .iter()
+            .any(|item| item.backend == "harness" && item.kind == "job_notification")
+}
+
+fn is_active_turn_trigger(msg: &Message) -> bool {
+    msg.is_real_user_input()
+        || is_job_notification_message(msg)
+        || (msg.role == Role::User
+            && matches!(msg.source, Provenance::CoreSynthetic)
+            && msg
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Text { .. } | Block::Image { .. })))
+}
+
+/// Close retained indices over `call_id` pairs, strip any still-unmatched ToolUse/ToolResult blocks,
+/// and ensure the retained window never begins with `Role::Assistant` or `Role::Tool`.
+fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Message> {
+    if source.is_empty() || !keep.iter().any(|&k| k) {
+        return Vec::new();
+    }
+
+    // Fixed-point closure on call_id across source messages so paired ToolUse/ToolResult travel together.
+    loop {
+        let mut kept_uses: BTreeSet<String> = BTreeSet::new();
+        let mut kept_results: BTreeSet<String> = BTreeSet::new();
+        for (idx, msg) in source.iter().enumerate() {
+            if !keep[idx] {
+                continue;
+            }
+            for block in &msg.blocks {
+                match block {
+                    Block::ToolUse { call_id, .. } => {
+                        kept_uses.insert(call_id.0.clone());
+                    }
+                    Block::ToolResult { call_id, .. } => {
+                        kept_results.insert(call_id.0.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let unmatched: BTreeSet<String> = kept_uses
+            .symmetric_difference(&kept_results)
+            .cloned()
+            .collect();
+        if unmatched.is_empty() {
+            break;
+        }
+        let mut added = false;
+        for (idx, msg) in source.iter().enumerate() {
+            if keep[idx] {
+                continue;
+            }
+            if msg.blocks.iter().any(|b| match b {
+                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
+                    unmatched.contains(&call_id.0)
+                }
+                _ => false,
+            }) {
+                keep[idx] = true;
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // Compute exact matched call_ids so any dangling ToolUse/ToolResult in source can never leak as an orphan.
+    let mut all_uses: BTreeSet<String> = BTreeSet::new();
+    let mut all_results: BTreeSet<String> = BTreeSet::new();
+    for (idx, msg) in source.iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        for block in &msg.blocks {
+            match block {
+                Block::ToolUse { call_id, .. } => {
+                    all_uses.insert(call_id.0.clone());
+                }
+                Block::ToolResult { call_id, .. } => {
+                    all_results.insert(call_id.0.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let matched_calls: BTreeSet<String> = all_uses.intersection(&all_results).cloned().collect();
+
+    // Ensure the first kept message is never Role::Assistant or Role::Tool by pulling the closest preceding Role::User.
+    if let Some(first_kept) = keep.iter().position(|&k| k) {
+        if matches!(source[first_kept].role, Role::Assistant | Role::Tool) {
+            if let Some(prev_user) = source[..first_kept]
+                .iter()
+                .rposition(|m| is_active_turn_trigger(m))
+                .or_else(|| source[..first_kept].iter().rposition(|m| m.role == Role::User))
+            {
+                keep[prev_user] = true;
+            }
+        }
+    }
+
+    let mut out: Vec<Message> = Vec::new();
+    for (idx, msg) in source.iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        let mut cloned = msg.clone();
+        let before = cloned.blocks.len();
+        cloned.blocks.retain(|b| match b {
+            Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
+                matched_calls.contains(&call_id.0)
+            }
+            _ => true,
+        });
+        if cloned.blocks.len() != before {
+            cloned.canonical_bytes_ref = None;
+        }
+        if !cloned.blocks.is_empty() {
+            out.push(cloned);
+        }
+    }
+
+    // Final safety net: if retained still starts with Assistant or Tool (no User message existed in source),
+    // prepend a minimal synthetic User continuation anchor so providers never reject an Assistant-first window.
+    if let Some(first) = out.first() {
+        if matches!(first.role, Role::Assistant | Role::Tool) {
+            let anchor_seq = first.seq.saturating_sub(1);
+            out.insert(
+                0,
+                Message {
+                    id: MessageId(format!("handoff-continuation-anchor-{anchor_seq}")),
+                    seq: anchor_seq,
+                    role: Role::User,
+                    blocks: vec![Block::Text {
+                        text: "[Continuation after context handoff]".to_string(),
+                    }],
+                    extracted_notes: Vec::new(),
+                    skeletal_summary: String::new(),
+                    canonical_bytes_ref: None,
+                    source: Provenance::CoreSynthetic,
+                    is_pinned: false,
+                    complete: true,
+                    native_items: Vec::new(),
+                },
+            );
+        }
+    }
+
+    out
+}
+
 /// 抽骨记忆塔与确定性三明治请求组装协调器 / Coordinator for 15k skeletal tower & byte-stable context assembly.
 #[derive(Clone, Debug)]
 pub struct TowerEngine {
     config: ContextAssemblyConfig,
     base_config: ContextAssemblyConfig,
     local_data_bytes: u64,
-    resolved_window: Option<u64>,
+    prefix_version: u64,
+    allow_canonical_prefix_hydration: bool,
     // Retain standing layers and the matching tool catalog together. The canonical
     // request restores this cache after restart without a second copy in snapshots.
-    epoch_prefix: Option<(u64, Vec<String>, serde_json::Value)>,
+    epoch_prefix: Option<EpochPrefixCache>,
     delegation_tools_schema: Option<serde_json::Value>,
     state: TowerStateSnapshot,
 }
@@ -205,7 +385,8 @@ impl TowerEngine {
             base_config: config.clone(),
             config,
             local_data_bytes: 0,
-            resolved_window: None,
+            prefix_version: 0,
+            allow_canonical_prefix_hydration: true,
             epoch_prefix: None,
             delegation_tools_schema: None,
             state: TowerStateSnapshot::default(),
@@ -213,33 +394,60 @@ impl TowerEngine {
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
-        Self { base_config: config.clone(), config, local_data_bytes: 0, resolved_window: None, state, epoch_prefix: None, delegation_tools_schema: None }
+        Self {
+            base_config: config.clone(),
+            config,
+            local_data_bytes: 0,
+            prefix_version: 0,
+            allow_canonical_prefix_hydration: true,
+            state,
+            epoch_prefix: None,
+            delegation_tools_schema: None,
+        }
     }
 
-    /// 每次路由后更新容量，离开 AGY 时恢复原配置 / Refresh after routing; restore base policy when leaving AGY.
+    /// 每次路由后更新容量，离开 AGY 时恢复原配置；严格保留 SPEC 默认阈值（0.50/0.75/0.90）与自定义 ContextLimits。
+    /// Refresh model window after routing while preserving SPEC default thresholds (0.50/0.75/0.90) and custom ContextLimits.
     pub fn update_model_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
-        self.resolved_window = None;
         self.config = self.base_config.clone();
         self.local_data_bytes = 0;
         if let Some(window) = window.filter(|n| *n > 0) {
             self.config.model_window = window;
-            self.config.limits.limit_tokens = window;
-            self.config.limits.thresholds.hint = 0.50;
-            self.config.limits.thresholds.urge = 0.65;
-            self.config.limits.thresholds.force = 0.75;
+            let default_limit = harness_types::features::ContextLimits::default().limit_tokens;
+            if self.base_config.limits.limit_tokens == default_limit {
+                self.config.limits.limit_tokens = window;
+            }
             self.local_data_bytes = local_data_bytes;
         }
     }
 
-    /// Unlike a raw model capacity, a registry window is already resolved against
-    /// physical capacity and model/provider/global overrides (context.usage).
+    /// Update routed model window using the exact same `effective_context_limit` basis as `tower_budget()`.
     pub(crate) fn update_routed_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
         self.update_model_context(window, local_data_bytes);
-        // Private delegations have no main-window meter and explicitly reserve
-        // output space in their own rollover contract (including tiny windows).
-        if self.delegation_tools_schema.is_none() {
-            self.resolved_window = window.filter(|&n| n > 0);
-        }
+    }
+
+    /// 失效缓存的纪元系统前缀，确保开关变更、Pin/Layer 3 重建、RewindSquash 或回退立即生效。
+    /// Invalidate cached epoch prefix so subsequent assembly rebuilds cleanly without re-hydrating stale blobs.
+    pub fn invalidate_epoch_prefix(&mut self) {
+        self.epoch_prefix = None;
+        self.state.legacy_prompt_prefix = None;
+        self.allow_canonical_prefix_hydration = false;
+        self.prefix_version = self.prefix_version.wrapping_add(1);
+    }
+
+    /// 替换全部塔快照状态（用于 `RestoreFromStoreEvents`），同步清除旧内存 `epoch_prefix` 缓存。
+    /// Replace full tower snapshot state (e.g. on restore) while clearing any stale in-memory `epoch_prefix`.
+    pub fn replace_state(&mut self, state: TowerStateSnapshot) {
+        self.state = state;
+        self.epoch_prefix = None;
+        self.allow_canonical_prefix_hydration = true;
+        self.prefix_version = self.prefix_version.wrapping_add(1);
+    }
+
+    pub(crate) fn should_hydrate_legacy_prompt(&self) -> bool {
+        self.allow_canonical_prefix_hydration
+            && self.epoch_prefix.is_none()
+            && self.state.legacy_prompt_prefix.is_none()
     }
 
     pub(crate) fn configure_delegation(&mut self, schema: serde_json::Value) {
@@ -282,7 +490,13 @@ impl TowerEngine {
         }) || value["tools_schema"].to_string().contains("alternatives already ruled out") {
             self.state.legacy_prompt_prefix=Some((self.state.epoch_no,layers,value["tools_schema"].clone()));
         } else if value["tools_schema"].is_object() && self.epoch_prefix.is_none() {
-            self.epoch_prefix = Some((self.state.epoch_no, layers, value["tools_schema"].clone()));
+            self.epoch_prefix = Some(EpochPrefixCache {
+                epoch_no: self.state.epoch_no,
+                prefix_version: self.prefix_version,
+                features_hash: None,
+                sealed_layer3_hash: None,
+                system_layers: layers,
+            });
         }
     }
 
@@ -320,6 +534,36 @@ impl TowerEngine {
         mcp_tools: &[serde_json::Value],
         mcp_skills: &[String],
     ) -> AssembledContext {
+        self.assemble_request_with_mcp_and_tools_patch(
+            features,
+            capabilities,
+            window_messages,
+            prefetched_slices,
+            user_steer_notes,
+            is_first_turn_in_session,
+            mcp_tools,
+            mcp_skills,
+            |_| {},
+        )
+    }
+
+    /// 与 [`Self::assemble_request_with_mcp`] 等价，并允许在唯一一次 `CanonicalEnvelope` 序列化与 BLAKE3
+    /// 哈希之前应用工具表修补（如 `deploy_hot`），避免重复序列化整窗消息。
+    pub(crate) fn assemble_request_with_mcp_and_tools_patch<F>(
+        &mut self,
+        features: &HarnessFeatures,
+        capabilities: &RequestCapabilities,
+        window_messages: &[Message],
+        prefetched_slices: &[PrefetchedSlice],
+        user_steer_notes: &[String],
+        is_first_turn_in_session: bool,
+        mcp_tools: &[serde_json::Value],
+        mcp_skills: &[String],
+        patch_tools: F,
+    ) -> AssembledContext
+    where
+        F: FnOnce(&mut serde_json::Value),
+    {
         let budget = self.tower_budget();
 
         // 若开启抽骨换窗且当前 epoch 尚未锁定 Layer 3，则在首次组装时按 15k 预算构建并锁定。
@@ -370,25 +614,65 @@ impl TowerEngine {
             extra_tools: mcp_tools.to_vec(),
         };
 
-        let mut assembled = assemble_sandwich(&input);
-        if self.state.legacy_prompt_prefix.as_ref().is_some_and(|(epoch, _, _)| *epoch != self.state.epoch_no) {
+        if self
+            .state
+            .legacy_prompt_prefix
+            .as_ref()
+            .is_some_and(|(epoch, _, _)| *epoch != self.state.epoch_no)
+        {
             self.state.legacy_prompt_prefix = None;
         }
-        if let Some((_, layers, schema)) = &self.state.legacy_prompt_prefix {
-            harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers.clone(), schema.clone());
-        } else if let Some((_, layers, _)) = self.epoch_prefix.as_ref().filter(|p| p.0 == self.state.epoch_no) {
-            // Layers stay byte-stable within an epoch; the tool catalog must follow live
-            // MCP changes (reconnect adding a tool has to reach the model immediately).
-            // A delegated child keeps its dispatch catalog: the session surface would drop
-            // run_code and expose subagent/effort from the second step on.
-            let schema = self.delegation_tools_schema.clone().unwrap_or_else(|| assembled.tools_schema.clone());
-            harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers.clone(), schema);
-        } else if let Some(schema) = &self.delegation_tools_schema {
-            let layers = assembled.system_layers.clone();
-            harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers, schema.clone());
-        }
-        if self.state.legacy_prompt_prefix.is_none() && self.epoch_prefix.as_ref().is_none_or(|p| p.0 != self.state.epoch_no) {
-            self.epoch_prefix = Some((self.state.epoch_no, assembled.system_layers.clone(), assembled.tools_schema.clone()));
+
+        let features_hash = hash_features_for_prefix(features);
+        let sealed_layer3_hash =
+            hash_sealed_layer3(features, self.state.sealed_layer3_text.as_deref());
+
+        let (layers_override, schema_override, cache_hit) =
+            if let Some((_, layers, schema)) = &self.state.legacy_prompt_prefix {
+                (Some(layers.clone()), Some(schema.clone()), true)
+            } else if let Some(cached) = self.epoch_prefix.as_ref().filter(|p| {
+                p.epoch_no == self.state.epoch_no
+                    && p.prefix_version == self.prefix_version
+                    && p.features_hash.as_ref().is_none_or(|h| *h == features_hash)
+                    && p.sealed_layer3_hash
+                        .as_ref()
+                        .is_none_or(|h| *h == sealed_layer3_hash)
+            }) {
+                // Layers stay byte-stable within an epoch; the tool catalog must follow live
+                // MCP changes (reconnect adding a tool has to reach the model immediately).
+                // A delegated child keeps its dispatch catalog: the session surface would drop
+                // run_code and expose subagent/effort from the second step on.
+                (
+                    Some(cached.system_layers.clone()),
+                    self.delegation_tools_schema.clone(),
+                    true,
+                )
+            } else {
+                (None, self.delegation_tools_schema.clone(), false)
+            };
+
+        let assembled = assemble_sandwich_with_prefix_and_patch(
+            &input,
+            layers_override,
+            schema_override,
+            patch_tools,
+        );
+
+        if self.state.legacy_prompt_prefix.is_none() {
+            let needs_store = !cache_hit
+                || self
+                    .epoch_prefix
+                    .as_ref()
+                    .is_none_or(|p| p.features_hash.is_none() || p.sealed_layer3_hash.is_none());
+            if needs_store {
+                self.epoch_prefix = Some(EpochPrefixCache {
+                    epoch_no: self.state.epoch_no,
+                    prefix_version: self.prefix_version,
+                    features_hash: Some(features_hash),
+                    sealed_layer3_hash: Some(sealed_layer3_hash),
+                    system_layers: assembled.system_layers.clone(),
+                });
+            }
         }
         self.state.last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
         self.state.last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
@@ -404,9 +688,11 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         last_cache_write_elapsed_secs: Option<u64>,
     ) -> HandoffDecision {
-        let limit = self.resolved_window.unwrap_or_else(|| effective_context_limit(
-            &self.config.limits, self.config.model_window, self.config.max_output_reserve,
-        ));
+        let limit = effective_context_limit(
+            &self.config.limits,
+            self.config.model_window,
+            self.config.max_output_reserve,
+        );
         let mut decision = evaluate_handoff_at_limit(
             &self.config.limits, capabilities, features, limit, current_usage_tokens,
             last_cache_write_elapsed_secs.unwrap_or(0),
@@ -517,24 +803,70 @@ impl TowerEngine {
             self.promote_pinned_message(msg);
         }
 
-        // A root API continuation needs the live instruction and latest complete
-        // tool exchange, including any harness notes following the results. Do
-        // not permanently pin the instruction or replay the entire tool loop.
+        // A root API continuation needs the active turn trigger (real user input, job_notification,
+        // or synthetic continuation prompt) plus the latest complete tool exchange belonging to that
+        // turn (including parallel tool results and trailing harness notes). Never resurrect an
+        // ancient already-answered user question, emit orphan ToolResults, or start with Assistant.
         let retained_messages = if live_briefs && self.delegation_tools_schema.is_none() {
-            let user = window_messages.iter().rposition(Message::is_real_user_input);
-            let exchange = window_messages.iter().rposition(|m| m.role == Role::Tool)
-                .and_then(|i| i.checked_sub(1)).filter(|&i| window_messages[i].role == Role::Assistant);
-            window_messages.iter().enumerate().filter(|(i, _)| {
-                Some(*i) == user || exchange.is_some_and(|start| *i >= start)
-            }).map(|(_, m)| m.clone()).collect()
+            let mut keep = vec![false; window_messages.len()];
+            let trigger_idx = window_messages
+                .iter()
+                .rposition(is_active_turn_trigger)
+                .or_else(|| window_messages.iter().rposition(|m| m.role == Role::User));
+            if let Some(t_idx) = trigger_idx {
+                keep[t_idx] = true;
+            }
+            let search_from = trigger_idx.unwrap_or(0);
+            if let Some(rel_tool) = window_messages[search_from..]
+                .iter()
+                .rposition(|m| m.role == Role::Tool)
+            {
+                let last_tool = search_from + rel_tool;
+                // Keep trailing messages after the latest tool result (e.g. harness notes / steers).
+                for flag in &mut keep[last_tool..] {
+                    *flag = true;
+                }
+                // Include all contiguous Role::Tool results from the same parallel batch.
+                let mut k = last_tool;
+                while k > search_from && window_messages[k - 1].role == Role::Tool {
+                    k -= 1;
+                    keep[k] = true;
+                }
+            } else if let Some(rel_user) = window_messages[search_from..]
+                .iter()
+                .rposition(|m| m.role == Role::User)
+            {
+                // Keep any trailing harness-note continuation after the active trigger.
+                let last_user = search_from + rel_user;
+                if Some(last_user) != trigger_idx {
+                    for flag in &mut keep[last_user..] {
+                        *flag = true;
+                    }
+                }
+            }
+            finalize_handoff_retained(window_messages, keep)
         } else if self.delegation_tools_schema.is_some() {
-            let recent_tool = combined_messages.iter().rposition(|m| m.role == harness_types::Role::Tool);
-            let recent_assistant = recent_tool.and_then(|i| i.checked_sub(1)).filter(|&i| {
-                combined_messages[i].role == harness_types::Role::Assistant
-            });
-            combined_messages.iter().enumerate().filter(|(i, m)| {
-                m.is_pinned || Some(*i) == recent_tool || Some(*i) == recent_assistant
-            }).map(|(_, m)| m.clone()).collect()
+            let mut keep = vec![false; combined_messages.len()];
+            for (idx, msg) in combined_messages.iter().enumerate() {
+                if msg.is_pinned {
+                    keep[idx] = true;
+                }
+            }
+            if let Some(last_tool) = combined_messages
+                .iter()
+                .rposition(|m| m.role == Role::Tool)
+            {
+                keep[last_tool] = true;
+                let mut k = last_tool;
+                while k > 0 && combined_messages[k - 1].role == Role::Tool {
+                    k -= 1;
+                    keep[k] = true;
+                }
+                for flag in &mut keep[last_tool + 1..] {
+                    *flag = true;
+                }
+            }
+            finalize_handoff_retained(&combined_messages, keep)
         } else {
             Vec::new()
         };
@@ -625,6 +957,7 @@ impl TowerEngine {
         } else {
             Some(final_tower.rendered_text.clone())
         };
+        self.invalidate_epoch_prefix();
 
         let tokens_freed = before_tokens.saturating_sub(final_tower.total_tokens);
 
@@ -703,8 +1036,9 @@ impl TowerEngine {
                 }
             }
             PinTargetKind::FileSlice => {
+                let target_key = hot_file_path_key(target_id);
                 for hf in &mut self.state.hot_files {
-                    if hf.path_display == target_id && hf.is_pinned != pinned {
+                    if hot_file_path_key(&hf.path_display) == target_key && hf.is_pinned != pinned {
                         hf.is_pinned = pinned;
                         changed = true;
                     }
@@ -714,7 +1048,7 @@ impl TowerEngine {
                         .state
                         .pinned_items
                         .iter()
-                        .any(|p| p.kind == "file_slice" && p.id == target_id)
+                        .any(|p| p.kind == "file_slice" && hot_file_path_key(&p.id) == target_key)
                     {
                         self.state.pinned_items.push(PinnedItem {
                             id: target_id.to_string(),
@@ -727,9 +1061,9 @@ impl TowerEngine {
                     }
                 } else {
                     let before = self.state.pinned_items.len();
-                    self.state
-                        .pinned_items
-                        .retain(|p| !(p.kind == "file_slice" && p.id == target_id));
+                    self.state.pinned_items.retain(|p| {
+                        !(p.kind == "file_slice" && hot_file_path_key(&p.id) == target_key)
+                    });
                     if self.state.pinned_items.len() != before {
                         changed = true;
                     }
@@ -741,6 +1075,9 @@ impl TowerEngine {
         // Preserve intra-epoch cache prefix stability: only build if Layer 3 is not yet sealed.
         if features.enable_skeletal_handoff && self.state.sealed_layer3_text.is_none() {
             self.rebuild_sealed_layer3(features, window_messages);
+        } else if changed {
+            self.epoch_prefix = None;
+            self.prefix_version = self.prefix_version.wrapping_add(1);
         }
         changed
     }
@@ -806,6 +1143,7 @@ impl TowerEngine {
     ) -> SkeletalTower {
         if !features.enable_skeletal_handoff {
             self.state.sealed_layer3_text = None;
+            self.invalidate_epoch_prefix();
             return SkeletalTower::disabled();
         }
         let budget = self.tower_budget();
@@ -829,6 +1167,7 @@ impl TowerEngine {
         } else {
             Some(tower.rendered_text.clone())
         };
+        self.invalidate_epoch_prefix();
         tower
     }
 

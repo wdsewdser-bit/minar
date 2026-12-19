@@ -97,6 +97,7 @@ pub struct TierRouter {
     explicit_thinking: bool,
     active: ResolvedModelTarget,
     active_override_duration: Option<OverrideDuration>,
+    active_override_lossless_in_place: bool,
     tier_bindings: BTreeMap<Tier, TierBindingInfo>,
     enabled_pool: Vec<ModelPoolItem>,
     cache_guard: CacheInvalidationGuard,
@@ -148,17 +149,27 @@ impl TierRouter {
             explicit_model: false,
             explicit_thinking: false,
             active_override_duration: None,
+            active_override_lossless_in_place: false,
             tier_bindings,
             enabled_pool: config.enabled_pool,
             cache_guard,
         })
     }
 
-    pub(crate) fn restore_hot_route(&mut self, baseline: ResolvedModelTarget,
-        active: ResolvedModelTarget, duration: Option<OverrideDuration>) {
+    pub(crate) fn restore_hot_route(
+        &mut self,
+        baseline: ResolvedModelTarget,
+        active: ResolvedModelTarget,
+        duration: Option<OverrideDuration>,
+        explicit_model: bool,
+        explicit_thinking: bool,
+    ) {
         self.baseline = baseline;
         self.active = active;
         self.active_override_duration = duration;
+        self.active_override_lossless_in_place = false;
+        self.explicit_model = explicit_model;
+        self.explicit_thinking = explicit_thinking;
     }
 
     /// 返回会话基准档位与模型 / Return the session's persistent baseline target.
@@ -287,9 +298,9 @@ impl TierRouter {
             &target.model_id,
             capabilities.lossless_thinking_switch,
         );
-        let model_changed = target.provider_id != self.baseline.provider_id
-            || target.model_id != self.baseline.model_id;
-        let thinking_changed = target.thinking != self.baseline.thinking;
+        let model_changed = target.provider_id != previous.provider_id
+            || target.model_id != previous.model_id;
+        let thinking_changed = target.thinking != previous.thinking;
         let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
         let routing_mode = match selector.duration {
             OverrideDuration::Pinned => RoutingMode::InPlace,
@@ -373,6 +384,8 @@ impl TierRouter {
 
     pub(crate) fn has_explicit_model(&self) -> bool { self.explicit_model }
 
+    pub(crate) fn has_explicit_thinking(&self) -> bool { self.explicit_thinking }
+
     fn remember_selection(&mut self, selector: &ModelSelector) {
         if selector.tier.is_some() || selector.explicit_model.is_some() {
             self.explicit_model = selector.explicit_model.is_some();
@@ -440,9 +453,9 @@ impl TierRouter {
         let previous = self.active.clone();
         let effective_lossless = lossless.unwrap_or_else(||self.cache_guard.effective_lossless_thinking_switch(
             &target.provider_id,&target.model_id,capabilities.lossless_thinking_switch));
-        let model_changed = target.provider_id != self.baseline.provider_id
-            || target.model_id != self.baseline.model_id;
-        let thinking_changed = target.thinking != self.baseline.thinking;
+        let model_changed = target.provider_id != previous.provider_id
+            || target.model_id != previous.model_id;
+        let thinking_changed = target.thinking != previous.thinking;
         let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
 
         let routing_mode = match selector.duration {
@@ -462,14 +475,13 @@ impl TierRouter {
 
         // 仅当后端有效支持无损切思考、且相对当前活跃模型发生「同模型、仅改思考强度」的原位切换时挂起监控；
         // 跨模型借调或走影子会诊时不挂起监控（并清除旧挂起以免误判）。
-        let same_as_previous_model =
-            target.provider_id == previous.provider_id && target.model_id == previous.model_id;
-        let thinking_changed_from_prev = target.thinking != previous.thinking;
-        if routing_mode == RoutingMode::InPlace
+        let same_as_previous_model = !model_changed;
+        let thinking_changed_from_prev = thinking_changed;
+        let armed_lossless_in_place = routing_mode == RoutingMode::InPlace
             && same_as_previous_model
             && thinking_changed_from_prev
-            && effective_lossless
-        {
+            && effective_lossless;
+        if armed_lossless_in_place {
             let is_temporary = selector.duration != OverrideDuration::Pinned;
             self.cache_guard.arm_in_place_thinking_switch_with_kind(
                 &target.provider_id,
@@ -488,12 +500,14 @@ impl TierRouter {
                 self.baseline = target.clone();
                 self.active = target.clone();
                 self.active_override_duration = None;
+                self.active_override_lossless_in_place = false;
                 had_temp
             }
             OverrideDuration::Once | OverrideDuration::Turn => {
                 let had_temp = self.active_override_duration.is_some();
                 self.active = target.clone();
                 self.active_override_duration = Some(selector.duration);
+                self.active_override_lossless_in_place = armed_lossless_in_place;
                 had_temp
             }
         };
@@ -527,7 +541,12 @@ impl TierRouter {
     /// Called at step completion: reverts `OverrideDuration::Once` back to baseline.
     pub fn on_step_finished(&mut self) -> RevertOutcome {
         if self.active_override_duration == Some(OverrideDuration::Once) {
-            self.revert_to_baseline("once_override_consumed")
+            let forward_unconsumed = self
+                .cache_guard
+                .pending_check()
+                .is_some_and(|p| p.is_temporary);
+            self.cache_guard.clear_temporary_pending();
+            self.revert_to_baseline("once_override_consumed", !forward_unconsumed)
         } else {
             RevertOutcome {
                 reverted: false,
@@ -541,17 +560,24 @@ impl TierRouter {
     /// 回合结束（正常、报错或取消路径均必须调用）时归还临时借调档位至基准档位。
     /// 仅清理临时越级挂起的 `cache_guard` 核验，保留 `Pinned` 跨回合切思考核验。
     pub fn on_turn_finished(&mut self) -> RevertOutcome {
+        let forward_unconsumed = self
+            .cache_guard
+            .pending_check()
+            .is_some_and(|p| p.is_temporary);
         self.cache_guard.clear_temporary_pending();
         match self.active_override_duration {
             Some(OverrideDuration::Turn) | Some(OverrideDuration::Once) => {
-                self.revert_to_baseline("turn_idle_revert")
+                self.revert_to_baseline("turn_idle_revert", !forward_unconsumed)
             }
-            Some(OverrideDuration::Pinned) | None => RevertOutcome {
-                reverted: false,
-                from: self.active.clone(),
-                to: self.active.clone(),
-                event: None,
-            },
+            Some(OverrideDuration::Pinned) | None => {
+                self.active_override_lossless_in_place = false;
+                RevertOutcome {
+                    reverted: false,
+                    from: self.active.clone(),
+                    to: self.active.clone(),
+                    event: None,
+                }
+            }
         }
     }
 
@@ -609,6 +635,7 @@ impl TierRouter {
         let had_temp = self.active_override_duration.is_some();
         self.active = target.clone();
         self.active_override_duration = Some(OverrideDuration::Turn);
+        self.active_override_lossless_in_place = false;
 
         let event = PersistentEvent::EffortChanged {
             session_id: self.session_id.clone(),
@@ -635,17 +662,16 @@ impl TierRouter {
         })
     }
 
-    fn revert_to_baseline(&mut self, reason: &str) -> RevertOutcome {
+    fn revert_to_baseline(&mut self, reason: &str, forward_consumed: bool) -> RevertOutcome {
         let reverted_duration = self
             .active_override_duration
             .take()
             .unwrap_or(OverrideDuration::Turn);
+        let was_lossless_in_place = std::mem::take(&mut self.active_override_lossless_in_place);
         let from = self.active.clone();
         let to = self.baseline.clone();
         self.active = to.clone();
 
-        // TODO(W08): W08 路由执行层接入后，临时同模型切思考弹回时在此补充反向 `arm_in_place_thinking_switch` 核验。
-        // TODO(W08): Arm reverse thinking-switch check on revert back to baseline once W08 executes routing.
         // 若 active 已等于 baseline（例如 baseline=Med、临时降 Low 后熔断回 Med），不发出虚假归还事件。
         if from == to {
             return RevertOutcome {
@@ -654,6 +680,27 @@ impl TierRouter {
                 to,
                 event: None,
             };
+        }
+
+        // W08: 临时同模型原位切思考完成一次真实请求后弹回 baseline 时，挂起反向切思考缓存核验，
+        // 若弹回步的 cache_read 发生 >50% 暴跌，同样触发动态能力降级。
+        if was_lossless_in_place
+            && forward_consumed
+            && from.provider_id == to.provider_id
+            && from.model_id == to.model_id
+            && from.thinking != to.thinking
+            && self.cache_guard.effective_lossless_thinking_switch(
+                &to.provider_id,
+                &to.model_id,
+                true,
+            )
+        {
+            self.cache_guard.arm_in_place_thinking_switch_with_kind(
+                &to.provider_id,
+                &to.model_id,
+                true,
+                false,
+            );
         }
 
         let event = PersistentEvent::EffortChanged {

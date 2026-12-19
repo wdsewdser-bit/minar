@@ -123,19 +123,29 @@ impl ActionSignature {
         }
     }
 
-    /// 同类逻辑操作且受控目标兼容即可匹配，允许模型补充/修正参数。
-    /// Matches same logical category and compatible target key, allowing parameter refinement.
+    /// 同类逻辑操作且受控目标在路径/命令分隔符边界兼容即可匹配，允许模型补充/修正参数，
+    /// 同时杜绝空键通配或把 `src/app` 误匹配为 `src/app_v2.rs`。
+    /// Matches same logical category and separator-bounded compatible target key.
     pub fn matches(&self, other: &Self) -> bool {
         if self.logical_category != other.logical_category {
             return false;
         }
-        self.controlled_params_key == other.controlled_params_key
-            || other
-                .controlled_params_key
-                .starts_with(&self.controlled_params_key)
-            || self
-                .controlled_params_key
-                .starts_with(&other.controlled_params_key)
+        Self::params_key_compatible(&self.controlled_params_key, &other.controlled_params_key)
+    }
+
+    fn params_key_compatible(a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+        let Some(rest) = long.strip_prefix(short) else {
+            return false;
+        };
+        const SEPS: [char; 6] = ['/', '\\', ' ', ':', '#', '?'];
+        short.ends_with(SEPS) || rest.starts_with(SEPS)
     }
 }
 
@@ -758,203 +768,6 @@ pub fn apply_hint_to_output(
     if output.is_empty() {
         format!("[harness_hint: {bounded_msg}]")
     } else {
-        format!("{output}
-[harness_hint: {bounded_msg}]")
+        format!("{output}\n[harness_hint: {bounded_msg}]")
     }
-}
-
-/// 跨后端标识（Claude、AGY、GPT）/ Cross-backend identifier.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GateBackendKind {
-    Claude,
-    Agy,
-    Gpt,
-}
-
-/// 规范化消息块类型 / Normalized message block kind.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MessageBlockKind {
-    Thinking,
-    Text,
-    ToolUse,
-    ToolResult,
-}
-
-/// 规范化工具事件类型 / Normalized tool event payload.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ToolEventKind {
-    Call { input: Value },
-    Result { output: String, is_error: bool },
-}
-
-/// 跨后端规范化工具事件 / Canonical normalized tool event across Claude, AGY, and GPT.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NormalizedToolEvent {
-    pub backend: GateBackendKind,
-    pub call_id: String,
-    pub tool_name: String,
-    pub event: ToolEventKind,
-}
-
-/// 将 Claude / AGY / GPT 原始事件规范化为统一事件结构。
-pub fn normalize_backend_event(
-    backend: GateBackendKind,
-    raw: &Value,
-) -> Option<NormalizedToolEvent> {
-    match backend {
-        GateBackendKind::Claude => {
-            let block_type = raw.get("type").and_then(Value::as_str)?;
-            match block_type {
-                "tool_use" => Some(NormalizedToolEvent {
-                    backend,
-                    call_id: raw.get("id").and_then(Value::as_str)?.to_owned(),
-                    tool_name: raw.get("name").and_then(Value::as_str)?.to_owned(),
-                    event: ToolEventKind::Call {
-                        input: raw.get("input").cloned().unwrap_or(Value::Null),
-                    },
-                }),
-                "tool_result" => {
-                    let call_id = raw.get("tool_use_id").and_then(Value::as_str)?.to_owned();
-                    let tool_name = raw
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned();
-                    let content = raw.get("content");
-                    let output = match content {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => String::new(),
-                    };
-                    let is_error = raw
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    Some(NormalizedToolEvent {
-                        backend,
-                        call_id,
-                        tool_name,
-                        event: ToolEventKind::Result { output, is_error },
-                    })
-                }
-                _ => None,
-            }
-        }
-        GateBackendKind::Agy => {
-            if let Some(fc) = raw.get("functionCall") {
-                return Some(NormalizedToolEvent {
-                    backend,
-                    call_id: fc
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("agy_call")
-                        .to_owned(),
-                    tool_name: fc.get("name").and_then(Value::as_str)?.to_owned(),
-                    event: ToolEventKind::Call {
-                        input: fc.get("args").cloned().unwrap_or(Value::Null),
-                    },
-                });
-            }
-            if let Some(fr) = raw.get("functionResponse") {
-                let response_val = fr.get("response").cloned().unwrap_or(Value::Null);
-                let is_error = response_val
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let output = match &response_val {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                return Some(NormalizedToolEvent {
-                    backend,
-                    call_id: fr
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("agy_call")
-                        .to_owned(),
-                    tool_name: fr
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
-                    event: ToolEventKind::Result { output, is_error },
-                });
-            }
-            None
-        }
-        GateBackendKind::Gpt => {
-            let item_type = raw.get("type").and_then(Value::as_str)?;
-            match item_type {
-                "function_call" => {
-                    let args_val = match raw.get("arguments") {
-                        Some(Value::String(s)) => {
-                            serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone()))
-                        }
-                        Some(other) => other.clone(),
-                        None => Value::Null,
-                    };
-                    Some(NormalizedToolEvent {
-                        backend,
-                        call_id: raw.get("call_id").and_then(Value::as_str)?.to_owned(),
-                        tool_name: raw.get("name").and_then(Value::as_str)?.to_owned(),
-                        event: ToolEventKind::Call { input: args_val },
-                    })
-                }
-                "function_call_output" => {
-                    let output = match raw.get("output") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
-                        None => String::new(),
-                    };
-                    let is_error = raw
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    Some(NormalizedToolEvent {
-                        backend,
-                        call_id: raw.get("call_id").and_then(Value::as_str)?.to_owned(),
-                        tool_name: raw
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_owned(),
-                        event: ToolEventKind::Result { output, is_error },
-                    })
-                }
-                _ => None,
-            }
-        }
-    }
-}
-
-/// 用于离线回放稳定性校验的规范化历史块 / Normalized history block for stability checks.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NormalizedHistoryBlock {
-    pub block_kind: MessageBlockKind,
-    pub call_id: Option<String>,
-    pub finalized: bool,
-    pub payload: Value,
-}
-
-/// 校验历史块序与已定稿工具结果是否稳定（§23.10）：
-/// - 已定稿块（含 thinking / tool_result）顺序和内容不得被事后篡改或重注入。
-pub fn verify_history_stability(
-    before: &[NormalizedHistoryBlock],
-    after: &[NormalizedHistoryBlock],
-) -> bool {
-    if after.len() < before.len() {
-        return false;
-    }
-    for (b, a) in before.iter().zip(after.iter()) {
-        if b.block_kind != a.block_kind || b.call_id != a.call_id {
-            return false;
-        }
-        if b.finalized && b.payload != a.payload {
-            return false;
-        }
-    }
-    true
 }

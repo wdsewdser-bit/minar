@@ -2,6 +2,7 @@
 //! 4-layer deterministic sandwich context assembler (SPEC 4.1 & DESIGN 5.3).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use harness_types::backend::{RequestCapabilities, SquashStrategy};
 use harness_types::events::{BlobRef, Block, Message, PrefetchedSlice, Provenance, Role};
@@ -13,7 +14,7 @@ use serde_json::Value;
 
 use crate::note_parser::strip_historical_thinking;
 use crate::skeletal_tower::{
-    build_skeletal_tower, effective_context_limit, SkeletalTowerInput,
+    build_skeletal_tower, effective_context_limit, fold_expired_images, SkeletalTowerInput,
     TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
 use crate::{estimate_message_tokens, estimate_tokens, normalize_message, normalize_newlines};
@@ -234,6 +235,21 @@ impl LayerBudgetUsage {
     }
 }
 
+mod serde_arc_bytes {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
+        bytes.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+        let vec = Vec::<u8>::deserialize(deserializer)?;
+        Ok(Arc::from(vec))
+    }
+}
+
 /// 确定性拼装结果 / Deterministic assembled context output.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AssembledContext {
@@ -245,8 +261,9 @@ pub struct AssembledContext {
     pub messages: Vec<Message>,
     /// 随请求挂载的顶层工具 Schema / Top-level tool surface schema.
     pub tools_schema: Value,
-    /// 规范序列化字节（同输入 100% 一致）/ Canonical serialized bytes (100% deterministic).
-    pub canonical_bytes: Vec<u8>,
+    /// 规范序列化字节（同输入 100% 一致，Arc 零拷贝共享）/ Canonical serialized bytes (100% deterministic, Arc-shared).
+    #[serde(with = "serde_arc_bytes")]
+    pub canonical_bytes: Arc<[u8]>,
     /// 整体规范字节 BLAKE3 引用 / BLAKE3 BlobRef of canonical_bytes.
     pub canonical_blob: BlobRef,
     /// 前缀锁定区（system_layers + tools_schema）BLAKE3 引用，用于校验同窗口前缀字节锁定。
@@ -272,13 +289,28 @@ struct CanonicalPrefix<'a> {
 }
 
 /// Preserve a previously sent prefix verbatim while rebuilding only the active tail.
-pub fn retain_epoch_prefix(assembled:&mut AssembledContext,system_layers:Vec<String>,tools_schema:Value) {
+pub fn retain_epoch_prefix(assembled: &mut AssembledContext, system_layers: Vec<String>, tools_schema: Value) {
     assembled.budget.refresh_prefix(&system_layers, &tools_schema);
-    assembled.system_layers=system_layers;assembled.tools_schema=tools_schema;
-    assembled.canonical_bytes=serde_json::to_vec(&CanonicalEnvelope{epoch_no:assembled.epoch_no,system_layers:&assembled.system_layers,tools_schema:&assembled.tools_schema,messages:&assembled.messages}).expect("canonical envelope");
-    assembled.canonical_blob=BlobRef::from_bytes(&assembled.canonical_bytes,"application/json");
-    let prefix=serde_json::to_vec(&CanonicalPrefix{epoch_no:assembled.epoch_no,system_layers:&assembled.system_layers,tools_schema:&assembled.tools_schema}).expect("canonical prefix");
-    assembled.prefix_blob=BlobRef::from_bytes(&prefix,"application/json");
+    assembled.system_layers = system_layers;
+    assembled.tools_schema = tools_schema;
+    let canonical_bytes: Arc<[u8]> = Arc::from(
+        serde_json::to_vec(&CanonicalEnvelope {
+            epoch_no: assembled.epoch_no,
+            system_layers: &assembled.system_layers,
+            tools_schema: &assembled.tools_schema,
+            messages: &assembled.messages,
+        })
+        .expect("canonical envelope"),
+    );
+    assembled.canonical_blob = BlobRef::from_bytes(&canonical_bytes, "application/json");
+    assembled.canonical_bytes = canonical_bytes;
+    let prefix = serde_json::to_vec(&CanonicalPrefix {
+        epoch_no: assembled.epoch_no,
+        system_layers: &assembled.system_layers,
+        tools_schema: &assembled.tools_schema,
+    })
+    .expect("canonical prefix");
+    assembled.prefix_blob = BlobRef::from_bytes(&prefix, "application/json");
 }
 
 fn split_mcp_sort_key(name: &str) -> (&str, &str) {
@@ -311,6 +343,22 @@ pub fn append_sorted_extra_tools(tools_schema: &mut Value, extra_tools: &[Value]
 /// 四层三明治确定性拼装纯函数（SPEC 4.1 & DESIGN 5.3）。
 /// Pure deterministic 4-layer sandwich assembly function (SPEC 4.1 & DESIGN 5.3).
 pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
+    assemble_sandwich_with_prefix_and_patch(input, None, None, |_| {})
+}
+
+/// 与 [`assemble_sandwich`] 等价，但允许调用方提前注入已锁定的系统前缀 / 工具表或在唯一一次
+/// `CanonicalEnvelope` 序列化与 BLAKE3 哈希之前修补工具表，避免重复序列化整窗消息。
+/// Equivalent to [`assemble_sandwich`], accepting optional retained system layers / tools schema
+/// and an optional tools-schema patch callback so `CanonicalEnvelope` + BLAKE3 run only once.
+pub fn assemble_sandwich_with_prefix_and_patch<F>(
+    input: &SandwichInput,
+    system_layers_override: Option<Vec<String>>,
+    tools_schema_override: Option<Value>,
+    patch_tools: F,
+) -> AssembledContext
+where
+    F: FnOnce(&mut Value),
+{
     let effective_limit = effective_context_limit(
         &input.limits,
         input.model_window,
@@ -318,30 +366,40 @@ pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
     );
     let tower_budget = TowerBudget::for_effective_limit(effective_limit);
 
-    let mut tools_schema = tool_surface_for_features(&input.features);
-    append_sorted_extra_tools(&mut tools_schema, &input.extra_tools);
+    let base_tools_schema = if system_layers_override.is_none() || tools_schema_override.is_none() {
+        let mut schema = tool_surface_for_features(&input.features);
+        append_sorted_extra_tools(&mut schema, &input.extra_tools);
+        Some(schema)
+    } else {
+        None
+    };
 
-    // -------------------------------------------------------------------------
-    // Layer 1: 全局核提示词（工程纪律 + 工具面契约 + 按开关裁剪的 <note>/rationale 规范）
-    // -------------------------------------------------------------------------
-    let layer1 = build_layer1(input, &tools_schema);
-
-    // -------------------------------------------------------------------------
-    // Layer 2: 项目静态锚点（CLAUDE.md/AGENTS.md + 目录树 + MCP/Skills + 四档位模型清单）
-    // -------------------------------------------------------------------------
-    let layer2 = build_layer2(input);
-
-    // -------------------------------------------------------------------------
-    // Layer 3: 15k 三级抽骨底座（仅在 enable_skeletal_handoff == true 时保留）
-    // -------------------------------------------------------------------------
-    let layer3 = build_layer3(input, tower_budget);
-
-    let mut system_layers = vec![layer1.clone(), layer2.clone()];
-    if let Some(ref l3) = layer3 {
-        if !l3.is_empty() {
-            system_layers.push(l3.clone());
+    let system_layers = match system_layers_override {
+        Some(layers) => layers,
+        None => {
+            let layer1 = build_layer1(
+                input,
+                base_tools_schema
+                    .as_ref()
+                    .expect("base_tools_schema computed when building layer1"),
+            );
+            let layer2 = build_layer2(input);
+            let layer3 = build_layer3(input, tower_budget);
+            let mut layers = vec![layer1, layer2];
+            if let Some(l3) = layer3 {
+                if !l3.is_empty() {
+                    layers.push(l3);
+                }
+            }
+            layers
         }
-    }
+    };
+
+    let mut tools_schema = match tools_schema_override {
+        Some(schema) => schema,
+        None => base_tools_schema.expect("base_tools_schema computed when tools_schema_override is None"),
+    };
+    patch_tools(&mut tools_schema);
 
     // -------------------------------------------------------------------------
     // Layer 4: 窗口内活跃增量（图片 TTL 折叠 + 按开关/能力处理 thinking/prefetch/squash）
@@ -365,14 +423,16 @@ pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
     };
     budget.refresh_prefix(&system_layers, &tools_schema);
 
-    // 确定性规范字节序列化 / Deterministic canonical byte serialization.
-    let canonical_bytes = serde_json::to_vec(&CanonicalEnvelope {
-        epoch_no: input.epoch_no,
-        system_layers: &system_layers,
-        tools_schema: &tools_schema,
-        messages: &messages,
-    })
-    .expect("canonical context serialization cannot fail");
+    // 确定性规范字节序列化（单次序列化 + Arc 共享）/ Deterministic canonical byte serialization (single pass, Arc-shared).
+    let canonical_bytes: Arc<[u8]> = Arc::from(
+        serde_json::to_vec(&CanonicalEnvelope {
+            epoch_no: input.epoch_no,
+            system_layers: &system_layers,
+            tools_schema: &tools_schema,
+            messages: &messages,
+        })
+        .expect("canonical context serialization cannot fail"),
+    );
     let canonical_blob = BlobRef::from_bytes(&canonical_bytes, "application/json");
 
     let prefix_bytes = serde_json::to_vec(&CanonicalPrefix {
@@ -603,8 +663,9 @@ fn build_layer4(input: &SandwichInput) -> Vec<Message> {
     // 0. 跨平台换行符归一化 / Normalize newlines across all input messages.
     let normalized: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
 
-    // Never mutate cached active-window image prefixes. TTL belongs to tower/window transitions.
-    let after_images = normalized;
+    // 1. 活跃窗口图片 TTL 折叠：超过 image_ttl_turns 轮的非 Pin 图像折叠为紧凑占位符，节省多模态 Token
+    // 1. Active-window image TTL folding: fold non-pinned images older than image_ttl_turns to compact placeholders.
+    let after_images = fold_expired_images(&normalized, input.image_ttl_turns);
 
     // 2. 按 enable_rationale 与 can_strip_thinking_in_window 决定是否剥离历史 thinking
     // 2. Strip historical thinking only when enabled AND backend supports in-window stripping.

@@ -352,25 +352,34 @@ impl FileCapabilityDowngradeStore {
         Err(last_err.unwrap_or_else(|| std::io::Error::other("read retry exhausted")))
     }
 
-    /// 写路径严格读取：若文件已存在但最终读取或解析失败，直接返回错误以中止写回，严禁把读失败当空集合覆盖旧文件。
-    /// Strict read used on write paths: returns `Err` on read/parse failure so existing entries are never wiped.
+    /// 写路径读取：I/O 读失败（如独占锁/权限错误）严格返回 `Err` 中止写回以保留旧文件；
+    /// 若文件已完整读出但 JSON 损坏或 `schema_version` 不兼容，记录告警并按空集合自愈覆盖。
+    /// Write-path read: propagate I/O errors so locked/unreadable files are never wiped,
+    /// while self-healing corrupt JSON or unsupported `schema_version` as an empty entry list.
     fn read_existing_strict_locked(&self) -> std::io::Result<Vec<DowngradeRecord>> {
         if !self.path.exists() {
             return Ok(Vec::new());
         }
         let raw = self.read_to_string_with_retry()?;
-        let parsed: CapabilityDowngradeFile = serde_json::from_str(&raw)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if parsed.schema_version != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "unsupported capability downgrade schema_version={}",
-                    parsed.schema_version
-                ),
-            ));
+        match serde_json::from_str::<CapabilityDowngradeFile>(&raw) {
+            Ok(parsed) if parsed.schema_version == 1 => Ok(parsed.entries),
+            Ok(parsed) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    schema_version = parsed.schema_version,
+                    "capability downgrade file has unsupported schema_version; self-healing on next write"
+                );
+                Ok(Vec::new())
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "capability downgrade file contains corrupt JSON; self-healing on next write"
+                );
+                Ok(Vec::new())
+            }
         }
-        Ok(parsed.entries)
     }
 
     fn read_existing_or_empty_locked(

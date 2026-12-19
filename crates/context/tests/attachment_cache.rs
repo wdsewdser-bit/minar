@@ -21,7 +21,7 @@ fn user(seq: u64, blocks: Vec<Block>) -> Message {
     }
 }
 #[test]
-fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
+fn active_window_folds_expired_unpinned_images_and_keeps_pinned_or_fresh_images() {
     let image = user(
         1,
         vec![Block::Image {
@@ -29,6 +29,14 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
             alt_text: Some("picture".into()),
         }],
     );
+    let mut pinned = user(
+        2,
+        vec![Block::Image {
+            blob: BlobRef::from_bytes(b"pinned-png", "image/png"),
+            alt_text: Some("pinned picture".into()),
+        }],
+    );
+    pinned.is_pinned = true;
     let mut input = SandwichInput {
         epoch_no: 1,
         features: HarnessFeatures::ultra_saver(),
@@ -43,7 +51,7 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
         available_tier_models: Default::default(),
         sealed_layer3_text: Some("sealed".into()),
         skeletal_tower: None,
-        window_messages: vec![image.clone()],
+        window_messages: vec![image.clone(), pinned.clone()],
         prefetched_slices: vec![],
         user_steer_notes: vec![],
         is_first_turn_in_session: false,
@@ -51,7 +59,12 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
         extra_tools: vec![],
     };
     let first = assemble_sandwich(&input);
-    for seq in 2..=6 {
+    let find = |messages: &[Message], id: &MessageId| {
+        messages.iter().find(|m| &m.id == id).unwrap().clone()
+    };
+    assert!(matches!(find(&first.messages, &image.id).blocks[0], Block::Image { .. }));
+
+    for seq in 3..=7 {
         input.window_messages.push(user(
             seq,
             vec![Block::Text {
@@ -60,15 +73,27 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
         ))
     }
     let later = assemble_sandwich(&input);
-    let find = |messages: &[Message]| messages.iter().find(|m| m.id == image.id).unwrap().clone();
-    assert_eq!(find(&first.messages), find(&later.messages));
     assert_eq!(first.prefix_blob, later.prefix_blob);
+    let folded_img = find(&later.messages, &image.id);
+    assert!(
+        !folded_img.blocks.iter().any(|b| matches!(b, Block::Image { .. })),
+        "expired unpinned image must fold to placeholder in active window"
+    );
+    assert!(
+        matches!(&folded_img.blocks[0], Block::Text { text } if text.contains("图片附件") && text.contains("picture")),
+        "expected compact placeholder, got {:?}",
+        folded_img.blocks
+    );
+    assert!(
+        matches!(find(&later.messages, &pinned.id).blocks[0], Block::Image { .. }),
+        "pinned image must never be folded"
+    );
     let transition = fold_expired_images(&input.window_messages, 3);
     assert!(
         !transition[0]
             .blocks
             .iter()
             .any(|b| matches!(b, Block::Image { .. })),
-        "explicit transition may still fold old images"
+        "explicit transition also folds old unpinned images"
     );
 }

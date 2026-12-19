@@ -29,7 +29,8 @@ pub use rewind_squash::{
     SQUASH_MAX_FILE_ENTRIES, SQUASH_SUMMARY_MAX_CHARS,
 };
 pub use sandwich::{
-    apply_bridge_tool_surface, assemble_sandwich, AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
+    apply_bridge_tool_surface, assemble_sandwich, assemble_sandwich_with_prefix_and_patch,
+    AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
     build_skeletal_tower, compress_messages_to_chapter_card, compute_handoff_input_usage,
