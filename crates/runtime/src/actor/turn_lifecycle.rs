@@ -20,7 +20,7 @@ where
                     biased;
                     result = async { (&mut self.cache_probe.as_mut().expect("in-flight cache probe").result).await }, if self.cache_probe.is_some() => {
                         self.complete_cache_probe(result);
-                        self.start_next_queued_turn();
+                        self.start_next_queued_turn().await;
                         continue;
                     }
                     cmd = rx.recv() => cmd,
@@ -32,11 +32,11 @@ where
                                 request.accepted_message_id = queued.request.accepted_message_id.take();
                                 request.override_selector = queued.request.override_selector.take();
                                 queued.request = request;
-                                self.try_start_turn(queued)
+                                self.try_start_turn(queued).await
                             }
                             Err(_) => { let _ = queued.reply.send(Err(RuntimeError::ActorClosed)); false }
                         };
-                        if !started { self.start_next_queued_turn(); }
+                        if !started { self.start_next_queued_turn().await; }
                         continue;
                     }
                     // Notify retains one permit while busy. The worker drains the durable queue.
@@ -68,7 +68,7 @@ where
                     tokio::select! {
                         biased;
                         _ = tokio::time::sleep_until(cancel_deadline.unwrap_or_else(tokio::time::Instant::now)), if cancel_deadline.is_some() => {
-                            self.force_finish_cancelled(turn);
+                            self.force_finish_cancelled(turn).await;
                         }
                         maybe_cmd = rx.recv() => {
                             self.active_turn = Some(turn);
@@ -125,7 +125,7 @@ where
         }
     }
 
-    pub(super) fn force_finish_cancelled(&mut self, mut turn: ActiveTurn) {
+    pub(super) async fn force_finish_cancelled(&mut self, mut turn: ActiveTurn) {
         match &turn.phase {
             InFlightPhase::RunningStep(h) => h.abort(),
             InFlightPhase::RunningTools(h) => h.abort(),
@@ -140,7 +140,7 @@ where
             message: "cancelled turn did not stop in time and was force-finished".into(),
         });
         self.close_open_tool_calls(&mut turn, Vec::new(), "cancelled: the turn was force-finished after the stop grace period");
-        self.finish_turn(turn, RunStatus::Cancelled, None);
+        self.finish_turn(turn, RunStatus::Cancelled, None).await;
     }
 
     pub(super) async fn shutdown_and_drain(&mut self, rx: &mut mpsc::Receiver<ActorCommand>) {
@@ -243,7 +243,7 @@ where
                 }
                 let device_id = deferred.as_ref().map_or_else(|| DeviceId::new("local-device"), |d| d.device_id.clone());
                 self.pending_turns.push_back(QueuedTurn { input_id, device_id, request, deferred, reply });
-                if !busy { self.start_next_queued_turn(); }
+                if !busy { self.start_next_queued_turn().await; }
                 None
             }
             ActorCommand::WithdrawQueuedInput { input_id, commit, reply } => {
@@ -381,11 +381,22 @@ where
                     self.behavior_gate = None;
                     self.tools.attach_behavior_gate(None, None);
                 }
+                if let Some(engine) = self.tower_engine.as_mut() {
+                    engine.set_feature_handoff_thresholds(
+                        features.handoff_soft_remind_percent,
+                        features.handoff_force_percent,
+                    );
+                }
                 if self.features != features {
-                    if let Some(engine) = self.tower_engine.as_mut() {
-                        engine.invalidate_epoch_prefix();
+                    let prefix_changed =
+                        crate::tower::hash_features_for_prefix(&self.features)
+                            != crate::tower::hash_features_for_prefix(&features);
+                    if prefix_changed {
+                        if let Some(engine) = self.tower_engine.as_mut() {
+                            engine.invalidate_epoch_prefix();
+                        }
+                        self.last_assembled = None;
                     }
-                    self.last_assembled = None;
                 }
                 self.features = features;
                 let _ = reply.send(Ok(()));
@@ -411,13 +422,23 @@ where
                     if turn.run_id == expected_run_id {
                         // Write the fence before releasing the stopped run or admitting queued work.
                         if self.in_turn_rollover_limit.is_none() {
-                            if let Some(store) = &self.store {
+                            if let Some(store) = self.store.clone() {
                                 let (sid, run_id, now) = (self.session_id.clone(), turn.run_id.clone(), now_unix_ms_actor());
-                                if let Err(error) = store.write_with(move |tx, _| {
-                                    harness_store::job_notifications::fence_stopped_job_wakes_in_tx(tx, sid.as_str(), run_id.as_str(), now)
-                                }) {
-                                    // Stopping the running work still takes priority over an inbox write failure.
-                                    eprintln!("could not fence receipts for stopped session {}: {error}", self.session_id);
+                                let fence_res = tokio::task::spawn_blocking(move || {
+                                    store.write_with(move |tx, _| {
+                                        harness_store::job_notifications::fence_stopped_job_wakes_in_tx(tx, sid.as_str(), run_id.as_str(), now)
+                                    })
+                                })
+                                .await;
+                                match fence_res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => {
+                                        // Stopping the running work still takes priority over an inbox write failure.
+                                        eprintln!("could not fence receipts for stopped session {}: {error}", self.session_id);
+                                    }
+                                    Err(error) => {
+                                        eprintln!("could not fence receipts task for stopped session {}: {error}", self.session_id);
+                                    }
                                 }
                             }
                         }
@@ -469,7 +490,7 @@ where
                 None
             }
             ActorCommand::Revert { request, reply } => {
-                let res = self.handle_revert_command(request);
+                let res = self.handle_revert_command(request).await;
                 let _ = reply.send(res);
                 None
             }
@@ -498,17 +519,28 @@ where
                 None
             }
             ActorCommand::RecordNote { note, reply } => {
-                let res = if let Some(engine) = self.tower_engine.as_mut() {
-                    if let Some(store) = self.store.as_ref() {
-                        match execute_store_record_note(store, &self.session_id, &note) {
-                            Ok(_) => {
-                                engine.upsert_note(note);
+                let res = if self.tower_engine.is_some() {
+                    if let Some(store) = self.store.clone() {
+                        let sid = self.session_id.clone();
+                        let note_for_store = note.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            execute_store_record_note(&store, &sid, &note_for_store)
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                if let Some(engine) = self.tower_engine.as_mut() {
+                                    engine.upsert_note(note);
+                                }
                                 Ok(())
                             }
-                            Err(err) => Err(err),
+                            Ok(Err(err)) => Err(err),
+                            Err(err) => Err(RuntimeError::Store(format!("record_note task failed: {err}"))),
                         }
                     } else {
-                        engine.upsert_note(note);
+                        if let Some(engine) = self.tower_engine.as_mut() {
+                            engine.upsert_note(note);
+                        }
                         Ok(())
                     }
                 } else {
@@ -520,23 +552,28 @@ where
                 None
             }
             ActorCommand::UpsertHotFile { file, reply } => {
-                let res = if let Some(engine) = self.tower_engine.as_mut() {
+                let res = if let Some(mut working_engine) = self.tower_engine.clone() {
                     // 写时复制：先在副本上按在线逻辑合并（含保留已有 Pin），持久化成功后才替换在线状态。
-                    let mut working_engine = engine.clone();
                     let merged_file = TowerEngine::merge_hot_file_entry(
                         &mut working_engine.state_mut().hot_files,
                         file,
                     );
-                    if let Some(store) = self.store.as_ref() {
-                        match execute_store_upsert_hot_file(store, &self.session_id, &merged_file) {
-                            Ok(_) => {
-                                *engine = working_engine;
+                    if let Some(store) = self.store.clone() {
+                        let sid = self.session_id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            execute_store_upsert_hot_file(&store, &sid, &merged_file)
+                        })
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                self.tower_engine = Some(working_engine);
                                 Ok(())
                             }
-                            Err(err) => Err(err),
+                            Ok(Err(err)) => Err(err),
+                            Err(err) => Err(RuntimeError::Store(format!("upsert_hot_file task failed: {err}"))),
                         }
                     } else {
-                        *engine = working_engine;
+                        self.tower_engine = Some(working_engine);
                         Ok(())
                     }
                 } else {
@@ -581,7 +618,7 @@ where
                 None
             }
             ActorCommand::RestoreFromStoreEvents { reply } => {
-                let res = self.handle_restore_from_events_command();
+                let res = self.handle_restore_from_events_command().await;
                 let _ = reply.send(res);
                 None
             }
@@ -619,23 +656,36 @@ where
         }
     }
 
-    pub(super) fn try_start_turn(&mut self, mut queued: QueuedTurn) -> bool {
-        if let Some(store) = self.store.as_ref().filter(|_| !queued.request.job_notification_ids.is_empty()) {
-            let request = &mut queued.request;
-            if let Err(error) = prune_read_reports(store, self.session_id.as_str(), request) {
-                let _ = queued.reply.send(Err(error));
-                return false;
-            }
-            let is_resume = request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.resume");
-            let eligible = store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
-                c, self.session_id.as_str(), &request.job_notification_ids,
-                request.job_notification_route.as_ref().map(|(a, p, m)| (a.as_str(), p.as_str(), m.as_str())), is_resume, now_unix_ms_actor(),
-            ));
-            let rejection = match eligible {
-                Ok(true) => None,
-                Ok(false) => Some(RuntimeError::JobWakeDeferred),
-                Err(error) => Some(error.into()),
+    pub(super) async fn try_start_turn(&mut self, mut queued: QueuedTurn) -> bool {
+        if let Some(store) = self.store.clone().filter(|_| !queued.request.job_notification_ids.is_empty()) {
+            let sid = self.session_id.to_string();
+            let mut request = queued.request;
+            let now = now_unix_ms_actor();
+            let checked = tokio::task::spawn_blocking(move || {
+                if let Err(error) = prune_read_reports(&store, &sid, &mut request) {
+                    return (request, Some(error));
+                }
+                let is_resume = request.job_notification_meta.as_ref().is_some_and(|m| m["kind"] == "quota.resume");
+                let eligible = store.read_with(|c| harness_store::job_notifications::job_wake_allowed(
+                    c, &sid, &request.job_notification_ids,
+                    request.job_notification_route.as_ref().map(|(a, p, m)| (a.as_str(), p.as_str(), m.as_str())), is_resume, now,
+                ));
+                let rejection = match eligible {
+                    Ok(true) => None,
+                    Ok(false) => Some(RuntimeError::JobWakeDeferred),
+                    Err(error) => Some(error.into()),
+                };
+                (request, rejection)
+            })
+            .await;
+            let (request, rejection) = match checked {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let _ = queued.reply.send(Err(RuntimeError::Store(format!("job wake check task failed: {error}"))));
+                    return false;
+                }
             };
+            queued.request = request;
             if let Some(error) = rejection {
                 let _ = queued.reply.send(Err(error));
                 return false;
@@ -931,14 +981,14 @@ where
         if let Err(error) = self.backend.on_turn_start(
             &self.session_id, &turn.run_id, &turn.events, turn.request.job_notification_meta.is_none(),
         ) {
-            self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+            self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
             return true;
         }
         // The accepted member notice already has an inbox record. Don't put it into
         // the delegation checkpoint before the lead processes it successfully.
         if self.in_turn_rollover_limit.is_some() && !self.is_lead_member_wake(&turn.request) {
             if let Err(error) = self.persist_delegation_segment(&mut turn) {
-                self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+                self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
                 return true;
             }
         }
@@ -948,7 +998,7 @@ where
         true
     }
 
-    pub(super) fn start_next_queued_turn(&mut self) {
+    pub(super) async fn start_next_queued_turn(&mut self) {
         debug_assert!(self.preparing.is_none() && self.cache_probe.is_none());
         while let Some(mut next) = self.pending_turns.pop_front() {
             if let Some(input) = next.deferred.take() {
@@ -959,7 +1009,7 @@ where
                 let _ = next.reply.send(Err(RuntimeError::ActorClosed));
                 continue;
             }
-            if self.try_start_turn(next) {
+            if self.try_start_turn(next).await {
                 break;
             }
         }
@@ -1360,7 +1410,7 @@ where
             turn.messages.push(note);
         }
         match res {
-            InFlightDone::ParkedCancelled => self.finish_turn(turn, RunStatus::Cancelled, None),
+            InFlightDone::ParkedCancelled => self.finish_turn(turn, RunStatus::Cancelled, None).await,
             InFlightDone::EarlyStop(context, decision) => {
                 let reason = if turn.cancel.is_cancelled() { "cancelled" }
                     else if !self.pending_turns.is_empty() { "user_interrupted" }
@@ -1381,13 +1431,13 @@ where
                     self.active_turn = Some(turn);
                 } else {
                     let status = if turn.cancel.is_cancelled() { RunStatus::Cancelled } else { RunStatus::Succeeded };
-                    self.finish_turn(turn, status, None);
+                    self.finish_turn(turn, status, None).await;
                 }
             }
-            InFlightDone::EarlyStopPanicked => self.finish_turn(turn, RunStatus::Succeeded, None),
+            InFlightDone::EarlyStopPanicked => self.finish_turn(turn, RunStatus::Succeeded, None).await,
             InFlightDone::ShadowConsult(consulted, result) => {
                 if turn.cancel.is_cancelled() {
-                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
                 }
                 let target = match result {
@@ -1420,7 +1470,7 @@ where
                 if turn.cancel.is_cancelled() {
                     self.pending_cache_request = None;
                     turn.interrupted_text = match step_res { Ok(output) => output.text, Err(failure) => failure.text };
-                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
                 }
 
@@ -1439,12 +1489,12 @@ where
                             self.observe_tool_slump(&mut turn,&name,&mut result);
                         }
                         if let Some(stop) = blocker {
-                            self.finish_native_blocker(turn, stop);
+                            self.finish_native_blocker(turn, stop).await;
                             return;
                         }
                         if matches!(err, ProviderError::Cancelled) {
                             turn.interrupted_text = text;
-                            self.finish_turn(turn, RunStatus::Cancelled, None);
+                            self.finish_turn(turn, RunStatus::Cancelled, None).await;
                             return;
                         }
                         if is_safety_block_error(&msg) {
@@ -1470,7 +1520,7 @@ where
                         turn.interrupted_text = text;
                         turn.provider_failed = true;
                         turn.quota_recovery_scheduled = self.backend.schedule_quota_recovery(&self.session_id, &turn.run_id, &err);
-                        self.finish_turn(turn, RunStatus::Failed, Some(msg));
+                        self.finish_turn(turn, RunStatus::Failed, Some(msg)).await;
                     }
                     Ok(output) => {
                         // Commit the pending cache baseline now that the provider step actually succeeded.
@@ -1488,9 +1538,18 @@ where
                                     usage.cache_write_tokens
                                 };
                                 self.cache_keeper.baseline(*started, usage.cache_read_tokens, write);
+                                let at_ms = self.clock.now_ms().saturating_sub(
+                                    i64::try_from(crate::clock_util::elapsed(self.clock.as_ref(), *started).as_millis())
+                                        .unwrap_or(0),
+                                );
+                                self.last_cache_activity_ms = Some(at_ms);
+                            } else {
+                                self.last_cache_activity_ms = Some(self.clock.now_ms());
                             }
+                        } else if self.last_cache_activity_ms.is_none() {
+                            self.last_cache_activity_ms = Some(self.clock.now_ms());
                         }
-                        self.last_cache_activity_ms = Some(self.clock.now_ms());
+                        self.publish_cache_status(true);
                         turn.last_usage = output.last_usage.clone().or(turn.last_usage.take());
                         if let Some(ref usage) = output.last_usage {
                             if let Some(alert) = self.tier_router.observe_usage(
@@ -1506,14 +1565,14 @@ where
                                 turn.cache_downgrades.push(alert);
                             }
                         }
-                        self.continue_after_step_output(turn, output);
+                        self.continue_after_step_output(turn, output).await;
                         return;
                     }
                 }
             }
             InFlightDone::ToolsPanicked(msg) => {
                 self.close_open_tool_calls(&mut turn, Vec::new(), "tool task panicked");
-                self.finish_turn(turn, RunStatus::Failed, Some(msg));
+                self.finish_turn(turn, RunStatus::Failed, Some(msg)).await;
             }
             InFlightDone::Tools(ToolBatch { executed, skipped, streak, stop_reason, diagnose }) => {
                 turn.tool_failure_streak = streak;
@@ -1531,7 +1590,7 @@ where
                         })
                         .collect();
                     self.close_open_tool_calls(&mut turn, results, "tool batch stopped");
-                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
                 }
 
@@ -1635,17 +1694,17 @@ where
                 if turn.end_reason.as_deref() == Some("user_steered") {
                     turn.closed_for_steer = true;
                     turn.cancel.cancel();
-                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
                 }
                 if let Some(reason) = stop_reason {
-                    self.finish_turn(turn, RunStatus::Failed, Some(reason));
+                    self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
                     return;
                 }
                 if self.queued_input_needs_its_own_run(&turn) {
                     // The tool results are complete; the queued input follows them in the next run.
                     turn.end_reason = Some("batch_boundary".to_string());
-                    self.finish_turn(turn, RunStatus::Succeeded, None);
+                    self.finish_turn(turn, RunStatus::Succeeded, None).await;
                     return;
                 }
                 if turn.steps_executed >= self.max_steps_per_turn {
@@ -1656,7 +1715,7 @@ where
                             "max steps per turn ({}) exceeded",
                             self.max_steps_per_turn
                         )),
-                    );
+                    ).await;
                     return;
                 }
 
@@ -1671,11 +1730,11 @@ where
                     self.active_turn = Some(turn);
                     return;
                 }
-                self.continue_after_tools(turn);
+                self.continue_after_tools(turn).await;
             }
             InFlightDone::ToolLoopDiagnosis(result) => {
                 if turn.cancel.is_cancelled() {
-                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    self.finish_turn(turn, RunStatus::Cancelled, None).await;
                     return;
                 }
                 let (is_loop, hint) = match result {
@@ -1683,7 +1742,7 @@ where
                     Err(_) => (false, TOOL_LOOP_DEFAULT_HINT.to_owned()),
                 };
                 if is_loop {
-                    self.finish_turn(turn, RunStatus::Failed, Some(format!("tool loop: diagnosis judged it a loop: {hint}")));
+                    self.finish_turn(turn, RunStatus::Failed, Some(format!("tool loop: diagnosis judged it a loop: {hint}"))).await;
                     return;
                 }
                 if let Some(streak) = turn.tool_failure_streak.as_mut() {
@@ -1692,16 +1751,16 @@ where
                 turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
                     source: "tool_loop_diagnosis".into(), text: format!("Tool-failure diagnosis (not a user instruction): {hint}"),
                 }], Provenance::CoreSynthetic));
-                self.continue_after_tools(turn);
+                self.continue_after_tools(turn).await;
             }
         }
     }
 
-    pub(super) fn continue_after_tools(&mut self, mut turn: ActiveTurn) {
+    pub(super) async fn continue_after_tools(&mut self, mut turn: ActiveTurn) {
         {
             {
                 if let Err(error) = self.maybe_roll_over(&mut turn, false) {
-                    self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+                    self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
                     return;
                 }
                 self.state = SessionActorState::Running;
@@ -1713,12 +1772,25 @@ where
     }
 
     pub(super) fn extract_turn_notes(&self, turn_messages: &mut [Message], rejections: &mut Vec<RejectionError>) -> Vec<LedgerNoteEntry> {
+        let stored = if let Some(store) = &self.store {
+            store
+                .read_with(|c| harness_store::part_compaction::session_seqs(c, self.session_id.as_str(), u64::MAX))
+                .unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        self.extract_turn_notes_with_stored(turn_messages, rejections, stored)
+    }
+
+    pub(super) fn extract_turn_notes_with_stored(
+        &self,
+        turn_messages: &mut [Message],
+        rejections: &mut Vec<RejectionError>,
+        stored: BTreeSet<u64>,
+    ) -> Vec<LedgerNoteEntry> {
         let mut valid_seqs: BTreeSet<u64> = self.window_messages.iter().map(|m| m.seq).collect();
         for m in turn_messages.iter() { valid_seqs.insert(m.seq); }
-        if let Some(store) = &self.store {
-            let stored = store.read_with(|c| harness_store::part_compaction::session_seqs(c,self.session_id.as_str(),u64::MAX)).unwrap_or_default();
-            valid_seqs.extend(stored);
-        }
+        valid_seqs.extend(stored);
         let mut extracted_notes: Vec<LedgerNoteEntry> = Vec::new();
         for msg in turn_messages {
             if msg.role != Role::Assistant || !msg.extracted_notes.is_empty() {
@@ -2043,14 +2115,14 @@ where
         false
     }
 
-    pub(super) fn finish_native_blocker(&mut self, mut turn: ActiveTurn, (source, text, reason): (&'static str, String, String)) {
+    pub(super) async fn finish_native_blocker(&mut self, mut turn: ActiveTurn, (source, text, reason): (&'static str, String, String)) {
         turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
             source: source.into(), text,
         }], Provenance::CoreSynthetic));
-        self.finish_turn(turn, RunStatus::Failed, Some(reason));
+        self.finish_turn(turn, RunStatus::Failed, Some(reason)).await;
     }
 
-    pub(super) fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+    pub(super) async fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
         let mut blocker = None;
         let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
         let completed = self.backend.take_completed_tools(&self.session_id);
@@ -2083,7 +2155,7 @@ where
         }
 
         if let Some(stop) = blocker {
-            self.finish_native_blocker(turn, stop);
+            self.finish_native_blocker(turn, stop).await;
             return;
         }
 
@@ -2097,7 +2169,7 @@ where
                 self.active_turn = Some(turn);
                 return;
             }
-            self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into()));
+            self.finish_turn(turn, RunStatus::Failed, Some("safety_block: 回复被拦截".into())).await;
             return;
         }
         if output.tool_calls.is_empty() {
@@ -2171,7 +2243,7 @@ where
                 let rolled_over = match self.maybe_roll_over(&mut turn, true) {
                     Ok(rolled_over) => rolled_over,
                     Err(error) => {
-                        self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+                        self.finish_turn(turn, RunStatus::Failed, Some(error.to_string())).await;
                         return;
                     }
                 };
@@ -2179,7 +2251,7 @@ where
                     if !rolled_over && turn.note_only_without_rollover {
                         self.finish_turn(turn, RunStatus::Failed, Some(
                             "子代理连续两次只记录笔记，任务未完成，已交回主代理".into(),
-                        ));
+                        )).await;
                         return;
                     }
                     turn.note_only_without_rollover = !rolled_over;
@@ -2221,7 +2293,7 @@ where
                     return;
                 }
             }
-            self.finish_turn(turn, RunStatus::Succeeded, None);
+            self.finish_turn(turn, RunStatus::Succeeded, None).await;
             return;
         }
 
@@ -2265,7 +2337,7 @@ where
                     "max steps per turn ({}) exceeded",
                     self.max_steps_per_turn
                 )),
-            );
+            ).await;
             return;
         }
 

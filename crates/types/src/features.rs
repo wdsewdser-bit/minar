@@ -104,6 +104,22 @@ pub struct HarnessFeatures {
     /// h.edit 接受 {old, new} 唯一字符串替换并可省略 expected_rev，宿主自己定位行号和取 rev（默认关闭，A/B 实验用）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_edit_by_string")]
     pub edit_by_string: bool,
+    /// 批量双层静默预检启用 Tier 2 编译/类型检查（需同时开启 enable_silent_preflight，默认关闭）。
+    /// Enable Tier 2 compile/typecheck silent preflight (requires enable_silent_preflight, default off).
+    #[serde(default)]
+    pub enable_tier2_preflight: bool,
+    /// 窗口切换/压缩时非 Pin 图片保留轮数（默认 3；绝不在活跃窗口内原地改写以免击穿 KV 缓存）。
+    /// Non-pinned image retention turns on window transitions/compaction (default 3; never mutates active-window prefix).
+    #[serde(default = "default_image_ttl_turns")]
+    pub image_ttl_turns: u64,
+    /// 上下文换窗软提醒阈值百分比（None 使用默认策略；配置 10..=95 时覆盖默认催促线）。
+    /// Optional soft-remind/urge handoff threshold percent (None = auto default; 10..=95 overrides urge ratio).
+    #[serde(default)]
+    pub handoff_soft_remind_percent: Option<u8>,
+    /// 上下文强制换窗阈值百分比（None 使用默认策略；配置 15..=99 且大于软提醒线时覆盖默认强制线）。
+    /// Optional force handoff threshold percent (None = auto default; 15..=99 > soft_remind overrides force ratio).
+    #[serde(default)]
+    pub handoff_force_percent: Option<u8>,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -138,6 +154,10 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            enable_tier2_preflight: false,
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+            handoff_soft_remind_percent: None,
+            handoff_force_percent: None,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -171,6 +191,10 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            enable_tier2_preflight: false,
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+            handoff_soft_remind_percent: None,
+            handoff_force_percent: None,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -204,6 +228,10 @@ impl HarnessFeatures {
             compact_edit_ack: false,
             object_object_hint: false,
             edit_by_string: false,
+            enable_tier2_preflight: false,
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+            handoff_soft_remind_percent: None,
+            handoff_force_percent: None,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -302,8 +330,82 @@ impl HarnessFeatures {
         if let Some(v) = patch.edit_by_string {
             self.edit_by_string = v;
         }
+        if let Some(v) = patch.enable_tier2_preflight {
+            self.enable_tier2_preflight = v;
+        }
+        if let Some(v) = patch.image_ttl_turns {
+            self.image_ttl_turns = v;
+        }
+        if let Some(v) = patch.handoff_soft_remind_percent {
+            self.handoff_soft_remind_percent = v;
+        }
+        if let Some(v) = patch.handoff_force_percent {
+            self.handoff_force_percent = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
+        }
+    }
+
+    /// 是否显式配置了自定义上下文换窗阈值 / Whether user-configured handoff thresholds are active.
+    pub fn has_custom_handoff_thresholds(&self) -> bool {
+        self.handoff_soft_remind_percent.is_some() || self.handoff_force_percent.is_some()
+    }
+
+    /// 按用户配置的软提醒 / 强制换窗百分比解析安全的 `ContextThresholds`（始终满足 `0 < hint < urge < force < 1`）。
+    /// Apply user-configured soft-remind and force handoff percentages onto `base` while preserving `0 < hint < urge < force < 1`.
+    pub fn apply_handoff_thresholds(&self, base: ContextThresholds) -> ContextThresholds {
+        if !self.has_custom_handoff_thresholds() {
+            return base;
+        }
+        let base_urge = ((base.urge * 100.0).round() as u8)
+            .clamp(MIN_HANDOFF_SOFT_REMIND_PERCENT, MAX_HANDOFF_SOFT_REMIND_PERCENT);
+        let base_force = ((base.force * 100.0).round() as u8)
+            .clamp(MIN_HANDOFF_FORCE_PERCENT, MAX_HANDOFF_FORCE_PERCENT);
+        let mut urge_pct = self
+            .handoff_soft_remind_percent
+            .unwrap_or(base_urge)
+            .clamp(MIN_HANDOFF_SOFT_REMIND_PERCENT, MAX_HANDOFF_SOFT_REMIND_PERCENT);
+        let mut force_pct = self
+            .handoff_force_percent
+            .unwrap_or(base_force)
+            .clamp(MIN_HANDOFF_FORCE_PERCENT, MAX_HANDOFF_FORCE_PERCENT);
+        if urge_pct >= force_pct {
+            match (self.handoff_soft_remind_percent, self.handoff_force_percent) {
+                (Some(_), None) => {
+                    force_pct = urge_pct
+                        .saturating_add(10)
+                        .min(MAX_HANDOFF_FORCE_PERCENT);
+                    if urge_pct >= force_pct {
+                        urge_pct = force_pct.saturating_sub(1).max(MIN_HANDOFF_SOFT_REMIND_PERCENT);
+                    }
+                }
+                (None, Some(_)) => {
+                    urge_pct = force_pct
+                        .saturating_sub(10)
+                        .max(MIN_HANDOFF_SOFT_REMIND_PERCENT);
+                    if urge_pct >= force_pct {
+                        urge_pct = force_pct.saturating_sub(1).max(MIN_HANDOFF_SOFT_REMIND_PERCENT);
+                    }
+                }
+                _ => {
+                    force_pct = urge_pct.saturating_add(1).min(MAX_HANDOFF_FORCE_PERCENT);
+                    urge_pct = urge_pct.min(force_pct.saturating_sub(1));
+                }
+            }
+        }
+        let urge = (urge_pct as f32) / 100.0;
+        let force = (force_pct as f32) / 100.0;
+        let hint = base.hint.min((urge - 0.05).max(0.05));
+        ContextThresholds { hint, urge, force }
+    }
+
+    /// 结合静态配置与用户特性设置解析生效的图片保留轮数 / Resolve effective image TTL turns.
+    pub fn effective_image_ttl_turns(&self, config_ttl: u64) -> u64 {
+        if self.image_ttl_turns != DEFAULT_IMAGE_TTL_TURNS {
+            self.image_ttl_turns
+        } else {
+            config_ttl
         }
     }
 }
@@ -370,7 +472,43 @@ pub struct HarnessFeaturesPatch {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_edit_by_string")]
     pub edit_by_string: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_tier2_preflight: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_ttl_turns: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_u8",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handoff_soft_remind_percent: Option<Option<u8>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_nullable_u8",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handoff_force_percent: Option<Option<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
+}
+
+/// 默认图片保留轮数 / Default image retention turns on window transitions.
+pub const DEFAULT_IMAGE_TTL_TURNS: u64 = 3;
+/// 换窗软提醒百分比允许范围 / Allowed range for soft-remind handoff threshold percentage.
+pub const MIN_HANDOFF_SOFT_REMIND_PERCENT: u8 = 10;
+pub const MAX_HANDOFF_SOFT_REMIND_PERCENT: u8 = 95;
+/// 强制换窗百分比允许范围 / Allowed range for force handoff threshold percentage.
+pub const MIN_HANDOFF_FORCE_PERCENT: u8 = 15;
+pub const MAX_HANDOFF_FORCE_PERCENT: u8 = 99;
+
+pub fn default_image_ttl_turns() -> u64 {
+    DEFAULT_IMAGE_TTL_TURNS
+}
+
+fn deserialize_nullable_u8<'de, D>(deserializer: D) -> Result<Option<Option<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<u8>::deserialize(deserializer)?))
 }
 
 /// 换窗安全预留 Token 数 / Reserved token headroom for skeletal handoff execution.
@@ -1237,5 +1375,62 @@ mod enable_subagents_tests {
         let mut v = serde_json::to_value(HarnessFeatures::ultra_saver()).unwrap();
         v.as_object_mut().unwrap().remove("enable_subagents");
         assert!(serde_json::from_value::<HarnessFeatures>(v).unwrap().enable_subagents);
+    }
+
+    #[test]
+    fn configurable_handoff_thresholds_image_ttl_and_tier2_defaults_and_patches() {
+        let base = HarnessFeatures::default();
+        assert!(!base.enable_tier2_preflight);
+        assert_eq!(base.image_ttl_turns, DEFAULT_IMAGE_TTL_TURNS);
+        assert_eq!(base.handoff_soft_remind_percent, None);
+        assert_eq!(base.handoff_force_percent, None);
+
+        // Legacy JSON missing all 4 fields deserializes with exact defaults.
+        let mut legacy = serde_json::to_value(&base).unwrap();
+        for key in [
+            "enable_tier2_preflight",
+            "image_ttl_turns",
+            "handoff_soft_remind_percent",
+            "handoff_force_percent",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let restored: HarnessFeatures = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored, base);
+
+        // Patching sets explicit values, and explicit null resets optional overrides to None.
+        let mut f = base.clone();
+        let set_patch: HarnessFeaturesPatch = serde_json::from_value(json!({
+            "enable_tier2_preflight": true,
+            "image_ttl_turns": 6,
+            "handoff_soft_remind_percent": 70,
+            "handoff_force_percent": 85
+        }))
+        .unwrap();
+        f.apply_patch(&set_patch);
+        assert!(f.enable_tier2_preflight);
+        assert_eq!(f.image_ttl_turns, 6);
+        assert_eq!(f.handoff_soft_remind_percent, Some(70));
+        assert_eq!(f.handoff_force_percent, Some(85));
+        let resolved = f.apply_handoff_thresholds(ContextThresholds::default());
+        assert_eq!(resolved.urge, 0.70);
+        assert_eq!(resolved.force, 0.85);
+        assert!(resolved.hint < resolved.urge && resolved.urge < resolved.force);
+
+        // Omitting fields leaves them untouched; explicit null resets to auto default.
+        let partial: HarnessFeaturesPatch = serde_json::from_value(json!({
+            "handoff_soft_remind_percent": null
+        }))
+        .unwrap();
+        f.apply_patch(&partial);
+        assert_eq!(f.handoff_soft_remind_percent, None);
+        assert_eq!(f.handoff_force_percent, Some(85));
+
+        // Inverted percentages are safely normalized so 0 < hint < urge < force < 1 always holds.
+        let mut inverted = base.clone();
+        inverted.handoff_soft_remind_percent = Some(92);
+        inverted.handoff_force_percent = Some(80);
+        let safe = inverted.apply_handoff_thresholds(ContextThresholds::default());
+        assert!(0.0 < safe.hint && safe.hint < safe.urge && safe.urge < safe.force && safe.force < 1.0);
     }
 }

@@ -15,6 +15,10 @@
     "enable_anti_slump": true,
     "anti_slump_mode": "subagent",
     "enable_bash_compress": true,
+    "enable_tier2_preflight": false,
+    "image_ttl_turns": 3,
+    "handoff_soft_remind_percent": null,
+    "handoff_force_percent": null,
     "tool_surface_mode": "compact_2",
     "soft_gate": true,
     "agy_resident": true
@@ -35,6 +39,10 @@
     "enable_anti_slump": true,
     "anti_slump_mode": "subagent",
     "enable_bash_compress": true,
+    "enable_tier2_preflight": false,
+    "image_ttl_turns": 3,
+    "handoff_soft_remind_percent": null,
+    "handoff_force_percent": null,
     "tool_surface_mode": "classic_tools",
     "soft_gate": false,
     "agy_resident": true
@@ -55,6 +63,10 @@
     "enable_anti_slump": false,
     "anti_slump_mode": "subagent",
     "enable_bash_compress": false,
+    "enable_tier2_preflight": false,
+    "image_ttl_turns": 3,
+    "handoff_soft_remind_percent": null,
+    "handoff_force_percent": null,
     "tool_surface_mode": "classic_tools",
     "soft_gate": false,
     "agy_resident": false

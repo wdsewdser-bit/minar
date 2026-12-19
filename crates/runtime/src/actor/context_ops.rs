@@ -208,7 +208,7 @@ where
         }
     }
 
-    pub(super) fn handle_revert_command(
+    pub(super) async fn handle_revert_command(
         &mut self,
         request: ActorRevertRequest,
     ) -> Result<RevertOutcome, RuntimeError> {
@@ -222,20 +222,21 @@ where
                 .as_ref()
                 .map(|e| e.config().clone())
                 .unwrap_or_else(|| ContextAssemblyConfig::new(""));
-            let outcome = execute_store_revert(
-                &store,
-                &RevertRequest {
-                    session_id: self.session_id.clone(),
-                    target: request.target,
-                    mode: request.mode,
-                    workspace_root: self.workspace_root.clone(),
-                    context_revert_mode: request.context_revert_mode,
-                    expected_seq: request.expected_seq,
-                    operation_id: request.operation_id,
-                },
-                &ctx_cfg,
-                &self.features,
-            )?;
+            let revert_req = RevertRequest {
+                session_id: self.session_id.clone(),
+                target: request.target,
+                mode: request.mode,
+                workspace_root: self.workspace_root.clone(),
+                context_revert_mode: request.context_revert_mode,
+                expected_seq: request.expected_seq,
+                operation_id: request.operation_id,
+            };
+            let features = self.features.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                execute_store_revert(&store, &revert_req, &ctx_cfg, &features)
+            })
+            .await
+            .map_err(|e| RuntimeError::Store(format!("revert task failed: {e}")))??;
 
             if !outcome.persisted_events.is_empty() {
                 if outcome.rejection.is_none() {
@@ -721,7 +722,7 @@ where
         }
     }
 
-    pub(super) fn handle_restore_from_events_command(&mut self) -> Result<ContextStateSnapshot, RuntimeError> {
+    pub(super) async fn handle_restore_from_events_command(&mut self) -> Result<ContextStateSnapshot, RuntimeError> {
         if self.active_turn.is_some() {
             return Err(RuntimeError::SessionBusy);
         }
@@ -730,7 +731,12 @@ where
                 "store is required for restore_from_store_events".to_string(),
             ));
         };
-        let reconstructed = reconstruct_session_context_from_events(&store, &self.session_id)?;
+        let sid = self.session_id.clone();
+        let reconstructed = tokio::task::spawn_blocking(move || {
+            reconstruct_session_context_from_events(&store, &sid)
+        })
+        .await
+        .map_err(|e| RuntimeError::Store(format!("restore task failed: {e}")))??;
         if self.cache_probe.is_some() { self.invalidate_cache("context_changed"); }
         let max_msg_seq = reconstructed
             .window_messages

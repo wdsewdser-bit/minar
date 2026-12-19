@@ -18,7 +18,7 @@ fn msg(id: &str, seq: u64, role: Role, blocks: Vec<Block>) -> Message {
     }
 }
 #[test]
-fn tool_screenshots_stay_live_within_ttl_and_fold_in_active_window_after_ttl() {
+fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
     let image = ToolImage {
         blob: BlobRef::from_bytes(b"pixels", "image/png"),
         path: "saved.png".into(),
@@ -97,10 +97,11 @@ fn tool_screenshots_stay_live_within_ttl_and_fold_in_active_window_after_ttl() {
         ));
     }
     let within_ttl = assemble_sandwich(&input);
-    assert_eq!(select(&within_ttl.messages), vec![result]);
+    assert_eq!(select(&within_ttl.messages), vec![result.clone()]);
     assert_eq!(first.prefix_blob, within_ttl.prefix_blob);
 
-    // Past TTL (age >= 3): active window folds expired tool screenshot into compact placeholder and saves tokens.
+    // Past TTL (age >= 3): active window MUST NOT rewrite earlier tool screenshot bytes
+    // (preserving KV-cache prefix immutability mid-epoch).
     for n in 6..=9 {
         input.window_messages.push(msg(
             &format!("u{n}"),
@@ -113,17 +114,21 @@ fn tool_screenshots_stay_live_within_ttl_and_fold_in_active_window_after_ttl() {
     }
     let later = assemble_sandwich(&input);
     assert_eq!(first.prefix_blob, later.prefix_blob);
-    let later_blocks = select(&later.messages);
-    assert!(
-        matches!(&later_blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档")),
-        "expired tool screenshot should fold in active window: {later_blocks:?}"
+    assert_eq!(
+        select(&later.messages),
+        vec![result],
+        "active-window assembly must keep cached tool screenshots byte-identical"
     );
-    assert!(
-        estimate_block_tokens(&later_blocks[0]) < 200,
-        "folded tool result must dramatically reduce token count"
-    );
+
+    // Explicit window transitions / compaction boundaries still fold expired screenshots and save tokens.
     let folded = fold_expired_images(&input.window_messages, 3);
     assert!(
-        matches!(&folded[2].blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档"))
+        matches!(&folded[2].blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档")),
+        "transition folding must fold expired tool screenshot: {:?}",
+        folded[2].blocks
+    );
+    assert!(
+        estimate_block_tokens(&folded[2].blocks[0]) < 200,
+        "folded tool result at transition must dramatically reduce token count"
     );
 }

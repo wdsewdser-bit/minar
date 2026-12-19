@@ -49,7 +49,7 @@ where
         self.persist_turn_segment(turn, prefix, self.last_canonical_input_usage)
     }
 
-    pub(super) fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
+    pub(super) async fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
         if status != RunStatus::Succeeded {
             // 例如超出步数上限：助手的 tool_use 已入列但工具从未执行。
             self.close_open_tool_calls(&mut turn, Vec::new(), "turn ended before tool results");
@@ -202,7 +202,20 @@ where
             if let Some(message) = turn_messages.iter_mut().rev().find(|m|m.role == Role::Assistant) {
                 message.id = MessageId::new(format!("msg_{}",turn.run_id.as_str()));
             }
-            let mut extracted_notes = self.extract_turn_notes(&mut turn_messages, &mut turn.rejections);
+            let stored_seqs = if let Some(store) = self.store.clone() {
+                let sid = self.session_id.to_string();
+                tokio::task::spawn_blocking(move || {
+                    store
+                        .read_with(|c| harness_store::part_compaction::session_seqs(c, &sid, u64::MAX))
+                        .unwrap_or_default()
+                })
+                .await
+                .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
+            let mut extracted_notes =
+                self.extract_turn_notes_with_stored(&mut turn_messages, &mut turn.rejections, stored_seqs);
 
             let (turn_exploration_tokens, turn_thinking_tokens) = if self.features.enable_rewind_squash {
                 let exp = compute_exploration_tokens(&turn_messages);
@@ -334,7 +347,22 @@ where
                     pause_wakes: pause_job_wakes,
                     quota_recovery_scheduled: turn.quota_recovery_scheduled,
                 });
-                match persist_turn_commit_with_notifications(&store, &mut commit_req, notification, turn.deferred_job_receipts.take()) {
+                let deferred_receipts = turn.deferred_job_receipts.take();
+                let persist_res = tokio::task::spawn_blocking(move || {
+                    let res = persist_turn_commit_with_notifications(
+                        &store,
+                        &mut commit_req,
+                        notification,
+                        deferred_receipts,
+                    );
+                    (commit_req, res)
+                })
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("turn commit blocking task panicked: {e}");
+                });
+                let (commit_req, commit_result) = persist_res;
+                match commit_result {
                     Ok(outcome) => {
                         if outcome.job_wakes_resumed { self.job_wake.notify_one(); }
                         turn_messages = commit_req.messages;
@@ -548,17 +576,20 @@ where
                             .as_ref()
                             .map(|e| e.state().clone())
                             .expect("tower_engine checked above");
-                        match execute_store_rewind_squash(
-                            &store,
-                            &StoreRewindSquashRequest {
-                                session_id: self.session_id.clone(),
-                                squash_input,
-                                tower_state: tower_snapshot,
-                                file_change_cut: self.last_file_change_cut,
-                                rebuild_layer3: false,
-                                features: self.features.clone(),
-                            },
-                        ) {
+                        let squash_req = StoreRewindSquashRequest {
+                            session_id: self.session_id.clone(),
+                            squash_input,
+                            tower_state: tower_snapshot,
+                            file_change_cut: self.last_file_change_cut,
+                            rebuild_layer3: false,
+                            features: self.features.clone(),
+                        };
+                        let squash_res = tokio::task::spawn_blocking(move || {
+                            execute_store_rewind_squash(&store, &squash_req)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(RuntimeError::Store(format!("rewind squash task failed: {e}"))));
+                        match squash_res {
                             Ok(store_out) => {
                                 for (_, ev) in store_out.persisted_events {
                                     turn.events.push(ev);
@@ -671,16 +702,27 @@ where
                         let store_opt = self.store.clone();
                         let engine_mut = self.tower_engine.as_mut().expect("tower_engine");
                         let res = if let Some(store) = store_opt {
-                            match execute_store_skeletal_handoff(
-                                &store,
-                                &self.session_id,
-                                engine_mut,
-                                &self.features,
-                                &self.window_messages,
-                                reason,
-                                self.last_file_change_cut,
-                            ) {
-                                Ok(out) => {
+                            let mut working_engine = engine_mut.clone();
+                            let sid = self.session_id.clone();
+                            let features = self.features.clone();
+                            let window_messages = self.window_messages.clone();
+                            let file_change_cut = self.last_file_change_cut;
+                            let handoff_res = tokio::task::spawn_blocking(move || {
+                                let res = execute_store_skeletal_handoff(
+                                    &store,
+                                    &sid,
+                                    &mut working_engine,
+                                    &features,
+                                    &window_messages,
+                                    reason,
+                                    file_change_cut,
+                                );
+                                (working_engine, res)
+                            })
+                            .await;
+                            match handoff_res {
+                                Ok((updated_engine, Ok(out))) => {
+                                    *engine_mut = updated_engine;
                                     for (_, ev) in out.persisted_events {
                                         turn.events.push(ev);
                                     }
@@ -691,6 +733,13 @@ where
                                         out.sealed_checkpoint,
                                     );
                                     Some(out.handoff)
+                                }
+                                Ok((_, Err(err))) => {
+                                    turn.warnings.push(EphemeralNotification::ServerWarning {
+                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
+                                        message: err.to_string(),
+                                    });
+                                    None
                                 }
                                 Err(err) => {
                                     turn.warnings.push(EphemeralNotification::ServerWarning {
@@ -761,24 +810,32 @@ where
 
 
         let mut turn_usage = None;
-        if let Some(store) = self.store.as_ref().filter(|_| !notification_turn) {
+        if let Some(store) = self.store.clone().filter(|_| !notification_turn) {
             let sid = self.session_id.to_string();
             let rid = turn.run_id.to_string();
             let payload = serde_json::json!({"status": status});
-            match store.write_with(move |tx, _| {
-                harness_store::metering::project_event_in_tx(
-                    tx,
-                    &sid,
-                    "run.finished",
-                    Some(&rid),
-                    &payload,
-                    now_unix_ms_actor(),
-                )?;
-                harness_store::metering::summarize_run_usage_in_tx(tx, &rid)
-            }) {
-                Ok(summary) => turn_usage = summary,
-                Err(e) => {
+            let finished_at = now_unix_ms_actor();
+            let metering_res = tokio::task::spawn_blocking(move || {
+                store.write_with(move |tx, _| {
+                    harness_store::metering::project_event_in_tx(
+                        tx,
+                        &sid,
+                        "run.finished",
+                        Some(&rid),
+                        &payload,
+                        finished_at,
+                    )?;
+                    harness_store::metering::summarize_run_usage_in_tx(tx, &rid)
+                })
+            })
+            .await;
+            match metering_res {
+                Ok(Ok(summary)) => turn_usage = summary,
+                Ok(Err(e)) => {
                     eprintln!("metering run finish failed for {}: {e}", turn.run_id.as_str());
+                }
+                Err(e) => {
+                    eprintln!("metering run finish task failed for {}: {e}", turn.run_id.as_str());
                 }
             }
         }
@@ -842,7 +899,7 @@ where
             }));
         }
 
-        self.start_next_queued_turn();
+        Box::pin(self.start_next_queued_turn()).await;
     }
 
     /// 为最后一条助手消息中尚无结果的 tool_use 补上取消结果（连同 `results` 一并作为一条 Tool 消息），

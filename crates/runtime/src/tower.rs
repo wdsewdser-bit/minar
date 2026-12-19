@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use harness_context::{
     assemble_sandwich_with_prefix_and_patch, build_skeletal_tower, compress_messages_to_chapter_card,
-    effective_context_limit, normalize_newlines, AssembledContext, ChapterCard,
+    effective_context_limit, fold_expired_images, normalize_newlines, AssembledContext, ChapterCard,
     HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
     SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
@@ -195,8 +195,18 @@ struct EpochPrefixCache {
     system_layers: Vec<String>,
 }
 
-fn hash_features_for_prefix(features: &HarnessFeatures) -> String {
-    let bytes = serde_json::to_vec(features).unwrap_or_default();
+/// Normalize out UI/runtime-only feature fields that do not affect Layer 1/2/3 or tools_schema,
+/// so tuning settings like handoff thresholds, image_ttl_turns, or Tier 2 preflight mid-session
+/// never invalidates the live KV-cache epoch prefix.
+pub(crate) fn hash_features_for_prefix(features: &HarnessFeatures) -> String {
+    let mut prefix_only = features.clone();
+    prefix_only.enable_chat_image_preview = true;
+    prefix_only.enable_turn_quota = true;
+    prefix_only.enable_tier2_preflight = false;
+    prefix_only.image_ttl_turns = harness_types::features::DEFAULT_IMAGE_TTL_TURNS;
+    prefix_only.handoff_soft_remind_percent = None;
+    prefix_only.handoff_force_percent = None;
+    let bytes = serde_json::to_vec(&prefix_only).unwrap_or_default();
     blake3::hash(&bytes).to_hex().to_string()
 }
 
@@ -369,6 +379,8 @@ fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Mes
 pub struct TowerEngine {
     config: ContextAssemblyConfig,
     base_config: ContextAssemblyConfig,
+    routed_base_thresholds: harness_types::features::ContextThresholds,
+    feature_handoff_thresholds: (Option<u8>, Option<u8>),
     local_data_bytes: u64,
     resolved_window: Option<u64>,
     prefix_version: u64,
@@ -382,9 +394,12 @@ pub struct TowerEngine {
 
 impl TowerEngine {
     pub fn new(config: ContextAssemblyConfig) -> Self {
+        let routed_base_thresholds = config.limits.thresholds.clone();
         Self {
             base_config: config.clone(),
             config,
+            routed_base_thresholds,
+            feature_handoff_thresholds: (None, None),
             local_data_bytes: 0,
             resolved_window: None,
             prefix_version: 0,
@@ -396,9 +411,12 @@ impl TowerEngine {
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
+        let routed_base_thresholds = config.limits.thresholds.clone();
         Self {
             base_config: config.clone(),
             config,
+            routed_base_thresholds,
+            feature_handoff_thresholds: (None, None),
             local_data_bytes: 0,
             resolved_window: None,
             prefix_version: 0,
@@ -409,8 +427,44 @@ impl TowerEngine {
         }
     }
 
-    /// 每次路由后更新容量，离开 AGY 时恢复原配置；默认阈值沿用路由窗口 0.50/0.65/0.75，并保留显式自定义 ContextLimits。
-    /// Refresh model window after routing (0.50/0.65/0.75 for default limits) while preserving explicit custom ContextLimits.
+    /// 同步来自 `HarnessFeatures` 的用户自定义换窗阈值，确保路由刷新 `update_model_context` 后仍严格生效。
+    /// Sync user-configured handoff thresholds from `HarnessFeatures` so `update_model_context` always respects them.
+    pub fn set_feature_handoff_thresholds(
+        &mut self,
+        soft_remind_percent: Option<u8>,
+        force_percent: Option<u8>,
+    ) {
+        self.feature_handoff_thresholds = (soft_remind_percent, force_percent);
+        self.apply_stored_feature_thresholds();
+    }
+
+    fn apply_stored_feature_thresholds(&mut self) {
+        self.config.limits.thresholds = self.routed_base_thresholds.clone();
+        let (soft, force) = self.feature_handoff_thresholds;
+        if soft.is_none() && force.is_none() {
+            return;
+        }
+        let mut f = HarnessFeatures::default();
+        f.handoff_soft_remind_percent = soft;
+        f.handoff_force_percent = force;
+        self.config.limits.thresholds =
+            f.apply_handoff_thresholds(self.routed_base_thresholds.clone());
+    }
+
+    fn effective_limits_for_features(
+        &self,
+        features: &HarnessFeatures,
+    ) -> harness_types::features::ContextLimits {
+        let mut limits = self.config.limits.clone();
+        limits.thresholds = self.routed_base_thresholds.clone();
+        if features.has_custom_handoff_thresholds() {
+            limits.thresholds = features.apply_handoff_thresholds(limits.thresholds);
+        }
+        limits
+    }
+
+    /// 每次路由后更新容量，离开 AGY 时恢复原配置；默认阈值沿用路由窗口 0.50/0.65/0.75，并保留显式自定义 ContextLimits 与用户配置阈值。
+    /// Refresh model window after routing (0.50/0.65/0.75 for default limits) while preserving explicit custom ContextLimits and feature thresholds.
     pub fn update_model_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
         self.resolved_window = None;
         self.config = self.base_config.clone();
@@ -428,6 +482,8 @@ impl TowerEngine {
             }
             self.local_data_bytes = local_data_bytes;
         }
+        self.routed_base_thresholds = self.config.limits.thresholds.clone();
+        self.apply_stored_feature_thresholds();
     }
 
     /// Unlike a raw model capacity, a registry window is already resolved against
@@ -583,8 +639,9 @@ impl TowerEngine {
 
         // 若开启抽骨换窗且当前 epoch 尚未锁定 Layer 3，则在首次组装时按 15k 预算构建并锁定。
         // Lock Layer 3 on first assembly of the epoch so intra-epoch prefix bytes never drift.
+        let image_ttl_turns = features.effective_image_ttl_turns(self.config.image_ttl_turns);
         if features.enable_skeletal_handoff && self.state.sealed_layer3_text.is_none() {
-            let tower_input = self.build_tower_input(budget, &[]);
+            let tower_input = self.build_tower_input(budget, &[], image_ttl_turns);
             let tower = build_skeletal_tower(&tower_input, features);
             if tower.enabled && !tower.rendered_text.is_empty() {
                 self.state.sealed_layer3_text = Some(tower.rendered_text);
@@ -594,7 +651,7 @@ impl TowerEngine {
         let tower_input = if !features.enable_skeletal_handoff {
             None
         } else if self.state.sealed_layer3_text.is_none() {
-            Some(self.build_tower_input(budget, window_messages))
+            Some(self.build_tower_input(budget, window_messages, image_ttl_turns))
         } else {
             None
         };
@@ -603,7 +660,7 @@ impl TowerEngine {
             epoch_no: self.state.epoch_no,
             features: features.clone(),
             capabilities: capabilities.clone(),
-            limits: self.config.limits.clone(),
+            limits: self.effective_limits_for_features(features),
             model_window: self.config.model_window,
             max_output_reserve: self.config.max_output_reserve,
             core_discipline: self.config.core_discipline.clone(),
@@ -625,7 +682,7 @@ impl TowerEngine {
             prefetched_slices: prefetched_slices.to_vec(),
             user_steer_notes: user_steer_notes.to_vec(),
             is_first_turn_in_session,
-            image_ttl_turns: self.config.image_ttl_turns,
+            image_ttl_turns,
             extra_tools: mcp_tools.to_vec(),
         };
 
@@ -703,15 +760,16 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         last_cache_write_elapsed_secs: Option<u64>,
     ) -> HandoffDecision {
+        let limits = self.effective_limits_for_features(features);
         let limit = self.resolved_window.unwrap_or_else(|| {
             effective_context_limit(
-                &self.config.limits,
+                &limits,
                 self.config.model_window,
                 self.config.max_output_reserve,
             )
         });
         let mut decision = evaluate_handoff_at_limit(
-            &self.config.limits, capabilities, features, limit, current_usage_tokens,
+            &limits, capabilities, features, limit, current_usage_tokens,
             last_cache_write_elapsed_secs.unwrap_or(0),
         );
         // 字节限制独立于 token 比例；到达 80% 时在安全边界交接 / Byte cap is independent: hand off at 80% on a safe boundary.
@@ -736,7 +794,7 @@ impl TowerEngine {
         {
             // The shared evaluator checks the token threshold before cache expiration. Re-evaluate
             // without the soft threshold so an expired cache at (say) 95% still triggers a switch.
-            let mut limits = self.config.limits.clone();
+            let mut limits = self.effective_limits_for_features(features);
             limits.thresholds.force = 1.0;
             return evaluate_handoff_at_limit(&limits, caps, features, decision.effective_limit,
                 decision.current_usage_tokens, idle_secs.unwrap_or(0));
@@ -824,17 +882,22 @@ impl TowerEngine {
         // or synthetic continuation prompt) plus the latest complete tool exchange belonging to that
         // turn (including parallel tool results and trailing harness notes). Never resurrect an
         // ancient already-answered user question, emit orphan ToolResults, or start with Assistant.
+        let image_ttl_turns = features.effective_image_ttl_turns(self.config.image_ttl_turns);
+        // Fold expired unpinned images strictly at this window transition (epoch boundary),
+        // computing turn age against the full pre-handoff window before selecting retained messages.
+        let folded_window = fold_expired_images(window_messages, image_ttl_turns);
+        let folded_combined = fold_expired_images(&combined_messages, image_ttl_turns);
         let retained_messages = if live_briefs && self.delegation_tools_schema.is_none() {
-            let mut keep = vec![false; window_messages.len()];
-            let trigger_idx = window_messages
+            let mut keep = vec![false; folded_window.len()];
+            let trigger_idx = folded_window
                 .iter()
                 .rposition(is_active_turn_trigger)
-                .or_else(|| window_messages.iter().rposition(|m| m.role == Role::User));
+                .or_else(|| folded_window.iter().rposition(|m| m.role == Role::User));
             if let Some(t_idx) = trigger_idx {
                 keep[t_idx] = true;
             }
             let search_from = trigger_idx.unwrap_or(0);
-            if let Some(rel_tool) = window_messages[search_from..]
+            if let Some(rel_tool) = folded_window[search_from..]
                 .iter()
                 .rposition(|m| m.role == Role::Tool)
             {
@@ -845,11 +908,11 @@ impl TowerEngine {
                 }
                 // Include all contiguous Role::Tool results from the same parallel batch.
                 let mut k = last_tool;
-                while k > search_from && window_messages[k - 1].role == Role::Tool {
+                while k > search_from && folded_window[k - 1].role == Role::Tool {
                     k -= 1;
                     keep[k] = true;
                 }
-            } else if let Some(rel_user) = window_messages[search_from..]
+            } else if let Some(rel_user) = folded_window[search_from..]
                 .iter()
                 .rposition(|m| m.role == Role::User)
             {
@@ -861,21 +924,21 @@ impl TowerEngine {
                     }
                 }
             }
-            finalize_handoff_retained(window_messages, keep)
+            finalize_handoff_retained(&folded_window, keep)
         } else if self.delegation_tools_schema.is_some() {
-            let mut keep = vec![false; combined_messages.len()];
-            for (idx, msg) in combined_messages.iter().enumerate() {
+            let mut keep = vec![false; folded_combined.len()];
+            for (idx, msg) in folded_combined.iter().enumerate() {
                 if msg.is_pinned {
                     keep[idx] = true;
                 }
             }
-            if let Some(last_tool) = combined_messages
+            if let Some(last_tool) = folded_combined
                 .iter()
                 .rposition(|m| m.role == Role::Tool)
             {
                 keep[last_tool] = true;
                 let mut k = last_tool;
-                while k > 0 && combined_messages[k - 1].role == Role::Tool {
+                while k > 0 && folded_combined[k - 1].role == Role::Tool {
                     k -= 1;
                     keep[k] = true;
                 }
@@ -883,7 +946,7 @@ impl TowerEngine {
                     *flag = true;
                 }
             }
-            finalize_handoff_retained(&combined_messages, keep)
+            finalize_handoff_retained(&folded_combined, keep)
         } else {
             Vec::new()
         };
@@ -894,7 +957,7 @@ impl TowerEngine {
         }).map(|msg| msg.id.clone()).collect();
 
         let budget = self.tower_budget();
-        let initial_input = self.build_tower_input(budget, &combined_messages);
+        let initial_input = self.build_tower_input(budget, &combined_messages, image_ttl_turns);
         let initial_tower = build_skeletal_tower_with_live_pins(&initial_input, features, &live_pins);
 
         let mut evicted_seqs: BTreeSet<u64> = initial_tower
@@ -930,7 +993,7 @@ impl TowerEngine {
                 }
             }
 
-            let mid_input = self.build_tower_input(budget, &tier3_retained);
+            let mid_input = self.build_tower_input(budget, &tier3_retained, image_ttl_turns);
             let mid_tower = build_skeletal_tower_with_live_pins(&mid_input, features, &live_pins);
             if !mid_tower.chapter_compression_candidate_seqs.is_empty() {
                 evicted_seqs.extend(mid_tower.chapter_compression_candidate_seqs.iter().copied());
@@ -952,7 +1015,7 @@ impl TowerEngine {
                         new_chapter_card = Some(updated_card);
                     }
                 }
-                let final_input = self.build_tower_input(budget, &tier3_retained);
+                let final_input = self.build_tower_input(budget, &tier3_retained, image_ttl_turns);
                 build_skeletal_tower_with_live_pins(&final_input, features, &live_pins)
             } else {
                 mid_tower
@@ -1177,7 +1240,8 @@ impl TowerEngine {
             }
         }
         combined.sort_by_key(|m| m.seq);
-        let tower_input = self.build_tower_input(budget, &combined);
+        let image_ttl_turns = features.effective_image_ttl_turns(self.config.image_ttl_turns);
+        let tower_input = self.build_tower_input(budget, &combined, image_ttl_turns);
         let tower = build_skeletal_tower(&tower_input, features);
         self.state.sealed_layer3_text = if tower.rendered_text.is_empty() {
             None
@@ -1199,6 +1263,7 @@ impl TowerEngine {
         &self,
         budget: TowerBudget,
         window_messages: &[Message],
+        image_ttl_turns: u64,
     ) -> SkeletalTowerInput {
         SkeletalTowerInput {
             budget,
@@ -1208,7 +1273,7 @@ impl TowerEngine {
             hot_files: self.state.hot_files.clone(),
             chapter_cards: self.state.chapter_cards.clone(),
             messages: window_messages.to_vec(),
-            image_ttl_turns: self.config.image_ttl_turns,
+            image_ttl_turns,
         }
     }
 

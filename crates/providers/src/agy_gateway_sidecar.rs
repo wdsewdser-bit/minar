@@ -80,6 +80,11 @@ impl AgyGatewaySidecar {
 
     async fn ensure_local(&self, port: u16) -> Result<(), ProviderError> {
         let observed = self.failure_epoch.load(Ordering::Relaxed);
+        // Lock-free fast-path: once the sidecar answers /health, concurrent requests
+        // must not serialize behind `self.state` while waiting on HTTP probes.
+        if self.healthy(port, None).await {
+            return Ok(());
+        }
         let mut state = self.state.lock().await;
         if let Some((epoch, failed_port, error)) = &state.failure {
             if *epoch != observed && *failed_port == port {
@@ -600,5 +605,25 @@ mod tests {
             .to_string();
         assert!(err.contains("occupied"), "{err}");
         assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn healthy_fast_path_does_not_serialize_behind_state_mutex() {
+        let (manager, starts) = manager("ready", TEST_WAIT);
+        let port = free_port();
+        let addr = url(port);
+        let cancel = CancellationToken::new();
+        manager.ensure_ready(&addr, &cancel).await.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        // Hold the async startup mutex explicitly; a healthy sidecar must STILL answer
+        // concurrently without blocking behind `self.state`.
+        let _held = manager.state.lock().await;
+        timeout(Duration::from_secs(2), manager.ensure_ready(&addr, &cancel))
+            .await
+            .expect("healthy fast-path must not block on self.state mutex")
+            .unwrap();
+        drop(_held);
+        manager.shutdown(TEST_WAIT).await;
     }
 }

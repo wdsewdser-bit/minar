@@ -66,11 +66,30 @@ where
         if let Some(identity) = observation.identity.as_ref() {
             self.update_cache_request_identity(identity);
         }
-        self.cache_keeper.baseline(observation.at, observation.read, observation.write);
+        let (started, write) = match self.cache_request.as_ref() {
+            Some((request, step_started)) => {
+                let at = if observation.from_step_usage { *step_started } else { observation.at };
+                let write = if observation.from_step_usage
+                    && self.backend.tier_cache_provider_kind(&request.provider_id) == "agy"
+                {
+                    observation.write.max(observation.input_tokens)
+                } else {
+                    observation.write
+                };
+                (at, write)
+            }
+            None => return,
+        };
+        self.cache_keeper.baseline(started, observation.read, write);
+        let at_ms = self.clock.now_ms().saturating_sub(
+            i64::try_from(crate::clock_util::elapsed(self.clock.as_ref(), started).as_millis())
+                .unwrap_or(0),
+        );
+        self.last_cache_activity_ms = Some(at_ms);
         self.publish_cache_status(true);
     }
 
-    pub(super) fn publish_cache_status(&self,running:bool) {
+    pub(super) fn publish_cache_status(&self, running: bool) {
         let Some(req) = self
             .cache_request
             .as_ref()
@@ -83,13 +102,68 @@ where
         else {
             return;
         };
-        let Some(p)=self.backend.cache_keepalive_policy(req) else{return;};
-        let reason=self.cache_keeper.reason_with(&p,running,self.backend.cache_keepalive_quota(req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t));
+        let Some(p) = self.backend.cache_keepalive_policy(req) else { return; };
+        let reason = self.cache_keeper.reason_with(
+            &p,
+            running,
+            self.backend.cache_keepalive_quota(req),
+            |t| crate::clock_util::elapsed(self.clock.as_ref(), t),
+        );
         let elapsed = |t| crate::clock_util::elapsed(self.clock.as_ref(), t).as_millis() as i64;
-        let interval=p.effective_interval_secs();
-        let next = self.cache_keeper.next_probe_in_ms(&p, |t| crate::clock_util::elapsed(self.clock.as_ref(), t))
-            .map(|ms| self.clock.now_ms().saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)));
-        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"failures":self.cache_keeper.failures,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"quota_wake_in_secs":self.cache_keeper.quota_wake_in_secs,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
+        let now_ms = self.clock.now_ms();
+        let ttl_ms = (p.ttl_secs as i64).saturating_mul(1000);
+        let started_wall_ms = self.cache_keeper.started.map(|t| now_ms.saturating_sub(elapsed(t)));
+        let last_activity_ms = started_wall_ms.or(self.last_cache_activity_ms);
+        let raw_expires_at_ms = (ttl_ms > 0)
+            .then(|| started_wall_ms.map(|at| at.saturating_add(ttl_ms)))
+            .flatten();
+        // While a turn is actively running, never expose an already-expired pre-turn timestamp
+        // as `expires_at_ms` / `remaining_ms = 0`; report `null` until the active turn's first
+        // real usage refreshes the baseline.
+        let expires_at_ms = match raw_expires_at_ms {
+            Some(exp) if running && exp <= now_ms => None,
+            other => other,
+        };
+        let remaining_ms = expires_at_ms.map(|exp| (exp - now_ms).max(0));
+        let cache_status = if running {
+            "active_turn"
+        } else {
+            match remaining_ms {
+                Some(ms) if ms > 0 => "warm",
+                Some(_) => "expired",
+                None => "unknown",
+            }
+        };
+        let interval = p.effective_interval_secs();
+        let next = self
+            .cache_keeper
+            .next_probe_in_ms(&p, |t| crate::clock_util::elapsed(self.clock.as_ref(), t))
+            .map(|ms| now_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)));
+        self.backend.cache_keepalive_status(
+            &self.session_id,
+            serde_json::json!({
+                "expires_at_ms": expires_at_ms,
+                "remaining_ms": remaining_ms,
+                "last_activity_ms": last_activity_ms,
+                "ttl_ms": ttl_ms,
+                "ttl_secs": p.ttl_secs,
+                "ttl_source": p.ttl_source,
+                "interval_secs": interval,
+                "interval_source": p.interval_source,
+                "cache_metrics_note": p.cache_metrics_note,
+                "count": self.cache_keeper.count,
+                "failures": self.cache_keeper.failures,
+                "max_idle_keepalives": p.max_idle,
+                "max_idle_source": p.max_idle_source,
+                "background_active": self.cache_keeper.background_active,
+                "reason": reason,
+                "quota_wake_in_secs": self.cache_keeper.quota_wake_in_secs,
+                "next_at_ms": if reason.is_none() { next } else { None },
+                "state": if reason.is_none() { "keeping_alive" } else { "stopped" },
+                "turn_running": running,
+                "cache_status": cache_status,
+            }),
+        );
     }
     /// The actor still receives user input, job notifications, control commands and
     /// in-flight probe completions directly. Only the idle keeper timer is coalesced.

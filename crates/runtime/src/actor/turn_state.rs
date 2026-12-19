@@ -174,6 +174,8 @@ pub(super) struct CacheRequestObservation {
     pub(super) at: tokio::time::Instant,
     pub(super) read: u64,
     pub(super) write: u64,
+    pub(super) input_tokens: u64,
+    pub(super) from_step_usage: bool,
     pub(super) identity: Option<harness_types::NativeItem>,
 }
 

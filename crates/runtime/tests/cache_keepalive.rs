@@ -466,3 +466,206 @@ async fn cache_idle_coalesces_early_checks_without_moving_probe_or_expiry() {
     assert_eq!(b.probes.load(Ordering::SeqCst), 1);
     actor.shutdown().await.unwrap();
 }
+
+struct BarrierToolRunner {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl ToolRunner for BarrierToolRunner {
+    fn execute(
+        &self,
+        _call_id: CallId,
+        _name: String,
+        _input: serde_json::Value,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        let entered = self.entered.clone();
+        let release = self.release.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            ToolExecResult::ok_readonly("tool done")
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_turn_after_expiry_never_reports_expired_and_refreshes_on_step_usage() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let b = Arc::new(Mock::new(3));
+    let step1_entered = Arc::new(Notify::new());
+    let step1_release = Arc::new(Notify::new());
+    let tool_entered = Arc::new(Notify::new());
+    let tool_release = Arc::new(Notify::new());
+    let step2_entered = Arc::new(Notify::new());
+    let step2_release = Arc::new(Notify::new());
+
+    // Turn 1 at t=100_000ms (300s TTL -> expires at 400_000ms).
+    b.fake.push_scripts([
+        FakeStepScript::text_with_cache_read("turn 1", 80_000),
+        // Turn 2 step 1: blocks before usage, then emits Usage (94% cache read) + ToolCall.
+        FakeStepScript::from_events(vec![
+            Ok(ModelEvent::Usage {
+                usage: TokenUsage {
+                    input_tokens: 100_000,
+                    output_tokens: 200,
+                    cache_read_tokens: 94_000,
+                    cache_write_tokens: 0,
+                    ..TokenUsage::default()
+                },
+            }),
+            Ok(ModelEvent::ToolCall {
+                call_id: CallId::new("c1"),
+                name: "slow_tool".into(),
+                input: serde_json::json!({}),
+            }),
+            Ok(ModelEvent::Finished {
+                finish_reason: "tool_calls".into(),
+                native_finish_reason: None,
+            }),
+        ])
+        .with_barriers(step1_entered.clone(), step1_release.clone()),
+        // Turn 2 step 2: runs after tool completes.
+        FakeStepScript::text_with_cache_read("turn 2 done", 96_000)
+            .with_barriers(step2_entered.clone(), step2_release.clone()),
+    ]);
+
+    let tools = Arc::new(BarrierToolRunner {
+        entered: tool_entered.clone(),
+        release: tool_release.clone(),
+    });
+    let actor = SessionActorHandle::spawn(
+        SessionActorConfig::new(
+            SessionId::new("cache-active-fresh"),
+            HarnessFeatures::ultra_saver(),
+            test_router_config(Tier::Low),
+        )
+        .with_clock(clock.clone()),
+        b.clone(),
+        tools,
+    )
+    .unwrap();
+
+    // Complete turn 1 and let cache expire past 300s TTL (at t=500_000ms).
+    actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
+    clock.advance_ms(400_000);
+    tokio::task::yield_now().await;
+    actor.snapshot().await.unwrap();
+    {
+        let st = b.status.lock().unwrap().clone();
+        assert_eq!(st["cache_status"], "expired");
+        assert_eq!(st["remaining_ms"], 0);
+        assert_eq!(st["turn_running"], false);
+    }
+
+    // Start turn 2 at t=500_000ms. Before step 1 emits usage, status MUST NOT report expired!
+    let done = actor
+        .submit_turn_channel(TurnRequest::new("turn 2"))
+        .await
+        .unwrap();
+    step1_entered.notified().await;
+    actor.snapshot().await.unwrap();
+    {
+        let st = b.status.lock().unwrap().clone();
+        assert_eq!(st["turn_running"], true);
+        assert_eq!(st["cache_status"], "active_turn");
+        assert_eq!(st["reason"], "turn_running");
+        assert!(
+            st["expires_at_ms"].is_null(),
+            "stale expired pre-turn expires_at_ms must be suppressed during active turn: {st}"
+        );
+        assert!(
+            st["remaining_ms"].is_null(),
+            "stale expired remaining_ms must be suppressed during active turn: {st}"
+        );
+    }
+
+    // Release step 1 so it emits Usage + enters RunningTools.
+    step1_release.notify_one();
+    tool_entered.notified().await;
+    actor.snapshot().await.unwrap();
+    {
+        let st = b.status.lock().unwrap().clone();
+        assert_eq!(st["turn_running"], true);
+        assert_eq!(st["cache_status"], "active_turn");
+        assert_eq!(st["last_activity_ms"], 500_000);
+        assert_eq!(st["ttl_ms"], 300_000);
+        assert_eq!(st["expires_at_ms"], 800_000);
+        assert_eq!(st["remaining_ms"], 300_000);
+    }
+
+    // Tool runs for 60s, then step 2 starts at t=560_000ms and completes at t=560_000ms.
+    clock.advance_ms(60_000);
+    tool_release.notify_one();
+    step2_entered.notified().await;
+    step2_release.notify_one();
+    done.await.unwrap().unwrap();
+    actor.snapshot().await.unwrap();
+    {
+        let st = b.status.lock().unwrap().clone();
+        assert_eq!(st["turn_running"], false);
+        assert_eq!(st["cache_status"], "warm");
+        assert_eq!(st["last_activity_ms"], 560_000);
+        assert_eq!(st["expires_at_ms"], 860_000);
+        assert_eq!(st["remaining_ms"], 300_000);
+    }
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn request_cache_usage_refreshes_last_activity_mid_turn_without_aggregate_overwrite() {
+    let clock = Arc::new(ManualClock::new(100_000));
+    let b = Arc::new(Mock::new(3));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+
+    // Step starts at t=100_000, advances clock to 140_000 before RequestCacheUsage is emitted.
+    b.fake.push_script(
+        FakeStepScript::from_events(vec![
+            Ok(ModelEvent::RequestCacheUsage {
+                cache_read_tokens: 88_000,
+                cache_write_tokens: 500,
+            }),
+            Ok(ModelEvent::TextDelta {
+                text: "bridge reply".into(),
+            }),
+            Ok(ModelEvent::Usage {
+                usage: TokenUsage {
+                    input_tokens: 180_000,
+                    output_tokens: 300,
+                    cache_read_tokens: 170_000,
+                    cache_write_tokens: 1_000,
+                    ..TokenUsage::default()
+                },
+            }),
+            Ok(ModelEvent::Finished {
+                finish_reason: "stop".into(),
+                native_finish_reason: None,
+            }),
+        ])
+        .with_barriers(entered.clone(), release.clone()),
+    );
+
+    let actor = spawn_with_clock(b.clone(), clock.clone());
+    let done = actor
+        .submit_turn_channel(TurnRequest::new("bridge turn"))
+        .await
+        .unwrap();
+    entered.notified().await;
+    clock.advance_ms(40_000);
+    release.notify_one();
+    done.await.unwrap().unwrap();
+    actor.snapshot().await.unwrap();
+
+    let st = b.status.lock().unwrap().clone();
+    assert_eq!(st["turn_running"], false);
+    assert_eq!(st["cache_status"], "warm");
+    assert_eq!(
+        st["last_activity_ms"], 140_000,
+        "RequestCacheUsage timestamp must update last_activity_ms without being overwritten by step start (100_000): {st}"
+    );
+    assert_eq!(st["expires_at_ms"], 440_000);
+    assert_eq!(st["remaining_ms"], 300_000);
+    actor.shutdown().await.unwrap();
+}
