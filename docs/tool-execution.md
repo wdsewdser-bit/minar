@@ -7,10 +7,13 @@ results in roughly a tenth of the remaining context, not in a fixed call count.
 On the native path the actor still admits tools in order, so steering, stop
 conditions and job notifications can take effect between operations. Concurrent
 SDK calls still share the session execution slot and the runner's transaction
-boundary. In particular, `Promise.all` in a script batches lookups without
-another model response, but the runner dispatches host callbacks through one
-mutable host. It does **not** promise simultaneous disk reads. Removing either
-lock would permit overlapping journals.
+boundary. Inside `runners/run-code/`, `runner.mjs` keeps a pre-warmed
+`worker_threads` sandbox (`sandbox_worker.mjs` + `sandbox_bootstrap.mjs`) so
+timeouts and cancellations can terminate a stuck script immediately and replace
+the worker cleanly. In particular, `Promise.all` in a script batches lookups
+without another model response, but the runner still dispatches host callbacks
+through one mutable host. It does **not** promise simultaneous disk reads.
+Removing either lock would permit overlapping journals.
 
 Use one explicit read-only callback for independent workspace text files:
 
@@ -46,6 +49,8 @@ await h.apply_patch("*** Begin Patch\n*** Add File: note.txt\n+hello\n*** End Pa
 
 Add, update (including move), and delete operations are checked together before writing. The host then applies and journals files individually. A later write failure is not a rollback of earlier writes; inspect the affected files before retrying.
 
+Inside `run_code`, scripts can also call `h.history` (search/inspect session history) and `h.ledger` (read/upsert session ledger notes, respecting read-only session rules).
+
 ## Output and verification
 
 - A direct classic read with a large numbered body returns a 32 KiB preview,
@@ -72,6 +77,10 @@ Add, update (including move), and delete operations are checked together before 
   while the child runs but retains workspace write ownership through receipt
   publication. Exact proofs bind test paths, requested source paths and local
   ancestor pytest configuration. They are not full-suite or environment proofs.
-- Batch preflight records per-file results. Python and TypeScript syntax checks
-  depend on host parser support, and unsupported files are reported as skipped.
+- Batch preflight records per-file results and propagates `CancelToken`
+  cancellation to child checker processes. Tier 1 runs lightweight syntax
+  checks (Python and TypeScript checks depend on host parser support, and
+  unsupported files are reported as skipped). When `enable_tier2_preflight` is
+  enabled alongside `enable_silent_preflight`, Tier 2 additionally runs
+  bounded compiler/typecheck verification (`cargo check`, `tsc --noEmit`).
   The model sees duplicate diagnostics only once; different diagnostics remain.
