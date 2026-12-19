@@ -8,7 +8,7 @@ import type { TeamBoard } from "../src/types.ts";
 
 const vite = await createServer({
   configFile: false, plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true }, appType: "custom",
+  server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true }, appType: "custom",
 });
 after(() => vite.close());
 const { SubagentList, TeamCards } = await vite.ssrLoadModule("/src/SubagentPanel.tsx");

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -306,16 +306,28 @@ async function waitForServerReady(
 }
 
 async function stopChild(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null) return;
-  const exitPromise = new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-  });
-  child.kill();
-  await Promise.race([exitPromise, sleep(3000)]);
   if (child.exitCode === null) {
-    child.kill("SIGKILL");
-    await Promise.race([exitPromise, sleep(2000)]);
+    const exitPromise = new Promise<void>((resolve) => {
+      child.once("exit", () => resolve());
+    });
+    if (process.platform === "win32" && child.pid) {
+      try {
+        execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", timeout: 3000 });
+      } catch {
+        try { child.kill(); } catch { /* ignore */ }
+      }
+      await Promise.race([exitPromise, sleep(2500)]);
+    } else {
+      child.kill();
+      await Promise.race([exitPromise, sleep(3000)]);
+      if (child.exitCode === null) {
+        child.kill("SIGKILL");
+        await Promise.race([exitPromise, sleep(2000)]);
+      }
+    }
   }
+  child.stdout?.destroy();
+  child.stderr?.destroy();
 }
 
 async function removeDirWithRetry(dir: string): Promise<void> {
@@ -416,7 +428,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
         ...process.env,
         HARNESS_E2E_MOCK_KEY: "e2e-mock-secret",
       },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe"],
     },
   );
   child.stderr?.on("data", (chunk) => stderrBuf.push(String(chunk)));
@@ -726,7 +738,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
     {
       cwd: path.resolve(__dirname, "../.."),
       env: { ...process.env, HARNESS_E2E_MOCK_KEY: "e2e-mock-secret" },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe"],
     },
   );
   child.stderr?.on("data", (chunk) => stderrBuf.push(String(chunk)));
@@ -955,7 +967,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
     {
       cwd: path.resolve(__dirname, "../.."),
       env: { ...process.env, HARNESS_E2E_MOCK_KEY: "e2e-mock-secret" },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "ignore", "pipe"],
     },
   );
   child.stderr?.on("data", (chunk) => stderrBuf.push(String(chunk)));

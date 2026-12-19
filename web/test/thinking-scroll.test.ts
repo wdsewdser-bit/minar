@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { access, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -110,10 +110,23 @@ async function inBrowser(t: import("node:test").TestContext, page: string,
     await run(evaluate);
   } finally {
     if (ws?.readyState === WebSocket.OPEN) await command("Browser.close").catch(() => undefined);
-    ws?.close();
-    if (child && exited && !await Promise.race([exited.then(() => true), delay(2000, false, { ref: false })])) child.kill();
-    await exited;
-    await server.close();
+    try { ws?.close(); } catch { /* ignore */ }
+    if (child && exited) {
+      const closedCleanly = await Promise.race([exited.then(() => true), delay(1500, false, { ref: false })]);
+      if (!closedCleanly) {
+        if (process.platform === "win32" && child.pid) {
+          try {
+            execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", timeout: 3000 });
+          } catch { /* already exited */ }
+        }
+        try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        await Promise.race([exited.then(() => true), delay(2500, false, { ref: false })]);
+      }
+      child.stderr?.destroy();
+    }
+    const httpSrv = server.httpServer as { closeAllConnections?: () => void } | null;
+    httpSrv?.closeAllConnections?.();
+    await Promise.race([server.close(), delay(3000, undefined, { ref: false })]);
   }
 }
 

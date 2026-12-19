@@ -21,7 +21,7 @@ test("Fast reflects the latest Codex request tier, regardless of the response ti
 const vite = await createServer({
   configFile: false,
   plugins: [solid({ ssr: true })],
-  server: { middlewareMode: true, hmr: false, watch: null },
+  server: { middlewareMode: true, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true, include: [] },
   appType: "custom",
 });

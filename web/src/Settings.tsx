@@ -103,6 +103,7 @@ const FLAG_DESC: Record<string, string> = {
   enable_browser: "让助手在新建会话中使用内置浏览器；不会改变已有会话的权限。",
   enable_chat_image_preview: "在聊天里显示工具截图缩略图，悬停预览，点击看大图。",
   enable_turn_quota: "记录回合前后的账号订阅额度；同一账号下其他会话的用量也可能计入。",
+  enable_subagents: "允许主会话派发并行子代理与后台协作任务；单个会话可在下方覆盖。",
   enable_prefetch: "遇到适合预取的任务时，先找出相关代码，减少助手作答时自行查找的工作。",
   enable_rewind_squash: "在后端支持且符合条件时，用短摘要代替检查点之间的中间步骤。",
   enable_thinking_tail_strip: "在供应商和连接状态允许时，清理上一轮留在上下文末尾的思考。",
@@ -228,7 +229,9 @@ export function Settings(props: SettingsProps) {
   const [selectedScope, setScope] = createSignal<"machine" | "project">("machine");
   const scope = () => props.workspaceId ? selectedScope() : "machine";
   const [savedProjectTiers, setSavedProjectTiers] = createSignal<Record<string, Partial<Record<Tier, TierBindingInfo>>>>({});
-  const [tierDrafts, setTierDrafts] = createSignal<Partial<Record<Tier, TierBindingInfo>>>({});
+  const [tierDrafts, setTierDrafts] = createSignal<Record<string, TierBindingInfo>>({});
+  const [providersDirty, setProvidersDirty] = createSignal(false);
+  const tierKey = (s: "machine" | "project", t: Tier) => `${s}:${t}`;
   const [makefunDraft, setMakefunDraft] = createSignal<AutoMakefunSettings>();
   const makefun = (): AutoMakefunSettings => makefunDraft() ?? props.autoMakefun ?? { enabled: false, limit: 3 };
   const makefunRoles = ["main", "subagent"] as const;
@@ -317,20 +320,36 @@ export function Settings(props: SettingsProps) {
   onMount(() => void loadDecision());
 
   // ---- 草稿与脏项 / drafts and dirty items ----
-  const savedBinding = (tier: Tier): TierBindingInfo =>
-    (scope() === "project" ? savedProjectTiers()[props.workspaceId ?? ""]?.[tier] : undefined) ??
+  const savedBindingFor = (s: "machine" | "project", tier: Tier): TierBindingInfo =>
+    (s === "project" ? savedProjectTiers()[props.workspaceId ?? ""]?.[tier] : undefined) ??
     props.tiers.find((t) => t.tier === tier) ?? {
       tier,
       primary: { provider_id: "", model_id: "", default_thinking: "off" },
       fallback: null,
     };
-  const binding = (tier: Tier) => tierDrafts()[tier] ?? savedBinding(tier);
+  const savedBinding = (tier: Tier): TierBindingInfo => savedBindingFor(scope(), tier);
+  const bindingFor = (s: "machine" | "project", tier: Tier) => tierDrafts()[tierKey(s, tier)] ?? savedBindingFor(s, tier);
+  const binding = (tier: Tier) => bindingFor(scope(), tier);
   const editTier = (tier: Tier, role: "primary" | "fallback", target: TierBindingTarget | null) => {
-    const base = TIER_ORDER.map((t) => binding(t));
+    const curScope = scope();
+    const base = TIER_ORDER.map((t) => bindingFor(curScope, t));
     const next = updateTierBinding(base, tier, role, target).find((t) => t.tier === tier)!;
-    setTierDrafts((d) => ({ ...d, [tier]: next }));
+    setTierDrafts((d) => ({ ...d, [tierKey(curScope, tier)]: next }));
   };
-  const dirtyTiers = createMemo(() => TIER_ORDER.filter((t) => tierDrafts()[t] && !sameBinding(tierDrafts()[t], savedBinding(t))));
+  const dirtyTierEntries = createMemo(() => {
+    const entries: Array<{ scope: "machine" | "project"; tier: Tier; key: string; next: TierBindingInfo }> = [];
+    for (const s of ["machine", "project"] as const) {
+      if (s === "project" && !props.workspaceId) continue;
+      for (const tier of TIER_ORDER) {
+        const key = tierKey(s, tier);
+        const draft = tierDrafts()[key];
+        if (draft && !sameBinding(draft, savedBindingFor(s, tier))) {
+          entries.push({ scope: s, tier, key, next: draft });
+        }
+      }
+    }
+    return entries;
+  });
   const features = () => featureDraft() ?? normalizeFeatures(props.features);
   const featureReq = createMemo(() => (featureDraft() ? featureSaveRequest(normalizeFeatures(props.features), featureDraft()!, presetDraft()) : null));
   const decisionDirty = createMemo(() => {
@@ -382,16 +401,14 @@ export function Settings(props: SettingsProps) {
     if (req.kind === "preset") return [`预设：${PRESET_META.find(p => p.id === req.preset)?.zh ?? "功能预设"}`];
     return [
       ...FEATURE_FLAGS_META.filter(f => f.key in req.patch).map(f => f.zh),
-      ...("enable_subagents" in req.patch ? ["允许子代理"] : []),
-      ...("enable_mistake_notes" in req.patch ? ["自动记错"] : []),
       ...("anti_slump_mode" in req.patch ? ["防滑坡模式"] : []),
       ...("tool_surface_mode" in req.patch ? ["工具面模式"] : []),
     ];
   });
   const ultraLabels = () => ULTRA_ROLES.filter(([role]) => ultraDraft()?.[role] !== props.ultraDefaultTiers?.[role])
     .map(([, label]) => `${label}默认档位`);
-  const tierLabels = (tier: Tier, where: string) => {
-    const current = binding(tier), saved = savedBinding(tier);
+  const tierLabels = (s: "machine" | "project", tier: Tier, where: string) => {
+    const current = bindingFor(s, tier), saved = savedBindingFor(s, tier);
     const label = `${TIER_LABELS[tier].zh}（${where}）`;
     return [
       ...(JSON.stringify(current.primary) !== JSON.stringify(saved.primary) ? [`${label} 主模型`] : []),
@@ -413,11 +430,12 @@ export function Settings(props: SettingsProps) {
     ...decisionLabels(),
     ...(makefunDirty() ? ["自动 make.fun"] : []),
     ...(ultraDirty() ? ultraLabels() : []),
-    ...dirtyTiers().flatMap((t) => { const names = tierLabels(t, scopeLabel()); return names.length ? names : [`${TIER_LABELS[t].zh}（${scopeLabel()}）`]; }),
+    ...dirtyTierEntries().flatMap(({ scope: s, tier }) => { const where = s === "machine" ? "本机" : "项目"; const names = tierLabels(s, tier, where); return names.length ? names : [`${TIER_LABELS[tier].zh}（${where}）`]; }),
     ...featureLabels(),
     ...(globalWindowDirty() ? ["全局默认上下文上限"] : []),
     ...(channel.dirty() ? ["Claude 通道"] : []),
     ...(mcp.dirty() ? ["MCP 服务器"] : []),
+    ...(providersDirty() ? ["供应商编辑表单"] : []),
     ...(Object.keys(experiment()).length ? ["会话实验功能"] : []),
     ...keepalive.dirtyLabels(),
     ...quota.dirtyLabels(),
@@ -500,19 +518,19 @@ export function Settings(props: SettingsProps) {
         describeError: () => "保存失败，请检查连接或改用环境变量引用",
       });
     }
-    const targetScope = scope();
     const workspaceId = props.workspaceId;
-    for (const tier of (tierUnavailable() ? [] : dirtyTiers())) {
-      const next = tierDrafts()[tier]!;
+    for (const entry of (tierRpcUnavailable() ? [] : dirtyTierEntries())) {
+      if (entry.scope === "project" && projectTierStatus() !== "ready") continue;
+      const where = entry.scope === "machine" ? "本机" : "项目";
       items.push({
-        key: `tier:${tier}`,
-        label: tierLabels(tier, scopeLabel()).join("、") || `${TIER_LABELS[tier].zh}（${scopeLabel()}）`,
+        key: `tier:${entry.key}`,
+        label: tierLabels(entry.scope, entry.tier, where).join("、") || `${TIER_LABELS[entry.tier].zh}（${where}）`,
         run: async () => {
-          await props.onSaveTier(targetScope, next, workspaceId);
-          if (targetScope === "project" && workspaceId) {
-            setSavedProjectTiers(saved => ({ ...saved, [workspaceId]: { ...saved[workspaceId], [tier]: next } }));
+          await props.onSaveTier(entry.scope, entry.next, workspaceId);
+          if (entry.scope === "project" && workspaceId) {
+            setSavedProjectTiers(saved => ({ ...saved, [workspaceId]: { ...saved[workspaceId], [entry.tier]: entry.next } }));
           }
-          setTierDrafts((d) => { if (d[tier] !== next) return d; const n = { ...d }; delete n[tier]; return n; });
+          setTierDrafts((d) => { if (d[entry.key] !== entry.next) return d; const n = { ...d }; delete n[entry.key]; return n; });
         },
       });
     }
@@ -897,7 +915,7 @@ export function Settings(props: SettingsProps) {
               <Show when={props.chatgptAction}>{(action) => <ChatGptLogin fields={fields} saving={saving()} action={action()} canManage={props.devices.canManage} />}</Show>
               <Show when={props.loadClaudeChannel && props.saveClaudeChannel}><ClaudeChannelSettings state={channel} saving={saving()} canManage={props.devices.canManage}/></Show>
               <h3 class="group-h">供应商</h3>
-              <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={provider => saveSetting("provider", () => props.onSaveProvider(provider))} onDelete={props.deleteProvider} />
+              <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onDirtyChange={setProvidersDirty} onSave={provider => saveSetting("provider", () => props.onSaveProvider(provider))} onDelete={props.deleteProvider} />
             </Show>
 
             <Show when={props.section === "mcp"}>
@@ -927,7 +945,7 @@ export function Settings(props: SettingsProps) {
                 <div class="row">
                   <div class="row-l"><div>主题</div><div class="row-d">深色、浅色，或跟随系统设置。</div></div>
                   <div class="segmented" role="radiogroup" aria-label="主题">
-                    <For each={[["dark", "深色"], ["light", "浅色"], ["system", "跟随系统"]] as Array<[ThemePref, string]>}>
+                    <For each={[["dark", "曜石暗"], ["light", "纸白亮"], ["charcoal", "暖炭暗"], ["system", "跟随系统"]] as Array<[ThemePref, string]>}>
                       {([id, label]) => <button type="button" role="radio" aria-checked={appearance().theme === id} class={appearance().theme === id ? "on" : ""} onClick={() => editAppearance({ theme: id })}>{label}</button>}
                     </For>
                   </div>

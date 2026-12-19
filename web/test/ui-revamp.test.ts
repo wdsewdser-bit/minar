@@ -53,7 +53,7 @@ test("native provider form accepts a variable name, never a URL-less or key-look
   assert.ok(looksLikeKey("a-very-long.key-value"));
   const direct = usePastedKey(env);
   assert.equal(validateProviderDraft(direct), null);
-  assert.deepEqual(providerPayload(direct, []), { id: "ds", kind: "anthropic", base_url: env.url, api_key_env: "", api_key: "sk-fixture", models: [] });
+  assert.deepEqual(providerPayload(direct, []), { id: "ds", kind: "anthropic", base_url: env.url, api_key_env: "", api_key: "sk-fixture", models: [], custom_models: [] });
   const empty = { ...direct, key: "" };
   assert.ok(validateProviderDraft(empty));
   assert.equal(validateProviderDraft({ ...empty, keepKey: true }), null);

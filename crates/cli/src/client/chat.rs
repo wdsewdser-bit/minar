@@ -148,7 +148,7 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
             notification=rpc.events.recv() => {
                 let Some(notification) = notification else {
                     eprintln!("Session disconnected; reconnecting...");
-                    *rpc = rpc.endpoint().reconnect(async |mut replacement| {
+                    *rpc = rpc.endpoint().reconnect(async |replacement| {
                         replacement.start_subscription(sid, None).await?;
                         Ok(replacement)
                     }).await?;

@@ -112,7 +112,7 @@ pub struct SettingsSnapshot {
     pub usage: Option<RpcResult>,
 }
 
-async fn call_sanitized(rpc: &mut Rpc, method: &str, params: Value, is_mcp: bool) -> RpcResult {
+async fn call_sanitized(rpc: &Rpc, method: &str, params: Value, is_mcp: bool) -> RpcResult {
     match rpc.call(method, params).await {
         Ok(val) => {
             let clean = if is_mcp {
@@ -126,38 +126,76 @@ async fn call_sanitized(rpc: &mut Rpc, method: &str, params: Value, is_mcp: bool
     }
 }
 
-pub async fn fetch(rpc: &mut Rpc, section: SettingsSection) -> SettingsSnapshot {
-    let mut snap = SettingsSnapshot {
-        requested: Some(section),
-        ..Default::default()
-    };
+async fn maybe_call(
+    enabled: bool,
+    rpc: &Rpc,
+    method: &str,
+    params: Value,
+    is_mcp: bool,
+) -> Option<RpcResult> {
+    if enabled {
+        Some(call_sanitized(rpc, method, params, is_mcp).await)
+    } else {
+        None
+    }
+}
+
+pub async fn fetch(rpc: &Rpc, section: SettingsSection) -> SettingsSnapshot {
     let all = section == SettingsSection::All;
-    if all || section == SettingsSection::Features {
-        snap.features = Some(call_sanitized(rpc, "features.get", json!({}), false).await);
+    let want_features = all || section == SettingsSection::Features;
+    let want_tiers = all || section == SettingsSection::Tiers;
+    let want_decision = all || section == SettingsSection::Decision;
+    let want_providers = all || section == SettingsSection::Providers;
+    let want_mcp = all || section == SettingsSection::Mcp;
+    let want_devices = all || section == SettingsSection::Devices;
+    let want_usage = all || section == SettingsSection::Usage;
+
+    let (
+        features,
+        tiers,
+        models,
+        decision,
+        providers,
+        chatgpt,
+        claude_channel,
+        cache_keepalive,
+        mcp,
+        devices,
+        usage,
+    ) = tokio::join!(
+        maybe_call(want_features, rpc, "features.get", json!({}), false),
+        maybe_call(want_tiers, rpc, "tier.list", json!({}), false),
+        maybe_call(
+            want_tiers,
+            rpc,
+            "model.list",
+            json!({"include_disabled": true}),
+            false,
+        ),
+        maybe_call(want_decision, rpc, "decision.get", json!({}), false),
+        maybe_call(want_providers, rpc, "provider.list", json!({}), false),
+        maybe_call(want_providers, rpc, "chatgpt.status", json!({}), false),
+        maybe_call(want_providers, rpc, "claude.channel.get", json!({}), false),
+        maybe_call(want_providers, rpc, "cache.keepalive.get", json!({}), false),
+        maybe_call(want_mcp, rpc, "mcp.get", json!({}), true),
+        maybe_call(want_devices, rpc, "device.list", json!({}), false),
+        maybe_call(want_usage, rpc, "usage.get", json!({}), false),
+    );
+
+    SettingsSnapshot {
+        requested: Some(section),
+        features,
+        tiers,
+        models,
+        decision,
+        providers,
+        chatgpt,
+        claude_channel,
+        cache_keepalive,
+        mcp,
+        devices,
+        usage,
     }
-    if all || section == SettingsSection::Tiers {
-        snap.tiers = Some(call_sanitized(rpc, "tier.list", json!({}), false).await);
-        snap.models = Some(call_sanitized(rpc, "model.list", json!({"include_disabled": true}), false).await);
-    }
-    if all || section == SettingsSection::Decision {
-        snap.decision = Some(call_sanitized(rpc, "decision.get", json!({}), false).await);
-    }
-    if all || section == SettingsSection::Providers {
-        snap.providers = Some(call_sanitized(rpc, "provider.list", json!({}), false).await);
-        snap.chatgpt = Some(call_sanitized(rpc, "chatgpt.status", json!({}), false).await);
-        snap.claude_channel = Some(call_sanitized(rpc, "claude.channel.get", json!({}), false).await);
-        snap.cache_keepalive = Some(call_sanitized(rpc, "cache.keepalive.get", json!({}), false).await);
-    }
-    if all || section == SettingsSection::Mcp {
-        snap.mcp = Some(call_sanitized(rpc, "mcp.get", json!({}), true).await);
-    }
-    if all || section == SettingsSection::Devices {
-        snap.devices = Some(call_sanitized(rpc, "device.list", json!({}), false).await);
-    }
-    if all || section == SettingsSection::Usage {
-        snap.usage = Some(call_sanitized(rpc, "usage.get", json!({}), false).await);
-    }
-    snap
 }
 
 impl SettingsSnapshot {
@@ -1031,5 +1069,78 @@ mod tests {
         assert_eq!(format_timestamp_ms(0), "-");
         assert_eq!(format_timestamp_ms(-10), "-");
         assert_eq!(format_timestamp_ms(1_700_000_000_000), "2023-11-14 22:13:20 UTC");
+    }
+
+    #[tokio::test]
+    async fn fetch_all_dispatches_all_eleven_rpcs_in_parallel() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            handshake::server::{Request, Response},
+            Message,
+        };
+
+        // Server intentionally withholds ALL 11 settings replies until all 11 requests
+        // arrive on the wire. A sequential implementation deadlocks and times out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &Request, mut resp: Response| {
+                    resp.headers_mut()
+                        .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            let mut batch: Vec<(Value, String)> = Vec::new();
+            while let Some(Ok(Message::Text(raw))) = rx.next().await {
+                let req: Value = serde_json::from_str(&raw).unwrap();
+                let id = req["id"].clone();
+                let method = req["method"].as_str().unwrap_or("").to_owned();
+                if method == "initialize" {
+                    let reply = json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":1,"log_epoch":"ep1"}});
+                    sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+                    continue;
+                }
+                batch.push((id, method));
+                if batch.len() == 11 {
+                    for (req_id, req_method) in batch.drain(..) {
+                        let result = if req_method == "features.get" {
+                            json!({"active_preset":"balanced","features":{"soft_gate":true}})
+                        } else {
+                            json!({"method": req_method})
+                        };
+                        let reply = json!({"jsonrpc":"2.0","id":req_id,"result":result});
+                        sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+                    }
+                }
+            }
+        });
+
+        let rpc = Rpc::connect(&format!("http://{addr}"), "tok").await.unwrap();
+        let snap = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            fetch(&rpc, SettingsSection::All),
+        )
+        .await
+        .expect("settings::fetch must dispatch all 11 RPCs concurrently");
+
+        assert!(matches!(snap.features, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.tiers, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.models, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.decision, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.providers, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.chatgpt, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.claude_channel, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.cache_keepalive, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.mcp, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.devices, Some(RpcResult::Ok(_))));
+        assert!(matches!(snap.usage, Some(RpcResult::Ok(_))));
+        drop(rpc);
+        server.abort();
     }
 }

@@ -83,7 +83,7 @@ test("the rendered main ledger advertises evidence on demand only; older servers
   const { default: solid } = await import("vite-plugin-solid");
   const { renderToString } = await import("solid-js/web");
   const vite = await createServer({ configFile: false, plugins: [solid({ ssr: true })],
-    server: { middlewareMode: true, hmr: false }, appType: "custom" });
+    server: { middlewareMode: true, ws: false, watch: null }, optimizeDeps: { noDiscovery: true }, appType: "custom" });
   try {
     const { LedgerPanel } = await vite.ssrLoadModule("/src/Ledger.tsx");
     const note = { session_id: "s", task_key: "t", kind: "decision", is_pinned: false, status: "active", source: "inline_note" };

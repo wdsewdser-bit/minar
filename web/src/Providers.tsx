@@ -1,4 +1,4 @@
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { providerAvailability, unavailableProviderLabel, type ProviderStatus } from "./providerCore.ts";
 import { addCustomModel, customDraftFields, looksLikeKey, providerPayload, usePastedKey, validateProviderDraft, type ProviderDraft, type ProviderSave } from "./settingsSave.ts";
 import type { ProviderDeleteResult } from "./types.ts";
@@ -35,11 +35,17 @@ export function providerDeleteError(err: unknown): string {
 }
 
 /** 可编辑的原生 API 表单：卡片内展开，有明确的“保存并检测” / Inline native API form with an explicit save-and-check. */
-function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSave: (d: ProviderDraft) => Promise<string>; onCancel?: () => void; submitLabel?: string }) {
+function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSave: (d: ProviderDraft) => Promise<string>; onCancel?: () => void; onDirtyChange?: (dirty: boolean) => void; submitLabel?: string }) {
+  const [baseline, setBaseline] = createSignal<ProviderDraft>({ ...props.initial });
   const [d, setD] = createSignal<ProviderDraft>({ ...props.initial });
   const [busy, setBusy] = createSignal(false);
   const [newModel, setNewModel] = createSignal("");
   const [modelErr, setModelErr] = createSignal("");
+  createEffect(() => {
+    const dirty = JSON.stringify(d()) !== JSON.stringify(baseline()) || newModel().trim().length > 0;
+    props.onDirtyChange?.(dirty);
+  });
+  onCleanup(() => props.onDirtyChange?.(false));
   const addModel = () => {
     const r = addCustomModel(d().customModels ?? [], newModel());
     if (r.error) { setModelErr(r.error); return; }
@@ -54,7 +60,9 @@ function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSav
     try {
       const saved = d();
       const text = zhOnly(await props.onSave(saved));
-      setD({ ...saved, key: "", keepKey: saved.keyMode === "direct" });
+      const clean = { ...saved, key: "", keepKey: saved.keyMode === "direct" };
+      setBaseline(clean);
+      setD(clean);
       setMsg({ ok: true, text });
     }
     catch (err) { setMsg({ ok: false, text: "保存失败：" + (err instanceof Error ? err.message : String(err)) }); }
@@ -124,9 +132,14 @@ export function ProvidersSection(props: {
   canManage: boolean;
   onSave: (provider: ProviderSave) => Promise<string>;
   onDelete?: (id: string, force: boolean) => Promise<ProviderDeleteResult>;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [editing, setEditing] = createSignal("");
   const [adding, setAdding] = createSignal(false);
+  const [editDirty, setEditDirty] = createSignal(false);
+  const [addDirty, setAddDirty] = createSignal(false);
+  createEffect(() => props.onDirtyChange?.(editDirty() || addDirty()));
+  onCleanup(() => props.onDirtyChange?.(false));
   const [del, setDel] = createSignal<{ id: string; refs: ProviderDeleteResult["references"] | null; busy: boolean; error: string; done?: ProviderDeleteResult } | null>(null);
   const status = (p: ProviderStatus) =>
     p.conversation_status === "ready" ? ["ok", "可对话"] : p.available ? ["ac", "可连通 · 对话待验证"] :
@@ -176,7 +189,7 @@ export function ProvidersSection(props: {
               </div>
               <p class="provider-reason" title={p.reason}>{zhReason(p.reason, p.available)}</p>
               <Show when={editing() === p.provider_id}>
-                <ProviderForm initial={{ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"), keepKey: !p.api_key_env && p.key_set, kind: p.kind, ...customDraftFields(p) }} idLocked onSave={save} onCancel={() => setEditing("")} />
+                <ProviderForm initial={{ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, keyMode: p.key_source ?? (p.api_key_env ? "env" : "direct"), keepKey: !p.api_key_env && p.key_set, kind: p.kind, ...customDraftFields(p) }} idLocked onDirtyChange={setEditDirty} onSave={save} onCancel={() => setEditing("")} />
               </Show>
               <dl class="facts">
                 <dt>地址</dt><dd class="mono wrap">{p.base_url || "—"}</dd>
@@ -203,7 +216,7 @@ export function ProvidersSection(props: {
         <Show when={adding()} fallback={<button type="button" class="btn-secondary add-provider" onClick={() => setAdding(true)}><Icon name="plus" size={14} />添加原生 API 供应商</button>}>
           <div class="card provider-card editing">
             <div class="provider-head"><strong>添加原生 API 供应商</strong></div>
-            <ProviderForm initial={{ ...EMPTY_PROVIDER_DRAFT }} onSave={async (d) => { const note = await save(d); setAdding(false); return note; }} onCancel={() => setAdding(false)} />
+            <ProviderForm initial={{ ...EMPTY_PROVIDER_DRAFT }} onDirtyChange={setAddDirty} onSave={async (d) => { const note = await save(d); setAdding(false); return note; }} onCancel={() => setAdding(false)} />
           </div>
         </Show>
       </Show>

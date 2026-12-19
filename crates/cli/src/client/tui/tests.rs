@@ -220,6 +220,9 @@ struct MockRpcState {
     sent_turns: Vec<(String, String)>,
     interrupts: Vec<(String, String)>,
     content_calls: Vec<Value>,
+    subscribes: Vec<Value>,
+    list_calls: Vec<Value>,
+    updates: Vec<Value>,
     fail_turn_send: bool,
     fail_reasoning_content: bool,
     next_session_num: usize,
@@ -265,9 +268,9 @@ async fn spawn_mock_rpc(
             let reply = match method {
                 "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":1,"log_epoch":"epoch-1"}}),
                 "session.list" => {
-                    let items: Vec<Value> = server_state
-                        .lock()
-                        .unwrap()
+                    let mut st = server_state.lock().unwrap();
+                    st.list_calls.push(params.clone());
+                    let items: Vec<Value> = st
                         .sessions
                         .iter()
                         .map(|sid| json!({"session_id":sid,"title":sid,"model":"mock","baseline_tier":"med"}))
@@ -275,6 +278,7 @@ async fn spawn_mock_rpc(
                     json!({"jsonrpc":"2.0","id":id,"result":{"items":items}})
                 }
                 "event.subscribe" => {
+                    server_state.lock().unwrap().subscribes.push(params.clone());
                     sink.send(Message::Text(
                         json!({"jsonrpc":"2.0","id":id,"result":{}})
                             .to_string()
@@ -290,6 +294,10 @@ async fn spawn_mock_rpc(
                     .await
                     .unwrap();
                     continue;
+                }
+                "session.update" => {
+                    server_state.lock().unwrap().updates.push(params.clone());
+                    json!({"jsonrpc":"2.0","id":id,"result":{"seq":"2"}})
                 }
                 "session.create" => {
                     let mut st = server_state.lock().unwrap();
@@ -590,6 +598,849 @@ async fn reasoning_deferred_hydrates_full_text_and_falls_back_to_preview_notice(
         "思考开头预览
 （思考内容过长，仅显示开头）"
     );
+
+    drop(driver);
+    server.abort();
+}
+
+#[tokio::test]
+async fn subscribes_only_to_active_session_unsubscribes_on_switch_and_avoids_polling_storm() {
+    let sessions: Vec<String> = (0..20).map(|i| format!("s{i}")).collect();
+    let (url, shared, server) = spawn_mock_rpc(sessions).await;
+    let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+
+    // Receive initial subscription.synced.
+    driver.receive().await.unwrap();
+    assert!(driver.state.synced);
+
+    {
+        let st = shared.lock().unwrap();
+        assert_eq!(st.list_calls.len(), 1);
+        assert!(
+            st.list_calls[0]["limit"].as_u64().unwrap_or(999) <= 100,
+            "must not request 500 sessions: {:?}",
+            st.list_calls[0]
+        );
+        assert_eq!(st.subscribes.len(), 1);
+        assert_eq!(st.subscribes[0]["session_ids"], json!(["s0"]));
+        assert_eq!(st.subscribes[0]["include_global"], json!(true));
+    }
+
+    // Streaming/turn/tool events must NOT trigger session.list polling on tick().
+    for i in 0..20 {
+        driver
+            .apply(json!({
+                "method": "event",
+                "params": {
+                    "event_id": format!("ev-{i}"),
+                    "stream_id": "s0",
+                    "seq": (i + 1).to_string(),
+                    "type": "message.part",
+                    "data": {"message_id": "m1", "kind": "text", "text": "x"}
+                }
+            }))
+            .await
+            .unwrap();
+        driver.tick().await.unwrap();
+    }
+    assert_eq!(
+        shared.lock().unwrap().list_calls.len(),
+        1,
+        "non-directory events must not trigger session.list polling"
+    );
+
+    // Switching active session unsubscribes s0 and subscribes ONLY to s1.
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("s1"));
+    {
+        let st = shared.lock().unwrap();
+        assert_eq!(st.subscribes.len(), 2);
+        assert_eq!(st.subscribes[1]["session_ids"], json!(["s1"]));
+        assert_eq!(st.subscribes[1]["include_global"], json!(true));
+    }
+    driver.receive().await.unwrap();
+    assert!(driver.state.synced);
+
+    // Global session.listed adds the new session immediately and triggers one on-demand refresh.
+    shared.lock().unwrap().sessions.insert(0, "s_remote".into());
+    driver
+        .apply(json!({
+            "method": "event",
+            "params": {
+                "event_id": "ev-listed",
+                "stream_id": "global",
+                "type": "session.listed",
+                "data": {"session_id": "s_remote", "title": "Remote"}
+            }
+        }))
+        .await
+        .unwrap();
+    assert!(driver.state.order.iter().any(|id| id == "s_remote"));
+    driver.tick().await.unwrap();
+    assert_eq!(shared.lock().unwrap().list_calls.len(), 2);
+    // Subsequent ticks without directory changes do not poll again.
+    driver.tick().await.unwrap();
+    assert_eq!(shared.lock().unwrap().list_calls.len(), 2);
+
+    drop(driver);
+    server.abort();
+}
+
+#[tokio::test]
+async fn deduplicates_before_hydration_and_never_blocks_events_loop_on_slow_hydration() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use tokio_tungstenite::tungstenite::{
+        handshake::server::{Request, Response},
+        Message,
+    };
+
+    let release_hydration = Arc::new(Notify::new());
+    let release_srv = release_hydration.clone();
+    let hydration_started = Arc::new(Notify::new());
+    let started_srv = hydration_started.clone();
+    let content_calls: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let calls_srv = content_calls.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_hdr_async(stream, |_req: &Request, mut resp: Response| {
+            resp.headers_mut()
+                .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+            Ok(resp)
+        })
+        .await
+        .unwrap();
+        let (mut sink, mut rx) = ws.split();
+        let mut held_content: Vec<(Value, String)> = Vec::new();
+        let mut released = false;
+        loop {
+            tokio::select! {
+                _ = release_srv.notified(), if !released => {
+                    released = true;
+                    for (req_id, field) in held_content.drain(..) {
+                        let text = if field == "reasoning" {
+                            "full hydrated reasoning"
+                        } else {
+                            "full hydrated text"
+                        };
+                        let reply = json!({"jsonrpc":"2.0","id":req_id,"result":{"text":text,"next_offset":null}});
+                        sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+                    }
+                }
+                frame = rx.next() => {
+                    let Some(Ok(Message::Text(raw))) = frame else { break };
+                    let req: Value = serde_json::from_str(&raw).unwrap();
+                    let id = req["id"].clone();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = &req["params"];
+                    match method {
+                        "initialize" => {
+                            sink.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":1,"log_epoch":"ep1"}}).to_string().into())).await.unwrap();
+                        }
+                        "session.list" => {
+                            sink.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"result":{"items":[{"session_id":"a","title":"A","model":"mock","baseline_tier":"med"}]}}).to_string().into())).await.unwrap();
+                        }
+                        "event.subscribe" => {
+                            sink.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string().into())).await.unwrap();
+                            sink.send(Message::Text(json!({"jsonrpc":"2.0","method":"subscription.synced","params":{}}).to_string().into())).await.unwrap();
+                        }
+                        "message.content" => {
+                            calls_srv.lock().unwrap().push(params.clone());
+                            let field = params["field"].as_str().unwrap_or("text").to_owned();
+                            started_srv.notify_waiters();
+                            if released {
+                                let text = if field == "reasoning" {
+                                    "full hydrated reasoning"
+                                } else {
+                                    "full hydrated text"
+                                };
+                                let reply = json!({"jsonrpc":"2.0","id":id,"result":{"text":text,"next_offset":null}});
+                                sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+                            } else {
+                                held_content.push((id, field));
+                            }
+                        }
+                        _ => {
+                            sink.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string().into())).await.unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut driver = Driver::connect(&format!("http://{addr}"), "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+    driver.receive().await.unwrap(); // subscription.synced
+
+    let deferred_notification = json!({
+        "method": "event",
+        "params": {
+            "event_id": "evt-deferred-1",
+            "stream_id": "a",
+            "seq": "5",
+            "type": "message.finalized",
+            "data": {
+                "message_id": "m-def",
+                "role": "assistant",
+                "text": "preview...",
+                "content_deferred": true,
+                "reasoning": "think preview...",
+                "reasoning_deferred": true
+            }
+        }
+    });
+
+    // Must return immediately without awaiting the blocked message.content RPC.
+    tokio::time::timeout(Duration::from_millis(300), driver.apply(deferred_notification.clone()))
+        .await
+        .expect("apply() must not block on async hydration")
+        .unwrap();
+
+    // Duplicate event must be skipped BEFORE spawning a second hydration.
+    driver.apply(deferred_notification).await.unwrap();
+
+    // Wait until the background hydration request hits the server (and stays blocked there).
+    tokio::time::timeout(Duration::from_secs(2), hydration_started.notified())
+        .await
+        .unwrap();
+
+    // While hydration is STILL blocked on the server, subsequent events MUST process immediately!
+    driver
+        .apply(json!({
+            "method": "event",
+            "params": {
+                "event_id": "evt-perm-1",
+                "stream_id": "a",
+                "seq": "6",
+                "type": "permission.requested",
+                "data": {"permission_id": "p1", "action": "write", "resources": ["x.rs"]}
+            }
+        }))
+        .await
+        .unwrap();
+    assert!(driver.state.current().unwrap().approvals.contains_key("p1"));
+
+    // Preview is visible while hydration is in flight.
+    let preview_row = driver
+        .state
+        .current()
+        .unwrap()
+        .rows
+        .iter()
+        .find(|r| r.id == "m-def")
+        .unwrap();
+    assert_eq!(preview_row.text, "preview...");
+
+    // Release hydration and receive the asynchronous hydration update.
+    release_hydration.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), driver.receive())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let hydrated_row = driver
+        .state
+        .current()
+        .unwrap()
+        .rows
+        .iter()
+        .find(|r| r.id == "m-def")
+        .unwrap();
+    assert_eq!(hydrated_row.text, "full hydrated text");
+    assert_eq!(hydrated_row.reasoning, "full hydrated reasoning");
+
+    // Only 2 message.content calls total (1 text + 1 reasoning) — duplicate event triggered 0!
+    assert_eq!(content_calls.lock().unwrap().len(), 2);
+
+    drop(driver);
+    server.abort();
+}
+
+#[test]
+fn message_part_interleaves_with_tools_deduplicates_with_live_and_scales_linearly() {
+    let mut state = State {
+        selected: Some("s".into()),
+        connected: true,
+        ..Default::default()
+    };
+
+    // Part A: baseline replay via message.part + tool.state + message.finalized.
+    state.event(&json!({
+        "event_id": "p1", "stream_id": "s", "seq": "1", "type": "input.enqueued",
+        "data": {"message_id": "u1", "text": "inspect file"}
+    }));
+    state.event(&json!({
+        "event_id": "p2", "stream_id": "s", "seq": "2", "type": "message.part",
+        "data": {"message_id": "m1", "step_id": "st1", "kind": "reasoning", "text": "Thinking step 1."}
+    }));
+    state.event(&json!({
+        "event_id": "p3", "stream_id": "s", "seq": "3", "type": "message.part",
+        "data": {"message_id": "m1", "step_id": "st1", "kind": "text", "text": "Opening file."}
+    }));
+    state.event(&json!({
+        "event_id": "p4", "stream_id": "s", "seq": "4", "type": "tool.state",
+        "data": {"call_id": "c1", "name": "read", "state": "succeeded"}
+    }));
+    state.event(&json!({
+        "event_id": "p5", "stream_id": "s", "seq": "5", "type": "message.part",
+        "data": {"message_id": "m1", "step_id": "st2", "kind": "text", "text": "All good."}
+    }));
+    state.event(&json!({
+        "event_id": "p6", "stream_id": "s", "seq": "6", "type": "message.finalized",
+        "data": {
+            "message_id": "m1",
+            "role": "assistant",
+            "text": "Opening file.\nAll good.",
+            "reasoning": "Thinking step 1."
+        }
+    }));
+
+    let rows = &state.current().unwrap().rows;
+    assert_eq!(
+        rows.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>(),
+        vec!["user", "assistant", "tool", "assistant"]
+    );
+    assert_eq!(rows[1].text, "Opening file.");
+    assert_eq!(rows[1].reasoning, "Thinking step 1.");
+    assert_eq!(rows[3].text, "All good.");
+    assert!(rows[1].finalized && rows[3].finalized);
+
+    // Part B: live stream.snapshot / live_delta + overlapping durable message.part must NOT duplicate!
+    let mut blocks = LiveBlocks::default();
+    blocks.snapshot(&json!({
+        "session_id": "s",
+        "message_id": "m2",
+        "rev": "1",
+        "text": "Hello ",
+        "reasoning": "R1 "
+    }));
+    state.live(&json!({
+        "session_id": "s",
+        "message_id": "m2",
+        "text": "Hello ",
+        "reasoning": "R1 "
+    }));
+    let applied = blocks
+        .delta_applied(&json!({
+            "session_id": "s",
+            "message_id": "m2",
+            "base_rev": "1",
+            "rev": "2",
+            "text": {"append": "world"},
+            "reasoning": {"append": "R2"}
+        }))
+        .unwrap();
+    state.live_delta(
+        &applied.block.session_id,
+        &applied.block.message_id,
+        applied.prev_text_len,
+        &applied.block.text[applied.prev_text_len..],
+        &applied.block.text,
+        applied.prev_reasoning_len,
+        &applied.block.reasoning[applied.prev_reasoning_len..],
+        &applied.block.reasoning,
+    );
+    // Overlapping durable parts arrive after live deltas: must be no-op.
+    state.event(&json!({
+        "event_id": "p7", "stream_id": "s", "seq": "7", "type": "message.part",
+        "data": {"message_id": "m2", "step_id": "st1", "kind": "text", "text": "Hello "}
+    }));
+    state.event(&json!({
+        "event_id": "p8", "stream_id": "s", "seq": "8", "type": "message.part",
+        "data": {"message_id": "m2", "step_id": "st1", "kind": "text", "text": "world"}
+    }));
+    state.event(&json!({
+        "event_id": "p9", "stream_id": "s", "seq": "9", "type": "message.part",
+        "data": {"message_id": "m2", "step_id": "st1", "kind": "reasoning", "text": "R1 R2"}
+    }));
+    let m2 = state
+        .current()
+        .unwrap()
+        .rows
+        .iter()
+        .find(|r| r.id == "m2")
+        .unwrap();
+    assert_eq!(m2.text, "Hello world");
+    assert_eq!(m2.reasoning, "R1 R2");
+
+    // Part C: linear accumulation over 2,000 incremental deltas without O(L^2) cloning.
+    let mut accumulated = String::new();
+    for _ in 0..2000 {
+        let prev_len = accumulated.len();
+        let chunk = "abcd1234";
+        accumulated.push_str(chunk);
+        state.live_delta("s", "m3", prev_len, chunk, &accumulated, 0, "", "");
+    }
+    let m3 = state
+        .current()
+        .unwrap()
+        .rows
+        .iter()
+        .find(|r| r.id == "m3")
+        .unwrap();
+    assert_eq!(m3.text.len(), 2000 * 8);
+    assert_eq!(m3.text, accumulated);
+}
+
+#[test]
+fn page_up_clamps_scroll_debt_and_page_down_responds_immediately() {
+    // 1. Short conversation fitting inside viewport: PageUp must clamp to 0.
+    let mut short = fixture();
+    let _ = snapshot(&short, 110, 24);
+    for _ in 0..20 {
+        short.scroll_up(5);
+    }
+    assert_eq!(short.scroll, 0, "short history must not accumulate scroll debt");
+
+    // 2. Taller conversation: repeated PageUp clamps to exact max_scroll, and one PageDown moves immediately.
+    let mut tall = State {
+        connected: true,
+        selected: Some("s".into()),
+        ..Default::default()
+    };
+    tall.directory(&json!({"items":[{"session_id":"s","title":"Long"}]}));
+    for i in 0..15 {
+        tall.event(&json!({
+            "event_id": format!("u-{i}"),
+            "stream_id": "s",
+            "seq": (i * 2 + 1).to_string(),
+            "type": "input.enqueued",
+            "data": {"message_id": format!("u-{i}"), "text": format!("Question {i}")}
+        }));
+        tall.event(&json!({
+            "event_id": format!("a-{i}"),
+            "stream_id": "s",
+            "seq": (i * 2 + 2).to_string(),
+            "type": "message.finalized",
+            "data": {"message_id": format!("a-{i}"), "role": "assistant", "text": format!("Answer {i}")}
+        }));
+    }
+    let _ = snapshot(&tall, 100, 24);
+    for _ in 0..50 {
+        tall.scroll_up(5);
+    }
+    let top_scroll = tall.scroll;
+    assert!(top_scroll > 0 && top_scroll < 200, "unexpected clamped top_scroll={top_scroll}");
+
+    // Another 20 PageUp presses must NOT add any scroll debt beyond top_scroll.
+    for _ in 0..20 {
+        tall.scroll_up(5);
+    }
+    assert_eq!(tall.scroll, top_scroll);
+
+    // One PageDown must scroll immediately without burning off phantom debt.
+    tall.scroll_down(5);
+    assert_eq!(tall.scroll, top_scroll.saturating_sub(5));
+}
+
+#[test]
+fn context_activated_handles_revert_undo_revert_handoff_and_squash() {
+    let mut state = State {
+        selected: Some("s".into()),
+        connected: true,
+        ..Default::default()
+    };
+    for (id, seq, kind, data) in [
+        ("e1", "2", "input.enqueued", json!({"message_id": "u1", "text": "turn 1"})),
+        ("e2", "3", "message.finalized", json!({"message_id": "a1", "role": "assistant", "text": "reply 1"})),
+        ("e3", "4", "input.enqueued", json!({"message_id": "u2", "text": "turn 2"})),
+        ("e4", "5", "tool.state", json!({"call_id": "c2", "name": "bash", "state": "succeeded"})),
+        ("e5", "6", "message.finalized", json!({"message_id": "a2", "role": "assistant", "text": "reply 2"})),
+    ] {
+        state.event(&json!({"event_id": id, "stream_id": "s", "seq": seq, "type": kind, "data": data}));
+    }
+    assert_eq!(state.current().unwrap().rows.len(), 5);
+
+    // Revert to turn 1: removes u2, tool:c2, a2.
+    state.event(&json!({
+        "event_id": "e6",
+        "stream_id": "s",
+        "seq": "7",
+        "type": "context.activated",
+        "data": {
+            "reason": "revert",
+            "through_seq": "3",
+            "active_message_ids": ["u1", "a1"]
+        }
+    }));
+    assert_eq!(
+        state
+            .current()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "a1"]
+    );
+
+    // Undo revert reactivates u2, tool:c2, a2 in order.
+    state.event(&json!({
+        "event_id": "e7",
+        "stream_id": "s",
+        "seq": "8",
+        "operation_id": "undo:op1",
+        "type": "context.activated",
+        "data": {
+            "reason": "revert",
+            "through_seq": "6",
+            "active_message_ids": ["u1", "a1", "u2", "a2"]
+        }
+    }));
+    assert_eq!(
+        state
+            .current()
+            .unwrap()
+            .rows
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["u1", "a1", "u2", "tool:c2", "a2"]
+    );
+
+    // Skeletal handoff keeps all visible history on screen.
+    state.event(&json!({
+        "event_id": "e8",
+        "stream_id": "s",
+        "seq": "9",
+        "type": "context.activated",
+        "data": {
+            "reason": "skeletal_handoff",
+            "active_message_ids": ["a2"]
+        }
+    }));
+    assert_eq!(state.current().unwrap().rows.len(), 5);
+
+    // Rewind squash preserves human user prompts alongside active messages.
+    state.event(&json!({
+        "event_id": "e9",
+        "stream_id": "s",
+        "seq": "10",
+        "type": "context.activated",
+        "data": {
+            "reason": "rewind_squash",
+            "through_seq": "6",
+            "active_message_ids": ["a2"]
+        }
+    }));
+    let ids: Vec<&str> = state
+        .current()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert!(ids.contains(&"u1") && ids.contains(&"u2") && ids.contains(&"a2"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn session_deleted_removes_session_clears_deleted_draft_and_resubscribes() {
+    let (url, shared, server) = spawn_mock_rpc(vec!["a".into(), "b".into()]).await;
+    let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+    driver.receive().await.unwrap();
+
+    driver.state.insert_input("draft A");
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    driver.receive().await.unwrap();
+    driver.state.insert_input("draft B");
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    driver.receive().await.unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("a"));
+    assert_eq!(driver.state.input, "draft A");
+
+    // Global session.deleted removes "a", drops "draft A", switches to "b" with "draft B",
+    // and re-subscribes ONLY to "b".
+    driver
+        .apply(json!({
+            "method": "event",
+            "params": {
+                "event_id": "del-a",
+                "stream_id": "global",
+                "type": "session.deleted",
+                "data": {"session_id": "a"}
+            }
+        }))
+        .await
+        .unwrap();
+
+    assert!(!driver.state.sessions.contains_key("a"));
+    assert!(!driver.state.drafts.contains_key("a"));
+    assert_eq!(driver.state.order, vec!["b"]);
+    assert_eq!(driver.state.selected.as_deref(), Some("b"));
+    assert_eq!(driver.state.input, "draft B");
+    assert_eq!(
+        shared.lock().unwrap().subscribes.last().unwrap()["session_ids"],
+        json!(["b"])
+    );
+
+    // Deleting the last session clears selection & input and unsubscribes all sessions.
+    driver
+        .apply(json!({
+            "method": "event",
+            "params": {
+                "event_id": "del-b",
+                "stream_id": "global",
+                "type": "session.deleted",
+                "data": {"session_id": "b"}
+            }
+        }))
+        .await
+        .unwrap();
+    assert!(driver.state.order.is_empty());
+    assert_eq!(driver.state.selected, None);
+    assert_eq!(driver.state.input, "");
+    assert_eq!(
+        shared.lock().unwrap().subscribes.last().unwrap()["session_ids"],
+        json!([])
+    );
+
+    drop(driver);
+    server.abort();
+}
+
+#[test]
+fn system_notification_renders_with_system_label_not_you() {
+    let mut state = State {
+        connected: true,
+        selected: Some("s".into()),
+        synced: true,
+        ..Default::default()
+    };
+    state.directory(&json!({"items":[{"session_id":"s","title":"SysTest","model":"mock","baseline_tier":"med"}]}));
+    state.event(&json!({
+        "event_id": "sn-1",
+        "stream_id": "s",
+        "seq": "1",
+        "type": "input.enqueued",
+        "data": {
+            "message_id": "n1",
+            "role": "system_notification",
+            "text": "Background exec succeeded (exit 0)"
+        }
+    }));
+    state.event(&json!({
+        "event_id": "sn-2",
+        "stream_id": "s",
+        "seq": "2",
+        "type": "message.finalized",
+        "data": {
+            "message_id": "n2",
+            "role": "system_notification",
+            "text": "Scheduled check complete"
+        }
+    }));
+
+    let rows = &state.current().unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].kind, "system_notification");
+    assert_eq!(rows[1].kind, "system_notification");
+
+    let img = snapshot(&state, 110, 24);
+    assert!(img.contains("[System]"), "must render [System] label:\n{img}");
+    assert!(
+        img.contains("Background exec succeeded"),
+        "missing notification body:\n{img}"
+    );
+    assert!(
+        !img.contains("You"),
+        "system_notification must NEVER be rendered as You:\n{img}"
+    );
+}
+
+#[tokio::test]
+async fn f4_thinking_chooser_supports_and_cycles_persistent() {
+    let (url, shared, server) = spawn_mock_rpc(vec!["a".into()]).await;
+    let mut driver = Driver::connect(&url, "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+    driver.receive().await.unwrap();
+
+    // Session already on "persistent" thinking.
+    driver.state.event(&json!({
+        "event_id": "chg-1",
+        "stream_id": "a",
+        "type": "session.changed",
+        "data": {"patch": {"thinking": "persistent"}}
+    }));
+
+    // Opening F4 must include "persistent" and pre-select it (not drop it).
+    driver
+        .handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE))
+        .await
+        .unwrap();
+    let chooser = driver.state.chooser.as_ref().unwrap();
+    let values: Vec<&str> = chooser.items.iter().map(|(_, v)| v.as_str()).collect();
+    assert_eq!(
+        values,
+        vec!["off", "low", "medium", "high", "xhigh", "max", "persistent"]
+    );
+    assert_eq!(chooser.items[chooser.selected].1, "persistent");
+
+    // Pressing F4 cycles cleanly from persistent -> off -> ... -> persistent.
+    driver
+        .handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert_eq!(
+        driver.state.chooser.as_ref().unwrap().items
+            [driver.state.chooser.as_ref().unwrap().selected]
+            .1,
+        "off"
+    );
+    for _ in 0..6 {
+        driver
+            .handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        driver.state.chooser.as_ref().unwrap().items
+            [driver.state.chooser.as_ref().unwrap().selected]
+            .1,
+        "persistent"
+    );
+
+    // Pressing Enter submits thinking="persistent" to session.update.
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await
+        .unwrap();
+    assert!(driver.state.chooser.is_none());
+    let updates = shared.lock().unwrap().updates.clone();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["patch"]["thinking"], "persistent");
+
+    drop(driver);
+    server.abort();
+}
+
+#[tokio::test]
+async fn preserves_composer_drafts_and_cursor_across_ws_disconnect_and_reconnect() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    use tokio_tungstenite::tungstenite::{
+        handshake::server::{Request, Response},
+        Message,
+    };
+
+    let drop_first = Arc::new(Notify::new());
+    let drop_srv = drop_first.clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for conn_idx in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |_req: &Request, mut resp: Response| {
+                    resp.headers_mut()
+                        .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+                    Ok(resp)
+                },
+            )
+            .await
+            .unwrap();
+            let (mut sink, mut rx) = ws.split();
+            loop {
+                tokio::select! {
+                    _ = drop_srv.notified(), if conn_idx == 0 => {
+                        let _ = sink.send(Message::Close(None)).await;
+                        break;
+                    }
+                    frame = rx.next() => {
+                        let Some(Ok(Message::Text(raw))) = frame else { break };
+                        let req: Value = serde_json::from_str(&raw).unwrap();
+                        let id = req["id"].clone();
+                        let reply = match req["method"].as_str().unwrap_or("") {
+                            "initialize" => json!({"jsonrpc":"2.0","id":id,"result":{"protocol_version":1,"log_epoch":"ep1"}}),
+                            "session.list" => json!({
+                                "jsonrpc":"2.0","id":id,"result":{
+                                    "items":[
+                                        {"session_id":"a","title":"A","model":"mock","baseline_tier":"med"},
+                                        {"session_id":"b","title":"B","model":"mock","baseline_tier":"med"}
+                                    ]
+                                }
+                            }),
+                            "event.subscribe" => {
+                                sink.send(Message::Text(json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string().into())).await.unwrap();
+                                sink.send(Message::Text(json!({"jsonrpc":"2.0","method":"subscription.synced","params":{}}).to_string().into())).await.unwrap();
+                                continue;
+                            }
+                            _ => json!({"jsonrpc":"2.0","id":id,"result":{}}),
+                        };
+                        sink.send(Message::Text(reply.to_string().into())).await.unwrap();
+                    }
+                }
+            }
+        }
+    });
+
+    let mut driver = Driver::connect(&format!("http://{addr}"), "tok", std::env::current_dir().unwrap())
+        .await
+        .unwrap();
+    driver.receive().await.unwrap(); // initial subscription.synced
+
+    // Compose drafts in both sessions and position cursor in the middle of session A's draft.
+    driver.state.insert_input("hello world");
+    for _ in 0..5 {
+        driver.state.move_input_left();
+    }
+    assert_eq!(driver.state.input_cursor, 6);
+
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    driver.receive().await.unwrap();
+    driver.state.insert_input("draft for b");
+
+    driver
+        .handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+        .await
+        .unwrap();
+    driver.receive().await.unwrap();
+    assert_eq!(driver.state.selected.as_deref(), Some("a"));
+    assert_eq!(driver.state.input, "hello world");
+    assert_eq!(driver.state.input_cursor, 6);
+
+    // Force server disconnect; receive() reconnects to the second connection.
+    drop_first.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), driver.receive())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(driver.state.connected);
+    assert_eq!(driver.state.selected.as_deref(), Some("a"));
+    assert_eq!(driver.state.input, "hello world");
+    assert_eq!(driver.state.input_cursor, 6);
+
+    // Background session B's draft also survived reconnect.
+    driver.state.switch_selected(Some("b".into()));
+    assert_eq!(driver.state.input, "draft for b");
 
     drop(driver);
     server.abort();

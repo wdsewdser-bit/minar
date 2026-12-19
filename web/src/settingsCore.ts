@@ -148,6 +148,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "enable_browser", zh: "内置浏览器工具", en: "Browser Tool", group: "core" },
   { key: "enable_chat_image_preview", zh: "聊天内图片预览", en: "Chat Image Preview", group: "core" },
   { key: "enable_turn_quota", zh: "按回合记录订阅额度", en: "Per-turn Subscription Quota", group: "core" },
+  { key: "enable_subagents", zh: "允许子代理", en: "Enable Subagents", group: "core" },
   { key: "enable_prefetch", zh: "回答前先找相关代码", en: "Smart Slice Prefetch", group: "core" },
   { key: "enable_rationale", zh: "回合结束后清掉旧的思考内容", en: "Strip Outdated Thinking", descZh: "在后端支持时，不再把已结束的旧思考带入后续回合；工具调用理由始终选填。", descEn: "Omit sealed historical thinking from later turns on supported backends. Tool rationales are always optional.", group: "core" },
   { key: "enable_rewind_squash", zh: "回退时折叠中间步骤", en: "Rewind-Squash Compaction", group: "core" },

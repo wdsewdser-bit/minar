@@ -1,4 +1,5 @@
-import {For,createMemo,createSignal,onCleanup} from "solid-js";
+import {For,Index,createEffect,createMemo,createSignal,onCleanup} from "solid-js";
+import {isServer} from "solid-js/web";
 import type {JSX} from "solid-js";
 import {fenceLanguage,highlight} from "./highlightCore.ts";
 import {copyText} from "./clipboard.ts";
@@ -87,11 +88,32 @@ function Table(props:{block:Block}){
  * A code block: a bar with the language and a copy button, then the coloured source. Coloured
  * pieces are inserted as text nodes only.
  */
-function CodeBlock(props:{block:Block}){
+function CodeBlock(props:{block:Block;streaming?:boolean}){
  const [copied,setCopied]=createSignal<""|"ok"|"failed">("");let timer:ReturnType<typeof setTimeout>|undefined;
  onCleanup(()=>clearTimeout(timer));
  const copy=async()=>{const ok=await copyText(props.block.text??"");setCopied(ok?"ok":"failed");clearTimeout(timer);timer=setTimeout(()=>setCopied(""),1600);};
- return <div class="md-code"><div class="md-code-head"><span class="md-code-lang">{props.block.lang||"代码"}</span><button type="button" class="md-code-copy" aria-live="polite" onClick={()=>void copy()}>{copied()==="ok"?"已复制":copied()==="failed"?"复制失败":"复制"}</button></div><pre><code>{highlight(props.block.text??"",props.block.lang).map(token=>token.kind?<span class={`tk-${token.kind}`}>{token.text}</span>:token.text)}</code></pre></div>;
+ // Throttle syntax highlighting while actively streaming a code block so high-frequency deltas stay smooth.
+ const [highlightedText,setHighlightedText]=createSignal<string>(props.block.text??"");
+ let hlTimer:ReturnType<typeof setTimeout>|undefined;
+ onCleanup(()=>clearTimeout(hlTimer));
+ createEffect(()=>{
+  const text=props.block.text??"";
+  if(isServer||!props.streaming){
+   clearTimeout(hlTimer);
+   setHighlightedText(text);
+   return;
+  }
+  clearTimeout(hlTimer);
+  hlTimer=setTimeout(()=>setHighlightedText(text),100);
+ });
+ const tokens=createMemo(()=>{
+  const text=props.block.text??"";
+  if(!isServer&&props.streaming&&highlightedText()!==text){
+   return [{kind:"",text}];
+  }
+  return highlight(text,props.block.lang);
+ });
+ return <div class="md-code"><div class="md-code-head"><span class="md-code-lang">{props.block.lang||"代码"}</span><button type="button" class="md-code-copy" aria-live="polite" onClick={()=>void copy()}>{copied()==="ok"?"已复制":copied()==="failed"?"复制失败":"复制"}</button></div><pre><code>{tokens().map(token=>token.kind?<span class={`tk-${token.kind}`}>{token.text}</span>:token.text)}</code></pre></div>;
 }
 type ListNode={text:string;ordered:boolean;children:ListNode[]};
 /** 把扁平条目按 depths 还原成树；depths 每次最多加深一层 / Rebuild the tree from flat items; depths deepen one level at a time. */
@@ -107,9 +129,9 @@ function nestedList(nodes:ListNode[],ordered:boolean,start?:number):JSX.Element{
  const body=()=><For each={nodes}>{node=><li>{inline(node.text)}{node.children.length?nestedList(node.children,node.children[0].ordered):null}</li>}</For>;
  return ordered?<ol start={start}>{body()}</ol>:<ul>{body()}</ul>;
 }
-function render(block:Block):JSX.Element{
+function render(block:Block,streaming?:boolean):JSX.Element{
  switch(block.kind){
-  case "code":return <CodeBlock block={block}/>;
+  case "code":return <CodeBlock block={block} streaming={streaming}/>;
   case "ul":return block.depths?nestedList(listTree(block),false):<ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>;
   case "ol":return block.depths?nestedList(listTree(block),true,block.start):<ol start={block.start}><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
   case "heading":return <div class={`md-h md-h${block.level}`} role="heading" aria-level={block.level}>{inline(block.text??"")}</div>;
@@ -158,8 +180,8 @@ export function createBlockParser(){
  };
 }
 /** Raw HTML is always a text node; never use innerHTML for model/user output. */
-export function Markdown(props:{text:string}){
+export function Markdown(props:{text:string;streaming?:boolean}){
  const parse=createBlockParser();
  const list=createMemo(()=>parse(props.text));
- return <div class="markdown-body"><For each={list()}>{render}</For></div>;
+ return <div class="markdown-body"><Index each={list()}>{(block,idx)=><>{render(block(),props.streaming&&idx===list().length-1)}</>}</Index></div>;
 }

@@ -371,6 +371,7 @@ export class HarnessRpcClient {
   // Wire bases belong to the subscription, not the UI projection. E.g. a late
   // run.finished may clear the displayed live blocks while the next run streams.
   private liveBases = new Map<string, LiveBlock>();
+  private liveResyncPending = false;
 
   private manualClose = false;
   private reconnectAttempts = 0;
@@ -403,6 +404,10 @@ export class HarnessRpcClient {
 
   get isConnected(): boolean {
     return this.ws !== null && this.ws.readyState === 1 && this.initResult !== null;
+  }
+
+  get isManuallyDisconnected(): boolean {
+    return this.manualClose;
   }
 
   connect(): Promise<InitializeResult> {
@@ -907,10 +912,21 @@ export class HarnessRpcClient {
 
   private applyLiveDelta(d: LiveBlockDelta): void {
     const prev = this.liveBases.get(d.message_id);
-    if (!prev || prev.session_id !== d.session_id || prev.rev !== d.base_rev) return;
+    const isCanonical = (s: string) => /^(0|[1-9][0-9]*)$/.test(s);
+    const gt = (a: string, b: string) => a.length > b.length || (a.length === b.length && a > b);
+    if (!prev || prev.session_id !== d.session_id || prev.rev !== d.base_rev) {
+      const forwardGap = isCanonical(d.base_rev) && (
+        (!prev && d.base_rev !== "0") ||
+        (!!prev && prev.session_id === d.session_id && isCanonical(prev.rev) && gt(d.base_rev, prev.rev))
+      );
+      if (forwardGap && this.isConnected && this.subscribePhase === "live" && this.timelineTarget === d.session_id && !this.liveResyncPending) {
+        this.liveResyncPending = true;
+        void this.rebaselineTimeline().catch(() => {}).finally(() => { this.liveResyncPending = false; });
+      }
+      return;
+    }
     // The server sends canonical decimal strings. Compare without JS number rounding.
-    if (!/^(0|[1-9][0-9]*)$/.test(d.rev) || d.rev.length < prev.rev.length ||
-        (d.rev.length === prev.rev.length && d.rev <= prev.rev)) return;
+    if (!isCanonical(d.rev) || !gt(d.rev, prev.rev)) return;
     const apply = (value: string, change: typeof d.text) =>
       !change ? value : "append" in change ? value + change.append : change.replace;
     const block: LiveBlock = {
@@ -1281,6 +1297,10 @@ export interface ComposerSendParams {
   model_override?: string;
 }
 
+export function isTransientDisconnectError(err: unknown): boolean {
+  return err instanceof Error && /WebSocket is not open/i.test(err.message);
+}
+
 export async function sendComposerDraft(
   client: HarnessRpcClient,
   params: ComposerSendParams,
@@ -1299,7 +1319,8 @@ export async function sendComposerDraft(
       break;
     } catch (err) {
       // Same command id every time: the server replays an already-accepted send.
-      const retryable = (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError;
+      const transientClosed = isTransientDisconnectError(err) && !client.isManuallyDisconnected;
+      const retryable = (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError || transientClosed;
       const delay = Math.min(500 * 2 ** attempt, 8000);
       if (!retryable || Date.now() - started + delay > maxMs) throw err;
       retry.onWaiting?.();
@@ -1338,14 +1359,16 @@ async function sendTurnOnce(
 export function interruptTurn(
   sessionId: string, runId: string, csrfToken: string, send: typeof fetch = fetch,
 ): Promise<{ status: "requested" | "already_terminal" }> {
-  return retryWhileDraining(() => interruptTurnOnce(sessionId, runId, csrfToken, send));
+  const command = { id: randomUuid(), created_at_ms: Date.now() };
+  return retryWhileDraining(() => interruptTurnOnce(sessionId, runId, csrfToken, send, command));
 }
 async function interruptTurnOnce(
   sessionId: string, runId: string, csrfToken: string, send: typeof fetch,
+  command: { id: string; created_at_ms: number },
 ): Promise<{ status: "requested" | "already_terminal" }> {
   const body = JSON.stringify({
     session_id: sessionId, run_id: runId, reason: "user_stop",
-    command: { id: randomUuid(), created_at_ms: Date.now() },
+    command,
   });
   for (let attempt = 0; ; attempt++) {
     let response: Response;

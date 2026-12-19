@@ -7,12 +7,13 @@ import solidPlugin from "vite-plugin-solid";
 import type { DurableEvent } from "../src/types.ts";
 
 const vite = await createServer({
+  configFile: false,
   root: new URL("..", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"),
   appType: "custom",
   plugins: [solidPlugin({ ssr: true })],
   ssr: { noExternal: true },
   optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, ws: false },
+  server: { middlewareMode: true, ws: false, watch: null },
 });
 
 test.after(async () => { await vite.close(); });

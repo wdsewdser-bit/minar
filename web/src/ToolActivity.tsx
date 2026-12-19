@@ -320,8 +320,12 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const awaiting=()=>isRunning()&&tool().display==null&&tool().output==null&&tool().error==null&&!contentRef();
   // 行首状态点：进行中 / 待处理 / 失败 / 中止 / 完成 / Leading status dot.
   const dotState=()=>isRunning()?"running":isFailed()?"failed":isPrefetch()&&final()?"done":isInteractiveTool(tool())?"attn":["interrupted","cancelled","skipped"].includes(String(tool().state))?"stopped":"done";
-  return <div class={isSubagent()?"fold-wrap subagent-wrap":"fold-wrap"}>
-    <details class={`fold act tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
+  const hasOpenBtn = () => isSubagent() && !!openChild && !!childId();
+  const hasSkipBtn = () => isPrefetch() && !final() && tool().skippable === true && !!props.onSkipPrefetch;
+  const hasName = () => Boolean(agentName() && isSubagent());
+  const hasLatest = () => Boolean(isSubagent() && agentLine());
+  return <div class={`${isSubagent()?"fold-wrap subagent-wrap":"fold-wrap"}${hasOpenBtn()?" has-sa-open":""}${hasSkipBtn()?" has-fold-action":""}`}>
+    <details class={`fold act tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${hasName()?" has-sa-name":""}${hasLatest()?" has-sa-latest":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
       <summary><span class={"act-dot is-"+dotState()} aria-hidden="true"/><span class="chev" aria-hidden="true"/><span class="k" title={label()}>{verb()}</span> <span class="tool-summary-copy"><Show when={!isSubagent()}>{stateChip()}</Show><span class="s">{summaryDetail().rest}</span><Show when={isSubagent()}>{stateChip()}</Show></span><Show when={agentName()&&isSubagent()}><AgentAvatar name={agentName()} size={16}/><span class="sa-name" title={agentName()}>{agentName()}</span></Show><Show when={isSubagent()&&agentLine()}><span class="sa-latest">{agentLine()}</span></Show><Show when={isSubagent()?agentTime():showTime()}><span class="t">{isSubagent()?agentTime():elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
       <Show when={isServer||toggled()||isFoldOpen(foldId())}><Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&fullRationale()&&fullRationale()!==cleanRationale(tool().rationale)}><p>{fullRationale()}</p></Show>

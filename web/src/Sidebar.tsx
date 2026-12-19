@@ -5,6 +5,7 @@ import type { SessionView } from "./types.ts";
 import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
 import { sessionSortAtMs } from "./stateCore.ts";
 import { Dialog, Icon, MoreMenu, type MenuItem } from "./ui.tsx";
+import { ThemeSwitcher } from "./ThemeSwitcher.tsx";
 
 export interface SessionPanelProps {
   parts: { active: SessionView[]; archived: SessionView[] };
@@ -42,9 +43,19 @@ const metaClass = (part: string) => (part === META_ATTN ? "attn" : part === META
 
 export function SessionPanel(props: SessionPanelProps) {
   const [query, setQuery] = createSignal("");
+  const [pillFilter, setPillFilter] = createSignal<"all" | "running" | "attn" | "auto">("all");
   const archivedView = () => props.filter === "archived";
+  const runningCount = createMemo(() => props.parts.active.filter((s) => !!s.activeRunId).length);
+  const attnCount = createMemo(() => props.parts.active.filter((s) => s.pendingPermissions.length > 0).length);
   const list = createMemo(() => {
-    const base = filterSessions(props.parts, props.filter, query());
+    const base = filterSessions(props.parts, props.filter, query()).filter((s) => {
+      if (archivedView()) return true;
+      const pf = pillFilter();
+      if (pf === "running") return !!s.activeRunId;
+      if (pf === "attn") return s.pendingPermissions.length > 0;
+      if (pf === "auto") return s.origin === "auto_makefun" || s.origin === "automation";
+      return true;
+    });
     if (sessionGroupPref() !== "project") return base;
     // 项目按最近活跃的会话排序，组内保持原有的时间顺序 / Projects by most recent session; time order inside.
     const order = new Map<string, number>();
@@ -103,14 +114,25 @@ export function SessionPanel(props: SessionPanelProps) {
         title={props.offline ? OFFLINE_HINT : props.createUnsupported ? "当前服务不支持新建会话（session.create 不可用）" : "新建会话（Ctrl+Shift+O）"}
         onClick={props.onCreate}
       >
-        <Icon name="plus" />
-        <span>{props.creating ? "新建中…" : "新建会话"}</span>
+        <span class="new-session-left">
+          <Icon name="plus" size={14} />
+          <span>{props.creating ? "新建中…" : "新建会话"}</span>
+        </span>
+        <span class="kbd mono">⇧⌘O</span>
       </button>
       <Show when={props.createUnsupported}><p class="hint warn-text">当前服务不支持新建会话</p></Show>
       <label class="search">
         <Icon name="search" size={15} />
-        <input type="search" data-session-search aria-label="搜索会话" placeholder="搜索标题或目录" title="搜索会话（Ctrl+K）" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+        <input type="search" data-session-search aria-label="搜索会话" placeholder="搜索会话、目录或分支…" title="搜索会话" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
       </label>
+      <Show when={!archivedView()}>
+        <div class="filter-strip" role="tablist" aria-label="会话筛选">
+          <button type="button" role="tab" aria-selected={pillFilter() === "all"} class={`filter-pill${pillFilter() === "all" ? " active" : ""}`} onClick={() => setPillFilter("all")}>全部</button>
+          <button type="button" role="tab" aria-selected={pillFilter() === "running"} class={`filter-pill${pillFilter() === "running" ? " active" : ""}`} onClick={() => setPillFilter("running")}>运行{runningCount() ? ` ${runningCount()}` : ""}</button>
+          <button type="button" role="tab" aria-selected={pillFilter() === "attn"} class={`filter-pill${pillFilter() === "attn" ? " active" : ""}`} onClick={() => setPillFilter("attn")}>待批{attnCount() ? ` ${attnCount()}` : ""}</button>
+          <button type="button" role="tab" aria-selected={pillFilter() === "auto"} class={`filter-pill${pillFilter() === "auto" ? " active" : ""}`} onClick={() => setPillFilter("auto")}>自动</button>
+        </div>
+      </Show>
       <div class="side-head">
         <Show when={archivedView()} fallback={<span>会话</span>}>
           <button type="button" class="archived-back" onClick={() => props.onFilter("active")}><Icon name="back" size={13} /><span>已归档</span></button>
@@ -167,12 +189,15 @@ export function SessionPanel(props: SessionPanelProps) {
   );
 }
 
-/** 侧栏底部：额度条和设置入口；供应商、设备配对、注销都在设置页里 / Sidebar foot: quota row and Settings. */
+/** 侧栏底部：额度条、设置入口和三主题快速切换器 / Sidebar foot: quota card, Settings, and 3-theme switcher. */
 export function GlobalActions(props: { quota?: JSX.Element; settingsActive?: boolean; onSettings: () => void }) {
   return (
     <nav class="global-actions" aria-label="全局">
       {props.quota}
-      <button type="button" class={props.settingsActive ? "nav-item on" : "nav-item"} aria-current={props.settingsActive ? "page" : undefined} onClick={props.onSettings}><Icon name="gear" /><span>设置</span></button>
+      <div class="foot-bar">
+        <button type="button" class={props.settingsActive ? "nav-item foot-btn on" : "nav-item foot-btn"} aria-current={props.settingsActive ? "page" : undefined} onClick={props.onSettings}><Icon name="gear" size={15} /><span>设置</span></button>
+        <ThemeSwitcher />
+      </div>
     </nav>
   );
 }

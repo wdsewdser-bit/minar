@@ -199,14 +199,84 @@ export function runAppendCache<S>(
   return state;
 }
 
-const backgroundJobsCache: AppendCacheEntry<{
+export interface WeakAppendCache<S> {
+  byArray: WeakMap<readonly DurableEvent[], AppendCacheEntry<S>>;
+  recent: Array<WeakRef<readonly DurableEvent[]>>;
+}
+
+export function createWeakAppendCache<S>(): WeakAppendCache<S> {
+  return { byArray: new WeakMap(), recent: [] };
+}
+
+/**
+ * WeakMap-backed incremental append cache: deleted/replaced session event arrays
+ * are automatically reclaimed by GC instead of pinning large arrays globally.
+ */
+export function runWeakAppendCache<S>(
+  cache: WeakAppendCache<S>,
+  events: readonly DurableEvent[],
+  maxRecent: number,
+  init: () => S,
+  step: (state: S, event: DurableEvent, index: number) => void,
+): S {
+  const n = events.length;
+  if (n === 0) return init();
+  const first = events[0];
+  const last = events[n - 1];
+  const direct = cache.byArray.get(events);
+  if (direct) {
+    if (direct.len === n && direct.first === first && direct.last === last) {
+      return direct.state;
+    }
+    if (direct.len < n && direct.first === first && events[direct.len - 1] === direct.last) {
+      for (let i = direct.len; i < n; i++) step(direct.state, events[i], i);
+      direct.len = n;
+      direct.last = last;
+      return direct.state;
+    }
+  }
+  // Check weak references to recent arrays for immutable `[...prev, next]` prefix reuse.
+  let bestEntry: AppendCacheEntry<S> | undefined;
+  let bestLen = 0;
+  for (let i = cache.recent.length - 1; i >= 0; i--) {
+    const arr = cache.recent[i].deref();
+    if (!arr) {
+      cache.recent.splice(i, 1);
+      continue;
+    }
+    const entry = cache.byArray.get(arr);
+    if (!entry) continue;
+    if (entry.len > bestLen && entry.len < n && entry.first === first && events[entry.len - 1] === entry.last
+      && hasEventPrefix(events, arr, entry.len)) {
+      bestEntry = entry;
+      bestLen = entry.len;
+    }
+  }
+  if (bestEntry) {
+    for (let i = bestEntry.len; i < n; i++) step(bestEntry.state, events[i], i);
+    const updated: AppendCacheEntry<S> = { events, len: n, first, last, state: bestEntry.state };
+    cache.byArray.set(events, updated);
+    cache.recent.unshift(new WeakRef(events));
+    if (cache.recent.length > maxRecent) cache.recent.length = maxRecent;
+    return bestEntry.state;
+  }
+  const state = init();
+  for (let i = 0; i < n; i++) step(state, events[i], i);
+  const entry: AppendCacheEntry<S> = { events, len: n, first, last, state };
+  cache.byArray.set(events, entry);
+  cache.recent.unshift(new WeakRef(events));
+  if (cache.recent.length > maxRecent) cache.recent.length = maxRecent;
+  return state;
+}
+
+const backgroundJobsCache = createWeakAppendCache<{
   jobs: Map<string, Record<string, unknown>>;
   out: Record<string, unknown>[];
-}>[] = [];
+}>();
 
 /** The background panel merges partial job transitions in durable order. */
 export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
-  return runAppendCache(
+  return runWeakAppendCache(
     backgroundJobsCache,
     events,
     4,
@@ -263,11 +333,11 @@ export function compareDecimal(a: string, b: string): number {
 /** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
 export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING", "SAFETY_BLOCK_RETRY", "SAFETY_BLOCK_RETRY_EXHAUSTED"]);
 
-const backendNoticesCache: AppendCacheEntry<{
+const backendNoticesCache = createWeakAppendCache<{
   fixed: string[];
   pendingAutoHandoff: DurableEvent | undefined;
   out: string[];
-}>[] = [];
+}>();
 
 function eventFixedNotice(event: DurableEvent): string | null {
   const data = event.data ?? {};
@@ -287,7 +357,7 @@ function eventFixedNotice(event: DurableEvent): string | null {
 
 /** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条 / Real warnings and failures stay visible live and on replay; normal-flow info is excluded. */
 export function backendNotices(events: DurableEvent[]): string[] {
-  return runAppendCache(
+  return runWeakAppendCache(
     backendNoticesCache,
     events,
     4,
