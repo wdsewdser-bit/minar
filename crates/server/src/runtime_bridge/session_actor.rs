@@ -87,11 +87,8 @@ impl RuntimeService {
     fn next_run_seq_for_session(&self, session_id: &str) -> Result<u64> {
         let sid = session_id.to_owned();
         let prefix = format!("{sid}-run-");
-        let prefix_len = prefix.len() as i64;
         let max_seq: u64 = self.store.read_with(move |c| {
-            let mut q = c.prepare(
-                "SELECT DISTINCT run_id FROM event WHERE stream_id = ?1 AND run_id IS NOT NULL",
-            )?;
+            let mut q = c.prepare_cached("SELECT id FROM run WHERE session_id = ?1")?;
             let mut rows = q.query([&sid])?;
             let mut max_n: u64 = 0;
             while let Some(r) = rows.next()? {
@@ -101,7 +98,6 @@ impl RuntimeService {
                         max_n = max_n.max(n);
                     }
                 } else {
-                    let _ = prefix_len;
                     max_n = max_n.max(1);
                 }
             }
@@ -200,10 +196,18 @@ impl RuntimeService {
         let job_wake = Arc::new(tokio::sync::Notify::new());
         let (idle_wake_tx, idle_wake_rx) = tokio::sync::mpsc::channel(1);
         let (busy_wake_tx, busy_wake_rx) = tokio::sync::mpsc::channel(1);
+        let downgrade_store = Arc::new(harness_runtime::FileCapabilityDowngradeStore::new(
+            harness_runtime::default_capability_downgrades_path(self.store.root_dir()),
+        ));
         let mut cfg =
             SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
                 .with_initial_run_seq(initial_run_seq)
                 .with_clock(Arc::clone(&self.registry.clock))
+                .with_downgrade_store(
+                    downgrade_store,
+                    harness_runtime::DEFAULT_CAPABILITY_TABLE_VERSION,
+                    Arc::clone(&self.registry.clock),
+                )
                 .with_store(Arc::new(self.store.clone()))
                 .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
                 .with_context_config(ContextAssemblyConfig::default())
@@ -244,7 +248,7 @@ impl RuntimeService {
         tool_runner_impl.jobs.attach_hot_drain(harness_tools::HotDrainSignal { flag: Arc::clone(&self.hot_drain), started: Arc::clone(&self.hot_drain_started) });
         tool_runner_impl.window_server = Arc::downgrade(&self.registry.agy_mcp());
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
-        auto_makefun::configure_runner(&mut tool_runner_impl, &settings_s)?;
+        automation::configure_runner(&mut tool_runner_impl, &settings_s)?;
         tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
         if let Some(settings) = child_settings {
             settings.apply_runner(&mut tool_runner_impl, parent_id.expect("child parent"));

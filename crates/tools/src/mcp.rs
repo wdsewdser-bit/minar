@@ -28,6 +28,9 @@ const DEFAULT_MCP_TIMEOUT_SECS: u64 = 120;
 const MAX_MCP_TIMEOUT_SECS: u64 = 3600;
 const MAX_STDERR_LINES: usize = 64;
 const MAX_TOOLS_LIST_PAGES: usize = 32;
+pub(crate) const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+const TEARDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn default_mcp_timeout_secs() -> u64 {
     DEFAULT_MCP_TIMEOUT_SECS
@@ -71,7 +74,7 @@ impl McpConfig {
             "anode".to_owned(),
             McpServerConfig {
                 enabled: false,
-                command: "D:/Computer Use/Anode/dist/anode.exe".to_owned(),
+                command: String::new(),
                 args: vec!["mcp".to_owned()],
                 env: BTreeMap::new(),
                 cwd: None,
@@ -258,6 +261,37 @@ impl McpRpcError {
     }
 }
 
+enum PendingReply {
+    Async(oneshot::Sender<Result<Value, McpRpcError>>),
+    Sync(mpsc::SyncSender<Result<Value, McpRpcError>>),
+}
+
+impl PendingReply {
+    fn send(self, value: Result<Value, McpRpcError>) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(value);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(value);
+            }
+        }
+    }
+}
+
+struct CancelHookGuard {
+    cancel: CancelToken,
+    hook_id: Option<u64>,
+}
+
+impl Drop for CancelHookGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.hook_id.take() {
+            self.cancel.unregister_abort_hook(id);
+        }
+    }
+}
+
 struct LiveStdioConnection {
     config: McpServerConfig,
     pid: u32,
@@ -265,12 +299,12 @@ struct LiveStdioConnection {
     alive: Arc<AtomicBool>,
     torn_down: AtomicBool,
     disconnect_reason: Arc<Mutex<Option<String>>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpRpcError>>>>>,
-    stdin_tx: Mutex<Option<mpsc::SyncSender<String>>>,
+    pending: Arc<Mutex<HashMap<u64, PendingReply>>>,
+    stdin_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<String>>>>,
     child: Mutex<Option<Child>>,
     job: Mutex<Option<Arc<JobObject>>>,
     stderr_lines: Arc<Mutex<VecDeque<String>>>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
+    threads: Mutex<Vec<(JoinHandle<()>, mpsc::Receiver<()>)>>,
     tools: Vec<McpToolInfo>,
     instructions: Option<String>,
 }
@@ -289,7 +323,22 @@ impl LiveStdioConnection {
         }
     }
 
-    fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), String> {
+    fn serialize_line(value: &Value) -> Result<String, String> {
+        let mut line = serde_json::to_string(value)
+            .map_err(|e| format!("failed to serialize MCP JSON-RPC message: {e}"))?;
+        line.push('\n');
+        Ok(line)
+    }
+
+    fn clone_stdin_tx(&self) -> Result<tokio::sync::mpsc::Sender<String>, String> {
+        let tx_guard = self.stdin_tx.lock().expect("stdin_tx");
+        tx_guard
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| "MCP stdin writer closed".to_owned())
+    }
+
+    fn try_send_notification(&self, method: &str, params: Option<Value>) -> Result<(), String> {
         let mut msg = json!({
             "jsonrpc": "2.0",
             "method": method,
@@ -297,13 +346,42 @@ impl LiveStdioConnection {
         if let Some(p) = params {
             msg["params"] = p;
         }
-        self.write_json_line(&msg)
+        let line = Self::serialize_line(&msg)?;
+        let tx = self.clone_stdin_tx()?;
+        match tx.try_send(line) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                Err("MCP stdin writer queue is full".to_owned())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err("MCP stdin writer channel disconnected".to_owned())
+            }
+        }
     }
 
-    fn send_request_rx(
+    fn send_notification_blocking(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let mut msg = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+        });
+        if let Some(p) = params {
+            msg["params"] = p;
+        }
+        self.write_json_line_blocking(&msg, timeout, cancelled)
+    }
+
+    async fn send_request_rx_async(
         &self,
         method: &str,
         params: Value,
+        timeout: Duration,
+        cancel: &CancelToken,
     ) -> Result<(u64, oneshot::Receiver<Result<Value, McpRpcError>>), String> {
         if !self.is_alive() {
             let reason = self
@@ -321,7 +399,7 @@ impl LiveStdioConnection {
             if !self.is_alive() {
                 return Err("MCP server disconnected".to_owned());
             }
-            pending.insert(id, tx);
+            pending.insert(id, PendingReply::Async(tx));
         }
         let payload = json!({
             "jsonrpc": "2.0",
@@ -329,7 +407,45 @@ impl LiveStdioConnection {
             "method": method,
             "params": params,
         });
-        if let Err(err) = self.write_json_line(&payload) {
+        if let Err(err) = self.write_json_line_async(&payload, timeout, cancel).await {
+            self.pending.lock().expect("pending").remove(&id);
+            return Err(err);
+        }
+        Ok((id, rx))
+    }
+
+    fn send_request_rx_blocking(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(u64, mpsc::Receiver<Result<Value, McpRpcError>>), String> {
+        if !self.is_alive() {
+            let reason = self
+                .disconnect_reason
+                .lock()
+                .expect("disconnect_reason")
+                .clone()
+                .unwrap_or_else(|| "connection closed".to_owned());
+            return Err(format!("MCP server disconnected: {reason}"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut pending = self.pending.lock().expect("pending");
+            if !self.is_alive() {
+                return Err("MCP server disconnected".to_owned());
+            }
+            pending.insert(id, PendingReply::Sync(tx));
+        }
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Err(err) = self.write_json_line_blocking(&payload, timeout, cancelled) {
             self.pending.lock().expect("pending").remove(&id);
             return Err(err);
         }
@@ -343,17 +459,25 @@ impl LiveStdioConnection {
         timeout: Duration,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Value, String> {
-        let (id, mut rx) = self.send_request_rx(method, params)?;
         let deadline = Instant::now() + timeout;
+        let (id, rx) = self.send_request_rx_blocking(method, params, timeout, cancelled)?;
         loop {
             if cancelled() {
                 self.pending.lock().expect("pending").remove(&id);
                 return Err("MCP probe cancelled".to_owned());
             }
-            match rx.try_recv() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.pending.lock().expect("pending").remove(&id);
+                return Err(format!(
+                    "MCP request '{method}' timed out after {}s",
+                    timeout.as_secs()
+                ));
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(rpc_err)) => return Err(rpc_err.format()),
-                Err(oneshot::error::TryRecvError::Closed) => {
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let stderr = self.recent_stderr();
                     let detail = if stderr.is_empty() {
                         "channel closed".to_owned()
@@ -362,30 +486,82 @@ impl LiveStdioConnection {
                     };
                     return Err(format!("MCP request '{method}' failed: {detail}"));
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {
-                    if Instant::now() >= deadline {
-                        self.pending.lock().expect("pending").remove(&id);
-                        return Err(format!(
-                            "MCP request '{method}' timed out after {}s",
-                            timeout.as_secs()
-                        ));
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    async fn write_json_line_async(
+        &self,
+        value: &Value,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<(), String> {
+        let line = Self::serialize_line(value)?;
+        let tx = self.clone_stdin_tx()?;
+        match tx.try_send(line) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                Err("MCP stdin writer channel disconnected".to_owned())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(line)) => {
+                if cancel.is_cancelled() {
+                    return Err("CANCELLED: MCP tool call cancelled".to_owned());
+                }
+                let notify = Arc::new(Notify::new());
+                let notify_hook = Arc::clone(&notify);
+                let hook_id = cancel.register_abort_hook(move || notify_hook.notify_one());
+                let _guard = CancelHookGuard {
+                    cancel: cancel.clone(),
+                    hook_id,
+                };
+                tokio::select! {
+                    _ = async {
+                        let notified = notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if cancel.is_cancelled() { return; }
+                        notified.await;
+                    } => Err("CANCELLED: MCP tool call cancelled".to_owned()),
+                    _ = tokio::time::sleep(timeout) => {
+                        Err("MCP stdin writer timed out (backpressure)".to_owned())
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    res = tx.send(line) => {
+                        res.map_err(|_| "MCP stdin writer channel disconnected".to_owned())
+                    }
                 }
             }
         }
     }
 
-    fn write_json_line(&self, value: &Value) -> Result<(), String> {
-        let mut line = serde_json::to_string(value)
-            .map_err(|e| format!("failed to serialize MCP JSON-RPC message: {e}"))?;
-        line.push('\n');
-        let tx_guard = self.stdin_tx.lock().expect("stdin_tx");
-        let Some(tx) = tx_guard.as_ref() else {
-            return Err("MCP stdin writer closed".to_owned());
-        };
-        tx.send(line)
-            .map_err(|_| "MCP stdin writer channel disconnected".to_owned())
+    fn write_json_line_blocking(
+        &self,
+        value: &Value,
+        timeout: Duration,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let mut line = Self::serialize_line(value)?;
+        let tx = self.clone_stdin_tx()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match tx.try_send(line) {
+                Ok(()) => return Ok(()),
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    return Err("MCP stdin writer channel disconnected".to_owned());
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                    line = returned;
+                    if cancelled() {
+                        return Err("MCP probe cancelled".to_owned());
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("MCP stdin writer timed out (backpressure)".to_owned());
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
+            }
+        }
     }
 
     fn teardown(&self) {
@@ -404,7 +580,7 @@ impl LiveStdioConnection {
         {
             let mut pending = self.pending.lock().expect("pending");
             for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(McpRpcError {
+                tx.send(Err(McpRpcError {
                     code: -32000,
                     message: "MCP server shut down".to_owned(),
                     data: None,
@@ -422,8 +598,28 @@ impl LiveStdioConnection {
             crate::process_guard::kill_child_bounded(child, deadline);
         }
         let threads = std::mem::take(&mut *self.threads.lock().expect("threads"));
-        for handle in threads {
+        let join_deadline = Instant::now() + TEARDOWN_JOIN_TIMEOUT;
+        for (handle, done_rx) in threads {
+            let _ = join_thread_bounded(handle, done_rx, join_deadline);
+        }
+    }
+}
+
+fn join_thread_bounded(
+    handle: JoinHandle<()>,
+    done_rx: mpsc::Receiver<()>,
+    deadline: Instant,
+) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match done_rx.recv_timeout(remaining) {
+        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
             let _ = handle.join();
+            true
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Detach stuck reader/writer thread rather than hanging teardown forever.
+            drop(handle);
+            false
         }
     }
 }
@@ -452,12 +648,21 @@ pub struct McpCatalogSnapshot {
 
 type McpProbe = (String, McpServerConfig, u64);
 
+enum PublishMode<'a> {
+    ReplaceConfig(McpConfig),
+    ForceReconnect(Option<&'a str>),
+    ReconnectIfDead(&'a str),
+}
+
 struct McpHostInner {
     config: Mutex<McpConfig>,
     slots: Mutex<BTreeMap<String, ServerSlot>>,
     snapshot: Mutex<McpCatalogSnapshot>,
     op_lock: std::sync::RwLock<()>,
     updates: Mutex<()>,
+    probe_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    reconnect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    slot_notify: Arc<Notify>,
     next_probe: AtomicU64,
     retired: Mutex<Vec<Arc<LiveStdioConnection>>>,
     shutting_down: AtomicBool,
@@ -484,6 +689,9 @@ impl McpHost {
                 snapshot: Mutex::new(McpCatalogSnapshot::default()),
                 op_lock: std::sync::RwLock::new(()),
                 updates: Mutex::new(()),
+                probe_locks: Mutex::new(HashMap::new()),
+                reconnect_locks: Mutex::new(HashMap::new()),
+                slot_notify: Arc::new(Notify::new()),
                 next_probe: AtomicU64::new(1),
                 retired: Mutex::new(Vec::new()),
                 shutting_down: AtomicBool::new(false),
@@ -529,34 +737,105 @@ impl McpHost {
             .cloned()
     }
 
+    fn server_probe_lock(&self, name: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.inner.probe_locks.lock().expect("mcp probe_locks");
+        Arc::clone(
+            locks
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    fn server_reconnect_lock(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.inner.reconnect_locks.lock().expect("mcp reconnect_locks");
+        Arc::clone(
+            locks
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     /// Publish desired configuration before starting any stdio work.
     pub fn apply_config_background(&self, cfg: McpConfig) {
-        self.spawn_probes(self.publish_config(Some(cfg), None).unwrap_or_default());
+        self.spawn_probes(
+            self.publish_config(PublishMode::ReplaceConfig(cfg))
+                .unwrap_or_default(),
+        );
     }
 
     pub fn reconnect_server_background(&self, server: Option<&str>) -> Result<(), String> {
-        self.spawn_probes(self.publish_config(None, server)?);
+        self.spawn_probes(self.publish_config(PublishMode::ForceReconnect(server))?);
         Ok(())
     }
 
     pub fn apply_config_sync(&self, cfg: McpConfig) -> McpCatalogSnapshot {
-        self.probe(self.publish_config(Some(cfg), None).unwrap_or_default());
+        self.probe(
+            self.publish_config(PublishMode::ReplaceConfig(cfg))
+                .unwrap_or_default(),
+        );
         self.snapshot()
     }
 
     pub fn reconnect_server_sync(&self, server: Option<&str>) -> Result<McpCatalogSnapshot, String> {
-        self.probe(self.publish_config(None, server)?);
+        self.probe(self.publish_config(PublishMode::ForceReconnect(server))?);
         Ok(self.snapshot())
     }
 
+    fn reconnect_if_dead_sync(&self, server: &str) -> Result<(), String> {
+        let probes = self.publish_config(PublishMode::ReconnectIfDead(server))?;
+        if !probes.is_empty() {
+            self.probe(probes);
+        }
+        Ok(())
+    }
+
     // Only this short critical section changes desired state. No child process I/O here.
-    fn publish_config(&self, config: Option<McpConfig>, target: Option<&str>) -> Result<Vec<McpProbe>, String> {
+    fn publish_config(&self, mode: PublishMode<'_>) -> Result<Vec<McpProbe>, String> {
         let _update = self.inner.updates.lock().expect("mcp updates");
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err("MCP host is shutting down".to_owned());
         }
-        let force = config.is_none();
         let mut current = self.inner.config.lock().expect("mcp_config");
+        if let PublishMode::ReconnectIfDead(target) = mode {
+            let Some(srv) = current.servers.get(target).cloned() else {
+                return Err(format!("unknown MCP server: {target}"));
+            };
+            if !srv.enabled {
+                return Err(format!("MCP server '{target}' is disabled"));
+            }
+            let mut slots = self.inner.slots.lock().expect("mcp_slots");
+            match slots.get(target) {
+                Some(ServerSlot::Connected(conn)) if conn.is_alive() => {
+                    return Ok(Vec::new());
+                }
+                Some(ServerSlot::Connecting(_)) => {
+                    return Ok(Vec::new());
+                }
+                _ => {}
+            }
+            let old = slots.remove(target);
+            if let Some(ServerSlot::Connected(conn)) = old {
+                self.inner
+                    .retired
+                    .lock()
+                    .expect("mcp retired connections")
+                    .push(conn);
+            }
+            let generation = self.inner.next_probe.fetch_add(1, Ordering::Relaxed);
+            slots.insert(target.to_owned(), ServerSlot::Connecting(generation));
+            drop(slots);
+            drop(current);
+            self.rebuild_snapshot();
+            self.inner.slot_notify.notify_waiters();
+            return Ok(vec![(target.to_owned(), srv, generation)]);
+        }
+
+        let (config, target) = match mode {
+            PublishMode::ReplaceConfig(cfg) => (Some(cfg), None),
+            PublishMode::ForceReconnect(target) => (None, target),
+            PublishMode::ReconnectIfDead(_) => unreachable!(),
+        };
+        let force = config.is_none();
         let cfg = config.as_ref().unwrap_or(&current);
         if let Some(target) = target {
             if !cfg.servers.contains_key(target) {
@@ -601,6 +880,7 @@ impl McpHost {
         }
         drop(current);
         self.rebuild_snapshot();
+        self.inner.slot_notify.notify_waiters();
         Ok(probes)
     }
 
@@ -636,6 +916,8 @@ impl McpHost {
     }
 
     fn probe_one(&self, name: String, cfg: McpServerConfig, generation: u64) {
+        let probe_lock = self.server_probe_lock(&name);
+        let _probe_guard = probe_lock.lock().expect("mcp probe lock");
         let current = || self.probe_is_current(&name, generation);
         if !current() {
             return;
@@ -646,6 +928,7 @@ impl McpHost {
             // Dropping a connection can wait on its child process; do it outside the state lock.
             drop(_update);
             drop(result);
+            self.inner.slot_notify.notify_waiters();
             return;
         }
         let slot = match result {
@@ -657,6 +940,7 @@ impl McpHost {
         };
         self.inner.slots.lock().expect("mcp_slots").insert(name, slot);
         self.rebuild_snapshot();
+        self.inner.slot_notify.notify_waiters();
     }
 
     fn rebuild_snapshot(&self) -> McpCatalogSnapshot {
@@ -798,50 +1082,59 @@ impl McpHost {
         if cancel.is_cancelled() {
             return Err("CANCELLED: MCP tool call cancelled".to_owned());
         }
-        let mut conn = self.get_connected_or_reconnect(server).await?;
-        if !conn.is_alive() {
-            let host = self.clone();
-            let srv = server.to_owned();
-            tokio::task::spawn_blocking(move || host.reconnect_server_sync(Some(&srv)))
-                .await
-                .map_err(|e| format!("MCP reconnect task failed: {e}"))??;
-            conn = self.get_connected_or_reconnect(server).await?;
-        }
-
-        let timeout = Duration::from_secs(conn.config.timeout_secs.max(1));
-        let (id, rx) = conn.send_request_rx(
-            "tools/call",
-            json!({
-                "name": tool,
-                "arguments": arguments,
-            }),
-        )?;
+        let mut conn = self.get_connected_or_reconnect(server, &cancel).await?;
+        let mut timeout = Duration::from_secs(conn.config.timeout_secs.max(1));
+        let (id, rx) = match conn
+            .send_request_rx_async(
+                "tools/call",
+                json!({
+                    "name": tool,
+                    "arguments": arguments.clone(),
+                }),
+                timeout,
+                &cancel,
+            )
+            .await
+        {
+            Ok(pair) => pair,
+            Err(_) if !conn.is_alive() && !cancel.is_cancelled() => {
+                // Connection died before the request could be dispatched; serialize one reconnect attempt.
+                conn = self.get_connected_or_reconnect(server, &cancel).await?;
+                timeout = Duration::from_secs(conn.config.timeout_secs.max(1));
+                conn.send_request_rx_async(
+                    "tools/call",
+                    json!({
+                        "name": tool,
+                        "arguments": arguments,
+                    }),
+                    timeout,
+                    &cancel,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let notify = Arc::new(Notify::new());
         let notify_hook = Arc::clone(&notify);
         let hook_id = cancel.register_abort_hook(move || notify_hook.notify_one());
-        struct HookGuard {
-            cancel: CancelToken,
-            hook_id: Option<u64>,
-        }
-        impl Drop for HookGuard {
-            fn drop(&mut self) {
-                if let Some(id) = self.hook_id.take() {
-                    self.cancel.unregister_abort_hook(id);
-                }
-            }
-        }
-        let _guard = HookGuard { cancel: cancel.clone(), hook_id };
+        let _guard = CancelHookGuard { cancel: cancel.clone(), hook_id };
 
         let result_val = tokio::select! {
-            _ = notify.notified() => {
+            _ = async {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cancel.is_cancelled() { return; }
+                notified.await;
+            } => {
                 conn.pending.lock().expect("pending").remove(&id);
-                let _ = conn.send_notification("notifications/cancelled", Some(json!({ "requestId": id, "reason": "cancelled" })));
+                let _ = conn.try_send_notification("notifications/cancelled", Some(json!({ "requestId": id, "reason": "cancelled" })));
                 return Err("CANCELLED: MCP tool call cancelled".to_owned());
             }
             _ = tokio::time::sleep(timeout) => {
                 conn.pending.lock().expect("pending").remove(&id);
-                let _ = conn.send_notification("notifications/cancelled", Some(json!({ "requestId": id, "reason": "timeout" })));
+                let _ = conn.try_send_notification("notifications/cancelled", Some(json!({ "requestId": id, "reason": "timeout" })));
                 return Err(format!("MCP tool '{server}/{tool}' timed out after {}s; outcome unknown, not retried", timeout.as_secs()));
             }
             res = rx => {
@@ -861,25 +1154,118 @@ impl McpHost {
         Ok(decode_mcp_call_result(server, tool, result_val, store))
     }
 
-    async fn get_connected_or_reconnect(&self, server: &str) -> Result<Arc<LiveStdioConnection>, String> {
-        let existing = {
+    async fn get_connected_or_reconnect(
+        &self,
+        server: &str,
+        cancel: &CancelToken,
+    ) -> Result<Arc<LiveStdioConnection>, String> {
+        let fast = {
             let slots = self.inner.slots.lock().expect("mcp_slots");
             match slots.get(server) {
                 Some(ServerSlot::Connected(conn)) if conn.is_alive() => Ok(Some(Arc::clone(conn))),
-                Some(ServerSlot::Connected(_)) | Some(ServerSlot::Error(_)) => Ok(None),
-                Some(ServerSlot::Connecting(_)) => Err(format!("MCP server '{server}' is still connecting")),
+                Some(ServerSlot::Connected(_))
+                | Some(ServerSlot::Error(_))
+                | Some(ServerSlot::Connecting(_)) => Ok(None),
                 Some(ServerSlot::Disabled) => Err(format!("MCP server '{server}' is disabled")),
                 None => Err(format!("MCP server '{server}' is not configured")),
             }
         }?;
-        if let Some(conn) = existing {
+        if let Some(conn) = fast {
             return Ok(conn);
         }
+
+        let cancel_notify = Arc::new(Notify::new());
+        let cancel_hook = Arc::clone(&cancel_notify);
+        let hook_id = cancel.register_abort_hook(move || cancel_hook.notify_waiters());
+        let _cancel_guard = CancelHookGuard {
+            cancel: cancel.clone(),
+            hook_id,
+        };
+        let wait_cancel = || {
+            let notify = Arc::clone(&cancel_notify);
+            let token = cancel.clone();
+            async move {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if token.is_cancelled() {
+                    return;
+                }
+                notified.await;
+            }
+        };
+
+        // Serialize concurrent reconnects per server without blocking Tokio worker threads.
+        let lock = self.server_reconnect_lock(server);
+        let _reconnect_guard = tokio::select! {
+            guard = lock.lock() => guard,
+            _ = wait_cancel() => return Err("CANCELLED: MCP tool call cancelled".to_owned()),
+        };
+
+        let wait_timeout = {
+            let cfg = self.inner.config.lock().expect("mcp_config");
+            let secs = cfg
+                .servers
+                .get(server)
+                .map(|s| s.timeout_secs.max(1))
+                .unwrap_or(DEFAULT_MCP_TIMEOUT_SECS);
+            Duration::from_secs(secs.saturating_add(5))
+        };
+        let wait_deadline = Instant::now() + wait_timeout;
+
+        loop {
+            let notified = self.inner.slot_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let state = {
+                let slots = self.inner.slots.lock().expect("mcp_slots");
+                match slots.get(server) {
+                    Some(ServerSlot::Connected(conn)) if conn.is_alive() => {
+                        return Ok(Arc::clone(conn));
+                    }
+                    Some(ServerSlot::Disabled) => {
+                        return Err(format!("MCP server '{server}' is disabled"));
+                    }
+                    None => {
+                        return Err(format!("MCP server '{server}' is not configured"));
+                    }
+                    Some(ServerSlot::Connecting(_)) => true,
+                    Some(ServerSlot::Connected(_)) | Some(ServerSlot::Error(_)) => false,
+                }
+            };
+            if !state {
+                break;
+            }
+            if self.inner.shutting_down.load(Ordering::Acquire) {
+                return Err("MCP host is shutting down".to_owned());
+            }
+            let remaining = wait_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("MCP server '{server}' connect timed out"));
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = wait_cancel() => return Err("CANCELLED: MCP tool call cancelled".to_owned()),
+                _ = tokio::time::sleep(remaining) => {
+                    return Err(format!("MCP server '{server}' connect timed out"));
+                }
+            }
+        }
+
         let host = self.clone();
         let srv = server.to_owned();
-        tokio::task::spawn_blocking(move || host.reconnect_server_sync(Some(&srv)))
-            .await
-            .map_err(|e| format!("MCP reconnect task failed: {e}"))??;
+        let reconnect_task =
+            tokio::task::spawn_blocking(move || host.reconnect_if_dead_sync(&srv));
+        tokio::select! {
+            res = reconnect_task => {
+                res.map_err(|e| format!("MCP reconnect task failed: {e}"))??;
+            }
+            _ = wait_cancel() => {
+                return Err("CANCELLED: MCP tool call cancelled".to_owned());
+            }
+        }
+
         let slots = self.inner.slots.lock().expect("mcp_slots");
         match slots.get(server) {
             Some(ServerSlot::Connected(conn)) if conn.is_alive() => Ok(Arc::clone(conn)),
@@ -892,6 +1278,7 @@ impl McpHost {
     /// 服务关闭时结束所有 MCP 子进程并等待回收。
     pub fn shutdown(&self) {
         self.inner.shutting_down.store(true, Ordering::Release);
+        self.inner.slot_notify.notify_waiters();
         let _op = self.inner.op_lock.write().expect("mcp_op");
         let update = self.inner.updates.lock().expect("mcp updates");
         let slots = {
@@ -900,6 +1287,7 @@ impl McpHost {
         };
         self.rebuild_snapshot();
         drop(update);
+        self.inner.slot_notify.notify_waiters();
         self.teardown_retired();
         for (_, slot) in slots {
             if let ServerSlot::Connected(conn) = slot {
@@ -919,6 +1307,103 @@ impl Drop for McpHostInner {
             }
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(usize),
+    Oversized,
+}
+
+fn read_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            return Ok(if total == 0 {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line(total)
+            });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total.saturating_add(take) > max_bytes {
+                reader.consume(take);
+                buf.clear();
+                return Ok(BoundedLine::Oversized);
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            total += take;
+            return Ok(BoundedLine::Line(total));
+        }
+        let len = available.len();
+        if total.saturating_add(len) > max_bytes {
+            reader.consume(len);
+            buf.clear();
+            return Ok(BoundedLine::Oversized);
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+        total += len;
+    }
+}
+
+fn read_stderr_line_bounded<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !truncated {
+                let keep = take.min(max_bytes.saturating_sub(buf.len()));
+                buf.extend_from_slice(&available[..keep]);
+                if keep < take {
+                    truncated = true;
+                }
+            }
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if !truncated {
+            let keep = len.min(max_bytes.saturating_sub(buf.len()));
+            buf.extend_from_slice(&available[..keep]);
+            if keep < len {
+                truncated = true;
+            }
+        }
+        reader.consume(len);
+    }
+    if truncated {
+        buf.extend_from_slice(b" [truncated]");
+    }
+    Ok(saw_any)
 }
 
 fn connect_stdio_server(
@@ -954,20 +1439,22 @@ fn connect_stdio_server(
 
     let alive = Arc::new(AtomicBool::new(true));
     let disconnect_reason = Arc::new(Mutex::new(None));
-    let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, McpRpcError>>>>> =
+    let pending: Arc<Mutex<HashMap<u64, PendingReply>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let stderr_lines = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_STDERR_LINES)));
 
-    let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(256);
+    let (stdin_tx_raw, mut stdin_rx) = tokio::sync::mpsc::channel::<String>(256);
+    let stdin_tx = Arc::new(Mutex::new(Some(stdin_tx_raw)));
 
-    let writer_tx = stdin_tx.clone();
+    let (writer_done_tx, writer_done_rx) = mpsc::sync_channel::<()>(0);
     let writer_alive = Arc::clone(&alive);
     let writer_reason = Arc::clone(&disconnect_reason);
     let writer_thread = std::thread::Builder::new()
         .name(format!("mcp-stdin-{server_name}"))
         .spawn(move || {
+            let _done = writer_done_tx;
             let mut stdin = stdin;
-            while let Ok(line) = stdin_rx.recv() {
+            while let Some(line) = stdin_rx.blocking_recv() {
                 if let Err(err) = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()) {
                     let mut reason = writer_reason.lock().expect("disconnect_reason");
                     if reason.is_none() {
@@ -980,17 +1467,18 @@ fn connect_stdio_server(
         })
         .map_err(|e| format!("failed to spawn stdin writer thread: {e}"))?;
 
+    let (stderr_done_tx, stderr_done_rx) = mpsc::sync_channel::<()>(0);
     let stderr_buf = Arc::clone(&stderr_lines);
     let stderr_thread = std::thread::Builder::new()
         .name(format!("mcp-stderr-{server_name}"))
         .spawn(move || {
+            let _done = stderr_done_tx;
             let mut reader = BufReader::new(stderr);
             let mut raw = Vec::new();
             loop {
-                raw.clear();
-                match reader.read_until(b'\n', &mut raw) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
+                match read_stderr_line_bounded(&mut reader, &mut raw, MAX_STDERR_LINE_BYTES) {
+                    Ok(false) | Err(_) => break,
+                    Ok(true) => {
                         let line = String::from_utf8_lossy(&raw).trim().to_owned();
                         if !line.is_empty() {
                             let mut q = stderr_buf.lock().expect("stderr_lines");
@@ -1005,21 +1493,32 @@ fn connect_stdio_server(
         })
         .map_err(|e| format!("failed to spawn stderr reader thread: {e}"))?;
 
+    let (stdout_done_tx, stdout_done_rx) = mpsc::sync_channel::<()>(0);
+    let stdout_stdin_tx = Arc::clone(&stdin_tx);
     let stdout_alive = Arc::clone(&alive);
     let stdout_reason = Arc::clone(&disconnect_reason);
     let stdout_pending = Arc::clone(&pending);
     let stdout_thread = std::thread::Builder::new()
         .name(format!("mcp-stdout-{server_name}"))
         .spawn(move || {
+            let _done = stdout_done_tx;
             let mut reader = BufReader::new(stdout);
             let mut raw = Vec::new();
             loop {
-                raw.clear();
-                match reader.read_until(b'\n', &mut raw) {
-                    Ok(0) => {
+                match read_line_bounded(&mut reader, &mut raw, MAX_MCP_LINE_BYTES) {
+                    Ok(BoundedLine::Eof) => {
                         let mut reason = stdout_reason.lock().expect("disconnect_reason");
                         if reason.is_none() {
                             *reason = Some("stdout EOF".to_owned());
+                        }
+                        break;
+                    }
+                    Ok(BoundedLine::Oversized) => {
+                        let mut reason = stdout_reason.lock().expect("disconnect_reason");
+                        if reason.is_none() {
+                            *reason = Some(format!(
+                                "stdout line exceeded maximum size limit ({MAX_MCP_LINE_BYTES} bytes)"
+                            ));
                         }
                         break;
                     }
@@ -1030,7 +1529,7 @@ fn connect_stdio_server(
                         }
                         break;
                     }
-                    Ok(_) => {
+                    Ok(BoundedLine::Line(_)) => {
                         let text = String::from_utf8_lossy(&raw);
                         let trimmed = text.trim();
                         if trimmed.is_empty() {
@@ -1054,7 +1553,10 @@ fn connect_stdio_server(
                                 };
                                 if let Ok(mut s) = serde_json::to_string(&resp) {
                                     s.push('\n');
-                                    let _ = writer_tx.try_send(s);
+                                    let tx_opt = stdout_stdin_tx.lock().expect("stdin_tx").clone();
+                                    if let Some(tx) = tx_opt {
+                                        let _ = tx.try_send(s);
+                                    }
                                 }
                             }
                             continue;
@@ -1072,10 +1574,10 @@ fn connect_stdio_server(
                                             .to_owned(),
                                         data: err_obj.get("data").cloned(),
                                     };
-                                    let _ = tx.send(Err(err));
+                                    tx.send(Err(err));
                                 } else {
                                     let result = msg.get("result").cloned().unwrap_or(Value::Null);
-                                    let _ = tx.send(Ok(result));
+                                    tx.send(Ok(result));
                                 }
                             }
                         }
@@ -1090,7 +1592,7 @@ fn connect_stdio_server(
                 .clone()
                 .unwrap_or_else(|| "MCP server disconnected".to_owned());
             for (_, tx) in p.drain() {
-                let _ = tx.send(Err(McpRpcError {
+                tx.send(Err(McpRpcError {
                     code: -32000,
                     message: reason.clone(),
                     data: None,
@@ -1107,11 +1609,15 @@ fn connect_stdio_server(
         torn_down: AtomicBool::new(false),
         disconnect_reason,
         pending,
-        stdin_tx: Mutex::new(Some(stdin_tx)),
+        stdin_tx,
         child: Mutex::new(Some(child)),
         job: Mutex::new(job),
         stderr_lines,
-        threads: Mutex::new(vec![writer_thread, stdout_thread, stderr_thread]),
+        threads: Mutex::new(vec![
+            (writer_thread, writer_done_rx),
+            (stdout_thread, stdout_done_rx),
+            (stderr_thread, stderr_done_rx),
+        ]),
         tools: Vec::new(),
         instructions: None,
     };
@@ -1144,7 +1650,9 @@ fn connect_stdio_server(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    if let Err(e) = conn.send_notification("notifications/initialized", None) {
+    if let Err(e) =
+        conn.send_notification_blocking("notifications/initialized", None, timeout, cancelled)
+    {
         conn.teardown();
         return Err(format!("MCP notifications/initialized failed: {e}"));
     }
@@ -1444,5 +1952,176 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         let conn = connect_stdio_server("ping", &cfg, &|| false)
             .unwrap_or_else(|e| panic!("server requests must be answered: {e}"));
         assert_eq!(conn.tools.len(), 1);
+    }
+
+    #[test]
+    fn read_line_bounded_caps_oversized_lines_without_unbounded_allocation() {
+        let mut buf = Vec::new();
+        let mut small = std::io::Cursor::new(b"hello\nworld\n".as_slice());
+        assert_eq!(read_line_bounded(&mut small, &mut buf, 16).unwrap(), BoundedLine::Line(6));
+        assert_eq!(buf, b"hello\n");
+
+        let oversized_bytes = vec![b'x'; 256];
+        let mut over = std::io::Cursor::new(oversized_bytes.as_slice());
+        assert_eq!(read_line_bounded(&mut over, &mut buf, 64).unwrap(), BoundedLine::Oversized);
+        assert!(buf.len() <= 64);
+
+        let mut over_nl = vec![b'y'; 100];
+        over_nl.push(b'\n');
+        let mut over_nl_cur = std::io::Cursor::new(over_nl.as_slice());
+        assert_eq!(read_line_bounded(&mut over_nl_cur, &mut buf, 64).unwrap(), BoundedLine::Oversized);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_stdout_16mib_line_cap_disconnects_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("huge_line.mjs");
+        std::fs::write(&script, r#"
+import readline from 'node:readline';
+const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'huge', version: '1' } });
+  } else if (method === 'tools/list') {
+    reply(id, { tools: [{ name: 'bomb', inputSchema: { type: 'object' } }] });
+  } else if (method === 'tools/call') {
+    // Emit > 16 MiB on a single line.
+    const chunk = 'A'.repeat(1024 * 1024);
+    for (let i = 0; i < 17; i++) process.stdout.write(chunk);
+    process.stdout.write('\n');
+  }
+}
+"#).unwrap();
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "node".to_owned(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: 10,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        };
+        let host = McpHost::new();
+        let snap = host.apply_config_sync(McpConfig {
+            servers: [("huge".to_owned(), cfg)].into(),
+        });
+        assert_eq!(snap.tools.len(), 1);
+        let err = host
+            .call_tool("huge", "bomb", json!({}), None, CancelToken::new())
+            .await
+            .expect_err("oversized stdout line must fail call and disconnect");
+        assert!(
+            err.contains("disconnected") || err.contains("maximum size limit"),
+            "{err}"
+        );
+        let statuses = host.statuses();
+        let st = statuses.iter().find(|s| s.name == "huge").unwrap();
+        assert_eq!(st.state, McpConnectionState::Disconnected);
+        assert!(
+            st.error.as_deref().unwrap_or("").contains("maximum size limit"),
+            "{:?}",
+            st.error
+        );
+        host.shutdown();
+    }
+
+    #[tokio::test]
+    async fn concurrent_call_tool_reconnect_serializes_without_duplicate_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("race_server.mjs");
+        let spawn_log = dir.path().join("spawns.log");
+        std::fs::write(&script, r#"
+import readline from 'node:readline';
+import { appendFileSync } from 'node:fs';
+const logPath = process.argv[2];
+appendFileSync(logPath, `spawn:${process.pid}\n`);
+const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+for await (const line of readline.createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    await new Promise(r => setTimeout(r, 80));
+    reply(id, { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'race', version: '1' } });
+  } else if (method === 'tools/list') {
+    reply(id, { tools: [
+      { name: 'ping', inputSchema: { type: 'object' } },
+      { name: 'crash', inputSchema: { type: 'object' } }
+    ] });
+  } else if (method === 'tools/call') {
+    if (params.name === 'crash') process.exit(1);
+    reply(id, { content: [{ type: 'text', text: `ok:${process.pid}:${params.arguments?.n ?? 0}` }] });
+  }
+}
+"#).unwrap();
+        let cfg = McpServerConfig {
+            enabled: true,
+            command: "node".to_owned(),
+            args: vec![
+                script.display().to_string(),
+                spawn_log.display().to_string(),
+            ],
+            env: Default::default(),
+            cwd: None,
+            timeout_secs: 15,
+            allowed_tools: Vec::new(),
+            blocked_tools: Vec::new(),
+        };
+        let host = McpHost::new();
+        let snap = host.apply_config_sync(McpConfig {
+            servers: [("race".to_owned(), cfg)].into(),
+        });
+        assert_eq!(snap.tools.len(), 2);
+
+        // Crash server so the next calls trigger auto-reconnect concurrently.
+        let _ = host
+            .call_tool("race", "crash", json!({}), None, CancelToken::new())
+            .await
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut tasks = Vec::new();
+        for n in 0..6u64 {
+            let h = host.clone();
+            tasks.push(tokio::spawn(async move {
+                h.call_tool("race", "ping", json!({ "n": n }), None, CancelToken::new())
+                    .await
+            }));
+        }
+        let mut seen_pids = std::collections::HashSet::new();
+        for t in tasks {
+            let out = t.await.unwrap().expect("serialized reconnect call must succeed");
+            let pid_part = out.output.split(':').nth(1).unwrap().to_owned();
+            seen_pids.insert(pid_part);
+        }
+        assert_eq!(seen_pids.len(), 1, "all concurrent callers must share one reconnected client");
+
+        let spawns: Vec<String> = std::fs::read_to_string(&spawn_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            spawns.len(),
+            2,
+            "expected exactly 1 initial spawn + 1 serialized reconnect spawn, got {spawns:?}"
+        );
+        host.shutdown();
+    }
+
+    #[test]
+    fn join_thread_bounded_returns_promptly_on_stuck_thread() {
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let handle = std::thread::spawn(move || {
+            let _done = done_tx;
+            let _ = unblock_rx.recv();
+        });
+        let started = Instant::now();
+        let joined = join_thread_bounded(handle, done_rx, Instant::now() + Duration::from_millis(60));
+        assert!(!joined);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = unblock_tx.send(());
     }
 }

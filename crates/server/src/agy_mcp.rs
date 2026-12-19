@@ -48,6 +48,57 @@ pub(crate) fn advertise_subagent_rollover_budget(tools: &mut [Value], schema: &s
 
 type EffortHandler = Arc<dyn Fn(Value) -> BoxFuture<ToolExecResult> + Send + Sync>;
 
+const MAX_SESSION_CATALOGS: usize = 16;
+
+#[derive(Default)]
+struct BoundedCatalogs {
+    entries: HashMap<String, Arc<[Value]>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl BoundedCatalogs {
+    fn get(&self, id: &str) -> Option<&Arc<[Value]>> {
+        self.entries.get(id)
+    }
+
+    fn insert(&mut self, id: String, tools: Arc<[Value]>) -> Arc<[Value]> {
+        if let Some(existing) = self.entries.get_mut(&id) {
+            *existing = Arc::clone(&tools);
+            return tools;
+        }
+        self.entries.insert(id.clone(), Arc::clone(&tools));
+        self.order.push_back(id);
+        while self.entries.len() > MAX_SESSION_CATALOGS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        tools
+    }
+
+    fn get_or_insert_with(&mut self, id: String, make: impl FnOnce() -> Arc<[Value]>) -> Arc<[Value]> {
+        if let Some(existing) = self.entries.get(&id) {
+            return Arc::clone(existing);
+        }
+        let tools = make();
+        self.insert(id, tools)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &Arc<[Value]>)> {
+        self.entries.iter()
+    }
+
+    fn replace_all(&mut self, items: impl IntoIterator<Item = (String, Arc<[Value]>)>) {
+        self.entries.clear();
+        self.order.clear();
+        for (id, tools) in items {
+            self.insert(id, tools);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SessionMcpRegistration {
     session_id: String,
@@ -72,7 +123,7 @@ struct SessionMcpRegistration {
     subagents_off: bool,
     skeletal_handoff: bool,
     is_subagent: bool,
-    catalogs: Arc<Mutex<HashMap<String, Arc<[Value]>>>>,
+    catalogs: Arc<Mutex<BoundedCatalogs>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
     activity: ToolActivity,
     turn_jobs: Option<Arc<jobs::TurnJobs>>,
@@ -483,8 +534,8 @@ impl AgyMcpServer {
         if reg.team_root || reg.team_child { tools.push(team::tool_definition(reg.team_child, reg.team_child && reg.team_lead)); }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
             .to_hex().to_string();
-        let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs")
-            .entry(id.clone()).or_insert_with(|| tools.into()));
+        let tools = reg.catalogs.lock().expect("mcp catalogs")
+            .get_or_insert_with(id.clone(), || tools.into());
         Ok(PinnedBridgeCatalog { id, tools })
     }
 
@@ -532,7 +583,7 @@ impl AgyMcpServer {
         let mut tools = base.tools.to_vec();
         window::extend_automatic(&mut tools, "inputSchema");
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog")).to_hex().to_string();
-        let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into()));
+        let tools = reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
         let turn = window::WindowTurn::automatic(id.clone(), sid.to_owned(), run, store, dispatcher, limit);
         (PinnedBridgeCatalog { id, tools }, Some(Arc::new(turn)))
     }
@@ -551,7 +602,7 @@ impl AgyMcpServer {
         if !has_window { tools.extend(window::definitions()); }
         if mistake_trial { tools.push(window::mistake_definition()); }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
-        reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into());
+        reg.catalogs.lock().expect("mcp catalogs").get_or_insert_with(id.clone(), || tools.into());
         Some((id, mistake_trial))
     }
 

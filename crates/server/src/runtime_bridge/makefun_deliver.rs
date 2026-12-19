@@ -79,17 +79,56 @@ pub(super) fn norm_path(p: &str) -> String {
 /// Sessions that really wrote files under the repo: applied file.change events, distinct files per session.
 pub(super) fn repo_authors(db: &rusqlite::Connection, repo: &Path) -> rusqlite::Result<Vec<(String, usize)>> {
     let prefix = format!("{}/", norm_path(&repo.to_string_lossy()));
-    let mut q = db.prepare("SELECT stream_id, payload_json FROM event WHERE type='file.change' AND json_extract(payload_json,'$.phase')='applied' ORDER BY gseq")?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let has_file_change: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_change')",
+        [],
+        |r| r.get(0),
+    )?;
+    let has_workspace: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace')",
+        [],
+        |r| r.get(0),
+    )?;
+    let rows: Vec<(String, String, String)> = if has_file_change {
+        let sql = if has_workspace {
+            "SELECT e.stream_id, COALESCE(w.path_display, fc.workspace_id), fc.path_key
+             FROM file_change fc
+             JOIN event e ON e.gseq = COALESCE(fc.completed_gseq, fc.prepared_gseq)
+             LEFT JOIN workspace w ON w.id = fc.workspace_id
+             WHERE fc.phase = 'applied'
+             ORDER BY COALESCE(fc.completed_gseq, fc.prepared_gseq)"
+        } else {
+            "SELECT e.stream_id, fc.workspace_id, fc.path_key
+             FROM file_change fc
+             JOIN event e ON e.gseq = COALESCE(fc.completed_gseq, fc.prepared_gseq)
+             WHERE fc.phase = 'applied'
+             ORDER BY COALESCE(fc.completed_gseq, fc.prepared_gseq)"
+        };
+        let mut q = db.prepare(sql)?;
+        let collected = q
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        collected
+    } else {
+        let mut q = db.prepare("SELECT stream_id, payload_json FROM event WHERE type='file.change' ORDER BY gseq")?;
+        let mut out = Vec::new();
+        for item in q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (sid, raw) = item?;
+            let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
+            if p["phase"].as_str() != Some("applied") { continue; }
+            let Some(key) = p["path_key"].as_str() else { continue };
+            let ws = p["workspace_id"].as_str().unwrap_or("");
+            out.push((sid, ws.to_owned(), key.to_owned()));
+        }
+        out
+    };
     let mut by: Vec<(String, std::collections::BTreeSet<String>)> = Vec::new();
-    for (sid, raw) in rows {
-        let Ok(p) = serde_json::from_str::<Value>(&raw) else { continue };
-        let Some(key) = p["path_key"].as_str() else { continue };
+    for (sid, ws, key) in rows {
         let key = key.replace('\\', "/");
         let abs = if key.starts_with('/') || key.as_bytes().get(1) == Some(&b':') {
             key
         } else {
-            format!("{}/{}", p["workspace_id"].as_str().unwrap_or("").replace('\\', "/").trim_end_matches('/'), key)
+            format!("{}/{}", ws.replace('\\', "/").trim_end_matches('/'), key)
         };
         let abs = norm_path(&abs);
         if !abs.starts_with(&prefix) {
@@ -245,7 +284,7 @@ pub(super) struct DeliverConfig {
 }
 
 impl DeliverConfig {
-    /// 生产配置：.auto 目录取仓库祖先里含 keypair 的那个，否则 MAKEFUN_AUTO_DIR / D:/Make.fun/.auto。
+    /// 生产配置：.auto 目录取 MAKEFUN_AUTO_DIR，否则仓库祖先里含 keypair 的 `.auto`，否则 `<harness_home>/makefun/.auto`。
     pub fn production(repo: &Path, secrets: Vec<String>) -> Self {
         let auto = find_auto_dir(repo);
         Self {
@@ -271,7 +310,9 @@ fn find_auto_dir(repo: &Path) -> PathBuf {
             return cand;
         }
     }
-    PathBuf::from("D:/Make.fun/.auto")
+    crate::harness_home()
+        .map(|home| home.join("makefun").join(".auto"))
+        .unwrap_or_else(|_| repo.parent().unwrap_or(repo).join(".auto"))
 }
 
 pub(super) fn repo_arg(args: &Value) -> Result<PathBuf, ToolsError> {
@@ -470,6 +511,12 @@ fn ensure_beacon_delivery(
                 cfg.keypair.to_string_lossy().into_owned(),
             ];
             let out = run_step(&cfg.node, &argv, &tmp.0, deadline, cancelled).map_err(|e| format!("无法启动 node：{e}"))?;
+            if out.timed_out {
+                return Err(format!("init 超时（合计上限 {} 秒），已终止", cfg.timeout.as_secs()));
+            }
+            if out.cancelled {
+                return Err("init 被取消，已终止".to_owned());
+            }
             if out.code != Some(0) {
                 return Err(format!("kit init 失败：{}{}", out.stdout.trim(), out.stderr.trim()));
             }
@@ -746,8 +793,10 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     }
 
     // 3''. beacon 根：历史上没有就自动造一个，交付 makefun/delivery 分支的提交（当前分支、索引、工作区不动）。
+    // Share a single total deadline across init + bundle/check/submit.
+    let deadline = Instant::now() + cfg.timeout;
     let head = commit;
-    let commit = match ensure_beacon_delivery(&repo, &head, &cli, slug, cfg, Instant::now() + cfg.timeout, cancelled) {
+    let commit = match ensure_beacon_delivery(&repo, &head, &cli, slug, cfg, deadline, cancelled) {
         Ok((c, note)) => {
             log.add("beacon", &note);
             c
@@ -770,7 +819,6 @@ fn deliver_inner(args: &Value, cfg: &DeliverConfig, cancelled: &dyn Fn() -> bool
     let bundle = tmp.0.join("bundle.tar.gz");
     let (s, k, b, r) = (secret_file.to_string_lossy().into_owned(), kit.to_string_lossy().into_owned(), bundle.to_string_lossy().into_owned(), repo.to_string_lossy().into_owned());
     let cli_s = cli.to_string_lossy().into_owned();
-    let deadline = Instant::now() + cfg.timeout;
 
     let step = |name: &str, rest: Vec<String>, log: &mut Log| -> Result<StepOut, String> {
         let mut argv = vec![cli_s.clone()];

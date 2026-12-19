@@ -221,7 +221,7 @@ pub(crate) fn plan(root: &Path, ops: Vec<PatchOp>) -> Result<Vec<Planned>, Tools
             PatchOp::Delete { path } => {
                 let wp = claim(&path)?;
                 let raw = fs::read(&wp.abs).map_err(|_| bad(format!("Delete File {path}: file not found")))?;
-                out.push(Planned::Delete { path, expected_rev: compute_blake3(&raw).1 });
+                out.push(Planned::Delete { path, expected_rev: compute_blake3(&raw).0 });
             }
             PatchOp::Update { path, move_to, hunks } => {
                 let wp = claim(&path)?;

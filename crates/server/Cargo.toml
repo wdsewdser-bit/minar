@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
-blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+blake3 = { version = "1", default-features = false, features = ["std"] }
 flate2 = "1"
 getrandom = "0.2"
 futures-util = { version = "0.3" }

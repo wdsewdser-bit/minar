@@ -149,6 +149,258 @@ pub struct BlobRecord {
     pub created_at_ms: i64,
 }
 
+pub(crate) struct StagedTmpFile {
+    path: Option<PathBuf>,
+}
+
+impl StagedTmpFile {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagedTmpFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) enum StagedBlob {
+    Inline {
+        blob_ref: BlobRef,
+        bytes: Vec<u8>,
+    },
+    File {
+        blob_ref: BlobRef,
+        staged_tmp: Option<StagedTmpFile>,
+        /// Populated only when an existing valid disk blob was reused at stage time
+        /// (`staged_tmp.is_none()`), in case concurrent orphan cleanup unlinks it before
+        /// the write transaction begins.
+        fallback_bytes: Option<Vec<u8>>,
+    },
+}
+
+impl StagedBlob {
+    pub(crate) fn blob_ref(&self) -> &BlobRef {
+        match self {
+            Self::Inline { blob_ref, .. } | Self::File { blob_ref, .. } => blob_ref,
+        }
+    }
+
+    pub(crate) fn staged_new_file(&self) -> bool {
+        matches!(self, Self::File { staged_tmp: Some(_), .. })
+    }
+}
+
+fn check_disk_space_budget(
+    root_dir: &Path,
+    required: u64,
+    budget: DiskSpaceBudget,
+) -> Result<(), StoreError> {
+    let available = match budget.simulated_free_bytes {
+        Some(v) => v,
+        None => available_disk_bytes(root_dir)?,
+    };
+    if available < budget.fail_closed_free_bytes
+        || required > available
+        || available - required < budget.fail_closed_free_bytes
+    {
+        return Err(StoreError::StorageFull {
+            available_bytes: available,
+            required_bytes: required,
+        });
+    }
+    Ok(())
+}
+
+fn has_expected_file_len(path: &Path, expected_len: usize) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() == expected_len as u64)
+        .unwrap_or(false)
+}
+
+/// Compute BLAKE3 and stage large blob files to a synced temporary file OUTSIDE
+/// the SQLite `BEGIN IMMEDIATE` write lock.
+pub(crate) fn stage_blob_outside_tx(
+    root_dir: &Path,
+    bytes: &[u8],
+    media_type: &str,
+    budget: DiskSpaceBudget,
+) -> Result<StagedBlob, StoreError> {
+    let blob_ref = BlobRef::from_bytes(bytes, media_type);
+    stage_blob_with_ref_outside_tx(root_dir, bytes, blob_ref, budget)
+}
+
+pub(crate) fn stage_blob_with_ref_outside_tx(
+    root_dir: &Path,
+    bytes: &[u8],
+    blob_ref: BlobRef,
+    budget: DiskSpaceBudget,
+) -> Result<StagedBlob, StoreError> {
+    if bytes.len() <= INLINE_BLOB_THRESHOLD {
+        return Ok(StagedBlob::Inline {
+            blob_ref,
+            bytes: bytes.to_vec(),
+        });
+    }
+
+    check_disk_space_budget(root_dir, bytes.len() as u64, budget)?;
+    let blobs_dir = root_dir.join("blobs");
+    fs::create_dir_all(&blobs_dir)?;
+    let final_path = blobs_dir.join(&blob_ref.blake3);
+
+    if fs::metadata(&final_path).is_ok()
+        && is_valid_disk_blob(&final_path, bytes.len(), &blob_ref.blake3)
+    {
+        return Ok(StagedBlob::File {
+            blob_ref,
+            staged_tmp: None,
+            fallback_bytes: Some(bytes.to_vec()),
+        });
+    }
+
+    let tmp_path = write_staged_tmp_file(&blobs_dir, &blob_ref.blake3, bytes, true)?;
+    Ok(StagedBlob::File {
+        blob_ref,
+        staged_tmp: Some(StagedTmpFile::new(tmp_path)),
+        fallback_bytes: None,
+    })
+}
+
+/// Commit a pre-staged blob inside `BEGIN IMMEDIATE` without re-hashing or `sync_all()`.
+pub(crate) fn commit_staged_blob_in_tx(
+    tx: &Transaction<'_>,
+    root_dir: &Path,
+    staged: StagedBlob,
+    now_ms: i64,
+    created_files: &mut Vec<PathBuf>,
+) -> Result<BlobRef, StoreError> {
+    match staged {
+        StagedBlob::Inline { blob_ref, bytes } => {
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT storage FROM blob WHERE hash = ?1",
+                    params![blob_ref.blake3],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.as_deref() == Some("inline") {
+                return Ok(blob_ref);
+            }
+            tx.execute(
+                "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)
+                 ON CONFLICT(hash) DO UPDATE SET
+                   storage = 'inline',
+                   inline_data = excluded.inline_data,
+                   relpath = NULL",
+                params![
+                    blob_ref.blake3,
+                    blob_ref.rev_short,
+                    blob_ref.bytes as i64,
+                    blob_ref.media_type,
+                    bytes,
+                    now_ms
+                ],
+            )?;
+            Ok(blob_ref)
+        }
+        StagedBlob::File {
+            blob_ref,
+            mut staged_tmp,
+            fallback_bytes,
+        } => {
+            let relpath = format!("blobs/{}", blob_ref.blake3);
+            let final_path = root_dir.join(&relpath);
+            let existing: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT storage, relpath FROM blob WHERE hash = ?1",
+                    params![blob_ref.blake3],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let had_file_row =
+                matches!(existing.as_ref(), Some((s, Some(r))) if s == "file" && r == &relpath);
+
+            if let Some(mut tmp) = staged_tmp.take() {
+                let tmp_path = tmp.path().expect("staged tmp path").to_path_buf();
+                let renamed = match fs::rename(&tmp_path, &final_path) {
+                    Ok(()) => {
+                        tmp.disarm();
+                        true
+                    }
+                    Err(err) if final_path.exists() => {
+                        drop(tmp);
+                        if is_valid_disk_blob(&final_path, blob_ref.bytes as usize, &blob_ref.blake3)
+                        {
+                            false
+                        } else {
+                            return Err(StoreError::Io(err));
+                        }
+                    }
+                    Err(err) => return Err(StoreError::Io(err)),
+                };
+                if renamed && !had_file_row {
+                    created_files.push(final_path);
+                }
+                if had_file_row {
+                    return Ok(blob_ref);
+                }
+            } else if has_expected_file_len(&final_path, blob_ref.bytes as usize) {
+                if had_file_row {
+                    return Ok(blob_ref);
+                }
+            } else {
+                let bytes = fallback_bytes.as_deref().ok_or_else(|| StoreError::NotFound {
+                    entity: "blob_file",
+                    id: blob_ref.blake3.clone(),
+                })?;
+                let blobs_dir = root_dir.join("blobs");
+                fs::create_dir_all(&blobs_dir)?;
+                write_atomic_blob_file_inner(
+                    &blobs_dir,
+                    &final_path,
+                    &blob_ref.blake3,
+                    bytes,
+                    false,
+                )?;
+                if !had_file_row {
+                    created_files.push(final_path);
+                }
+            }
+
+            tx.execute(
+                "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)
+                 ON CONFLICT(hash) DO UPDATE SET
+                   storage = 'file',
+                   inline_data = NULL,
+                   relpath = excluded.relpath",
+                params![
+                    blob_ref.blake3,
+                    blob_ref.rev_short,
+                    blob_ref.bytes as i64,
+                    blob_ref.media_type,
+                    relpath,
+                    now_ms
+                ],
+            )?;
+            Ok(blob_ref)
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn put_blob_in_tx_with_budget(
     tx: &Transaction<'_>,
     root_dir: &Path,
@@ -158,24 +410,22 @@ pub(crate) fn put_blob_in_tx_with_budget(
     budget: DiskSpaceBudget,
     created_files: &mut Vec<PathBuf>,
 ) -> Result<BlobRef, StoreError> {
-    if bytes.len() > INLINE_BLOB_THRESHOLD {
-        let available = match budget.simulated_free_bytes {
-            Some(v) => v,
-            None => available_disk_bytes(root_dir)?,
-        };
-        let required = bytes.len() as u64;
-        if available < budget.fail_closed_free_bytes
-            || required > available
-            || available - required < budget.fail_closed_free_bytes
-        {
-            return Err(StoreError::StorageFull {
-                available_bytes: available,
-                required_bytes: required,
-            });
-        }
-    }
-
     let blob_ref = BlobRef::from_bytes(bytes, media_type);
+    put_blob_with_ref_in_tx_with_budget(tx, root_dir, bytes, blob_ref, now_ms, budget, created_files)
+}
+
+pub(crate) fn put_blob_with_ref_in_tx_with_budget(
+    tx: &Transaction<'_>,
+    root_dir: &Path,
+    bytes: &[u8],
+    blob_ref: BlobRef,
+    now_ms: i64,
+    budget: DiskSpaceBudget,
+    created_files: &mut Vec<PathBuf>,
+) -> Result<BlobRef, StoreError> {
+    if bytes.len() > INLINE_BLOB_THRESHOLD {
+        check_disk_space_budget(root_dir, bytes.len() as u64, budget)?;
+    }
 
     let existing: Option<(String, Option<String>)> = tx
         .query_row(
@@ -185,23 +435,10 @@ pub(crate) fn put_blob_in_tx_with_budget(
         )
         .optional()?;
 
-    if let Some((storage, relpath)) = existing {
-        match storage.as_str() {
-            "inline" if bytes.len() <= INLINE_BLOB_THRESHOLD => return Ok(blob_ref),
-            "file" => {
-                if let Some(rel) = relpath {
-                    let path = root_dir.join(&rel);
-                    if is_valid_disk_blob(&path, bytes.len(), &blob_ref.blake3) {
-                        return Ok(blob_ref);
-                    }
-                }
-            }
-            "evicted" => {}
-            _ => {}
-        }
-    }
-
     if bytes.len() <= INLINE_BLOB_THRESHOLD {
+        if matches!(existing.as_ref(), Some((s, _)) if s == "inline") {
+            return Ok(blob_ref);
+        }
         tx.execute(
             "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, 'inline', ?5, NULL, ?6)
@@ -218,17 +455,41 @@ pub(crate) fn put_blob_in_tx_with_budget(
                 now_ms
             ],
         )?;
-    } else {
-        let relpath = format!("blobs/{}", blob_ref.blake3);
-        let blobs_dir = root_dir.join("blobs");
-        fs::create_dir_all(&blobs_dir)?;
-        let final_path = root_dir.join(&relpath);
+        return Ok(blob_ref);
+    }
 
-        if !is_valid_disk_blob(&final_path, bytes.len(), &blob_ref.blake3) {
-            write_atomic_blob_file(&blobs_dir, &final_path, &blob_ref.blake3, bytes)?;
+    let relpath = format!("blobs/{}", blob_ref.blake3);
+    let blobs_dir = root_dir.join("blobs");
+    let final_path = root_dir.join(&relpath);
+    let had_file_row =
+        matches!(existing.as_ref(), Some((s, Some(r))) if s == "file" && r == &relpath);
+
+    // Check existing custom relpath if it differs from canonical blobs/<hash>.
+    if let Some((storage, Some(rel))) = existing.as_ref() {
+        if storage == "file" && rel != &relpath {
+            let path = root_dir.join(rel);
+            if is_valid_disk_blob(&path, bytes.len(), &blob_ref.blake3) {
+                return Ok(blob_ref);
+            }
+        }
+    }
+
+    // Verify canonical path at most once (avoid double re-read BLAKE3 on corrupt files).
+    let canonical_valid =
+        fs::metadata(&final_path).is_ok() && is_valid_disk_blob(&final_path, bytes.len(), &blob_ref.blake3);
+    if had_file_row && canonical_valid {
+        return Ok(blob_ref);
+    }
+
+    if !canonical_valid {
+        fs::create_dir_all(&blobs_dir)?;
+        write_atomic_blob_file_inner(&blobs_dir, &final_path, &blob_ref.blake3, bytes, false)?;
+        if !had_file_row {
             created_files.push(final_path);
         }
+    }
 
+    if !had_file_row {
         tx.execute(
             "INSERT INTO blob (hash, rev_short, byte_len, media_type, storage, inline_data, relpath, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, 'file', NULL, ?5, ?6)
@@ -277,12 +538,12 @@ pub(crate) fn cleanup_stale_tmp_files(blobs_dir: &Path) {
     }
 }
 
-fn write_atomic_blob_file(
+fn write_staged_tmp_file(
     blobs_dir: &Path,
-    final_path: &Path,
     blake3_hex: &str,
     bytes: &[u8],
-) -> Result<(), StoreError> {
+    sync: bool,
+) -> Result<PathBuf, StoreError> {
     let tmp_path = create_unique_tmp_path(blobs_dir, blake3_hex)?;
     let write_result = (|| -> Result<(), StoreError> {
         let mut file = OpenOptions::new()
@@ -291,27 +552,44 @@ fn write_atomic_blob_file(
             .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.flush()?;
-        file.sync_all()?;
-        drop(file);
-
-        match fs::rename(&tmp_path, final_path) {
-            Ok(()) => Ok(()),
-            Err(err) if final_path.exists() => {
-                let _ = fs::remove_file(&tmp_path);
-                if is_valid_disk_blob(final_path, bytes.len(), blake3_hex) {
-                    Ok(())
-                } else {
-                    Err(StoreError::Io(err))
-                }
-            }
-            Err(err) => Err(StoreError::Io(err)),
+        if sync {
+            file.sync_all()?;
         }
+        Ok(())
     })();
 
-    if write_result.is_err() {
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(tmp_path)
+}
+
+fn write_atomic_blob_file_inner(
+    blobs_dir: &Path,
+    final_path: &Path,
+    blake3_hex: &str,
+    bytes: &[u8],
+    sync: bool,
+) -> Result<(), StoreError> {
+    let tmp_path = write_staged_tmp_file(blobs_dir, blake3_hex, bytes, sync)?;
+    let rename_result = match fs::rename(&tmp_path, final_path) {
+        Ok(()) => Ok(()),
+        Err(err) if final_path.exists() => {
+            let _ = fs::remove_file(&tmp_path);
+            if is_valid_disk_blob(final_path, bytes.len(), blake3_hex) {
+                Ok(())
+            } else {
+                Err(StoreError::Io(err))
+            }
+        }
+        Err(err) => Err(StoreError::Io(err)),
+    };
+
+    if rename_result.is_err() {
         let _ = fs::remove_file(&tmp_path);
     }
-    write_result
+    rename_result
 }
 
 fn create_unique_tmp_path(blobs_dir: &Path, blake3_hex: &str) -> Result<PathBuf, StoreError> {
@@ -653,24 +931,31 @@ pub fn read_evidence_slice_by_handle_in_tx(
     let handle_read_bytes = usize::try_from(handle_read_i64.max(0)).unwrap_or(0);
 
     // 2. Enforce per-handle and per-session cumulative read-back quotas.
-    let session_read_i64: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
-           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool IN (?2, ?3))",
-        params![session_id, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE],
-        |r| r.get(0),
-    )?;
-    let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);
-    let max_handle = req
-        .max_handle_bytes
-        .unwrap_or(DEFAULT_MAX_HANDLE_READ_BYTES);
-    let max_session = req
-        .max_session_bytes
-        .unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
-    let rem_handle = max_handle.saturating_sub(handle_read_bytes);
-    let rem_session = max_session.saturating_sub(session_read_bytes);
-    let rem_quota = if matches!(source_tool.as_str(), RUN_CODE_OUTPUT_SOURCE | SUBAGENT_REPORT_SOURCE) {
+    let is_exempt = matches!(
+        source_tool.as_str(),
+        RUN_CODE_OUTPUT_SOURCE | SUBAGENT_REPORT_SOURCE
+    );
+    let rem_quota = if is_exempt {
         usize::MAX
     } else {
+        let session_read_i64: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
+               AND handle NOT IN (
+                   SELECT handle FROM evidence_handle
+                   WHERE session_id = ?1 AND source_tool IN (?2, ?3)
+               )",
+            params![session_id, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE],
+            |r| r.get(0),
+        )?;
+        let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);
+        let max_handle = req
+            .max_handle_bytes
+            .unwrap_or(DEFAULT_MAX_HANDLE_READ_BYTES);
+        let max_session = req
+            .max_session_bytes
+            .unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
+        let rem_handle = max_handle.saturating_sub(handle_read_bytes);
+        let rem_session = max_session.saturating_sub(session_read_bytes);
         rem_handle.min(rem_session)
     };
     if rem_quota == 0 {
@@ -926,7 +1211,10 @@ pub fn read_evidence_slice_in_tx(
     let sid = session_id.trim();
     let session_read_i64: i64 = tx.query_row(
         "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
-           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool IN (?2, ?3))",
+           AND handle NOT IN (
+               SELECT handle FROM evidence_handle
+               WHERE session_id = ?1 AND source_tool IN (?2, ?3)
+           )",
         params![sid, RUN_CODE_OUTPUT_SOURCE, SUBAGENT_REPORT_SOURCE],
         |r| r.get(0),
     )?;
@@ -1262,11 +1550,17 @@ fn resolve_evidence_truncated(
     target_hash: &str,
     event_ids: &[String],
 ) -> Result<bool, StoreError> {
+    // 1. Check sibling output_meta / JSON blobs directly linked on the owning event(s).
+    let mut sibling_stmt = conn.prepare_cached(
+        "SELECT eb.blob_hash
+         FROM event_blob eb
+         JOIN blob b ON b.hash = eb.blob_hash
+         WHERE eb.event_id = ?1
+           AND eb.blob_hash != ?2
+           AND (eb.purpose = 'output_meta' OR b.media_type = 'application/json')",
+    )?;
     for ev_id in event_ids {
-        let mut stmt = conn.prepare(
-            "SELECT eb.blob_hash FROM event_blob eb WHERE eb.event_id = ?1 AND eb.blob_hash != ?2",
-        )?;
-        let hashes: Vec<String> = stmt
+        let hashes: Vec<String> = sibling_stmt
             .query_map(params![ev_id, target_hash], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         for cand_hash in hashes {
@@ -1279,33 +1573,12 @@ fn resolve_evidence_truncated(
             }
         }
     }
-    {
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT eb.blob_hash
-             FROM event_blob eb
-             JOIN event e ON e.event_id = eb.event_id
-             WHERE e.stream_id = ?1 AND eb.blob_hash != ?2",
-        )?;
-        let hashes: Vec<String> = stmt
-            .query_map(params![session_id, target_hash], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for cand_hash in hashes {
-            if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
-                if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false) {
-                        return Ok(trunc);
-                    }
-                }
-            }
-        }
-    }
+    // 2. Check truncation metadata directly on the owning event payload(s).
+    let mut payload_stmt =
+        conn.prepare_cached("SELECT payload_json FROM event WHERE event_id = ?1")?;
     for ev_id in event_ids {
-        if let Some(raw_payload) = conn
-            .query_row(
-                "SELECT payload_json FROM event WHERE event_id = ?1",
-                params![ev_id],
-                |r| r.get::<_, String>(0),
-            )
+        if let Some(raw_payload) = payload_stmt
+            .query_row(params![ev_id], |r| r.get::<_, String>(0))
             .optional()?
         {
             if let Ok(payload) = serde_json::from_str::<Value>(&raw_payload) {
@@ -1319,6 +1592,17 @@ fn resolve_evidence_truncated(
                 }
             }
         }
+    }
+    // 3. Indexed session-scoped fallback in evidence_handle (avoids full-session blob JSON scans).
+    let handle_truncated: Option<i64> = conn
+        .prepare_cached(
+            "SELECT MAX(CASE WHEN stdout_truncated != 0 OR stderr_truncated != 0 THEN 1 ELSE 0 END)
+             FROM evidence_handle
+             WHERE session_id = ?1 AND blob_hash = ?2",
+        )?
+        .query_row(params![session_id, target_hash], |r| r.get(0))?;
+    if let Some(flag) = handle_truncated {
+        return Ok(flag != 0);
     }
     // Unlinked JSON blobs have no session provenance, even for identical output bytes.
     Ok(false)

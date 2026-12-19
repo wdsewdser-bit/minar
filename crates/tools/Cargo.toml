@@ -12,7 +12,7 @@ tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 tokio-tungstenite = "0.29"
 url = "2"
 getrandom = "0.2"
-blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
+blake3 = { version = "1", default-features = false, features = ["std"] }
 harness-store = { path = "../store" }
 harness-types = { path = "../types" }
 ignore = "0.4"

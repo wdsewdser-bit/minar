@@ -326,7 +326,7 @@ struct JobSessionContext {
     device_id: Option<DeviceId>,
 }
 
-// One registry is owned by each session. Only durable, settled bridge jobs enter this LRU.
+// One registry is owned by each session. All settled terminal jobs enter this LRU.
 const TERMINAL_BRIDGE_CACHE_LIMIT: usize = 128;
 const ACTIVE_BRIDGE_SESSION_LIMIT: usize = 32;
 const ACTIVE_BRIDGE_WORKSPACE_LIMIT: usize = 128;
@@ -730,14 +730,12 @@ impl JobRegistry {
 
             (entry.record.clone(), entry.background, entry.origin_run.clone())
         };
-        let mut cacheable = false;
         let mut publish_terminal = true;
         let notify = if background && snapshot.state.is_terminal() {
             if let Some(run) = origin_run.as_deref() {
                 let result_ref = self.store.as_ref().zip(result.as_deref()).and_then(|(store, output)| {
                     store.put_blob(output.as_bytes(), "text/plain; charset=utf-8").ok()
                 });
-                let output_is_durable = result.is_none() || result_ref.is_some();
                 if let Some(blob) = &result_ref {
                     output_refs.retain(|r| r.blake3 != blob.blake3);
                     output_refs.insert(0,blob.clone());
@@ -753,7 +751,6 @@ impl JobRegistry {
                 }
                 let (persisted, notify) = self.finish_bridge_job(&snapshot, run, &output_refs, result.as_deref(), applied_file_changes);
                 publish_terminal = persisted;
-                cacheable = persisted && output_is_durable;
                 notify
             } else {
                 self.enqueue_completion_notification(&snapshot, &output_refs, error.as_ref())
@@ -769,12 +766,16 @@ impl JobRegistry {
                 jobs.remove(job_id.as_str());
             } else if let Some(entry) = jobs.get_mut(job_id.as_str()) {
                 entry.settled = true;
-                if cacheable {
+                if snapshot.state.is_terminal() {
                     let mut lru = self.terminal_lru.lock().unwrap();
+                    if let Some(pos) = lru.iter().position(|id| id == job_id) {
+                        lru.remove(pos);
+                    }
                     lru.push_back(job_id.clone());
-                    if lru.len() > TERMINAL_BRIDGE_CACHE_LIMIT {
-                        let oldest = lru.pop_front().unwrap();
-                        jobs.remove(oldest.as_str());
+                    while lru.len() > TERMINAL_BRIDGE_CACHE_LIMIT {
+                        if let Some(oldest) = lru.pop_front() {
+                            jobs.remove(oldest.as_str());
+                        }
                     }
                 }
             }
@@ -1110,6 +1111,41 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
     registry.finish_job(&raced, JobState::Succeeded, None, vec![], None);
     registry.finish_job(&raced, JobState::Cancelled, None, vec![], None);
     assert_eq!(registry.get(&raced).unwrap().state, JobState::Succeeded);
+}
+
+#[cfg(test)]
+#[test]
+fn terminal_lru_evicts_all_finished_jobs_while_preserving_running_and_mru() {
+    let registry = JobRegistry::new(None);
+    let running_fg = registry.register_foreground_job(JobKind::Exec, "running-fg", CancelToken::new());
+    let running_bg = registry.register_job(JobKind::Exec, "running-bg", CancelToken::new());
+
+    let mut finished = Vec::new();
+    for i in 0..(TERMINAL_BRIDGE_CACHE_LIMIT + 30) {
+        let id = if i % 2 == 0 {
+            registry.register_foreground_job(JobKind::Exec, format!("fg-{i}"), CancelToken::new())
+        } else {
+            registry.register_job(JobKind::Exec, format!("bg-{i}"), CancelToken::new())
+        };
+        registry.finish_job(&id, JobState::Succeeded, Some(0), vec![], None);
+        // Touch job #0 right before the limit overflows so it moves to MRU and survives eviction.
+        if i == TERMINAL_BRIDGE_CACHE_LIMIT - 1 {
+            assert!(registry.get(&finished[0]).is_some());
+        }
+        finished.push(id);
+    }
+
+    assert_eq!(
+        registry.list().len(),
+        TERMINAL_BRIDGE_CACHE_LIMIT + 2,
+        "all terminal jobs must be bounded by LRU limit while active running jobs remain"
+    );
+    assert!(registry.get(&running_fg).is_some());
+    assert!(registry.get(&running_bg).is_some());
+    assert!(registry.get(&finished[0]).is_some(), "recently accessed job #0 should survive LRU eviction");
+    assert!(registry.get(&finished[1]).is_none(), "oldest untouched job #1 must be evicted");
+    assert!(registry.get(&finished[2]).is_none(), "oldest untouched job #2 must be evicted");
+    assert!(registry.get(finished.last().unwrap()).is_some(), "newest finished job must remain");
 }
 
 pub(crate) fn now_unix_ms() -> i64 {

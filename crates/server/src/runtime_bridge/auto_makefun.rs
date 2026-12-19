@@ -1,8 +1,7 @@
-//! Machine automation; only the scheduler can tag a new root session.
+//! Machine automation adapter for `auto_makefun` on top of the generic automation engine.
 use super::*;
-use tokio::sync::{Notify, Semaphore};
 
-const DEFAULT_PROMPT: &str = "请寻找适合参加的 make.fun 比赛，在当前工作区内完成任务。没有合适的比赛时单独一行回复 [auto-makefun:none]；完成时单独一行回复 [auto-makefun:done]。";
+pub(super) const DEFAULT_PROMPT: &str = "请寻找适合参加的 make.fun 比赛，在当前工作区内完成任务。没有合适的比赛时单独一行回复 [auto-makefun:none]；完成时单独一行回复 [auto-makefun:done]。";
 const HOUR: i64 = 3_600_000;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -35,6 +34,23 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub(super) fn limit(&self) -> u8 { self.limit }
+    pub(super) fn root(&self) -> Option<&str> { self.root.as_deref() }
+    pub(super) fn main_model(&self) -> Option<&str> { self.main_model.as_deref() }
+    pub(super) fn main_effort(&self) -> Option<ThinkingLevel> { self.main_effort }
+    pub(super) fn subagent_model(&self) -> Option<&str> { self.subagent_model.as_deref() }
+    pub(super) fn subagent_effort(&self) -> Option<ThinkingLevel> { self.subagent_effort }
+    pub(super) fn from_automation(a: &super::automation::WorkflowAutomation) -> Self {
+        Self {
+            enabled: a.enabled,
+            limit: a.concurrency_limit,
+            root: a.workspace_root.clone(),
+            main_model: a.main_model.clone(),
+            main_effort: a.main_effort,
+            subagent_model: a.subagent_model.clone(),
+            subagent_effort: a.subagent_effort,
+        }
+    }
     pub fn parse(value: &Value) -> Result<Self> {
         let mut cfg: Self = serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?;
         cfg.root = cfg
@@ -79,37 +95,13 @@ pub(super) fn settings(store: &Store) -> Result<Settings> {
         .unwrap_or_default())
 }
 
-#[derive(Default)]
-pub(super) struct Automation {
-    pub wake: Notify,
-    archives: Mutex<Vec<(String, String)>>,
-}
-
-pub(super) fn configure_runner(runner: &mut SessionToolRunner, settings: &str) -> Result<()> {
-    let value: Value = serde_json::from_str(settings)?;
-    if value["origin"] == "auto_makefun" {
-        runner.child_slots = Some(Arc::new(Semaphore::new(2)));
-        runner.makefun_child = serde_json::from_value(value["makefun_child"].clone())?;
-    }
-    Ok(())
-}
-
-fn marker(text: &str) -> bool {
+pub(super) fn has_completion_marker(text: &str) -> bool {
     text.lines()
         .any(|line| matches!(line.trim(), "[auto-makefun:none]" | "[auto-makefun:done]"))
 }
 
-impl Automation {
-    // Notification workers do not own the service (that would form an actor cycle).
-    pub fn queue_archive(&self, sid: &str, outcome: &harness_runtime::TurnOutcome) {
-        if outcome.status == RunStatus::Succeeded && marker(&outcome.assistant_text) {
-            self.archives
-                .lock()
-                .unwrap()
-                .push((sid.into(), outcome.run_id.to_string()));
-            self.wake.notify_one();
-        }
-    }
+fn marker(text: &str) -> bool {
+    has_completion_marker(text)
 }
 
 fn command(id: String) -> Value {
@@ -117,6 +109,10 @@ fn command(id: String) -> Value {
 }
 
 // Compute a local wall-clock boundary, including zones with fractional UTC offsets.
+pub(super) fn next_hour_ms(store: &Store, now: i64) -> Result<i64> {
+    next_hour(store, now)
+}
+
 fn next_hour(store: &Store, now: i64) -> Result<i64> {
     let local: i64 = store.read_with(move |db| {
         Ok(db.query_row(
@@ -128,8 +124,10 @@ fn next_hour(store: &Store, now: i64) -> Result<i64> {
     Ok(now + HOUR - (local * 1000 + now % 1000).rem_euclid(HOUR))
 }
 
+// Fixed: do NOT drop due hourly runs if the runtime woke up >5s past the boundary;
+// durable slot claiming in `meta` prevents double-firing the same slot.
 fn due(now: i64, target: i64) -> bool {
-    (0..5000).contains(&(now - target))
+    super::automation::is_due(now, target)
 }
 
 fn running_count(
@@ -198,7 +196,7 @@ impl RuntimeService {
     }
     // Attribute internal commands to the managing device that configured automation.
     // Never turn a settings change into a root grant or store a device token.
-    fn makefun_device(&self) -> Result<Device> {
+    pub(super) fn makefun_device(&self) -> Result<Device> {
         let (mut device, scopes) = self.store.read_with(|db| Ok(db.query_row(
             "SELECT d.id,d.label,d.auth_revision,d.created_at_ms,d.expires_at_ms,d.revoked_at_ms,d.scopes_json
              FROM config_entry c JOIN device d ON d.id=json_extract(c.body_json,'$.makefun_owner')
@@ -421,33 +419,9 @@ impl RuntimeService {
             .collect())
     }
 
+    #[cfg(test)]
     async fn archive_makefun(&self, sid: String, run: String) -> Result<()> {
-        let key = sid.clone();
-        let run_key = run.clone();
-        let seq: Option<i64> = self.store.read_with(move |db| {
-            Ok(db.query_row(
-                "SELECT (SELECT st.last_seq FROM stream st JOIN session s ON st.id=s.id
-             WHERE s.id=?1 AND s.state NOT IN ('archived','deleted') AND s.parent_session_id IS NULL
-             AND json_extract(s.settings_json,'$.origin')='auto_makefun'
-             AND EXISTS(SELECT 1 FROM event i JOIN event r ON r.stream_id=i.stream_id AND r.type='run.started' AND r.run_id=?2
-                AND json_extract(r.payload_json,'$.input_ids[0]')=json_extract(i.payload_json,'$.input_id')
-                WHERE i.stream_id=s.id AND i.type='input.enqueued' AND json_extract(i.payload_json,'$.command_id') GLOB 'makefun-send-*'
-                AND NOT EXISTS(SELECT 1 FROM event u WHERE u.stream_id=s.id AND u.type='input.enqueued' AND u.seq<>i.seq
-                    AND COALESCE(json_extract(u.payload_json,'$.role'),'user')='user')))",
-                (key,run_key),
-                |r| r.get(0),
-            )?)
-        })?;
-        if let Some(seq) = seq {
-            let device = self.makefun_device()?;
-            self.session_archive(
-                &device,
-                json!({"session_id":sid,"expected_seq":seq.to_string(),
-                "archived":true,"command":command(format!("makefun-archive-{run}"))}),
-            )
-            .await?;
-        }
-        Ok(())
+        self.archive_automation_session(sid, run).await
     }
 
     pub(crate) async fn run_makefun(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
@@ -465,26 +439,29 @@ impl RuntimeService {
             if now >= target || target - now > HOUR {
                 target = next_hour(&self.store, now).unwrap_or(now + 30_000);
             }
-            if !self.hot_drain.load(Ordering::Acquire) && !*stop.borrow() && (check || hourly) {
+            if !self.hot_drain.load(Ordering::Acquire) && !*stop.borrow() {
                 let archives = std::mem::take(&mut *state.archives.lock().unwrap());
                 for (sid, run) in archives {
-                    if let Err(e) = self.archive_makefun(sid, run).await {
-                        eprintln!("make.fun archive: {e}");
+                    if let Err(e) = self.archive_automation_session(sid, run).await {
+                        eprintln!("automation archive: {e}");
                     }
                 }
-                let result = async {
-                    if self.claim_makefun(now, hourly)? {
-                        self.launch_makefun().await?;
+                if check || hourly {
+                    let result = async {
+                        if self.claim_makefun(now, hourly)? {
+                            self.launch_makefun().await?;
+                        }
+                        Ok::<_, Error>(())
                     }
-                    Ok::<_, Error>(())
-                }
-                .await;
-                if let Err(e) = result {
-                    if e.message != "MAKEFUN_UNSUPPORTED_ROUTE" {
-                        self.makefun_failure(e.message);
+                    .await;
+                    if let Err(e) = result {
+                        if e.message != "MAKEFUN_UNSUPPORTED_ROUTE" {
+                            self.makefun_failure(e.message);
+                        }
                     }
+                    check = false;
                 }
-                check = false;
+                self.tick_generic_automations(now).await;
             }
             let wait = (target - auth::now_ms()).clamp(1, 30_000) as u64;
             tokio::select! {
@@ -578,7 +555,7 @@ mod tests {
         let runner = f.service.sessions.lock().unwrap()[&sid]
             .session_tool_runner
             .clone();
-        let target = runner.makefun_child.as_ref().unwrap();
+        let target = &runner.child_override.as_ref().unwrap().target;
         assert_eq!(target.model_id, "two");
         assert_eq!(target.default_thinking, ThinkingLevel::Low);
     }

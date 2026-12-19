@@ -70,6 +70,7 @@ impl ProviderRegistry {
             .unwrap_or(harness_providers::DEFAULT_UNKNOWN_MAX_OUTPUT_TOKENS)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_global_default_max_output_tokens(&self, tokens: Option<u64>) -> Result<u64> {
         let store = self.store().ok_or_else(Error::internal)?;
         match tokens {
@@ -102,6 +103,13 @@ impl ProviderRegistry {
         let table = self.capability_table();
         let kind = self.list_entries().into_iter().find(|p| p.id == provider).map(|p| p.kind).unwrap_or_default();
         let canonical = table.resolve(provider, &kind, model).map(|e| e.model_id.as_str()).unwrap_or(model);
+        self.model_max_output_override_for_canonical(provider, model, canonical)
+    }
+
+    pub(crate) fn model_max_output_override_for_canonical(&self, provider: &str, model: &str, canonical: &str) -> Option<u64> {
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
         let pick = |map: &BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>| {
             map.get(provider).and_then(|m| {
                 m.get(model)
@@ -134,6 +142,7 @@ impl ProviderRegistry {
         configured.unwrap_or_else(|| harness_types::features::ContextLimits::default().limit_tokens)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_global_context_window(&self, window: Option<u64>) -> Result<u64> {
         let store = self.store().ok_or_else(Error::internal)?;
         match window {

@@ -388,16 +388,15 @@ impl Dispatcher {
         let encoded = serde_json::to_vec(&block)?.len();
         if encoded > ROW_BYTES { return Err(budget()); }
         let rev = decimal(&block.rev)?;
-        let mut append_since = rev;
-        let mut state = self.state.lock().expect("dispatcher");
-        if let Some(old) = state.live.get(&block.message_id) {
-            if block.text.starts_with(&old.text) && block.reasoning.starts_with(&old.reasoning) {
-                append_since = old.append_since;
-            }
-            if old.session_id != block.session_id || decimal(&old.rev)? >= rev {
-                return Err(Error::invalid());
+        {
+            let state = self.state.lock().expect("dispatcher");
+            if let Some(old) = state.live.get(&block.message_id) {
+                if old.session_id != block.session_id || decimal(&old.rev)? >= rev {
+                    return Err(Error::invalid());
+                }
             }
         }
+        // Release Dispatcher::state before SQLite read so concurrent live frames / subscribers never stall on I/O.
         // 只查询完成存在性，不物化历史载荷或永久积累完成 ID / Query only finalization existence, without payload history or a permanent ID cache.
         let id = block.message_id.clone();
         let stream = block.session_id.clone();
@@ -407,6 +406,16 @@ impl Dispatcher {
         })?;
         if finalized {
             return Err(Error::invalid());
+        }
+        let mut append_since = rev;
+        let mut state = self.state.lock().expect("dispatcher");
+        if let Some(old) = state.live.get(&block.message_id) {
+            if old.session_id != block.session_id || decimal(&old.rev)? >= rev {
+                return Err(Error::invalid());
+            }
+            if block.text.starts_with(&old.text) && block.reasoning.starts_with(&old.reasoning) {
+                append_since = old.append_since;
+            }
         }
         state.live.insert(block.message_id.clone(), Arc::new(LiveFrame { block, append_since, encoded }));
         drop(state);
@@ -485,20 +494,25 @@ impl Dispatcher {
         })?;
         Ok(())
     }
-    fn cut(&self, state: &mut State) -> Result<(u64, u64)> {
+    fn cut(&self, force_fresh: bool) -> Result<(u64, u64)> {
         let generation = self.store.write_generation();
-        if let Some((version, at, high, floor)) = state.cut {
-            // Also refresh occasionally for writers on independent connections.
-            if version == generation && at.elapsed() < std::time::Duration::from_secs(2) {
-                return Ok((high, floor));
+        let active: Vec<_> = {
+            let mut state = self.state.lock().expect("dispatcher");
+            if force_fresh {
+                state.cut = None;
+            } else if let Some((version, at, high, floor)) = state.cut {
+                // Also refresh occasionally for writers on independent connections.
+                if version == generation && at.elapsed() < std::time::Duration::from_secs(2) {
+                    return Ok((high, floor));
+                }
             }
-        }
-        let active: Vec<_> = state
-            .live
-            .values()
-            .map(|b| (b.session_id.clone(), b.message_id.clone()))
-            .collect();
-        // Read-only consistent snapshot avoids taking an IMMEDIATE write lock on every poll/commit.
+            state
+                .live
+                .values()
+                .map(|b| (b.session_id.clone(), b.message_id.clone()))
+                .collect()
+        };
+        // Read-only consistent snapshot runs completely outside Dispatcher::state lock.
         let (h, floor, retired) = self.store.read_with(move |c| {
             let snapshot = c.unchecked_transaction()?;
             let h: u64 = snapshot.query_row(
@@ -518,6 +532,7 @@ impl Dispatcher {
             }
             Ok((h, floor, retired))
         })?;
+        let mut state = self.state.lock().expect("dispatcher");
         for id in retired {
             state.live.remove(&id);
         }
@@ -600,9 +615,8 @@ impl Dispatcher {
             note_seqs: None,
             metrics: ReplayMetrics::default(),
         };
-        let mut state = self.state.lock().expect("dispatcher");
-        state.cut = None; // A new subscription always takes a fresh durable cut.
-        let (h, floor) = self.cut(&mut state)?;
+        // A new subscription always takes a fresh durable cut (outside Dispatcher::state lock).
+        let (h, floor) = self.cut(true)?;
         // 先验证切点/游标，验证通过前不读取任何事件正文 / Validate cut/cursor before reading any event bodies.
         let (mode, after) = match request.mode.as_str() {
             "baseline" => {
@@ -645,7 +659,10 @@ impl Dispatcher {
         } else { None };
         subscription.through = after;
         // Retain the durable cut, but refresh ephemeral live snapshots on a new socket.
-        let live = Self::freeze_live(&state, &subscription, false)?;
+        let live = {
+            let state = self.state.lock().expect("dispatcher");
+            Self::freeze_live(&state, &subscription, false)?
+        };
         let cut = continuation.as_ref().map_or(h, |cp| cp.cut);
         subscription.pending = Some(Pending {
             cut,
@@ -659,7 +676,6 @@ impl Dispatcher {
             empty_baseline: mode == Mode::Baseline,
             continued_baseline: continuation.is_some(),
         });
-        drop(state);
         let notifications = self.advance(&mut subscription)?;
         Ok(Replay {
             acceptance: json!({"subscription_key":key,"mode":request.mode,"cut_gseq":cut.to_string()}),
@@ -754,9 +770,14 @@ impl Dispatcher {
         Ok(cache.as_ref().expect("note seqs cached").all.range(..=through).copied().collect())
     }
     pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
-        self.project_event_with(event,&mut None)
+        self.project_event_with(event,&mut None, None)
     }
-    fn project_event_with(&self,event:&mut Value,note_seqs:&mut Option<NoteSeqs>)->Result<()> {
+    fn project_event_with(
+        &self,
+        event: &mut Value,
+        note_seqs: &mut Option<NoteSeqs>,
+        mut batch_cache: Option<&mut crate::message_projection::ProjectionBatchCache>,
+    ) -> Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
             crate::prefetch_contract::project(&kind,&mut event["data"]);
             if kind=="session.created" && event["data"]["backend"]=="claude-bridge" {
@@ -769,11 +790,14 @@ impl Dispatcher {
                 }
             }
             if let Some(id) = event["data"]["message_id"].as_str() {
-                let canonical: Option<String> = self.store.read_with(|c| {
-                    let mut q=c.prepare("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1")?;
-                    let mut rows=q.query([id])?;
-                    Ok(if let Some(r)=rows.next()? {Some(r.get(0)?)} else {None})
-                })?;
+                let canonical: Option<String> = match batch_cache.as_deref_mut() {
+                    Some(cache) => cache.resolve_alias(&self.store, id)?,
+                    None => self.store.read_with(|c| {
+                        let mut q=c.prepare_cached("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1")?;
+                        let mut rows=q.query([id])?;
+                        Ok(if let Some(r)=rows.next()? {Some(r.get(0)?)} else {None})
+                    })?,
+                };
                 if let Some(id)=canonical { event["data"]["message_id"]=json!(id); }
             }
             if kind == "input.enqueued" {
@@ -821,7 +845,13 @@ impl Dispatcher {
                     }
                 }
             }
-            if kind=="message.finalized" {let sid=event["stream_id"].as_str().unwrap_or("").to_owned();crate::message_projection::project_message(&self.store,&sid,&mut event["data"])?;}
+            if kind=="message.finalized" {
+                let sid=event["stream_id"].as_str().unwrap_or("").to_owned();
+                match batch_cache {
+                    Some(cache) => crate::message_projection::project_message_cached(&self.store,&sid,&mut event["data"],cache)?,
+                    None => crate::message_projection::project_message(&self.store,&sid,&mut event["data"])?,
+                }
+            }
             if kind == "context.activated" {
                 if let Some(hash) = event["data"]["context_spec_ref"]["blake3"].as_str() {
                     if let Some(bytes) = self.store.get_blob(hash)? {
@@ -1051,11 +1081,13 @@ impl Dispatcher {
         sub.metrics.decoded_bytes += decoded;
         let candidates = events.ok_or_else(budget)?;
         let candidate_count = candidates.len();
+        let mut batch_cache = crate::message_projection::ProjectionBatchCache::default();
+        batch_cache.preload_aliases(&self.store, &candidates)?;
         let mut events = Vec::new();
         let mut projected_bytes = 2;
         let mut delivered = after;
         for mut event in candidates {
-            self.project_event_with(&mut event,&mut sub.note_seqs)?;
+            self.project_event_with(&mut event, &mut sub.note_seqs, Some(&mut batch_cache))?;
             // 大正文和长思考通过有界分块 RPC 按需读取，引用仍保留 / Defer oversized text and reasoning to bounded content chunks, retaining the blob reference.
             bound_message(&mut event)?;
             let size = serde_json::to_vec(&event)?.len() + 1;
@@ -1174,15 +1206,17 @@ impl Dispatcher {
     }
     pub fn poll(&self, sub: &mut Subscription) -> Result<Vec<Value>> {
         if sub.pending.is_none() {
-            let mut state = self.state.lock().expect("dispatcher");
-            let (h, floor) = self.cut(&mut state)?;
+            let (h, floor) = self.cut(false)?;
             if sub.through < floor.saturating_sub(1) {
                 return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
             }
             if h < sub.through {
                 return Err(Error::rpc(-32011, "RESET_REQUIRED"));
             }
-            let live = Self::freeze_live(&state, sub, true)?;
+            let live = {
+                let state = self.state.lock().expect("dispatcher");
+                Self::freeze_live(&state, sub, true)?
+            };
             sub.pending = Some(Pending {
                 cut: h,
                 after: sub.through,

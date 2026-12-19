@@ -1,7 +1,140 @@
 //! Browser-safe user text and reasoning provenance shared by live, paged and history reads.
+use std::collections::{HashMap, HashSet};
 use crate::{Result,Error};
 use harness_store::Store;
 use serde_json::{Value,json};
+
+const INLINE_PARTS_BYTES: usize = 16 * 1024;
+
+/// Per-replay-batch cache eliminating O(N²) per-message `event` scans and per-event `message_alias` lookups.
+#[derive(Default)]
+pub(crate) struct ProjectionBatchCache {
+    inputs_by_stream: HashMap<String, HashMap<String, String>>,
+    parts_by_stream: HashMap<String, HashMap<String, Option<Vec<Value>>>>,
+    aliases: HashMap<String, Option<String>>,
+}
+
+impl ProjectionBatchCache {
+    /// Preload `message_alias` mappings for all `message_id`s present in a replay batch in one read.
+    pub(crate) fn preload_aliases(&mut self, store: &Store, events: &[Value]) -> Result<()> {
+        let mut missing: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for ev in events {
+            if let Some(id) = ev["data"]["message_id"].as_str() {
+                if !self.aliases.contains_key(id) && seen.insert(id) {
+                    missing.push(id.to_owned());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let ids_json = serde_json::to_string(&missing)?;
+        let rows: Vec<(String, String)> = store.read_with(move |c| {
+            let mut q = c.prepare_cached(
+                "SELECT duplicate_id, canonical_id FROM message_alias WHERE duplicate_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mapped = q.query_map([&ids_json], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(mapped.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        for id in missing {
+            self.aliases.insert(id, None);
+        }
+        for (dup, canon) in rows {
+            self.aliases.insert(dup, Some(canon));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_alias(&mut self, store: &Store, id: &str) -> Result<Option<String>> {
+        if let Some(hit) = self.aliases.get(id) {
+            return Ok(hit.clone());
+        }
+        let canonical: Option<String> = store.read_with(|c| {
+            let mut q = c.prepare_cached("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1")?;
+            let mut rows = q.query([id])?;
+            Ok(if let Some(r) = rows.next()? { Some(r.get(0)?) } else { None })
+        })?;
+        self.aliases.insert(id.to_owned(), canonical.clone());
+        Ok(canonical)
+    }
+
+    fn ensure_inputs(&mut self, store: &Store, sid: &str) -> Result<&HashMap<String, String>> {
+        if !self.inputs_by_stream.contains_key(sid) {
+            let sid_owned = sid.to_owned();
+            let map = store.read_with(move |c| {
+                let mut q = c.prepare_cached(
+                    "SELECT payload_json FROM event INDEXED BY event_stream_type_seq WHERE stream_id=?1 AND type='input.enqueued' ORDER BY seq",
+                )?;
+                let mut rows = q.query([&sid_owned])?;
+                let mut by_msg: HashMap<String, String> = HashMap::new();
+                while let Some(row) = rows.next()? {
+                    let raw: String = row.get(0)?;
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(mid) = val["message_id"].as_str() {
+                            by_msg.entry(mid.to_owned()).or_insert(raw);
+                        }
+                    }
+                }
+                Ok(by_msg)
+            })?;
+            self.inputs_by_stream.insert(sid.to_owned(), map);
+        }
+        Ok(self.inputs_by_stream.get(sid).expect("inputs loaded"))
+    }
+
+    fn ensure_parts(&mut self, store: &Store, sid: &str) -> Result<&HashMap<String, Option<Vec<Value>>>> {
+        if !self.parts_by_stream.contains_key(sid) {
+            let sid_owned = sid.to_owned();
+            let map = store.read_with(move |c| {
+                let mut q = c.prepare_cached(
+                    "SELECT seq,gseq,part_boundaries IS NOT NULL,json_remove(payload_json,'$.text') FROM event INDEXED BY event_stream_type_seq WHERE stream_id=?1 AND type='message.part' ORDER BY seq",
+                )?;
+                let mut rows = q.query([&sid_owned])?;
+                // Track (Some(parts), bytes) or (None, _) once INLINE_PARTS_BYTES is exceeded.
+                let mut acc: HashMap<String, (Option<Vec<Value>>, usize)> = HashMap::new();
+                while let Some(row) = rows.next()? {
+                    let seq: u64 = row.get(0)?;
+                    let gseq: u64 = row.get(1)?;
+                    let packed: bool = row.get(2)?;
+                    let raw: String = row.get(3)?;
+                    let mut part: Value = serde_json::from_str(&raw)?;
+                    let Some(mid) = part["message_id"].as_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    let entry = acc.entry(mid).or_insert_with(|| (Some(Vec::new()), 2));
+                    if entry.0.is_none() {
+                        continue;
+                    }
+                    let first = harness_store::part_compaction::first_seq(seq, gseq, packed, &part)?;
+                    if packed {
+                        if let Some(data) = part.as_object_mut() {
+                            data.remove("coalesced_from_gseq");
+                        }
+                    }
+                    let parts = entry.0.as_mut().expect("checked");
+                    let mut overflowed = false;
+                    for s in first..=seq {
+                        part["seq"] = json!(s.to_string());
+                        entry.1 += serde_json::to_vec(&part)?.len() + 1;
+                        if entry.1 > INLINE_PARTS_BYTES {
+                            overflowed = true;
+                            break;
+                        }
+                        parts.push(part.clone());
+                    }
+                    if overflowed {
+                        entry.0 = None;
+                    }
+                }
+                Ok(acc.into_iter().map(|(k, (v, _))| (k, v)).collect())
+            })?;
+            self.parts_by_stream.insert(sid.to_owned(), map);
+        }
+        Ok(self.parts_by_stream.get(sid).expect("parts loaded"))
+    }
+}
+
 pub(crate) fn thinking_status(tokens:Option<u64>,reasoning:&str)->&'static str {
     if !reasoning.trim().is_empty(){"returned"}else{match tokens {Some(0)=>"not_thought",Some(_)=>"text_unavailable",None=>"unknown"}}
 }
@@ -23,27 +156,65 @@ pub(crate) fn project_input(store:&Store,data:&mut Value)->Result<()> {
     // Full original is fetched via message.content; no model-expanded prompt is exposed.
     Ok(())
 }
+fn apply_user_projection(store: &Store, data: &mut Value, input_raw: Option<&str>) -> Result<()> {
+    if let Some(raw) = input_raw {
+        let input: Value = serde_json::from_str(raw)?;
+        data["text"] = json!(display_text(store, &input)?);
+        data["attachments"] = input["attachments"].as_array().map(|a| json!(a)).unwrap_or_else(|| json!([]));
+        if input["role"] == "system_notification" {
+            data["role"] = json!("system_notification");
+            data["notification"] = input["notification"].clone();
+        }
+    } else if data["role"] == "system_notification" {
+        data["text"] = data["notification"]["summary"].clone();
+    }
+    Ok(())
+}
+fn apply_assistant_parts(data: &mut Value, parts: Option<Vec<Value>>) {
+    data["order_source"] = json!(if parts.as_ref().is_some_and(Vec::is_empty) {
+        "legacy_aggregated"
+    } else {
+        "durable_parts"
+    });
+    if let Some(parts) = parts {
+        data["parts"] = json!(parts);
+    } else {
+        if let Some(object) = data.as_object_mut() {
+            object.remove("parts");
+        }
+        data["parts_deferred"] = json!(true);
+    }
+}
+pub(crate) fn project_message_cached(
+    store: &Store,
+    sid: &str,
+    data: &mut Value,
+    cache: &mut ProjectionBatchCache,
+) -> Result<()> {
+    let id = data["message_id"].as_str().ok_or_else(Error::invalid)?.to_owned();
+    if data["role"] == "user" || data["role"] == "system_notification" {
+        let raw = cache.ensure_inputs(store, sid)?.get(&id).cloned();
+        apply_user_projection(store, data, raw.as_deref())?;
+    } else if data["role"] == "assistant" {
+        data["thinking_status"] = json!(thinking_status(
+            data["raw_thinking_tokens"].as_u64(),
+            data["reasoning"].as_str().unwrap_or(""),
+        ));
+        let parts = match cache.ensure_parts(store, sid)?.get(&id) {
+            Some(entry) => entry.clone(),
+            None => Some(Vec::new()),
+        };
+        apply_assistant_parts(data, parts);
+    }
+    Ok(())
+}
 pub(crate) fn project_message(store:&Store,sid:&str,data:&mut Value)->Result<()> {
     let id=data["message_id"].as_str().ok_or_else(Error::invalid)?.to_owned();
     if data["role"]=="user" || data["role"]=="system_notification" {
         let input=store.read_with(|c|Ok(c.query_row("SELECT payload_json FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1",(sid,&id),|r|r.get::<_,String>(0)).ok()))?;
-        if let Some(raw)=input {
-            let input:Value=serde_json::from_str(&raw)?;
-            data["text"]=json!(display_text(store,&input)?);
-            data["attachments"]=input["attachments"].as_array().map(|a|json!(a)).unwrap_or_else(||json!([]));
-            if input["role"] == "system_notification" {
-                data["role"] = json!("system_notification");
-                data["notification"] = input["notification"].clone();
-            }
-        } else if data["role"] == "system_notification" {
-            data["text"] = data["notification"]["summary"].clone();
-        }
+        apply_user_projection(store, data, input.as_deref())?;
     } else if data["role"]=="assistant" {
         data["thinking_status"]=json!(thinking_status(data["raw_thinking_tokens"].as_u64(),data["reasoning"].as_str().unwrap_or("")));
-        // This index duplicates durable message.part events for older consumers.
-        // Keep small indexes inline, but never make terminal delivery depend on
-        // the number of chunks in a turn. The timeline retains every chunk.
-        const INLINE_PARTS_BYTES: usize = 16 * 1024;
         let parts = store.read_with(|c| {
             let mut q = c.prepare("SELECT seq,gseq,part_boundaries IS NOT NULL,json_remove(payload_json,'$.text') FROM event WHERE stream_id=?1 AND type='message.part' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq")?;
             let mut rows = q.query((sid, &id))?;
@@ -66,19 +237,7 @@ pub(crate) fn project_message(store:&Store,sid:&str,data:&mut Value)->Result<()>
             }
             Ok(Some(parts))
         })?;
-        data["order_source"] = json!(if parts.as_ref().is_some_and(Vec::is_empty) {
-            "legacy_aggregated"
-        } else {
-            "durable_parts"
-        });
-        if let Some(parts) = parts {
-            data["parts"] = json!(parts);
-        } else {
-            if let Some(object) = data.as_object_mut() {
-                object.remove("parts");
-            }
-            data["parts_deferred"] = json!(true);
-        }
+        apply_assistant_parts(data, parts);
     }
     Ok(())
 }

@@ -36,10 +36,11 @@ macro_rules! handler {
     };
 }
 
+mod automation;
 mod catalog;
 mod decision;
 mod devices;
-mod history;
+pub(crate) mod history;
 mod keepalive;
 mod mcp;
 mod metering;
@@ -50,6 +51,7 @@ mod settings;
 mod transport;
 mod turns;
 mod unwired;
+mod workbench;
 
 pub(crate) use registry::dispatch;
 
@@ -112,7 +114,7 @@ pub(crate) async fn interrupt_http(
     let auth = server.auth.clone();
     let device = crate::blocking(move || {
         let device = auth.cookie_session(&headers, ingress, auth::now_ms())?;
-        if auth::single(&headers, "x-harness-csrf")? != Some(auth.csrf(&device).as_str()) {
+        if !auth::constant_time_eq_opt(auth::single(&headers, "x-harness-csrf")?, &auth.csrf(&device)) {
             return Err(Error::forbidden());
         }
         Ok(device)
@@ -313,7 +315,8 @@ fn is_parallel_read(method: &str) -> bool {
     matches!(
         method,
         "session.list" | "session.subagents" | "usage.get" | "usage.receipt" | "session.events" | "history.search"
-        | "ledger.evidence" | "tool.content" | "message.content" | "provider.list" | "tier.list" | "permission.inbox"
+        | "ledger.evidence" | "ledger.get" | "job.list" | "job.get" | "daemon.list" | "automation.list"
+        | "tool.content" | "message.content" | "provider.list" | "tier.list" | "permission.inbox"
     )
 }
 
@@ -381,6 +384,8 @@ async fn run(socket: WebSocket, server: Server, device: Device) {
     if let Err(reason) = result {
         conn.close(reason, frames_received.load(Ordering::Relaxed)).await;
     }
+    drop(conn);
+    server.auth.prune_disconnected(&device.id);
 }
 
 // Read independently of the writer so replay/backpressure cannot delay an

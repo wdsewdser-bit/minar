@@ -839,7 +839,7 @@ async fn logout(
     let device = server
         .auth
         .authenticate(&headers, origin.as_deref(), ingress, auth::now_ms())?;
-    if auth::single(&headers, "x-harness-csrf")? != Some(server.auth.csrf(&device).as_str()) {
+    if !auth::constant_time_eq_opt(auth::single(&headers, "x-harness-csrf")?, &server.auth.csrf(&device)) {
         return Err(Error::forbidden());
     }
     server.auth.revoke_session(&device.id, auth::now_ms())?;

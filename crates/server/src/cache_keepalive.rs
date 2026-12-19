@@ -94,6 +94,7 @@ pub(crate) struct State {
     /// Quota wrap-up notices waiting for a running subagent's next tool result.
     pub child_quota_notes: Arc<Mutex<HashMap<String, String>>>,
     pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    pub child_task_gens: Mutex<HashMap<String, u64>>,
     pub settings: Mutex<Settings>,
     pub native: Mutex<HashMap<String, NativeBaseline>>,
     pub status: Mutex<HashMap<String, Value>>,
@@ -136,6 +137,7 @@ impl Default for State {
             child_parents: Default::default(),
             child_quota_notes: Default::default(),
             child_tasks: Default::default(),
+            child_task_gens: Default::default(),
             // Haiku 5.5 acceptance 2026-11-17: original unchanged, read=43873/write=0,
             // next real read=43877. No private interface or original-session writes.
             claude_verified: std::sync::atomic::AtomicBool::new(true),
@@ -424,6 +426,11 @@ impl ProviderRegistry {
             h.abort();
         }
         self.cache_keepalive
+            .child_task_gens
+            .lock()
+            .expect("child task gens")
+            .clear();
+        self.cache_keepalive
             .children
             .lock()
             .expect("children")
@@ -433,6 +440,7 @@ impl ProviderRegistry {
         self.invalidate_keeper(id);
         let state = &self.cache_keepalive;
         if let Some(task) = state.child_tasks.lock().expect("child tasks").remove(id) { task.abort(); }
+        state.child_task_gens.lock().expect("child task gens").remove(id);
         state.children.lock().expect("children").remove(id);
         state.child_parents.lock().expect("child parents").remove(id);
         state.native.lock().expect("native").remove(id);
@@ -448,6 +456,7 @@ impl ProviderRegistry {
         if let Some(task) = self.cache_keepalive.child_tasks.lock().expect("child tasks").remove(id) {
             task.abort();
         }
+        self.cache_keepalive.child_task_gens.lock().expect("child task gens").remove(id);
     }
 
     pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
@@ -578,6 +587,8 @@ impl ProviderRegistry {
     }
 
     fn spawn_child_keeper(self: &Arc<Self>, request: PreparedRequest, mut keeper: Keeper) {
+        static CHILD_KEEPER_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let gen = CHILD_KEEPER_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let quota_only = self.store().is_some_and(|store| store.read_with(|db|
             harness_store::team::kind_for_card(db, request.session_id.as_str()))
             .ok().flatten() == Some(harness_store::team::TeamKind::Resident));
@@ -620,18 +631,48 @@ impl ProviderRegistry {
                 harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
             }
             if let Some(r) = weak.upgrade() {
-                // A real resumed run owns its newly registered bridge; never close it here.
-                if !r.cache_keepalive.active_subagents.lock().expect("active subagents").contains(&id) {
-                    r.agy_mcp().unregister_session(&id);
-                    if let Some(b) = r.claude_bridge() { b.close_session(&id); }
-                    if let Some(b) = r.agy_bridge() { b.close_session(&id); }
+                // Only clean up if this generation is still the registered keeper for `id`
+                // (never clobber a newer resumed run or replacement keeper).
+                let is_current = {
+                    let mut gens = r.cache_keepalive.child_task_gens.lock().expect("child task gens");
+                    if gens.get(&id).copied() == Some(gen) {
+                        gens.remove(&id);
+                        r.cache_keepalive.child_tasks.lock().expect("tasks").remove(&id);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if is_current {
+                    // A real resumed run owns its newly registered bridge; never close it here.
+                    if !r.cache_keepalive.active_subagents.lock().expect("active subagents").contains(&id) {
+                        r.agy_mcp().unregister_session(&id);
+                        if let Some(b) = r.claude_bridge() { b.close_session(&id); }
+                        if let Some(b) = r.agy_bridge() { b.close_session(&id); }
+                    }
+                    r.cache_keepalive.native.lock().expect("native").remove(&id);
+                    r.cache_keepalive.parents.lock().expect("cache parents").remove(&id);
+                    r.cache_keepalive.children.lock().expect("children").remove(&id);
+                    r.cache_keepalive.child_parents.lock().expect("child parents").remove(&id);
+                    r.cache_keepalive.child_quota_notes.lock().expect("child quota notes").remove(&id);
                 }
-                r.cache_keepalive.native.lock().expect("native").remove(&id);
-                r.cache_keepalive.parents.lock().expect("cache parents").remove(&id);
-                r.cache_keepalive.child_tasks.lock().expect("tasks").remove(&id);
             }
         });
-        self.cache_keepalive.child_tasks.lock().expect("child tasks").insert(task_id, h);
+        {
+            let mut gens = self.cache_keepalive.child_task_gens.lock().expect("child task gens");
+            let mut tasks = self.cache_keepalive.child_tasks.lock().expect("child tasks");
+            tasks.retain(|k, existing| {
+                let keep = !existing.is_finished();
+                if !keep {
+                    gens.remove(k);
+                }
+                keep
+            });
+            gens.insert(task_id.clone(), gen);
+            if let Some(prev) = tasks.insert(task_id, h) {
+                prev.abort();
+            }
+        }
         let _ = go.send(());
     }
     pub fn cache_keepalive_get(&self) -> Value {

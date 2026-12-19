@@ -25,16 +25,36 @@ impl RuleScope {
         };
         let (directory, command_prefix) = (get("directory")?, get("command_prefix")?);
         if directory.is_empty() == command_prefix.is_empty() { return Err(Error::invalid()); }
-        if !directory.is_empty() && !std::path::Path::new(&directory).is_absolute() { return Err(Error::invalid()); }
+        if !directory.is_empty() {
+            let p = std::path::Path::new(&directory);
+            if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+                return Err(Error::invalid());
+            }
+        }
         Ok(Self { directory, command_prefix })
     }
 }
 
-/// The resources an approval request (and a scoped always-rule) is evaluated against.
-pub(super) fn approval_resources(input: &Value) -> Value {
+/// Resolve relative `input["path"]` (or `input["repo"]`) against the session workspace so
+/// directory-scoped always rules match relative tool paths and can canonicalize symlinks.
+pub(super) fn approval_resources_in_workspace(
+    input: &Value,
+    workspace_root: Option<&std::path::Path>,
+) -> Value {
+    if let Some(path_val) = input.get("path").or_else(|| input.get("repo")) {
+        if let Some(raw) = path_val.as_str() {
+            let resolved = match workspace_root {
+                Some(root) if !std::path::Path::new(raw).is_absolute() => {
+                    root.join(raw).to_string_lossy().into_owned()
+                }
+                _ => raw.to_owned(),
+            };
+            return json!([resolved]);
+        }
+        return if path_val.is_array() { path_val.clone() } else { json!([path_val]) };
+    }
     input
-        .get("path")
-        .or_else(|| input.get("cmd"))
+        .get("cmd")
         .or_else(|| input.get("targets"))
         .cloned()
         .map(|v| if v.is_array() { v } else { json!([v]) })
@@ -43,20 +63,69 @@ pub(super) fn approval_resources(input: &Value) -> Value {
 
 const COMMAND_CHAIN_CHARS: &[char] = &[';', '&', '|', '`', '$', '<', '>', '\n', '\r', '(', ')', '{', '}'];
 
+fn strip_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if !rest.starts_with("UNC\\") {
+                return std::path::PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+/// Canonicalize an absolute path (resolving symlinks on the target or nearest existing ancestor).
+/// Fails closed (returns `None`) if the path contains `..` or hits a dangling/unresolvable symlink.
+fn canonicalize_scope_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let mut current = path.to_path_buf();
+    let mut tail = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => {
+                // Existing path or symlink: must canonicalize cleanly (rejects dangling symlinks).
+                let mut resolved = strip_windows_verbatim(std::fs::canonicalize(&current).ok()?);
+                for part in tail.into_iter().rev() {
+                    resolved.push(part);
+                }
+                return Some(resolved);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let name = current.file_name()?.to_os_string();
+                tail.push(name);
+                if !current.pop() {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
 /// A scoped rule matches one approval resource. A command prefix matches whole words and never a
-/// command that chains or substitutes other commands; a directory matches paths below it.
+/// command that chains or substitutes other commands; a directory matches canonicalized paths below it.
 fn scoped_rule_matches(directory: &str, prefix: &str, item: &str) -> bool {
     if !prefix.is_empty() {
         let item = item.trim();
         return !item.contains(COMMAND_CHAIN_CHARS)
             && (item == prefix || item.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(char::is_whitespace)));
     }
-    let path = std::path::Path::new(item);
-    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) { return false; }
-    let norm = |p: &std::path::Path| -> std::path::PathBuf {
-        if cfg!(windows) { std::path::PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p.to_path_buf() }
+    let Some(path) = canonicalize_scope_path(std::path::Path::new(item)) else {
+        return false;
     };
-    norm(path).starts_with(norm(std::path::Path::new(directory)))
+    let Some(dir) = canonicalize_scope_path(std::path::Path::new(directory)) else {
+        return false;
+    };
+    let norm = |p: std::path::PathBuf| -> std::path::PathBuf {
+        if cfg!(windows) { std::path::PathBuf::from(p.to_string_lossy().to_lowercase()) } else { p }
+    };
+    norm(path).starts_with(norm(dir))
 }
 
 impl PermissionDecisionKind {
@@ -72,6 +141,10 @@ impl PermissionDecisionKind {
 impl PermissionManager {
     pub fn new(dispatcher: Dispatcher) -> Self {
         Self::with_clock(dispatcher, Arc::new(harness_types::SystemClock))
+    }
+
+    pub(super) fn dispatcher(&self) -> &Dispatcher {
+        &self.dispatcher
     }
 
     pub fn with_clock(dispatcher: Dispatcher, clock: Arc<dyn harness_types::Clock>) -> Self {
@@ -181,10 +254,23 @@ impl PermissionManager {
     }
 
     pub(super) fn restore_hot_always_rules(&self, rules: BTreeSet<(String, String)>) {
-        *self.always_rules.lock().expect("always_rules") = rules
-            .into_iter()
-            .map(|(sid, action)| (sid, canonical_permission_action(&action).to_owned()))
-            .collect();
+        self.always_rules.lock().expect("always_rules").extend(
+            rules
+                .into_iter()
+                .map(|(sid, action)| (sid, canonical_permission_action(&action).to_owned())),
+        );
+    }
+
+    pub(super) fn hot_scoped_rules(&self) -> BTreeSet<(String, String, String, String)> {
+        self.scoped_rules.lock().expect("scoped_rules").clone()
+    }
+
+    pub(super) fn restore_hot_scoped_rules(&self, rules: BTreeSet<(String, String, String, String)>) {
+        self.scoped_rules.lock().expect("scoped_rules").extend(
+            rules.into_iter().map(|(sid, action, dir, prefix)| {
+                (sid, canonical_permission_action(&action).to_owned(), dir, prefix)
+            }),
+        );
     }
 
     // The authoritative receipt lives in permission.resolved and command_dedupe.
@@ -398,43 +484,98 @@ impl PermissionManager {
         by: Option<&str>,
         scope: Option<&RuleScope>,
     ) -> Result<u64> {
+        let (seq, _) = self.record_resolution_inner(id, entry, decision, reason, by, scope, None)?;
+        Ok(seq)
+    }
+
+    fn record_resolution_inner(
+        &self,
+        id: &str,
+        entry: &mut PendingPermission,
+        decision: PermissionDecisionKind,
+        reason: &str,
+        by: Option<&str>,
+        scope: Option<&RuleScope>,
+        cmd: Option<IdempotentCommand>,
+    ) -> Result<(u64, Option<Value>)> {
         let mut payload = json!({"permission_id":id,"decision":decision.as_str(),"reason":reason});
         if let Some(device) = by {
             payload["by_device_id"] = json!(device);
         }
-        // A failed append must leave the waiter, the rule, and the applied status untouched.
-        let seq = append_internal_event(
-            &self.dispatcher,
-            &entry.session_id,
-            "permission.resolved",
-            None,
-            payload,
-            None,
-            self.clock.now_ms(),
-        )?;
+        let sid = entry.session_id.clone();
+        let now = self.clock.now_ms();
+        let evt_id = format!("evt_{}", auth::random_secret()?);
+        let payload_str = serde_json::to_string(&payload)?;
+        let action = canonical_permission_action(&entry.action).to_owned();
+        let (dir, prefix) = scope.map_or((String::new(), String::new()), |s| {
+            (s.directory.clone(), s.command_prefix.clone())
+        });
+        let is_always = decision == PermissionDecisionKind::Always;
+        let persist_rule = is_always && self.store.is_some();
+        let status_label = if reason == "timeout" { "already_resolved" } else { "applied" };
+        let decision_str = decision.as_str().to_owned();
+        let action_for_tx = action.clone();
+        let dir_for_tx = dir.clone();
+        let prefix_for_tx = prefix.clone();
+
+        // Single atomic transaction: dedupe check + permission.resolved event + always rule + dedupe insert.
+        // A failed append leaves the waiter, in-memory rules, and command_dedupe untouched.
+        let (seq, replayed_or_acceptance): (u64, Option<Value>) = self.dispatcher.commit(move |store| {
+            store
+                .write_with(move |tx, _| {
+                    if let Some(ref c) = cmd {
+                        if let Some(prev) = query_dedupe_in_tx!(tx, c)? {
+                            return Ok((0u64, Some(prev)));
+                        }
+                    }
+                    let current_seq: i64 = tx.query_row(
+                        "SELECT last_seq FROM stream WHERE id = ?1",
+                        [&sid],
+                        |r| r.get(0),
+                    )?;
+                    let next_seq = current_seq + 1;
+                    tx.execute(
+                        "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                        (next_seq, &sid),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO event (
+                            event_id, stream_id, seq, type, event_version, at_ms,
+                            operation_id, run_id, payload_json
+                         ) VALUES (?1, ?2, ?3, 'permission.resolved', 1, ?4, NULL, NULL, ?5)",
+                        (&evt_id, &sid, next_seq, now, &payload_str),
+                    )?;
+                    let gseq = tx.last_insert_rowid() as u64;
+                    if persist_rule {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO permission_always_rule(session_id, action, directory, command_prefix, created_at_ms) VALUES (?1,?2,?3,?4,?5)",
+                            (&sid, &action_for_tx, &dir_for_tx, &prefix_for_tx, now),
+                        )?;
+                    }
+                    let acceptance = if let Some(ref c) = cmd {
+                        let acc = json!({"status": status_label, "decision": decision_str, "seq": next_seq.to_string()});
+                        let acc_str = serde_json::to_string(&acc)?;
+                        insert_dedupe_in_tx!(tx, c, gseq, &acc_str)?;
+                        Some(acc)
+                    } else {
+                        None
+                    };
+                    Ok((next_seq as u64, acceptance))
+                })
+                .map_err(Error::from)
+        })?;
+        // If replayed via command_dedupe, do not mutate in-memory permission state a second time.
+        if seq == 0 {
+            return Ok((entry.seq, replayed_or_acceptance));
+        }
         entry.seq = seq;
         entry.resolved_decision = Some(decision.clone());
-        if decision == PermissionDecisionKind::Always {
-            let action = canonical_permission_action(&entry.action).to_owned();
-            let (dir, prefix) = scope.map_or((String::new(), String::new()), |s| (s.directory.clone(), s.command_prefix.clone()));
+        if is_always {
             if dir.is_empty() && prefix.is_empty() {
-                self.always_rules.lock().expect("always_rules").insert((entry.session_id.clone(), action.clone()));
+                self.always_rules.lock().expect("always_rules").insert((entry.session_id.clone(), action));
             } else {
                 self.scoped_rules.lock().expect("scoped_rules")
-                    .insert((entry.session_id.clone(), action.clone(), dir.clone(), prefix.clone()));
-            }
-            if let Some(store) = &self.store {
-                let (sid, now) = (entry.session_id.clone(), self.clock.now_ms());
-                if let Err(error) = store.write_with(move |tx, _| {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO permission_always_rule(session_id, action, directory, command_prefix, created_at_ms) VALUES (?1,?2,?3,?4,?5)",
-                        (&sid, &action, &dir, &prefix, now),
-                    )?;
-                    Ok(())
-                }) {
-                    // The decision stands for this run; it only will not survive a restart.
-                    eprintln!("could not persist always-allow rule for {}: {error}", entry.session_id);
-                }
+                    .insert((entry.session_id.clone(), action, dir, prefix));
             }
         }
         if let Some(tx) = entry.waiter.take() {
@@ -442,7 +583,7 @@ impl PermissionManager {
                 let _ = tx.send(decision);
             }
         }
-        Ok(seq)
+        Ok((seq, replayed_or_acceptance))
     }
 
     fn reject_unresolved(&self, id: &str, reason: &str) {
@@ -485,21 +626,46 @@ impl PermissionManager {
         &self,
         device: &Device,
         permission_id: &str,
+        decision: PermissionDecisionKind,
+        scope: Option<&RuleScope>,
+    ) -> Result<Value> {
+        self.reply_scoped_recorded(device, permission_id, decision, scope, None)
+    }
+
+    pub(super) fn reply_scoped_recorded(
+        &self,
+        device: &Device,
+        permission_id: &str,
         mut decision: PermissionDecisionKind,
         scope: Option<&RuleScope>,
+        cmd: Option<IdempotentCommand>,
     ) -> Result<Value> {
         let mut guard = self.entries.lock().expect("permissions");
         let entry = guard.get_mut(permission_id).ok_or_else(Error::not_found)?;
         if let Some(prev) = &entry.resolved_decision {
-            return Ok(
-                json!({"status":"already_resolved","decision":prev.as_str(),"seq":entry.seq.to_string()}),
-            );
+            let acceptance = json!({"status":"already_resolved","decision":prev.as_str(),"seq":entry.seq.to_string()});
+            if let (Some(store), Some(cmd)) = (&self.store, cmd) {
+                let acceptance_str = serde_json::to_string(&acceptance)?;
+                return Ok(store.write_with(move |tx, _| {
+                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd)? {
+                        return Ok(prev);
+                    }
+                    let gseq: u64 = tx.query_row(
+                        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    insert_dedupe_in_tx!(tx, &cmd, gseq, &acceptance_str)?;
+                    Ok(acceptance)
+                })?);
+            }
+            return Ok(acceptance);
         }
         let expired = self.clock.now_ms() >= entry.expires_at_ms;
         if expired {
             decision = PermissionDecisionKind::Reject;
         }
-        let seq = self.record_resolution(
+        let (seq, acc) = self.record_resolution_inner(
             permission_id,
             entry,
             decision.clone(),
@@ -510,10 +676,11 @@ impl PermissionManager {
                 Some(device.id.as_str())
             },
             scope,
+            cmd,
         )?;
-        Ok(
-            json!({"status":if expired {"already_resolved"} else {"applied"}, "decision":decision.as_str(),"seq":seq.to_string()}),
-        )
+        Ok(acc.unwrap_or_else(|| {
+            json!({"status":if expired {"already_resolved"} else {"applied"}, "decision":decision.as_str(),"seq":seq.to_string()})
+        }))
     }
 }
 
@@ -550,22 +717,7 @@ impl RuntimeService {
                 Some(RuleScope::parse(rule)?)
             }
         };
-        let acceptance = self.permissions.reply_scoped(device, permission_id, decision, scope.as_ref())?;
-        let acceptance_str = serde_json::to_string(&acceptance)?;
-        let cmd_clone = cmd.clone();
-        let out = self.store.write_with(move |tx, _| {
-            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
-                return Ok(prev);
-            }
-            let gseq: u64 = tx.query_row(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
-                [],
-                |r| r.get(0),
-            )?;
-            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
-            Ok(acceptance)
-        })?;
-        Ok(out)
+        self.permissions.reply_scoped_recorded(device, permission_id, decision, scope.as_ref(), Some(cmd))
     }
 }
 
@@ -603,6 +755,82 @@ mod hot_tests {
         restarted.forget_deleted_session(&sid);
         let again = PermissionManager::new(f.service.dispatcher.clone()).with_store(f.service.store.clone());
         assert!(!again.has_always_rule(&sid, "write"));
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_rule_resolves_relative_paths_blocks_symlink_escape_and_merges_hot_deploy() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let ws = tempfile::tempdir().unwrap();
+        let allowed = ws.path().join("src");
+        let outside = ws.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+        let dir_scope = RuleScope::parse(&json!({"directory": allowed.to_string_lossy()})).unwrap();
+        let manager = &f.service.permissions;
+        let (id, _rx, _) = manager.request_permission(&sid, "c-rel", "edit", json!(["src/a.rs"])).unwrap();
+        manager.reply_scoped(&f.admin, &id, PermissionDecisionKind::Always, Some(&dir_scope)).unwrap();
+
+        // Relative path resolved against workspace_root matches directory rule!
+        let rel_res = approval_resources_in_workspace(&json!({"path": "src/nested/new_file.rs"}), Some(ws.path()));
+        assert!(manager.always_allows(&sid, &["edit"], &rel_res));
+        // Path traversal relative to workspace_root is rejected.
+        let escape_res = approval_resources_in_workspace(&json!({"path": "src/../outside/secret.txt"}), Some(ws.path()));
+        assert!(!manager.always_allows(&sid, &["edit"], &escape_res));
+
+        // Symlink inside approved dir pointing outside must be rejected after canonicalization.
+        let link_path = allowed.join("escape_link");
+        #[cfg(unix)]
+        let symlink_ok = std::os::unix::fs::symlink(&outside, &link_path).is_ok();
+        #[cfg(windows)]
+        let symlink_ok = std::os::windows::fs::symlink_dir(&outside, &link_path).is_ok();
+        if symlink_ok {
+            let sym_res = approval_resources_in_workspace(&json!({"path": "src/escape_link/secret.txt"}), Some(ws.path()));
+            assert!(!manager.always_allows(&sid, &["edit"], &sym_res), "symlink escape must not match directory rule");
+        }
+
+        // Hot deploy serializes and merges scoped_rules without clobbering existing rules.
+        let exported = manager.hot_scoped_rules();
+        assert!(!exported.is_empty());
+        let fresh = PermissionManager::new(f.service.dispatcher.clone());
+        let other_scope = RuleScope::parse(&json!({"command_prefix": "cargo check"})).unwrap();
+        let (id2, _rx2, _) = fresh.request_permission(&sid, "c-other", "bash", json!(["cargo check"])).unwrap();
+        fresh.reply_scoped(&f.admin, &id2, PermissionDecisionKind::Always, Some(&other_scope)).unwrap();
+        fresh.restore_hot_scoped_rules(exported);
+        assert!(fresh.always_allows(&sid, &["edit"], &rel_res), "restored directory rule missing");
+        assert!(fresh.always_allows(&sid, &["bash"], &json!(["cargo check"])), "existing scoped rule was clobbered");
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_reply_does_not_commit_dedupe_when_event_append_fails() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let manager = &f.service.permissions;
+        let (id, _rx, _) = manager
+            .request_permission(&sid, "atomic-call", "write", json!(["fixture"]))
+            .unwrap();
+        f.service.store.write_with(|tx, _| {
+            tx.execute_batch("CREATE TRIGGER fail_perm_atomic BEFORE INSERT ON event WHEN NEW.type='permission.resolved' BEGIN SELECT RAISE(ABORT,'boom'); END")?;
+            Ok(())
+        }).unwrap();
+        let cmd = json!({
+            "command": { "id": "perm-atomic-1", "created_at_ms": auth::now_ms() },
+            "permission_id": id,
+            "decision": "always",
+        });
+        assert!(f.service.permission_reply(&f.admin, cmd.clone()).is_err());
+        let dedupe_count: i64 = f.service.store.read_with(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM command_dedupe WHERE command_id='perm-atomic-1'", [], |r| r.get(0))?)
+        }).unwrap();
+        assert_eq!(dedupe_count, 0, "failed permission.reply must not commit command_dedupe");
+        f.service.store.write_with(|tx, _| {
+            tx.execute_batch("DROP TRIGGER fail_perm_atomic")?;
+            Ok(())
+        }).unwrap();
+        let ok = f.service.permission_reply(&f.admin, cmd).unwrap();
+        assert_eq!(ok["status"], "applied");
     }
 
     #[test]
