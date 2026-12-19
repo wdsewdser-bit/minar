@@ -379,6 +379,7 @@ fn finalize_handoff_retained(source: &[Message], mut keep: Vec<bool>) -> Vec<Mes
 pub struct TowerEngine {
     config: ContextAssemblyConfig,
     base_config: ContextAssemblyConfig,
+    routed_base_thresholds: harness_types::features::ContextThresholds,
     feature_handoff_thresholds: (Option<u8>, Option<u8>),
     local_data_bytes: u64,
     resolved_window: Option<u64>,
@@ -393,9 +394,11 @@ pub struct TowerEngine {
 
 impl TowerEngine {
     pub fn new(config: ContextAssemblyConfig) -> Self {
+        let routed_base_thresholds = config.limits.thresholds.clone();
         Self {
             base_config: config.clone(),
             config,
+            routed_base_thresholds,
             feature_handoff_thresholds: (None, None),
             local_data_bytes: 0,
             resolved_window: None,
@@ -408,9 +411,11 @@ impl TowerEngine {
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
+        let routed_base_thresholds = config.limits.thresholds.clone();
         Self {
             base_config: config.clone(),
             config,
+            routed_base_thresholds,
             feature_handoff_thresholds: (None, None),
             local_data_bytes: 0,
             resolved_window: None,
@@ -434,6 +439,7 @@ impl TowerEngine {
     }
 
     fn apply_stored_feature_thresholds(&mut self) {
+        self.config.limits.thresholds = self.routed_base_thresholds.clone();
         let (soft, force) = self.feature_handoff_thresholds;
         if soft.is_none() && force.is_none() {
             return;
@@ -442,7 +448,7 @@ impl TowerEngine {
         f.handoff_soft_remind_percent = soft;
         f.handoff_force_percent = force;
         self.config.limits.thresholds =
-            f.apply_handoff_thresholds(self.config.limits.thresholds.clone());
+            f.apply_handoff_thresholds(self.routed_base_thresholds.clone());
     }
 
     fn effective_limits_for_features(
@@ -450,6 +456,7 @@ impl TowerEngine {
         features: &HarnessFeatures,
     ) -> harness_types::features::ContextLimits {
         let mut limits = self.config.limits.clone();
+        limits.thresholds = self.routed_base_thresholds.clone();
         if features.has_custom_handoff_thresholds() {
             limits.thresholds = features.apply_handoff_thresholds(limits.thresholds);
         }
@@ -475,6 +482,7 @@ impl TowerEngine {
             }
             self.local_data_bytes = local_data_bytes;
         }
+        self.routed_base_thresholds = self.config.limits.thresholds.clone();
         self.apply_stored_feature_thresholds();
     }
 

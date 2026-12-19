@@ -1861,17 +1861,43 @@ async fn configurable_handoff_thresholds_override_model_context_and_reset_withou
     assert!((engine.config().limits.thresholds.force - 0.75).abs() < 1e-9);
 
     // User-configured thresholds override update_model_context cleanly.
-    engine.set_feature_handoff_thresholds(Some(72), Some(88));
+    engine.set_feature_handoff_thresholds(Some(60), Some(80));
     engine.update_model_context(Some(200_000), 0);
-    assert!((engine.config().limits.thresholds.urge - 0.72).abs() < 1e-9);
-    assert!((engine.config().limits.thresholds.force - 0.88).abs() < 1e-9);
+    assert!((engine.config().limits.thresholds.urge - 0.60).abs() < 1e-9);
+    assert!((engine.config().limits.thresholds.force - 0.80).abs() < 1e-9);
     assert!(engine.config().limits.thresholds.hint < engine.config().limits.thresholds.urge);
 
-    // Resetting both to None restores routed default thresholds.
+    // Partial mid-session reset (Some(60), Some(80)) -> (None, Some(80)) WITHOUT re-routing
+    // must immediately restore `urge` to routed default (0.65) while keeping `force` at 0.80!
+    engine.set_feature_handoff_thresholds(None, Some(80));
+    assert!((engine.config().limits.thresholds.urge - 0.65).abs() < 1e-9);
+    assert!((engine.config().limits.thresholds.force - 0.80).abs() < 1e-9);
+
+    // Full mid-session reset (None, Some(80)) -> (None, None) WITHOUT calling update_model_context
+    // must immediately restore routed defaults (0.50 / 0.65 / 0.75) and evaluate_handoff!
     engine.set_feature_handoff_thresholds(None, None);
-    engine.update_model_context(Some(200_000), 0);
+    assert!((engine.config().limits.thresholds.hint - 0.50).abs() < 1e-9);
     assert!((engine.config().limits.thresholds.urge - 0.65).abs() < 1e-9);
     assert!((engine.config().limits.thresholds.force - 0.75).abs() < 1e-9);
+
+    let caps = RequestCapabilities::native_api(3600);
+    let mut custom_features = HarnessFeatures::ultra_saver();
+    custom_features.handoff_soft_remind_percent = Some(60);
+    custom_features.handoff_force_percent = Some(80);
+    // Probe at 77% of effective_limit: under custom force=80% -> Urge; under reset auto force=75% -> ForceHandoff!
+    let effective_limit = engine
+        .evaluate_handoff(0, &HarnessFeatures::ultra_saver(), &caps, None)
+        .effective_limit;
+    let tokens_77pct = (effective_limit * 77) / 100;
+    let custom_decision = engine.evaluate_handoff(tokens_77pct, &custom_features, &caps, None);
+    assert_eq!(custom_decision.action, HandoffAction::Urge);
+    let auto_decision = engine.evaluate_handoff(tokens_77pct, &HarnessFeatures::ultra_saver(), &caps, None);
+    assert_eq!(
+        auto_decision.action,
+        HandoffAction::ForceHandoff {
+            reason: HandoffReason::ForceThreshold
+        }
+    );
 
     // Live actor feature updates for handoff thresholds / image_ttl_turns / enable_tier2_preflight
     // must NOT invalidate the frozen epoch prefix_blake3!
