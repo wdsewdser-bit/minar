@@ -122,6 +122,7 @@ struct SessionMcpRegistration {
     /// Session feature `enable_subagents=false`: no subagent/team tools (unlike `disable_subagent`, keeps native jobs).
     subagents_off: bool,
     skeletal_handoff: bool,
+    keeper_bash_enabled: bool,
     is_subagent: bool,
     catalogs: Arc<Mutex<BoundedCatalogs>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
@@ -332,6 +333,7 @@ impl AgyMcpServer {
                 disable_subagent: false,
                 subagents_off: false,
                 skeletal_handoff: false,
+                keeper_bash_enabled: false,
                 is_subagent: false,
                 catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
@@ -395,6 +397,12 @@ impl AgyMcpServer {
     pub(crate) fn set_skeletal_handoff_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.skeletal_handoff = enabled;
+        }
+    }
+
+    pub(crate) fn set_keeper_bash_enabled(&self, session_id: &str, enabled: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.keeper_bash_enabled = enabled;
         }
     }
 
@@ -662,7 +670,11 @@ impl AgyMcpServer {
             reg.completed = Default::default();
             reg.hot_calls = Default::default();
             reg.turn_cancel = Arc::new(Mutex::new(native));
-            reg.turn_jobs = Some(Arc::new(jobs::TurnJobs::new(run, parent).with_input_control(scope.map(|(_, control)| control))));
+            reg.turn_jobs = Some(Arc::new(
+                jobs::TurnJobs::new(run, parent)
+                    .with_input_control(scope.map(|(_, control)| control))
+                    .with_keeper_bash(reg.keeper_bash_enabled),
+            ));
             reg.window = None;
             reg.api_window = None;
         }

@@ -59,15 +59,21 @@ pub(crate) struct TurnJobs {
     run_id: String,
     parent: CancellationToken,
     pub(super) input_control: Option<Arc<harness_runtime::TurnInputControl>>,
+    pub(super) keeper_bash_enabled: bool,
 }
 
 impl TurnJobs {
     pub(crate) fn new(run_id: String, parent: &CancellationToken) -> Self {
-        Self { run_id, parent: parent.clone(), input_control: None }
+        Self { run_id, parent: parent.clone(), input_control: None, keeper_bash_enabled: false }
     }
 
     pub(crate) fn with_input_control(mut self, input_control: Option<Arc<harness_runtime::TurnInputControl>>) -> Self {
         self.input_control = input_control;
+        self
+    }
+
+    pub(crate) fn with_keeper_bash(mut self, enabled: bool) -> Self {
+        self.keeper_bash_enabled = enabled;
         self
     }
 
@@ -339,6 +345,7 @@ pub(crate) async fn dispatch(
     let queue = QueueWait::default();
     let context = RunningJob { queue: queue.clone(), id: id.clone(), origin: turn.run_id(), execution, progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
     let name_is_run_code = name == "run_code";
+    let name_is_bash = name == "bash";
     let call_id = call_id.clone();
     let name = name.to_owned();
     let mut args = args.clone();
@@ -391,9 +398,10 @@ pub(crate) async fn dispatch(
         // while the tool's end and the foreground limit are still watched.
         let mut refused: u32 = 0;
         let mut retry_reason = "user_steer";
-        // A hot drain moves a foreground run_code to the background only when a keeper owns its guest:
-        // those programs park and migrate. Brain-owned jobs would not survive the handoff, so they stay put.
-        let hot_yield = name_is_run_code && jobs.keeper_for_promotable_run_code(&id).is_some();
+        // A hot drain moves a foreground run_code or keeper-backed bash call to the background
+        // only when a keeper owns its process/guest so it survives handoff cleanly.
+        let hot_yield = (name_is_run_code && jobs.keeper_for_promotable_run_code(&id).is_some())
+            || (name_is_bash && turn.keeper_bash_enabled && jobs.has_durable_owner());
         loop {
             let steered = async {
                 if refused > 0 {

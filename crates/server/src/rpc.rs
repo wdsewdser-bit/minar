@@ -48,6 +48,7 @@ mod registry;
 mod replay;
 mod sessions;
 mod settings;
+mod system;
 mod transport;
 mod turns;
 mod unwired;
@@ -207,11 +208,22 @@ impl Connection<'_> {
             return Err(CloseReason::Protocol);
         }
         if self.gzip && text.len() >= GZIP_THRESHOLD_BYTES {
-            if let Some(compressed) = gzip_payload(text.as_bytes()) {
-                if compressed.len() < text.len() {
+            // Offload synchronous gzip compression (frames up to 4 MiB) off Tokio async workers.
+            let raw_len = text.len();
+            let raw_bytes = text.into_bytes();
+            let (raw_bytes, compressed) = tokio::task::spawn_blocking(move || {
+                let packed = gzip_payload(&raw_bytes);
+                (raw_bytes, packed)
+            })
+            .await
+            .map_err(|_| CloseReason::SendError)?;
+            if let Some(compressed) = compressed {
+                if compressed.len() < raw_len {
                     return self.send_frame(Message::Binary(compressed.into())).await;
                 }
             }
+            let text = String::from_utf8(raw_bytes).map_err(|_| CloseReason::Protocol)?;
+            return self.send_frame(Message::Text(text.into())).await;
         }
         self.send_frame(Message::Text(text.into())).await
     }
@@ -316,7 +328,7 @@ fn is_parallel_read(method: &str) -> bool {
         method,
         "session.list" | "session.subagents" | "usage.get" | "usage.receipt" | "session.events" | "history.search"
         | "ledger.evidence" | "ledger.get" | "job.list" | "job.get" | "daemon.list" | "automation.list"
-        | "tool.content" | "message.content" | "provider.list" | "tier.list" | "permission.inbox"
+        | "system.health" | "tool.content" | "message.content" | "provider.list" | "tier.list" | "permission.inbox"
     )
 }
 

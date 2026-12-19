@@ -305,16 +305,7 @@ impl EndSample {
     }
 }
 
-/// Historical/reconnected clients get the persisted reading with the terminal event.
-pub(crate) fn project_end(store: &Store, event: &mut Value) {
-    let (Some(sid), Some(run)) = (event["stream_id"].as_str(), event["run_id"].as_str()) else {
-        return;
-    };
-    if let Some(data) = load_end(store, sid, run) {
-        event["data"]["quota_reading"] = data;
-    }
-}
-
+#[cfg(test)]
 fn load_end(store: &Store, sid: &str, run: &str) -> Option<Value> {
     let raw: String = store
         .read_with(|c| {

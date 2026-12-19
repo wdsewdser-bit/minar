@@ -107,7 +107,7 @@ impl WorkflowAutomation {
     ) -> Self {
         Self {
             id: AUTO_MAKEFUN_ID.to_owned(),
-            name: "Auto Make.fun".to_owned(),
+            name: "定时自动任务".to_owned(),
             template: "auto_makefun".to_owned(),
             enabled: cfg.enabled,
             schedule: ScheduleSpec::Hourly,
@@ -248,6 +248,9 @@ impl WorkflowAutomation {
         });
         if let Some(ref root) = self.workspace_root {
             obj["workspace_root"] = json!(root);
+        }
+        if let Ok(eff) = self.effective_root() {
+            obj["effective_root"] = json!(eff.to_string_lossy());
         }
         if let Some(ref m) = self.main_model {
             obj["main_model"] = json!(m);
@@ -513,21 +516,59 @@ pub(super) fn configure_runner(runner: &mut SessionToolRunner, settings_raw: &st
         runner.child_override = target.map(|t| ChildRouteOverride {
             target: t,
             slots: Some(2),
-            label: Some("自动 make.fun".to_owned()),
+            label: Some("定时自动任务".to_owned()),
         });
     }
     Ok(())
 }
 
-/// Load all persisted workflow automations, transparently migrating legacy `auto_makefun` config if present.
+/// Sync legacy `config_entry.auto_makefun` changes into `meta['workflow_automations:v1']`
+/// inside an existing SQLite write transaction so legacy RPC clients and `automation.*` stay aligned.
+pub(super) fn sync_legacy_makefun_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    cfg: &auto_makefun::Settings,
+    owner: Option<String>,
+) -> std::result::Result<(), harness_store::StoreError> {
+    let raw_list: Option<String> = tx.query_row(
+        "SELECT (SELECT value_json FROM meta WHERE key = ?1)",
+        [META_AUTOMATIONS_KEY],
+        |r| r.get(0),
+    )?;
+    let mut automations: Vec<WorkflowAutomation> = raw_list
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?
+        .unwrap_or_default();
+    let migrated = WorkflowAutomation::from_makefun_settings(cfg, owner);
+    if let Some(existing) = automations.iter_mut().find(|a| a.id == AUTO_MAKEFUN_ID) {
+        existing.enabled = migrated.enabled;
+        existing.concurrency_limit = migrated.concurrency_limit;
+        existing.workspace_root = migrated.workspace_root;
+        existing.main_model = migrated.main_model;
+        existing.main_effort = migrated.main_effort;
+        existing.subagent_model = migrated.subagent_model;
+        existing.subagent_effort = migrated.subagent_effort;
+        if existing.name == "Auto Make.fun" {
+            existing.name = "定时自动任务".to_owned();
+        }
+        if migrated.owner_device_id.is_some() {
+            existing.owner_device_id = migrated.owner_device_id;
+        }
+    } else {
+        automations.insert(0, migrated);
+    }
+    save_automations_in_tx(tx, &automations)
+}
+
+/// Load all persisted workflow automations, transparently auto-migrating any legacy `auto_makefun`
+/// machine config into `workflow_automations:v1` without synthesizing phantom defaults on fresh installs.
 pub(crate) fn load_automations(store: &Store) -> Result<Vec<WorkflowAutomation>> {
     let (raw_list, legacy_cfg, legacy_owner) = store.read_with(|db| {
-        let list: Option<String> = db
-            .query_row(
-                "SELECT (SELECT value_json FROM meta WHERE key = ?1)",
-                [META_AUTOMATIONS_KEY],
-                |r| r.get(0),
-            )?;
+        let list: Option<String> = db.query_row(
+            "SELECT (SELECT value_json FROM meta WHERE key = ?1)",
+            [META_AUTOMATIONS_KEY],
+            |r| r.get(0),
+        )?;
         let legacy: Option<(Option<String>, Option<String>)> = db
             .query_row(
                 "SELECT json_extract(body_json,'$.auto_makefun'), json_extract(body_json,'$.makefun_owner')
@@ -539,11 +580,20 @@ pub(crate) fn load_automations(store: &Store) -> Result<Vec<WorkflowAutomation>>
         Ok((list, legacy.as_ref().and_then(|x| x.0.clone()), legacy.and_then(|x| x.1)))
     })?;
 
+    let had_persisted_list = raw_list.is_some();
     let mut automations: Vec<WorkflowAutomation> = raw_list
         .as_deref()
         .map(serde_json::from_str)
         .transpose()?
         .unwrap_or_default();
+
+    let mut needs_persist = false;
+    for item in &mut automations {
+        if item.id == AUTO_MAKEFUN_ID && item.name == "Auto Make.fun" {
+            item.name = "定时自动任务".to_owned();
+            needs_persist = true;
+        }
+    }
 
     // Backwards-compatible migration / sync with legacy `config_entry.auto_makefun`.
     if let Some(raw_legacy) = legacy_cfg {
@@ -562,14 +612,17 @@ pub(crate) fn load_automations(store: &Store) -> Result<Vec<WorkflowAutomation>>
                 }
             } else {
                 automations.insert(0, migrated);
+                needs_persist = true;
+            }
+            if !had_persisted_list {
+                needs_persist = true;
             }
         }
-    } else if !automations.iter().any(|a| a.id == AUTO_MAKEFUN_ID) {
-        // Expose default disabled auto_makefun template so UI users can inspect or enable it.
-        automations.insert(
-            0,
-            WorkflowAutomation::from_makefun_settings(&auto_makefun::Settings::default(), None),
-        );
+    }
+
+    if needs_persist {
+        let to_save = automations.clone();
+        let _ = store.write_with(move |tx, _| save_automations_in_tx(tx, &to_save));
     }
 
     Ok(automations)
@@ -1131,13 +1184,16 @@ impl RuntimeService {
         })?)
     }
 
-    /// Tick all generic (non-`auto_makefun`) scheduled automations.
+    /// Tick all scheduled automations (skipping `auto-makefun` only when on its legacy `Hourly` schedule).
     pub(super) async fn tick_generic_automations(&self, now_ms: i64) {
         let Ok(list) = load_automations(&self.store) else {
             return;
         };
         for automation in list {
-            if automation.id == AUTO_MAKEFUN_ID || !automation.enabled {
+            if !automation.enabled
+                || (automation.id == AUTO_MAKEFUN_ID
+                    && matches!(automation.schedule, ScheduleSpec::Hourly))
+            {
                 continue;
             }
             let res = async {
@@ -1233,10 +1289,55 @@ mod tests {
         let f = Fixture::new();
         let ws = tempfile::tempdir().unwrap();
 
-        // List includes default auto_makefun template.
+        // Fresh DB does not synthesize any unsolicited legacy template entry.
         let initial = f.service.automation_list().unwrap();
         let autos = initial["automations"].as_array().unwrap();
-        assert!(autos.iter().any(|a| a["id"] == AUTO_MAKEFUN_ID && a["template"] == "auto_makefun"));
+        assert!(autos.is_empty(), "fresh DB should start with no unsolicited automations: {autos:?}");
+
+        // Legacy machine `auto_makefun` config transparently migrates into `automation.list`
+        // with neutral Chinese naming and can be edited/deleted cleanly without respawning.
+        f.service
+            .features_set(
+                &f.admin,
+                cmd(
+                    "legacy-mf",
+                    json!({
+                        "scope": "machine",
+                        "auto_makefun": {
+                            "enabled": false,
+                            "limit": 4,
+                            "root": ws.path().to_string_lossy()
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        let migrated = f.service.automation_list().unwrap();
+        let migrated_list = migrated["automations"].as_array().unwrap();
+        let legacy_entry = migrated_list
+            .iter()
+            .find(|a| a["id"] == AUTO_MAKEFUN_ID)
+            .expect("migrated legacy automation should appear");
+        assert_eq!(legacy_entry["name"], "定时自动任务");
+        assert_eq!(legacy_entry["concurrency_limit"], 4);
+        assert!(legacy_entry["effective_root"].as_str().is_some());
+
+        // Deleting the migrated entry permanently removes it (no resurrection on next list).
+        let del_legacy = f
+            .service
+            .automation_delete(&f.admin, cmd("auto-del-legacy", json!({ "id": AUTO_MAKEFUN_ID })))
+            .unwrap();
+        assert_eq!(del_legacy["deleted"], true);
+        let after_del_legacy = f.service.automation_list().unwrap();
+        assert!(
+            after_del_legacy["automations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["id"] != AUTO_MAKEFUN_ID),
+            "deleted migrated entry must not respawn"
+        );
 
         // Save a new generic automation with cron schedule & custom completion markers.
         let saved = f.service.automation_save(&f.admin, cmd("auto-save-1", json!({

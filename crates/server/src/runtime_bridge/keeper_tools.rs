@@ -64,6 +64,7 @@ impl ProviderRegistry {
     pub(super) fn configure_keeper_bash(&self, runner: &SessionToolRunner) {
         if let Some(keeper) = self.keeper_tools.lock().expect("keeper tools").as_ref() {
             runner.jobs.set_keeper_processes(keeper.process.clone());
+            runner.keeper_bash_enabled.store(true, Ordering::Release);
         }
     }
 
@@ -218,12 +219,11 @@ impl RuntimeService {
 
 impl SessionToolRunner {
     fn adopt_keeper_bash(&self, saved: KeeperBashHandoff) -> std::result::Result<(), String> {
-        // Restored background commands share only the background shell queue.
-        let execution = self
-            .background_shell
-            .clone()
-            .try_lock_owned()
-            .map_err(|e| e.to_string())?;
+        // Already-spawned keeper processes can be restored concurrently (e.g. a background bash
+        // plus a promoted foreground bash in the same session); hold the background_shell slot
+        // best-effort so new queued background shells still serialize without rejecting extra
+        // handed-off jobs.
+        let execution = self.background_shell.clone().try_lock_owned().ok();
         let job = self.jobs.adopt_keeper_bash(saved);
         let runner = self.clone();
         tokio::task::spawn_blocking(move || {

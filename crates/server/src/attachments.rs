@@ -50,7 +50,9 @@ pub async fn upload(
     request: Request,
 ) -> Result<Response> {
     // 先鉴权再读取请求体，未认证请求不能让服务端缓冲大块上传 / Authenticate before buffering the body.
-    let device = authenticate(&server, &headers, ingress, true)?;
+    let auth_server = server.clone();
+    let auth_headers = headers.clone();
+    let device = crate::blocking(move || authenticate(&auth_server, &auth_headers, ingress, true)).await?;
     let body = match Bytes::from_request(request, &server).await {
         Ok(body) => body,
         Err(rejection) => return Ok(rejection.into_response()),
@@ -63,18 +65,26 @@ pub async fn upload(
         .split(';')
         .next()
         .unwrap()
-        .trim();
+        .trim()
+        .to_owned();
     let id = format!("att_{}", auth::random_secret()?);
     // The permit covers only the durable write, never the body upload above.
-    let _admission = match &server.hot_ingress {
+    let admission = match &server.hot_ingress {
         Some(gate) => Some(gate.admit(format!("POST attachments/upload {session}")).await?),
         None => None,
     };
-    // A paired device may have been revoked while the request body was arriving.
-    server.auth.current(&device, auth::now_ms())?;
-    let a = server
-        .store
-        .put_attachment(&session, &id, &name, mime, &body, auth::now_ms())?;
+    // Offload post-body auth verification and multi-MB blob/SQLite persistence off Tokio async workers.
+    let write_server = server.clone();
+    let write_session = session.clone();
+    let a = crate::blocking(move || {
+        let _admission = admission;
+        // A paired device may have been revoked while the request body was arriving.
+        write_server.auth.current(&device, auth::now_ms())?;
+        Ok(write_server
+            .store
+            .put_attachment(&write_session, &id, &name, &mime, &body, auth::now_ms())?)
+    })
+    .await?;
     Ok(Json(
         json!({"id":a.id,"session_id":session,"name":a.name,"blob":a.blob,"url":format!("/api/sessions/{session}/attachments/{}",a.id)}),
     )
@@ -86,16 +96,21 @@ pub async fn download(
     Path((session, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response> {
-    authenticate(&server, &headers, ingress, false)?;
-    let a = server
-        .store
-        .attachment(&session, &id)?
-        .filter(|a| a.claimed || auth::now_ms() - a.created_at_ms < UNCLAIMED_TTL_MS)
-        .ok_or_else(Error::not_found)?;
-    let bytes = server
-        .store
-        .get_blob(&a.blob.blake3)?
-        .ok_or_else(Error::not_found)?;
+    // Offload SQLite auth/metadata lookup and multi-MB disk blob read off Tokio async workers.
+    let (a, bytes) = crate::blocking(move || {
+        authenticate(&server, &headers, ingress, false)?;
+        let a = server
+            .store
+            .attachment(&session, &id)?
+            .filter(|a| a.claimed || auth::now_ms() - a.created_at_ms < UNCLAIMED_TTL_MS)
+            .ok_or_else(Error::not_found)?;
+        let bytes = server
+            .store
+            .get_blob(&a.blob.blake3)?
+            .ok_or_else(Error::not_found)?;
+        Ok((a, bytes))
+    })
+    .await?;
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -239,25 +254,4 @@ pub async fn validate_model(
     }
     Ok("sent")
 }
-pub fn decode_text(bytes: &[u8]) -> String {
-    if let Ok(blocks) = serde_json::from_slice::<Vec<Block>>(bytes) {
-        return plain_text(&blocks);
-    }
-    if let Ok(message) = serde_json::from_slice::<harness_types::Message>(bytes) {
-        return plain_text(&message.blocks);
-    }
-    String::from_utf8_lossy(bytes).into_owned()
-}
-pub fn plain_text(blocks: &[Block]) -> String {
-    blocks
-        .iter()
-        .filter_map(|b| {
-            if let Block::Text { text } = b {
-                Some(text.as_str())
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+pub use harness_server_core::text_decode::{decode_text, plain_text};

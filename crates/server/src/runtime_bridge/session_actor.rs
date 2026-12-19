@@ -274,6 +274,10 @@ impl RuntimeService {
             mcp.set_browser_enabled(session_id, features.enable_browser);
             mcp.set_subagents_enabled(session_id, features.enable_subagents);
             mcp.set_skeletal_handoff_enabled(session_id, features.enable_skeletal_handoff);
+            mcp.set_keeper_bash_enabled(
+                session_id,
+                session_tool_runner.keeper_bash_enabled.load(Ordering::Acquire),
+            );
         }
         // Capabilities are queried before the first request after a restart. Use
         // the same persisted selection as the actor, not the tier's primary.

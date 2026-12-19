@@ -162,11 +162,18 @@ async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
     );
     set_model_ttl(3600);
     clock.advance_ms(1_000);
-    tokio::task::yield_now().await;
-    assert_eq!(
-        registry.cache_keepalive.status.lock().unwrap()[child]["reason"],
-        "ttl_configuration_changed"
-    );
+    let reason = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let cur = registry.cache_keepalive.status.lock().unwrap()[child]["reason"].clone();
+            if cur == "ttl_configuration_changed" {
+                break cur;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(reason, "ttl_configuration_changed");
     f.shutdown().await;
 }
 fn probe_request(sid: &str, provider: &str) -> PreparedRequest {

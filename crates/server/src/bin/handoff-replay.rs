@@ -1,8 +1,6 @@
 //! Usage: cargo run -p harness-server --bin handoff-replay -- --db <snapshot.sqlite>
 //! Add --candidate <binary from a second build> for paired loss/gain counts.
-#[path = "../offline_handoff_replay.rs"]
-mod offline_handoff_replay;
-use offline_handoff_replay::{captured_report, report, scan, Sample};
+use harness_server_export::offline_handoff_replay::{self, captured_report, report, scan, Sample};
 use std::{
     io::{self, IsTerminal, Read, Write},
     path::PathBuf,

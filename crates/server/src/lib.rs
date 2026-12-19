@@ -2,38 +2,22 @@
 pub mod agy_mcp;
 pub mod image_resolver;
 pub mod attachments;
-pub mod auth;
-
-/// Shared Harness home for the server and its local CLI, independent of --data.
-pub fn harness_home() -> std::io::Result<PathBuf> {
-    if let Some(home) = std::env::var_os("HARNESS_HOME") {
-        return Ok(home.into());
-    }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|home| PathBuf::from(home).join(".harness"))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Home unavailable; set HARNESS_HOME",
-            )
-        })
-}
+pub use harness_server_core::{
+    auth, backend_build_commit, blocking, draining_response, harness_home, lan,
+    message_projection, prefetch_contract, set_backend_build_commit, system_health,
+    web_release, Error, HotPermit, HotWriteGate, Ingress, Result, HOLDS_HOT_PERMIT,
+};
+pub use harness_server_export::{prefetch_outcome, replay};
 
 mod chatgpt;
 mod codex_companion;
 mod usage;
-mod message_projection;
-mod prefetch_contract;
 #[cfg(test)]
 mod ui2_csp_tests {
     #[test] fn ui2_csp_adds_only_image_sources(){assert_eq!(super::CSP_HEADER,"default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");}
 }
-pub mod lan;
-pub mod replay;
 pub mod rpc;
 pub mod runtime_bridge;
-pub mod prefetch_outcome;
 pub mod provider_catalog;
 mod decision_settings;
 mod cache_keepalive;
@@ -49,177 +33,13 @@ use axum::{
 };
 use harness_store::Store;
 use replay::Dispatcher;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{fmt, path::{Component, Path, PathBuf}, sync::Arc};
-
-pub type Result<T> = std::result::Result<T, Error>;
-#[derive(Debug, Clone, Serialize)]
-pub struct Error {
-    pub code: i32,
-    pub message: &'static str,
-}
-impl Error {
-    pub fn rpc(code: i32, message: &'static str) -> Self {
-        Self { code, message }
-    }
-    pub fn invalid() -> Self {
-        Self::rpc(-32602, "INVALID_PARAMS")
-    }
-    pub fn internal() -> Self {
-        Self::rpc(-32603, "INTERNAL_ERROR")
-    }
-    pub fn unauthenticated() -> Self {
-        Self::rpc(-32001, "UNAUTHENTICATED")
-    }
-    pub fn forbidden() -> Self {
-        Self::rpc(-32002, "FORBIDDEN")
-    }
-    pub fn not_found() -> Self {
-        Self::rpc(-32004, "NOT_FOUND")
-    }
-    /// 根管理员设备（auth.key）受保护 / The root administrator device bound to auth.key is protected.
-    pub fn protected() -> Self {
-        Self::rpc(-32014, "LOCAL_ADMIN_PROTECTED")
-    }
-}
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-impl std::error::Error for Error {}
-impl From<harness_store::StoreError> for Error {
-    fn from(e: harness_store::StoreError) -> Self {
-        if matches!(e, harness_store::StoreError::SessionBusy { .. }) {
-            return Self::rpc(-32006, "SESSION_BUSY");
-        }
-        let code = e.rpc_code();
-        Self::rpc(code.code(), code.name())
-    }
-}
-impl From<serde_json::Error> for Error {
-    fn from(_: serde_json::Error) -> Self {
-        Self::invalid()
-    }
-}
-impl IntoResponse for Error {
-    fn into_response(self) -> Response {
-        if self.message=="HOT_DEPLOY_DRAINING" { return draining_response(); }
-        let status = match self.code {
-            -32001 => StatusCode::UNAUTHORIZED,
-            -32002 => StatusCode::FORBIDDEN,
-            -32004 => StatusCode::NOT_FOUND,
-            -32602 => StatusCode::BAD_REQUEST,
-            _ => StatusCode::INTERNAL_SERVER_ERROR,
-        };
-        (status, Json(json!({"error":self}))).into_response()
-    }
-}
+use std::{path::{Component, Path, PathBuf}, sync::Arc};
 
 /// 由局域网监听器插入的标记：真实入口，而非客户端可伪造的头 / Marker inserted by the LAN listener, never by a client header.
 #[derive(Clone, Copy)]
 struct LanIngress;
-
-/// 请求入口分类，随请求扩展传给处理器 / Ingress classification carried in request extensions.
-#[derive(Clone, Copy)]
-pub struct Ingress {
-    pub lan: bool,
-}
-
-/// Admission for external requests at the *final* rendezvous only. A permit
-/// spans an in-flight mutation so a settings change cannot cross the snapshot.
-///
-/// A permit must cover only the short write that has to be exclusive with the
-/// snapshot. Never hold one while reading a request body, waiting for a turn,
-/// a hot drain or a stream: `close()` waits for every permit, so a long-held one
-/// stalls the whole rendezvous. Each permit is recorded (label + start time) so a
-/// stalled drain can name the holders.
-#[derive(Default, Clone)]
-pub struct HotWriteGate {
-    closed: Arc<std::sync::atomic::AtomicBool>,
-    writers: Arc<tokio::sync::RwLock<()>>,
-    reopened: Arc<tokio::sync::Notify>,
-    inflight: Arc<std::sync::Mutex<std::collections::HashMap<u64,(String,std::time::Instant)>>>,
-    next_id: Arc<std::sync::atomic::AtomicU64>,
-    wait_ms: Arc<std::sync::atomic::AtomicU64>,
-}
-/// Read permit that unregisters itself from the in-flight table on drop.
-pub struct HotPermit {
-    _guard: tokio::sync::OwnedRwLockReadGuard<()>,
-    id: u64,
-    inflight: Arc<std::sync::Mutex<std::collections::HashMap<u64,(String,std::time::Instant)>>>,
-}
-impl Drop for HotPermit {
-    fn drop(&mut self) {
-        if let Ok(mut m)=self.inflight.lock() { m.remove(&self.id); }
-    }
-}
-tokio::task_local! {
-    /// True while an RPC handler runs under an ingress permit; such a handler must not wait for a hot drain.
-    pub(crate) static HOLDS_HOT_PERMIT: bool;
-}
-const HOT_ADMIT_WAIT_MS: u64 = 30_000;
-fn draining_error() -> Error { Error::rpc(-32006,"HOT_DEPLOY_DRAINING") }
-/// 503 with Retry-After and a recognisable body so clients can back off and retry.
-fn draining_response() -> Response {
-    let mut response=(StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"code":-32006,"message":"HOT_DEPLOY_DRAINING","data":{"code_name":"HOT_DEPLOY_DRAINING"}}}))).into_response();
-    response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
-    response
-}
-impl HotWriteGate {
-    /// Immediate admission: fails at once while closed (background probes, never user requests).
-    pub async fn enter(&self) -> Result<HotPermit> { self.try_enter("internal".into()).await }
-    async fn try_enter(&self, label: String) -> Result<HotPermit> {
-        use std::sync::atomic::Ordering;
-        if self.closed.load(Ordering::Acquire) {return Err(draining_error())}
-        let guard=self.writers.clone().read_owned().await;
-        if self.closed.load(Ordering::Acquire) {return Err(draining_error())}
-        let id=self.next_id.fetch_add(1,Ordering::Relaxed);
-        self.inflight.lock().unwrap().insert(id,(label,std::time::Instant::now()));
-        Ok(HotPermit{_guard:guard,id,inflight:self.inflight.clone()})
-    }
-    /// Admission for external requests. While closed this waits (holding NO permit, so it
-    /// cannot stall `close()`) for `reopen()`, up to a bound, then reports HOT_DEPLOY_DRAINING.
-    pub async fn admit(&self, label: String) -> Result<HotPermit> {
-        use std::sync::atomic::Ordering;
-        let wait=match self.wait_ms.load(Ordering::Relaxed){0=>HOT_ADMIT_WAIT_MS,n=>n};
-        let deadline=tokio::time::Instant::now()+std::time::Duration::from_millis(wait);
-        loop {
-            let notified=self.reopened.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match tokio::time::timeout_at(deadline,self.try_enter(label.clone())).await {
-                Ok(Ok(permit))=>return Ok(permit),
-                Ok(Err(_))=>{}
-                Err(_)=>return Err(draining_error()),
-            }
-            if tokio::time::timeout_at(deadline,notified).await.is_err() {return Err(draining_error())}
-        }
-    }
-    pub fn set_max_wait(&self, wait: std::time::Duration) {
-        self.wait_ms.store(wait.as_millis().max(1) as u64,std::sync::atomic::Ordering::Relaxed);
-    }
-    pub async fn close(&self) {
-        self.closed.store(true,std::sync::atomic::Ordering::Release);
-        drop(self.writers.write().await);
-    }
-    pub fn reopen(&self) {
-        self.closed.store(false,std::sync::atomic::Ordering::Release);
-        self.reopened.notify_waiters();
-    }
-    /// Oldest-first description of permits not yet released, at most `max` entries.
-    pub fn inflight_report(&self, max: usize) -> String {
-        let m=self.inflight.lock().unwrap();
-        let mut items:Vec<_>=m.values().collect();
-        items.sort_by_key(|(_,t)|*t);
-        let mut parts:Vec<String>=items.iter().take(max).map(|(l,t)|format!("{l} held {}s",t.elapsed().as_secs())).collect();
-        if items.len()>max {parts.push(format!("(+{} more)",items.len()-max));}
-        if parts.is_empty() {"none".into()} else {parts.join("; ")}
-    }
-}
-
-mod web_release;
 
 #[derive(Clone)]
 pub struct Server {
@@ -235,11 +55,6 @@ pub struct Server {
     pub web_dist: Option<PathBuf>,
     web_overlay: Option<web_release::WebOverlay>,
     lan_entries: Arc<std::sync::RwLock<Vec<Option<String>>>>,
-}
-pub(crate) async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work).await.map_err(|_| Error::internal())?
 }
 
 impl Server {
@@ -427,21 +242,32 @@ impl Server {
         {
             let root = self.store.root_dir().to_owned();
             // Cleanup is scoped to this data directory and never runs before hot GO.
-            let reap = |root: &std::path::Path| {
-                if let Err(error) = harness_tools::reap_background(root) {
+            let initial_root = root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = harness_tools::reap_background(&initial_root) {
                     eprintln!("background TTL cleanup failed: {error}");
                 }
-            };
-            reap(&root);
+            })
+            .await;
             let mut reaper_stop = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
                 tick.tick().await;
                 loop {
-                    tokio::select! {
-                        _ = reaper_stop.wait_for(|stop| *stop) => return Ok(()),
-                        _ = tick.tick() => reap(&root),
+                    let should_reap = tokio::select! {
+                        _ = reaper_stop.wait_for(|stop| *stop) => false,
+                        _ = tick.tick() => true,
+                    };
+                    if !should_reap {
+                        return Ok(());
                     }
+                    let r = root.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(error) = harness_tools::reap_background(&r) {
+                            eprintln!("background TTL cleanup failed: {error}");
+                        }
+                    })
+                    .await;
                 }
             }));
         }
@@ -474,10 +300,27 @@ impl Server {
                 server.register_lan_listener(index, &listener)?;
                 let base = format!("http://{}", listener.local_addr()?);
                 eprintln!("Harness LAN entry / 手机入口: {base}");
-                if let Ok(actor) = server.auth.local_admin() {
-                    if let Ok((code, _)) = server.auth.create_pair_short(&actor, vec![harness_types::DeviceScope::Read, harness_types::DeviceScope::Send, harness_types::DeviceScope::Approve, harness_types::DeviceScope::Exec], 120, auth::now_ms()) {
-                        eprintln!("Phone pairing / 手机配对 (120s, one use): {base}/#p={code}");
-                    }
+                let auth = server.auth.clone();
+                if let Ok(Some(code)) = blocking(move || {
+                    let Ok(actor) = auth.local_admin() else { return Ok(None); };
+                    Ok(auth
+                        .create_pair_short(
+                            &actor,
+                            vec![
+                                harness_types::DeviceScope::Read,
+                                harness_types::DeviceScope::Send,
+                                harness_types::DeviceScope::Approve,
+                                harness_types::DeviceScope::Exec,
+                            ],
+                            120,
+                            auth::now_ms(),
+                        )
+                        .ok()
+                        .map(|(code, _)| code))
+                })
+                .await
+                {
+                    eprintln!("Phone pairing / 手机配对 (120s, one use): {base}/#p={code}");
                 }
                 let router = server.clone().router_lan();
                 let result = axum::serve(listener, router)
@@ -569,18 +412,6 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     response
 }
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
-
-static BACKEND_BUILD_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-
-/// Register the build commit injected by the host binary (`harness-cli`).
-pub fn set_backend_build_commit(commit: &'static str) {
-    let _ = BACKEND_BUILD_COMMIT.set(commit);
-}
-
-/// The build commit identity reported by this server instance (defaults to `"unknown"` in tests).
-pub fn backend_build_commit() -> &'static str {
-    BACKEND_BUILD_COMMIT.get().copied().unwrap_or("unknown")
-}
 
 async fn healthz(State(server): State<Server>) -> Json<Value> {
     let mut body = json!({
@@ -738,7 +569,8 @@ async fn local_cli(
     if auth::single(&headers, "sec-fetch-site")?.is_some_and(|s| s != "same-origin" && s != "none") {
         return Err(Error::forbidden());
     }
-    let (mut grant, token) = server.auth.login_local_cli(auth::now_ms())?;
+    let auth = server.auth.clone();
+    let (mut grant, token) = blocking(move || auth.login_local_cli(auth::now_ms())).await?;
     grant.token = Some(token);
     Ok(Json(grant).into_response())
 }
@@ -749,7 +581,8 @@ async fn local_browser(
     let host = auth::single(&headers, "host")?.ok_or_else(Error::forbidden)?;
     if ingress.lan || !server.allowlist.local_origin_allowed(origin, host) { return Err(Error::forbidden()); }
     let browser = auth::browser_cookie(&headers)?;
-    let (grant, token, browser) = server.auth.login_local_browser(browser.as_deref(), auth::now_ms())?;
+    let auth = server.auth.clone();
+    let (grant, token, browser) = blocking(move || auth.login_local_browser(browser.as_deref(), auth::now_ms())).await?;
     local_browser_response(&headers, grant, &token, &browser)
 }
 async fn consume_local(
@@ -763,7 +596,11 @@ async fn consume_local(
     let origin = server.allowlist.check(&headers)?;
     let local = !ingress.lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
     let browser = auth::browser_cookie(&headers)?;
-    let (grant, token, browser) = server.auth.consume_local_login(&input.token, local, browser.as_deref(), auth::now_ms())?;
+    let auth = server.auth.clone();
+    let (grant, token, browser) = blocking(move || {
+        auth.consume_local_login(&input.token, local, browser.as_deref(), auth::now_ms())
+    })
+    .await?;
     local_browser_response(&headers, grant, &token, &browser)
 }
 #[derive(Deserialize)]
@@ -836,13 +673,17 @@ async fn logout(
     if origin.is_none() {
         return Err(Error::forbidden());
     }
-    let device = server
-        .auth
-        .authenticate(&headers, origin.as_deref(), ingress, auth::now_ms())?;
-    if !auth::constant_time_eq_opt(auth::single(&headers, "x-harness-csrf")?, &server.auth.csrf(&device)) {
-        return Err(Error::forbidden());
-    }
-    server.auth.revoke_session(&device.id, auth::now_ms())?;
+    let auth = server.auth.clone();
+    let auth_headers = headers.clone();
+    let auth_origin = origin.clone();
+    blocking(move || {
+        let device = auth.authenticate(&auth_headers, auth_origin.as_deref(), ingress, auth::now_ms())?;
+        if !auth::constant_time_eq_opt(auth::single(&auth_headers, "x-harness-csrf")?, &auth.csrf(&device)) {
+            return Err(Error::forbidden());
+        }
+        auth.revoke_session(&device.id, auth::now_ms())
+    })
+    .await?;
     let secure = if origin.is_some_and(|o| o.starts_with("https://")) {
         "; Secure"
     } else {

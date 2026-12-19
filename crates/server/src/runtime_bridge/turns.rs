@@ -1112,7 +1112,12 @@ pub(super) fn finalize_turn_outcome(
                 | PersistentEvent::CheckpointSealed { .. }
                 | PersistentEvent::ContextActivated { .. }
                 | PersistentEvent::ChapterSealed { .. }
+                | PersistentEvent::PreflightChecked { .. }
                 | PersistentEvent::RunFinished { .. }
+        ) || matches!(
+            ev,
+            PersistentEvent::SessionChanged { revision_reason, .. }
+                if revision_reason == "tx_start_marked"
         ) {
             continue;
         }

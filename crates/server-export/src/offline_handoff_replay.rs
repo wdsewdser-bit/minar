@@ -27,7 +27,7 @@ const AUTO_WAKE_PROMPT: &str = "已换窗。请读账本，只做最近一条进
 // Fail closed rather than report a guessed prompt size after a production format change.
 // Keep this adapter, the A/B protocol and benchmarks out of the live server.
 pub fn compatible_wire_template() -> bool {
-    let source = include_str!("agy_mcp/window.rs");
+    let source = include_str!("../../server/src/agy_mcp/window.rs");
     // window.rs keeps the intro in a const and interpolates it as {INTRO}.
     let intro = format!("const INTRO: &str = \"{}\";", HANDOFF_INTRO.replace('\n', "\\n"));
     let template = std::iter::once("{INTRO}".to_owned())

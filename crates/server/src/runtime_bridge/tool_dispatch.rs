@@ -67,6 +67,7 @@ impl SessionToolRunner {
             jobs: gateway.jobs().clone(),
             execution_slot: Default::default(),
             background_shell: Arc::new(tokio::sync::Mutex::new(())),
+            keeper_bash_enabled: Arc::new(AtomicBool::new(false)),
             script_lane: Default::default(),
             keeper_run_code: Default::default(),
             gateway: Arc::new(Mutex::new(gateway)),
@@ -518,7 +519,9 @@ impl SessionToolRunner {
             return self.execute(call_id, name, input, cancel);
         }
         let runner: Arc<dyn ToolRunner> = Arc::new(self.clone());
-        let turn = jobs::TurnJobs::new(run.to_string(), &cancel).with_input_control(control);
+        let turn = jobs::TurnJobs::new(run.to_string(), &cancel)
+            .with_input_control(control)
+            .with_keeper_bash(self.keeper_bash_enabled.load(Ordering::Acquire));
         Box::pin(async move {
             match jobs::dispatch(runner.clone(), Some(&turn), &call_id, &name, &mut input,
                 cancel.clone(), jobs::auto_background_after()).await {

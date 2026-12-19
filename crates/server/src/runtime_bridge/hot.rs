@@ -209,6 +209,80 @@ impl RuntimeService {
         }
         None
     }
+
+    /// Non-blocking snapshot of hot-deploy readiness and running background workload counts
+    /// used by `system.health`.
+    pub fn hot_deploy_health(&self) -> crate::system_health::RuntimeHealthSnapshot {
+        let hot_draining = self.hot_drain.load(Ordering::Acquire);
+        let mut blockers: Vec<String> = Vec::new();
+        if let Some(persistent) = self.persistent_hot_blocker() {
+            blockers.push(persistent);
+        }
+        if !self.registry.prefetch_controls.lock().unwrap().is_empty() {
+            blockers.push("prefetch has not settled".to_owned());
+        }
+        let sessions = self.hot_sessions();
+        let active_sessions = self.sessions.lock().unwrap().len();
+        let running_subagents = self.registry.subagent_runs.lock().unwrap().len();
+        let mut running_background_jobs = 0usize;
+        let mut running_daemons = 0usize;
+        for (sid, _, runner) in &sessions {
+            running_background_jobs += runner
+                .jobs
+                .list()
+                .iter()
+                .filter(|j| {
+                    matches!(
+                        j.state,
+                        harness_tools::JobState::Running | harness_tools::JobState::Queued
+                    )
+                })
+                .count();
+            for (job, kind) in runner
+                .jobs
+                .hot_job_blockers_except(&runner.keeper_programs(false))
+            {
+                blockers.push(format!(
+                    "brain-owned job running: session_id={sid} job_id={job} kind={}",
+                    kind.as_str()
+                ));
+            }
+            match runner.gateway.try_lock() {
+                Ok(g) => {
+                    running_daemons += g
+                        .daemon_list()
+                        .iter()
+                        .filter(|d| matches!(d.state, harness_types::events::DaemonState::Running))
+                        .count();
+                }
+                Err(_) => {
+                    blockers.push(format!("tool gateway busy: session_id={sid}"));
+                }
+            }
+        }
+        let active_turns = self
+            .store
+            .read_with(|db| {
+                let count: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM run WHERE state IN ('starting','running','gated','stopping')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok(usize::try_from(count).unwrap_or(0))
+            })
+            .unwrap_or_else(|_| self.pending_submissions.lock().unwrap().len());
+        crate::system_health::RuntimeHealthSnapshot {
+            hot_deploy_ready: !hot_draining && blockers.is_empty(),
+            hot_draining,
+            hot_deploy_blockers: blockers,
+            running_background_jobs,
+            running_daemons,
+            running_subagents,
+            active_turns,
+            active_sessions,
+            default_workspace_root: Some(self.workspaces_base_dir.clone()),
+        }
+    }
     pub(super) async fn transient_hot_blocker(&self, live: &[(String, String)]) -> Hot<Option<String>> {
         // A private actor and its owning dispatch supervisor must BOTH exist. In particular
         // an AGY child, a preparatory step or an idle lead finalizing member results stays

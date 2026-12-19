@@ -670,6 +670,11 @@ impl RuntimeService {
                         }
                         obj.insert("makefun_owner".into(), json!(cmd_clone.device_id.as_str()));
                         obj.insert("auto_makefun".into(), json!(config));
+                        automation::sync_legacy_makefun_in_tx(
+                            tx,
+                            &config,
+                            Some(cmd_clone.device_id.as_str().to_owned()),
+                        )?;
                     }
                     if let Some(tiers) = ultra_tiers {
                         obj.insert("ultra_default_tiers".to_owned(), json!(tiers));
@@ -1149,12 +1154,19 @@ impl RuntimeService {
             // otherwise the next turn cannot even start AGY.
             let live = {
                 let sessions = self.sessions.lock().expect("sessions");
-                sessions
-                    .get(&session_id)
-                    .map(|st| (st.workspace_root.clone(), Arc::clone(&st.tool_runner), st.handle.clone()))
+                sessions.get(&session_id).map(|st| {
+                    (
+                        st.workspace_root.clone(),
+                        Arc::clone(&st.tool_runner),
+                        st.handle.clone(),
+                        st.session_tool_runner
+                            .keeper_bash_enabled
+                            .load(Ordering::Acquire),
+                    )
+                })
             };
             match live {
-                Some((workspace_root, tool_runner, handle)) => {
+                Some((workspace_root, tool_runner, handle, keeper_bash)) => {
                     self.registry.agy_mcp().register_session(
                         &session_id,
                         workspace_root,
@@ -1165,6 +1177,7 @@ impl RuntimeService {
                     self.registry.agy_mcp().set_browser_enabled(&session_id, features.enable_browser);
                     self.registry.agy_mcp().set_subagents_enabled(&session_id, features.enable_subagents);
                     self.registry.agy_mcp().set_skeletal_handoff_enabled(&session_id, features.enable_skeletal_handoff);
+                    self.registry.agy_mcp().set_keeper_bash_enabled(&session_id, keeper_bash);
                 }
                 None => {
                     // 运行态已被销毁：走完整初始化（会重新注册 MCP）。

@@ -152,12 +152,12 @@ impl TurnObservations {
     }
 
     /// Non-destructive: an aborted swap continues collecting in the original process.
-    pub(crate) fn at_fence(&self) -> (Vec<ObservedRead>, Vec<String>) {
+    pub fn at_fence(&self) -> (Vec<ObservedRead>, Vec<String>) {
         (self.reads.lock().expect("prefetch read log").clone(),
          self.tool_inputs.lock().expect("prefetch tool log").clone())
     }
 
-    pub(crate) fn adopt(&self, reads: Vec<ObservedRead>, inputs: Vec<String>) {
+    pub fn adopt(&self, reads: Vec<ObservedRead>, inputs: Vec<String>) {
         *self.reads.lock().expect("prefetch read log") = reads;
         *self.tool_inputs.lock().expect("prefetch tool log") = inputs;
     }
