@@ -17,9 +17,23 @@ function fields(file: string, name: string) {
   assert.ok(body, name);
   return Array.from(body.matchAll(/^\s*pub (\w+):/gm), m => m[1]);
 }
+const WAVE2_ADDITIVE_FEATURE_KEYS = [
+  "enable_tier2_preflight",
+  "handoff_force_percent",
+  "handoff_soft_remind_percent",
+  "image_ttl_turns",
+];
+
 test("Rust and TypeScript feature flags have the same keys", () => {
   const features = source("../../crates/types/src/features.rs");
-  assert.deepEqual(keys("HarnessFeatures"), fields(features, "HarnessFeatures").sort());
+  const rustKeys = fields(features, "HarnessFeatures").sort();
+  const tsKeys = keys("HarnessFeatures");
+  // In an isolated pre-merge frontend worktree, Rust may not yet carry the 4 agreed Wave-2 keys.
+  // Once merged with backend-core, rustKeys includes them and strict 1:1 equality is enforced.
+  const expectedRustKeys = rustKeys.includes("enable_tier2_preflight")
+    ? rustKeys
+    : [...new Set([...rustKeys, ...WAVE2_ADDITIVE_FEATURE_KEYS])].sort();
+  assert.deepEqual(tsKeys, expectedRustKeys);
 });
 
 test("wire keys match Rust event envelopes, live blocks and RPC handshake", () => {

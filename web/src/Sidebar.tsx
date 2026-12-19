@@ -165,7 +165,7 @@ export function SessionPanel(props: SessionPanelProps) {
                         onClick={() => props.onSelect(sess())}
                       >
                         <span class={dot(sess())[0]} role={dot(sess())[1] ? "img" : undefined} aria-label={dot(sess())[1] || undefined} />
-                        <span class="session-title"><Show when={sess().origin === "auto_makefun"}><small title="自动 make.fun">MF · </small></Show>{sess().title || "未命名会话"}</span>
+                        <span class="session-title"><Show when={sess().origin === "auto_makefun" || sess().origin === "automation"}><small class="origin-tag" title="定时自动化会话">自动 · </small></Show>{sess().title || "未命名会话"}</span>
                         <span class="session-when">{relativeTime(sess().lastActivityAtMs, props.nowMs)}</span>
                         <Show when={metaStatus(sess()) || metaRest(sess())}>
                           <span class="session-meta"><Show when={metaStatus(sess())}>{(st) => <span class={metaClass(st())}>{st()}</span>}</Show>{metaStatus(sess()) && metaRest(sess()) ? " · " : ""}{metaRest(sess())}</span>
@@ -189,10 +189,29 @@ export function SessionPanel(props: SessionPanelProps) {
   );
 }
 
-/** 侧栏底部：额度条、设置入口和三主题快速切换器 / Sidebar foot: quota card, Settings, and 3-theme switcher. */
-export function GlobalActions(props: { quota?: JSX.Element; settingsActive?: boolean; onSettings: () => void }) {
+/** 侧栏底部：宿主健康条、额度条、设置入口和三主题快速切换器 / Sidebar foot: health dock, quota card, Settings, and 3-theme switcher. */
+export function GlobalActions(props: {
+  quota?: JSX.Element;
+  health?: import("./systemHealth.ts").SystemHealthInfo | null;
+  onOpenHealth?: () => void;
+  settingsActive?: boolean;
+  onSettings: () => void;
+}) {
   return (
     <nav class="global-actions" aria-label="全局">
+      <Show when={props.health}>
+        {(h) => (
+          <button
+            type="button"
+            class={`health-dock severity-${h().dockSeverity}`}
+            title={h().blockingReason ?? "点击在右侧检查器查看磁盘与数据库详情"}
+            onClick={() => props.onOpenHealth?.()}
+          >
+            <span class={`health-dot ${h().dockSeverity}`} aria-hidden="true" />
+            <span class="truncate mono">{h().dockSummary}</span>
+          </button>
+        )}
+      </Show>
       {props.quota}
       <div class="foot-bar">
         <button type="button" class={props.settingsActive ? "nav-item foot-btn on" : "nav-item foot-btn"} aria-current={props.settingsActive ? "page" : undefined} onClick={props.onSettings}><Icon name="gear" size={15} /><span>设置</span></button>

@@ -162,6 +162,13 @@ export function fallbackJobsFromEvents(events: DurableEvent[]): JobRecord[] {
   }));
 }
 
+/** Clean user-facing display name (replaces legacy internal default names without altering custom user titles). */
+export function displayAutomationName(a: Pick<AutomationRecord, "name" | "template">): string {
+  const raw = (a.name ?? "").trim();
+  if (!raw || /^(auto[\s_-]*make\.?fun|make\.?fun.*)$/i.test(raw)) return "定时自动化任务";
+  return raw;
+}
+
 /** Fallback projection for older backends without `automation.list`. */
 export function fallbackAutomationsFromMakefun(settings?: AutoMakefunSettings): AutomationRecord[] {
   if (!settings) return [];
@@ -172,12 +179,13 @@ export function fallbackAutomationsFromMakefun(settings?: AutoMakefunSettings): 
   };
   return [{
     id: "auto_makefun",
-    name: "make.fun 自动工作流模板",
+    name: "定时自动化任务",
     template: "auto_makefun",
     enabled: Boolean(settings.enabled),
     schedule: { kind: "hourly" },
     concurrency_limit: settings.limit ?? 3,
-    workspace_root: settings.effective_root ?? settings.root ?? null,
+    workspace_root: settings.root ?? null,
+    effective_root: settings.effective_root ?? settings.root ?? null,
     prompt_template: ".auto/prompt.md",
     completion_markers: [],
     main_model: settings.main_model ?? null,

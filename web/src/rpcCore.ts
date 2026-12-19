@@ -1,277 +1,73 @@
-import type { ProviderStatus } from "./providerCore.ts";
-import {HotDrainingError,isDrainingStatus,retryWhileDraining} from "./hotRetry.ts";
+import { retryWhileDraining } from "./hotRetry.ts";
 import { randomUuid } from "./uuid.ts";
 import type {
-  AuthSessionInfo,
   Cursor,
   DurableEvent,
   InitializeResult,
   LiveBlock,
   LiveBlockDelta,
   SnapshotChunk,
-  ModelPoolItem,
-  TierBindingInfo,
-  SessionDirectoryItem,
-  WorkspaceInfo,
   StreamDelta,
 } from "./types.ts";
+import {
+  DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
+  RPC_SUBPROTOCOL,
+  RpcError,
+  RpcUnconfirmedError,
+  canonicalJson,
+  decompressGzipFrame,
+  supportsGzipDecompression,
+} from "./rpc/codec.ts";
+import {
+  BaselineAssembler,
+  IncompleteBaselineError,
+  type AssembledBaseline,
+} from "./rpc/baseline.ts";
+import {
+  probeAuthSession,
+  type AuthProbeResult,
+} from "./rpc/auth.ts";
 
-export const RPC_SUBPROTOCOL = "harness.rpc.v1";
-
-export class RpcError extends Error {
-  readonly code: number;
-  readonly codeName: string;
-  readonly method: string;
-
-  constructor(code: number, codeName: string, method: string, message?: string) {
-    super(message ?? `${method}: ${codeName} (${code})`);
-    this.name = "RpcError";
-    this.code = code;
-    this.codeName = codeName;
-    this.method = method;
-  }
-
-  get isCapabilityUnsupported(): boolean {
-    return this.code === -32007 || this.codeName === "CAPABILITY_UNSUPPORTED";
-  }
-}
-
-export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return "[" + value.map(canonicalJson).join(",") + "]";
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return (
-    "{" +
-    keys
-      .filter((k) => obj[k] !== undefined)
-      .map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k]))
-      .join(",") +
-    "}"
-  );
-}
-
-export interface AssembledBaseline {
-  subscriptionKey: string;
-  cutGseq: string;
-  timeline: DurableEvent[];
-  liveBlocks: LiveBlock[];
-  /** Requested session streams, including streams with no events in this cut. */
-  sessionIds?: readonly string[];
-  historyBeforeSeq?: string;
-}
-
-class IncompleteBaselineError extends Error {}
-
-/** Restore canonical final bodies without losing the original interleaved part layout. */
-function restoreBaselineBodies(events: DurableEvent[]): DurableEvent[] {
-  if (!events.some(event => event.type === "message.finalized" && event.data.baseline_from_parts)) return events;
-  const parts = new Map<string, { gseq: string; text: string }[]>();
-  return events.map(event => {
-    const data = event.data;
-    const key = (kind: unknown) => JSON.stringify([event.stream_id, data.message_id, kind]);
-    if (event.type === "message.part" && (data.kind === "text" || data.kind === "reasoning") && typeof data.text === "string") {
-      const id = key(data.kind);
-      const rows = parts.get(id) ?? [];
-      rows.push({ gseq: event.gseq, text: data.text });
-      parts.set(id, rows);
-    } else if (event.type === "message.finalized") {
-      const { baseline_from_parts: references, ...rest } = data;
-      for (const field of ["text", "reasoning"] as const) {
-        const id = key(field);
-        const rows = parts.get(id);
-        parts.delete(id);
-        const first = (references as Record<string, unknown> | undefined)?.[field];
-        if (typeof first !== "string") continue;
-        const start = rows?.findIndex(row => row.gseq === first) ?? -1;
-        if (!rows || start < 0) throw new IncompleteBaselineError("Missing baseline message parts");
-        rest[field] = rows.slice(start).map(row => row.text).join("");
-      }
-      if (references) return { ...event, data: rest };
-    }
-    return event;
-  });
-}
-
-export class BaselineAssembler {
-  private subscriptionKey: string | null = null;
-  private cutGseq: string | null = null;
-  private chunks = new Map<number, SnapshotChunk>();
-  private finalIndex: number | null = null;
-  private syncedGseq: string | null = null;
-
-  pushChunk(chunk: SnapshotChunk): void {
-    const idx = Number.parseInt(chunk.chunk_index, 10);
-    if (!Number.isFinite(idx) || idx < 0 || String(idx) !== chunk.chunk_index) {
-      throw new Error(`Invalid chunk_index: ${chunk.chunk_index}`);
-    }
-    if (
-      this.subscriptionKey !== null &&
-      (this.subscriptionKey !== chunk.subscription_key || this.cutGseq !== chunk.cut_gseq)
-    ) {
-      this.discard();
-    }
-    this.subscriptionKey = chunk.subscription_key;
-    this.cutGseq = chunk.cut_gseq;
-    this.chunks.set(idx, chunk);
-    if (chunk.complete) {
-      this.finalIndex = idx;
-    }
-  }
-
-  markSynced(subscriptionKey: string, gseq: string): void {
-    if (this.subscriptionKey === null) {
-      this.subscriptionKey = subscriptionKey;
-      this.cutGseq = gseq;
-    }
-    if (this.subscriptionKey === subscriptionKey && this.cutGseq === gseq) {
-      this.syncedGseq = gseq;
-    }
-  }
-
-  /** The server can reproduce durable chunks; live snapshots are refreshed. */
-  retainCheckpoint(): string | undefined {
-    let latest: { index: number; token: string } | undefined;
-    for (let index = 0; this.chunks.has(index); ++index) {
-      const token = this.chunks.get(index)!.baseline_checkpoint;
-      if (typeof token === "string" && token) latest = { index, token };
-    }
-    if (!latest) return undefined;
-    for (const index of this.chunks.keys()) if (index > latest.index) this.chunks.delete(index);
-    this.finalIndex = null;
-    this.syncedGseq = null;
-    return latest.token;
-  }
-
-  hasPartial(): boolean {
-    return this.chunks.size > 0 || this.syncedGseq !== null;
-  }
-
-  isReady(): boolean {
-    if (
-      this.subscriptionKey === null ||
-      this.cutGseq === null ||
-      this.finalIndex === null ||
-      this.syncedGseq === null
-    ) {
-      return false;
-    }
-    if (this.chunks.size !== this.finalIndex + 1) {
-      return false;
-    }
-    for (let i = 0; i <= this.finalIndex; i++) {
-      if (!this.chunks.has(i)) return false;
-    }
-    return true;
-  }
-
-  commit(): AssembledBaseline {
-    if (!this.isReady() || this.finalIndex === null || !this.subscriptionKey || !this.cutGseq) {
-      throw new Error("Baseline is not complete");
-    }
-    const timeline: DurableEvent[] = [];
-    const liveBlocks: LiveBlock[] = [];
-    for (let i = 0; i <= this.finalIndex; i++) {
-      const chunk = this.chunks.get(i)!;
-      if (Array.isArray(chunk.timeline)) {
-        timeline.push(...chunk.timeline);
-      }
-      if (Array.isArray(chunk.live_blocks)) {
-        liveBlocks.push(...chunk.live_blocks);
-      }
-    }
-    const result: AssembledBaseline = {
-      subscriptionKey: this.subscriptionKey,
-      cutGseq: this.cutGseq,
-      timeline: restoreBaselineBodies(timeline),
-      liveBlocks,
-      ...(this.chunks.get(0)?.history_before_seq ? { historyBeforeSeq: this.chunks.get(0)!.history_before_seq } : {}),
-    };
-    this.discard();
-    return result;
-  }
-
-  discard(): void {
-    this.subscriptionKey = null;
-    this.cutGseq = null;
-    this.chunks.clear();
-    this.finalIndex = null;
-    this.syncedGseq = null;
-  }
-}
-
-export const DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES = 1024 * 1024;
-
-export function supportsGzipDecompression(): boolean {
-  if (typeof globalThis.DecompressionStream !== "function" || typeof globalThis.TextDecoder !== "function") {
-    return false;
-  }
-  try {
-    new globalThis.DecompressionStream("gzip");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function toUint8Array(data: unknown): Promise<Uint8Array> {
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
-  if (data && typeof (data as { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer === "function") {
-    return new Uint8Array(await (data as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer());
-  }
-  throw new Error("Unsupported binary WebSocket frame payload");
-}
-
-async function decompressGzipFrame(data: unknown, maxBytes: number): Promise<string> {
-  if (!supportsGzipDecompression()) {
-    throw new Error("DecompressionStream(gzip) is not supported");
-  }
-  const bytes = await toUint8Array(data);
-  const ds = new globalThis.DecompressionStream("gzip");
-  const writer = ds.writable.getWriter();
-  const readAll = async (): Promise<Uint8Array> => {
-    const reader = ds.readable.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel("Decompressed frame exceeds size limit").catch(() => {});
-          throw new Error(`Decompressed frame exceeds limit (${total} > ${maxBytes})`);
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-    const out = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return out;
-  };
-  const readPromise = readAll();
-  const writePromise = (async () => {
-    await writer.write(bytes as unknown as BufferSource);
-    await writer.close();
-  })();
-  writePromise.catch(() => {});
-  const decompressed = await readPromise;
-  await writePromise;
-  return new TextDecoder("utf-8", { fatal: true }).decode(decompressed);
-}
+export {
+  RPC_SUBPROTOCOL,
+  RpcError,
+  RpcUnconfirmedError,
+  canonicalJson,
+  DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES,
+  supportsGzipDecompression,
+} from "./rpc/codec.ts";
+export {
+  BaselineAssembler,
+  type AssembledBaseline,
+} from "./rpc/baseline.ts";
+export {
+  probeAuthSession,
+  fetchAuthSession,
+  pairConsume,
+  logoutSession,
+  type AuthProbeResult,
+} from "./rpc/auth.ts";
+export {
+  SESSION_DIRECTORY_LIMIT,
+  directoryReplyIsCurrent,
+  refreshProviderCatalog,
+  bootstrapSessionSubscription,
+  readOlderTimeline,
+  readToolContent,
+  readSessionEventsNewestFirst,
+  readSessionEventsSince,
+  readArchivedSession,
+  type SessionDirectory,
+  type CatalogTargets,
+} from "./rpc/history.ts";
+export {
+  SEND_RETRY_MAX_MS,
+  isTransientDisconnectError,
+  sendComposerDraft,
+  interruptTurn,
+  type ComposerSendParams,
+  type SendRetryOptions,
+} from "./rpc/turn.ts";
 
 export interface WsLike {
   readyState: number;
@@ -308,37 +104,6 @@ export interface RpcClientOptions {
   onCapabilityUnsupported?: (method: string, err: RpcError) => void;
   /** 握手失败后的会话探测；默认请求 /auth/session / Session probe used when the handshake never opens. */
   authProbe?: () => Promise<AuthProbeResult>;
-}
-
-export type AuthProbeResult = "valid" | "invalid" | "unknown";
-
-/** 请求一次 /auth/session：401/403 说明设备已被撤销或过期，其它失败按网络问题处理。
- *  Ask /auth/session once: 401/403 means the device was revoked or expired, anything else is a network problem. */
-export async function probeAuthSession(baseUrl = ""): Promise<AuthProbeResult> {
-  if (typeof fetch !== "function") return "unknown";
-  try {
-    const res = await fetch(`${baseUrl}/auth/session`, {
-      method: "GET",
-      credentials: "same-origin",
-      cache: "no-store",
-    });
-    if (res.status === 401 || res.status === 403) return "invalid";
-    if (res.ok) return "valid";
-    return "unknown";
-  } catch {
-    return "unknown";
-  }
-}
-
-/** The request was queued on the socket, but no reply confirmed the result. */
-export class RpcUnconfirmedError extends Error {
-  readonly method: string;
-
-  constructor(method: string, detail: string) {
-    super(detail);
-    this.name = "RpcUnconfirmedError";
-    this.method = method;
-  }
 }
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -1023,386 +788,5 @@ export class HarnessRpcClient {
         break;
       }
     }
-  }
-}
-
-export async function fetchAuthSession(baseUrl = ""): Promise<AuthSessionInfo | null> {
-  const res = await fetch(`${baseUrl}/auth/session`, {
-    method: "GET",
-    credentials: "same-origin",
-  });
-  if (res.status === 401 || res.status === 403) {
-    return null;
-  }
-  if (!res.ok) {
-    throw new Error(`/auth/session failed: ${res.status}`);
-  }
-  return (await res.json()) as AuthSessionInfo;
-}
-
-export async function pairConsume(
-  codeOrToken: string,
-  label = "web",
-  baseUrl = "",
-  local = false,
-): Promise<{ device_id: string; scopes: string[]; expires_at_ms?: number | null }> {
-  const res = await fetch(`${baseUrl}/auth/${local ? "local" : "pair"}/consume`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(local ? { token: codeOrToken } : {
-      code_or_token: codeOrToken,
-      label,
-      client_kind: "web",
-    }),
-  });
-  if (!res.ok) {
-    const body = await res.json().catch(() => null);
-    if (body?.error?.message === "MASTER_KEY_LOOPBACK_ONLY") {
-      throw new Error("主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone");
-    }
-    // 不回显服务器正文中的任何令牌 / Never echo arbitrary response bodies or tokens.
-    throw new Error(local ? "本机登录链接已过期或已使用，请重启服务或用主密钥登录 / Local link expired or used; restart or use the master key" : res.status===401 ? "配对码无效、已使用或已过期，请在已登录电脑重新生成配对码后重试 / Pair code invalid, used or expired; generate a fresh code on the paired desktop" : `配对失败，请检查网络或服务地址后重试 / Pair failed; check connectivity and server address (${res.status})`);
-  }
-  return await res.json();
-}
-
-export interface SessionDirectory {
-  items?: SessionDirectoryItem[];
-  workspaces?: WorkspaceInfo[];
-  directory_gseq?: string;
-}
-
-/**
- * 目录回包是否不早于已应用的那次。几次 session.list 并发时回包可能乱序，
- * 较旧的快照不能整体覆盖工作区列表（会话条目另有逐项的新旧判断）。
- * Whether a directory reply is at least as new as the applied one. Concurrent session.list
- * replies can arrive out of order; an older snapshot must not replace the workspace list.
- */
-export function directoryReplyIsCurrent(replyGseq: string | undefined, appliedGseq: string | undefined): boolean {
-  if (replyGseq === undefined || appliedGseq === undefined) return true;
-  return BigInt(replyGseq) >= BigInt(appliedGseq);
-}
-
-type CatalogTargets = {
-  onProviders: (providers: ProviderStatus[]) => void;
-  onTiers: (tiers: TierBindingInfo[], models: ModelPoolItem[]) => void;
-  onCatalogSettled?: (loaded: boolean) => void;
-};
-
-type CatalogLane = "providers" | "tiers" | "settled";
-const catalogReads = new WeakMap<HarnessRpcClient, {
-  next: number;
-  applied: Partial<Record<CatalogLane, number>>;
-}>();
-
-export async function refreshProviderCatalog(client: HarnessRpcClient, targets: CatalogTargets) {
-  const connection = client.initResult;
-  let history = catalogReads.get(client);
-  if (!history) {
-    history = { next: 0, applied: {} };
-    catalogReads.set(client, history);
-  }
-  const current = history, request = ++current.next;
-  // Parallel catalog reads may arrive out of order, even on one connection.
-  const apply = (lane: CatalogLane, fn: () => void) => {
-    if (connection !== client.initResult || request < (current.applied[lane] ?? 0)) return;
-    current.applied[lane] = request;
-    fn();
-  };
-  const replies = await Promise.allSettled([
-    client.call<{ items: ProviderStatus[] }>("provider.list", {}).then((reply) => {
-      apply("providers", () => targets.onProviders(reply.items));
-    }),
-    client.call<{ tiers: TierBindingInfo[]; available_models: ModelPoolItem[] }>("tier.list", {}).then((reply) => {
-      apply("tiers", () => targets.onTiers(reply.tiers, reply.available_models));
-    }),
-  ]);
-  const failure = replies.find(reply => reply.status === "rejected");
-  apply("settled", () => targets.onCatalogSettled?.(!failure));
-  if (failure) throw failure.reason;
-}
-
-/**
- * 目录一次取的会话数，取服务端允许的上限；默认只有 100，超过后旧会话会在列表里消失。
- * Sessions per directory request, the server's maximum; the default of 100 makes older sessions vanish.
- */
-export const SESSION_DIRECTORY_LIMIT = 500;
-
-export async function bootstrapSessionSubscription(client: HarnessRpcClient, options: CatalogTargets & {
-  applyDirectory: (directory: SessionDirectory) => void;
-  activeSession: () => string | null;
-  onError?: (err: unknown) => void;
-}): Promise<{ count: number; listSupported: boolean }> {
-  const connection = client.initResult;
-  const report = (err: unknown) => {
-    if (connection === client.initResult && !(err instanceof RpcError && err.isCapabilityUnsupported)) options.onError?.(err);
-  };
-  // Start all reads before subscribing. Only the directory selects the timeline;
-  // a slow catalog refresh never hides local sessions or delays replay.
-  const directoryRead = client.call<SessionDirectory>("session.list", { limit: SESSION_DIRECTORY_LIMIT })
-    .catch(err => { report(err); return undefined; });
-  void refreshProviderCatalog(client, options).catch(report);
-  const directory = await directoryRead;
-  if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
-  const items = Array.isArray(directory?.items) ? directory.items : [];
-  let listSupported = false;
-  if (directory) {
-    try {
-      options.applyDirectory(directory);
-      listSupported = true;
-    } catch (err) { report(err); }
-  }
-  const active = options.activeSession();
-  const selected = items.find((item) => item.session_id === active);
-  const isOpen = (item: SessionDirectoryItem) => item.session_id && !item.archived && item.state !== "archived";
-  const timeline = selected ? (isOpen(selected) ? selected.session_id : null) : items.find(isOpen)?.session_id ?? null;
-  await client.setTimelineSession(timeline);
-  return { count: items.length, listSupported };
-}
-
-/** Read one older turn window at a fixed exclusive revision. It commits atomically. */
-export async function readOlderTimeline(client: Pick<HarnessRpcClient, "call">, id: string, before: string,
-  stillOpen: () => boolean): Promise<{ events: DurableEvent[]; earlier?: string } | undefined> {
-  let after = "0";
-  let earlier: string | undefined;
-  let first = true;
-  const events: DurableEvent[] = [];
-  while (stillOpen()) {
-    const page = await client.call<{ events: DurableEvent[]; next_cursor: string | null; history_before_seq?: string | null }>(
-      "session.events", { session_id: id, after_seq: after, before_seq: before, bounded: true, timeline_v1: true,
-        ...(first ? { recent: true } : {}) });
-    if (!stillOpen()) return;
-    if (first) earlier = page.history_before_seq ?? undefined;
-    first = false;
-    events.push(...page.events);
-    if (page.next_cursor == null) return { events, earlier };
-    if (BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(before)) {
-      throw new Error("Invalid history cursor");
-    }
-    after = page.next_cursor;
-  }
-}
-
-export async function readToolContent(client: Pick<HarnessRpcClient, "call">, sessionId: string, seq: string): Promise<Record<string, unknown>> {
-  let offset = 0;
-  let text = "";
-  for (;;) {
-    const chunk = await client.call<{ text: string; next_offset: number | null }>("tool.content", { session_id: sessionId, seq, offset });
-    text += chunk.text;
-    if (chunk.next_offset === null) return JSON.parse(text);
-    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset) throw new Error("Invalid tool content offset");
-    offset = chunk.next_offset;
-  }
-}
-
-/**
- * Read a session newest-first: the latest window arrives first, older windows are prepended afterwards.
- * 倒序读取：先拿最新一段，再逐段往前补旧内容 / Newest window first, then older windows.
- */
-export async function readSessionEventsNewestFirst(
-  client: Pick<HarnessRpcClient, "call">,
-  id: string,
-  stillOpen: () => boolean,
-  options: { window?: number; olderWindow?: number; view?: "child"; onPage?: (collected: DurableEvent[]) => void } = {},
-): Promise<DurableEvent[]> {
-  type Page = { events: DurableEvent[]; through_seq: string; next_cursor: string | null };
-  // 首窗小、先出最新内容；投影后事件稀疏，更早的窗口放大以减少往返 / Small first window for the newest content; projected history is sparse, so older windows are wider.
-  let span = BigInt(options.window ?? 500);
-  const olderSpan = BigInt(options.olderWindow ?? options.window ?? 5000);
-  const view = options.view ? { view: options.view } : {};
-  const probe = await client.call<Page>("session.events", { session_id: id, after_seq: "0", limit: 1, bounded: true });
-  if (!stillOpen()) return [];
-  let upper = BigInt(probe.through_seq) + 1n; // exclusive
-  let collected: DurableEvent[] = [];
-  while (upper > 1n && stillOpen()) {
-    const lower = upper - 1n - span > 0n ? upper - 1n - span : 0n; // exclusive
-    const chunk: DurableEvent[] = [];
-    let after = lower;
-    for (;;) {
-      const page = await client.call<Page>("session.events",
-        { session_id: id, after_seq: after.toString(), before_seq: upper.toString(), limit: 500, bounded: true, ...view });
-      if (!stillOpen()) return collected;
-      chunk.push(...page.events);
-      if (!page.next_cursor) break;
-      const next = BigInt(page.next_cursor);
-      if (next <= after || next >= upper - 1n) break;
-      after = next;
-    }
-    collected = [...chunk, ...collected];
-    options.onPage?.(collected);
-    upper = lower + 1n;
-    span = olderSpan;
-  }
-  return collected;
-}
-
-/** Incremental read-only event fetch for a session (used by live-updating child session viewer). */
-export async function readSessionEventsSince(
-  client: HarnessRpcClient,
-  id: string,
-  afterSeq: string,
-  stillOpen: () => boolean,
-  options: { limit?: number; view?: "child"; onPage?: (collected: DurableEvent[]) => void } = {},
-): Promise<DurableEvent[]> {
-  let after = afterSeq;
-  const view = options.view ? { view: options.view } : {};
-  const collected: DurableEvent[] = [];
-  // 服务端单页上限 500；子会话大多是流式增量，逐页 100 条在手机上要几十次往返 / Server caps pages at 500; 100-per-page needs dozens of round trips on phones.
-  const limit = options.limit ?? 100;
-  while (stillOpen()) {
-    const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
-      "session.events",
-      { session_id: id, after_seq: after, limit, bounded: true, ...view },
-    );
-    if (!stillOpen()) return collected;
-    collected.push(...page.events);
-    options.onPage?.(collected);
-    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after)) {
-      return collected;
-    }
-    after = page.next_cursor;
-  }
-  return collected;
-}
-
-/** Read-only history for an explicitly opened archive, independent of the live subscription cursor. */
-export async function readArchivedSession(client: HarnessRpcClient, id: string, stillOpen: () => boolean,
-  apply: (events: DurableEvent[]) => void): Promise<void> {
-  let after = "0";
-  let through: string | undefined;
-  const history: DurableEvent[] = [];
-  while (stillOpen()) {
-    const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
-      "session.events", { session_id: id, after_seq: after, limit: 100, bounded: true,
-        ...(through === undefined ? {} : { before_seq: (BigInt(through) + 1n).toString() }) });
-    if (!stillOpen()) return;
-    through ??= page.through_seq;
-    history.push(...page.events);
-    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(through)) {
-      apply(history);
-      return;
-    }
-    after = page.next_cursor;
-  }
-}
-
-export interface ComposerSendParams {
-  session_id: string;
-  expected_seq: string;
-  text: string;
-  attachments?: string[];
-  delivery: "queue" | "steer";
-  tier_override?: import("./types.ts").Tier;
-  model_override?: string;
-}
-
-export function isTransientDisconnectError(err: unknown): boolean {
-  return err instanceof Error && /WebSocket is not open/i.test(err.message);
-}
-
-export async function sendComposerDraft(
-  client: HarnessRpcClient,
-  params: ComposerSendParams,
-  onClear: () => void,
-  commandId = randomUuid(),
-  retry: SendRetryOptions = {},
-): Promise<boolean> {
-  const trimmed = params.text.trim();
-  if (!trimmed && !params.attachments?.length) return false;
-  const started = Date.now();
-  const maxMs = retry.maxMs ?? SEND_RETRY_MAX_MS;
-  const sleep = retry.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await sendTurnOnce(client, params, trimmed, commandId);
-      break;
-    } catch (err) {
-      // Same command id every time: the server replays an already-accepted send.
-      const transientClosed = isTransientDisconnectError(err) && !client.isManuallyDisconnected;
-      const retryable = (err instanceof RpcError && err.code === -32006) || err instanceof RpcUnconfirmedError || transientClosed;
-      const delay = Math.min(500 * 2 ** attempt, 8000);
-      if (!retryable || Date.now() - started + delay > maxMs) throw err;
-      retry.onWaiting?.();
-      await sleep(delay);
-    }
-  }
-  onClear();
-  return true;
-}
-
-/** Total time a send keeps retrying a hot-deploy drain or lost connection before it fails. */
-export const SEND_RETRY_MAX_MS = 120_000;
-export interface SendRetryOptions {
-  maxMs?: number;
-  sleep?: (ms: number) => Promise<void>;
-  /** Called before each wait so the UI can show "deploy switching, will send shortly". */
-  onWaiting?: () => void;
-}
-
-async function sendTurnOnce(
-  client: HarnessRpcClient, params: ComposerSendParams, trimmed: string, commandId: string,
-): Promise<void> {
-  await client.mutate("turn.send", {
-    session_id: params.session_id,
-    expected_seq: params.expected_seq,
-    content: trimmed ? [{ type: "text", text: trimmed }] : [],
-    ...(params.attachments?.length ? {attachments:params.attachments} : {}),
-    delivery: params.delivery,
-    ...(params.tier_override ? {tier_override:params.tier_override} : {}),
-    ...(params.model_override ? {model_override:params.model_override} : {}),
-  }, { dedupeKey: `turn.send:${commandId}`, commandId, retryDraining: false });
-}
-
-// Stop must work without the timeline socket. A lost HTTP reply is retried
-// with the same command envelope, never as a second stop.
-export function interruptTurn(
-  sessionId: string, runId: string, csrfToken: string, send: typeof fetch = fetch,
-): Promise<{ status: "requested" | "already_terminal" }> {
-  const command = { id: randomUuid(), created_at_ms: Date.now() };
-  return retryWhileDraining(() => interruptTurnOnce(sessionId, runId, csrfToken, send, command));
-}
-async function interruptTurnOnce(
-  sessionId: string, runId: string, csrfToken: string, send: typeof fetch,
-  command: { id: string; created_at_ms: number },
-): Promise<{ status: "requested" | "already_terminal" }> {
-  const body = JSON.stringify({
-    session_id: sessionId, run_id: runId, reason: "user_stop",
-    command,
-  });
-  for (let attempt = 0; ; attempt++) {
-    let response: Response;
-    try {
-      response = await send("/api/turn/interrupt", {
-        method: "POST", credentials: "same-origin", body,
-        headers: { "Content-Type": "application/json", "X-Harness-CSRF": csrfToken },
-        signal: AbortSignal.timeout(4000),
-      });
-    } catch (err) {
-      if (attempt >= 2) throw err;
-      await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
-      continue;
-    }
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      if (isDrainingStatus(response.status, text)) throw new HotDrainingError();
-      throw new Error("停止请求失败（HTTP " + response.status + "）");
-    }
-    return await response.json();
-  }
-}
-
-export async function logoutSession(csrfToken: string, baseUrl = ""): Promise<void> {
-  const res = await fetch(`${baseUrl}/auth/logout`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Harness-CSRF": csrfToken,
-    },
-    body: "{}",
-  });
-  if (!res.ok) {
-    throw new Error(`/auth/logout failed: ${res.status}`);
   }
 }

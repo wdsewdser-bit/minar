@@ -1,9 +1,10 @@
 import { For, Show, createEffect, createMemo, createSignal, type JSX } from "solid-js";
 import { cacheKeepaliveText, type CacheKeepaliveStatus } from "./cacheKeepaliveCore.ts";
-import { formatCountdown } from "./usageCore.ts";
+import { formatCacheDisplay, type PromptCacheState } from "./usageCore.ts";
 import { contextRingInfo, formatTurnUsage, type SessionWindow } from "./turnCore.ts";
 import type { ContextUsage, SessionView, TurnUsageSummary } from "./types.ts";
 import { Icon } from "./ui.tsx";
+import { displayAutomationName } from "./workbenchRpc.ts";
 import type {
   AutomationInput,
   AutomationRecord,
@@ -29,9 +30,16 @@ export interface WorkbenchInspectorProps {
   currentWindow: SessionWindow;
   lastRunUsage?: TurnUsageSummary;
   cacheMs: number | null;
+  cacheState?: PromptCacheState | null;
   cacheKeepalive?: CacheKeepaliveStatus | null;
   turnRunning: boolean;
   activeModelLabel?: string;
+  /** Optional configurable handoff thresholds from machine settings. */
+  handoffHintPercent?: number;
+  handoffUrgePercent?: number;
+  handoffForcePercent?: number;
+  /** Optional real host telemetry from `system.health` RPC. */
+  systemHealth?: import("./systemHealth.ts").SystemHealthInfo | null;
   // Tab 3: Jobs & Daemons & Subagents
   jobs: JobRecord[];
   daemons: DaemonRecord[];
@@ -120,6 +128,17 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
   const ctxTokens = createMemo(() => props.contextUsage?.context_tokens ?? null);
   const ctxWindow = createMemo(() => props.contextUsage?.context_window ?? 256_000);
   const lastUsageFmt = createMemo(() => props.lastRunUsage ? formatTurnUsage(props.lastRunUsage) : null);
+  const cacheDisplay = createMemo(() => formatCacheDisplay({
+    cacheMs: props.cacheMs,
+    turnRunning: props.turnRunning,
+    cacheState: props.cacheState,
+    cacheKeepalive: props.cacheKeepalive,
+  }));
+  const handoffThresholdsLabel = createMemo(() => {
+    const urge = props.handoffUrgePercent ?? 75;
+    const force = props.handoffForcePercent ?? 90;
+    return `${urge}% 软提醒 · ${force}% 自动换窗`;
+  });
 
   const submitNote = async (e: Event) => {
     e.preventDefault();
@@ -330,7 +349,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                     <div class="ctx-donut-tok mono">
                       {ctxTokens() !== null ? `${kNum(ctxTokens()!)} / ${kNum(ctxWindow())} tokens` : `上限 ${kNum(ctxWindow())} tokens`}
                     </div>
-                    <div class="muted">75% 软提醒 · 90% 自动换窗</div>
+                    <div class="muted">{handoffThresholdsLabel()}</div>
                     <Show when={props.lastRunUsage}>
                       {(u) => (
                         <div class="ok-text">
@@ -367,11 +386,16 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               </div>
 
               <div class="panel-card">
-                <div class="sec-head"><span>保活与缓存守卫</span></div>
+                <div class="sec-head">
+                  <span>保活与缓存守卫</span>
+                  <span class={`micro-badge${cacheDisplay().tone === "ok" ? " ok" : cacheDisplay().tone === "warn" ? " warn" : ""}`}>
+                    {cacheDisplay().status === "active_turn" ? "运行维持" : cacheDisplay().status === "warm" ? "热缓存" : cacheDisplay().status === "expired" ? "已过期" : "待基线"}
+                  </span>
+                </div>
                 <div class="kv-row">
                   <span class="k">提示缓存剩余</span>
-                  <span class="v mono ok-text">
-                    {props.turnRunning && props.cacheMs === null ? "回合进行中" : formatCountdown(props.cacheMs)}
+                  <span class={`v mono${cacheDisplay().tone === "ok" ? " ok-text" : cacheDisplay().tone === "warn" ? " warn-text" : " muted"}`} data-cache-remaining>
+                    {cacheDisplay().detailLabel}
                   </span>
                 </div>
                 <div class="kv-row">
@@ -395,6 +419,45 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   )}
                 </Show>
               </div>
+
+              <Show when={props.systemHealth}>
+                {(health) => (
+                  <div class="panel-card system-health-card">
+                    <div class="sec-head">
+                      <span>宿主运行与磁盘健康</span>
+                      <span class={`micro-badge${health().hotDeployReady ? " ok" : " warn"}`}>
+                        {health().hotDeployReady ? "热更新就绪" : "热更新等待"}
+                      </span>
+                    </div>
+                    <For each={health().volumes}>
+                      {(vol) => (
+                        <div class="kv-row">
+                          <span class="k">{vol.label}</span>
+                          <span class={`v mono${vol.severity === "critical" ? " danger-text" : vol.severity === "warn" ? " warn-text" : ""}`}>
+                            剩余 {vol.freeLabel}{vol.totalLabel ? ` / ${vol.totalLabel}` : ""}
+                          </span>
+                        </div>
+                      )}
+                    </For>
+                    <Show when={health().dbLabel}>
+                      <div class="kv-row">
+                        <span class="k">SQLite · WAL</span>
+                        <span class="v mono">{health().dbLabel}</span>
+                      </div>
+                    </Show>
+                    <div class="kv-row">
+                      <span class="k">架构 · 提交</span>
+                      <span class="v mono">
+                        {health().schemaVersion ? `v${health().schemaVersion}` : "—"}
+                        {health().backendCommit ? ` · ${health().backendCommit!.slice(0, 8)}` : ""}
+                      </span>
+                    </div>
+                    <Show when={health().blockingReason}>
+                      {(reason) => <div class="warn-text" style={{ "font-size": "11.5px" }}>{reason()}</div>}
+                    </Show>
+                  </div>
+                )}
+              </Show>
             </Show>
 
             {/* ==================== TAB 3: JOBS, DAEMONS & SUBAGENTS ==================== */}
@@ -600,7 +663,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
             {/* ==================== TAB 5: WORKFLOW AUTOMATIONS ==================== */}
             <Show when={props.tab === "auto"}>
               <div class="sec-head">
-                <span>通用自动化任务引擎</span>
+                <span>定时自动化</span>
                 <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
                   <Show when={props.canSaveAutomation}>
                     <button type="button" class="usage-link" onClick={() => setAddingAuto((v) => !v)}>
@@ -612,7 +675,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
               </div>
 
               <div class="muted" style={{ "font-size": "12px", "line-height": 1.55 }}>
-                支持定时调度、并发池、主/子模型覆盖与交付 Hook；未升级旧后端时自动兼容 make.fun 配置。
+                定时运行 · 并发上限 · 独立模型覆盖 · 完成后自动归档。
               </div>
 
               <Show when={addingAuto() && props.canSaveAutomation}>
@@ -677,12 +740,12 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                   {(auto) => (
                     <div class="panel-card">
                       <div class="kv-row">
-                        <span style={{ "font-weight": 600, "font-size": "12.5px" }}>{auto.name}</span>
+                        <span style={{ "font-weight": 600, "font-size": "12.5px" }}>{displayAutomationName(auto)}</span>
                         <button
                           type="button"
                           role="switch"
                           aria-checked={auto.enabled}
-                          aria-label={`切换 ${auto.name}`}
+                          aria-label={`切换 ${displayAutomationName(auto)}`}
                           class={`toggle-sw${auto.enabled ? " on" : ""}`}
                           disabled={!props.canSaveAutomation}
                           onClick={() => void props.onSaveAutomation({ ...auto, enabled: !auto.enabled })}
@@ -716,7 +779,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                               ▶ 运行
                             </button>
                           </Show>
-                          <Show when={props.canDeleteAutomation && auto.template !== "auto_makefun"}>
+                          <Show when={props.canDeleteAutomation}>
                             <button
                               type="button"
                               class="op-link danger"
