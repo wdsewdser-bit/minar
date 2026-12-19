@@ -121,14 +121,30 @@ impl SseParser {
         Ok(out)
     }
 
-    /// 到达流 EOF 时收尾：未闭合的 SSE 帧安全丢弃且不崩溃。
-    /// Finalize at stream EOF: unclosed trailing frames are safely discarded without panicking.
+    /// 到达流 EOF 时收尾：刷新已完整接收但缺末尾空行的尾帧；截断的非法 UTF-8 尾部安全忽略。
+    /// Finalize at stream EOF: flush a complete trailing frame missing its final blank line, while
+    /// safely discarding truncated invalid UTF-8 bytes without panicking.
     pub fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
+        let mut out = Vec::new();
+        if !self.byte_buf.is_empty() {
+            let mut line_bytes = self.byte_buf.as_slice();
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes = &line_bytes[..line_bytes.len() - 1];
+            }
+            if let Ok(line) = std::str::from_utf8(line_bytes) {
+                if let Some(ev) = self.state.process_line(line) {
+                    out.push(ev);
+                }
+            }
+        }
+        if let Some(ev) = self.state.dispatch_event() {
+            out.push(ev);
+        }
         self.byte_buf.clear();
         self.scanned = 0;
         self.state.data_lines.clear();
         self.state.event_type = None;
-        Ok(Vec::new())
+        Ok(out)
     }
 }
 
@@ -205,21 +221,33 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// 计算第 `attempt` 次重试（从 0 开始）的退避等待时长；若服务端给出 `retry_after_ms` 则严格尊重。
-    /// Compute delay for zero-based retry `attempt`, strictly respecting `retry_after_ms` when present.
+    /// 计算第 `attempt` 次重试（从 0 开始）的退避等待时长；将 `retry_after_ms` 夹紧至最大退避上限并加入有界抖动。
+    /// Compute delay for zero-based retry `attempt`, clamping `retry_after_ms` to max backoff with bounded jitter.
     pub fn delay_for_attempt(&self, attempt: u32, retry_after_ms: Option<u64>) -> Duration {
+        let cap_ms = self.max_backoff_ms.max(self.initial_backoff_ms);
         let exp_f = (self.initial_backoff_ms as f64)
             * self.multiplier.max(1.0).powi(attempt.min(30) as i32);
         let exp_ms = if exp_f.is_finite() {
-            (exp_f as u64).min(self.max_backoff_ms.max(self.initial_backoff_ms))
+            (exp_f as u64).min(cap_ms)
         } else {
-            self.max_backoff_ms
+            cap_ms
         };
-        let final_ms = match retry_after_ms {
-            Some(ra) => ra.max(exp_ms),
+        let base_ms = match retry_after_ms {
+            Some(ra) => ra.min(cap_ms).max(exp_ms),
             None => exp_ms,
         };
-        Duration::from_millis(final_ms)
+        let jitter_span = (base_ms / 4).min(cap_ms.saturating_sub(base_ms));
+        let jitter_ms = if jitter_span > 0 {
+            let mut buf = [0u8; 8];
+            if getrandom::getrandom(&mut buf).is_ok() {
+                u64::from_le_bytes(buf) % (jitter_span + 1)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        Duration::from_millis(base_ms.saturating_add(jitter_ms).min(cap_ms))
     }
 }
 
@@ -441,7 +469,10 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             false,
             None,
         ),
-        status if status == 529 || failure.body.to_ascii_lowercase().contains("overloaded_error") => (
+        status
+            if status == 529
+                || (status >= 500 && failure.body.to_ascii_lowercase().contains("overloaded_error"))
+                || (status == 429 && is_structured_overloaded_error(&failure.body)) => (
             ProviderError::Transport {
                 message: format!("HTTP {status} overloaded_error: {summary}"),
                 retryable: true,
@@ -557,6 +588,18 @@ fn native_overload_and_billing_errors_are_not_generic_429s() {
     assert!(!retryable);
     assert_eq!(delay, None);
     assert!(matches!(error, ProviderError::RateLimited { message, retry_after_ms: None } if message.contains("insufficient_quota")));
+}
+
+fn is_structured_overloaded_error(body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.eq_ignore_ascii_case("overloaded_error") {
+        return true;
+    }
+    serde_json::from_str::<Value>(trimmed).is_ok_and(|v| {
+        v["error"]["type"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
+            || v["error"]["code"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
+            || v["type"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("overloaded_error"))
+    })
 }
 
 fn truncate_error_body(body: &str, max_chars: usize) -> String {
@@ -784,6 +827,9 @@ where
     }
 }
 
+/// 响应头超时跨重试的累计时间上限 / Total time budget for retrying response-header timeouts.
+pub const MAX_HEADER_TIMEOUT_RETRY_TOTAL: Duration = DEFAULT_RESPONSE_HEADER_TIMEOUT;
+
 /// 带 429/529 指数退避重试的 SSE 请求执行器（支持取消）。
 /// Execute an SSE POST request with 429/529 exponential backoff retry and cancellation support.
 pub async fn post_sse_with_retry(
@@ -793,14 +839,28 @@ pub async fn post_sse_with_retry(
     cancel: CancellationToken,
 ) -> Result<HttpSseResponse, ProviderError> {
     let mut attempt: u32 = 0;
+    let mut header_timeout_elapsed = Duration::ZERO;
     loop {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
+        let attempt_started = tokio::time::Instant::now();
         match transport.post_sse(req.clone(), cancel.clone()).await {
             Ok(resp) => return Ok(resp),
             Err(err) => {
+                let is_header_timeout = matches!(
+                    &err,
+                    HttpTransportError::Transport { message, .. }
+                        if message.starts_with("no response headers after ")
+                );
                 let (mapped, retryable, retry_after_ms) = err.into_retry_parts();
+                if is_header_timeout {
+                    header_timeout_elapsed = header_timeout_elapsed
+                        .saturating_add(attempt_started.elapsed().max(Duration::from_millis(1)));
+                    if header_timeout_elapsed >= MAX_HEADER_TIMEOUT_RETRY_TOTAL {
+                        return Err(mapped);
+                    }
+                }
                 if !retryable || attempt >= policy.max_retries {
                     return Err(mapped);
                 }
@@ -863,27 +923,63 @@ impl Stream for OpeningStream {
     }
 }
 
-pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
-    transport: Arc<dyn HttpTransport>, spec: HttpRequestSpec, policy: RetryPolicy,
-    cancel: CancellationToken, idle: Duration, decoder: impl Fn(RetrySignal) -> D + Send + 'static,
-) -> Result<ModelStream, ProviderError> {
+pub(crate) async fn open_model_stream_with_opener<D, F>(
+    opener: Arc<F>,
+    policy: RetryPolicy,
+    cancel: CancellationToken,
+    idle: Duration,
+    decoder: impl Fn(RetrySignal) -> D + Send + Sync + 'static,
+) -> Result<ModelStream, ProviderError>
+where
+    D: SseEventDecoder + Unpin,
+    F: Fn(CancellationToken) -> BoxFuture<Result<(HttpSseResponse, HttpRequestSpec), ProviderError>>
+        + Send
+        + Sync
+        + 'static,
+{
     let signal = RetrySignal::default();
-    let response = post_sse_with_retry(&transport, spec.clone(), &policy, cancel.clone()).await?;
-    let inner = sse_bytes_to_model_stream_with_idle_timeout(response.stream, spec.protected(decoder(signal.clone())), cancel.clone(), idle);
+    let (response, spec) = opener(cancel.clone()).await?;
+    let inner = sse_bytes_to_model_stream_with_idle_timeout(
+        response.stream,
+        spec.protected(decoder(signal.clone())),
+        cancel.clone(),
+        idle,
+    );
     let retry_signal = signal.clone();
+    let decoder = Arc::new(decoder);
     let reopen = Box::new(move |delay| -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let (transport, spec, cancel) = (transport.clone(), spec.clone(), cancel.clone());
-        let decoder = spec.protected(decoder(retry_signal.clone()));
+        let opener = Arc::clone(&opener);
+        let cancel = cancel.clone();
+        let retry_signal = retry_signal.clone();
+        let decoder = Arc::clone(&decoder);
         Box::pin(async move {
             tokio::select! {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 _ = tokio::time::sleep(delay) => {}
             }
-            let response = transport.post_sse(spec, cancel.clone()).await.map_err(|e| e.into_retry_parts().0)?;
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(response.stream, decoder, cancel, idle))
+            let (response, spec) = opener(cancel.clone()).await?;
+            let protected = spec.protected(decoder(retry_signal));
+            Ok(sse_bytes_to_model_stream_with_idle_timeout(response.stream, protected, cancel, idle))
         })
     });
     Ok(Box::pin(OpeningStream { inner, signal, policy, attempt: 0, committed: false, reopen, pending: None }))
+}
+
+pub(crate) async fn open_model_stream<D: SseEventDecoder + Unpin>(
+    transport: Arc<dyn HttpTransport>, spec: HttpRequestSpec, policy: RetryPolicy,
+    cancel: CancellationToken, idle: Duration, decoder: impl Fn(RetrySignal) -> D + Send + Sync + 'static,
+) -> Result<ModelStream, ProviderError> {
+    let opener_policy = policy.clone();
+    let opener = Arc::new(move |cancel: CancellationToken| -> BoxFuture<Result<(HttpSseResponse, HttpRequestSpec), ProviderError>> {
+        let transport = Arc::clone(&transport);
+        let spec = spec.clone();
+        let opener_policy = opener_policy.clone();
+        Box::pin(async move {
+            let response = post_sse_with_retry(&transport, spec.clone(), &opener_policy, cancel).await?;
+            Ok((response, spec))
+        })
+    });
+    open_model_stream_with_opener(opener, policy, cancel, idle, decoder).await
 }
 
 /// 将单个 SSE 事件解码为零个或多个 `ModelEvent` 的状态机接口。
@@ -994,6 +1090,7 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
                     if this.idle_sleep.as_mut().poll(cx).is_ready() {
                         this.finished = true;
                         this.pending.clear();
+                        this.chunks = Box::pin(EmptyChunkStream);
                         return Poll::Ready(Some(Err(ProviderError::Transport {
                             message: format!(
                                 "SSE stream read idle timeout after {}ms",
@@ -1060,5 +1157,116 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_hardening_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn retry_after_is_clamped_to_max_backoff_with_bounded_jitter() {
+        let policy = RetryPolicy {
+            max_retries: 4,
+            initial_backoff_ms: 500,
+            max_backoff_ms: 30_000,
+            multiplier: 2.0,
+        };
+        for _ in 0..32 {
+            let clamped = policy.delay_for_attempt(0, Some(86_400_000));
+            assert_eq!(clamped, Duration::from_millis(30_000));
+
+            let huge = policy.delay_for_attempt(2, Some(u64::MAX));
+            assert_eq!(huge, Duration::from_millis(30_000));
+
+            let bounded = policy.delay_for_attempt(0, Some(4_000));
+            assert!(bounded >= Duration::from_millis(4_000));
+            assert!(bounded <= Duration::from_millis(5_000));
+        }
+    }
+
+    #[test]
+    fn sse_parser_finish_flushes_trailing_frame_missing_blank_line() {
+        let mut parser = SseParser::new();
+        assert!(parser.push_bytes(b"event: done\ndata: {\"ok\":true}\n").unwrap().is_empty());
+        let flushed = parser.finish().unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].event.as_deref(), Some("done"));
+        assert_eq!(flushed[0].data, "{\"ok\":true}");
+
+        let mut parser2 = SseParser::new();
+        assert!(parser2.push_bytes(b"data: {\"tail\":1}").unwrap().is_empty());
+        let flushed2 = parser2.finish().unwrap();
+        assert_eq!(flushed2.len(), 1);
+        assert_eq!(flushed2[0].data, "{\"tail\":1}");
+    }
+
+    #[test]
+    fn overloaded_error_does_not_match_http_400_client_errors() {
+        let (err, retryable, _) = classify_http_failure(HttpStatusFailure {
+            status: 400,
+            retry_after_ms: Some(1000),
+            body: r#"{"error":{"message":"echoed overloaded_error in prompt"}}"#.into(),
+        });
+        assert!(!retryable);
+        assert!(matches!(err, ProviderError::Protocol { .. }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_drops_underlying_chunk_stream_immediately() {
+        struct DropTrackStream(Arc<AtomicBool>);
+        impl Drop for DropTrackStream {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Stream for DropTrackStream {
+            type Item = Result<Bytes, ProviderError>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        struct NoopDecoder;
+        impl SseEventDecoder for NoopDecoder {
+            fn on_sse_event(&mut self, _event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut stream = sse_bytes_to_model_stream_with_idle_timeout(
+            Box::pin(DropTrackStream(Arc::clone(&dropped))),
+            NoopDecoder,
+            CancellationToken::new(),
+            Duration::from_millis(50),
+        );
+        let item = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+        assert!(matches!(item, Some(Err(ProviderError::Transport { retryable: true, .. }))));
+        assert!(dropped.load(Ordering::SeqCst), "underlying byte stream must be replaced/dropped on idle timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn header_timeout_retry_is_capped_by_total_budget() {
+        struct HangingHeaderTransport(Arc<AtomicUsize>);
+        impl HttpTransport for HangingHeaderTransport {
+            fn post_sse(&self, _req: HttpRequestSpec, _cancel: CancellationToken) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+                let hits = Arc::clone(&self.0);
+                Box::pin(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_secs(600)).await;
+                    Err(HttpTransportError::Transport {
+                        message: "no response headers after 600000ms".into(),
+                        retryable: true,
+                    })
+                })
+            }
+        }
+        let hits = Arc::new(AtomicUsize::new(0));
+        let transport: Arc<dyn HttpTransport> = Arc::new(HangingHeaderTransport(Arc::clone(&hits)));
+        let spec = HttpRequestSpec { url: "http://127.0.0.1/sse".into(), headers: vec![], body: Value::Null };
+        let res = post_sse_with_retry(&transport, spec, &RetryPolicy::default(), CancellationToken::new()).await;
+        assert!(res.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "600s header timeout must not multiply by max_retries");
     }
 }

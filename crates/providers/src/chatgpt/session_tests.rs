@@ -110,6 +110,21 @@ mod rotation {
     }
 
     #[tokio::test]
+    async fn three_account_rotation_reaches_third_account() {
+        let http = Arc::new(Upstream { fail: vec!["alice", "bob"], ..Default::default() });
+        let s = Arc::new(ChatGptSession {
+            storage: Arc::new(MemoryVault::default()),
+            transport: Some(http.clone()),
+            ..Default::default()
+        });
+        s.install(tokens("alice"), true).await.unwrap();
+        s.install(tokens("bob"), true).await.unwrap();
+        s.install(tokens("carol"), true).await.unwrap();
+        assert!(start(&s).await.is_ok());
+        assert_eq!(*http.sent.lock().unwrap(), ["alice", "bob", "carol"]);
+    }
+
+    #[tokio::test]
     async fn auto_rotation_skips_rejected_login() {
         let (s, http) = fixture(vec![]).await;
         let rejected = s.active().unwrap();
@@ -641,7 +656,13 @@ async fn keepalive_replays_original_account_wire_after_real_request() {
     let p = SessionProvider {
         session: session.clone(),
         resolver: None,
-        prepared: Arc::new(Mutex::new(std::collections::VecDeque::from([(key, session.active().unwrap(), adapter, None)]))),
+        prepared: Arc::new(Mutex::new(std::collections::VecDeque::from([PreparedBinding {
+            key,
+            account: session.active().unwrap(),
+            provider: adapter,
+            replay: None,
+            in_flight: 0,
+        }]))),
     };
     for n in 0..2 {
         let mut request = wire.clone();
@@ -895,4 +916,36 @@ async fn model_catalog_rejects_unadvertised_effort_before_network() {
     s.model_capabilities.lock().unwrap().get_mut("synthetic").unwrap()["effort_levels"] = json!([]);
     request.thinking = ThinkingLevel::Max;
     assert!(p.prepare(request).unwrap().payload.get("reasoning").is_none());
+}
+
+#[tokio::test]
+async fn credits_fallback_survives_lazy_vault_load() {
+    let vault = Arc::new(MemoryVault::default());
+    {
+        let writer = ChatGptSession { storage: vault.clone(), ..Default::default() };
+        writer.install(tokens("alice"), true).await.unwrap();
+    }
+    let session = ChatGptSession { storage: vault, ..Default::default() };
+    // Configured at server startup before the first lazy vault load.
+    session.set_credits_fallback(true);
+    assert!(session.accounts.lock().unwrap().credits_fallback);
+    session.load().unwrap();
+    assert!(
+        session.accounts.lock().unwrap().credits_fallback,
+        "load() must preserve runtime-configured credits_fallback"
+    );
+}
+
+#[tokio::test]
+async fn refresh_usage_for_key_does_not_spin_when_throttled_without_inflight() {
+    let session = ChatGptSession { storage: Arc::new(MemoryVault::default()), ..Default::default() };
+    session.install(tokens("alice"), true).await.unwrap();
+    let account = session.accounts.lock().unwrap().entries[0].clone();
+    let key = account.record.key.clone();
+    // Simulate a recent failed attempt inside the 60s throttle window with no in-flight refresh.
+    account.usage_attempt.store(auth::unix_now(), Ordering::Release);
+    account.usage_refresh_in_flight.store(false, Ordering::Release);
+    tokio::time::timeout(Duration::from_millis(250), session.refresh_usage_for_key(&key))
+        .await
+        .expect("refresh_usage_for_key must return immediately instead of spinning forever");
 }

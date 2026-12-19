@@ -81,7 +81,7 @@ for (const {switchModel, cacheRead} of [
   try {
     await session.initialize();
     await (await session.sendTurn({prompt: 'one'})).completion;
-    session.stripTail();
+    await session.stripTail();
     const summary = await (await session.sendTurn({prompt: 'two', model: haiku})).completion;
     assert.equal(summary.model, haiku);
     assert.equal(summary.cache_check.baseline, 4114);

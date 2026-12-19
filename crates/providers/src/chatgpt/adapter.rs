@@ -2,7 +2,7 @@
 //! Keep explicit transport injection for offline contracts.
 use super::auth::{unix_now, AuthError, AuthManager};
 use crate::{
-    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, BoxFuture, HttpRequestSpec,
+    post_sse_with_retry, BoxFuture, HttpRequestSpec,
     HttpTransport, ModelStream, RequestProvider, ResponsesConfig, ResponsesProvider,
     ResponsesStreamDecoder,
 };
@@ -146,75 +146,99 @@ impl RequestProvider for ChatGptProvider {
             if persistent && url != super::native::RESPONSES_URL {
                 return Err(super::persistent::unavailable());
             }
-            let mut credential = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                result = auth.access_credential(unix_now()) => result.map_err(provider_auth)?,
-            };
-            let mut refreshed = false;
             let mut retry_policy = config.retry_policy.clone();
             if persistent {
                 // A failed connection is not proof that a long inference was never admitted.
                 retry_policy.max_retries = 0;
             }
-            let response = loop {
-                let mut spec = HttpRequestSpec {
-                    url: url.clone(),
-                    headers: vec![
-                        ("content-type".into(), "application/json".into()),
-                        ("accept".into(), "text/event-stream".into()),
-                        ("chatgpt-account-id".into(), auth.account_id().into()),
-                        ("originator".into(), "harness".into()),
-                        (
-                            "authorization".into(),
-                            format!("Bearer {}", credential.token),
-                        ),
-                    ],
-                    body: request.payload.clone(),
-                };
-                if persistent {
-                    spec.headers.push((super::persistent::LITE_HEADER.into(), "true".into()));
-                }
-                // Live probes (12-16 Persistent, 12-17 max): without the Codex affinity headers
-                // carrying the cache key, requests land on random shards and mostly miss the
-                // prefix cache (0% in probes, ~20% live); with them ~99% from the second step.
-                if let Some(key) = request.payload["prompt_cache_key"].as_str().filter(|k| !k.is_empty()) {
-                    spec.headers.push((super::persistent::SESSION_HEADER.into(), key.into()));
-                    spec.headers.push((super::persistent::CONVERSATION_HEADER.into(), key.into()));
-                }
-                match post_preserving_auth_status(&transport, spec, &retry_policy, cancel.clone()).await {
-                    Ok(r) => break r,
-                    Err(RequestFailure::Status(failure)) if failure.status == 403 => {
-                        // 模型权限不足只拒绝本次请求，不使账号凭据失效。
-                        // Model permission denial rejects only this request, never the account credentials.
-                        return Err(ProviderError::CapabilityUnsupported { capability: format!("HTTP 403: permission denied for model {}", request.model_id) });
-                    }
-                    Err(RequestFailure::Status(failure)) if failure.status == 401 && !refreshed => {
-                        let result = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                            result = auth.refresh_rejected(credential.generation, credential.authorization_epoch, unix_now()) => result.map_err(provider_auth)?,
-                        };
-                        match result {
-                            Some(next) => { credential = next; refreshed = true; }
-                            None => return Err(ProviderError::AuthRequired { message: "HTTP 401 for superseded credentials; current authorization unchanged".into() }),
-                        }
-                    }
-                    Err(RequestFailure::Status(failure)) => return Err(ProviderError::AuthRequired {
-                        message: format!("HTTP {}: request credentials rejected after refresh; no account fallback", failure.status),
-                    }),
-                    Err(RequestFailure::Provider(e)) => return Err(e),
-                }
+            let idle_timeout = if persistent {
+                std::time::Duration::from_secs(86_400)
+            } else {
+                config.http_timeouts.stream_idle_timeout
             };
             let requested = request.payload["service_tier"].as_str().map(str::to_owned);
-            let mut decoder = ResponsesStreamDecoder::new(config.default_quota_bucket_id);
-            decoder.set_requested_service_tier(requested);
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(
-                response.stream,
-                decoder,
+            let bucket = config.default_quota_bucket_id;
+            let model_id = request.model_id.clone();
+            let payload = request.payload.clone();
+            let opener_policy = retry_policy.clone();
+            let opener = Arc::new(move |cancel: CancellationToken| -> BoxFuture<Result<(crate::HttpSseResponse, HttpRequestSpec), ProviderError>> {
+                let auth = Arc::clone(&auth);
+                let transport = Arc::clone(&transport);
+                let url = url.clone();
+                let payload = payload.clone();
+                let retry_policy = opener_policy.clone();
+                let model_id = model_id.clone();
+                Box::pin(async move {
+                    let mut credential = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                        result = auth.access_credential(unix_now()) => result.map_err(provider_auth)?,
+                    };
+                    let mut refreshed = false;
+                    loop {
+                        let mut spec = HttpRequestSpec {
+                            url: url.clone(),
+                            headers: vec![
+                                ("content-type".into(), "application/json".into()),
+                                ("accept".into(), "text/event-stream".into()),
+                                ("chatgpt-account-id".into(), auth.account_id().into()),
+                                ("originator".into(), "harness".into()),
+                                (
+                                    "authorization".into(),
+                                    format!("Bearer {}", credential.token),
+                                ),
+                            ],
+                            body: payload.clone(),
+                        };
+                        if persistent {
+                            spec.headers.push((super::persistent::LITE_HEADER.into(), "true".into()));
+                        }
+                        // Live probes (12-16 Persistent, 12-17 max): without the Codex affinity headers
+                        // carrying the cache key, requests land on random shards and mostly miss the
+                        // prefix cache (0% in probes, ~20% live); with them ~99% from the second step.
+                        if let Some(key) = payload["prompt_cache_key"].as_str().filter(|k| !k.is_empty()) {
+                            spec.headers.push((super::persistent::SESSION_HEADER.into(), key.into()));
+                            spec.headers.push((super::persistent::CONVERSATION_HEADER.into(), key.into()));
+                        }
+                        match post_preserving_auth_status(&transport, spec.clone(), &retry_policy, cancel.clone()).await {
+                            Ok(r) => return Ok((r, spec)),
+                            Err(RequestFailure::Status(failure)) if failure.status == 403 => {
+                                // 模型权限不足只拒绝本次请求，不使账号凭据失效。
+                                // Model permission denial rejects only this request, never the account credentials.
+                                return Err(ProviderError::CapabilityUnsupported { capability: format!("HTTP 403: permission denied for model {model_id}") });
+                            }
+                            Err(RequestFailure::Status(failure)) if failure.status == 401 && !refreshed => {
+                                let result = tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                                    result = auth.refresh_rejected(credential.generation, credential.authorization_epoch, unix_now()) => result.map_err(provider_auth)?,
+                                };
+                                match result {
+                                    Some(next) => { credential = next; refreshed = true; }
+                                    None => return Err(ProviderError::AuthRequired { message: "HTTP 401 for superseded credentials; current authorization unchanged".into() }),
+                                }
+                            }
+                            Err(RequestFailure::Status(failure)) => return Err(ProviderError::AuthRequired {
+                                message: format!("HTTP {}: request credentials rejected after refresh; no account fallback", failure.status),
+                            }),
+                            Err(RequestFailure::Provider(e)) => return Err(e),
+                        }
+                    }
+                })
+            });
+            crate::stream::open_model_stream_with_opener(
+                opener,
+                retry_policy,
                 cancel,
-                if persistent { std::time::Duration::from_secs(86_400) } else { config.http_timeouts.stream_idle_timeout },
-            ))
+                idle_timeout,
+                move |signal| {
+                    let mut decoder = ResponsesStreamDecoder::new(bucket.clone());
+                    decoder.set_requested_service_tier(requested.clone());
+                    decoder.retry_signal = signal;
+                    decoder
+                },
+            )
+            .await
         })
     }
 }
@@ -265,8 +289,9 @@ fn redacted_status_body(status: &crate::HttpStatusFailure) -> String {
         .iter().any(|kind| err["type"] == *kind || err["code"] == *kind || parsed["type"] == *kind || parsed["code"] == *kind);
     let resets_at = err.get("resets_at").or_else(|| parsed.get("resets_at")).filter(|v| v.is_number() || v.as_str().is_some_and(|s| crate::parse_quota_reset_time(s).is_some()));
     let resets_in = err["resets_in_seconds"].as_i64().filter(|n| *n > 0);
-    if exhausted || resets_at.is_some() || resets_in.is_some() || status.retry_after_ms.is_some() {
-        // Only allow-list timing metadata. The durable worker, not HTTP retry, waits out the reset.
+    if exhausted || resets_at.is_some() || resets_in.is_some() {
+        // Only allow-list timing metadata for actual subscription quota resets; plain transient 429s
+        // (even with Retry-After) stay retryable under bounded HTTP retry.
         return serde_json::json!({"type":"subscription_reset", "quota_exhausted":exhausted, "resets_at":resets_at, "resets_in_seconds":resets_in}).to_string();
     }
     REDACTED.into()
@@ -290,6 +315,17 @@ fn subscription_429_preserves_timing_without_exposing_body_or_retrying() {
     };
     overload.body = redacted_status_body(&overload);
     assert!(matches!(crate::classify_http_failure(overload).0,ProviderError::Transport { .. }));
+    // Non-exhausted transient 429 with Retry-After must remain retryable (not marked subscription_reset).
+    let mut transient = crate::HttpStatusFailure {
+        status: 429,
+        retry_after_ms: Some(1500),
+        body: r#"{"error":{"type":"rate_limit_exceeded","message":"secret burst"}}"#.into(),
+    };
+    transient.body = redacted_status_body(&transient);
+    assert!(!transient.body.contains("secret"));
+    let (_, retryable, delay) = crate::classify_http_failure(transient);
+    assert!(retryable);
+    assert_eq!(delay, Some(1500));
 }
 
 enum RequestFailure {

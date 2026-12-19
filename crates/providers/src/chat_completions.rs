@@ -391,6 +391,11 @@ fn apply_chat_thinking_config(
                 None => DeepSeekThinkingMode::Toggleable,
             };
             match (ds_mode, req.thinking) {
+                (_, ThinkingLevel::Persistent) => {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: "native ChatGPT 6.3 Persistent".into(),
+                    });
+                }
                 (DeepSeekThinkingMode::AlwaysOn, ThinkingLevel::Off) => {
                     return Err(ProviderError::CapabilityUnsupported {
                         capability: format!(
@@ -820,5 +825,34 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
             });
         }
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod deepseek_thinking_tests {
+    use super::*;
+    use harness_types::{ProviderId, RunId, SessionId, StepId, Tier};
+
+    #[test]
+    fn deepseek_toggleable_rejects_persistent_thinking() {
+        let provider = ChatCompletionsProvider::new(ChatCompletionsConfig::deepseek());
+        let req = PreparedRequest {
+            session_id: SessionId::new("s"),
+            run_id: RunId::new("r"),
+            step_id: StepId::new("st"),
+            provider_id: ProviderId::new("deepseek"),
+            model_id: "deepseek-chat".to_owned(),
+            tier: Tier::Med,
+            thinking: ThinkingLevel::Persistent,
+            quota_bucket_id: QuotaBucketId::new("deepseek:api"),
+            system_layers: vec![],
+            messages: vec![],
+            tools_schema: json!([]),
+            max_output_tokens: 4096,
+        };
+        assert!(matches!(
+            provider.prepare(req),
+            Err(ProviderError::CapabilityUnsupported { .. })
+        ));
     }
 }

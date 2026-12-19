@@ -117,7 +117,7 @@ test('split_fixture_thinking_is_stripped_and_all_public_anchors_remain_executabl
     const thinking = transcript.filter((e) => e.type === 'assistant' && e.message.content.every((c) =>
       c.type === 'thinking' || c.type === 'redacted_thinking'));
     assert.equal(thinking.length, 2, 'fixture must retain both separate thinking entries');
-    const result = session.stripTail({ transcript_path: file });
+    const result = await session.stripTail({ transcript_path: file });
     assert.equal(result.changed, true);
     assert.equal(result.strippedBlocks, 2);
     assert.equal(result.droppedEntries, 2);

@@ -315,3 +315,41 @@ test('tail_strip_protocol_does_not_claim_off_by_default_while_host_presets_enabl
   assert.doesNotMatch(doc, /默认关闭，需显式开启|opt-in `\.jsonl` tail stripping|off by default per/);
   assert.match(doc, /on in the default `ultra_saver` preset and in `balanced`, off in `vanilla_classic`/);
 });
+
+test('shutdown_runs_onShutdown_in_finally_even_when_stop_throws', async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const out = [];
+  stdout.on('data', (chunk) => out.push(String(chunk)));
+  let shutdownCode = null;
+  const server = createBridgeServer({
+    stdin,
+    stdout,
+    onShutdown: (code) => { shutdownCode = code; },
+    sessionOptions: { selfCheckFn },
+  });
+  server.session.stop = async () => { throw new Error('simulated stop failure'); };
+  stdin.write(JSON.stringify({ id: 'sd-1', op: 'shutdown', params: {} }) + '\n');
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(shutdownCode, 1);
+  assert.match(out.join(''), /simulated stop failure/);
+});
+
+test('background_tasks_changed_guards_non_array_tasks', async () => {
+  const session = new ClaudeBridgeSession({
+    selfCheckFn,
+    sdkQuery: () => (async function* () {
+      yield { type: 'system', subtype: 'init', session_id: 's-bg' };
+      yield { type: 'system', subtype: 'background_tasks_changed', session_id: 's-bg', tasks: null };
+      yield { type: 'system', subtype: 'background_tasks_changed', session_id: 's-bg', tasks: 'bad' };
+      yield { type: 'result', session_id: 's-bg', is_error: false, result: 'ok' };
+    })(),
+  });
+  try {
+    await session.initialize();
+    const sum = await (await session.sendTurn({ prompt: 'hi', poll_quota: false })).completion;
+    assert.equal(sum.result_text, 'ok');
+  } finally {
+    await session.stop();
+  }
+});

@@ -587,7 +587,7 @@ pub struct ResponsesStreamDecoder {
     quota_bucket_id: QuotaBucketId,
     active_calls: BTreeMap<String, ActiveFunctionCall>,
     refusals: BTreeMap<(u64, u64), String>,
-    retry_signal: RetrySignal,
+    pub(crate) retry_signal: RetrySignal,
     saw_any_event: bool,
     saw_terminal_event: bool,
     requested_service_tier: Option<String>,

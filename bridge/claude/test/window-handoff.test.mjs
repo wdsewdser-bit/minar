@@ -226,6 +226,10 @@ async function exercise({ failCandidate = false, rejectCommit = false, enabled =
       await assert.rejects(turn.completion, { code: 'AUTO_HANDOFF_FAILED' });
       return { calls, ops, events };
     }
+    if (safety && (failCandidate || rejectCommit)) {
+      await assert.rejects(turn.completion, { code: 'SAFETY_HANDOFF_FAILED' });
+      return { calls, ops, events };
+    }
     if (limit <= 305 && !retryHard) {
       await assert.rejects(turn.completion, e => e.code === 'HANDOFF_PREFIX_TOO_LARGE');
       assert.equal(ops.some(op => op.op === 'commit'), false);
@@ -348,6 +352,16 @@ test('a safety block switches to a fresh window before the first request and nev
   assert.deepEqual(ops.map(op => op.op), ['enabled', 'prepare_safety', 'commit', 'observe', 'complete']);
   assert.equal(ops[1].native, 'old-native');
   assert.equal(summary.session_id, 'new-native');
+});
+
+test('a failed safety-switch candidate never falls back to the safety-blocked old window', async () => {
+  for (const mode of [{ failCandidate: true }, { rejectCommit: true }]) {
+    const { calls, ops, events } = await exercise({ safety: true, ...mode });
+    assert.equal(calls.length, 1, 'must never retry in old safety-blocked window');
+    assert.equal(calls[0].resume, undefined);
+    assert.equal(ops.find(op => op.op === 'failed')?.continuing_old_window, false);
+    assert.equal(events.some(e => e.event === 'window_handoff'), false);
+  }
 });
 
 test('resume forwards host usage and does not resolve a transcript when it is known', async () => {

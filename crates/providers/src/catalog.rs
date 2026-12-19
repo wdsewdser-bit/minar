@@ -2,7 +2,7 @@
 use std::{sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use crate::{RequestProvider, AnthropicConfig, AnthropicProvider, ResponsesConfig, ResponsesProvider, ChatCompletionsConfig, ChatCompletionsProvider, ChatCompletionsDialect};
+use crate::{RequestProvider, AnthropicConfig, AnthropicProvider, ResponsesConfig, ResponsesProvider, ChatCompletionsConfig, ChatCompletionsProvider};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
@@ -47,7 +47,7 @@ pub fn user_key(name: &str) -> Option<String> {
     #[cfg(windows)]
     {
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
-        if let Ok(out) = harness_process::command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))")]).output() {
+        if let Ok(out) = harness_process::command("powershell.exe").env_remove("PSModulePath").args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))")]).output() {
             if out.status.success() { if let Ok(v)=String::from_utf8(out.stdout) {if !v.trim().is_empty() { return Some(v); }} }
         }
     }
@@ -60,7 +60,7 @@ pub fn user_key_names(prefix:&str)->Vec<String> {
     let mut names=Vec::new();
     #[cfg(windows)] {
         let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};if(-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n,'User'))){{$a+=,$n}}}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
-        if let Ok(out)=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){if out.status.success(){names=serde_json::from_slice(&out.stdout).unwrap_or_default();}}
+        if let Ok(out)=harness_process::command("powershell.exe").env_remove("PSModulePath").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){if out.status.success(){names=serde_json::from_slice(&out.stdout).unwrap_or_default();}}
     }
     for i in 1..=32 {let n=if i==1{prefix.into()}else{format!("{prefix}_{i}")};if std::env::var(&n).ok().is_some_and(|v|!v.trim().is_empty()) && !names.contains(&n){names.push(n);}}
     names
@@ -69,7 +69,7 @@ pub fn user_key_names(prefix:&str)->Vec<String> {
 pub fn delete_user_key(name:&str)->std::result::Result<(),String> {
     if name.is_empty() || !name.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') {return Err("invalid key reference".into());}
     #[cfg(windows)] {
-        let status=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')")]).status().map_err(|_|"credential deletion failed")?;
+        let status=harness_process::command("powershell.exe").env_remove("PSModulePath").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')")]).status().map_err(|_|"credential deletion failed")?;
         if !status.success(){return Err("credential deletion failed".into());}
     }
     std::env::remove_var(name);Ok(())
@@ -133,7 +133,7 @@ pub fn assemble_with_images(p: &ProviderConfig, key: String, images: Option<Arc<
     match p.kind.as_str() {
         "anthropic" => { let mut c=AnthropicConfig::default(); c.base_url=p.base_url.clone(); c.api_key=Some(key); c.extra_body=p.extra_body_set(); let mut a=AnthropicProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
         "responses" => { let mut a=ResponsesProvider::new(p.responses_config(key)); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
-        "chat_completions" | "deepseek" => { let mut c=ChatCompletionsConfig::openai(); c.base_url=p.base_url.clone(); c.api_key=Some(key); c.extra_body=p.extra_body_set(); if p.kind=="deepseek" {c.dialect=ChatCompletionsDialect::DeepSeek;} let mut a=ChatCompletionsProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
+        "chat_completions" | "deepseek" => { let mut c=if p.kind=="deepseek" {ChatCompletionsConfig::deepseek()} else {ChatCompletionsConfig::openai()}; c.base_url=p.base_url.clone(); c.api_key=Some(key); c.extra_body=p.extra_body_set(); let mut a=ChatCompletionsProvider::new(c); if let Some(r)=images {a=a.with_image_resolver(r);} Some(Arc::new(a)) }
         _ => None,
     }
 }
@@ -281,6 +281,7 @@ pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<Strin
     merged
 }
 
+#[cfg(test)]
 fn parse_agy_models_command_result(
     output: std::result::Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
 ) -> std::result::Result<Vec<String>, String> {
@@ -309,10 +310,29 @@ fn parse_agy_models_command_result(
 
 /// 执行 `agy models` 拉取 `gemini-4-*` 模型 ID（仅在手动重新检测时调用）。
 pub async fn discover_agy_models() -> std::result::Result<Vec<String>, String> {
-    let mut command = tokio::process::Command::from(harness_process::command(crate::agy_bridge::resolve_agy_bin(None)));
-    command.arg("models").kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(12), command.output()).await;
-    parse_agy_models_command_result(output)
+    let mut command = harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
+    command.arg("models");
+    match probe_cli(command, Duration::from_secs(12)).await {
+        Err(reason) if reason.contains("超时") => Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into()),
+        Err(reason) => Err(format!("AGY 不可用，无法执行 agy models：{reason} / AGY unavailable")),
+        Ok(out) if !out.status.success() => {
+            let code = out
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            Err(format!("AGY 不可用，agy models 执行失败（退出码 {code}）/ AGY models command failed"))
+        }
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let models = parse_agy_models_output(&stdout);
+            if models.is_empty() {
+                Err("AGY 模型列表为空，未发现 gemini-4 模型，已保留现有列表 / Empty AGY model list".into())
+            } else {
+                Ok(models)
+            }
+        }
+    }
 }
 
 pub async fn inspect(p: &ProviderConfig) -> Value {
@@ -350,10 +370,11 @@ pub async fn inspect_with_key(p: &ProviderConfig, clock: &dyn harness_types::Clo
     if let Some(b)=&p.extra_body { result["extra_body"]=b.clone(); }
     if !p.model_extra_body.is_empty() { result["model_extra_body"]=json!(p.model_extra_body); }
     if p.kind=="agy" {
-        let mut command=tokio::process::Command::from(harness_process::command(crate::agy_bridge::resolve_agy_bin(None)));
-        command.arg("--version").kill_on_drop(true);
-        let output=tokio::time::timeout(Duration::from_secs(5),command.output()).await;
-        let timed_out=output.is_err();let version_ok=output.as_ref().ok().and_then(|r|r.as_ref().ok()).is_some_and(|o|o.status.success());
+        let mut command=harness_process::command(crate::agy_bridge::resolve_agy_bin(None));
+        command.arg("--version");
+        let probe=probe_cli(command, Duration::from_secs(5)).await;
+        let timed_out=probe.as_ref().err().is_some_and(|e|e.contains("超时"));
+        let version_ok=probe.as_ref().is_ok_and(|o|o.status.success());
         if let Some(reason)=agy_login_reason(version_ok,agy_credentials_exist(),timed_out) {
             result["reason"]=json!(reason);
             if discover_agy {
@@ -431,6 +452,11 @@ pub async fn inspect_with_key(p: &ProviderConfig, clock: &dyn harness_types::Clo
         result["discover_models"]=json!(false);
         result["models_source"]=json!("config");
         match client.head(&p.base_url).send().await {
+            Ok(resp) if resp.status().is_server_error() => {
+                result["connectivity"]=json!("reachable");
+                result["available"]=json!(false);
+                result["reason"]=json!(format!("上游服务异常（HTTP {}），请检查地址或上游状态 / Upstream server error ({})", resp.status().as_u16(), resp.status().as_u16()));
+            }
             Ok(_) => {
                 result["connectivity"]=json!("reachable");result["available"]=json!(true);result["conversation_status"]=json!("unverified");
                 result["reason"]=json!("可连通（已关闭自动获取模型列表），对话权限待首次真实对话验证 / Reachable; model discovery is off");
@@ -582,7 +608,7 @@ pub fn extract_api_model_capabilities(data: &Value) -> std::collections::BTreeMa
 
 /// AGY 从统一能力表推导实际传输模型 ID / Expand AGY wire model ID via unified CapabilityTable.
 pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
-    crate::capabilities::CapabilityTable::default().expand_model("agy", "agy", model, thinking)
+    crate::capabilities::CapabilityTable::shared().expand_model("agy", "agy", model, thinking)
 }
 
 #[cfg(test)] mod tests {
@@ -843,5 +869,29 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
         stderr: Vec::new(),
     })));
     assert!(empty_err.unwrap_err().contains("未发现 gemini-4"));
+ }
+
+ #[tokio::test]
+ async fn head_5xx_is_not_marked_available_when_discover_models_is_off() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+    });
+    let cfg = ProviderConfig {
+        id: "custom-ds".into(),
+        kind: "deepseek".into(),
+        base_url: format!("http://{addr}"),
+        discover_models: false,
+        ..Default::default()
+    };
+    let res = inspect_with_key(&cfg, &harness_types::SystemClock, false, crate::ClaudeChannel::default(), Some("k".into())).await;
+    let _ = srv.await;
+    assert_eq!(res["available"], false);
+    assert_eq!(res["connectivity"], "reachable");
  }
 }

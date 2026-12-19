@@ -79,6 +79,20 @@ pub struct ClaudeBridgeConfig {
     pub extra_env: Vec<(String, String)>,
 }
 
+impl ClaudeBridgeConfig {
+    /// 解析生效的 Claude 配置目录（优先 `claude_config_dir`，其次 `extra_env["CLAUDE_CONFIG_DIR"]`）。
+    /// Effective Claude config dir, honoring `extra_env["CLAUDE_CONFIG_DIR"]` when `claude_config_dir` is unset.
+    pub fn effective_claude_config_dir(&self) -> Option<&Path> {
+        self.claude_config_dir.as_deref().or_else(|| {
+            self.extra_env
+                .iter()
+                .rev()
+                .find(|(key, _)| key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
+                .map(|(_, dir)| Path::new(dir))
+        })
+    }
+}
+
 impl Default for ClaudeBridgeConfig {
     fn default() -> Self {
         Self {
@@ -672,6 +686,10 @@ pub struct ClaudeStreamParser {
     streamed_text: HashMap<String, HashMap<u64,String>>,
     snapshot_text: HashMap<String, HashMap<usize, String>>,
     partial_thinking_blocks: std::collections::HashSet<u64>,
+    #[serde(default)]
+    streamed_thinking: HashMap<String, HashMap<u64, String>>,
+    #[serde(default)]
+    snapshot_thinking: HashMap<String, HashMap<usize, String>>,
     safe_rewind_anchor: Option<String>,
     observed_safe_anchors: Vec<String>,
     emitted_anchors: HashSet<String>,
@@ -718,6 +736,8 @@ impl ClaudeStreamParser {
             streamed_text: Default::default(),
             snapshot_text: Default::default(),
             partial_thinking_blocks: Default::default(),
+            streamed_thinking: Default::default(),
+            snapshot_thinking: Default::default(),
             safe_rewind_anchor: None,
             observed_safe_anchors: Vec::new(),
             emitted_anchors: HashSet::new(),
@@ -1113,7 +1133,7 @@ impl ClaudeStreamParser {
                 if event["type"]=="content_block_delta" {
                     let index=event["index"].as_u64().unwrap_or(0);
                     if let Some(text)=event["delta"]["text"].as_str(){self.partial_text_blocks.insert(index);self.streamed_text.entry(self.stream_message_id.clone()).or_default().entry(index).or_default().push_str(text);self.emitted_text_any=true;out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta{text:text.into()})));}
-                    if let Some(text)=event["delta"]["thinking"].as_str(){self.partial_thinking_blocks.insert(index);out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text:text.into()})));}
+                    if let Some(text)=event["delta"]["thinking"].as_str(){self.partial_thinking_blocks.insert(index);self.streamed_thinking.entry(self.stream_message_id.clone()).or_default().entry(index).or_default().push_str(text);out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text:text.into()})));}
                 }
             }
             "system" => {}
@@ -1148,12 +1168,54 @@ impl ClaudeStreamParser {
                             "thinking" => {
                                 let thinking_txt =
                                     block.get("thinking").and_then(Value::as_str).unwrap_or("");
-                                if !thinking_txt.is_empty() && !self.partial_thinking_blocks.contains(&(index as u64)) {
-                                    out.push(Ok(BackendEvent::Model(
-                                        ModelEvent::ReasoningDelta {
-                                            text: thinking_txt.to_owned(),
-                                        },
-                                    )));
+                                if !thinking_txt.is_empty() {
+                                    let native_id = message["id"]
+                                        .as_str()
+                                        .or_else(|| v["uuid"].as_str())
+                                        .unwrap_or(&self.stream_message_id)
+                                        .to_owned();
+                                    let snapshots =
+                                        self.snapshot_thinking.entry(native_id.clone()).or_default();
+                                    let duplicate = snapshots
+                                        .get(&index)
+                                        .is_some_and(|prior| prior == thinking_txt);
+                                    if !duplicate {
+                                        let previous =
+                                            snapshots.insert(index, thinking_txt.to_owned());
+                                        if !previous
+                                            .as_deref()
+                                            .is_some_and(|prior| prior.starts_with(thinking_txt))
+                                        {
+                                            let streamed = self
+                                                .streamed_thinking
+                                                .get(&native_id)
+                                                .or_else(|| {
+                                                    if message["id"].is_null() {
+                                                        self.streamed_thinking
+                                                            .get(&self.stream_message_id)
+                                                    } else {
+                                                        None
+                                                    }
+                                                });
+                                            let emitted = streamed
+                                                .into_iter()
+                                                .flat_map(|blocks| blocks.values())
+                                                .map(String::as_str)
+                                                .chain(previous.as_deref())
+                                                .filter(|prior| thinking_txt.starts_with(*prior))
+                                                .map(str::len)
+                                                .max()
+                                                .unwrap_or(0);
+                                            let delta = &thinking_txt[emitted..];
+                                            if !delta.is_empty() {
+                                                out.push(Ok(BackendEvent::Model(
+                                                    ModelEvent::ReasoningDelta {
+                                                        text: delta.to_owned(),
+                                                    },
+                                                )));
+                                            }
+                                        }
+                                    }
                                 }
                                 let sig =
                                     block.get("signature").and_then(Value::as_str).unwrap_or("");
@@ -1680,12 +1742,12 @@ impl SystemClaudeBridgeRunner {
             if let Some(stderr) = stderr {
                 drain_claude_stderr(BufReader::new(stderr), |line, truncated| {
                     let suffix = if truncated { " [truncated]" } else { "" };
-                    if let Some(key) = &api_key {
-                        let safe = line.replace(key, "[REDACTED]");
-                        eprintln!("[claude-bridge {pid}] {safe}{suffix}");
-                    } else {
-                        eprintln!("[claude-bridge {pid}] {line}{suffix}");
-                    }
+                    let safe = redact_claude_stderr_line(
+                        line,
+                        api_key.as_deref(),
+                        oauth_token.as_deref(),
+                    );
+                    eprintln!("[claude-bridge {pid}] {safe}{suffix}");
                 });
             }
             if let Some(mut c) = child_reap.lock().expect("child").take() {
@@ -2859,7 +2921,11 @@ impl ClaudeBridge {
             let res = client
                 .call_rpc("steer", json!({ "content": text }), rpc_timeout)
                 .await?;
-            Ok(res.get("steered").and_then(Value::as_bool).unwrap_or(true))
+            Ok(res
+                .get("queued")
+                .or_else(|| res.get("steered"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false))
         })
     }
 
@@ -2904,9 +2970,7 @@ impl ClaudeBridge {
     }
 
     fn rewind_config_dir(&self) -> Option<&Path> {
-        self.config.claude_config_dir.as_deref().or_else(|| self.config.extra_env.iter().rev()
-            .find(|(key, _)| key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR"))
-            .map(|(_, dir)| Path::new(dir)))
+        self.config.effective_claude_config_dir()
     }
 
     /// For callers with a live session entry; durable callers use validate_transcript_rewind.
@@ -3058,7 +3122,7 @@ impl ClaudeBridge {
                     resolve_claude_transcript_path(
                         csid,
                         Path::new(&g.workspace_root),
-                        config.claude_config_dir.as_deref(),
+                        config.effective_claude_config_dir(),
                     )
                 })
             });
@@ -3262,7 +3326,7 @@ impl ClaudeBridge {
             if baseline.channel == ClaudeChannel::InteractiveCli || *selected.lock().expect("Claude channel") != baseline.channel {
                 return Err(mismatch());
             }
-            let transcript = resolve_claude_transcript_path(&baseline.native_id, &cwd, cfg.claude_config_dir.as_deref())
+            let transcript = resolve_claude_transcript_path(&baseline.native_id, &cwd, cfg.effective_claude_config_dir())
                 .filter(|p| p.is_file()).ok_or_else(mismatch)?;
             let script = cfg.bridge_script.as_deref().ok_or_else(mismatch)?;
             let client = BridgeProcessClient::start(runner.spawn(&resolve_node_bin(cfg.node_bin.as_deref()), script, &cwd, &env)?, Arc::default());
@@ -4055,23 +4119,35 @@ impl ClaudeBridge {
                                         if let Some(tpath) = resolve_claude_transcript_path(
                                             csid,
                                             Path::new(&ws_root_for_strip),
-                                            config.claude_config_dir.as_deref(),
+                                            rewind_config_dir.as_deref(),
                                         ) {
                                             if tpath.is_file() {
                                                 let mut strip_params = json!({
                                                     "transcript_path": tpath.to_string_lossy(),
                                                     "dry_run": false,
+                                                    "drain_timeout_ms": 2500,
                                                 });
                                                 if let Some(anchors) = &anchors {
                                                     strip_params["protected_uuids"] = json!(anchors);
                                                 }
-                                                if let Err(err) = client
+                                                match client
                                                     .call_rpc("strip_tail", strip_params, config.rpc_timeout)
                                                     .await
                                                 {
-                                                    let _ = ev_tx.send(Ok(BackendEvent::Warning {
-                                                        message: format!("[TAIL_STRIP_SKIPPED] {err}"),
-                                                    }));
+                                                    Ok(res) => {
+                                                        if res.get("changed").and_then(Value::as_bool) == Some(false)
+                                                            && res.get("reason").and_then(Value::as_str) == Some("quota_query_draining")
+                                                        {
+                                                            let _ = ev_tx.send(Ok(BackendEvent::Warning {
+                                                                message: "[TAIL_STRIP_SKIPPED] quota_query_draining".to_owned(),
+                                                            }));
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        let _ = ev_tx.send(Ok(BackendEvent::Warning {
+                                                            message: format!("[TAIL_STRIP_SKIPPED] {err}"),
+                                                        }));
+                                                    }
                                                 }
                                             }
                                         }
@@ -4088,7 +4164,7 @@ impl ClaudeBridge {
                                 }
                                 if !was_cancelled && cache_baseline_available && options.capture_cache_baseline {
                                     if let Some(id) = parser.claude_session_id() {
-                                        if let Some(path) = resolve_claude_transcript_path(id, Path::new(&ws_root_for_strip), config.claude_config_dir.as_deref()) {
+                                        if let Some(path) = resolve_claude_transcript_path(id, Path::new(&ws_root_for_strip), rewind_config_dir.as_deref()) {
                                             match client.call_rpc("cache_baseline", json!({"transcript_path":path}), config.rpc_timeout).await {
                                                 Ok(value) => if let Ok(recipe) = serde_json::from_value(value) {
                                                     *session_entry_bg.cache_baseline.lock().expect("cache baseline") = Some(ClaudeCacheBaseline { native_id:id.to_owned(), channel, recipe });
@@ -4358,9 +4434,104 @@ impl BackendControl for ClaudeBridge {
     }
 }
 
+fn redact_claude_stderr_line<'a>(
+    line: &'a str,
+    api_key: Option<&str>,
+    oauth_token: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    let mut out = std::borrow::Cow::Borrowed(line);
+    for secret in [api_key, oauth_token].into_iter().flatten() {
+        if !secret.is_empty() && out.contains(secret) {
+            out = std::borrow::Cow::Owned(out.replace(secret, "[REDACTED]"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    #[test]
+    fn stderr_redaction_strips_both_api_key_and_oauth_token() {
+        let line = "err key=sk-ant-secret-123 oauth=sk-ant-oat01-token-999 done";
+        let safe = redact_claude_stderr_line(
+            line,
+            Some("sk-ant-secret-123"),
+            Some("sk-ant-oat01-token-999"),
+        );
+        assert_eq!(safe, "err key=[REDACTED] oauth=[REDACTED] done");
+        assert!(!safe.contains("sk-ant-secret-123"));
+        assert!(!safe.contains("sk-ant-oat01-token-999"));
+    }
+
+    #[test]
+    fn effective_claude_config_dir_honors_extra_env() {
+        let mut cfg = ClaudeBridgeConfig::default();
+        cfg.extra_env.push(("CLAUDE_CONFIG_DIR".to_owned(), "/tmp/custom-claude".to_owned()));
+        assert_eq!(
+            cfg.effective_claude_config_dir(),
+            Some(Path::new("/tmp/custom-claude"))
+        );
+        cfg.claude_config_dir = Some(PathBuf::from("/tmp/explicit-claude"));
+        assert_eq!(
+            cfg.effective_claude_config_dir(),
+            Some(Path::new("/tmp/explicit-claude"))
+        );
+    }
+
+    #[test]
+    fn thinking_block_dedup_prevents_duplicate_reasoning_across_stream_and_snapshots() {
+        let mut parser = ClaudeStreamParser::new();
+        let events1 = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": { "type": "message_start", "message": { "id": "msg-think-1", "usage": {} } }
+        }));
+        assert!(events1.iter().all(|e| !matches!(e, Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { .. })))));
+        let events2 = parser.feed_value(&json!({
+            "type": "stream_event",
+            "event": { "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "Step 1" } }
+        }));
+        assert_eq!(events2.len(), 1);
+        // Snapshot with compacted index (1 instead of 0) and extended text should emit ONLY the suffix.
+        let events3 = parser.feed_value(&json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg-think-1",
+                "content": [
+                    { "type": "text", "text": "hi" },
+                    { "type": "thinking", "thinking": "Step 1. Step 2" }
+                ]
+            }
+        }));
+        let reasoning3: Vec<String> = events3
+            .into_iter()
+            .filter_map(|e| match e {
+                Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning3, vec![". Step 2".to_owned()]);
+        // Duplicate assistant snapshot emits ZERO additional ReasoningDelta.
+        let events4 = parser.feed_value(&json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg-think-1",
+                "content": [
+                    { "type": "text", "text": "hi" },
+                    { "type": "thinking", "thinking": "Step 1. Step 2", "signature": "sig1" }
+                ]
+            }
+        }));
+        let reasoning4: Vec<String> = events4
+            .into_iter()
+            .filter_map(|e| match e {
+                Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { text })) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(reasoning4.is_empty());
+    }
 
     #[test]
     fn stale_turn_cannot_replace_or_clear_another_owners_channel() {

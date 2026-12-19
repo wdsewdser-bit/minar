@@ -1,4 +1,5 @@
 // Control-plane discovery only: no prompt is submitted and no conversation is billed.
+import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {claudeChannel, claudeProcessEnv, SDK_HARNESS, INTERACTIVE} from './channel.mjs';
 import {checkInteractiveCli} from './selfcheck.mjs';
@@ -13,7 +14,13 @@ export async function supportedModels(channel = claudeChannel()) {
  const timer=setTimeout(()=>abortController.abort(),12000);
  try{return await session.supportedModels();}finally{clearTimeout(timer);release();session.close();}
 }
-if(process.argv[1]===fileURLToPath(import.meta.url)){
+function isEntryModule(argv1, moduleUrl) {
+ if (!argv1) return false;
+ const a = path.resolve(argv1);
+ const b = path.resolve(fileURLToPath(moduleUrl));
+ return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+if(isEntryModule(process.argv[1], import.meta.url)){
  if(claudeChannel()===INTERACTIVE && process.argv[2]==='--interactive-status') {
   const report=await checkInteractiveCli();
   console.log(JSON.stringify({available:report.available,reason:report.error??null}));

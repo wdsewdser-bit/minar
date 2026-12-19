@@ -355,3 +355,171 @@ test('hot handoff resends only after keeper verdict; JSON-RPC id is not the key'
   assert.equal((await invoke()).isError,true);
   assert.equal(seen.length,1,'an ordinary disconnect is never an instruction to replay');
 });
+
+test('stdin end aborts all pending in-flight requests cleanly and exits 0', { timeout: 5000 }, async (t) => {
+  let receivedCount = 0;
+  let closedCount = 0;
+  let resolveBothReceived;
+  let resolveBothClosed;
+  const bothReceived = new Promise((r) => { resolveBothReceived = r; });
+  const bothClosed = new Promise((r) => { resolveBothClosed = r; });
+
+  const server = http.createServer((req, res) => {
+    req.resume();
+    receivedCount += 1;
+    if (receivedCount === 2) resolveBothReceived();
+    res.once('close', () => {
+      closedCount += 1;
+      if (closedCount === 2) resolveBothClosed();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  const child = spawn(process.execPath, [SERVER_PATH], {
+    env: {
+      ...process.env,
+      HARNESS_MCP_ENDPOINT: `http://127.0.0.1:${server.address().port}/mcp/tool`,
+      HARNESS_MCP_TOKEN: 'test-token',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr += String(d); });
+
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow_a' } }) + '\n');
+  child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'slow_b' } }) + '\n');
+
+  await bothReceived;
+  const exited = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
+  child.stdin.end();
+
+  await bothClosed;
+  const { code, signal } = await exited;
+  assert.equal(closedCount, 2);
+  assert.equal(code, 0, `expected exit 0, got code=${code} signal=${signal} stderr=${stderr}`);
+  assert.equal(stderr, '');
+});
+
+test('stdout EPIPE error is handled gracefully without uncaught crash', { timeout: 5000 }, async (t) => {
+  const { PassThrough } = await import('node:stream');
+  const { runStdioServer } = await import('./harness-tools.mjs');
+
+  let received, closed;
+  const started = new Promise((r) => { received = r; });
+  const disconnected = new Promise((r) => { closed = r; });
+  const server = http.createServer((req, res) => {
+    req.resume();
+    received();
+    res.once('close', closed);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  // 1. In-process stream EPIPE: aborts pending HTTP request and exits cleanly with 0
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const exitCodes = [];
+  runStdioServer({
+    stdin,
+    stdout,
+    env: {
+      HARNESS_MCP_ENDPOINT: `http://127.0.0.1:${server.address().port}/mcp/tool`,
+      HARNESS_MCP_TOKEN: 'test-token',
+    },
+    exit: (code) => exitCodes.push(code),
+  });
+  stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'slow' } }) + '\n');
+  await started;
+  stdout.emit('error', Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }));
+  await disconnected;
+  assert.deepEqual(exitCodes, [0]);
+
+  // 2. Real subprocess writing to a closed stdout pipe exits cleanly without EPIPE crash
+  const child = spawn(process.execPath, [SERVER_PATH], {
+    env: { ...process.env },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr += String(d); });
+  child.stdout.destroy();
+  const exited = new Promise((resolve) => child.once('close', (code) => resolve(code)));
+  // Send a burst of pings so stdout write hits the broken pipe
+  for (let i = 1; i <= 20; i++) {
+    if (!child.stdin.destroyed) {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: i, method: 'ping' }) + '\n');
+    }
+  }
+  child.stdin.end();
+  const exitCode = await exited;
+  assert.equal(exitCode, 0, `expected exit 0 on broken stdout pipe, stderr=${stderr}`);
+  assert.equal(stderr, '');
+});
+
+test('bounded timeouts abort hung tool calls and stuck waitForHandoff loops', { timeout: 5000 }, async (t) => {
+  const { default: net } = await import('node:net');
+  const { forwardToolCall, createMcpHandler, waitForHandoff } = await import('./harness-tools.mjs');
+
+  let reqClosed;
+  const closed = new Promise((r) => { reqClosed = r; });
+  const hungServer = http.createServer((req, res) => {
+    req.resume();
+    res.once('close', reqClosed);
+  });
+  await new Promise((resolve) => hungServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { hungServer.closeAllConnections(); hungServer.close(); });
+
+  const handle = createMcpHandler({
+    HARNESS_MCP_ENDPOINT: `http://127.0.0.1:${hungServer.address().port}/mcp/tool`,
+    HARNESS_MCP_TOKEN: 'tok',
+    HARNESS_MCP_CALL_TIMEOUT_MS: '60',
+  });
+  const callRes = await handle({ id: 1, method: 'tools/call', params: { name: 'hung' } });
+  assert.equal(callRes.result.isError, true);
+  assert.match(callRes.result.content[0].text, /MCP_TIMEOUT/);
+  await closed;
+
+  // Stuck keeper always returning 'queued' must time out with HOT_HANDOFF_TIMEOUT
+  const keeper = net.createServer((s) => {
+    s.once('data', () => {
+      s.end(JSON.stringify({ ok: true, status: { status: 'queued' } }) + '\n');
+    });
+  });
+  await new Promise((resolve) => keeper.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => keeper.close(resolve)));
+
+  const fakeAddress = 'mock-keeper-timeout-test';
+  const origConnect = net.createConnection;
+  t.mock.method(net, 'createConnection', function (endpoint, ...rest) {
+    return endpoint === fakeAddress
+      ? origConnect.call(this, keeper.address().port, '127.0.0.1')
+      : origConnect.call(this, endpoint, ...rest);
+  });
+
+  await assert.rejects(
+    () => waitForHandoff({ keeper: fakeAddress, deploy_id: 99 }, undefined, 80),
+    /HOT_HANDOFF_TIMEOUT/,
+  );
+
+  // Also verify forwardToolCall honors handoffTimeoutMs
+  const handoffServer = http.createServer((req, res) => {
+    req.resume();
+    res.end(JSON.stringify({ handoff: { resend: 'reattach', keeper: fakeAddress, deploy_id: 99 } }));
+  });
+  await new Promise((resolve) => handoffServer.listen(0, '127.0.0.1', resolve));
+  t.after(() => { handoffServer.closeAllConnections(); handoffServer.close(); });
+
+  const fwd = await forwardToolCall(
+    `http://127.0.0.1:${handoffServer.address().port}/mcp/tool`,
+    'tok',
+    { name: 'edit', arguments: {}, call_id: '1' },
+    undefined,
+    undefined,
+    undefined,
+    { handoffTimeoutMs: 80 },
+  );
+  assert.equal(fwd.isError, true);
+  assert.match(fwd.content[0].text, /HOT_HANDOFF_TIMEOUT/);
+});

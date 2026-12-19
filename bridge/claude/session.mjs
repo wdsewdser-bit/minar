@@ -499,7 +499,7 @@ export class ClaudeBridgeSession {
   }
   #quotaPromise = null;
   #turnQuotaSamples = new Map();
-  #quotaDrains = new Set();
+  #quotaDrains = new Map();
   #liveSdkTasks = new Map();
 
   #observeSdkTasks(msg) {
@@ -508,7 +508,8 @@ export class ClaudeBridgeSession {
     // the set belonging to the native conversation that emitted it.
     let tasks = this.#liveSdkTasks.get(msg.session_id) ?? new Set();
     if (msg.subtype === 'background_tasks_changed') {
-      tasks = new Set(msg.tasks.map(task => task.task_id));
+      if (!Array.isArray(msg.tasks)) return;
+      tasks = new Set(msg.tasks.map(task => task?.task_id).filter(Boolean));
     } else if ((msg.subtype === 'task_started' && msg.is_backgrounded !== false) ||
                (msg.subtype === 'task_updated' && msg.patch?.is_backgrounded === true)) {
       tasks.add(msg.task_id);
@@ -594,7 +595,9 @@ export class ClaudeBridgeSession {
     // On the final result, retain only the old control channel. Its reader never
     // publishes tail frames or touches the next turn's SDK handles.
     let finish;
+    let settleDrain;
     const closed = new Promise(resolve => { finish = resolve; });
+    const drainDone = new Promise(resolve => { settleDrain = resolve; });
     const close = () => {
       if (!this.#quotaDrains.delete(close)) return;
       clearTimeout(timer);
@@ -602,9 +605,10 @@ export class ClaudeBridgeSession {
       input.end();
       abortController.abort();
       try { q.close?.(); } catch { /* SDK already exited */ }
+      settleDrain();
     };
     const timer = setTimeout(close, 1500);
-    this.#quotaDrains.add(close);
+    this.#quotaDrains.set(close, drainDone);
     const order = quotaSampleOrder();
     const sample = (async () => {
       const key = { run_id: runId, boundary_at_ms: boundary };
@@ -641,6 +645,25 @@ export class ClaudeBridgeSession {
       } catch { /* a detached reader cannot fail another turn */ }
       finally { close(); }
     });
+  }
+
+  async #awaitQuotaDrains(timeoutMs = 2500) {
+    if (!this.#quotaDrains.size) return true;
+    const bounded = Math.max(0, Math.min(10_000, Number.isFinite(Number(timeoutMs)) ? Number(timeoutMs) : 2500));
+    const deadline = Date.now() + bounded;
+    while (this.#quotaDrains.size) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      const pending = Array.from(this.#quotaDrains.values());
+      let timer;
+      const timedOut = await Promise.race([
+        Promise.allSettled(pending).then(() => false),
+        new Promise(resolve => { timer = setTimeout(() => resolve(true), remaining); }),
+      ]);
+      clearTimeout(timer);
+      if (timedOut) return !this.#quotaDrains.size;
+    }
+    return true;
   }
 
   #resolvedSdkExecutable() {
@@ -1061,6 +1084,10 @@ export class ClaudeBridgeSession {
   async cacheKeepalive({ timeout_ms = 60000 } = {}) {
     if (this.channel === INTERACTIVE) throw new BridgeError('PTY_KEEPALIVE_UNAVAILABLE', 'Interactive Claude CLI has no verified ephemeral fork; keepalive is unavailable');
     if (this.#probePromise) throw new BridgeError('KEEPALIVE_BUSY', 'A keepalive is already running');
+    if (this.#quotaDrains.size) {
+      await this.#awaitQuotaDrains(Math.min(2500, Math.max(0, Number(timeout_ms) || 60000)));
+    }
+    if (this.#probePromise) throw new BridgeError('KEEPALIVE_BUSY', 'A keepalive is already running');
     if (this.state !== SessionState.IDLE || this.#activeReader || this.#quotaDrains.size || !this.#lastSdkOptions || !this.sessionId ||
         (!this.#restoredCache && !this.lastTurnSummary?.cache_baseline_available)) {
       throw new BridgeError('KEEPALIVE_NO_BASELINE', 'An idle completed SDK turn is required');
@@ -1197,6 +1224,9 @@ export class ClaudeBridgeSession {
     this.#restoredCache = null;
     if (params.context_handoff?.after_turn && transport !== 'sdk') {
       throw new BridgeError('AUTO_HANDOFF_UNAVAILABLE', 'Automatic context handoff requires Claude SDK; the old window was not resumed.');
+    }
+    if (params.context_handoff?.safety_switch && transport !== 'sdk') {
+      throw new BridgeError('SAFETY_HANDOFF_UNAVAILABLE', 'Safety context handoff requires Claude SDK; the old window was not resumed.');
     }
     if (resumeSessionAt && this.selfcheck) {
       const sdkSupports = Boolean(this.selfcheck.sdk?.available && this.selfcheck.sdk?.resume_session_at_supported);
@@ -1395,6 +1425,9 @@ export class ClaudeBridgeSession {
       if (p.contextHandoff?.after_turn) {
         throw new BridgeError('AUTO_HANDOFF_UNAVAILABLE', 'Automatic context handoff requires a Harness window controller.');
       }
+      if (p.contextHandoff?.safety_switch) {
+        throw new BridgeError('SAFETY_HANDOFF_UNAVAILABLE', 'Safety context handoff requires a Harness window controller.');
+      }
       return this.#executeSdkSegment(p, turnGen, null);
     }
     await window.call('enabled').catch(() => {});
@@ -1590,9 +1623,11 @@ export class ClaudeBridgeSession {
       if (candidate && !committed) {
         const reason = failed?.message || 'Candidate did not report a native model request';
         const tooLarge = failed?.code === 'HANDOFF_PREFIX_TOO_LARGE';
-        await window.call('failed', { message: reason, code: failed?.code, continuing_old_window: !candidate.automatic && !ambiguous && !tooLarge }).catch(() => {});
+        const noFallback = Boolean(candidate.automatic || candidate.safety);
+        await window.call('failed', { message: reason, code: failed?.code, continuing_old_window: !noFallback && !ambiguous && !tooLarge }).catch(() => {});
         if (tooLarge) throw failed;
         if (ambiguous) throw new BridgeError('HANDOFF_COMMIT_UNCERTAIN', reason);
+        if (candidate.safety) throw new BridgeError('SAFETY_HANDOFF_FAILED', reason);
         if (candidate.automatic) throw new BridgeError('AUTO_HANDOFF_FAILED', reason);
         // A failed resume switch has not delivered the new request yet, so send the original turn.
         next = candidate.resume ? { ...p, mcpServers: window.servers }
@@ -2253,25 +2288,28 @@ export class ClaudeBridgeSession {
     throw new BridgeError('NO_ACTIVE_STREAM_TO_INTERRUPT', 'No active query or child process to interrupt');
   }
 
-  stripTail(params = {}) {
-    if (
-      this.state !== SessionState.IDLE ||
-      this.#activeReader ||
-      this.#activeChild ||
-      this.#activeQuery ||
-      this.pendingTools.hasOpenTools()
-    ) {
-      throw new StripForbiddenError(
-        `Tail strip forbidden: state=${this.state}, activeReader=${this.#activeReader}, openTools=${this.pendingTools.hasOpenTools()}`,
-        {
-          state: this.state,
-          activeReader: this.#activeReader,
-          activeChild: Boolean(this.#activeChild),
-          activeQuery: Boolean(this.#activeQuery),
-          hasOpenTools: this.pendingTools.hasOpenTools(),
-        }
-      );
-    }
+  async stripTail(params = {}) {
+    const assertStripIdle = () => {
+      if (
+        this.state !== SessionState.IDLE ||
+        this.#activeReader ||
+        this.#activeChild ||
+        this.#activeQuery ||
+        this.pendingTools.hasOpenTools()
+      ) {
+        throw new StripForbiddenError(
+          `Tail strip forbidden: state=${this.state}, activeReader=${this.#activeReader}, openTools=${this.pendingTools.hasOpenTools()}`,
+          {
+            state: this.state,
+            activeReader: this.#activeReader,
+            activeChild: Boolean(this.#activeChild),
+            activeQuery: Boolean(this.#activeQuery),
+            hasOpenTools: this.pendingTools.hasOpenTools(),
+          }
+        );
+      }
+    };
+    assertStripIdle();
 
     if (!this.capabilities.can_tail_strip_thinking || !this.enableThinkingTailStrip) {
       throw new BridgeError(
@@ -2281,8 +2319,21 @@ export class ClaudeBridgeSession {
       );
     }
 
-    // The old query may still be writing the tail of this transcript.
-    if (this.#quotaDrains.size) return { changed: false, reason: 'quota_query_draining' };
+    // The old query may still be draining quota/tail frames on this transcript.
+    // Wait up to a bounded timeout for pending drains to complete instead of immediately skipping.
+    if (this.#quotaDrains.size) {
+      const drainTimeoutMs = params.drain_timeout_ms ?? params.drainTimeoutMs ?? 2500;
+      await this.#awaitQuotaDrains(drainTimeoutMs);
+      assertStripIdle();
+      if (!this.capabilities.can_tail_strip_thinking || !this.enableThinkingTailStrip) {
+        throw new BridgeError(
+          'TAIL_STRIP_DISABLED',
+          'Tail thinking strip is disabled or degraded for this session',
+          { can_tail_strip_thinking: this.capabilities.can_tail_strip_thinking }
+        );
+      }
+      if (this.#quotaDrains.size) return { changed: false, reason: 'quota_query_draining' };
+    }
     const targetPath =
       params.transcript_path ||
       params.transcriptPath ||
@@ -2369,7 +2420,7 @@ export class ClaudeBridgeSession {
       this.#activeChild === child && this.#activeQuery === query &&
       this.#activeInputQueue === queue && this.#activeAbortController === abort;
     if (this.state !== SessionState.STOPPING) this.transition(SessionState.STOPPING, reason);
-    for (const close of this.#quotaDrains) close();
+    for (const close of Array.from(this.#quotaDrains.keys())) close();
     this.#turnQuotaSamples.clear();
     try { abort?.abort(); } catch { /* ignore */ }
     try { queue?.end(); } catch { /* ignore */ }

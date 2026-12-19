@@ -228,19 +228,28 @@ export function createBridgeServer({
         }
 
         case 'strip_tail': {
-          const res = session.stripTail(params);
+          const res = await session.stripTail(params);
           await sendResponse(id, res);
           break;
         }
 
         case 'shutdown':
         case 'stop': {
-          const res = await session.stop(params.reason || 'rpc_shutdown');
-          void sendResponse(id, res);
           let exitCode = 0;
-          try { await flushStdout(); } catch { exitCode = 1; }
-          cleanup();
-          if (onShutdown) onShutdown(exitCode);
+          try {
+            const res = await session.stop(params.reason || 'rpc_shutdown');
+            void sendResponse(id, res);
+            try { await flushStdout(); } catch { exitCode = 1; }
+          } catch (err) {
+            exitCode = 1;
+            try {
+              await sendError(id, err);
+              await flushStdout();
+            } catch { /* ignore best-effort flush error */ }
+          } finally {
+            cleanup();
+            if (onShutdown) onShutdown(exitCode);
+          }
           break;
         }
 

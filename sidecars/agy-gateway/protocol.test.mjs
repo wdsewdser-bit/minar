@@ -1,8 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { EventEmitter } from 'node:events'
-import { Readable } from 'node:stream'
-import { replaceRequest, cliModel, upstreamEvents, merge, bindAbort } from './protocol.mjs'
+import { PassThrough, Readable } from 'node:stream'
+import {
+  replaceRequest,
+  cliModel,
+  upstreamEvents,
+  merge,
+  bindAbort,
+  bindIdleTimeout,
+  isCachedBinaryFresh,
+} from './protocol.mjs'
 
 test('replace agy defaults and recursively strip only $schema from tools',()=>{
   const format={type:['string','null'],additionalProperties:false,properties:{x:{oneOf:[{const:'x',$schema:'draft'},{anyOf:[{format:'uri',$ref:'#/$defs/url'}]}]}},$defs:{url:{type:'string'}},default:null}
@@ -65,4 +76,116 @@ test('disconnect aborts upstream and kills only the corresponding child',()=>{
   bindAbort(b,{child:202,abort:()=>events.push('abort B')},pid=>events.push(pid))
   a.emit('close');a.emit('close');b.writableFinished=true;b.emit('close')
   assert.deepEqual(events,['abort A',101])
+})
+
+test('idle timer resets on every upstream chunk and clears on finish without timing out',async()=>{
+  const res=new EventEmitter()
+  const job={child:303,abort:()=>{}}
+  let timeouts=0
+  const idle=bindIdleTimeout(res,job,70,()=>{timeouts++})
+  const stream=new PassThrough()
+  const received=[]
+  const consume=(async()=>{
+    for await(const ev of upstreamEvents(stream,()=>idle.reset())){
+      received.push(ev.response.candidates[0].content.parts[0].text)
+    }
+  })()
+  // 4 chunks spaced 35ms apart = ~140ms total, well past the 70ms idle threshold
+  for(const tok of ['a','b','c','d']){
+    await new Promise(r=>setTimeout(r,35))
+    stream.write('data: '+JSON.stringify({response:{candidates:[{content:{parts:[{text:tok}]}}]}})+'\n\n')
+  }
+  stream.end()
+  await consume
+  res.writableFinished=true
+  res.emit('finish')
+  // Waiting past the idle interval after finish must not fire the timer
+  await new Promise(r=>setTimeout(r,100))
+  assert.equal(timeouts,0)
+  assert.deepEqual(received,['a','b','c','d'])
+})
+
+test('idle timer fires AGY_TIMEOUT after idle expiry, aborts upstream, and kills child',async()=>{
+  const res=new EventEmitter()
+  const actions=[]
+  const stream=new PassThrough()
+  const job={
+    child:404,
+    abort:()=>{actions.push('abort');stream.destroy()},
+  }
+  bindAbort(res,job,pid=>actions.push(['abort-kill',pid]))
+  const idle=bindIdleTimeout(res,job,60,()=>{
+    job.timedOut=true
+    try{job.abort?.()}finally{if(job.child)actions.push(['kill',job.child])}
+    actions.push(['fail',504,'AGY_TIMEOUT'])
+  })
+  const seen=[]
+  const consume=(async()=>{
+    try{
+      for await(const ev of upstreamEvents(stream,()=>idle.reset())){
+        seen.push(ev.response.n)
+      }
+    }catch{}
+  })()
+  // Emit one chunk at 35ms to reset the 60ms idle timer, then go silent
+  await new Promise(r=>setTimeout(r,35))
+  stream.write('data: '+JSON.stringify({response:{n:1}})+'\n\n')
+  // At +40ms from start (5ms after chunk), timeout must NOT have fired yet
+  await new Promise(r=>setTimeout(r,30))
+  assert.deepEqual(actions,[])
+  // Wait for idle expiry (~60ms after chunk at 35ms)
+  await new Promise(r=>setTimeout(r,80))
+  await consume
+  assert.equal(job.timedOut,true)
+  assert.deepEqual(actions,['abort',['kill',404],['fail',504,'AGY_TIMEOUT']])
+  assert.deepEqual(seen,[1])
+  // Closing res afterwards must not double-kill via bindAbort
+  res.emit('close')
+  assert.deepEqual(actions,['abort',['kill',404],['fail',504,'AGY_TIMEOUT']])
+})
+
+test('idle timer clears on close before expiry',async()=>{
+  const res=new EventEmitter()
+  const job={}
+  let fired=0
+  bindIdleTimeout(res,job,40,()=>{fired++})
+  await new Promise(r=>setTimeout(r,10))
+  res.emit('close')
+  await new Promise(r=>setTimeout(r,70))
+  assert.equal(fired,0)
+})
+
+test('isCachedBinaryFresh checks existence, non-zero size, and mtime against sources',()=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'agy-gw-cache-'))
+  try{
+    const mainGo=path.join(dir,'main.go')
+    const goMod=path.join(dir,'go.mod')
+    const bin=path.join(dir,'upstream.exe')
+    fs.writeFileSync(mainGo,'package main\n')
+    fs.writeFileSync(goMod,'module test\n')
+    const t0=new Date('2026-01-01T00:00:10Z')
+    const t1=new Date('2026-01-01T00:00:20Z')
+    const t2=new Date('2026-01-01T00:00:30Z')
+    fs.utimesSync(mainGo,t0,t0)
+    fs.utimesSync(goMod,t0,t0)
+
+    assert.equal(isCachedBinaryFresh(bin,[mainGo,goMod]),false)
+
+    fs.writeFileSync(bin,'')
+    fs.utimesSync(bin,t1,t1)
+    assert.equal(isCachedBinaryFresh(bin,[mainGo,goMod]),false)
+
+    fs.writeFileSync(bin,'binary-bytes')
+    fs.utimesSync(bin,t1,t1)
+    assert.equal(isCachedBinaryFresh(bin,[mainGo,goMod]),true)
+
+    fs.utimesSync(mainGo,t2,t2)
+    assert.equal(isCachedBinaryFresh(bin,[mainGo,goMod]),false)
+
+    fs.utimesSync(mainGo,t0,t0)
+    fs.utimesSync(goMod,t2,t2)
+    assert.equal(isCachedBinaryFresh(bin,[mainGo,goMod]),false)
+  }finally{
+    fs.rmSync(dir,{recursive:true,force:true})
+  }
 })

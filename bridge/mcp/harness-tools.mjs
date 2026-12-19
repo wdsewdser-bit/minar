@@ -9,6 +9,20 @@ import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export const DEFAULT_CATALOG_TIMEOUT_MS = 3_000;
+export const DEFAULT_CALL_TIMEOUT_MS = 600_000;
+export const DEFAULT_HANDOFF_TIMEOUT_MS = 60_000;
+
+function parseTimeoutMs(raw, fallback) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
+function isPipeClosedError(err) {
+  const code = err?.code;
+  return code === 'EPIPE' || code === 'ERR_STREAM_DESTROYED' || code === 'EOF';
+}
 
 export function hasHarnessEnv(env = process.env) {
   const endpoint = String(env.HARNESS_MCP_ENDPOINT ?? '').trim();
@@ -16,7 +30,7 @@ export function hasHarnessEnv(env = process.env) {
   return endpoint.length > 0 && token.length > 0;
 }
 
-function requestHarness(endpoint, token, { payload, list = false, catalog, key, reattach, sdkId, signal }) {
+function requestHarness(endpoint, token, { payload, list = false, catalog, key, reattach, sdkId, signal, timeoutMs }) {
   return new Promise((resolve, reject) => {
     let parsedUrl;
     try {
@@ -25,6 +39,24 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
       reject(new Error(`MCP_INVALID_ENDPOINT: ${err?.message ?? err}`));
       return;
     }
+
+    const effectiveTimeoutMs = parseTimeoutMs(
+      timeoutMs,
+      list ? DEFAULT_CATALOG_TIMEOUT_MS : DEFAULT_CALL_TIMEOUT_MS,
+    );
+    const timeoutMsg = list ? 'MCP catalog request timed out' : 'MCP tool call timed out';
+
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      fn(value);
+    };
 
     const body = list ? undefined : JSON.stringify(payload);
     const mod = parsedUrl.protocol === 'https:' ? https : http;
@@ -47,7 +79,7 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
       },
       (res) => {
         const chunks = [];
-        res.on('error', (err) => reject(new Error(`MCP_TRANSPORT_ERROR: ${err.message}`)));
+        res.on('error', (err) => finish(reject, new Error(`MCP_TRANSPORT_ERROR: ${err.message}`)));
         res.on('data', (chunk) => chunks.push(chunk));
         res.on('end', () => {
           const raw = Buffer.concat(chunks).toString('utf8');
@@ -58,18 +90,28 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
             data = null;
           }
           if (res.statusCode >= 200 && res.statusCode < 300 && data && typeof data === 'object') {
-            resolve(data);
+            finish(resolve, data);
             return;
           }
           const detail = data?.output ?? (raw || res.statusMessage || 'unknown error');
-          reject(new Error(`MCP_HTTP_${res.statusCode}: ${detail}`));
+          finish(reject, new Error(`MCP_HTTP_${res.statusCode}: ${detail}`));
+        });
+        res.on('close', () => {
+          if (!res.complete) {
+            finish(reject, new Error('MCP_TRANSPORT_ERROR: response closed before completion'));
+          }
         });
       },
     );
 
-    // A catalog has no approvals to wait for; tool calls may wait indefinitely.
-    req.setTimeout(list ? 3_000 : 0, () => req.destroy(new Error('MCP catalog request timed out')));
-    req.on('error', (err) => reject(new Error(`MCP_TRANSPORT_ERROR: ${err.message}`)));
+    timer = setTimeout(() => {
+      const err = new Error(`MCP_TIMEOUT: ${timeoutMsg} after ${effectiveTimeoutMs}ms`);
+      finish(reject, err);
+      req.destroy(err);
+    }, effectiveTimeoutMs);
+    timer.unref?.();
+
+    req.on('error', (err) => finish(reject, new Error(`MCP_TRANSPORT_ERROR: ${err.message}`)));
     req.end(body);
   });
 }
@@ -77,39 +119,86 @@ function requestHarness(endpoint, token, { payload, list = false, catalog, key, 
 // The per-deploy status book belongs to the keeper, even when neither brain is alive.
 // Only an explicit, authenticated handoff response takes this path. An arbitrary broken
 // HTTP connection is not evidence that a call was never started.
-function keeperStatus(endpoint, id) {
+function keeperStatus(endpoint, id, signal, timeoutMs = 2_000) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('aborted'));
+      return;
+    }
+    let settled = false;
     const socket = net.createConnection(endpoint);
+    const onAbort = () => {
+      const err = signal.reason ?? new Error('aborted');
+      finish(reject, err);
+      socket.destroy(err);
+    };
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      fn(value);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     socket.setEncoding('utf8');
-    socket.setTimeout(2_000, () => socket.destroy(new Error('keeper status timed out')));
+    const socketTimeout = Math.max(1, Math.min(2_000, timeoutMs));
+    socket.setTimeout(socketTimeout, () => {
+      const err = new Error('keeper status timed out');
+      finish(reject, err);
+      socket.destroy(err);
+    });
     let text = '';
     socket.on('connect', () => socket.write(JSON.stringify({ op: 'keeper_status', deploy_id: id }) + '\n'));
     socket.on('data', (part) => {
       text += part;
       if (!text.includes('\n')) return;
-      try { resolve(JSON.parse(text.slice(0, text.indexOf('\n')))); } catch (e) { reject(e); }
+      try {
+        finish(resolve, JSON.parse(text.slice(0, text.indexOf('\n'))));
+      } catch (e) {
+        finish(reject, e);
+      }
       socket.destroy();
     });
-    socket.on('error', reject);
-    socket.on('close', () => reject(new Error('keeper closed before returning hot deploy status')));
+    socket.on('error', (err) => finish(reject, err));
+    socket.on('close', () => finish(reject, new Error('keeper closed before returning hot deploy status')));
   });
 }
 
-async function waitForHandoff(handoff, signal) {
+export async function waitForHandoff(handoff, signal, timeoutMs = DEFAULT_HANDOFF_TIMEOUT_MS) {
+  const effectiveTimeoutMs = parseTimeoutMs(timeoutMs, DEFAULT_HANDOFF_TIMEOUT_MS);
+  const deadline = Date.now() + effectiveTimeoutMs;
   // Queued includes old brain rendezvous and the bounded single rollback attempt.
   let busySince;
   for (;;) {
     signal?.throwIfAborted();
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error(`HOT_HANDOFF_TIMEOUT: timed out waiting for hot deploy verdict after ${effectiveTimeoutMs}ms`);
+    }
     let reply;
-    try { reply = await keeperStatus(handoff.keeper, handoff.deploy_id); }
-    catch (error) {
+    try {
+      reply = await keeperStatus(handoff.keeper, handoff.deploy_id, signal, remaining);
+    } catch (error) {
+      signal?.throwIfAborted();
       busySince ??= Date.now();
       if (error.code !== 'EBUSY' || Date.now() - busySince >= 2_000) throw error; // Windows pipe instance is between accepts.
-      await delay(100); continue;
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        throw new Error(`HOT_HANDOFF_TIMEOUT: timed out waiting for hot deploy verdict after ${effectiveTimeoutMs}ms`);
+      }
+      await delay(Math.min(100, left), undefined, signal ? { signal } : undefined);
+      continue;
     }
     busySince = undefined;
     switch (reply.status?.status) {
-      case 'queued': await delay(200); break;
+      case 'queued': {
+        const left = deadline - Date.now();
+        if (left <= 0) {
+          throw new Error(`HOT_HANDOFF_TIMEOUT: timed out waiting for hot deploy verdict after ${effectiveTimeoutMs}ms`);
+        }
+        await delay(Math.min(200, left), undefined, signal ? { signal } : undefined);
+        break;
+      }
       case 'switched':
       case 'not_switched': return;
       case 'rolled_back': throw new Error('HOT_ROLLED_BACK: ' + reply.status.reason);
@@ -119,17 +208,41 @@ async function waitForHandoff(handoff, signal) {
   }
 }
 
-export async function forwardToolCall(endpoint, token, payload, catalog, sdkId, signal) {
+export async function forwardToolCall(endpoint, token, payload, catalog, sdkId, signal, options = {}) {
+  const callTimeoutMs = parseTimeoutMs(
+    options?.callTimeoutMs ?? process.env.HARNESS_MCP_CALL_TIMEOUT_MS,
+    DEFAULT_CALL_TIMEOUT_MS,
+  );
+  const handoffTimeoutMs = parseTimeoutMs(
+    options?.handoffTimeoutMs ?? process.env.HARNESS_MCP_HANDOFF_TIMEOUT_MS,
+    DEFAULT_HANDOFF_TIMEOUT_MS,
+  );
   try {
     const key = randomUUID(); // JSON-RPC ids can start again at 1 in every adapter.
     let reattach = false;
     let data;
+    let handoffDeadline = null;
     for (;;) {
-      data = await requestHarness(endpoint, token, { payload, catalog, key, reattach, sdkId, signal });
+      data = await requestHarness(endpoint, token, {
+        payload,
+        catalog,
+        key,
+        reattach,
+        sdkId,
+        signal,
+        timeoutMs: callTimeoutMs,
+      });
       const h = data.handoff;
       if (!h || !['not_started', 'reattach'].includes(h.resend)) break;
       reattach ||= h.resend === 'reattach';
-      await waitForHandoff(h, signal);
+      if (handoffDeadline === null) {
+        handoffDeadline = Date.now() + handoffTimeoutMs;
+      }
+      const remainingHandoffMs = handoffDeadline - Date.now();
+      if (remainingHandoffMs <= 0) {
+        throw new Error(`HOT_HANDOFF_TIMEOUT: timed out waiting for hot deploy verdict after ${handoffTimeoutMs}ms`);
+      }
+      await waitForHandoff(h, signal, remainingHandoffMs);
     }
     const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
     return {
@@ -144,8 +257,12 @@ export async function forwardToolCall(endpoint, token, payload, catalog, sdkId, 
 export function createMcpHandler(env = process.env) {
   const server = env.HARNESS_MCP_SERVER;
   const prefix = server ? `mcp__${server}__` : '';
+  const catalogTimeoutMs = parseTimeoutMs(env.HARNESS_MCP_CATALOG_TIMEOUT_MS, DEFAULT_CATALOG_TIMEOUT_MS);
+  const callTimeoutMs = parseTimeoutMs(env.HARNESS_MCP_CALL_TIMEOUT_MS, DEFAULT_CALL_TIMEOUT_MS);
+  const handoffTimeoutMs = parseTimeoutMs(env.HARNESS_MCP_HANDOFF_TIMEOUT_MS, DEFAULT_HANDOFF_TIMEOUT_MS);
   const pending = new Map();
-  return async function handleMessage(msg) {
+
+  async function handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return null;
     const { id, method, params } = msg;
     if (method === 'notifications/cancelled') {
@@ -172,10 +289,18 @@ export function createMcpHandler(env = process.env) {
 
     if (method === 'tools/list') {
       const catalog = env.HARNESS_MCP_CATALOG;
+      const controller = new AbortController();
+      pending.set(id, controller);
       try {
         if (!hasHarnessEnv(env)) throw new Error('HARNESS_MCP_UNAVAILABLE: HARNESS_MCP_ENDPOINT and HARNESS_MCP_TOKEN are required');
         if (server && !catalog) throw new Error('MCP_CATALOG_REQUIRED: scoped tool discovery requires a pinned catalog');
-        const data = await requestHarness(env.HARNESS_MCP_ENDPOINT.trim(), env.HARNESS_MCP_TOKEN.trim(), { list: true, catalog });
+        const data = await requestHarness(env.HARNESS_MCP_ENDPOINT.trim(), env.HARNESS_MCP_TOKEN.trim(), {
+          list: true,
+          catalog,
+          signal: controller.signal,
+          timeoutMs: catalogTimeoutMs,
+        });
+        if (controller.signal.aborted) return null;
         if (!Array.isArray(data.tools) || !data.tools.every(tool => typeof tool?.name === 'string' && tool.inputSchema?.type === 'object')) {
           throw new Error('MCP_INVALID_CATALOG: expected tool definitions');
         }
@@ -186,7 +311,10 @@ export function createMcpHandler(env = process.env) {
             : data.tools;
         return { jsonrpc: '2.0', id, result: { tools } };
       } catch (err) {
+        if (controller.signal.aborted) return null;
         return { jsonrpc: '2.0', id, error: { code: -32603, message: String(err?.message ?? err) } };
+      } finally {
+        pending.delete(id);
       }
     }
 
@@ -213,13 +341,23 @@ export function createMcpHandler(env = process.env) {
       const controller = new AbortController();
       pending.set(id, controller);
       try {
-        const result = await forwardToolCall(endpoint, token, {
-          name: prefix + name,
-          arguments: args,
-          call_id: String(id),
-        }, env.HARNESS_MCP_CATALOG, params?._meta?.['claudecode/toolUseId'], controller.signal);
+        const result = await forwardToolCall(
+          endpoint,
+          token,
+          {
+            name: prefix + name,
+            arguments: args,
+            call_id: String(id),
+          },
+          env.HARNESS_MCP_CATALOG,
+          params?._meta?.['claudecode/toolUseId'],
+          controller.signal,
+          { callTimeoutMs, handoffTimeoutMs },
+        );
         return controller.signal.aborted ? null : { jsonrpc: '2.0', id, result };
-      } finally { pending.delete(id); }
+      } finally {
+        pending.delete(id);
+      }
     }
 
     return {
@@ -227,24 +365,72 @@ export function createMcpHandler(env = process.env) {
       id,
       error: { code: -32601, message: `method not found: ${method}` },
     };
+  }
+
+  handleMessage.abortAll = () => {
+    for (const controller of [...pending.values()]) {
+      controller.abort();
+    }
   };
+
+  return handleMessage;
 }
 
-function runStdioServer() {
-  const handle = createMcpHandler(process.env);
-  const send = (obj) => {
-    if (obj) process.stdout.write(JSON.stringify(obj) + '\n');
-  };
-
+export function runStdioServer({
+  stdin = process.stdin,
+  stdout = process.stdout,
+  env = process.env,
+  exit = (code) => process.exit(code),
+} = {}) {
+  const handle = createMcpHandler(env);
   let buf = '';
   let pending = 0;
   let ended = false;
-  const maybeExit = () => {
-    if (ended && pending === 0) process.exit(0);
+  let stdoutClosed = false;
+  let exited = false;
+
+  const finishExit = (code) => {
+    if (exited) return;
+    exited = true;
+    exit(code);
   };
 
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk) => {
+  const maybeExit = () => {
+    if (ended && pending === 0) finishExit(0);
+  };
+
+  const abortOnPipeClose = (code = 0) => {
+    stdoutClosed = true;
+    ended = true;
+    handle.abortAll();
+    stdin.pause?.();
+    finishExit(code);
+  };
+
+  stdout.on('error', (err) => {
+    if (isPipeClosedError(err)) {
+      abortOnPipeClose(0);
+      return;
+    }
+    abortOnPipeClose(1);
+  });
+
+  const send = (obj) => {
+    if (!obj || stdoutClosed || stdout.destroyed || stdout.writableEnded) return;
+    try {
+      stdout.write(JSON.stringify(obj) + '\n');
+    } catch (err) {
+      if (isPipeClosedError(err)) {
+        abortOnPipeClose(0);
+        return;
+      }
+      throw err;
+    }
+  };
+
+  stdin.setEncoding?.('utf8');
+  stdin.on('data', (chunk) => {
+    if (ended || stdoutClosed) return;
     buf += chunk;
     let idx;
     while ((idx = buf.indexOf('\n')) >= 0) {
@@ -273,10 +459,17 @@ function runStdioServer() {
     }
   });
 
-  process.stdin.on('end', () => {
+  const onStdinClosed = () => {
+    if (ended) return;
     ended = true;
+    handle.abortAll();
     maybeExit();
-  });
+  };
+
+  stdin.once('end', onStdinClosed);
+  stdin.once('close', onStdinClosed);
+
+  return { handle };
 }
 
 const isMain =

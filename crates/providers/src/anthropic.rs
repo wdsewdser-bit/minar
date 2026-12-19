@@ -344,9 +344,17 @@ pub fn build_anthropic_payload_with_options(
     // A1: 按模型能力映射 thinking / output_config，拒绝不支持档位。
     apply_anthropic_thinking_config(&mut payload, req, config, table)?;
 
-    // A2: 优先使用服务端 clear_thinking_20251015（不破坏客户端缓存前缀）；仅在关闭该 Edit 时才做历史回合客户端剥离。
+    // A2: 优先使用服务端 clear_thinking_20251015（不破坏客户端缓存前缀）；仅在思维实际开启时启用该 Edit，
+    // 思维关闭或被夹紧关闭时改走客户端历史剥离，避免向 Anthropic 发送无效的 context_management 编辑。
+    let thinking_active = matches!(
+        payload
+            .get("thinking")
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str),
+        Some("adaptive" | "enabled")
+    );
     let use_server_clear_thinking =
-        config.strip_historical_thinking && config.emit_clear_thinking_edit && req.thinking != ThinkingLevel::Off;
+        config.strip_historical_thinking && config.emit_clear_thinking_edit && thinking_active;
     if use_server_clear_thinking {
         payload.insert(
             "context_management".to_owned(),
@@ -507,12 +515,34 @@ fn apply_anthropic_thinking_config(
                     });
                 }
             }
+            ThinkingLevel::Persistent => {
+                return Err(ProviderError::CapabilityUnsupported {
+                    capability: "native ChatGPT 6.3 Persistent".into(),
+                });
+            }
             level => {
-                if let Some(budget) = config.thinking_budgets.for_level(level) {
-                    payload.insert(
-                        "thinking".to_owned(),
-                        json!({ "type": "enabled", "budget_tokens": budget }),
-                    );
+                if let Some(raw_budget) = config.thinking_budgets.for_level(level) {
+                    // Anthropic requires budget_tokens < max_tokens (and >= 1024 when enabled).
+                    let clamped = if req.max_output_tokens > 1 {
+                        raw_budget.min(req.max_output_tokens - 1)
+                    } else {
+                        0
+                    };
+                    if clamped >= 1024 {
+                        payload.insert(
+                            "thinking".to_owned(),
+                            json!({ "type": "enabled", "budget_tokens": clamped }),
+                        );
+                    } else if allow_disabled {
+                        payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+                    } else {
+                        return Err(ProviderError::CapabilityUnsupported {
+                            capability: format!(
+                                "max_output_tokens ({}) must exceed minimum thinking budget (1024) for model {}",
+                                req.max_output_tokens, req.model_id
+                            ),
+                        });
+                    }
                 }
             }
         },
@@ -893,7 +923,9 @@ impl AnthropicStreamDecoder {
             cache_read_tokens: self.cache_read_tokens,
             cache_write_tokens: self.cache_write_tokens,
             reasoning_tokens: None,
-            cache_write_known: true,
+            cache_write_known: self.counters_seen[3]
+                || self.cache_write_5m_tokens.is_some()
+                || self.cache_write_1h_tokens.is_some(),
             cache_write_5m_tokens: self.cache_write_5m_tokens,
             cache_write_1h_tokens: self.cache_write_1h_tokens,
             cache_write_30m_tokens: None,
@@ -1148,5 +1180,100 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             });
         }
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod anthropic_hardening_tests {
+    use super::*;
+    use harness_types::{ProviderId, RunId, SessionId, StepId, Tier};
+
+    fn sample_req(model_id: &str, thinking: ThinkingLevel, max_output_tokens: u64) -> PreparedRequest {
+        PreparedRequest {
+            session_id: SessionId::new("s1"),
+            run_id: RunId::new("r1"),
+            step_id: StepId::new("st1"),
+            provider_id: ProviderId::new("anthropic"),
+            model_id: model_id.to_owned(),
+            tier: Tier::Med,
+            thinking,
+            quota_bucket_id: QuotaBucketId::new("anthropic:api"),
+            system_layers: vec!["sys".to_owned()],
+            messages: vec![],
+            tools_schema: json!([]),
+            max_output_tokens,
+        }
+    }
+
+    #[test]
+    fn clear_thinking_omitted_when_thinking_disabled_or_clamped_off() {
+        let mut table = CapabilityTable::default();
+        table.register_or_fold_provider_models(
+            "anthropic",
+            "anthropic",
+            &["claude-no-think".into()],
+            &[(
+                "claude-no-think".into(),
+                crate::capabilities::DynamicModelCapabilities {
+                    supported_thinking_levels: Some(vec![ThinkingLevel::Off]),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        let cfg = AnthropicConfig::default();
+        let payload = build_anthropic_payload_with_options(
+            &sample_req("claude-no-think", ThinkingLevel::Max, 4096),
+            &cfg,
+            &table,
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["thinking"]["type"], "disabled");
+        assert!(payload.get("context_management").is_none());
+    }
+
+    #[test]
+    fn budgeted_mode_rejects_persistent_and_clamps_budget_below_max_tokens() {
+        let mut table = CapabilityTable::default();
+        let mut entry = table.get("anthropic", "claude-haiku-5-5").unwrap().clone();
+        entry.model_id = "claude-budgeted-test".to_owned();
+        entry.thinking_mode = ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Budgeted {
+            allow_disabled: true,
+        });
+        entry.supported_thinking_levels = crate::capabilities::levels_from_thinking_mode(entry.thinking_mode);
+        table.register(entry);
+        let cfg = AnthropicConfig::default();
+        let err = build_anthropic_payload_with_options(
+            &sample_req("claude-budgeted-test", ThinkingLevel::Persistent, 8192),
+            &cfg,
+            &table,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::CapabilityUnsupported { .. }));
+
+        // ThinkingBudgetConfig default xhigh=16384 exceeds max_output_tokens=4096 -> must clamp to 4095.
+        let payload = build_anthropic_payload_with_options(
+            &sample_req("claude-budgeted-test", ThinkingLevel::XHigh, 4096),
+            &cfg,
+            &table,
+            None,
+        )
+        .unwrap();
+        assert_eq!(payload["thinking"]["type"], "enabled");
+        assert_eq!(payload["thinking"]["budget_tokens"], 4095);
+    }
+
+    #[test]
+    fn cache_write_known_reflects_actual_usage_fields() {
+        let mut dec = AnthropicStreamDecoder::new(QuotaBucketId::new("anthropic:api"));
+        dec.update_usage(&json!({"input_tokens": 100, "output_tokens": 10}));
+        assert!(!dec.build_token_usage().cache_write_known);
+
+        dec.update_usage(&json!({"cache_creation_input_tokens": 0}));
+        assert!(dec.build_token_usage().cache_write_known);
     }
 }

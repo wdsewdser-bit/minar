@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+
 export class GatewayError extends Error {
   constructor(code, status, message) { super(message); Object.assign(this, {code,status}) }
 }
@@ -20,9 +22,10 @@ export function cliModel(model, config) {
   const level = m[2] ?? ({MINIMAL:'low',LOW:'low',MEDIUM:'medium',HIGH:'high'})[config?.thinkingConfig?.thinkingLevel] ?? 'medium'
   return 'gemini-4-'+m[1]+'-'+level
 }
-export async function* upstreamEvents(res) {
+export async function* upstreamEvents(res, onChunk) {
   let buffer='', data=[]
   for await (const text of res.setEncoding('utf8')) {
+    onChunk?.(text)
     buffer+=text
     let i
     while ((i=buffer.indexOf('\n'))>=0) {
@@ -55,9 +58,55 @@ export function merge(out, event) {
 }
 export function bindAbort(response, job, kill) {
   response.once('close', () => {
-    if (response.writableFinished || job.cancelled) return
+    if (response.writableFinished || job.cancelled || job.timedOut) return
     job.cancelled=true
     // Kill even if tearing down the upstream stream throws.
     try { job.abort?.() } finally { if(job.child) kill(job.child) }
   })
+}
+
+export const DEFAULT_IDLE_TIMEOUT_MS = 120_000
+
+export function parseIdleTimeoutMs(raw, fallback = DEFAULT_IDLE_TIMEOUT_MS) {
+  if (raw === undefined || raw === null || raw === '') return fallback
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback
+}
+
+export function bindIdleTimeout(response, job, ms, onTimeout) {
+  const delayMs = parseIdleTimeoutMs(ms, DEFAULT_IDLE_TIMEOUT_MS)
+  let timer = null
+  let stopped = false
+  const clear = () => {
+    stopped = true
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+  const reset = () => {
+    if (stopped || job.cancelled || job.timedOut || response.destroyed || response.writableFinished) return
+    if (timer !== null) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = null
+      if (stopped || job.cancelled || job.timedOut || response.destroyed || response.writableFinished) return
+      stopped = true
+      onTimeout()
+    }, delayMs)
+    timer.unref?.()
+  }
+  response.once('close', clear)
+  response.once('finish', clear)
+  reset()
+  return { reset, clear }
+}
+
+export function isCachedBinaryFresh(binaryPath, sourcePaths, statSync = fs.statSync) {
+  const binStat = statSync(binaryPath, { throwIfNoEntry: false })
+  if (!binStat?.isFile() || binStat.size === 0) return false
+  for (const src of sourcePaths) {
+    const srcStat = statSync(src, { throwIfNoEntry: false })
+    if (srcStat && binStat.mtimeMs <= srcStat.mtimeMs) return false
+  }
+  return true
 }
