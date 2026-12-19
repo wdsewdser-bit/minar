@@ -42,6 +42,164 @@ fn valid_note_status(status: &str) -> bool {
     )
 }
 
+fn parse_optional_u64_or_str(val: &Value) -> Result<Option<u64>> {
+    match val {
+        Value::Null => Ok(None),
+        Value::Number(n) => n.as_u64().map(Some).ok_or_else(Error::invalid),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed.parse::<u64>().map(Some).map_err(|_| Error::invalid())
+            }
+        }
+        _ => Err(Error::invalid()),
+    }
+}
+
+/// Resolve a `ledger.update` / `h.ledger` upsert payload into a full `LedgerNoteEntry`.
+/// When `note_id` matches an existing `ledger_note` row for `session_id`, omitted fields
+/// (`content`, `kind`, `task_key`, `status`, `evidence_seq`, `is_pinned`) are preserved
+/// from the existing row; non-empty `content` is only required when creating a new note.
+fn build_ledger_upsert_note(
+    store: &Store,
+    session_id: &str,
+    params: &Value,
+    accept_tool_aliases: bool,
+) -> Result<LedgerNoteEntry> {
+    let raw_note_id = params
+        .get("note_id")
+        .or_else(|| if accept_tool_aliases { params.get("id") } else { None });
+    let explicit_note_id = match raw_note_id {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) if valid_id(s) => Some(s.clone()),
+        Some(_) => return Err(Error::invalid()),
+    };
+
+    let existing: Option<LedgerNoteEntry> = if let Some(ref nid) = explicit_note_id {
+        let sid_q = session_id.to_owned();
+        let nid_q = nid.clone();
+        store.read_with(move |c| {
+            let mut q = c.prepare(
+                "SELECT id, kind, task_key, status, content, evidence_seq, is_pinned
+                 FROM ledger_note WHERE session_id=?1 AND id=?2",
+            )?;
+            let mut rows = q.query((&sid_q, &nid_q))?;
+            Ok(if let Some(r) = rows.next()? {
+                Some(LedgerNoteEntry {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    task_key: r.get(2)?,
+                    status: r.get(3)?,
+                    content: r.get(4)?,
+                    evidence_seq: r.get::<_, Option<i64>>(5)?.and_then(|v| u64::try_from(v).ok()),
+                    is_pinned: r.get::<_, i64>(6)? != 0,
+                })
+            } else {
+                None
+            })
+        })?
+    } else {
+        None
+    };
+
+    let note_id = explicit_note_id.unwrap_or_else(|| {
+        format!(
+            "note_{}",
+            auth::random_secret().unwrap_or_else(|_| auth::now_ms().to_string())
+        )
+    });
+
+    let raw_content = params
+        .get("content")
+        .or_else(|| if accept_tool_aliases { params.get("text") } else { None });
+    let content = match raw_content {
+        Some(v) => v
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 32 * 1024)
+            .ok_or_else(Error::invalid)?
+            .to_owned(),
+        None => existing
+            .as_ref()
+            .map(|e| e.content.clone())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(Error::invalid)?,
+    };
+
+    let kind = match params.get("kind") {
+        Some(Value::Null) | None => existing
+            .as_ref()
+            .map(|e| e.kind.clone())
+            .unwrap_or_else(|| "progress".to_owned()),
+        Some(v) => {
+            let k = v.as_str().ok_or_else(Error::invalid)?;
+            if !valid_note_kind(k) {
+                return Err(Error::invalid());
+            }
+            k.to_owned()
+        }
+    };
+
+    let status = match params.get("status") {
+        None => existing.as_ref().and_then(|e| e.status.clone()),
+        Some(Value::Null) => None,
+        Some(v) => {
+            let st = v.as_str().ok_or_else(Error::invalid)?.trim();
+            if st.is_empty() {
+                None
+            } else if valid_note_status(st) {
+                Some(st.to_owned())
+            } else {
+                return Err(Error::invalid());
+            }
+        }
+    };
+
+    let raw_task_key = params
+        .get("task_key")
+        .or_else(|| if accept_tool_aliases { params.get("task_id") } else { None });
+    let task_key = match raw_task_key {
+        None => existing.as_ref().and_then(|e| e.task_key.clone()),
+        Some(Value::Null) => None,
+        Some(v) => {
+            let tk = v.as_str().ok_or_else(Error::invalid)?;
+            if tk.trim().is_empty() {
+                None
+            } else if tk.len() <= 256 {
+                Some(tk.to_owned())
+            } else {
+                return Err(Error::invalid());
+            }
+        }
+    };
+
+    let evidence_seq = match params.get("evidence_seq") {
+        None => existing.as_ref().and_then(|e| e.evidence_seq),
+        Some(v) => parse_optional_u64_or_str(v)?,
+    };
+
+    let raw_pinned = params
+        .get("is_pinned")
+        .or_else(|| if accept_tool_aliases { params.get("pinned") } else { None });
+    let is_pinned = match raw_pinned {
+        None | Some(Value::Null) => existing.as_ref().map(|e| e.is_pinned).unwrap_or(false),
+        Some(v) => v.as_bool().ok_or_else(Error::invalid)?,
+    };
+
+    Ok(LedgerNoteEntry {
+        id: note_id,
+        kind,
+        task_key,
+        status,
+        content,
+        evidence_seq,
+        is_pinned,
+    })
+}
+
 fn daemon_status_to_json(
     status: &DaemonStatus,
     workspace_id: &str,
@@ -472,63 +630,9 @@ pub(super) fn ledger_tool_from_store(
                     "PERMISSION_DENIED: mutating h.ledger is not available in a readonly session".into(),
                 ));
             }
-            let content = args
-                .get("content")
-                .or_else(|| args.get("text"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && s.len() <= 32 * 1024)
-                .ok_or_else(|| ToolsError::InvalidArgument("h.ledger upsert requires non-empty 'content'".into()))?
-                .to_owned();
-            let kind = args
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("progress");
-            if !valid_note_kind(kind) {
-                return Err(ToolsError::InvalidArgument(format!("invalid ledger kind '{kind}'")));
-            }
-            let status = args
-                .get("status")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            if let Some(ref st) = status {
-                if !valid_note_status(st) {
-                    return Err(ToolsError::InvalidArgument(format!("invalid ledger status '{st}'")));
-                }
-            }
-            let task_key = args
-                .get("task_key")
-                .or_else(|| args.get("task_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            let evidence_seq = args.get("evidence_seq").and_then(Value::as_u64);
-            let is_pinned = args
-                .get("is_pinned")
-                .or_else(|| args.get("pinned"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let note_id = args
-                .get("note_id")
-                .or_else(|| args.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| valid_id(s))
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    format!(
-                        "note_{}",
-                        auth::random_secret().unwrap_or_else(|_| auth::now_ms().to_string())
-                    )
-                });
-            let note = LedgerNoteEntry {
-                id: note_id.clone(),
-                kind: kind.to_owned(),
-                task_key: task_key.clone(),
-                status: status.clone(),
-                content: content.clone(),
-                evidence_seq,
-                is_pinned,
-            };
+            let note = build_ledger_upsert_note(store, session_id, args, true).map_err(|e| {
+                ToolsError::InvalidArgument(format!("h.ledger upsert invalid arguments: {}", e.message))
+            })?;
             let events = harness_runtime::execute_store_record_note(
                 store,
                 &SessionId::new(session_id),
@@ -541,13 +645,13 @@ pub(super) fn ledger_tool_from_store(
             Ok(json!({
                 "session_id": session_id,
                 "note": {
-                    "id": note_id,
-                    "kind": kind,
-                    "task_key": task_key,
-                    "status": status,
-                    "content": content,
-                    "evidence_seq": evidence_seq,
-                    "is_pinned": is_pinned,
+                    "id": note.id,
+                    "kind": note.kind,
+                    "task_key": note.task_key,
+                    "status": note.status,
+                    "content": note.content,
+                    "evidence_seq": note.evidence_seq,
+                    "is_pinned": note.is_pinned,
                     "updated_at_ms": now,
                 },
                 "seq": seq.to_string(),
@@ -1448,64 +1552,18 @@ impl RuntimeService {
                 })
             }
             "upsert" => {
-                let content = params
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.len() <= 32 * 1024)
-                    .ok_or_else(Error::invalid)?
-                    .to_owned();
-                let kind = params
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("progress")
-                    .to_owned();
-                if !valid_note_kind(&kind) {
-                    return Err(Error::invalid());
-                }
-                let status = params
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned);
-                if let Some(ref st) = status {
-                    if !valid_note_status(st) {
-                        return Err(Error::invalid());
-                    }
-                }
-                let task_key = params
-                    .get("task_key")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty() && s.len() <= 256)
-                    .map(str::to_owned);
-                let evidence_seq = params.get("evidence_seq").and_then(Value::as_u64);
-                let is_pinned = params
-                    .get("is_pinned")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let note_id = params
-                    .get("note_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| valid_id(s))
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        format!(
-                            "note_{}",
-                            auth::random_secret().unwrap_or_else(|_| auth::now_ms().to_string())
-                        )
-                    });
-                let note = LedgerNoteEntry {
-                    id: note_id.clone(),
-                    kind: kind.clone(),
-                    task_key: task_key.clone(),
-                    status: status.clone(),
-                    content: content.clone(),
-                    evidence_seq,
-                    is_pinned,
-                };
+                let note = build_ledger_upsert_note(&self.store, &sid, &params, false)?;
+                let saved_id = note.id.clone();
+                let kind = note.kind.clone();
+                let task_key = note.task_key.clone();
+                let status = note.status.clone();
+                let content = note.content.clone();
+                let evidence_seq = note.evidence_seq;
+                let is_pinned = note.is_pinned;
                 let handle = self.ensure_session(&sid)?;
                 handle.record_note(note).await.map_err(runtime_rpc_error)?;
                 let sid_seq = sid.clone();
+                let nid_q = saved_id.clone();
                 let (seq, created_at_ms, updated_at_ms) = self.store.read_with(move |c| {
                     let seq: u64 = c.query_row(
                         "SELECT last_seq FROM stream WHERE id=?1",
@@ -1515,7 +1573,7 @@ impl RuntimeService {
                     let (cr, up): (i64, i64) = c
                         .query_row(
                             "SELECT created_at_ms, updated_at_ms FROM ledger_note WHERE session_id=?1 AND id=?2",
-                            (&sid_seq, &note_id),
+                            (&sid_seq, &nid_q),
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .unwrap_or_else(|_| {
@@ -1525,27 +1583,13 @@ impl RuntimeService {
                     Ok((seq, cr, up))
                 })?;
                 let mut note_obj = json!({
-                    "id": params.get("note_id").and_then(Value::as_str).filter(|s| valid_id(s)).map(str::to_owned).unwrap_or_else(|| "note".into()),
+                    "id": saved_id,
                     "kind": kind,
                     "content": content,
                     "is_pinned": is_pinned,
                     "created_at_ms": created_at_ms,
                     "updated_at_ms": updated_at_ms,
                 });
-                // Preserve exact generated note_id
-                let saved_id = self.store.read_with({
-                    let sid_q = sid.clone();
-                    let kind_q = kind.clone();
-                    let content_q = content.clone();
-                    move |c| {
-                        Ok(c.query_row(
-                            "SELECT id FROM ledger_note WHERE session_id=?1 AND kind=?2 AND content=?3 ORDER BY updated_at_ms DESC LIMIT 1",
-                            (&sid_q, &kind_q, &content_q),
-                            |r| r.get::<_, String>(0),
-                        )?)
-                    }
-                })?;
-                note_obj["id"] = json!(saved_id);
                 if let Some(tk) = task_key {
                     note_obj["task_key"] = json!(tk);
                 }
@@ -2358,5 +2402,119 @@ mod tests {
             "expected PERMISSION_DENIED from permission gate, got: {}",
             res.output
         );
+    }
+
+    #[harness_fixture_test::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ledger_update_partial_upsert_preserves_fields_and_parses_string_evidence_seq() {
+        let f = Fixture::new();
+        let sid = f.create();
+
+        // Creating a new note without content must still fail with INVALID_PARAMS.
+        let missing_content = f
+            .service
+            .ledger_update(
+                &f.admin,
+                cmd(
+                    "lu-missing-content",
+                    json!({
+                        "session_id": sid,
+                        "action": "upsert",
+                        "note_id": "nonexistent-note",
+                        "status": "done"
+                    }),
+                ),
+            )
+            .await;
+        assert!(missing_content.is_err());
+
+        // Creating a note with decimal-string evidence_seq succeeds.
+        let created = f
+            .service
+            .ledger_update(
+                &f.admin,
+                cmd(
+                    "lu-create-str-seq",
+                    json!({
+                        "session_id": sid,
+                        "action": "upsert",
+                        "kind": "constraint",
+                        "task_key": "task-42",
+                        "status": "active",
+                        "content": "Never break wire compatibility",
+                        "evidence_seq": "17",
+                        "is_pinned": true
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        let note_id = created["note"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(created["note"]["evidence_seq"], 17);
+        assert_eq!(created["note"]["kind"], "constraint");
+        assert_eq!(created["note"]["is_pinned"], true);
+
+        // Partial status toggle omitting content/kind/task_key/evidence_seq/is_pinned preserves them.
+        let toggled = f
+            .service
+            .ledger_update(
+                &f.admin,
+                cmd(
+                    "lu-toggle-status",
+                    json!({
+                        "session_id": sid,
+                        "action": "upsert",
+                        "note_id": note_id,
+                        "status": "done"
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggled["note"]["id"], note_id);
+        assert_eq!(toggled["note"]["status"], "done");
+        assert_eq!(toggled["note"]["content"], "Never break wire compatibility");
+        assert_eq!(toggled["note"]["kind"], "constraint");
+        assert_eq!(toggled["note"]["task_key"], "task-42");
+        assert_eq!(toggled["note"]["evidence_seq"], 17);
+        assert_eq!(toggled["note"]["is_pinned"], true);
+
+        // Shared h.ledger tool helper also preserves omitted fields and accepts string evidence_seq.
+        let tool_updated = ledger_tool_from_store(
+            &f.service.store,
+            &f.service.dispatcher,
+            &sid,
+            &json!({
+                "action": "upsert",
+                "note_id": note_id,
+                "status": "blocked",
+                "evidence_seq": "29"
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(tool_updated["note"]["status"], "blocked");
+        assert_eq!(tool_updated["note"]["content"], "Never break wire compatibility");
+        assert_eq!(tool_updated["note"]["kind"], "constraint");
+        assert_eq!(tool_updated["note"]["task_key"], "task-42");
+        assert_eq!(tool_updated["note"]["evidence_seq"], 29);
+        assert_eq!(tool_updated["note"]["is_pinned"], true);
+
+        // Invalid non-numeric evidence_seq is rejected.
+        let bad_seq = f
+            .service
+            .ledger_update(
+                &f.admin,
+                cmd(
+                    "lu-bad-seq",
+                    json!({
+                        "session_id": sid,
+                        "action": "upsert",
+                        "note_id": note_id,
+                        "evidence_seq": "not-a-number"
+                    }),
+                ),
+            )
+            .await;
+        assert!(bad_seq.is_err());
     }
 }
