@@ -483,7 +483,10 @@ struct HashReader {
 }
 impl HashReader {
     fn open(path: &Path) -> io::Result<BufReader<Self>> {
-        Ok(BufReader::new(Self { file: fs::File::open(path)?, hash: blake3::Hasher::new(), bytes: 0 }))
+        Ok(BufReader::with_capacity(
+            64 * 1024,
+            Self { file: fs::File::open(path)?, hash: blake3::Hasher::new(), bytes: 0 },
+        ))
     }
 }
 // Only a non-UTF-8 file needs a second pass. Rewind the same handle, retaining
@@ -496,6 +499,16 @@ fn decode_again(reader: &mut BufReader<HashReader>) -> Result<io::Cursor<Vec<u8>
     inner.bytes = 0;
     let mut bytes = Vec::new();
     inner.read_to_end(&mut bytes)?;
+    let (text, _) = crate::text_codec::decode(&bytes)?;
+    Ok(io::Cursor::new(text.into_bytes()))
+}
+
+fn decode_plain_again(reader: &mut BufReader<fs::File>) -> Result<io::Cursor<Vec<u8>>, ToolsError> {
+    use std::io::Seek;
+    let file = reader.get_mut();
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     let (text, _) = crate::text_codec::decode(&bytes)?;
     Ok(io::Cursor::new(text.into_bytes()))
 }
@@ -526,6 +539,27 @@ pub fn read_file_with_cancel(
     opts: ReadOptions,
     cancel: Option<&CancelToken>,
 ) -> Result<ReadResult, ToolsError> {
+    read_file_inner(workspace_root, user_path, opts, cancel, true)
+}
+
+/// Fast slice reader that stops reading from disk immediately once `opts.end` is reached.
+/// Skips full-file BLAKE3 hashing and tail line counting when `opts.end` is set and `!opts.outline_only`.
+pub fn read_file_slice_without_hash(
+    workspace_root: &Path,
+    user_path: &str,
+    opts: ReadOptions,
+    cancel: Option<&CancelToken>,
+) -> Result<ReadResult, ToolsError> {
+    read_file_inner(workspace_root, user_path, opts, cancel, false)
+}
+
+fn read_file_inner(
+    workspace_root: &Path,
+    user_path: &str,
+    opts: ReadOptions,
+    cancel: Option<&CancelToken>,
+    require_full_hash: bool,
+) -> Result<ReadResult, ToolsError> {
     check_cancelled(cancel, "read cancelled before execution")?;
     let wp = resolve_workspace_path(workspace_root, user_path)?;
     if !wp.abs.exists() {
@@ -539,6 +573,78 @@ pub fn read_file_with_cancel(
     if end < start {
         return Err(ToolsError::InvalidArgument(format!("end line ({end}) must be >= start line ({start})")));
     }
+    let stream_stop_io = !require_full_hash && !opts.outline_only && opts.end.is_some();
+    if stream_stop_io {
+        let file = fs::File::open(&wp.abs)?;
+        let file_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut decoded = None;
+        let mut total_lines = 0;
+        let mut raw = Vec::new();
+        const LIMIT: usize = 1024 * 1024;
+        let mut content = crate::output_limit::Capture::default();
+        let mut numbered_content = crate::output_limit::Capture::default();
+        let mut numbered = false;
+        loop {
+            let input: &mut dyn BufRead = match &mut decoded {
+                Some(text) => text,
+                None => &mut reader,
+            };
+            if input.read_until(b'\n', &mut raw)? == 0 {
+                break;
+            }
+            total_lines += 1;
+            if total_lines & 0xff == 0 {
+                check_cancelled(cancel, "read cancelled during line scan")?;
+            }
+            let Ok(line) = std::str::from_utf8(&raw) else {
+                decoded = Some(decode_plain_again(&mut reader)?);
+                raw.clear();
+                total_lines = 0;
+                content = Default::default();
+                numbered_content = Default::default();
+                numbered = false;
+                continue;
+            };
+            if (start..=end).contains(&total_lines) {
+                let body = strip_line_ending(line);
+                if numbered {
+                    numbered_content.push(b"\n", LIMIT);
+                }
+                numbered = true;
+                numbered_content.push(format!("{total_lines}: ").as_bytes(), LIMIT);
+                numbered_content.push(body.as_bytes(), LIMIT);
+                content.push(line.as_bytes(), LIMIT);
+            }
+            raw.clear();
+            if total_lines >= end {
+                fire_test_cancel_hook("read_stream_stopped");
+                break;
+            }
+        }
+        check_cancelled(cancel, "read cancelled after line scan")?;
+        if start > total_lines && (total_lines != 0 || opts.start.is_some()) {
+            return Err(ToolsError::InvalidArgument(format!(
+                "start line ({start}) is past EOF ({} has {total_lines} lines)",
+                wp.display
+            )));
+        }
+        let content = String::from_utf8_lossy(&content.finish(LIMIT).0).into_owned();
+        let numbered_content = String::from_utf8_lossy(&numbered_content.finish(LIMIT).0).into_owned();
+        return Ok(ReadResult {
+            path: wp.display,
+            rev_short: String::new(),
+            blake3: String::new(),
+            bytes: file_bytes,
+            total_lines,
+            start_line: if total_lines == 0 { 0 } else { start },
+            end_line: end.min(total_lines),
+            content,
+            numbered_content,
+            outline: Vec::new(),
+        });
+    }
+
     let mut reader = HashReader::open(&wp.abs)?;
     let mut decoded = None;
     let mut total_lines = 0;
@@ -550,6 +656,7 @@ pub fn read_file_with_cancel(
     let mut numbered_content = crate::output_limit::Capture::default();
     let mut outline = Vec::new();
     let mut numbered = false;
+    let mut stopped_at_end = false;
     loop {
         let input: &mut dyn BufRead = match &mut decoded {
             Some(text) => text,
@@ -584,6 +691,43 @@ pub fn read_file_with_cancel(
             }
         }
         raw.clear();
+        if !opts.outline_only && total_lines >= end {
+            stopped_at_end = true;
+            fire_test_cancel_hook("read_line_parse_stopped");
+            break;
+        }
+    }
+    if stopped_at_end {
+        // Stream-stop line parsing/UTF-8 validation once the requested range is read;
+        // drain remaining bytes directly in 64 KiB chunks to compute exact blake3 & total_lines.
+        if let Some(ref cursor) = decoded {
+            let pos = (cursor.position() as usize).min(cursor.get_ref().len());
+            let tail = &cursor.get_ref()[pos..];
+            if !tail.is_empty() {
+                total_lines += tail.iter().filter(|&&b| b == b'\n').count();
+                if *tail.last().unwrap() != b'\n' {
+                    total_lines += 1;
+                }
+            }
+        } else {
+            let mut saw_tail = false;
+            let mut last_byte = b'\n';
+            loop {
+                check_cancelled(cancel, "read cancelled during tail scan")?;
+                let chunk = reader.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                saw_tail = true;
+                last_byte = *chunk.last().unwrap();
+                total_lines += chunk.iter().filter(|&&b| b == b'\n').count();
+                let n = chunk.len();
+                reader.consume(n);
+            }
+            if saw_tail && last_byte != b'\n' {
+                total_lines += 1;
+            }
+        }
     }
     check_cancelled(cancel, "read cancelled after line scan")?;
     if !opts.outline_only && start > total_lines && (total_lines != 0 || opts.start.is_some()) {
@@ -735,7 +879,7 @@ pub fn glob_workspace_with_cancel(
     }
     let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
     let mut files = Vec::new();
-    collect_files_with_cancel(&root_canon, &search_base.abs, &mut files, cancel)?;
+    collect_files_with_cancel(&root_canon, &search_base.abs, Some(&glob_pat), &mut files, cancel)?;
     check_cancelled(cancel, "glob cancelled after directory walk")?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -745,13 +889,11 @@ pub fn glob_workspace_with_cancel(
         if idx & 0x3f == 0 {
             check_cancelled(cancel, "glob cancelled during pattern match")?;
         }
-        if glob_matches(&glob_pat, &rel_display) {
-            if matched.len() >= max_files {
-                truncated = true;
-                break;
-            }
-            matched.push(rel_display);
+        if matched.len() >= max_files {
+            truncated = true;
+            break;
         }
+        matched.push(rel_display);
     }
     Ok(GlobResult {
         returned_count: matched.len(),
@@ -800,7 +942,13 @@ pub fn grep_workspace_with_cancel(
 
     let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
     let mut files = Vec::new();
-    collect_files_with_cancel(&root_canon, &search_base.abs, &mut files, cancel)?;
+    collect_files_with_cancel(
+        &root_canon,
+        &search_base.abs,
+        glob_pat.as_deref(),
+        &mut files,
+        cancel,
+    )?;
     check_cancelled(cancel, "grep cancelled after directory walk")?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -819,7 +967,8 @@ pub fn grep_workspace_with_cancel(
             let Ok(meta) = fs::symlink_metadata(&abs_path) else { return Ok(Err("metadata unavailable")); };
             if is_reparse_or_symlink(&meta) { return Ok(Err("symbolic link or reparse point")); }
             if !explicit_file && meta.len() > MAX_GREP_FILE_BYTES { return Ok(Err("file exceeds recursive grep size limit")); }
-            let Ok(mut reader) = HashReader::open(&abs_path) else { return Ok(Err("file unreadable")); };
+            let Ok(file) = fs::File::open(&abs_path) else { return Ok(Err("file unreadable")); };
+            let mut reader = BufReader::with_capacity(64 * 1024, file);
             let mut raw = Vec::new();
             let mut decoded = None;
             let mut before = std::collections::VecDeque::new();
@@ -846,7 +995,7 @@ pub fn grep_workspace_with_cancel(
                     if raw.contains(&0) && !(line == 1 && (raw.starts_with(&[0xff, 0xfe]) || raw.starts_with(&[0xfe, 0xff]))) {
                         return Ok(Err("binary file"));
                     }
-                    let Ok(text) = decode_again(&mut reader) else { return Ok(Err("unknown text encoding")); };
+                    let Ok(text) = decode_plain_again(&mut reader) else { return Ok(Err("unknown text encoding")); };
                     decoded = Some(text);
                     raw.clear();
                     before.clear();
@@ -880,9 +1029,28 @@ pub fn grep_workspace_with_cancel(
                     before.push_back(GrepContextLine { line, text: text.to_owned() });
                 }
                 raw.clear();
+                if more && pending.is_empty() {
+                    break;
+                }
             }
-            let hash = reader.into_inner().hash.finalize().to_hex();
-            for hit in &mut found { hit.rev_short = hash[..8].to_owned(); }
+            if !found.is_empty() {
+                // Only compute BLAKE3 on files that actually produced at least one match.
+                fire_test_cancel_hook("grep_blake3_hash");
+                use std::io::Seek;
+                let mut file = reader.into_inner();
+                if file.rewind().is_err() {
+                    return Ok(Err("file unreadable"));
+                }
+                let mut hasher = blake3::Hasher::new();
+                if io::copy(&mut file, &mut hasher).is_err() {
+                    return Ok(Err("file unreadable"));
+                }
+                let hash = hasher.finalize().to_hex();
+                let rev_short = hash[..8].to_owned();
+                for hit in &mut found {
+                    hit.rev_short = rev_short.clone();
+                }
+            }
             Ok(Ok((found, more)))
         })()?;
         match scan {
@@ -899,6 +1067,7 @@ pub fn grep_workspace_with_cancel(
 fn collect_files_with_cancel(
     root_canon: &Path,
     dir_or_file: &Path,
+    glob_pat: Option<&[String]>,
     out: &mut Vec<(String, PathBuf)>,
     cancel: Option<&CancelToken>,
 ) -> Result<(), ToolsError> {
@@ -919,7 +1088,9 @@ fn collect_files_with_cancel(
     let rel_display = rel_parts.join("/");
 
     if meta.is_file() {
-        out.push((rel_display, clean_canon));
+        if glob_pat.is_none_or(|pat| glob_matches(pat, &rel_display)) {
+            out.push((rel_display, clean_canon));
+        }
         return Ok(());
     }
     if !meta.is_dir() {
@@ -949,22 +1120,33 @@ fn collect_files_with_cancel(
             if entry.path_is_symlink() {
                 return false;
             }
-            let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
-                return false;
-            };
-            if is_reparse_or_symlink(&entry_meta) {
-                return false;
-            }
-            if entry_meta.is_dir() {
-                #[cfg(windows)]
-                if is_directory_link(entry.path(), &entry_meta) { return false; }
-                if let Some(name) = entry.file_name().to_str() {
-                    if matches!(name, ".git" | "target" | "node_modules" | ".venv") {
+            match entry.file_type() {
+                Some(ft) if ft.is_dir() => {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if matches!(name, ".git" | "target" | "node_modules" | ".venv") {
+                            return false;
+                        }
+                    }
+                    let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+                        return false;
+                    };
+                    if is_reparse_or_symlink(&entry_meta) {
                         return false;
                     }
+                    #[cfg(windows)]
+                    if is_directory_link(entry.path(), &entry_meta) {
+                        return false;
+                    }
+                    true
+                }
+                Some(ft) if ft.is_file() => true,
+                _ => {
+                    let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+                        return false;
+                    };
+                    !is_reparse_or_symlink(&entry_meta)
                 }
             }
-            true
         });
 
     for entry_res in builder.build() {
@@ -977,6 +1159,18 @@ fn collect_files_with_cancel(
             continue;
         }
         let path = entry.path();
+        // Apply glob filter BEFORE symlink_metadata / fs::canonicalize to avoid syscalls on non-matching files.
+        if let Some(pat) = glob_pat {
+            let path_clean = strip_verbatim_prefix(path);
+            let Ok(rel_parts) = strip_prefix_case_aware(&path_clean, root_canon) else {
+                continue;
+            };
+            let rel_candidate = rel_parts.join("/");
+            if !glob_matches(pat, &rel_candidate) {
+                continue;
+            }
+        }
+        fire_test_cancel_hook("walk_stat_and_canon");
         let Ok(entry_meta) = fs::symlink_metadata(path) else {
             continue;
         };
@@ -990,7 +1184,13 @@ fn collect_files_with_cancel(
         let Ok(parts) = strip_prefix_case_aware(&file_clean, root_canon) else {
             continue;
         };
-        out.push((parts.join("/"), file_clean));
+        let rel_display = parts.join("/");
+        if let Some(pat) = glob_pat {
+            if !glob_matches(pat, &rel_display) {
+                continue;
+            }
+        }
+        out.push((rel_display, file_clean));
     }
     Ok(())
 }
@@ -1737,6 +1937,27 @@ pub fn atomic_remove_file(abs_path: &Path) -> Result<(), ToolsError> {
     match fs::remove_file(abs_path) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ToolsError::Io(err)),
+    }
+}
+
+/// Remove a regular non-symlink file under `file_write_lock` with pre-delete BLAKE3 CAS verification.
+pub(crate) fn atomic_remove_file_cas(
+    abs_path: &Path,
+    expected_before_blake3: &str,
+) -> Result<(), ToolsError> {
+    fire_test_cancel_hook("before_atomic_path_lock");
+    let lock = file_write_lock(abs_path)?;
+    let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    check_atomic_replacement(abs_path, expected_before_blake3)?;
+    fire_test_cancel_hook("before_atomic_remove");
+    match fs::remove_file(abs_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(ToolsError::rejected(
+            RejectionCode::StaleRevision,
+            format!("target {} disappeared before atomic delete", abs_path.display()),
+            json!({ "path": abs_path.display().to_string(), "expected_blake3": expected_before_blake3 }),
+        )),
         Err(err) => Err(ToolsError::Io(err)),
     }
 }
@@ -2575,5 +2796,155 @@ mod tests {
             err.to_string().contains("hint: anchor first line found near line(s) [8]"),
             "unexpected message: {err}"
         );
+    }
+
+    #[test]
+    fn glob_filters_before_symlink_metadata_and_canonicalize() {
+        let tmp = TempDir::new().expect("tempdir");
+        for i in 0..20 {
+            fs::write(tmp.path().join(format!("note_{i:02}.txt")), b"noise\n").unwrap();
+        }
+        fs::create_dir_all(tmp.path().join("src")).unwrap();
+        fs::write(tmp.path().join("src/a.rs"), b"pub fn a() {}\n").unwrap();
+        fs::write(tmp.path().join("src/b.rs"), b"pub fn b() {}\n").unwrap();
+
+        let stat_hits = Arc::new(AtomicUsize::new(0));
+        let stat_clone = Arc::clone(&stat_hits);
+        TEST_CANCEL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "walk_stat_and_canon" {
+                    stat_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+            }));
+        });
+        let _reset = HookReset;
+
+        let res = glob_workspace(tmp.path(), "**/*.rs", GlobOptions::default()).unwrap();
+        assert_eq!(res.files, vec!["src/a.rs".to_owned(), "src/b.rs".to_owned()]);
+        assert_eq!(
+            stat_hits.load(AtomicOrdering::SeqCst),
+            2,
+            "glob must filter out non-matching .txt files before symlink_metadata/canonicalize"
+        );
+
+        stat_hits.store(0, AtomicOrdering::SeqCst);
+        let grep_res = grep_workspace(
+            tmp.path(),
+            "pub fn",
+            GrepOptions {
+                glob: Some("**/*.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(grep_res.returned_count, 2);
+        assert_eq!(
+            stat_hits.load(AtomicOrdering::SeqCst),
+            2,
+            "grep with glob must also filter non-matching files before stat/canonicalize"
+        );
+    }
+
+    #[test]
+    fn grep_skips_blake3_hashing_on_zero_match_files() {
+        let tmp = TempDir::new().expect("tempdir");
+        for i in 0..10 {
+            let content = if i == 4 {
+                "line one\nUNIQUE_MATCH_NEEDLE\nline three\n"
+            } else {
+                "just ordinary text without the token\n"
+            };
+            fs::write(tmp.path().join(format!("f_{i:02}.rs")), content.as_bytes()).unwrap();
+        }
+
+        let hash_hits = Arc::new(AtomicUsize::new(0));
+        let hash_clone = Arc::clone(&hash_hits);
+        TEST_CANCEL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "grep_blake3_hash" {
+                    hash_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+            }));
+        });
+        let _reset = HookReset;
+
+        let res = grep_workspace(tmp.path(), "UNIQUE_MATCH_NEEDLE", GrepOptions::default()).unwrap();
+        assert_eq!(res.returned_count, 1);
+        assert_eq!(res.matches[0].path, "f_04.rs");
+        assert_eq!(
+            res.matches[0].rev_short,
+            compute_blake3(b"line one\nUNIQUE_MATCH_NEEDLE\nline three\n").1
+        );
+        assert_eq!(
+            hash_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "only the 1 matching file should be BLAKE3-hashed; 0-match files must be skipped"
+        );
+    }
+
+    #[test]
+    fn read_stream_stops_at_end_line_for_fast_and_hashed_modes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let mut body = String::new();
+        for i in 1..=500 {
+            body.push_str(&format!("line {i:03}\n"));
+        }
+        fs::write(tmp.path().join("many.txt"), body.as_bytes()).unwrap();
+        let (expected_full, expected_short) = compute_blake3(body.as_bytes());
+
+        let parse_stopped = Arc::new(AtomicUsize::new(0));
+        let io_stopped = Arc::new(AtomicUsize::new(0));
+        let p_clone = Arc::clone(&parse_stopped);
+        let i_clone = Arc::clone(&io_stopped);
+        TEST_CANCEL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "read_line_parse_stopped" {
+                    p_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                if stage == "read_stream_stopped" {
+                    i_clone.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+            }));
+        });
+        let _reset = HookReset;
+
+        // 1. Standard read_file_with_cancel stops line parsing at end=4 while preserving full blake3 & total_lines.
+        let hashed = read_file_with_cancel(
+            tmp.path(),
+            "many.txt",
+            ReadOptions {
+                start: Some(2),
+                end: Some(4),
+                outline_only: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(parse_stopped.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hashed.content, "line 002\nline 003\nline 004\n");
+        assert_eq!(hashed.numbered_content, "2: line 002\n3: line 003\n4: line 004");
+        assert_eq!(hashed.total_lines, 500);
+        assert_eq!(hashed.blake3, expected_full);
+        assert_eq!(hashed.rev_short, expected_short);
+
+        // 2. read_file_slice_without_hash stops disk I/O immediately at end=4.
+        let fast = read_file_slice_without_hash(
+            tmp.path(),
+            "many.txt",
+            ReadOptions {
+                start: Some(2),
+                end: Some(4),
+                outline_only: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(io_stopped.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(fast.content, "line 002\nline 003\nline 004\n");
+        assert_eq!(fast.numbered_content, "2: line 002\n3: line 003\n4: line 004");
+        assert_eq!(fast.total_lines, 4);
+        assert_eq!(fast.bytes, body.len() as u64);
+        assert!(fast.blake3.is_empty());
+        assert!(fast.rev_short.is_empty());
     }
 }

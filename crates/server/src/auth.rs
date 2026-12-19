@@ -65,6 +65,19 @@ pub fn digest(domain: &[u8], secret: &str) -> String {
     h.update(secret.as_bytes());
     h.finalize().to_hex().to_string()
 }
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+pub(crate) fn constant_time_eq_opt(actual: Option<&str>, expected: &str) -> bool {
+    actual.is_some_and(|s| constant_time_eq(s.as_bytes(), expected.as_bytes()))
+}
 fn valid_secret(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
@@ -376,7 +389,13 @@ impl Auth {
         if !loopback || !valid_secret(token) { return Err(Error::unauthenticated()); }
         {
             let mut pending = self.local_login.lock().map_err(|_| Error::internal())?;
-            let valid = pending.as_ref().is_some_and(|(hash, expires)| at < *expires && *hash == digest(b"harness.local-login.v1\0", token));
+            let valid = pending.as_ref().is_some_and(|(hash, expires)| {
+                at < *expires
+                    && constant_time_eq(
+                        hash.as_bytes(),
+                        digest(b"harness.local-login.v1\0", token).as_bytes(),
+                    )
+            });
             if !valid { return Err(Error::unauthenticated()); }
             *pending = None;
         }
@@ -466,6 +485,22 @@ impl Auth {
     ) -> Result<Option<String>> {
         let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
         let device = self.cookie_session(headers, ingress, at)?;
+        // Fast read-only pre-check: avoid taking the SQLite write lock on every
+        // /auth/session and /rpc upgrade when the renewal window has not elapsed.
+        let device_id = device.id.clone();
+        let needs_renew = self.store.read_with(move |c| {
+            let mut q = c.prepare(
+                "SELECT last_seen_at_ms FROM device WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2)",
+            )?;
+            let mut rows = q.query((&device_id, at))?;
+            Ok(match rows.next()? {
+                Some(r) => r.get::<_, Option<i64>>(0)?.is_none_or(|ts| ts <= at - COOKIE_RENEW_MS),
+                None => false,
+            })
+        })?;
+        if !needs_renew {
+            return Ok(None);
+        }
         let changed = self.store.write_with(move |tx, _| Ok(tx.execute(
             "UPDATE device SET last_seen_at_ms=?2 WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2) AND (last_seen_at_ms IS NULL OR last_seen_at_ms<=?3)",
             (&device.id, at, at - COOKIE_RENEW_MS),
@@ -561,12 +596,18 @@ impl Auth {
             .map_or(0, watch::Sender::receiver_count)
     }
     pub fn watch(&self, device: &Device) -> watch::Receiver<bool> {
-        self.connections
-            .lock()
-            .expect("connection registry")
+        let mut guard = self.connections.lock().expect("connection registry");
+        guard.retain(|_, tx| tx.receiver_count() > 0);
+        guard
             .entry(device.id.clone())
             .or_insert_with(|| watch::channel(false).0)
             .subscribe()
+    }
+    pub fn prune_disconnected(&self, device_id: &str) {
+        let mut guard = self.connections.lock().expect("connection registry");
+        if guard.get(device_id).is_some_and(|tx| tx.receiver_count() == 0) {
+            guard.remove(device_id);
+        }
     }
     pub fn revoke(&self, actor: &Device, id: &str, at: i64) -> Result<()> {
         self.revoke_recorded(actor, id, at, None)
@@ -617,7 +658,7 @@ impl Auth {
             .connections
             .lock()
             .expect("connection registry")
-            .get(id)
+            .remove(id)
         {
             sender.send_replace(true);
         }

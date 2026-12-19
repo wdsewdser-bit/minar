@@ -36,7 +36,7 @@ fn authenticate(
     })?;
     if write
         && origin.is_some()
-        && auth::single(headers, "x-harness-csrf")? != Some(server.auth.csrf(&device).as_str())
+        && !auth::constant_time_eq_opt(auth::single(headers, "x-harness-csrf")?, &server.auth.csrf(&device))
     {
         return Err(Error::forbidden());
     }

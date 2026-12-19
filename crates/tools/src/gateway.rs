@@ -1237,17 +1237,31 @@ impl ToolGateway {
         Ok(result)
     }
 
-    /// 删除文件（apply_patch 用）：与 write 同样的两阶段日志，带 expected_rev CAS。
-    /// Delete a file (used by apply_patch): same two-phase journal as write, with expected_rev check.
+    /// 删除文件（apply_patch 用）：与 write 同样的两阶段日志，带 file_write_lock + symlink/reparse 校验 + expected_rev CAS。
+    /// Delete a file (used by apply_patch): same two-phase journal as write, with path lock, symlink guard, and pre-delete CAS check.
     fn delete_locked(&mut self, path: &str, expected_rev: &str) -> Result<FileMutationResult, ToolsError> {
         let wp = crate::files::resolve_workspace_path(&self.workspace_root, path)?;
+        let meta = std::fs::symlink_metadata(&wp.abs).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                ToolsError::NotFound { path: wp.display.clone() }
+            } else {
+                ToolsError::Io(err)
+            }
+        })?;
+        if !meta.is_file() || crate::files::is_reparse_or_symlink(&meta) {
+            return Err(ToolsError::rejected(
+                RejectionCode::StaleRevision,
+                format!("target {} is not a regular file (symlink or reparse point rejected)", wp.display),
+                json!({ "path": wp.display, "expected_rev": expected_rev }),
+            ));
+        }
         let raw = std::fs::read(&wp.abs)?;
         let (full, short) = crate::files::compute_blake3(&raw);
         if expected_rev != short && expected_rev != full {
             return Err(ToolsError::rejected(
                 RejectionCode::StaleRevision,
                 format!("stale revision on {}: expected {}, actual {}", wp.display, expected_rev, short),
-                json!({ "path": wp.display, "expected_rev": expected_rev, "actual_rev_short": short }),
+                json!({ "path": wp.display, "expected_rev": expected_rev, "actual_rev_short": short, "actual_blake3": full }),
             ));
         }
         let before_text = crate::text_codec::decode(&raw).map(|(t, _)| t).unwrap_or_default();
@@ -1264,7 +1278,7 @@ impl ToolGateway {
         if let Some(batch) = self.active_batch.as_mut() {
             batch.entry_indices.push(entry_idx);
         }
-        if let Err(err) = crate::files::atomic_remove_file(&wp.abs) {
+        if let Err(err) = crate::files::atomic_remove_file_cas(&wp.abs, &full) {
             self.journal.abort_prepared_change(entry_idx);
             if let Some(batch) = self.active_batch.as_mut() {
                 batch.entry_indices.pop();
@@ -1708,10 +1722,8 @@ impl ToolGateway {
                     end: Option<usize>,
                     #[serde(default)]
                     outline_only: bool,
-                    #[allow(dead_code)]
                     #[serde(default, alias = "force_full")]
                     force: bool,
-                    #[allow(dead_code)]
                     #[serde(default)]
                     fresh: bool,
                 }
@@ -1726,16 +1738,18 @@ impl ToolGateway {
                     cancel.as_ref(),
                 )?;
                 let mut value = serde_json::to_value(res)?;
-                let cap = 32 * 1024;
-                for key in ["content", "numbered_content"] {
-                    if let Some(text) = value[key].as_str().filter(|s| s.chars().nth(cap).is_some()) {
-                        value[key] = json!(crate::output_limit::clip(text, cap));
-                        value["output_truncated"] = json!(true);
+                if !(a.force || a.fresh) {
+                    let cap = 32 * 1024;
+                    for key in ["content", "numbered_content"] {
+                        if let Some(text) = value[key].as_str().filter(|s| s.chars().nth(cap).is_some()) {
+                            value[key] = json!(crate::output_limit::clip(text, cap));
+                            value["output_truncated"] = json!(true);
+                        }
                     }
-                }
-                if value["output_truncated"] == true {
-                    value.as_object_mut().unwrap().remove("outline");
-                    value["hint"] = json!("Middle omitted. Read a smaller start/end line range; check rev_short.");
+                    if value["output_truncated"] == true {
+                        value.as_object_mut().unwrap().remove("outline");
+                        value["hint"] = json!("Middle omitted. Read a smaller start/end line range; check rev_short.");
+                    }
                 }
                 Ok(value)
             }
@@ -1841,5 +1855,120 @@ impl<'a> BatchSession<'a> {
         opts: WriteOptions,
     ) -> Result<FileMutationResult, ToolsError> {
         self.gateway.write(path, content, opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_store::StoreConfig;
+
+    fn test_gateway() -> (tempfile::TempDir, PathBuf, ToolGateway) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(StoreConfig::new(tmp.path().join("store"))).unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let gw = ToolGateway::new(&ws, store, HarnessFeatures::default());
+        (tmp, ws, gw)
+    }
+
+    #[test]
+    fn delete_locked_enforces_cas_and_rejects_symlinks_and_non_files() {
+        let (_tmp, ws, mut gw) = test_gateway();
+        let target = ws.join("victim.txt");
+        std::fs::write(&target, b"original").unwrap();
+        let (orig_full, orig_short) = crate::files::compute_blake3(b"original");
+
+        // Stale revision rejected without deleting.
+        let err = gw.delete_locked("victim.txt", "deadbeef").unwrap_err();
+        assert_eq!(err.rejection_code(), Some(RejectionCode::StaleRevision));
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+        // Pre-delete CAS helper rejects external modification under file_write_lock.
+        std::fs::write(&target, b"external_edit").unwrap();
+        let cas_err = crate::files::atomic_remove_file_cas(&target, &orig_full).unwrap_err();
+        assert_eq!(cas_err.rejection_code(), Some(RejectionCode::StaleRevision));
+        assert_eq!(std::fs::read(&target).unwrap(), b"external_edit");
+
+        // Non-regular directory is rejected by both delete_locked and atomic_remove_file_cas.
+        let dir = ws.join("adir");
+        std::fs::create_dir(&dir).unwrap();
+        let dir_err = gw.delete_locked("adir", &orig_short).unwrap_err();
+        assert_eq!(dir_err.rejection_code(), Some(RejectionCode::StaleRevision));
+        assert!(dir.is_dir());
+
+        // Symlink target is rejected directly by atomic_remove_file_cas when OS allows symlinks.
+        let real_file = ws.join("real.txt");
+        std::fs::write(&real_file, b"keep-me").unwrap();
+        let (real_full, _) = crate::files::compute_blake3(b"keep-me");
+        let link = ws.join("link.txt");
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&real_file, &link).is_ok();
+        #[cfg(windows)]
+        let link_created = std::os::windows::fs::symlink_file(&real_file, &link).is_ok();
+        if link_created {
+            let link_err = crate::files::atomic_remove_file_cas(&link, &real_full).unwrap_err();
+            assert_eq!(link_err.rejection_code(), Some(RejectionCode::StaleRevision));
+            assert!(std::fs::symlink_metadata(&link).is_ok());
+            assert_eq!(std::fs::read(&real_file).unwrap(), b"keep-me");
+        }
+
+        // Valid current revision succeeds.
+        let (cur_full, _) = crate::files::compute_blake3(b"external_edit");
+        let res = gw.delete_locked("victim.txt", &cur_full).unwrap();
+        assert_eq!(res.operation, ChangeOperation::Delete);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn read_honors_force_force_full_and_fresh_flags() {
+        let (_tmp, ws, mut gw) = test_gateway();
+        let body = format!("HEAD\n{}\nTAIL\n", "a".repeat(40_000));
+        std::fs::write(ws.join("big.txt"), body.as_bytes()).unwrap();
+
+        // Default read clips > 32 KiB.
+        let clipped = gw
+            .call_tool("h.read", json!({ "path": "big.txt" }))
+            .unwrap();
+        assert_eq!(clipped["output_truncated"], true);
+        assert!(clipped["content"].as_str().unwrap().len() < body.len());
+
+        // force: true, force_full: true, and fresh: true bypass the 32 KiB clipping shortcut.
+        for flag in [
+            json!({ "path": "big.txt", "force": true }),
+            json!({ "path": "big.txt", "force_full": true }),
+            json!({ "path": "big.txt", "fresh": true }),
+        ] {
+            let full = gw.call_tool("read", flag.clone()).unwrap();
+            assert!(
+                full.get("output_truncated").is_none(),
+                "flag {flag} must bypass truncation"
+            );
+            assert_eq!(full["content"].as_str().unwrap(), body);
+        }
+
+        // fresh: true reflects immediate disk updates and bypasses classic_read_preview truncation.
+        let updated = format!("UPDATED\n{}\nEND\n", "b".repeat(40_000));
+        std::fs::write(ws.join("big.txt"), updated.as_bytes()).unwrap();
+        let fresh_val = gw
+            .call_tool("h.read", json!({ "path": "big.txt", "fresh": true }))
+            .unwrap();
+        assert_eq!(fresh_val["content"].as_str().unwrap(), updated);
+        assert!(
+            crate::model_view::classic_read_preview(
+                "h.read",
+                &json!({ "path": "big.txt", "fresh": true }),
+                &fresh_val,
+            )
+            .is_none()
+        );
+        assert!(
+            crate::model_view::classic_read_preview(
+                "read",
+                &json!({ "path": "big.txt", "force": true }),
+                &fresh_val,
+            )
+            .is_none()
+        );
     }
 }

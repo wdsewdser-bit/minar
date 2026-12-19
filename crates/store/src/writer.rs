@@ -18,11 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blobs::{
-    available_disk_bytes, cleanup_stale_tmp_files, get_blob_meta_with_conn, get_blob_with_conn,
-    link_event_blob_in_tx, link_event_blobs_in_tx, put_blob_in_tx_with_budget,
-    issue_evidence_handle_in_tx, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx,
-    BlobRecord, DiskSpaceBudget, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest,
-    HandleEvidenceSlice,
+    available_disk_bytes, cleanup_stale_tmp_files, commit_staged_blob_in_tx,
+    get_blob_meta_with_conn, get_blob_with_conn, issue_evidence_handle_in_tx,
+    link_event_blob_in_tx, link_event_blobs_in_tx, put_blob_with_ref_in_tx_with_budget,
+    read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx, stage_blob_outside_tx,
+    stage_blob_with_ref_outside_tx, BlobRecord, DiskSpaceBudget, EvidenceHandleMeta,
+    EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
 };
 use crate::migrate::apply_migrations;
 use crate::queries::{
@@ -32,9 +33,9 @@ use crate::queries::{
 use crate::StoreError;
 
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
-// 逐请求鉴权、握手、回放分页和业务读都从这里取连接；2 个时两条慢读就能让其余全部排队。
-// Auth checks, handshakes, replay pages and RPC reads all borrow from this pool; with 2, two slow reads stalled the rest.
-pub const READ_POOL_SIZE: usize = 4;
+// 逐请求鉴权、握手、回放分页和业务读都从这里取连接；扩大到 8 避免并发读排队。
+// Auth checks, handshakes, replay pages and RPC reads all borrow from this pool; 8 keeps concurrent reads flowing.
+pub const READ_POOL_SIZE: usize = 8;
 pub const WARN_FREE_BYTES_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
 pub const FAIL_CLOSED_FREE_BYTES_DEFAULT: u64 = 1024 * 1024 * 1024;
 
@@ -286,6 +287,22 @@ fn run_write_tx(
 const PERIODIC_CHECKPOINT_WRITES: u64 = 256;
 const PERIODIC_TRUNCATE_WAL_BYTES: u64 = 2 * 1024 * 1024;
 const CHECKPOINT_IDLE: Duration = Duration::from_millis(250);
+const CHECKPOINT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+const CHECKPOINT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+fn next_checkpoint_backoff(current: Option<Duration>) -> Duration {
+    match current {
+        None => CHECKPOINT_BACKOFF_INITIAL,
+        Some(prev) => prev.saturating_mul(2).min(CHECKPOINT_BACKOFF_MAX),
+    }
+}
+
+fn checkpoint_wait_duration(now: Instant, next_retry_at: Option<Instant>) -> Duration {
+    match next_retry_at {
+        Some(deadline) => deadline.saturating_duration_since(now).max(CHECKPOINT_IDLE),
+        None => CHECKPOINT_IDLE,
+    }
+}
 
 fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
     let (busy, _, _): (i64, i64, i64) =
@@ -309,12 +326,20 @@ fn run_periodic_checkpoint(
     committed: &AtomicU64,
 ) {
     let mut last_checked = 0;
+    let mut backoff: Option<Duration> = None;
+    let mut next_retry_at: Option<Instant> = None;
     while activity.recv().is_ok() {
         loop {
-            match activity.recv_timeout(CHECKPOINT_IDLE) {
+            let wait_for = checkpoint_wait_duration(Instant::now(), next_retry_at);
+            match activity.recv_timeout(wait_for) {
                 Ok(()) => continue,
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(deadline) = next_retry_at {
+                if Instant::now() < deadline {
+                    continue;
+                }
             }
             let count = committed.load(Ordering::Relaxed);
             if count.wrapping_sub(last_checked) < PERIODIC_CHECKPOINT_WRITES {
@@ -323,18 +348,38 @@ fn run_periodic_checkpoint(
             let wal_bytes = fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0);
             if wal_bytes >= PERIODIC_TRUNCATE_WAL_BYTES {
                 // A reader can pin the WAL across the threshold. Retry after
-                // another quiet interval, even if no further commits arrive.
+                // an exponentially backed-off quiet interval, even if no further
+                // commits arrive, so repeated busy/failed checkpoints do not spin.
                 // Touch the schema here, not during startup while other clients can be writing.
-                let result = conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                let result = conn
+                    .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
                     .map_err(StoreError::from)
                     .and_then(|_| checkpoint_truncate(&conn));
-                if let Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _))) = result {
-                    if err.code == rusqlite::ErrorCode::DatabaseBusy
-                        || err.code == rusqlite::ErrorCode::DatabaseLocked
+                match result {
+                    Ok(()) => {
+                        backoff = None;
+                        next_retry_at = None;
+                    }
+                    Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                        if err.code == rusqlite::ErrorCode::DatabaseBusy
+                            || err.code == rusqlite::ErrorCode::DatabaseLocked =>
                     {
+                        let delay = next_checkpoint_backoff(backoff);
+                        backoff = Some(delay);
+                        next_retry_at = Some(Instant::now() + delay);
                         continue;
                     }
+                    Err(_) => {
+                        let delay = next_checkpoint_backoff(backoff);
+                        backoff = Some(delay);
+                        next_retry_at = Some(Instant::now() + delay);
+                        last_checked = count;
+                        break;
+                    }
                 }
+            } else {
+                backoff = None;
+                next_retry_at = None;
             }
             last_checked = count;
             break;
@@ -414,7 +459,12 @@ impl ReadPool {
                 flags,
             )?;
             conn.execute_batch(
-                "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;",
+                "PRAGMA foreign_keys = ON;
+                 PRAGMA busy_timeout = 5000;
+                 PRAGMA query_only = ON;
+                 PRAGMA cache_size = -64000;
+                 PRAGMA temp_store = MEMORY;
+                 PRAGMA mmap_size = 268435456;",
             )?;
             conns.push(conn);
         }
@@ -462,7 +512,10 @@ fn open_writer(path: &Path, create: bool) -> Result<Connection, StoreError> {
     )?;
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = FULL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -64000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA mmap_size = 268435456;
          PRAGMA busy_timeout = 5000;",
     )?;
     Ok(conn)
@@ -648,6 +701,7 @@ impl Store {
                 let Ok(conn) = Connection::open_with_flags(
                     &db_path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 ) else { return };
+                let _ = conn.execute_batch("PRAGMA synchronous = NORMAL;");
                 if conn.busy_timeout(Duration::ZERO).is_ok() {
                     run_periodic_checkpoint(conn, &wal_path, checkpoint_rx, &checkpoint_committed);
                 }
@@ -758,6 +812,21 @@ impl Store {
 
     pub fn read_pool_size(&self) -> usize {
         READ_POOL_SIZE
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<(), StoreError> {
+        if !self.inner.writes_enabled.load(Ordering::Acquire) {
+            return Err(StoreError::ChannelClosed);
+        }
+        let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            return Err(StoreError::ChannelClosed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn disk_budget(&self) -> DiskSpaceBudget {
+        self.inner.config.disk_budget()
     }
 
     pub fn disk_space_status(&self) -> Result<DiskSpaceStatus, StoreError> {
@@ -1225,8 +1294,8 @@ impl Store {
                         )?;
                     }
                 }
-                put_blob_in_tx_with_budget(
-                    tx, &cfg.root_dir, bytes, &snapshot.media_type, now, cfg.disk_budget(), created,
+                put_blob_with_ref_in_tx_with_budget(
+                    tx, &cfg.root_dir, bytes, snapshot, now, cfg.disk_budget(), created,
                 )
             })
         })
@@ -1237,19 +1306,17 @@ impl Store {
         bytes: &[u8],
         media_type: impl Into<String>,
     ) -> Result<BlobRef, StoreError> {
-        let owned = bytes.to_vec();
+        self.ensure_writable()?;
         let media_type = media_type.into();
         let now_ms = now_unix_ms();
+        let staged = stage_blob_outside_tx(
+            &self.inner.config.root_dir,
+            bytes,
+            &media_type,
+            self.inner.config.disk_budget(),
+        )?;
         self.write_with_config(move |tx, cfg, created| {
-            put_blob_in_tx_with_budget(
-                tx,
-                &cfg.root_dir,
-                &owned,
-                &media_type,
-                now_ms,
-                cfg.disk_budget(),
-                created,
-            )
+            commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, now_ms, created)
         })
     }
 
@@ -1413,33 +1480,47 @@ impl Store {
             )));
         }
 
+        self.ensure_writable()?;
+        let staged_body = stage_blob_outside_tx(
+            &self.inner.config.root_dir,
+            &req.body_bytes,
+            &req.media_type,
+            self.inner.config.disk_budget(),
+        )?;
+        let RecordMessageRequest {
+            message_id,
+            session_id,
+            run_id,
+            role,
+            skeletal_summary,
+            rationale_text,
+            is_pinned,
+            complete,
+            at_ms,
+            event_id,
+            ..
+        } = req;
+
         self.write_with_config(move |tx, cfg, created| {
             let current_seq: i64 = tx
                 .query_row(
                     "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![req.session_id.as_str()],
+                    params![session_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound {
                     entity: "stream",
-                    id: req.session_id.to_string(),
+                    id: session_id.to_string(),
                 })?;
 
-            let body_ref = put_blob_in_tx_with_budget(
-                tx,
-                &cfg.root_dir,
-                &req.body_bytes,
-                &req.media_type,
-                req.at_ms,
-                cfg.disk_budget(),
-                created,
-            )?;
+            let body_ref =
+                commit_staged_blob_in_tx(tx, &cfg.root_dir, staged_body, at_ms, created)?;
 
             let next_seq = current_seq + 1;
             tx.execute(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                params![next_seq, req.session_id.as_str()],
+                params![next_seq, session_id.as_str()],
             )?;
 
             tx.execute(
@@ -1447,11 +1528,11 @@ impl Store {
                     event_id, stream_id, seq, type, event_version, at_ms, run_id, payload_json
                  ) VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, ?5, ?6)",
                 params![
-                    req.event_id.as_str(),
-                    req.session_id.as_str(),
+                    event_id.as_str(),
+                    session_id.as_str(),
                     next_seq,
-                    req.at_ms,
-                    req.run_id.as_ref().map(|v| v.as_str()),
+                    at_ms,
+                    run_id.as_ref().map(|v| v.as_str()),
                     "{}"
                 ],
             )?;
@@ -1463,28 +1544,28 @@ impl Store {
                     skeletal_summary, is_pinned, complete, source_event_id
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
-                    req.message_id.as_str(),
-                    req.session_id.as_str(),
-                    req.run_id.as_ref().map(|v| v.as_str()),
-                    req.role,
+                    message_id.as_str(),
+                    session_id.as_str(),
+                    run_id.as_ref().map(|v| v.as_str()),
+                    role,
                     next_seq,
                     body_ref.blake3,
-                    req.skeletal_summary,
-                    i64::from(req.is_pinned),
-                    i64::from(req.complete),
-                    req.event_id.as_str(),
+                    skeletal_summary,
+                    i64::from(is_pinned),
+                    i64::from(complete),
+                    event_id.as_str(),
                 ],
             )?;
 
-            if !req.rationale_text.is_empty() {
+            if !rationale_text.is_empty() {
                 tx.execute(
                     "UPDATE message_search SET rationale_text = ?2 WHERE message_id = ?1",
-                    params![req.message_id.as_str(), req.rationale_text],
+                    params![message_id.as_str(), rationale_text],
                 )?;
             }
 
             Ok(RecordMessageResult {
-                message_id: req.message_id,
+                message_id,
                 seq: next_seq as u64,
                 gseq,
                 body_ref,
@@ -1535,7 +1616,14 @@ impl Store {
                 "checkpoint_id and session_id must not be empty".to_owned(),
             ));
         }
+        self.ensure_writable()?;
         let context_spec_bytes = serde_json::to_vec(&req.context_spec_json)?;
+        let staged_spec = stage_blob_outside_tx(
+            &self.inner.config.root_dir,
+            &context_spec_bytes,
+            "application/json",
+            self.inner.config.disk_budget(),
+        )?;
         self.write_with_config(move |tx, cfg, created| {
             let session_exists: bool = tx
                 .query_row(
@@ -1572,13 +1660,11 @@ impl Store {
                 )));
             }
 
-            let spec_ref = put_blob_in_tx_with_budget(
+            let spec_ref = commit_staged_blob_in_tx(
                 tx,
                 &cfg.root_dir,
-                &context_spec_bytes,
-                "application/json",
+                staged_spec,
                 req.created_at_ms,
-                cfg.disk_budget(),
                 created,
             )?;
 
@@ -1641,92 +1727,130 @@ impl Store {
     ) -> Result<u64, StoreError> {
         validate_file_change_params(&req)?;
         let normalized_path_key = normalize_workspace_path_key(&req.path_key)?;
+        self.ensure_writable()?;
+
+        let mut stage_budget = self.inner.config.disk_budget();
+        let staged_before = match req.before_bytes.as_deref() {
+            Some(bytes) => {
+                let staged = stage_blob_outside_tx(
+                    &self.inner.config.root_dir,
+                    bytes,
+                    "application/octet-stream",
+                    stage_budget,
+                )?;
+                if staged.staged_new_file() {
+                    if let Some(sim) = stage_budget.simulated_free_bytes.as_mut() {
+                        *sim = sim.saturating_sub(bytes.len() as u64);
+                    }
+                }
+                Some(staged)
+            }
+            None => None,
+        };
+        let (after_same_as_before, staged_after) = match req.after_bytes.as_deref() {
+            Some(bytes) => {
+                let after_ref = BlobRef::from_bytes(bytes, "application/octet-stream");
+                if staged_before
+                    .as_ref()
+                    .is_some_and(|b| b.blob_ref().blake3 == after_ref.blake3)
+                {
+                    (true, None)
+                } else {
+                    let staged = stage_blob_with_ref_outside_tx(
+                        &self.inner.config.root_dir,
+                        bytes,
+                        after_ref,
+                        stage_budget,
+                    )?;
+                    (false, Some(staged))
+                }
+            }
+            None => (false, None),
+        };
+        let RecordFileChangeRequest {
+            change_id,
+            workspace_id,
+            session_id,
+            call_id,
+            source_checkpoint_id,
+            path_display,
+            operation,
+            unified_diff,
+            phase,
+            event_id,
+            at_ms,
+            ..
+        } = req;
+
         self.write_with_config(move |tx, cfg, created| {
             let session_ws: Option<String> = tx
                 .query_row(
                     "SELECT workspace_id FROM session WHERE id = ?1",
-                    params![req.session_id.as_str()],
+                    params![session_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?;
             let Some(session_ws) = session_ws else {
                 return Err(StoreError::NotFound {
                     entity: "session",
-                    id: req.session_id.to_string(),
+                    id: session_id.to_string(),
                 });
             };
-            if session_ws != req.workspace_id.as_str() {
+            if session_ws != workspace_id.as_str() {
                 return Err(StoreError::InvalidArgument(format!(
                     "session {} belongs to workspace {}, not {}",
-                    req.session_id, session_ws, req.workspace_id
+                    session_id, session_ws, workspace_id
                 )));
             }
 
             let current_seq: i64 = tx
                 .query_row(
                     "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![req.session_id.as_str()],
+                    params![session_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound {
                     entity: "stream",
-                    id: req.session_id.to_string(),
+                    id: session_id.to_string(),
                 })?;
 
-            let mut budget = cfg.disk_budget();
-            let created_before = created.len();
-            let (before_exists, before_blob_hash, before_blake3) = match &req.before_bytes {
-                Some(bytes) => {
-                    let blob = put_blob_in_tx_with_budget(
-                        tx,
-                        &cfg.root_dir,
-                        bytes,
-                        "application/octet-stream",
-                        req.at_ms,
-                        budget,
-                        created,
-                    )?;
-                    if created.len() > created_before {
-                        if let Some(sim) = budget.simulated_free_bytes.as_mut() {
-                            *sim = sim.saturating_sub(bytes.len() as u64);
-                        }
-                    }
+            let (before_exists, before_blob_hash, before_blake3) = match staged_before {
+                Some(staged) => {
+                    let blob =
+                        commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
                     (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
                 }
                 None => (0i64, None, None),
             };
 
-            let (after_exists, after_blob_hash, after_blake3) = match &req.after_bytes {
-                Some(bytes) => {
-                    let blob = put_blob_in_tx_with_budget(
-                        tx,
-                        &cfg.root_dir,
-                        bytes,
-                        "application/octet-stream",
-                        req.at_ms,
-                        budget,
-                        created,
-                    )?;
-                    (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
+            let (after_exists, after_blob_hash, after_blake3) = if after_same_as_before {
+                (1i64, before_blob_hash.clone(), before_blake3.clone())
+            } else {
+                match staged_after {
+                    Some(staged) => {
+                        let blob =
+                            commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
+                        (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
+                    }
+                    None => (0i64, None, None),
                 }
-                None => (0i64, None, None),
             };
 
             let next_seq = current_seq + 1;
             tx.execute(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                params![next_seq, req.session_id.as_str()],
+                params![next_seq, session_id.as_str()],
             )?;
 
             let mut fc_payload = serde_json::json!({
-                "change_id": req.change_id.as_str(),
-                "workspace_id": req.workspace_id.as_str(),
+                "change_id": change_id.as_str(),
+                "workspace_id": workspace_id.as_str(),
                 "path_key": &normalized_path_key,
-                "phase": req.phase.as_str(),
+                "phase": phase.as_str(),
                 "before_blake3": &before_blake3,
                 "after_blake3": &after_blake3,
-                "call_id": req.call_id.as_ref().map(|c| c.as_str()),
+                "call_id": call_id.as_ref().map(|c| c.as_str()),
             });
             let metadata = if let Some((job, run)) = origin {
                 fc_payload["bridge_job_id"] = serde_json::json!(job);
@@ -1739,15 +1863,15 @@ impl Store {
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
                  ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
                 params![
-                    req.event_id.as_str(),
-                    req.session_id.as_str(),
+                    event_id.as_str(),
+                    session_id.as_str(),
                     next_seq,
-                    req.at_ms,
+                    at_ms,
                     fc_payload
                 ],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
-            let completed_gseq: Option<i64> = match req.phase.as_str() {
+            let completed_gseq: Option<i64> = match phase.as_str() {
                 "applied" | "restored" => Some(gseq as i64),
                 _ => None,
             };
@@ -1760,29 +1884,29 @@ impl Store {
                     unified_diff, metadata_json, phase, prepared_gseq, completed_gseq
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
-                    req.change_id.as_str(),
-                    req.workspace_id.as_str(),
-                    req.call_id.as_ref().map(|v| v.as_str()),
-                    req.source_checkpoint_id.as_ref().map(|v| v.as_str()),
-                    req.path_display,
+                    change_id.as_str(),
+                    workspace_id.as_str(),
+                    call_id.as_ref().map(|v| v.as_str()),
+                    source_checkpoint_id.as_ref().map(|v| v.as_str()),
+                    path_display,
                     normalized_path_key,
-                    req.operation,
+                    operation,
                     before_exists,
                     before_blob_hash,
                     before_blake3,
                     after_exists,
                     after_blob_hash,
                     after_blake3,
-                    req.unified_diff,
+                    unified_diff,
                     metadata,
-                    req.phase,
+                    phase,
                     gseq as i64,
                     completed_gseq,
                 ],
             )?;
 
-            if req.phase == "applied" {
-                crate::team::notice_applied_change(tx, req.session_id.as_str(), &normalized_path_key,
+            if phase == "applied" {
+                crate::team::notice_applied_change(tx, session_id.as_str(), &normalized_path_key,
                     before_blake3.as_deref(), after_blake3.as_deref())?;
             }
 
@@ -1870,12 +1994,32 @@ impl Store {
             ));
         }
 
+        self.ensure_writable()?;
+        let after_has = req.after_bytes.is_some();
+        let staged_after = match req.after_bytes.as_deref() {
+            Some(bytes) => Some(stage_blob_outside_tx(
+                &self.inner.config.root_dir,
+                bytes,
+                "application/octet-stream",
+                self.inner.config.disk_budget(),
+            )?),
+            None => None,
+        };
+        let CompletePreparedFileChangeRequest {
+            change_id,
+            session_id,
+            unified_diff,
+            event_id,
+            at_ms,
+            ..
+        } = req;
+
         self.write_with_config(move |tx, cfg, created| {
             let existing: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
                 .query_row(
                     "SELECT workspace_id, path_key, operation, phase, before_blake3, call_id
                      FROM file_change WHERE id = ?1",
-                    params![req.change_id.as_str()],
+                    params![change_id.as_str()],
                     |row| {
                         Ok((
                             row.get(0)?,
@@ -1891,37 +2035,36 @@ impl Store {
             let Some((fc_ws, fc_path_key, operation, phase, fc_before_blake3, fc_call_id)) = existing else {
                 return Err(StoreError::NotFound {
                     entity: "file_change",
-                    id: req.change_id.to_string(),
+                    id: change_id.to_string(),
                 });
             };
             if phase != "prepared" {
                 return Err(StoreError::InvalidArgument(format!(
                     "file_change {} is in phase '{}', expected 'prepared'",
-                    req.change_id, phase
+                    change_id, phase
                 )));
             }
 
             let session_ws: Option<String> = tx
                 .query_row(
                     "SELECT workspace_id FROM session WHERE id = ?1",
-                    params![req.session_id.as_str()],
+                    params![session_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?;
             let Some(session_ws) = session_ws else {
                 return Err(StoreError::NotFound {
                     entity: "session",
-                    id: req.session_id.to_string(),
+                    id: session_id.to_string(),
                 });
             };
             if session_ws != fc_ws {
                 return Err(StoreError::InvalidArgument(format!(
                     "session {} belongs to workspace {}, not {}",
-                    req.session_id, session_ws, fc_ws
+                    session_id, session_ws, fc_ws
                 )));
             }
 
-            let after_has = req.after_bytes.is_some();
             match (operation.as_str(), after_has) {
                 ("create" | "replace", true) | ("delete", false) => {}
                 _ => {
@@ -1934,27 +2077,19 @@ impl Store {
             let current_seq: i64 = tx
                 .query_row(
                     "SELECT last_seq FROM stream WHERE id = ?1",
-                    params![req.session_id.as_str()],
+                    params![session_id.as_str()],
                     |row| row.get(0),
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound {
                     entity: "stream",
-                    id: req.session_id.to_string(),
+                    id: session_id.to_string(),
                 })?;
 
-            let budget = cfg.disk_budget();
-            let (after_exists, after_blob_hash, after_blake3) = match &req.after_bytes {
-                Some(bytes) => {
-                    let blob = put_blob_in_tx_with_budget(
-                        tx,
-                        &cfg.root_dir,
-                        bytes,
-                        "application/octet-stream",
-                        req.at_ms,
-                        budget,
-                        created,
-                    )?;
+            let (after_exists, after_blob_hash, after_blake3) = match staged_after {
+                Some(staged) => {
+                    let blob =
+                        commit_staged_blob_in_tx(tx, &cfg.root_dir, staged, at_ms, created)?;
                     (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
                 }
                 None => (0i64, None, None),
@@ -1963,10 +2098,10 @@ impl Store {
             let next_seq = current_seq + 1;
             tx.execute(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                params![next_seq, req.session_id.as_str()],
+                params![next_seq, session_id.as_str()],
             )?;
             let applied_payload = serde_json::json!({
-                "change_id": req.change_id.as_str(),
+                "change_id": change_id.as_str(),
                 "workspace_id": &fc_ws,
                 "path_key": &fc_path_key,
                 "phase": "applied",
@@ -1980,10 +2115,10 @@ impl Store {
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
                  ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
                 params![
-                    req.event_id.as_str(),
-                    req.session_id.as_str(),
+                    event_id.as_str(),
+                    session_id.as_str(),
                     next_seq,
-                    req.at_ms,
+                    at_ms,
                     applied_payload
                 ],
             )?;
@@ -2003,12 +2138,12 @@ impl Store {
                     after_exists,
                     after_blob_hash,
                     after_blake3,
-                    req.unified_diff,
+                    unified_diff,
                     gseq as i64,
-                    req.change_id.as_str(),
+                    change_id.as_str(),
                 ],
             )?;
-            crate::team::notice_applied_change(tx, req.session_id.as_str(), &fc_path_key,
+            crate::team::notice_applied_change(tx, session_id.as_str(), &fc_path_key,
                 fc_before_blake3.as_deref(), after_blake3.as_deref())?;
             Ok(gseq)
         })
@@ -2474,5 +2609,26 @@ mod slow_log_tests {
         assert!(lines.iter().any(|l| l.starts_with("Store write slow: total_ms=") && l.ends_with(&here(write_line))), "{lines:#?}");
         assert_eq!(lines.iter().filter(|l| l.contains(file!())).count(), 2, "fast reads stay silent: {lines:#?}");
         store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn checkpoint_retry_backoff_grows_exponentially_and_caps() {
+        let mut backoff = None;
+        let expected_ms = [500, 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
+        for ms in expected_ms {
+            let next = next_checkpoint_backoff(backoff);
+            assert_eq!(next, Duration::from_millis(ms));
+            backoff = Some(next);
+        }
+        let now = Instant::now();
+        assert_eq!(checkpoint_wait_duration(now, None), CHECKPOINT_IDLE);
+        assert_eq!(
+            checkpoint_wait_duration(now, Some(now + Duration::from_millis(50))),
+            CHECKPOINT_IDLE
+        );
+        assert_eq!(
+            checkpoint_wait_duration(now, Some(now + Duration::from_secs(4))),
+            Duration::from_secs(4)
+        );
     }
 }

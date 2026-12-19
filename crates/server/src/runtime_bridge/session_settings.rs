@@ -522,6 +522,38 @@ impl RuntimeService {
             }
         }
 
+        let mut model_override_ops: Vec<(String, Option<String>)> = Vec::new();
+        if scope == "machine" {
+            if let Some(overrides) = params.get("model_overrides").and_then(Value::as_object) {
+                let table = self.registry.capability_table();
+                for (key_pair, val) in overrides {
+                    let Some((prov, mod_id)) = key_pair.split_once('/') else {
+                        return Err(Error::invalid());
+                    };
+                    let canonical = table.get(prov, mod_id).map_or(mod_id, |e| e.model_id.as_str());
+                    let meta_key = format!("model_capability_override:{prov}/{canonical}");
+                    if val.is_null() {
+                        model_override_ops.push((meta_key, None));
+                    } else {
+                        let patch: harness_providers::ModelCapabilityOverride =
+                            serde_json::from_value(val.clone()).map_err(|_| Error::invalid())?;
+                        if patch.context_window == Some(0)
+                            || patch.max_output_tokens == Some(0)
+                            || patch.prices.as_ref().is_some_and(|p| !p.valid())
+                        {
+                            return Err(Error::invalid());
+                        }
+                        model_override_ops.push((meta_key, Some(serde_json::to_string(&patch)?)));
+                    }
+                }
+            }
+        }
+        let has_model_overrides = !model_override_ops.is_empty();
+
+        if scope == "session" {
+            browser::validate_feature_change(initial_browser, &features)?;
+        }
+
         let now = auth::now_ms();
         let acceptance = json!({
             "revision": now.to_string(),
@@ -530,15 +562,6 @@ impl RuntimeService {
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
 
-        if let Some(gw_opt) = next_global_window {
-            self.registry.set_global_context_window(gw_opt)?;
-        }
-        if let Some(out_opt) = next_default_output {
-            self.registry.set_global_default_max_output_tokens(out_opt)?;
-        }
-        if scope == "session" {
-            browser::validate_feature_change(initial_browser, &features)?;
-        }
         let out = if scope == "session" {
             let sid = owner_id.clone();
             let f_str = serde_json::to_string(&features)?;
@@ -589,6 +612,45 @@ impl RuntimeService {
                 if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                     return Ok(prev);
                 }
+                if let Some(gw_opt) = next_global_window {
+                    match gw_opt {
+                        Some(valid) => {
+                            tx.execute(
+                                "INSERT INTO meta(key,value_json) VALUES('global_context_window',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                                [valid.to_string()],
+                            )?;
+                        }
+                        None => {
+                            tx.execute("DELETE FROM meta WHERE key='global_context_window'", [])?;
+                        }
+                    }
+                }
+                if let Some(out_opt) = next_default_output {
+                    match out_opt {
+                        Some(valid) => {
+                            tx.execute(
+                                "INSERT INTO meta(key,value_json) VALUES('default_max_output_tokens',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                                [valid.to_string()],
+                            )?;
+                        }
+                        None => {
+                            tx.execute("DELETE FROM meta WHERE key='default_max_output_tokens'", [])?;
+                        }
+                    }
+                }
+                for (meta_key, raw_opt) in model_override_ops {
+                    match raw_opt {
+                        Some(raw_json) => {
+                            tx.execute(
+                                "INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                                (meta_key, raw_json),
+                            )?;
+                        }
+                        None => {
+                            tx.execute("DELETE FROM meta WHERE key=?1", [meta_key])?;
+                        }
+                    }
+                }
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT body_json FROM config_entry WHERE scope=?1 AND owner_id=?2",
@@ -634,38 +696,7 @@ impl RuntimeService {
 
         if scope == "machine" {
             if makefun_changed { self.registry.makefun.wake.notify_one(); }
-            if let Some(overrides) = params.get("model_overrides").and_then(Value::as_object) {
-                let table = self.registry.capability_table();
-                for (key_pair, val) in overrides {
-                    let Some((prov, mod_id)) = key_pair.split_once('/') else {
-                        return Err(Error::invalid());
-                    };
-                    let canonical = table.get(prov, mod_id).map_or(mod_id, |e| e.model_id.as_str());
-                    let meta_key = format!("model_capability_override:{prov}/{canonical}");
-                    if val.is_null() {
-                        self.store.write_with(move |tx, _| {
-                            tx.execute("DELETE FROM meta WHERE key=?1", [meta_key])?;
-                            Ok(())
-                        })?;
-                    } else {
-                        let patch: harness_providers::ModelCapabilityOverride =
-                            serde_json::from_value(val.clone()).map_err(|_| Error::invalid())?;
-                        if patch.context_window == Some(0)
-                            || patch.max_output_tokens == Some(0)
-                            || patch.prices.as_ref().is_some_and(|p| !p.valid())
-                        {
-                            return Err(Error::invalid());
-                        }
-                        let raw_json = serde_json::to_string(&patch)?;
-                        self.store.write_with(move |tx, _| {
-                            tx.execute(
-                                "INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                                (meta_key, raw_json),
-                            )?;
-                            Ok(())
-                        })?;
-                    }
-                }
+            if has_model_overrides {
                 self.refresh_catalog_sessions().await?;
             }
         }
@@ -1084,6 +1115,8 @@ impl RuntimeService {
         if archived_upd == Some(true) {
             self.registry.agy_mcp().cancel_background(&session_id, None).await;
             let _ = self.registry.cancel_subagents(Some(&session_id), None).await;
+            self.stop_and_drop_session(&session_id).await;
+            self.registry.clear_child_cache(&session_id);
             self.registry.agy_mcp().unregister_session(&session_id);
             if let Some(agy) = self.registry.agy_bridge() {
                 agy.close_session(&session_id);
@@ -1091,12 +1124,14 @@ impl RuntimeService {
             if let Some(claude) = self.registry.claude_bridge() {
                 claude.close_session(&session_id);
             }
+            self.dispatcher.remove_session_live(&session_id);
             let children: Vec<String> = self.store.read_with(|c| {
                 let mut q = c.prepare("SELECT id FROM session WHERE parent_session_id=?1 AND state<>'deleted'")?;
                 let rows = q.query_map([&session_id], |r| r.get(0))?;
                 Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
             }).unwrap_or_default();
             for child in children {
+                self.stop_and_drop_session(&child).await;
                 self.registry.clear_child_cache(&child);
                 self.registry.agy_mcp().unregister_session(&child);
                 if let Some(agy) = self.registry.agy_bridge() {

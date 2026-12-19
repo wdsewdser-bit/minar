@@ -150,8 +150,34 @@ impl RuntimeService {
         self.create_with_origin(device, params, None)
     }
 
-    pub(super) fn create_with_origin(&self, device: &Device, mut params: Value, makefun: Option<&auto_makefun::Settings>) -> Result<Value> {
-        let origin = makefun.map(|_| "auto_makefun");
+    pub(super) fn create_with_origin(
+        &self,
+        device: &Device,
+        params: Value,
+        makefun: Option<&auto_makefun::Settings>,
+    ) -> Result<Value> {
+        let automation = makefun.map(|cfg| {
+            automation::WorkflowAutomation::from_makefun_settings(cfg, Some(device.id.clone()))
+        });
+        self.create_with_automation_opt(device, params, automation.as_ref())
+    }
+
+    pub(super) fn create_with_automation(
+        &self,
+        device: &Device,
+        params: Value,
+        automation: &automation::WorkflowAutomation,
+    ) -> Result<Value> {
+        self.create_with_automation_opt(device, params, Some(automation))
+    }
+
+    fn create_with_automation_opt(
+        &self,
+        device: &Device,
+        mut params: Value,
+        automation_cfg: Option<&automation::WorkflowAutomation>,
+    ) -> Result<Value> {
+        let origin = automation_cfg.map(automation::WorkflowAutomation::origin_tag);
         let cmd = parse_idempotent_command(device, "session.create", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -198,20 +224,20 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .unwrap_or("New Session")
             .to_owned();
-        let ultra = makefun.is_none() && params
+        let ultra = automation_cfg.is_none() && params
             .get("ultra")
             .map(|v| v.as_bool().ok_or_else(Error::invalid))
             .transpose()?
             .unwrap_or(false);
         let inherited_selection = params
             .get("auto_tier_selection")
-            .filter(|_| makefun.is_none())
+            .filter(|_| automation_cfg.is_none())
             .cloned()
             .map(serde_json::from_value::<harness_types::auto_tier::AutoSelection>)
             .transpose()?
             .or_else(|| {
                 // Ordinary sessions inherit the last choice; a new Ultra root uses its own default.
-                if makefun.is_none() && !ultra && (params["inherit_auto_selection"].as_bool() == Some(true)
+                if automation_cfg.is_none() && !ultra && (params["inherit_auto_selection"].as_bool() == Some(true)
                     || ["baseline_tier", "thinking", "explicit_model"]
                         .iter()
                         .all(|k| params.get(*k).is_none()))
@@ -250,8 +276,8 @@ impl RuntimeService {
 
         let mut router_config =
             self.load_tier_config(&session_id, baseline_tier, Some(&workspace_id))?;
-        let makefun_child = if let Some(config) = makefun {
-            let (main, child) = self.makefun_routes(config, &mut router_config)?;
+        let child_target = if let Some(config) = automation_cfg {
+            let (main, child) = self.resolve_automation_routes(config, &mut router_config)?;
             params["explicit_model"] = json!(format!("{}/{}", main.provider_id, main.model_id));
             params["thinking"] = json!(main.default_thinking);
             Some(child)
@@ -265,9 +291,26 @@ impl RuntimeService {
             .map_err(|_| Error::invalid())?;
         let mut settings = serde_json::to_value(&selector)?;
         settings["ultra"] = json!(ultra);
-        if let Some(origin) = origin {
+        if let (Some(origin), Some(cfg)) = (origin, automation_cfg) {
             settings["origin"] = json!(origin);
-            settings["makefun_child"] = json!(makefun_child);
+            settings["automation_id"] = json!(cfg.id);
+            settings["completion_markers"] = json!(cfg.completion_markers);
+            if let Some(target) = child_target {
+                let ov = automation::ChildRouteOverride {
+                    target: target.clone(),
+                    slots: cfg.subagent_slots.map(usize::from),
+                    label: Some(if origin == "auto_makefun" {
+                        "自动 make.fun".to_owned()
+                    } else {
+                        cfg.name.clone()
+                    }),
+                };
+                settings["child_override"] = json!(ov);
+                if origin == "auto_makefun" {
+                    // Backwards-compatible legacy field for older inspection tools.
+                    settings["makefun_child"] = json!(target);
+                }
+            }
         }
         let settings_str = serde_json::to_string(&settings)?;
         let resolved = router.baseline().clone();
@@ -800,6 +843,11 @@ impl RuntimeService {
         self.permissions.forget_deleted_session(&session_id);
         self.dispatcher.remove_session_live(&session_id);
         self.registry.clear_child_cache(&session_id);
+        self.session_init_locks.lock().expect("init locks").remove(&session_id);
+        self.session_gates.lock().expect("session_gates").remove(&session_id);
+        self.registry.subagent_projections.lock().expect("subagent projections").remove(&session_id);
+        self.usage_projections.lock().expect("usage projections").remove(&session_id);
+        self.registry.safety_window_switch.lock().expect("safety_window_switch").remove(&session_id);
         for child in deleted_children {
             let state = self.sessions.lock().expect("sessions").remove(&child);
             if let Some(st) = state {
@@ -817,6 +865,11 @@ impl RuntimeService {
             }
             self.permissions.forget_deleted_session(&child);
             self.dispatcher.remove_session_live(&child);
+            self.session_init_locks.lock().expect("init locks").remove(&child);
+            self.session_gates.lock().expect("session_gates").remove(&child);
+            self.registry.subagent_projections.lock().expect("subagent projections").remove(&child);
+            self.usage_projections.lock().expect("usage projections").remove(&child);
+            self.registry.safety_window_switch.lock().expect("safety_window_switch").remove(&child);
         }
         self.store.cleanup_deleted_session_files(files_to_delete);
 

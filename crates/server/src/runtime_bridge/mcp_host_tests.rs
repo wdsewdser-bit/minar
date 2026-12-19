@@ -334,10 +334,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
     // 1. Default config includes anode example (disabled by default).
     let initial = f.service.registry.mcp_get();
     assert_eq!(initial["config"]["servers"]["anode"]["enabled"], false);
-    assert_eq!(
-        initial["config"]["servers"]["anode"]["command"],
-        "D:/Computer Use/Anode/dist/anode.exe"
-    );
+    assert_eq!(initial["config"]["servers"]["anode"]["command"], "");
     assert_eq!(initial["config"]["servers"]["anode"]["args"], json!(["mcp"]));
     assert_eq!(initial["config"]["servers"]["anode"]["timeout_secs"], 120);
     assert_eq!(initial["runtime"]["tools"].as_array().unwrap().len(), 0);

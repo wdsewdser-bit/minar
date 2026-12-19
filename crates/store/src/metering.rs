@@ -33,18 +33,100 @@ pub fn record_usage_in_tx(
     usage: Option<&TokenUsage>,
     at: i64,
 ) -> Result<(), StoreError> {
+    let native_json =
+        json!({"usage":usage,"provider":provider,"model":model,"purpose":purpose}).to_string();
+    upsert_usage_in_tx(
+        tx,
+        run,
+        key,
+        purpose,
+        provider,
+        model,
+        quota,
+        usage,
+        at,
+        &native_json,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_usage_in_tx(
+    tx: &Transaction<'_>,
+    run: &str,
+    key: &str,
+    purpose: &str,
+    provider: &str,
+    model: &str,
+    quota: &str,
+    usage: Option<&TokenUsage>,
+    at: i64,
+    native_json: &str,
+    mark_subagent_non_billable: bool,
+) -> Result<(), StoreError> {
     let integer = |n: u64| n.min(i64::MAX as u64) as i64;
+    let initial_cost_policy = if mark_subagent_non_billable {
+        r#"{"billable":false,"covered_by":"parent_subagent_aggregate"}"#
+    } else {
+        "{}"
+    };
     tx.execute(
         "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,input_uncached,cache_write_5m,cache_write_1h,cache_read,output_total,reasoning_output_subset,native_json,cost_policy_json,finalized_at_ms,purpose,provider_id,model_id,cache_write_total,cache_write_30m,cache_write_12h)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'{}',?13,?14,?15,?16,?17,?18,?19)
-         ON CONFLICT(run_id,request_key) DO UPDATE SET source=excluded.source,input_uncached=excluded.input_uncached,cache_write_5m=excluded.cache_write_5m,cache_write_1h=excluded.cache_write_1h,cache_write_30m=excluded.cache_write_30m,cache_write_12h=excluded.cache_write_12h,cache_read=excluded.cache_read,output_total=excluded.output_total,reasoning_output_subset=excluded.reasoning_output_subset,native_json=excluded.native_json,finalized_at_ms=excluded.finalized_at_ms,provider_id=CASE WHEN excluded.purpose='main' THEN excluded.provider_id ELSE usage.provider_id END,model_id=excluded.model_id,cache_write_total=excluded.cache_write_total,quota_bucket_id=excluded.quota_bucket_id",
-        params![format!("usage:{run}:{key}"),run,key,usage.and_then(|u|u.quota_bucket_id.as_ref()).map(|q|q.as_str()).unwrap_or(quota),if usage.is_some(){"reported"}else{"unknown"},
-            usage.map(|u|integer(u.input_tokens)),usage.and_then(|u|u.cache_write_5m_tokens).map(integer),usage.and_then(|u|u.cache_write_1h_tokens).map(integer),
-            usage.map(|u|integer(u.cache_read_tokens)),usage.map(|u|integer(u.output_tokens)),usage.and_then(|u|u.reasoning_tokens).map(integer),
-            json!({"usage":usage,"provider":provider,"model":model,"purpose":purpose}).to_string(),at,purpose,provider,model,
-            usage.filter(|u|u.cache_write_known).map(|u|integer(u.cache_write_tokens)),
-            usage.filter(|u|u.cache_write_known).and_then(|u|u.cache_write_30m_tokens).map(integer),
-            usage.filter(|u|u.cache_write_known).and_then(|u|u.cache_write_12h_tokens).map(integer)],
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+         ON CONFLICT(run_id,request_key) DO UPDATE SET
+           source=excluded.source,
+           input_uncached=excluded.input_uncached,
+           cache_write_5m=excluded.cache_write_5m,
+           cache_write_1h=excluded.cache_write_1h,
+           cache_write_30m=excluded.cache_write_30m,
+           cache_write_12h=excluded.cache_write_12h,
+           cache_read=excluded.cache_read,
+           output_total=excluded.output_total,
+           reasoning_output_subset=excluded.reasoning_output_subset,
+           native_json=excluded.native_json,
+           cost_policy_json=CASE
+             WHEN ?21 THEN json_set(usage.cost_policy_json,'$.billable',json('false'),'$.covered_by','parent_subagent_aggregate')
+             ELSE usage.cost_policy_json
+           END,
+           finalized_at_ms=excluded.finalized_at_ms,
+           provider_id=CASE WHEN excluded.purpose='main' THEN excluded.provider_id ELSE usage.provider_id END,
+           model_id=excluded.model_id,
+           cache_write_total=excluded.cache_write_total,
+           quota_bucket_id=excluded.quota_bucket_id",
+        params![
+            format!("usage:{run}:{key}"),
+            run,
+            key,
+            usage
+                .and_then(|u| u.quota_bucket_id.as_ref())
+                .map(|q| q.as_str())
+                .unwrap_or(quota),
+            if usage.is_some() { "reported" } else { "unknown" },
+            usage.map(|u| integer(u.input_tokens)),
+            usage.and_then(|u| u.cache_write_5m_tokens).map(integer),
+            usage.and_then(|u| u.cache_write_1h_tokens).map(integer),
+            usage.map(|u| integer(u.cache_read_tokens)),
+            usage.map(|u| integer(u.output_tokens)),
+            usage.and_then(|u| u.reasoning_tokens).map(integer),
+            native_json,
+            initial_cost_policy,
+            at,
+            purpose,
+            provider,
+            model,
+            usage
+                .filter(|u| u.cache_write_known)
+                .map(|u| integer(u.cache_write_tokens)),
+            usage
+                .filter(|u| u.cache_write_known)
+                .and_then(|u| u.cache_write_30m_tokens)
+                .map(integer),
+            usage
+                .filter(|u| u.cache_write_known)
+                .and_then(|u| u.cache_write_12h_tokens)
+                .map(integer),
+            mark_subagent_non_billable,
+        ],
     )?;
     Ok(())
 }
@@ -324,8 +406,8 @@ impl RequestMeter {
             let shadow_started_at = self.shadow_started_at;
             // Linear in the number of distinct responses, once at settlement
             // or a hot-handoff fence. No per-frame writes or new usage rows.
-            let response_facts = (!publish && !self.responses.samples.is_empty()).then(||
-                (self.dispatch_ms,json!(&self.responses).to_string()));
+            let response_facts = (!publish && !self.responses.samples.is_empty())
+                .then(|| (self.dispatch_ms, json!(&self.responses)));
             let req = self.request.clone();
             let purpose = self.purpose;
             let mut usage = self.usage.clone();
@@ -335,101 +417,172 @@ impl RequestMeter {
             let effective_provider = self.effective_provider().to_owned();
             let mut effective_route = self.effective_route.clone();
             let effective_account_ref = self.effective_account_ref.clone();
-            let model = self.actual_model.clone()
+            let model = self
+                .actual_model
+                .clone()
                 .or_else(|| effective_route.as_ref().map(|route| route.model_id.clone()))
                 .unwrap_or_else(|| req.model_id.clone());
             if let Some(route) = effective_route.as_mut() {
                 route.model_id = model.clone();
             }
-            store.write_with(move |tx, _| {
-                let at = now_ms();
-                if let Some(started_at) = shadow_started_at {
+
+            if let Some(started_at) = shadow_started_at {
+                let native_json = json!({
+                    "usage": usage,
+                    "provider": req.provider_id.as_str(),
+                    "model": &model,
+                    "purpose": "prefetch",
+                    "shadow_consult": true,
+                    "consult_model": &model,
+                    "partial": partial,
+                })
+                .to_string();
+                return store.write_with(move |tx, _| {
+                    let at = now_ms();
                     let sid = req.session_id.as_str();
                     let key = req.step_id.as_str();
                     let private_run = format!("{sid}:{key}");
-                    tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
-                        SELECT ?1,id,epoch_no,?2,?3,?4,?5,'uncertain','{}','{}',?6,?7 FROM session WHERE id=?8 ON CONFLICT(id) DO UPDATE SET ended_at_ms=excluded.ended_at_ms",
-                        params![private_run, json!(req.tier).as_str(), req.provider_id.as_str(), model, json!(req.thinking).as_str(), started_at, at, sid])?;
-                    record_usage_in_tx(tx, &private_run, key, "prefetch", req.provider_id.as_str(), &model,
-                        req.quota_bucket_id.as_str(), usage.as_ref(), at)?;
-                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.shadow_consult',json('true'),'$.consult_model',?3,'$.partial',json(?4)) WHERE run_id=?1 AND request_key=?2",
-                        params![private_run, key, model, if partial { "true" } else { "false" }])?;
-                    return Ok(());
+                    tx.execute(
+                        "INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
+                         SELECT ?1,id,epoch_no,?2,?3,?4,?5,'uncertain','{}','{}',?6,?7 FROM session WHERE id=?8
+                         ON CONFLICT(id) DO UPDATE SET ended_at_ms=excluded.ended_at_ms",
+                        params![
+                            private_run,
+                            json!(req.tier).as_str(),
+                            req.provider_id.as_str(),
+                            model,
+                            json!(req.thinking).as_str(),
+                            started_at,
+                            at,
+                            sid
+                        ],
+                    )?;
+                    upsert_usage_in_tx(
+                        tx,
+                        &private_run,
+                        key,
+                        "prefetch",
+                        req.provider_id.as_str(),
+                        &model,
+                        req.quota_bucket_id.as_str(),
+                        usage.as_ref(),
+                        at,
+                        &native_json,
+                        false,
+                    )
+                });
+            }
+
+            let effective_bucket = effective_route
+                .as_ref()
+                .and_then(|r| r.quota_bucket_id.as_deref())
+                .unwrap_or(req.quota_bucket_id.as_str())
+                .to_owned();
+            // Adapters can echo the original logical bucket. A genuinely
+            // distinct reported bucket remains more informative.
+            if effective_provider != req.provider_id.as_str() {
+                if let Some(observed) = usage
+                    .as_mut()
+                    .filter(|u| u.quota_bucket_id.as_ref() == Some(&req.quota_bucket_id))
+                {
+                    observed.quota_bucket_id =
+                        Some(harness_types::QuotaBucketId::new(effective_bucket.clone()));
                 }
-                let effective_bucket = effective_route.as_ref().and_then(|r| r.quota_bucket_id.as_deref())
-                    .unwrap_or(req.quota_bucket_id.as_str());
-                // Adapters can echo the original logical bucket. A genuinely
-                // distinct reported bucket remains more informative.
-                if effective_provider != req.provider_id.as_str() {
-                    if let Some(observed) = usage.as_mut().filter(|u| u.quota_bucket_id.as_ref() == Some(&req.quota_bucket_id)) {
-                        observed.quota_bucket_id = Some(harness_types::QuotaBucketId::new(effective_bucket));
-                    }
-                }
-                record_usage_in_tx(
+            }
+
+            let requested_route =
+                json!({"provider_id": req.provider_id, "model_id": req.model_id});
+            let mut native_obj = serde_json::Map::new();
+            native_obj.insert("usage".into(), json!(&usage));
+            native_obj.insert("provider".into(), json!(&effective_provider));
+            native_obj.insert("model".into(), json!(&model));
+            native_obj.insert("purpose".into(), json!(purpose));
+            native_obj.insert("requested_route".into(), requested_route.clone());
+            native_obj.insert("effective_route".into(), json!(&effective_route));
+            native_obj.insert("effective_account_ref".into(), json!(&effective_account_ref));
+            if let Some((dispatch_ms, samples)) = response_facts {
+                native_obj.insert("dispatch_ms".into(), json!(dispatch_ms));
+                native_obj.insert("response_samples".into(), samples);
+            }
+            if partial {
+                native_obj.insert("partial".into(), json!(true));
+            }
+            if service_tier.is_some() || requested_service_tier.is_some() {
+                native_obj.insert("service_tier".into(), json!(&service_tier));
+                native_obj.insert(
+                    "requested_service_tier".into(),
+                    json!(&requested_service_tier),
+                );
+            }
+            let native_json = Value::Object(native_obj).to_string();
+
+            let published_payload = usage.as_ref().filter(|_| publish).map(|usage| {
+                let run = req.run_id.as_str();
+                let key = req.step_id.as_str();
+                let quota = usage
+                    .quota_bucket_id
+                    .as_ref()
+                    .map_or(effective_bucket.as_str(), |q| q.as_str());
+                json!({
+                    "usage_id": format!("usage:{run}:{key}"),
+                    "run_id": run,
+                    "provider_id": &effective_provider,
+                    "service_tier": &service_tier,
+                    "requested_service_tier": &requested_service_tier,
+                    "requested_route": &requested_route,
+                    "effective_route": &effective_route,
+                    "request_key": key,
+                    "quota_bucket_id": quota,
+                    "source": "reported",
+                    "normalized": {
+                        "quota_bucket_id": quota,
+                        "source": "reported",
+                        "in": usage.input_tokens,
+                        "out": usage.output_tokens,
+                        "cache_read": usage.cache_read_tokens,
+                        "cache_write": usage.cache_write_known.then_some(usage.cache_write_tokens),
+                        "cache_write_known": usage.cache_write_known,
+                        "cache_write_5m": usage.cache_write_5m_tokens,
+                        "cache_write_1h": usage.cache_write_1h_tokens,
+                        "cache_write_30m": usage.cache_write_30m_tokens,
+                        "cache_write_12h": usage.cache_write_12h_tokens,
+                        "reasoning_tokens": usage.reasoning_tokens,
+                        // Every event replaces the prior snapshot with this request key.
+                        "cumulative": true,
+                        "partial": partial,
+                    },
+                })
+                .to_string()
+            });
+
+            store.write_with(move |tx, _| {
+                let at = now_ms();
+                // Single coalesced upsert/update for usage counters, native_json, and subagent cost_policy_json.
+                upsert_usage_in_tx(
                     tx,
                     req.run_id.as_str(),
                     req.step_id.as_str(),
                     purpose,
                     &effective_provider,
                     &model,
-                    effective_bucket,
+                    &effective_bucket,
                     usage.as_ref(),
                     at,
+                    &native_json,
+                    purpose == "subagent",
                 )?;
-                if purpose == "subagent" {
-                    tx.execute("UPDATE usage SET cost_policy_json=json_set(cost_policy_json,'$.billable',json('false'),'$.covered_by','parent_subagent_aggregate') WHERE run_id=?1 AND request_key=?2",
-                        params![req.run_id.as_str(),req.step_id.as_str()])?;
-                }
-                let requested_route = json!({"provider_id": req.provider_id, "model_id": req.model_id});
-                tx.execute(
-                    "UPDATE usage SET native_json=json_set(native_json,'$.requested_route',json(?3),'$.effective_route',json(?4),'$.effective_account_ref',?5) WHERE run_id=?1 AND request_key=?2",
-                    params![req.run_id.as_str(), req.step_id.as_str(), requested_route.to_string(), json!(effective_route).to_string(), effective_account_ref],
-                )?;
-                if let Some((dispatch_ms, samples)) = response_facts {
-                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.dispatch_ms',?3,'$.response_samples',json(?4)) WHERE run_id=?1 AND request_key=?2",
-                        params![req.run_id.as_str(), req.step_id.as_str(), dispatch_ms, samples])?;
-                }
-                if partial {
-                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2",
-                        params![req.run_id.as_str(), req.step_id.as_str()])?;
-                }
-                if service_tier.is_some() || requested_service_tier.is_some() {
-                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.service_tier',?3,'$.requested_service_tier',?4) WHERE run_id=?1 AND request_key=?2",
-                        params![req.run_id.as_str(), req.step_id.as_str(), service_tier, requested_service_tier])?;
-                }
-                if let Some(usage) = usage.as_ref().filter(|_| publish) {
+                if let Some(payload_str) = published_payload {
                     let sid = req.session_id.as_str();
                     let run = req.run_id.as_str();
-                    let key = req.step_id.as_str();
-                    let quota = usage.quota_bucket_id.as_ref().map_or(effective_bucket, |q| q.as_str());
-                    let payload = json!({
-                        "usage_id": format!("usage:{run}:{key}"), "run_id": run,
-                        "provider_id": effective_provider, "service_tier": service_tier, "requested_service_tier": requested_service_tier,
-                        "requested_route": requested_route, "effective_route": effective_route,
-                        "request_key": key, "quota_bucket_id": quota, "source": "reported",
-                        "normalized": {
-                            "quota_bucket_id": quota, "source": "reported",
-                            "in": usage.input_tokens, "out": usage.output_tokens,
-                            "cache_read": usage.cache_read_tokens,
-                            "cache_write": usage.cache_write_known.then_some(usage.cache_write_tokens),
-                            "cache_write_known": usage.cache_write_known,
-                            "cache_write_5m": usage.cache_write_5m_tokens,
-                            "cache_write_1h": usage.cache_write_1h_tokens,
-                            "cache_write_30m": usage.cache_write_30m_tokens,
-                            "cache_write_12h": usage.cache_write_12h_tokens,
-                            "reasoning_tokens": usage.reasoning_tokens,
-                            // Every event replaces the prior snapshot with this request key.
-                            "cumulative": true, "partial": partial,
-                        },
-                    });
                     let seq: i64 = tx.query_row(
                         "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
-                        [sid], |row| row.get(0),
+                        [sid],
+                        |row| row.get(0),
                     )?;
                     tx.execute(
                         "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
                          VALUES ('evt_' || lower(hex(randomblob(16))),?1,?2,'usage.recorded',1,?3,?4,?5)",
-                        params![sid, seq, at, run, payload.to_string()],
+                        params![sid, seq, at, run, payload_str],
                     )?;
                 }
                 Ok(())

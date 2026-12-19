@@ -110,10 +110,22 @@ impl ProviderRegistry {
         let tmp = path.with_extension("json.decision-tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&value)?).map_err(|_| Error::internal())?;
         // Detect a concurrent external edit before replacement as well (external editors do not take the lock).
-        if read(&path)? != original {
-            return Err(Error::rpc(-32000, "CONFIG_CHANGED"));
+        match read(&path) {
+            Ok(current) if current == original => {}
+            Ok(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::rpc(-32000, "CONFIG_CHANGED"));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
         }
-        std::fs::rename(&tmp, &path).map_err(|_| Error::internal())
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::internal());
+        }
+        Ok(())
     }
 
     /// 统计近 N 轮 prefetch.outcome 净收益；为负时自动将决策 API 分流降级为关闭（low），并写事件与持久化状态。

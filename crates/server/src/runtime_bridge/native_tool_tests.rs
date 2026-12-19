@@ -626,12 +626,32 @@ async fn native_claude_mcp_namespace_on_the_actual_model_wire() {
             let has_result = blocks.clone().any(|block| block["type"] == "tool_result");
             let has_marker = blocks.clone().any(|block| block["type"] == "tool_result"
                 && block["is_error"] != true && block["content"].to_string().contains(MARKER));
-            let call = !has_result && names.iter().any(|tool| tool == NAME);
-            let _ = tx.send((req["model"].as_str().unwrap_or_default().to_owned(), names, has_marker));
+            // Filter non-main auxiliary POST requests (e.g. Claude Code warmups / classifiers
+            // without tools or main prompt) so they do not pollute the wire assertion channel.
+            let is_main_turn = has_result
+                || names.iter().any(|tool| tool == NAME)
+                || req["messages"].to_string().contains("Read the fixture seat status.");
+            let call = is_main_turn && !has_result && names.iter().any(|tool| tool == NAME);
+            if is_main_turn {
+                let _ = tx.send((req["model"].as_str().unwrap_or_default().to_owned(), names, has_marker));
+            }
             ([(CONTENT_TYPE, "text/event-stream")], messages_response(&req, call)).into_response()
         }
     )).with_state(wire_tx);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Avoid Fetch bad ports (e.g. 6000, 6665-6669, 10080) when OS picks a low dynamic port.
+    const BAD_PORTS: &[u16] = &[
+        1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+    ];
+    let mut held = Vec::new();
+    let listener = loop {
+        let candidate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = candidate.local_addr().unwrap().port();
+        if port >= 1024 && !BAD_PORTS.contains(&port) {
+            break candidate;
+        }
+        held.push(candidate);
+    };
+    drop(held);
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let api_task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap(); });
 
@@ -668,15 +688,51 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
         models: vec![model.into()], has_key: true, provider: None,
     });
     let config_dir = f._dir.path().join("claude-config");
-    std::fs::create_dir(&config_dir).unwrap();
+    let harness_home_dir = f._dir.path().join("harness-home");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::create_dir_all(&harness_home_dir).unwrap();
+    let harness_home_str = harness_home_dir.to_string_lossy().into_owned();
+    let bridge_script = {
+        let local = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/main.mjs");
+        if local.parent().is_some_and(|d| d.join("node_modules").is_dir()) {
+            None
+        } else {
+            harness_process::command("git")
+                .args(["rev-parse", "--git-common-dir"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| PathBuf::from(s.trim()))
+                .and_then(|git_dir| git_dir.parent().map(|root| root.join("bridge/claude/main.mjs")))
+                .filter(|p| p.is_file() && p.parent().is_some_and(|d| d.join("node_modules").is_dir()))
+        }
+    };
     let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script,
         claude_config_dir: Some(config_dir),
         auto_strip_tail_on_idle: false,
         turn_timeout: Duration::from_secs(30),
         extra_env: [
-            ("ANTHROPIC_BASE_URL", endpoint.as_str()), ("ANTHROPIC_API_KEY", "offline-test-key"),
-            ("ANTHROPIC_AUTH_TOKEN", ""), ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-            ("DISABLE_TELEMETRY", "1"), ("DISABLE_ERROR_REPORTING", "1"),
+            ("ANTHROPIC_BASE_URL", endpoint.as_str()),
+            ("ANTHROPIC_API_KEY", "offline-test-key"),
+            ("ANTHROPIC_AUTH_TOKEN", ""),
+            ("CLAUDE_CODE_OAUTH_TOKEN", ""),
+            ("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", ""),
+            ("ANTHROPIC_OAUTH_TOKEN", ""),
+            ("HARNESS_CLAUDE_OAUTH_TOKEN_FILE", ""),
+            ("HARNESS_HOME", harness_home_str.as_str()),
+            ("HTTP_PROXY", ""),
+            ("HTTPS_PROXY", ""),
+            ("ALL_PROXY", ""),
+            ("NO_PROXY", "127.0.0.1,localhost"),
+            ("http_proxy", ""),
+            ("https_proxy", ""),
+            ("all_proxy", ""),
+            ("no_proxy", "127.0.0.1,localhost"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("DISABLE_TELEMETRY", "1"),
+            ("DISABLE_ERROR_REPORTING", "1"),
         ].into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
         ..Default::default()
     }));
@@ -815,15 +871,15 @@ async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and
         vec![ModelEvent::ToolCall {
             call_id: CallId::new("sub-call-1"),
             name: "subagent".into(),
-            input: json!({ "task": "Read subagent_only.txt", "mode": "explore" }),
+            input: json!({ "task": "Read subagent_only.txt", "mode": "explore", "background": false }),
         }],
-        vec![ModelEvent::TextDelta { text: "main-after-sub".into() }],
         vec![ModelEvent::ToolCall {
             call_id: CallId::new("sub-rc-1"),
             name: "run_code".into(),
             input: json!({ "code": r#"return await h.read("subagent_only.txt");"# }),
         }],
         vec![ModelEvent::TextDelta { text: "sub-done".into() }],
+        vec![ModelEvent::TextDelta { text: "main-after-sub".into() }],
     ]);
     f.service.turn_send(&f.admin, command("hotfile-turn-3", json!({
         "session_id": sid,

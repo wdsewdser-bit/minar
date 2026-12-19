@@ -339,7 +339,7 @@ pub(super) fn build_atif(input: &ExportInput) -> Option<Value> {
         "session_id": input.session_id,
         "agent": {
             "name": "minar",
-            "version": env!("HARNESS_BUILD_COMMIT"),
+            "version": crate::backend_build_commit(),
             "model_name": models.last().cloned().unwrap_or_default(),
             "extra": { "cwd": input.cwd, "model_provider": providers.last().cloned().unwrap_or_default(), "model_providers": providers.join(","), "models": models.join(",") },
         },

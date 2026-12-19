@@ -260,7 +260,7 @@ pub struct ProviderRegistry {
         BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
     >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
-    makefun: auto_makefun::Automation,
+    makefun: automation::AutomationEngine,
     subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
     subagent_projections: Mutex<HashMap<String, sessions::SubagentEventProjection>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
@@ -320,6 +320,8 @@ struct PrefetchStageTimings {
 }
 
 mod auto_makefun;
+mod automation;
+mod workbench;
 mod auto_selection;
 mod prefetch_next;
 
@@ -393,7 +395,7 @@ pub struct SessionToolRunner {
     window_server: std::sync::Weak<crate::agy_mcp::AgyMcpServer>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     child_slots: Option<Arc<tokio::sync::Semaphore>>,
-    makefun_child: Option<TierBindingTarget>,
+    child_override: Option<automation::ChildRouteOverride>,
     hot_child_replies: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<Option<ToolExecResult>>>>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
     workspace_root: PathBuf,
@@ -473,6 +475,8 @@ pub struct RuntimeService {
     workspaces_base_dir: PathBuf,
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     update_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Per-session admission/mutation locks so concurrent sessions do not serialize on one global mutex.
+    session_gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pending_submissions: Arc<Mutex<HashMap<String, usize>>>,
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
     startup_warnings: Vec<String>,
@@ -574,6 +578,7 @@ impl RuntimeService {
             workspaces_base_dir,
             prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             update_gate: Arc::new(tokio::sync::Mutex::new(())),
+            session_gates: Arc::default(),
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
             rewinding: Default::default(),
             startup_warnings,

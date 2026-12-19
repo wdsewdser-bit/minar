@@ -102,26 +102,81 @@ impl Store {
             return Err(invalid("invalid attachment id"));
         }
         self.expire_attachments(now)?;
+        self.ensure_writable()?;
+        let staged = crate::blobs::stage_blob_outside_tx(
+            self.root_dir(),
+            bytes,
+            mime,
+            self.disk_budget(),
+        )?;
         let sid = session.to_owned();
         let aid = id.to_owned();
         let name = name.to_owned();
-        let mime = mime.to_owned();
-        let bytes = bytes.to_vec();
+        let is_image = mime.starts_with("image/");
+        let file_bytes = (!is_image).then(|| bytes.to_vec());
+        let byte_len = bytes.len() as i64;
         let store = self.clone();
-        self.write_with_config(move |tx,cfg,created| {
-   let total:(i64,i64)=tx.query_row("SELECT count(*), coalesce(sum(bytes),0) FROM attachment WHERE session_id=?1",[&sid],|r|Ok((r.get(0)?,r.get(1)?)))?;
-   if total.0>=100 || total.1+bytes.len() as i64>100*1024*1024 {return Err(invalid("session attachment quota exceeded (100 files / 100 MiB)"));}
-   let blob=crate::blobs::put_blob_in_tx_with_budget(tx,store.root_dir(),&bytes,&mime,now,cfg.disk_budget(),created)?;
-   let a=Attachment{id:aid,session_id:sid,name,blob,created_at_ms:now,claimed:false};
-   tx.execute("INSERT INTO attachment(id,session_id,blob_hash,name,media_type,bytes,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",(&a.id,&a.session_id,&a.blob.blake3,&a.name,&a.blob.media_type,a.blob.bytes as i64,now))?;
-   if !a.is_image() {
-    use std::io::Write;
-    let path=a.path(&store); std::fs::create_dir_all(path.parent().unwrap())?;
-    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
-    created.push(path); file.write_all(&bytes)?; file.sync_all()?;
-   }
-   Ok(a)
-  })
+        let attachment = self.write_with_config(move |tx, cfg, created| {
+            let total: (i64, i64) = tx.query_row(
+                "SELECT count(*), coalesce(sum(bytes),0) FROM attachment WHERE session_id=?1",
+                [&sid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if total.0 >= 100 || total.1 + byte_len > 100 * 1024 * 1024 {
+                return Err(invalid(
+                    "session attachment quota exceeded (100 files / 100 MiB)",
+                ));
+            }
+            let blob = crate::blobs::commit_staged_blob_in_tx(
+                tx,
+                &cfg.root_dir,
+                staged,
+                now,
+                created,
+            )?;
+            let a = Attachment {
+                id: aid,
+                session_id: sid,
+                name,
+                blob,
+                created_at_ms: now,
+                claimed: false,
+            };
+            tx.execute(
+                "INSERT INTO attachment(id,session_id,blob_hash,name,media_type,bytes,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                (
+                    &a.id,
+                    &a.session_id,
+                    &a.blob.blake3,
+                    &a.name,
+                    &a.blob.media_type,
+                    a.blob.bytes as i64,
+                    now,
+                ),
+            )?;
+            if let Some(ref raw) = file_bytes {
+                use std::io::Write;
+                let path = a.path(&store);
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                created.push(path);
+                file.write_all(raw)?;
+                file.flush()?;
+            }
+            Ok(a)
+        })?;
+        if !attachment.is_image() {
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .write(true)
+                .open(attachment.path(self))
+            {
+                let _ = file.sync_all();
+            }
+        }
+        Ok(attachment)
     }
     pub fn attachment(&self, session: &str, id: &str) -> Result<Option<Attachment>, StoreError> {
         self.read_with(|c|c.query_row("SELECT id,session_id,name,blob_hash,media_type,bytes,created_at_ms,claimed FROM attachment WHERE session_id=?1 AND id=?2",(session,id),|r|{

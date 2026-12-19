@@ -122,7 +122,35 @@ impl RuntimeService {
         tokio::time::timeout(limit, wait).await.map_err(|_| Error::rpc(-32006, "HOT_DEPLOY_DRAINING"))
     }
 
+    /// Return the per-session serialization mutex.
+    pub(crate) fn session_gate(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.session_gates
+                .lock()
+                .expect("session_gates")
+                .entry(session_id.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// Take the per-session gate only when no hot drain is active; waits outside the lock and re-checks after.
+    pub(crate) async fn lock_session_gate_undrained(
+        &self,
+        session_id: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let gate = self.session_gate(session_id);
+        loop {
+            self.wait_hot_drain().await?;
+            let guard = gate.clone().lock_owned().await;
+            if !self.hot_drain.load(Ordering::Acquire) {
+                return Ok(guard);
+            }
+            drop(guard);
+        }
+    }
+
     /// Take update_gate only when no drain is active; waits outside the lock and re-checks after.
+    #[allow(dead_code)]
     pub(crate) async fn lock_gate_undrained(&self) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         loop {
             self.wait_hot_drain().await?;
@@ -186,9 +214,8 @@ impl RuntimeService {
             Ok((blocks, attachments, handle, display_blocks, user_text, skip_prefetch,
                 delivery, tier_ov, model_ov, thinking_ov))
         }).await?;
-        // The global gate only covers admission. Cold start (session history replay) above ran
-        // under the per-session init lock, so it never blocks other sessions' sends.
-        let update_guard = self.lock_gate_undrained().await?;
+        // Validate provider and attachment compatibility BEFORE acquiring the per-session
+        // admission gate so async provider probes never hold any gate lock or stall other sessions.
         if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replayed);
         }
@@ -204,6 +231,11 @@ impl RuntimeService {
             &blocks,
         )
         .await?;
+        let update_guard = self.lock_session_gate_undrained(&session_id).await?;
+        if let Some(replayed) = lookup_dedupe_async(&self.store, &cmd).await? {
+            return Ok(replayed);
+        }
+        self.reject_while_rewinding(&session_id)?;
 
         let service = self.clone();
         let device = device.clone();
@@ -959,7 +991,7 @@ impl RuntimeService {
             }).await
         };
         if let Ok(Some(outcome)) = finalized {
-            registry.makefun.queue_archive(&sid, &outcome);
+            automation::TurnLifecycleHook::on_turn_finished(&registry.makefun, &store, &sid, &outcome);
             // A hot continuation is admitted only after the durable terminal event.
             // The actor can become idle before its server supervisor writes that event.
             if outcome.events.iter().any(|e| matches!(e,
@@ -971,7 +1003,8 @@ impl RuntimeService {
             }
             waiting_for("auto_handoff");
             let quota_write = quota.map(|q| q.persist(store.clone(), sid.clone(), run_id_str.clone()));
-            consider_auto_handoff(&registry, &store, &dispatcher, &self.update_gate, &self.rewinding,
+            let session_gate = self.session_gate(&sid);
+            consider_auto_handoff(&registry, &store, &dispatcher, &session_gate, &self.rewinding,
                 &sid, &run_id_str, &inp_id, &outcome).await;
             if guard.is_some() {
                 // Keep the managed drain barrier until the optional asynchronous write is done.
@@ -1362,7 +1395,7 @@ impl RuntimeService {
         // A matched resident uses the actor's own cancellation token. Do not
         // hold its acknowledgement behind settings or an actor round trip.
         let resident_fast_stop = signalled_early && !was_cancelling;
-        let mut update_guard = if resident_fast_stop { None } else { Some(self.update_gate.clone().lock_owned().await) };
+        let mut update_guard = if resident_fast_stop { None } else { Some(self.session_gate(&session_id).lock_owned().await) };
         // An HTTP retry can queue behind the first execution before its reply
         // is stored. Never treat the same command as a second (force) stop.
         if update_guard.is_some() {

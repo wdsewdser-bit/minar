@@ -69,6 +69,8 @@ struct Manifest {
     keeper_tools: Option<KeeperToolHandoff>,
     #[serde(default)]
     always_rules: BTreeSet<(String, String)>,
+    #[serde(default)]
+    scoped_rules: BTreeSet<(String, String, String, String)>,
 }
 fn decode(bytes: &[u8]) -> Hot<Manifest> {
     let m: Manifest = serde_json::from_slice(bytes).map_err(|_| "invalid hot manifest")?;
@@ -490,6 +492,7 @@ impl RuntimeService {
                 native_turns,
                 keeper_tools,
                 always_rules: self.permissions.hot_always_rules(),
+                scoped_rules: self.permissions.hot_scoped_rules(),
             })
             .map_err(serr)
         };
@@ -606,6 +609,7 @@ impl RuntimeService {
             self.registry.prime_chatgpt_route();
         }
         self.permissions.restore_hot_always_rules(manifest.always_rules);
+        self.permissions.restore_hot_scoped_rules(manifest.scoped_rules);
         if let Some(tools) = &manifest.keeper_tools {
             self.prepare_keeper_tools_before_go(tools)?;
         }

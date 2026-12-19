@@ -64,9 +64,9 @@ fn migration_idempotent_and_checksum_tamper_rejected() {
         assert!(root.join("database.sqlite").exists());
         assert!(root.join("blobs").is_dir());
         assert!(root.join("exports").is_dir());
-        assert_eq!(store.read_pool_size(), 4);
+        assert_eq!(store.read_pool_size(), 8);
 
-        let (checksum, mode, fk, sync): (String, String, i64, i64) = store
+        let (checksum, mode, fk, r_cache, r_temp): (String, String, i64, i64, i64) = store
             .read_with(|conn| {
                 let c: String = conn.query_row(
                     "SELECT checksum FROM schema_migration WHERE version = 1",
@@ -75,14 +75,31 @@ fn migration_idempotent_and_checksum_tamper_rejected() {
                 )?;
                 let m: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
                 let f: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
-                let s: i64 = conn.query_row("PRAGMA synchronous;", [], |r| r.get(0))?;
-                Ok((c, m, f, s))
+                let cache: i64 = conn.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
+                let temp: i64 = conn.query_row("PRAGMA temp_store;", [], |r| r.get(0))?;
+                Ok((c, m, f, cache, temp))
             })
             .expect("read pragmas");
+        let (w_mode, w_fk, w_sync, w_cache, w_temp): (String, i64, i64, i64, i64) = store
+            .write_with(|tx, _| {
+                let m: String = tx.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+                let f: i64 = tx.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+                let s: i64 = tx.query_row("PRAGMA synchronous;", [], |r| r.get(0))?;
+                let cache: i64 = tx.query_row("PRAGMA cache_size;", [], |r| r.get(0))?;
+                let temp: i64 = tx.query_row("PRAGMA temp_store;", [], |r| r.get(0))?;
+                Ok((m, f, s, cache, temp))
+            })
+            .expect("writer pragmas");
         assert_eq!(checksum, sql_checksum(MIGRATIONS[0].sql));
         assert_eq!(mode.to_lowercase(), "wal");
         assert_eq!(fk, 1);
-        assert_eq!(sync, 2); // FULL = 2
+        assert_eq!(r_cache, -64000);
+        assert_eq!(r_temp, 2); // MEMORY = 2
+        assert_eq!(w_mode.to_lowercase(), "wal");
+        assert_eq!(w_fk, 1);
+        assert_eq!(w_sync, 1); // NORMAL = 1
+        assert_eq!(w_cache, -64000);
+        assert_eq!(w_temp, 2); // MEMORY = 2
         store.shutdown().expect("shutdown");
     }
 

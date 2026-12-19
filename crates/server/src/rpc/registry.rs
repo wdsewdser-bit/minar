@@ -77,6 +77,25 @@ impl Route {
     }
 }
 
+/// String-keyed extension routes for methods added outside `harness_types::RpcMethod`.
+pub(super) struct ExtRoute {
+    method: &'static str,
+    scope: DeviceScope,
+    availability: Availability,
+    handler: Handler,
+}
+
+impl ExtRoute {
+    pub(super) const fn runtime(method: &'static str, scope: DeviceScope, handler: Handler) -> Self {
+        Self {
+            method,
+            scope,
+            availability: Availability::Runtime,
+            handler,
+        }
+    }
+}
+
 // Preserve the order of advertised capabilities independently of the protocol enum order.
 const FRAGMENTS: &[&[Route]] = &[
     super::transport::ROUTES,
@@ -90,8 +109,11 @@ const FRAGMENTS: &[&[Route]] = &[
     super::decision::ROUTES,
     super::keepalive::ROUTES,
     super::mcp::ROUTES,
+    super::workbench::ROUTES,
     super::unwired::ROUTES,
 ];
+
+const EXT_FRAGMENTS: &[&[ExtRoute]] = &[super::automation::EXT_ROUTES];
 
 // Every protocol method must appear exactly once, even if this server cannot handle it.
 const _: () = {
@@ -117,37 +139,66 @@ fn routes() -> impl Iterator<Item = &'static Route> {
     FRAGMENTS.iter().flat_map(|fragment| fragment.iter())
 }
 
+fn ext_routes() -> impl Iterator<Item = &'static ExtRoute> {
+    EXT_FRAGMENTS.iter().flat_map(|fragment| fragment.iter())
+}
+
 pub(super) fn advertised_methods(runtime_available: bool) -> Vec<&'static str> {
-    routes()
+    let mut list: Vec<&'static str> = routes()
         .filter(|route| match route.availability {
             Availability::Always => true,
             Availability::Runtime => runtime_available,
             Availability::Hidden => false,
         })
         .map(|route| route.method.as_str())
-        .collect()
+        .collect();
+    list.extend(
+        ext_routes()
+            .filter(|route| match route.availability {
+                Availability::Always => true,
+                Availability::Runtime => runtime_available,
+                Availability::Hidden => false,
+            })
+            .map(|route| route.method),
+    );
+    list
 }
 
-fn authorized_route(device: &Device, method: &str) -> Result<&'static Route> {
-    let route = routes()
-        .find(|route| route.method.as_str() == method)
-        .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
-    // Known but unwired methods still require their original scope before rejection.
-    device.require(route.scope)?;
-    Ok(route)
+struct ResolvedRoute {
+    method: &'static str,
+    handler: Option<Handler>,
+}
+
+fn authorized_route(device: &Device, method: &str) -> Result<ResolvedRoute> {
+    if let Some(route) = routes().find(|route| route.method.as_str() == method) {
+        // Known but unwired methods still require their original scope before rejection.
+        device.require(route.scope)?;
+        return Ok(ResolvedRoute {
+            method: route.method.as_str(),
+            handler: route.handler,
+        });
+    }
+    if let Some(ext) = ext_routes().find(|route| route.method == method) {
+        device.require(ext.scope)?;
+        return Ok(ResolvedRoute {
+            method: ext.method,
+            handler: Some(ext.handler),
+        });
+    }
+    Err(Error::rpc(-32601, "METHOD_NOT_FOUND"))
 }
 
 pub(super) fn dispatch_blocking(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
     let route = authorized_route(device, method)?;
     match route.handler {
-        Some(Handler::Blocking(handler)) => handler(server, device, route.method.as_str(), params),
+        Some(Handler::Blocking(handler)) => handler(server, device, route.method, params),
         _ => Err(Error::internal()),
     }
 }
 
 pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
     let route = authorized_route(device, method)?;
-    let method = route.method.as_str();
+    let method = route.method;
     // Reuse the existing known-pure read list. Read scope alone is insufficient
     // (session.get can enqueue a decision warm-up).
     let write=if !super::is_parallel_read(method) {

@@ -254,12 +254,15 @@ impl RuntimeService {
         method: &str,
         params: Value,
     ) -> Result<Value> {
-        let mut gate = self.update_gate.clone().lock_owned().await;
         let cmd = parse_idempotent_command(device, method, &params)?;
         if let Some(prior) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(prior);
         }
         let sid = params["session_id"].as_str().ok_or_else(Error::invalid)?;
+        let mut gate = self.session_gate(sid).lock_owned().await;
+        if let Some(prior) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(prior);
+        }
         self.reject_while_rewinding(sid)?;
         self.rewinding.lock().unwrap().insert(sid.to_owned());
         let _barrier = RewindBarrier {service:self,sid};
@@ -544,7 +547,7 @@ impl RuntimeService {
             harness_types::rpc::RevertMode::Both => { self.registry.cancel_subagents(Some(sid), None).await?; }
             harness_types::rpc::RevertMode::ContextOnly => { self.registry.cancel_subagents(Some(sid), Some(cutoff)).await?; }
         }
-        let gate = self.update_gate.clone().lock_owned().await;
+        let gate = self.session_gate(sid).lock_owned().await;
         let (seq, changed) = self.store.read_with(|c| {
             let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1",[sid],|r| r.get(0))?;
             // Only tool settlement telemetry may advance the stream while admission is sealed.

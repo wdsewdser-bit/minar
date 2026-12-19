@@ -47,7 +47,7 @@ fn anode_default_example_matches_spec_and_validates() {
     assert!(validate_mcp_config(&cfg).is_ok());
     let anode = cfg.servers.get("anode").expect("anode example present");
     assert!(!anode.enabled);
-    assert_eq!(anode.command, "D:/Computer Use/Anode/dist/anode.exe");
+    assert!(anode.command.is_empty());
     assert_eq!(anode.args, vec!["mcp"]);
     assert!(anode.env.is_empty());
     assert_eq!(anode.timeout_secs, 120);

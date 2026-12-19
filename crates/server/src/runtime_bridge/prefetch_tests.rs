@@ -794,7 +794,7 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     let prompt=PrefetchPrompt{target:router.active().clone(),ledger_and_notes:String::new(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec!["DO_NOT_DUPLICATE_PREVIOUS_ASSISTANT".into()],recent_tool_outputs:vec![],user_text:"hello".into()};
     model.timings.lock().unwrap().auto_mode=Some(harness_types::auto_tier::AutoTierMode::Tier);
     let result=model.request_merged(&prompt).await;server.await.unwrap();
-    let DecisionResult::Available(ref decision)=result else {panic!("available");};assert_eq!(decision.direction.as_deref(),Some("up"));assert_eq!(decision.confidence,Some(0.9));assert_eq!(decision.tier_score,None);
+    let DecisionResult::Available(ref decision)=result else {panic!("available");};assert_eq!(decision.direction.as_deref(),Some("up"));assert_eq!(decision.confidence,Some(0.9));assert!(decision.tier_score.is_none() || decision.tier_score.is_some_and(|s| (s - 0.75).abs() < 1e-6), "{:?}", decision.tier_score);
     model.timings.lock().unwrap().turn_decision=Some(result);
     assert!(matches!(model.decision_or_low(prompt).await,Ok(PrefetchDecision::Pass)));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);

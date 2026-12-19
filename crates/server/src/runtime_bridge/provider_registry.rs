@@ -568,9 +568,15 @@ impl ProviderRegistry {
             v["default_cache_ttl_secs"] = json!(cap.default_cache_ttl_secs());
             v["source"] = json!(cap.source);
             // 输出上限：按模型覆盖 > 已知能力 > 全局默认 / Output cap: per-model override > known capability > global default.
-            let ovr = self.model_max_output_override(item.provider_id.as_str(), &item.model_id);
+            let ovr = self.model_max_output_override_for_canonical(
+                item.provider_id.as_str(),
+                &item.model_id,
+                &cap.model_id,
+            );
             v["max_output_tokens"] = json!(cap.max_output_tokens);
-            v["max_output_override"] = json!(ovr);
+            if let Some(ovr) = ovr {
+                v["max_output_override"] = json!(ovr);
+            }
             v["max_output_source"] = json!(if ovr.is_some() {
                 "override"
             } else if table.max_output_is_default(item.provider_id.as_str(), &item.model_id) {
@@ -627,19 +633,27 @@ impl RuntimeService {
                 if let Some(cap) = table.resolve(&pid, &kind, m) {
                     folded.insert(cap.model_id.clone());
                     let checked_effort = tc.get(m).and_then(|v| v["supports_effort"].as_bool());
-                    let info = json!({
-                        "supports_effort": checked_effort,
+                    let mut info = json!({
                         "effort_levels": cap.supported_thinking_levels,
                         "default_thinking": cap.default_thinking,
                         "supports_vision": cap.supports_vision(),
                         "display_name": cap.display_name,
                         "context_window": cap.context_window,
                         "max_output_tokens": cap.max_output_tokens,
-                        "prices": cap.prices,
                         "default_cache_ttl_secs": cap.default_cache_ttl_secs(),
-                        "effort_variants": cap.effort_variants,
-                        "model_aliases": cap.model_aliases,
                     });
+                    if let Some(se) = checked_effort {
+                        info["supports_effort"] = json!(se);
+                    }
+                    if let Some(prices) = &cap.prices {
+                        info["prices"] = json!(prices);
+                    }
+                    if !cap.effort_variants.is_empty() {
+                        info["effort_variants"] = json!(cap.effort_variants);
+                    }
+                    if !cap.model_aliases.is_empty() {
+                        info["model_aliases"] = json!(cap.model_aliases);
+                    }
                     resolved.insert(cap.model_id.clone(), info.clone());
                     // Retain the discovery data and existing provider.list fields for older clients.
                     tc.entry(cap.model_id.clone()).or_insert_with(|| {

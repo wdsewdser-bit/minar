@@ -81,7 +81,7 @@ impl SessionToolRunner {
             window_server: Default::default(),
             subagent_registry: None,
             child_slots: None,
-            makefun_child: None,
+            child_override: None,
             hot_child_replies: Default::default(),
             mcp_host: None,
             workspace_root,
@@ -170,6 +170,8 @@ pub(super) fn is_supported_gateway_tool(name: &str) -> bool {
             | "h.session_logs"
             | "evidence_slice"
             | "h.evidence_slice"
+            | "makefun_deliver"
+            | "h.makefun_deliver"
             | "verify_targets"
             | "h.verify_targets"
             | "patch_proof"
@@ -195,6 +197,8 @@ pub(super) fn is_mutating_tool(name: &str) -> bool {
             | "h.daemon_stop"
             | "verify_targets"
             | "h.verify_targets"
+            | "makefun_deliver"
+            | "h.makefun_deliver"
     )
 }
 
@@ -557,6 +561,7 @@ impl SessionToolRunner {
     ) -> BoxFuture<ToolExecResult> {
         let session_id = self.session_id.clone();
         let workspace_id = self.workspace_id.clone();
+        let workspace_root = self.workspace_root.clone();
         let features_lock = Arc::clone(&self.features);
         let policy_lock = Arc::clone(&self.policy_id);
         let dispatcher = self.dispatcher.clone();
@@ -1124,10 +1129,11 @@ impl SessionToolRunner {
 
             // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
             // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
+            let approval_res = super::permissions::approval_resources_in_workspace(&input, Some(&workspace_root));
             if old_approval.is_some() || (is_mutating_tool(&name)
                 && policy != "auto_approve"
                 && !(policy == "auto_edits" && is_file_write_tool(&name))
-                && !permissions.always_allows(&permission_session, &[&name], &super::permissions::approval_resources(&input)))
+                && !permissions.always_allows(&permission_session, &[&name], &approval_res))
             {
                 if old_approval.is_none() && policy == "deny_unapproved" {
                     let msg =
@@ -1164,7 +1170,7 @@ impl SessionToolRunner {
                     };
                 }
 
-                let resources = super::permissions::approval_resources(&input);
+                let resources = approval_res;
                 let Ok((perm_id, rx, deadline)) = old_approval.map(Ok).unwrap_or_else(|| permissions.request_permission_details(
                     &permission_session,
                     call_id.as_str(),

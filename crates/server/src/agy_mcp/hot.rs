@@ -171,10 +171,28 @@ pub(super) enum Receipt {
 }
 
 pub(super) fn retire_finished(calls: &Mutex<Calls>) {
-    calls
-        .lock()
-        .expect("hot callbacks")
-        .retain(|_, c| !matches!(c, HotCall::Saved(Receipt::Done { .. })));
+    calls.lock().expect("hot callbacks").retain(|_, c| match c {
+        HotCall::Saved(Receipt::Done { .. }) => false,
+        HotCall::Running { freeze, .. } => !freeze.is_closed(),
+        HotCall::Saved(Receipt::Waiting { .. }) => true,
+    });
+}
+
+struct RunningCallGuard {
+    calls: Arc<Mutex<Calls>>,
+    key: String,
+    active: bool,
+}
+
+impl Drop for RunningCallGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let mut calls = self.calls.lock().expect("hot callbacks");
+            if matches!(calls.get(&self.key), Some(HotCall::Running { .. })) {
+                calls.remove(&self.key);
+            }
+        }
+    }
 }
 
 pub(super) fn managed(inner: &AgyMcpInner) -> bool {
@@ -219,6 +237,7 @@ pub(super) async fn run_keyed_call(
     let (finished, shared_reply) = tokio::sync::watch::channel(None);
     let join = {
         let mut calls = reg.hot_calls.lock().expect("hot callbacks");
+        calls.retain(|_, c| !matches!(c, HotCall::Running { freeze, .. } if freeze.is_closed()));
         let existing = match calls.get(id.as_str()) {
             Some(HotCall::Saved(Receipt::Done { status, body })) => {
                 return (
@@ -258,6 +277,11 @@ pub(super) async fn run_keyed_call(
             .and_then(|v| v.clone())
             .unwrap_or_else(uncertain);
     }
+    let mut guard = RunningCallGuard {
+        calls: Arc::clone(&reg.hot_calls),
+        key: id.as_str().to_owned(),
+        active: true,
+    };
     let mut exec = Box::pin(execute_mcp_tool(
         inner,
         reg,
@@ -271,6 +295,7 @@ pub(super) async fn run_keyed_call(
                 let (status, body) = &result;
                 reg.hot_calls.lock().expect("hot callbacks").insert(id.as_str().to_owned(),
                     HotCall::Saved(Receipt::Done { status: status.as_u16(), body: body.0.clone() }));
+                guard.active = false;
                 if finished.receiver_count() > 0 { let _ = finished.send(Some(result.clone())); }
                 return result;
             }
@@ -282,6 +307,7 @@ pub(super) async fn run_keyed_call(
                             let body = json!({"ok": false, "is_error":true, "output": format!("MCP_WAIT_REATTACH_FAILED: {error}")});
                             reg.hot_calls.lock().expect("hot callbacks").insert(id.as_str().to_owned(),
                                 HotCall::Saved(Receipt::Done { status: 500, body: body.clone() }));
+                            guard.active = false;
                             let _ = ack.send(());
                             let result = (StatusCode::INTERNAL_SERVER_ERROR, Json(body));
                             if finished.receiver_count() > 0 { let _ = finished.send(Some(result.clone())); }
@@ -289,6 +315,7 @@ pub(super) async fn run_keyed_call(
                         }
                         reg.hot_calls.lock().expect("hot callbacks").insert(id.as_str().to_owned(),
                             HotCall::Saved(Receipt::Waiting { sdk_id: sdk_id.clone(), request: req, wait }));
+                        guard.active = false;
                         let _ = ack.send(());
                         if finished.receiver_count() > 0 { let _ = finished.send(Some(reply.clone())); }
                         return reply;
@@ -575,11 +602,12 @@ impl AgyMcpServer {
         if let Some(scoped) = &reg.scoped_token {
             index.insert(scoped.clone(), sid.to_owned());
         }
-        *reg.catalogs.lock().expect("mcp catalogs") = saved
-            .catalogs
-            .into_iter()
-            .map(|(id, tools)| (id, tools.into()))
-            .collect();
+        reg.catalogs.lock().expect("mcp catalogs").replace_all(
+            saved
+                .catalogs
+                .into_iter()
+                .map(|(id, tools)| (id, tools.into())),
+        );
         *reg.completed.lock().expect("completed tools") = saved.completed;
         (reg.team_root, reg.team_child, reg.team_lead) = saved.team;
         reg.team_job = saved.team_job;

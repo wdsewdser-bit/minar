@@ -21,7 +21,8 @@ struct Tabs {
     owners: HashMap<String, u64>,
     allowed: HashMap<String, HashSet<String>>,
     active: HashMap<u64, String>,
-    root: Option<PathBuf>,
+    #[serde(default)]
+    roots: HashMap<String, PathBuf>,
 }
 
 pub(super) fn snapshot(
@@ -58,7 +59,11 @@ pub(super) fn snapshot(
                 .iter()
                 .filter_map(|(id, p)| Some((id.clone(), e.allowed.get(&p.sid)?.clone())))
                 .collect(),
-            root: e.root.clone(),
+            roots: b
+                .pages
+                .iter()
+                .filter_map(|(id, p)| Some((id.clone(), e.roots.get(&p.sid)?.clone())))
+                .collect(),
         }
     });
     BrowserHandoff {
@@ -108,7 +113,7 @@ pub(super) async fn restore(
     let mut process = process::Process::reconnect(keeper, tabs.pid)?;
     let endpoint = process.endpoint(&profile).await?;
     // Use the cached endpoint; no spawn, no port-file deletion, no navigation.
-    let cdp = Cdp::connect(&endpoint, tabs.allowed.clone(), tabs.root.clone()).await?;
+    let cdp = Cdp::connect(&endpoint, tabs.allowed.clone(), tabs.roots.clone()).await?;
     reattach(tabs, process, profile, cdp).await.map(Some)
 }
 
@@ -161,9 +166,11 @@ async fn reattach(
         };
         if let Some(&owner) = known.get(id) {
             let allowed = domains.remove(id).unwrap_or_default();
+            let root = tabs.roots.get(id).map(|p| p.as_path());
+            let empty_local = HashSet::new();
             tokio::time::timeout(
                 Duration::from_secs(5),
-                b.attach(owner, id.to_owned(), &allowed),
+                b.attach(owner, id.to_owned(), &allowed, root, &empty_local),
             )
             .await
             .map_err(|_| format!("CDP did not attach retained tab {id}"))??;
@@ -237,7 +244,7 @@ mod tests {
             owners: [("keep".into(), 3), ("closed".into(), 4)].into(),
             allowed: [("keep".into(), allowed.clone())].into(),
             active: [(3, "keep".into()), (4, "closed".into())].into(),
-            root: None,
+            roots: Default::default(),
         };
         let (client, server) = tokio::io::duplex(65536);
         let history = Arc::new(Mutex::new(Vec::new()));
@@ -279,7 +286,7 @@ mod tests {
         let cdp = Cdp::with_socket(
             WebSocketStream::from_raw_socket(client, Role::Client, None).await,
             tabs.allowed.clone(),
-            None,
+            Default::default(),
         );
         let process = process::Process::reconnect(Arc::new(Existing), 111).unwrap();
         let b = reattach(&tabs, process, PathBuf::new(), cdp).await.unwrap();

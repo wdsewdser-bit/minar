@@ -24,7 +24,7 @@ impl RuntimeService {
         };
         let sid = id("session_id")?;
         let input_id = id("input_id")?;
-        let update_guard = self.lock_gate_undrained().await?;
+        let update_guard = self.lock_session_gate_undrained(&sid).await?;
         if let Some(replay) = lookup_dedupe_async(&self.store, &cmd).await? {
             return Ok(replay);
         }

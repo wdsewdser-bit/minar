@@ -799,7 +799,11 @@ impl SessionToolRunner {
     }
 
     fn makefun_receipt(&self, context:&str) -> String {
-        self.makefun_child.as_ref().map(|t|format!("\n自动 make.fun 使用固定路线，忽略 model/thinking/tier/preset 参数。实际模型 {}/{}，thinking={}，context={context}{}。",t.provider_id,t.model_id,thinking_to_str(t.default_thinking), if context=="fresh" {"（未沿用 fork 上下文）"} else {""})).unwrap_or_default()
+        self.child_override.as_ref().map(|ov| {
+            let t = &ov.target;
+            let label = ov.label.as_deref().unwrap_or("自动化");
+            format!("\n{label} 使用固定路线，忽略 model/thinking/tier/preset 参数。实际模型 {}/{}，thinking={}，context={context}{}。",t.provider_id,t.model_id,thinking_to_str(t.default_thinking), if context=="fresh" {"（未沿用 fork 上下文）"} else {""})
+        }).unwrap_or_default()
     }
 
     pub(super) async fn child_results(&self, input: &Value, cancel: &CancellationToken,
@@ -1022,7 +1026,7 @@ impl SessionToolRunner {
         // Automatic sessions pin the child route at creation, even across restarts.
         // A fork can only inherit the exact parent route; otherwise start fresh.
         let mut input = input;
-        if self.makefun_child.is_some() {
+        if self.child_override.is_some() {
             if let Some(obj) = input.as_object_mut() {
                 for key in ["tier", "preset", "model", "thinking"] { obj.remove(key); }
             }
@@ -1203,7 +1207,8 @@ output,
         let parent_snap = registry.as_ref().filter(|_| !is_resume && requested_context == "fork").and_then(|registry| {
             registry.cache_keepalive.parents.lock().expect("cache parents").get(&self.session_id).cloned()
         });
-        let requested_context = if self.makefun_child.as_ref().is_some_and(|target| {
+        let requested_context = if self.child_override.as_ref().is_some_and(|ov| {
+            let target = &ov.target;
             parent_snap.as_ref().is_some_and(|snap| snap.provider_id != target.provider_id.as_str()
                 || snap.model_id != target.model_id || snap.thinking != target.default_thinking)
         }) { "fresh" } else { requested_context };
@@ -1316,7 +1321,8 @@ output,
             auth::now_ms(),
         );
 
-        let target = if let Some(target) = &self.makefun_child {
+        let target = if let Some(ov) = &self.child_override {
+            let target = &ov.target;
             Ok((target.provider_id.to_string(), target.model_id.clone(), thinking_to_str(target.default_thinking).to_owned()))
         } else if let Some(ref meta) = resumed_meta.as_ref().filter(|m| !explicit_tier && !m.provider_id.is_empty() && !m.model_id.is_empty()) {
             let default_thinking = serde_json::to_value(meta.thinking).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "medium".to_owned());

@@ -280,7 +280,7 @@ impl<'a> Source<'a> {
     }
 }
 
-pub(super) fn search(store: &Store, params: Value) -> Result<Value> {
+pub(crate) fn search(store: &Store, params: Value) -> Result<Value> {
     let sid = params["session_id"]
         .as_str()
         .filter(|s| !s.trim().is_empty() && *s != "global" && s.len() <= 256)

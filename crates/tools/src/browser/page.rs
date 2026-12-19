@@ -1,14 +1,42 @@
-use super::{valid_url, valid_url_in, Browser, Result};
-impl Browser {
-    pub(super) fn set_root(&self, root: Option<std::path::PathBuf>) {
-        self.cdp.events.lock().unwrap().root = root;
-    }
-}
+use super::{cdp::AttachState, valid_url_with_policy, Browser, Result};
 use base64::Engine;
 use harness_store::Store;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub(crate) const MAX_SCREENSHOT_FILES: usize = 64;
+pub(crate) const MAX_SCREENSHOT_BYTES: u64 = 64 * 1024 * 1024;
+
+impl Browser {
+    pub(super) fn set_session_context(
+        &self,
+        owner: u64,
+        root: Option<&Path>,
+        allowed_local: &HashSet<(String, u16)>,
+    ) {
+        let mut e = self.cdp.events.lock().unwrap();
+        for p in self.pages.values().filter(|p| p.owner == owner) {
+            if let Some(root) = root {
+                e.roots.insert(p.sid.clone(), root.to_path_buf());
+            } else {
+                e.roots.remove(&p.sid);
+            }
+            if !allowed_local.is_empty() {
+                e.local_allowed.insert(p.sid.clone(), allowed_local.clone());
+            } else {
+                e.local_allowed.remove(&p.sid);
+            }
+        }
+    }
+    pub(super) fn clear_session_root(&self, owner: u64) {
+        let mut e = self.cdp.events.lock().unwrap();
+        for p in self.pages.values().filter(|p| p.owner == owner) {
+            e.roots.remove(&p.sid);
+        }
+    }
+}
 
 pub(super) struct Page {
     pub owner: u64,
@@ -24,20 +52,48 @@ fn trim(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 impl Browser {
-    pub(super) async fn attach(&mut self, owner: u64, id: String, allowed: &HashSet<String>) -> Result<()> {
+    pub(super) async fn attach(
+        &mut self,
+        owner: u64,
+        id: String,
+        allowed: &HashSet<String>,
+        root: Option<&Path>,
+        allowed_local: &HashSet<(String, u16)>,
+    ) -> Result<()> {
         let sid = loop {
-            if let Some((sid, _, true)) = self.cdp.events.lock().unwrap().attached.get(&id).cloned()
-            {
-                break sid;
+            let notified = self.cdp.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let state = {
+                let e = self.cdp.events.lock().unwrap();
+                (e.attached.get(&id).cloned(), e.closed)
+            };
+            match state {
+                (Some((sid, _, AttachState::Ready)), _) => break sid,
+                (Some((_, _, AttachState::Failed(err))), _) => {
+                    return Err(format!("CDP target init failed for {id}: {err}"));
+                }
+                (_, true) => {
+                    return Err("CDP connection closed while attaching target".into());
+                }
+                _ => {}
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            notified.await;
         };
-        self.cdp
-            .events
-            .lock()
-            .unwrap()
-            .allowed
-            .insert(sid.clone(), allowed.clone());
+        {
+            let mut e = self.cdp.events.lock().unwrap();
+            e.allowed.insert(sid.clone(), allowed.clone());
+            if let Some(root) = root {
+                e.roots.insert(sid.clone(), root.to_path_buf());
+            } else {
+                e.roots.remove(&sid);
+            }
+            if !allowed_local.is_empty() {
+                e.local_allowed.insert(sid.clone(), allowed_local.clone());
+            } else {
+                e.local_allowed.remove(&sid);
+            }
+        }
         self.pages.insert(
             id,
             Page {
@@ -50,7 +106,13 @@ impl Browser {
         );
         Ok(())
     }
-    async fn popups(&mut self, owner: u64, allowed: &HashSet<String>) -> Result<Vec<String>> {
+    async fn popups(
+        &mut self,
+        owner: u64,
+        allowed: &HashSet<String>,
+        root: Option<&Path>,
+        allowed_local: &HashSet<(String, u16)>,
+    ) -> Result<Vec<String>> {
         let targets = self.cdp.call(None, "Target.getTargets", json!({})).await?;
         let mut found = Vec::new();
         for target in targets["targetInfos"].as_array().into_iter().flatten() {
@@ -63,7 +125,7 @@ impl Browser {
                 && self.pages.get(opener).is_some_and(|p| p.owner == owner)
             {
                 // New targets are attached and tracked; navigation to a new domain requires open().
-                self.attach(owner, id.into(), allowed).await?;
+                self.attach(owner, id.into(), allowed, root, allowed_local).await?;
                 found.push(id.to_owned());
             }
         }
@@ -326,6 +388,8 @@ impl Browser {
         owner: u64,
         s: &Value,
         allowed: &HashSet<String>,
+        root: Option<&Path>,
+        allowed_local: &HashSet<(String, u16)>,
         store: Option<&Store>,
         images: &std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>,
     ) -> Result<Value> {
@@ -347,7 +411,7 @@ impl Browser {
                             .is_some_and(|id| self.pages.contains_key(id))
                     })
                     .filter_map(|t| t["url"].as_str().map(str::to_owned))
-                    .filter(|u| valid_url(u).is_ok())
+                    .filter(|u| valid_url_with_policy(u, root, Some(allowed_local)).is_ok())
                     .collect();
                 self.shutdown().await;
                 if !self.process.terminate() {
@@ -374,7 +438,7 @@ impl Browser {
                         .to_owned();
                     tokio::time::timeout(
                         Duration::from_secs(2),
-                        self.attach(owner, id.clone(), allowed),
+                        self.attach(owner, id.clone(), allowed, root, allowed_local),
                     )
                     .await
                     .map_err(|_| "show_window attach phase timed out")??;
@@ -399,7 +463,7 @@ impl Browser {
                 .call(None, "Target.createTarget", json!({"url":"about:blank"}))
                 .await?;
             let id = t["targetId"].as_str().ok_or("No target id")?.to_owned();
-            self.attach(owner, id.clone(), allowed).await?;
+            self.attach(owner, id.clone(), allowed, root, allowed_local).await?;
             self.active.insert(owner, id.clone());
             id
         } else if let Some(id) = s["tab"].as_str() {
@@ -420,17 +484,24 @@ impl Browser {
             .ok_or("Tab closed; use open")?
             .sid
             .clone();
-        self.cdp
-            .events
-            .lock()
-            .unwrap()
-            .allowed
-            .insert(sid.clone(), allowed.clone());
+        {
+            let mut e = self.cdp.events.lock().unwrap();
+            e.allowed.insert(sid.clone(), allowed.clone());
+            if let Some(root) = root {
+                e.roots.insert(sid.clone(), root.to_path_buf());
+            } else {
+                e.roots.remove(&sid);
+            }
+            if !allowed_local.is_empty() {
+                e.local_allowed.insert(sid.clone(), allowed_local.clone());
+            } else {
+                e.local_allowed.remove(&sid);
+            }
+        }
         let result = match action {
             "open" => {
                 let url = str_arg(s, "url")?;
-                let root = self.cdp.events.lock().unwrap().root.clone();
-                valid_url_in(url, root.as_deref())?;
+                valid_url_with_policy(url, root, Some(allowed_local))?;
                 if super::domain(url).is_some_and(|d| !allowed.contains(&d)) {
                     return Err("Domain not approved".into());
                 }
@@ -566,7 +637,7 @@ impl Browser {
             }
             _ => return Err(format!("Unknown browser action: {action}")),
         };
-        let popups = self.popups(owner, allowed).await?;
+        let popups = self.popups(owner, allowed, root, allowed_local).await?;
         Ok(json!({"tab":id,"data":result,"new_tabs":popups}))
     }
     async fn screenshot(&self, id: &str, s: &Value, store: Option<&Store>, images:&std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>) -> Result<Value> {
@@ -608,6 +679,7 @@ impl Browser {
             if format == "jpeg" { "jpg" } else { "png" }
         ));
         std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        prune_screenshots_dir(&directory, MAX_SCREENSHOT_FILES, MAX_SCREENSHOT_BYTES, Some(&path));
         let blob = store
             .map(|store| {
                 store
@@ -622,6 +694,50 @@ impl Browser {
         )
     }
 }
+pub(crate) fn prune_screenshots_dir(
+    directory: &Path,
+    max_files: usize,
+    max_bytes: u64,
+    protect: Option<&Path>,
+) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((path, len, mtime));
+    }
+    if files.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    // Sort oldest mtime first; tie-break by path for determinism.
+    files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+    let mut remaining_count = files.len();
+    for (path, len, _) in files {
+        if remaining_count <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if protect.is_some_and(|p| p == path.as_path()) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining_count = remaining_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
 pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
         return Some((
@@ -651,4 +767,62 @@ pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         i += 2 + len;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn prune_screenshots_dir_evicts_oldest_by_count_and_total_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let shots = dir.path().join("screenshots");
+        std::fs::create_dir_all(&shots).unwrap();
+
+        let mut paths = Vec::new();
+        for i in 0..5u64 {
+            let p = shots.join(format!("shot-{i}.png"));
+            std::fs::write(&p, vec![b'a'; 100]).unwrap();
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_000 + i * 10))
+                .unwrap();
+            paths.push(p);
+        }
+
+        // Count cap: keep 3 newest (indices 2, 3, 4), prune oldest (0, 1).
+        prune_screenshots_dir(&shots, 3, u64::MAX, Some(&paths[4]));
+        assert!(!paths[0].exists());
+        assert!(!paths[1].exists());
+        assert!(paths[2].exists());
+        assert!(paths[3].exists());
+        assert!(paths[4].exists());
+
+        // Byte cap: 150 bytes leaves only the newest protected file (100 bytes).
+        prune_screenshots_dir(&shots, 10, 150, Some(&paths[4]));
+        assert!(!paths[2].exists());
+        assert!(!paths[3].exists());
+        assert!(paths[4].exists());
+
+        // Protected file is never deleted even if it alone exceeds max_bytes.
+        prune_screenshots_dir(&shots, 0, 10, Some(&paths[4]));
+        assert!(paths[4].exists());
+    }
+
+    #[test]
+    fn show_window_policy_preserves_workspace_file_urls() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let inside_file = ws.path().join("report.html");
+        let outside_file = outside.path().join("secret.html");
+        std::fs::write(&inside_file, "<h1>ok</h1>").unwrap();
+        std::fs::write(&outside_file, "<h1>no</h1>").unwrap();
+
+        let inside_url = url::Url::from_file_path(&inside_file).unwrap().to_string();
+        let outside_url = url::Url::from_file_path(&outside_file).unwrap().to_string();
+        let empty = HashSet::new();
+        assert!(valid_url_with_policy(&inside_url, Some(ws.path()), Some(&empty)).is_ok());
+        assert!(valid_url_with_policy(&outside_url, Some(ws.path()), Some(&empty)).is_err());
+        assert!(valid_url_with_policy(&inside_url, None, Some(&empty)).is_err());
+    }
 }

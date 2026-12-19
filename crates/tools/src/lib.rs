@@ -38,9 +38,9 @@ use thiserror::Error;
 pub use files::{
     atomic_remove_file, atomic_write_bytes, compute_blake3, glob_workspace,
     glob_workspace_with_cancel, grep_workspace, grep_workspace_with_cancel, read_file,
-    read_file_with_cancel, resolve_workspace_path, EditHunk, GlobOptions, GlobResult,
-    GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry, ReadOptions, ReadResult,
-    WorkspacePath, WriteOptions,
+    read_file_slice_without_hash, read_file_with_cancel, resolve_workspace_path, EditHunk,
+    GlobOptions, GlobResult, GrepContextLine, GrepMatch, GrepOptions, GrepResult, OutlineEntry,
+    ReadOptions, ReadResult, WorkspacePath, WriteOptions,
 };
 pub use run_code::{
     encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo,
@@ -102,8 +102,10 @@ pub use output_summary::{
 };
 pub use preflight::{
     classify_node_output, classify_rustfmt_output, detect_rust_edition,
-    run_command_with_deadline, run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate,
-    run_preflight_gate_arc, run_preflight_gate_with_timeouts, safe_cli_path_arg,
+    parse_cargo_short_diagnostics, parse_tsc_diagnostics, run_command_with_deadline,
+    run_command_with_deadline_cancel, run_command_with_timeout, run_command_with_timeout_clock,
+    run_preflight_gate, run_preflight_gate_arc, run_preflight_gate_arc_with_cancel,
+    run_preflight_gate_with_timeouts, run_tier2_compile_check, safe_cli_path_arg,
     CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
     PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
     SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
