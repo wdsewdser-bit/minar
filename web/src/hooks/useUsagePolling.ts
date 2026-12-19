@@ -14,6 +14,7 @@ import type {
   TurnQuotaReadings,
   UsageResult,
 } from "../types.ts";
+import { selectContextUsage } from "../turnCore.ts";
 import { resolvePromptCacheState, type PromptCacheState } from "../usageCore.ts";
 import { visibleClock, visibleTimer } from "../visibility.ts";
 import { supportsRpcMethod } from "../workbenchRpc.ts";
@@ -43,7 +44,6 @@ export function useUsagePolling(opts: {
   running: () => boolean;
   activeSession: () => SessionView | null;
   currentTarget: () => TierBindingTarget;
-  contextUsage: () => ContextUsage | null | undefined;
 }) {
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
   const [cacheKeepalive, setCacheKeepalive] = createSignal<CacheKeepaliveStatus | null>(null);
@@ -238,10 +238,18 @@ export function useUsagePolling(opts: {
       : null;
   });
 
+  const contextUsage = createMemo(() =>
+    selectContextUsage(
+      opts.activeSession()?.contextUsage,
+      opts.activeSession()?.contextUsageSeq,
+      usageContext(),
+    ),
+  );
+
   const promptCacheState = createMemo<PromptCacheState>(() => {
     const s = opts.activeSession();
     const meta = serverCacheMeta();
-    const ctx = opts.contextUsage();
+    const ctx = contextUsage();
     return resolvePromptCacheState({
       turnRunning: opts.running() || meta.turnRunning,
       serverRemainingMs: remainingCacheMs(),
@@ -283,6 +291,7 @@ export function useUsagePolling(opts: {
     cacheKeepalive,
     currentProvider,
     usageContext,
+    contextUsage,
     turnQuotaBySession,
     systemHealth,
     hasSystemHealth,

@@ -69,7 +69,7 @@ import { boardChanged, hasRunningSubagent, restartChildPollOnDispatch } from "./
 import { SubagentDetail, SubagentList, TeamCards, type ListMemory } from "./SubagentPanel.tsx";
 import { ChildSessionOpener, SubagentLive, ToolContentReader } from "./ToolActivity.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
-import { getSessionTimelineProjection, selectContextUsage } from "./turnCore.ts";
+import { getSessionTimelineProjection } from "./turnCore.ts";
 import type {
   AuthSessionInfo,
   SessionView,
@@ -454,20 +454,6 @@ export function App() {
     }
   }
 
-  const contextUsage = () => selectContextUsage(activeSession()?.contextUsage, activeSession()?.contextUsageSeq, usage.usageContext());
-
-  const usage = useUsagePolling({
-    client,
-    safeRpc,
-    state,
-    dispatch,
-    ready,
-    running,
-    activeSession,
-    currentTarget: () => sessionCrud.currentTarget(),
-    contextUsage,
-  });
-
   const sessionCrud = useSessionCrud({
     client,
     safeRpc,
@@ -477,7 +463,7 @@ export function App() {
     canManage,
     activeSession,
     activeSessions,
-    draftSession: () => composer.draftSession(),
+    draftSession: () => state().activeSessionId ?? undefined,
     composerDrafts,
     firstSession,
     sessionRevisions,
@@ -489,8 +475,19 @@ export function App() {
     setSessionFilter,
     setView,
     setSheet,
-    setUsageRefreshPending: usage.setUsageRefreshPending,
+    setUsageRefreshPending: (pending) => usage.setUsageRefreshPending(pending),
     setActionFeedback,
+  });
+
+  const usage = useUsagePolling({
+    client,
+    safeRpc,
+    state,
+    dispatch,
+    ready,
+    running,
+    activeSession,
+    currentTarget: sessionCrud.currentTarget,
   });
 
   const composer = useComposerSubmit({
@@ -652,7 +649,8 @@ export function App() {
     return true;
   };
 
-  const showLogin = () => isLanEntry(window.location.hostname) && !authSession() && state().connection.status !== "connected";
+  const currentHostname = () => (typeof window !== "undefined" ? window.location.hostname : "127.0.0.1");
+  const showLogin = () => isLanEntry(currentHostname()) && !authSession() && state().connection.status !== "connected";
   const pinUnsupported = () => isUnsupported("pin.toggle");
 
   createEffect(() => {
@@ -1171,7 +1169,7 @@ export function App() {
               autocomplete="one-time-code"
               spellcheck={false}
               aria-label="配对码"
-              placeholder={isLanEntry(window.location.hostname) ? "手机配对码 XXXX-XXXX" : "电脑主密钥或配对码"}
+              placeholder={isLanEntry(currentHostname()) ? "手机配对码 XXXX-XXXX" : "电脑主密钥或配对码"}
               value={pairCode()}
               onInput={(e) => setPairCode(e.currentTarget.value)}
             />
@@ -1241,7 +1239,7 @@ export function App() {
                 <Show when={pendingBadge()}>{(count) => <span class="approval-badge" aria-hidden="true">{count()}</span>}</Show>
               </button>
             </Show>
-            <Show when={!isLanEntry(window.location.hostname) && authSession()?.scopes.includes("manage") && authSession()?.csrf_token} keyed>
+            <Show when={!isLanEntry(currentHostname()) && authSession()?.scopes.includes("manage") && authSession()?.csrf_token} keyed>
               {(csrf) => <PersistentCompanion csrf={csrf} />}
             </Show>
             <Show when={view() === "settings" && (running() || pendingPermissions().length > 0)}>
@@ -1516,7 +1514,7 @@ export function App() {
                   />
                   <div class="composer-status">
                     <Show when={activeSession()}>
-                      <ContextMeter window={currentWindow()} run={running() ? undefined : lastRunUsage()} usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: sessionCrud.currentTarget().provider_id, model_id: sessionCrud.currentTarget().model_id, observed_at_ms: 0 }} onClick={() => openInspectorTab("context")} />
+                      <ContextMeter window={currentWindow()} run={running() ? undefined : lastRunUsage()} usage={usage.contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: sessionCrud.currentTarget().provider_id, model_id: sessionCrud.currentTarget().model_id, observed_at_ms: 0 }} onClick={() => openInspectorTab("context")} />
                     </Show>
                     <span class={`status-live${statusTone()}`} aria-hidden="true">{statusLine()}</span>
                     <span class="sr-only" role="status">{announcedStatus()}</span>
@@ -1555,7 +1553,7 @@ export function App() {
                 session={activeSession()}
                 diffFiles={inspectorData.diffFiles()}
                 onOpenRevertPreview={activeSession()?.messages.some((m) => m.role === "user") ? openLatestRevertPreview : undefined}
-                contextUsage={contextUsage() ?? null}
+                contextUsage={usage.contextUsage() ?? null}
                 currentWindow={currentWindow()}
                 lastRunUsage={lastRunUsage()}
                 cacheMs={usage.promptCacheState().remainingMs}
