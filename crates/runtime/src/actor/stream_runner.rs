@@ -250,6 +250,31 @@ pub(super) async fn collect_step(
                 if has_usage_checkpoints && changed {
                     meter.checkpoint();
                 }
+                // For API/non-bridge providers that do not emit per-subrequest RequestCacheUsage,
+                // report the step's live usage immediately so cache_keepalive status & remaining TTL
+                // refresh in real time during multi-step turns (never lagging on a stale pre-turn timestamp).
+                if !observed_request_usage {
+                    if let Some(merged) = &last_usage {
+                        if merged.cache_read_tokens > 0
+                            || merged.cache_write_tokens > 0
+                            || merged.input_tokens > 0
+                        {
+                            let identity = native_items
+                                .iter()
+                                .find(|item| item.kind == "request_backend")
+                                .cloned();
+                            let observation = CacheRequestObservation {
+                                at: crate::clock_util::now(clock.as_ref()),
+                                read: merged.cache_read_tokens,
+                                write: merged.cache_write_tokens,
+                                input_tokens: merged.input_tokens,
+                                from_step_usage: true,
+                                identity,
+                            };
+                            let _ = cache_observations.send(observation).await;
+                        }
+                    }
+                }
             }
             Some(Ok(ModelEvent::ContextSnapshot { input_tokens })) => {
                 if input_tokens > 0 {
@@ -266,7 +291,12 @@ pub(super) async fn collect_step(
                 };
                 observed_request_usage = true;
                 let observation = CacheRequestObservation {
-                    at, read: cache_read_tokens, write: cache_write_tokens, identity,
+                    at,
+                    read: cache_read_tokens,
+                    write: cache_write_tokens,
+                    input_tokens: 0,
+                    from_step_usage: false,
+                    identity,
                 };
                 let _ = cache_observations.send(observation).await;
             }

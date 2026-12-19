@@ -9,9 +9,9 @@ use std::sync::{
 use std::time::Duration;
 
 use harness_context::{
-    assemble_rewind_squash, assemble_sandwich, estimate_block_tokens, HandoffAction,
-    HandoffReason, PreflightGateStatus, RewindSquashInput, SandwichInput, SquashOutcome,
-    SquashedFileDiff,
+    assemble_rewind_squash, assemble_sandwich, estimate_block_tokens, fold_expired_images,
+    HandoffAction, HandoffReason, HotFileEntry, LedgerNoteEntry, PreflightGateStatus,
+    RewindSquashInput, SandwichInput, SquashOutcome, SquashedFileDiff,
 };
 use harness_runtime::actor::{BoxFuture, ModelStream};
 use harness_runtime::behavior_gate::ActionSignature;
@@ -797,11 +797,11 @@ async fn can_join_next_step_ends_run_for_image_or_oversized_queued_input() {
 }
 
 // =============================================================================
-// 5. Active-window fold_expired_images
+// 5. Active-window KV-cache prefix immutability + transition-time image folding
 // =============================================================================
 
 #[test]
-fn fold_expired_images_in_active_window_folds_old_ignores_harness_notes_and_saves_tokens() {
+fn active_window_keeps_expired_images_immutable_and_transition_fold_saves_tokens() {
     let img_blob = BlobRef::from_bytes(b"screenshot-pixels", "image/png");
     let tool_img = ToolImage {
         blob: BlobRef::from_bytes(b"tool-pixels", "image/png"),
@@ -892,10 +892,20 @@ fn fold_expired_images_in_active_window_folds_old_ignores_harness_notes_and_save
     };
 
     let within = assemble_sandwich(&input);
-    // Only 2 real user turns (u1, u-pin); HarnessNote messages did not age images past TTL=3.
+    let prefix_before: Vec<Vec<u8>> = within
+        .messages
+        .iter()
+        .map(|m| serde_json::to_vec(m).unwrap())
+        .collect();
+    // Only 2 real user turns (u1, u-pin); HarnessNote messages do not age images past TTL=3.
     assert!(matches!(within.messages[0].blocks[0], Block::Image { .. }));
     assert!(
         matches!(&within.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1)
+    );
+    assert_eq!(
+        fold_expired_images(&input.window_messages, 3),
+        input.window_messages,
+        "HarnessNote-only messages must not advance user turn count for transition folding"
     );
     let tokens_before = within.budget.layer4_tokens;
 
@@ -904,10 +914,27 @@ fn fold_expired_images_in_active_window_folds_old_ignores_harness_notes_and_save
     input.window_messages.push(mk_real_user("u4", 8, "turn 4"));
     input.window_messages.push(mk_real_user("u5", 9, "turn 5"));
 
-    let folded = assemble_sandwich(&input);
+    // Active window MUST remain strictly append-only byte-immutable (never bust KV cache mid-epoch).
+    let active_after = assemble_sandwich(&input);
+    for (idx, prev_bytes) in prefix_before.iter().enumerate() {
+        assert_eq!(
+            &serde_json::to_vec(&active_after.messages[idx]).unwrap(),
+            prev_bytes,
+            "active window message[{idx}] must stay 100% byte-identical across turns"
+        );
+    }
+    assert!(matches!(active_after.messages[0].blocks[0], Block::Image { .. }));
+    assert!(
+        matches!(&active_after.messages[2].blocks[0], Block::ToolResult { images, .. } if images.len() == 1)
+    );
+
+    // At window transition / compaction boundaries, fold_expired_images folds expired unpinned images.
+    let mut transition_input = input.clone();
+    transition_input.window_messages = fold_expired_images(&input.window_messages, 3);
+    let folded = assemble_sandwich(&transition_input);
     assert!(
         matches!(&folded.messages[0].blocks[0], Block::Text { text } if text.contains("图片附件") && text.contains("old screenshot")),
-        "expired Block::Image must fold in active window"
+        "expired Block::Image must fold at window transition"
     );
     assert!(
         matches!(folded.messages[1].blocks[0], Block::Image { .. }),
@@ -915,7 +942,7 @@ fn fold_expired_images_in_active_window_folds_old_ignores_harness_notes_and_save
     );
     assert!(
         matches!(&folded.messages[2].blocks[0], Block::ToolResult { images, content, .. } if images.is_empty() && content.contains("截图已归档")),
-        "expired ToolResult images must fold in active window"
+        "expired ToolResult images must fold at window transition"
     );
     assert!(
         estimate_block_tokens(&folded.messages[2].blocks[0]) < 200,
@@ -923,7 +950,7 @@ fn fold_expired_images_in_active_window_folds_old_ignores_harness_notes_and_save
     );
     assert!(
         folded.budget.layer4_tokens + 1_500 < tokens_before,
-        "folding 2 expired images must save >1,500 Layer 4 tokens (before={tokens_before}, after={})",
+        "folding 2 expired images at transition must save >1,500 Layer 4 tokens (before={tokens_before}, after={})",
         folded.budget.layer4_tokens
     );
 }
@@ -1574,6 +1601,322 @@ async fn in_memory_revert_and_manual_squash_invalidate_cache_keeper() {
         backend.status.lock().unwrap()["reason"],
         "context_changed",
         "in-memory revert must pause cache_keeper with context_changed"
+    );
+    actor.shutdown().await.unwrap();
+}
+
+// =============================================================================
+// 11. P0 Active-window KV-cache prefix immutability across multi-step tools,
+//     historical images, mid-run user input injection, hot files, and notes
+// =============================================================================
+
+struct ImageProducingTools {
+    tool_entered: Arc<Notify>,
+    tool_release: Arc<Notify>,
+}
+
+impl ToolRunner for ImageProducingTools {
+    fn execute(
+        &self,
+        _call_id: CallId,
+        name: String,
+        _: Value,
+        _: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        let entered = self.tool_entered.clone();
+        let release = self.tool_release.clone();
+        Box::pin(async move {
+            if name == "capture_ui" {
+                let mut res = ToolExecResult::ok_readonly("ui captured");
+                res.images = vec![ToolImage {
+                    blob: BlobRef::from_bytes(b"tool-ui-screenshot-bytes", "image/png"),
+                    path: "ui/panel.png".into(),
+                    width: 1024,
+                    height: 768,
+                }];
+                return res;
+            }
+            if name == "slow_check" {
+                entered.notify_one();
+                release.notified().await;
+            }
+            ToolExecResult::ok_readonly(format!("ok:{name}"))
+        })
+    }
+}
+
+#[tokio::test]
+async fn active_window_kv_cache_prefix_immutable_across_tools_images_midrun_input_and_hot_files() {
+    let backend = Arc::new(FakeBackend::default());
+    let tool_entered = Arc::new(Notify::new());
+    let tool_release = Arc::new(Notify::new());
+    let tools = Arc::new(ImageProducingTools {
+        tool_entered: tool_entered.clone(),
+        tool_release: tool_release.clone(),
+    });
+
+    // Turn 1 (with historical user image): step 1 calls capture_ui (produces tool image), step 2 finishes.
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId::new("c-img"),
+            "capture_ui".into(),
+            json!({}),
+        )]),
+        FakeStepScript::text("turn 1 done"),
+        // Turn 2: regular turn
+        FakeStepScript::text("turn 2 done"),
+        // Turn 3: multi-step tool turn where user injects a mid-run queued message while slow_check runs!
+        FakeStepScript::tool_calls(vec![(
+            CallId::new("c-slow"),
+            "slow_check".into(),
+            json!({}),
+        )]),
+        FakeStepScript::text("turn 3 done after midrun input"),
+        // Turn 4: pushes user_turns well past image_ttl_turns = 2
+        FakeStepScript::text("turn 4 done"),
+    ]);
+
+    let mut features = HarnessFeatures::ultra_saver();
+    features.image_ttl_turns = 2;
+    let mut ctx_cfg = ContextAssemblyConfig::default().with_auto_handoff_on_force(false);
+    ctx_cfg.image_ttl_turns = 2;
+    let cfg = SessionActorConfig::new(
+        SessionId::new("kv-prefix-immut"),
+        features,
+        router_config("kv-prefix-immut", Tier::Med),
+    )
+    .with_context_config(ctx_cfg);
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
+
+    // Turn 1 includes a historical user image attachment.
+    let mut turn1 = TurnRequest::new("inspect this screenshot");
+    turn1.user_content = vec![
+        Block::Text {
+            text: "inspect this screenshot".into(),
+        },
+        Block::Image {
+            blob: BlobRef::from_bytes(b"user-screenshot-bytes", "image/png"),
+            alt_text: Some("first user screenshot".into()),
+        },
+    ];
+    actor.submit_turn(turn1).await.unwrap();
+
+    // Record hot file and ledger note mid-epoch — MUST NOT mutate frozen Layer 1-3 prefix!
+    actor
+        .upsert_hot_file(HotFileEntry {
+            path_display: "src/app.rs".into(),
+            rev_short: "r1".into(),
+            last_touched_seq: 1,
+            is_pinned: false,
+        })
+        .await
+        .unwrap();
+    actor
+        .record_note(LedgerNoteEntry {
+            id: "note-1".into(),
+            kind: "fact".into(),
+            task_key: None,
+            status: None,
+            content: "mid-epoch ledger note".into(),
+            evidence_seq: Some(1),
+            is_pinned: false,
+        })
+        .await
+        .unwrap();
+
+    // Turn 2
+    actor.submit_turn(TurnRequest::new("second turn")).await.unwrap();
+
+    // Turn 3 starts slow_check; while running, inject a mid-run user message with StepDispatch
+    // AND upsert another hot file.
+    let run3 = actor
+        .submit_turn_channel(TurnRequest::new("third turn starts tool"))
+        .await
+        .unwrap();
+    tool_entered.notified().await;
+
+    let (midrun_disp_rx, _midrun_tx, midrun_done_rx) = actor
+        .admit_turn(
+            TurnRequest::new("mid-run queued user message that bumps user_turns")
+                .with_input_id("midrun-q1"),
+            InputPolicy::Queue,
+        )
+        .await
+        .unwrap();
+
+    actor
+        .upsert_hot_file(HotFileEntry {
+            path_display: "src/cache.rs".into(),
+            rev_short: "r2".into(),
+            last_touched_seq: 3,
+            is_pinned: false,
+        })
+        .await
+        .unwrap();
+    tool_release.notify_one();
+
+    let midrun_disp = midrun_disp_rx.await.unwrap();
+    assert_eq!(midrun_disp, InputDisposition::Injected);
+    let out3 = run3.await.unwrap().unwrap();
+    assert_eq!(out3.status, RunStatus::Succeeded);
+    drop(midrun_done_rx);
+
+    // Turn 4 pushes turn age well beyond image_ttl_turns = 2.
+    actor.submit_turn(TurnRequest::new("fourth turn")).await.unwrap();
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 6, "expected 6 model steps across 4 turns");
+
+    // Verify Layer 1-3 system_layers and tools_schema stay 100% byte-identical
+    // AND every earlier message byte stays 100% byte-identical across ALL 6 steps!
+    let base_system = serde_json::to_vec(&reqs[0].system_layers).unwrap();
+    let base_tools = serde_json::to_vec(&reqs[0].tools_schema).unwrap();
+
+    for step in 1..reqs.len() {
+        assert_eq!(
+            serde_json::to_vec(&reqs[step].system_layers).unwrap(),
+            base_system,
+            "step {step} mutated system_layers mid-window"
+        );
+        assert_eq!(
+            serde_json::to_vec(&reqs[step].tools_schema).unwrap(),
+            base_tools,
+            "step {step} mutated tools_schema mid-window"
+        );
+
+        let prev = &reqs[step - 1].messages;
+        let curr = &reqs[step].messages;
+        assert!(
+            curr.len() >= prev.len(),
+            "step {step} shrank active-window messages ({} < {})",
+            curr.len(),
+            prev.len()
+        );
+        for idx in 0..prev.len() {
+            assert_eq!(
+                serde_json::to_vec(&curr[idx]).unwrap(),
+                serde_json::to_vec(&prev[idx]).unwrap(),
+                "step {step} mutated earlier active-window message[{idx}] (KV-cache prefix bust!)"
+            );
+        }
+    }
+
+    // Confirm both the historical user image and tool image are STILL intact in step 5 (active window).
+    assert!(
+        reqs[5]
+            .messages
+            .iter()
+            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
+        "historical user image must stay intact inside the active window"
+    );
+    assert!(
+        reqs[5].messages.iter().any(|m| m
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::ToolResult { images, .. } if !images.is_empty()))),
+        "historical tool image must stay intact inside the active window"
+    );
+
+    // At window transition (SkeletalHandoff), expired unpinned images MUST fold per image_ttl_turns=2.
+    let compact = actor
+        .compact(harness_runtime::ActorCompactRequest {
+            mode: harness_types::rpc::CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(compact.epoch_no, 2);
+    let after_handoff = actor.assemble_current_context(vec![], vec![]).await.unwrap();
+    assert!(
+        !after_handoff
+            .messages
+            .iter()
+            .any(|m| m.blocks.iter().any(|b| matches!(b, Block::Image { .. }))),
+        "expired unpinned user image must fold at SkeletalHandoff window transition"
+    );
+    assert!(
+        !after_handoff.messages.iter().any(|m| m
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::ToolResult { images, .. } if !images.is_empty()))),
+        "expired unpinned tool image must fold at SkeletalHandoff window transition"
+    );
+    actor.shutdown().await.unwrap();
+}
+
+// =============================================================================
+// 12. Configurable context handoff thresholds & non-prefix feature updates
+// =============================================================================
+
+#[tokio::test]
+async fn configurable_handoff_thresholds_override_model_context_and_reset_without_busting_prefix() {
+    let mut cfg = ContextAssemblyConfig::default();
+    cfg.model_window = 200_000;
+    let mut engine = TowerEngine::new(cfg);
+
+    // Default routed model context uses 0.50 / 0.65 / 0.75.
+    engine.update_model_context(Some(200_000), 0);
+    assert!((engine.config().limits.thresholds.urge - 0.65).abs() < 1e-9);
+    assert!((engine.config().limits.thresholds.force - 0.75).abs() < 1e-9);
+
+    // User-configured thresholds override update_model_context cleanly.
+    engine.set_feature_handoff_thresholds(Some(72), Some(88));
+    engine.update_model_context(Some(200_000), 0);
+    assert!((engine.config().limits.thresholds.urge - 0.72).abs() < 1e-9);
+    assert!((engine.config().limits.thresholds.force - 0.88).abs() < 1e-9);
+    assert!(engine.config().limits.thresholds.hint < engine.config().limits.thresholds.urge);
+
+    // Resetting both to None restores routed default thresholds.
+    engine.set_feature_handoff_thresholds(None, None);
+    engine.update_model_context(Some(200_000), 0);
+    assert!((engine.config().limits.thresholds.urge - 0.65).abs() < 1e-9);
+    assert!((engine.config().limits.thresholds.force - 0.75).abs() < 1e-9);
+
+    // Live actor feature updates for handoff thresholds / image_ttl_turns / enable_tier2_preflight
+    // must NOT invalidate the frozen epoch prefix_blake3!
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_scripts([FakeStepScript::text("t1"), FakeStepScript::text("t2")]);
+    let actor = SessionActorHandle::spawn(
+        SessionActorConfig::new(
+            SessionId::new("cfg-thresholds-prefix"),
+            HarnessFeatures::ultra_saver(),
+            router_config("cfg-thresholds-prefix", Tier::Med),
+        )
+        .with_context_config(ContextAssemblyConfig::default().with_auto_handoff_on_force(false)),
+        backend.clone(),
+        Arc::new(FakeToolRunner::new()),
+    )
+    .unwrap();
+
+    actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
+    let prefix_before = actor
+        .assemble_current_context(vec![], vec![])
+        .await
+        .unwrap()
+        .prefix_blob;
+    let mut updated = HarnessFeatures::ultra_saver();
+    updated.handoff_soft_remind_percent = Some(70);
+    updated.handoff_force_percent = Some(85);
+    updated.image_ttl_turns = 5;
+    updated.enable_tier2_preflight = true;
+    actor.update_features(updated).await.unwrap();
+    let prefix_after = actor
+        .assemble_current_context(vec![], vec![])
+        .await
+        .unwrap()
+        .prefix_blob;
+    actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        prefix_before, prefix_after,
+        "tuning handoff thresholds, image_ttl_turns, or enable_tier2_preflight must not bust prefix_blake3"
+    );
+    assert_eq!(
+        reqs[0].system_layers, reqs[1].system_layers,
+        "tuning non-prefix features must keep system_layers byte-identical"
     );
     actor.shutdown().await.unwrap();
 }

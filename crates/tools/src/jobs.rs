@@ -625,8 +625,13 @@ impl JobRegistry {
         if entry.record.state.is_terminal() || entry.cancel.is_cancelled() { return Ok(false); }
         let execution = entry.cancel.execution.clone();
         let mut execution = execution.as_ref().map(|e| e.0.lock().unwrap());
-        if reason == "user_steer" && execution.as_ref().is_none_or(|e| e.steer_blocked || e.protection > 0
-            || !matches!(e.phase, ExecutionPhase::RunningUntil(deadline) if Instant::now() < deadline)) {
+        if matches!(reason, "user_steer" | "hot_update")
+            && execution.as_ref().is_none_or(|e| {
+                e.steer_blocked
+                    || e.protection > 0
+                    || !matches!(e.phase, ExecutionPhase::RunningUntil(deadline) if Instant::now() < deadline)
+            })
+        {
             return Ok(false);
         }
         if let Some(execution) = &execution {
@@ -636,9 +641,9 @@ impl JobRegistry {
                 _ => {}
             }
         }
-        // The user-steer safety check shares a lock with nested permission and
+        // The user-steer / hot-update safety check shares a lock with nested permission and
         // file-transaction admission until ownership is durable.
-        if reason != "user_steer" { execution = None; }
+        if !matches!(reason, "user_steer" | "hot_update") { execution = None; }
         let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else { return Ok(false); };
         {
             let sid = ctx.session_id.to_string();
@@ -658,7 +663,9 @@ impl JobRegistry {
             })?;
             if !persisted { return Ok(false); }
         }
-        if let Some(execution) = execution.as_mut() { execution.steered = true; }
+        if reason == "user_steer" {
+            if let Some(execution) = execution.as_mut() { execution.steered = true; }
+        }
         drop(execution);
         if let Some(execution) = &entry.cancel.execution {
             let mut state = execution.0.lock().unwrap();

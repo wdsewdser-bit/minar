@@ -10,6 +10,7 @@ use harness_types::features::HarnessFeatures;
 use harness_types::ids::{CheckpointId, MessageId};
 use serde::{Deserialize, Serialize};
 
+use crate::skeletal_tower::fold_expired_images;
 use crate::{normalize_message, normalize_newlines};
 
 /// 自动标记微事务起点（is_tx_start）的探查 + 思考累计 Token 阈值（SPEC 4.4）。
@@ -362,6 +363,16 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
 
     if !inserted_squash {
         rewound_messages.push(synth_squash);
+    }
+
+    // At compaction boundary (Rewind-Squash), fold expired unpinned images strictly outside the
+    // frozen `is_in_prefix` segment so prompt-cache prefix bytes stay intact while reclaimed
+    // interval/suffix messages still honor `image_ttl_turns`.
+    let folded_snapshot = fold_expired_images(&rewound_messages, input.features.image_ttl_turns);
+    for (msg, folded) in rewound_messages.iter_mut().zip(folded_snapshot.into_iter()) {
+        if !is_in_prefix(msg) {
+            *msg = folded;
+        }
     }
 
     SquashOutcome::Executed {

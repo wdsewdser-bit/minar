@@ -156,6 +156,12 @@ impl SessionActorHandle {
             None
         };
         let mut tower_engine = tower_engine;
+        if let Some(engine) = &mut tower_engine {
+            engine.set_feature_handoff_thresholds(
+                config.features.handoff_soft_remind_percent,
+                config.features.handoff_force_percent,
+            );
+        }
         if let (Some(engine), Some(schema)) = (&mut tower_engine, config.delegation_tools_schema) {
             engine.configure_delegation(schema);
         }

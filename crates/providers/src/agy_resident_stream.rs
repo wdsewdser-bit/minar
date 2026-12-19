@@ -338,14 +338,27 @@ pub(super) async fn run_resident_turn_attempt(
         launch.conversation = Some(ready.cid.clone());
         all.get_mut(sid).unwrap().launch = launch.clone();
     }
-    let mut transcript = IncrementalTranscriptReader::new();
-    let mut baseline = config.brain_dir.as_deref().and_then(|dir| {
-        transcript.turn_start(dir, &ready.cid).or_else(|| {
-            (new_conversation && !super::transcript_file_path(dir, &ready.cid).exists())
-                .then_some(0)
-        })
-    });
+    let (transcript, mut baseline) = match config.brain_dir.clone() {
+        Some(dir) => {
+            let cid = ready.cid.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut reader = IncrementalTranscriptReader::new();
+                let baseline = reader.turn_start(&dir, &cid).or_else(|| {
+                    (new_conversation && !super::transcript_file_path(&dir, &cid).exists())
+                        .then_some(0)
+                });
+                (reader, baseline)
+            })
+            .await
+            .unwrap_or_else(|_| (IncrementalTranscriptReader::new(), None))
+        }
+        None => (IncrementalTranscriptReader::new(), None),
+    };
     let generation = transcript.generation;
+    let mut transcript = Some(transcript);
+    let mut transcript_poll: Option<
+        tokio::task::JoinHandle<(IncrementalTranscriptReader, usize)>,
+    > = None;
     let mut emitted_thought = std::collections::HashSet::new();
     let mut parser = AgyStreamParser::new(model, version, None);
     parser.saw_init = true;
@@ -391,10 +404,37 @@ pub(super) async fn run_resident_turn_attempt(
                 return FailedAfterDispatch("AGY resident idle after acknowledgment; no result".into());
             },
             line = ready.process.stdout.recv() => Some(line),
-            _ = tick.tick(), if baseline.is_some() => {
-                let previous = transcript.steps.len();
-                emit_thoughts(config, &mut transcript, &mut baseline, generation, &ready.cid, prompt, &mut emitted_thought, events);
-                if transcript.steps.len() > previous { idle = tokio::time::Instant::now() + config.idle_timeout; }
+            _ = tick.tick(), if baseline.is_some() && transcript_poll.is_none() => {
+                if let (Some(dir), Some(mut reader)) = (config.brain_dir.clone(), transcript.take()) {
+                    let cid = ready.cid.clone();
+                    let previous = reader.steps.len();
+                    transcript_poll = Some(tokio::task::spawn_blocking(move || {
+                        reader.refresh(&dir, &cid);
+                        (reader, previous)
+                    }));
+                }
+                continue;
+            },
+            polled = async {
+                transcript_poll.as_mut().expect("checked by guard").await
+            }, if transcript_poll.is_some() => {
+                transcript_poll = None;
+                if let Ok((reader, previous)) = polled {
+                    emit_thoughts_from_reader(
+                        &reader,
+                        &mut baseline,
+                        generation,
+                        prompt,
+                        &mut emitted_thought,
+                        events,
+                    );
+                    if reader.steps.len() > previous {
+                        idle = tokio::time::Instant::now() + config.idle_timeout;
+                    }
+                    transcript = Some(reader);
+                } else {
+                    baseline = None;
+                }
                 continue;
             },
         };
@@ -451,16 +491,33 @@ pub(super) async fn run_resident_turn_attempt(
             continue;
         }
         if kind == "result" {
-            emit_thoughts(
-                config,
-                &mut transcript,
-                &mut baseline,
-                generation,
-                &ready.cid,
-                prompt,
-                &mut emitted_thought,
-                events,
-            );
+            if let Some(handle) = transcript_poll.take() {
+                if let Ok((reader, _)) = handle.await {
+                    transcript = Some(reader);
+                }
+            }
+            if let (Some(_start), Some(dir), Some(mut reader)) = (
+                baseline,
+                config.brain_dir.clone(),
+                transcript.take(),
+            ) {
+                let cid = ready.cid.clone();
+                if let Ok(reader) = tokio::task::spawn_blocking(move || {
+                    reader.refresh(&dir, &cid);
+                    reader
+                })
+                .await
+                {
+                    emit_thoughts_from_reader(
+                        &reader,
+                        &mut baseline,
+                        generation,
+                        prompt,
+                        &mut emitted_thought,
+                        events,
+                    );
+                }
+            }
             if body["status"] != "SUCCESS" {
                 let detail = body["error"]
                     .as_str()
@@ -501,21 +558,17 @@ pub(super) async fn run_resident_turn_attempt(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_thoughts(
-    config: &AgyBridgeConfig,
-    reader: &mut IncrementalTranscriptReader,
+fn emit_thoughts_from_reader(
+    reader: &IncrementalTranscriptReader,
     baseline: &mut Option<usize>,
     generation: u64,
-    cid: &str,
     prompt: &str,
     seen: &mut std::collections::HashSet<u64>,
     events: &mpsc::UnboundedSender<Result<BackendEvent, ProviderError>>,
 ) {
-    let Some((start, dir)) = baseline.zip(config.brain_dir.as_deref()) else {
+    let Some(start) = *baseline else {
         return;
     };
-    reader.refresh(dir, cid);
     if reader.generation != generation {
         *baseline = None;
         return;

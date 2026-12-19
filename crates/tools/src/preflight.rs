@@ -848,6 +848,16 @@ pub trait PreflightChecker: Send + Sync + 'static {
         None
     }
 
+    /// Optionally return a reporting checker with explicit Tier 2 compile preflight toggle.
+    fn reporting_files_with_tier2(
+        &self,
+        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
+        enable_tier2: bool,
+    ) -> Option<Arc<dyn PreflightChecker>> {
+        let _ = enable_tier2;
+        self.reporting_files(files)
+    }
+
     /// No configured compiler is NotRun, not a configured check that skipped or timed out.
     /// Existing injected checkers implement check_tier2 and remain enabled by default.
     fn has_tier2(&self) -> bool {
@@ -983,6 +993,17 @@ impl PreflightChecker for SyntaxPreflightChecker {
             &Arc::new(Mutex::new(Vec::new())),
             &cancel,
         ))
+    }
+
+    fn reporting_files_with_tier2(
+        &self,
+        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
+        enable_tier2: bool,
+    ) -> Option<Arc<dyn PreflightChecker>> {
+        let mut cloned = self.clone();
+        cloned.file_results = Some(files);
+        cloned.enable_tier2_compile = self.enable_tier2_compile || enable_tier2;
+        Some(Arc::new(cloned))
     }
 
     fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
@@ -1158,6 +1179,18 @@ impl PreflightChecker for DefaultPreflightChecker {
     ) -> Option<Arc<dyn PreflightChecker>> {
         Some(Arc::new(SyntaxPreflightChecker {
             file_results: Some(files),
+            ..Default::default()
+        }))
+    }
+
+    fn reporting_files_with_tier2(
+        &self,
+        files: Arc<Mutex<HashMap<String, PreflightStatus>>>,
+        enable_tier2: bool,
+    ) -> Option<Arc<dyn PreflightChecker>> {
+        Some(Arc::new(SyntaxPreflightChecker {
+            file_results: Some(files),
+            enable_tier2_compile: enable_tier2,
             ..Default::default()
         }))
     }
@@ -2540,5 +2573,21 @@ src/util.ts:22:3 - error TS2304: Cannot find name 'missing'.
             "{:?}",
             fail.diagnostics
         );
+    }
+
+    #[test]
+    fn reporting_files_with_tier2_toggles_tier2_on_demand() {
+        let map = || Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let base = DefaultPreflightChecker::default();
+        assert!(!base.has_tier2());
+        let with_off = base.reporting_files_with_tier2(map(), false).unwrap();
+        assert!(!with_off.has_tier2());
+        let with_on = base.reporting_files_with_tier2(map(), true).unwrap();
+        assert!(with_on.has_tier2());
+
+        let syntax = SyntaxPreflightChecker::default();
+        assert!(!syntax.has_tier2());
+        let syntax_on = syntax.reporting_files_with_tier2(map(), true).unwrap();
+        assert!(syntax_on.has_tier2());
     }
 }

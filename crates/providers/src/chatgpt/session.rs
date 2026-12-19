@@ -278,26 +278,70 @@ impl ChatGptSession {
         }
     }
 
+    async fn store_index_async(&self, index: AccountIndex) -> Result<(), AuthError> {
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || storage.store_index(&index))
+            .await
+            .map_err(|_| AuthError::KeyringUnavailable)?
+    }
+
+    async fn slot_load_async(&self, slot_name: String) -> Result<Option<TokenSet>, AuthError> {
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || storage.slot(&slot_name)?.load())
+            .await
+            .map_err(|_| AuthError::KeyringUnavailable)?
+    }
+
+    async fn slot_store_async(&self, slot_name: String, tokens: TokenSet) -> Result<(), AuthError> {
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || storage.slot(&slot_name)?.store(&tokens))
+            .await
+            .map_err(|_| AuthError::KeyringUnavailable)?
+    }
+
+    async fn slot_delete_async(&self, slot_name: String) -> Result<(), AuthError> {
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || storage.slot(&slot_name)?.delete())
+            .await
+            .map_err(|_| AuthError::KeyringUnavailable)?
+    }
+
     // Called with operation held. A pre-index installation stays in its original slot.
-    fn load(&self) -> Result<(), AuthError> {
+    async fn load(&self) -> Result<(), AuthError> {
         if self.loaded.load(Ordering::Acquire) { return Ok(()); }
-        let mut accounts = Accounts::default();
-        if let Some(index) = self.storage.load_index()? {
-            accounts.auto_rotate = index.auto_rotate;
-            accounts.fast_mode = index.fast_mode;
-            for record in index.accounts {
-                if let Some(mut tokens) = self.storage.slot(&record.slot)?.load()? {
-                    native::recover_identity(&mut tokens);
-                    accounts.entries.push(self.account(&tokens, record)?);
+        let storage = Arc::clone(&self.storage);
+        let loaded_from_vault = tokio::task::spawn_blocking(move || -> Result<_, AuthError> {
+            if let Some(index) = storage.load_index()? {
+                let mut entries = Vec::with_capacity(index.accounts.len());
+                for record in index.accounts {
+                    if let Some(mut tokens) = storage.slot(&record.slot)?.load()? {
+                        native::recover_identity(&mut tokens);
+                        entries.push((tokens, record));
+                    }
                 }
+                Ok(Some((index.auto_rotate, index.fast_mode, index.active, entries)))
+            } else if let Some(mut tokens) = storage.slot(CURRENT_SLOT)?.load()? {
+                native::recover_identity(&mut tokens);
+                let record = Self::record(&tokens, CURRENT_SLOT.into(), None);
+                let active = Some(record.key.clone());
+                Ok(Some((false, FastMode::default(), active, vec![(tokens, record)])))
+            } else {
+                Ok(None)
             }
-            accounts.active = index.active.filter(|key| accounts.entries.iter().any(|a| &a.record.key == key))
+        })
+        .await
+        .map_err(|_| AuthError::KeyringUnavailable)??;
+
+        let mut accounts = Accounts::default();
+        if let Some((auto_rotate, fast_mode, active, entries)) = loaded_from_vault {
+            accounts.auto_rotate = auto_rotate;
+            accounts.fast_mode = fast_mode;
+            for (tokens, record) in entries {
+                accounts.entries.push(self.account(&tokens, record)?);
+            }
+            accounts.active = active
+                .filter(|key| accounts.entries.iter().any(|a| &a.record.key == key))
                 .or_else(|| accounts.entries.first().map(|a| a.record.key.clone()));
-        } else if let Some(mut tokens) = self.storage.slot(CURRENT_SLOT)?.load()? {
-            native::recover_identity(&mut tokens);
-            let record = Self::record(&tokens, CURRENT_SLOT.into(), None);
-            accounts.active = Some(record.key.clone());
-            accounts.entries.push(self.account(&tokens, record)?);
         }
         {
             let mut guard = self.accounts.lock().unwrap();
@@ -569,12 +613,12 @@ impl ChatGptSession {
     /// metadata round trip. The actual send still authenticates normally.
     pub async fn local_account_ready(&self) -> bool {
         let _op = self.operation.lock().await;
-        self.load().is_ok() && (self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire)) || self.can_rotate_to_another_account())
+        self.load().await.is_ok() && (self.active().is_ok_and(|a| !a.needs_login.load(Ordering::Acquire)) || self.can_rotate_to_another_account())
     }
 
     pub async fn status(&self) -> Result<Value, AuthError> {
         let _op = self.operation.lock().await;
-        self.load()?;
+        self.load().await?;
         self.request_usage();
         let accounts = self.accounts.lock().unwrap();
         let now = quota_now_ms();
@@ -639,7 +683,7 @@ impl ChatGptSession {
         // and catalog I/O. Never publish a late response after a switch/relogin.
         let (account, epoch) = {
             let _op = self.operation.lock().await;
-            self.load()?;
+            self.load().await?;
             let account = self.active()?;
             (account, self.discovery_epoch.fetch_add(1, Ordering::AcqRel) + 1)
         };
@@ -727,7 +771,7 @@ impl ChatGptSession {
 
     // Legacy login/import replaces the active slot. Add never replaces an account.
     async fn install(&self, tokens: TokenSet, add: bool) -> Result<(), AuthError> {
-        self.load()?;
+        self.load().await?;
         let (mut index, old) = {
             let accounts = self.accounts.lock().unwrap();
             let old = if add { None } else { accounts.active().cloned() };
@@ -757,14 +801,16 @@ impl ChatGptSession {
         let position = old.as_ref().and_then(|old| index.accounts.iter().position(|a| a.key == old.record.key));
         if let Some(i) = position { index.accounts[i] = record; } else { index.accounts.push(record); }
         if !add || index.active.is_none() { index.active = Some(account.record.key.clone()); }
-        let slot = self.storage.slot(&account.record.slot)?;
+        let slot_name = account.record.slot.clone();
         let replaces_slot = old.as_ref().is_some_and(|old| old.record.slot == account.record.slot);
         if replaces_slot {
             if let Some(old) = &old { old.auth.invalidate().await; }
         }
-        slot.store(&tokens)?;
-        if let Err(error) = self.storage.store_index(&index) {
-            if !replaces_slot { let _ = slot.delete(); }
+        self.slot_store_async(slot_name.clone(), tokens).await?;
+        let index_len = index.accounts.len();
+        let next_active = index.active.clone();
+        if let Err(error) = self.store_index_async(index).await {
+            if !replaces_slot { let _ = self.slot_delete_async(slot_name).await; }
             return Err(error);
         }
         if !replaces_slot {
@@ -773,49 +819,64 @@ impl ChatGptSession {
         {
             let mut accounts = self.accounts.lock().unwrap();
             if let Some(i) = position { accounts.entries[i] = account; } else { accounts.entries.push(account); }
-            accounts.active = index.active;
+            accounts.active = next_active;
         }
-        if !add || index.accounts.len() == 1 { self.clear_models(); }
-        if let Some(old) = old.filter(|_| !replaces_slot) { self.storage.slot(&old.record.slot)?.delete()?; }
+        if !add || index_len == 1 { self.clear_models(); }
+        if let Some(old) = old.filter(|_| !replaces_slot) {
+            self.slot_delete_async(old.record.slot.clone()).await?;
+        }
         Ok(())
     }
 
     pub async fn switch_account(&self, key: &str) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        self.load()?;
-        let mut accounts = self.accounts.lock().unwrap();
-        let position = accounts.entries.iter().position(|a| a.record.key == key).ok_or(AuthError::AccountNotFound)?;
-        let changed = accounts.active.as_deref() != Some(key);
-        if !changed && accounts.entries[position].record.cooldown.is_none() { return Ok(()); }
-        let mut index = accounts.index();
-        index.active = Some(key.to_owned());
-        index.accounts[position].cooldown = None;
-        self.storage.store_index(&index)?;
-        accounts.active = index.active;
-        accounts.entries[position].record.cooldown = None;
+        self.load().await?;
+        let (position, changed, index) = {
+            let accounts = self.accounts.lock().unwrap();
+            let position = accounts.entries.iter().position(|a| a.record.key == key).ok_or(AuthError::AccountNotFound)?;
+            let changed = accounts.active.as_deref() != Some(key);
+            if !changed && accounts.entries[position].record.cooldown.is_none() { return Ok(()); }
+            let mut index = accounts.index();
+            index.active = Some(key.to_owned());
+            index.accounts[position].cooldown = None;
+            (position, changed, index)
+        };
+        let next_active = index.active.clone();
+        self.store_index_async(index).await?;
+        {
+            let mut accounts = self.accounts.lock().unwrap();
+            accounts.active = next_active;
+            accounts.entries[position].record.cooldown = None;
+        }
         if changed { self.clear_models(); }
         Ok(())
     }
 
     pub async fn set_auto_rotate(&self, enabled: bool) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        self.load()?;
-        let mut accounts = self.accounts.lock().unwrap();
-        let mut index = accounts.index();
-        index.auto_rotate = enabled;
-        self.storage.store_index(&index)?;
-        accounts.auto_rotate = enabled;
+        self.load().await?;
+        let index = {
+            let accounts = self.accounts.lock().unwrap();
+            let mut index = accounts.index();
+            index.auto_rotate = enabled;
+            index
+        };
+        self.store_index_async(index).await?;
+        self.accounts.lock().unwrap().auto_rotate = enabled;
         Ok(())
     }
 
     pub async fn set_fast_mode(&self, mode: FastMode) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        self.load()?;
-        let mut accounts = self.accounts.lock().unwrap();
-        let mut index = accounts.index();
-        index.fast_mode = mode;
-        self.storage.store_index(&index)?;
-        accounts.fast_mode = mode;
+        self.load().await?;
+        let index = {
+            let accounts = self.accounts.lock().unwrap();
+            let mut index = accounts.index();
+            index.fast_mode = mode;
+            index
+        };
+        self.store_index_async(index).await?;
+        self.accounts.lock().unwrap().fast_mode = mode;
         Ok(())
     }
 
@@ -832,22 +893,28 @@ impl ChatGptSession {
     // Called only at the start of a turn that already needs a fresh cache.
     pub async fn rotate_at_cache_boundary(&self) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        self.load()?;
-        let mut accounts = self.accounts.lock().unwrap();
-        if !accounts.auto_rotate { return Ok(()); }
-        let now = quota_now_ms();
-        let Some(active) = accounts.active() else { return Ok(()); };
-        // Running on credits: go back to a subscription account as soon as one has quota again.
-        let back = if Self::on_credits(&accounts, active, now) { accounts.alternate_subscription(active, now) } else { None };
-        let used = active.usage_pressure(now).filter(|used| *used >= 90.0);
-        if used.is_none() && back.is_none() { return Ok(()); }
-        if let Some(next) = back.or_else(|| accounts.alternate(active, now)
-            .filter(|a| a.usage_pressure(now).is_some_and(|pressure| used.is_some_and(|used| pressure < used))))
-        {
-            let mut index = accounts.index();
-            index.active = Some(next.record.key.clone());
-            self.storage.store_index(&index)?;
-            accounts.active = index.active;
+        self.load().await?;
+        let index = {
+            let accounts = self.accounts.lock().unwrap();
+            if !accounts.auto_rotate { return Ok(()); }
+            let now = quota_now_ms();
+            let Some(active) = accounts.active() else { return Ok(()); };
+            // Running on credits: go back to a subscription account as soon as one has quota again.
+            let back = if Self::on_credits(&accounts, active, now) { accounts.alternate_subscription(active, now) } else { None };
+            let used = active.usage_pressure(now).filter(|used| *used >= 90.0);
+            if used.is_none() && back.is_none() { return Ok(()); }
+            back.or_else(|| accounts.alternate(active, now)
+                .filter(|a| a.usage_pressure(now).is_some_and(|pressure| used.is_some_and(|used| pressure < used))))
+                .map(|next| {
+                    let mut index = accounts.index();
+                    index.active = Some(next.record.key.clone());
+                    index
+                })
+        };
+        if let Some(index) = index {
+            let next_active = index.active.clone();
+            self.store_index_async(index).await?;
+            self.accounts.lock().unwrap().active = next_active;
             self.rotated();
         }
         Ok(())
@@ -855,26 +922,33 @@ impl ChatGptSession {
 
     async fn replacement_for(&self, bound: &Account) -> Result<Option<Account>, ProviderError> {
         let _op = self.operation.lock().await;
-        let mut accounts = self.accounts.lock().unwrap();
-        let now = quota_now_ms();
-        if !accounts.auto_rotate { return Ok(None); }
-        let Some(current) = accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &bound.auth)) else {
-            return Err(provider_error(AuthError::LoginRequired));
+        let (next, index) = {
+            let accounts = self.accounts.lock().unwrap();
+            let now = quota_now_ms();
+            if !accounts.auto_rotate { return Ok(None); }
+            let Some(current) = accounts.entries.iter().find(|a| Arc::ptr_eq(&a.auth, &bound.auth)) else {
+                return Err(provider_error(AuthError::LoginRequired));
+            };
+            if current.eligible(now) { return Ok(None); }
+            // Out of subscription quota: stay on credits unless a subscription account has recovered.
+            if accounts.credits_fallback && current.credits_ok(now) && accounts.alternate_subscription(current, now).is_none() {
+                return Ok(None);
+            }
+            let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
+            if current.needs_login.load(Ordering::Acquire) {
+                eprintln!("[chatgpt] 当前账号需要重新登录，已跳过并切换至可用账号");
+            }
+            let index = (accounts.active.as_ref() == Some(&bound.record.key)).then(|| {
+                let mut index = accounts.index();
+                index.active = Some(next.record.key.clone());
+                index
+            });
+            (next, index)
         };
-        if current.eligible(now) { return Ok(None); }
-        // Out of subscription quota: stay on credits unless a subscription account has recovered.
-        if accounts.credits_fallback && current.credits_ok(now) && accounts.alternate_subscription(current, now).is_none() {
-            return Ok(None);
-        }
-        let next = accounts.alternate(current, now).cloned().ok_or_else(|| accounts.all_cooling(now))?;
-        if current.needs_login.load(Ordering::Acquire) {
-            eprintln!("[chatgpt] 当前账号需要重新登录，已跳过并切换至可用账号");
-        }
-        if accounts.active.as_ref() == Some(&bound.record.key) {
-            let mut index = accounts.index();
-            index.active = Some(next.record.key.clone());
-            self.storage.store_index(&index).map_err(provider_error)?;
-            accounts.active = index.active;
+        if let Some(index) = index {
+            let next_active = index.active.clone();
+            self.store_index_async(index).await.map_err(provider_error)?;
+            self.accounts.lock().unwrap().active = next_active;
             self.rotated();
         }
         Ok(Some(next))
@@ -886,33 +960,47 @@ impl ChatGptSession {
             .is_some_and(|value| value["quota_exhausted"] == true) { return Ok(None); }
         self.deny_credits(failed, message, *retry_after_ms);
         let _op = self.operation.lock().await;
-        let mut accounts = self.accounts.lock().unwrap();
-        if !accounts.auto_rotate { return Ok(None); }
-        let Some(position) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &failed.auth)) else { return Ok(None); };
-        let now = quota_now_ms();
-        let reset = crate::quota_reset_from_message(message, now)
-            .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
-            .or_else(|| failed.quota_reset(now));
-        let cooldown = Cooldown::from_reset(now, reset, accounts.entries[position].record.cooldown);
-        let mut index = accounts.index();
-        index.accounts[position].cooldown = Some(cooldown);
-        let next = accounts.alternate(failed, now).cloned();
-        if accounts.active.as_deref() == Some(failed.record.key.as_str()) {
-            if let Some(a) = &next { index.active = Some(a.record.key.clone()); }
-        }
-        self.storage.store_index(&index).map_err(provider_error)?;
-        accounts.entries[position].record.cooldown = Some(cooldown);
-        if accounts.active != index.active {
-            accounts.active = index.active;
+        let (position, now, cooldown, index, next) = {
+            let accounts = self.accounts.lock().unwrap();
+            if !accounts.auto_rotate { return Ok(None); }
+            let Some(position) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &failed.auth)) else { return Ok(None); };
+            let now = quota_now_ms();
+            let reset = crate::quota_reset_from_message(message, now)
+                .or_else(|| retry_after_ms.and_then(|ms| i64::try_from(ms).ok()).filter(|ms| *ms > 0).and_then(|ms| now.checked_add(ms)))
+                .or_else(|| failed.quota_reset(now));
+            let cooldown = Cooldown::from_reset(now, reset, accounts.entries[position].record.cooldown);
+            let mut index = accounts.index();
+            index.accounts[position].cooldown = Some(cooldown);
+            let next = accounts.alternate(failed, now).cloned();
+            if accounts.active.as_deref() == Some(failed.record.key.as_str()) {
+                if let Some(a) = &next { index.active = Some(a.record.key.clone()); }
+            }
+            (position, now, cooldown, index, next)
+        };
+        let next_active = index.active.clone();
+        self.store_index_async(index).await.map_err(provider_error)?;
+        let (rotated, all_cooling) = {
+            let mut accounts = self.accounts.lock().unwrap();
+            accounts.entries[position].record.cooldown = Some(cooldown);
+            let rotated = if accounts.active != next_active {
+                accounts.active = next_active;
+                true
+            } else {
+                false
+            };
+            let all_cooling = next.is_none().then(|| accounts.all_cooling(now));
+            (rotated, all_cooling)
+        };
+        if rotated {
             self.rotated();
         }
-        if next.is_none() { return Err(accounts.all_cooling(now)); }
+        if let Some(err) = all_cooling { return Err(err); }
         Ok(next.filter(|_| retry))
     }
 
     pub async fn delete_account(&self, key: &str) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
-        self.load()?;
+        self.load().await?;
         self.delete_locked(key).await
     }
 
@@ -925,15 +1013,16 @@ impl ChatGptSession {
         index.accounts.retain(|a| a.key != key);
         let was_active = index.active.as_deref() == Some(key);
         if was_active { index.active = index.accounts.first().map(|a| a.key.clone()); }
-        self.storage.store_index(&index)?;
+        let next_active = index.active.clone();
+        self.store_index_async(index).await?;
         {
             let mut accounts = self.accounts.lock().unwrap();
             accounts.entries.retain(|a| a.record.key != key);
-            accounts.active = index.active;
+            accounts.active = next_active;
         }
         account.auth.invalidate().await;
         if was_active { self.clear_models(); }
-        self.storage.slot(&account.record.slot)?.delete()
+        self.slot_delete_async(account.record.slot.clone()).await
     }
     pub async fn import_codex(&self) -> Result<(), AuthError> {
         let _op = self.operation.lock().await;
@@ -960,7 +1049,7 @@ impl ChatGptSession {
         let _op = self.operation.lock().await;
         self.cancel();
         *self.login_state.lock().unwrap() = "idle".into();
-        self.load()?;
+        self.load().await?;
         let key = self.accounts.lock().unwrap().active.clone();
         if let Some(key) = key { self.delete_locked(&key).await?; }
         Ok(())
@@ -1058,10 +1147,13 @@ impl ChatGptSession {
             fn refresh(&self, _: TokenSet) -> BoxFuture<Result<TokenSet, AuthError>> { Box::pin(async { Err(AuthError::LoginRequired) }) }
         }
         let _op = self.operation.lock().await;
-        self.load()?;
-        let accounts = self.accounts.lock().unwrap();
-        for mut account in accounts.entries.iter().filter(|a| a.is_team()).cloned() {
-            let Some(tokens) = self.storage.slot(&account.record.slot)?.load()? else { continue };
+        self.load().await?;
+        let team_accounts: Vec<Account> = {
+            let accounts = self.accounts.lock().unwrap();
+            accounts.entries.iter().filter(|a| a.is_team()).cloned().collect()
+        };
+        for mut account in team_accounts {
+            let Some(tokens) = self.slot_load_async(account.record.slot.clone()).await? else { continue };
             if tokens.expires_at_secs <= auth::unix_now() + 180 { continue; }
             account.auth = Arc::new(AuthManager::new(true, native::ISSUER.into(), tokens.account_id.clone(), Arc::new(ReadOnly(tokens)), Arc::new(NoRefresh))?);
             let isolated = Arc::new(Self { accounts: Mutex::new(Accounts {
@@ -1376,12 +1468,20 @@ impl RequestProvider for SessionProvider {
             if !persistent && account.record.cooldown.is_some_and(|c| c.estimated) {
                 // Clear only this account's expired estimate, never a newer concurrent rejection.
                 let _op = session.operation.lock().await;
-                let mut accounts = session.accounts.lock().unwrap();
-                if let Some(i) = accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &account.auth)
-                    && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms())) {
-                    let mut index = accounts.index();
-                    index.accounts[i].cooldown = None;
-                    if session.storage.store_index(&index).is_ok() { accounts.entries[i].record.cooldown = None; }
+                let candidate = {
+                    let accounts = session.accounts.lock().unwrap();
+                    accounts.entries.iter().position(|a| Arc::ptr_eq(&a.auth, &account.auth)
+                        && a.record.cooldown.is_some_and(|c| c.estimated && c.until <= quota_now_ms()))
+                        .map(|i| {
+                            let mut index = accounts.index();
+                            index.accounts[i].cooldown = None;
+                            (i, index)
+                        })
+                };
+                if let Some((i, index)) = candidate {
+                    if session.store_index_async(index).await.is_ok() {
+                        session.accounts.lock().unwrap().entries[i].record.cooldown = None;
+                    }
                 }
             }
             account.needs_login.store(false, Ordering::Release);

@@ -145,15 +145,42 @@ impl JobRegistry {
         );
     }
 
+    /// Foreground bridge `bash` calls in a keeper-managed durable session also spawn
+    /// inside the keeper process broker so soft-wait/steer/hot-deploy promotion can
+    /// hand off the live process tree and byte cursors without killing the command
+    /// or stalling `-Hot` drain up to 600s.
+    pub fn keeper_for_promotable_bash(&self, id: &JobId) -> Option<Arc<dyn KeeperProcesses>> {
+        let host = self.keeper_processes.get()?;
+        if !self.has_durable_owner() {
+            return None;
+        }
+        self.jobs.lock().unwrap().get(id.as_str()).filter(|e| {
+            e.record.kind == JobKind::Exec
+                && e.origin_run.is_some()
+                && e.call_id.is_some()
+                && e.cancel.execution.is_some()
+        })?;
+        Some(host.clone())
+    }
+
+    /// Return whether `id` is a foreground bridge job backed by the keeper (`Exec` or `RunCode`)
+    /// that can safely yield/promote for a non-blocking hot switch.
+    pub fn is_hot_yieldable_job(&self, id: &JobId) -> bool {
+        self.keeper_for_promotable_bash(id).is_some()
+            || self.keeper_for_promotable_run_code(id).is_some()
+    }
+
     pub(crate) fn keeper_for_bash(&self, id: &JobId) -> Option<&Arc<dyn KeeperProcesses>> {
         let host = self.keeper_processes.get()?;
-        // Only the caller can select keeper ownership, before the process starts.
-        // Automatic promotion and steer do not change the local fast path.
-        self.jobs
-            .lock()
-            .unwrap()
-            .get(id.as_str())
-            .filter(|e| e.record.kind == JobKind::Exec && e.explicit_background)?;
+        let durable = self.has_durable_owner();
+        self.jobs.lock().unwrap().get(id.as_str()).filter(|e| {
+            e.record.kind == JobKind::Exec
+                && (e.explicit_background
+                    || (durable
+                        && e.origin_run.is_some()
+                        && e.call_id.is_some()
+                        && e.cancel.execution.is_some()))
+        })?;
         Some(host)
     }
 
@@ -277,12 +304,13 @@ mod routing_tests {
     }
 
     #[test]
-    fn keeper_bash_selects_explicit_background_only() {
+    fn keeper_bash_selects_explicit_background_and_promotable_foreground_bridge_bash() {
         let jobs = JobRegistry::new(None);
         let id = jobs.register_bridge_job(JobKind::Exec, "test".into(), CancelToken::new(), "run");
         let local = jobs.register_foreground_job(JobKind::Exec, "test", CancelToken::new());
         jobs.set_keeper_processes(Arc::new(Keeper));
         assert!(jobs.keeper_for_bash(&id).is_none());
+        assert!(jobs.keeper_for_promotable_bash(&id).is_none());
         jobs.jobs
             .lock()
             .unwrap()
@@ -291,7 +319,7 @@ mod routing_tests {
             .background = true;
         assert!(
             jobs.keeper_for_bash(&id).is_none(),
-            "automatic promotion never changes ownership"
+            "non-durable or unpromotable bridge job keeps local fast path"
         );
         jobs.jobs
             .lock()
@@ -301,5 +329,212 @@ mod routing_tests {
             .explicit_background = true;
         assert!(jobs.keeper_for_bash(&id).is_some());
         assert!(jobs.keeper_for_bash(&local).is_none());
+
+        // Durable managed session + bridge call + execution handle selects keeper for foreground bash.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(harness_store::StoreConfig::new(dir.path().join("store"))).unwrap();
+        let managed = JobRegistry::new(Some(store));
+        managed.attach_session(SessionId::new("sess-fg-bash"), None);
+        managed.set_keeper_processes(Arc::new(Keeper));
+        let fg_cancel = CancelToken::new().with_job_execution(JobExecution::default());
+        let fg_id = managed
+            .admit_bridge_call(
+                JobKind::Exec,
+                "cargo test".into(),
+                fg_cancel,
+                "run-1",
+                &CallId::new("call-bash-1"),
+            )
+            .unwrap();
+        assert!(managed.keeper_for_promotable_bash(&fg_id).is_some());
+        assert!(managed.keeper_for_bash(&fg_id).is_some());
+        assert!(managed.is_hot_yieldable_job(&fg_id));
+        let unmanaged_fg = managed.register_foreground_job(JobKind::Exec, "local", CancelToken::new());
+        assert!(managed.keeper_for_bash(&unmanaged_fg).is_none());
+        assert!(!managed.is_hot_yieldable_job(&unmanaged_fg));
+    }
+
+    struct StatefulKeeper {
+        exited: std::sync::atomic::AtomicBool,
+        forgotten: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeeperProcesses for StatefulKeeper {
+        fn spawn(&self, _: SpawnProcess) -> io::Result<ProcessStatus> {
+            Ok(ProcessStatus {
+                pid: 4242,
+                running: true,
+                exit_code: None,
+                timed_out: false,
+                endpoint: None,
+            })
+        }
+        fn status(&self, _: &str) -> io::Result<ProcessStatus> {
+            let done = self.exited.load(Ordering::Acquire);
+            Ok(ProcessStatus {
+                pid: 4242,
+                running: !done,
+                exit_code: done.then_some(0),
+                timed_out: false,
+                endpoint: None,
+            })
+        }
+        fn read(&self, _: &str, stream: OutputStream, offset: u64) -> io::Result<OutputChunk> {
+            let done = self.exited.load(Ordering::Acquire);
+            let data: &[u8] = match (stream, offset, done) {
+                (OutputStream::Stdout, 0, _) => b"part-1 ",
+                (OutputStream::Stdout, 7, true) => b"part-2\n",
+                (OutputStream::Stderr, 0, true) => b"warn\n",
+                _ => b"",
+            };
+            Ok(OutputChunk {
+                start: offset,
+                end: offset + data.len() as u64,
+                data: data.to_vec(),
+                eof: done
+                    && (matches!(stream, OutputStream::Stderr) || offset + data.len() as u64 >= 14),
+            })
+        }
+        fn stop(&self, id: &str) -> io::Result<ProcessStatus> {
+            self.status(id)
+        }
+        fn forget(&self, _: &str) -> io::Result<()> {
+            self.forgotten.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    fn seed_durable_run(store: &Store, sid: &str, run_id: &str) {
+        let wid = "ws-hot-bash";
+        let sid_s = sid.to_owned();
+        let run_s = run_id.to_owned();
+        store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES (?1,?2,?3,1)",
+                    (wid, "/tmp/ws", "/tmp/ws"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        store
+            .create_session(harness_store::CreateSessionRequest {
+                session_id: SessionId::new(sid),
+                workspace_id: harness_types::WorkspaceId::new(wid),
+                title: "hot-test".into(),
+                baseline_tier: harness_types::Tier::Low,
+                backend_id: "mock".into(),
+                model_id: "m".into(),
+                features_json: json!({}),
+                policy_json: json!({}),
+                settings_json: json!({}),
+                created_at_ms: 1,
+                event_id: EventId::new("ev-hot-sess"),
+                command: None,
+            })
+            .unwrap();
+        store
+            .write_with(move |tx, _| {
+                tx.execute(
+                    "INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms) VALUES (?1,?2,1,'low','mock','m','off','running','{}','{}',1)",
+                    (&run_s, &sid_s),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn promotable_foreground_bash_and_run_code_hot_update_handoff_clears_blockers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(harness_store::StoreConfig::new(dir.path().join("store"))).unwrap();
+        seed_durable_run(&store, "sess-hot-1", "run-hot-1");
+
+        let keeper = Arc::new(StatefulKeeper {
+            exited: std::sync::atomic::AtomicBool::new(false),
+            forgotten: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let jobs = JobRegistry::new(Some(store.clone()));
+        jobs.attach_session(SessionId::new("sess-hot-1"), None);
+        jobs.set_keeper_processes(keeper.clone());
+
+        // 1. Foreground bridge bash starts inside keeper and blocks hot deploy before promotion.
+        let bash_exec = JobExecution::default();
+        let bash_cancel = CancelToken::new().with_job_execution(bash_exec.clone());
+        let bash_id = jobs
+            .admit_bridge_call(
+                JobKind::Exec,
+                "sleep 30 && echo done".into(),
+                bash_cancel.clone(),
+                "run-hot-1",
+                &CallId::new("call-fg-bash"),
+            )
+            .unwrap();
+        assert!(jobs.is_hot_yieldable_job(&bash_id));
+        let mut kb = KeeperBash::start_nested(
+            dir.path(),
+            "echo test",
+            bash_id.clone(),
+            &crate::BashOptions::default(),
+            &harness_types::HarnessFeatures::default(),
+            keeper.as_ref(),
+            &bash_cancel,
+            None,
+        )
+        .unwrap();
+        assert!(kb.poll(keeper.as_ref(), &bash_cancel).unwrap().1.is_none());
+        jobs.track_keeper_bash(&bash_id, 4242, kb.slot());
+        let _bash_guard = bash_exec.start_until(Instant::now() + Duration::from_secs(60));
+
+        // While foreground (unpromoted), hot_job_blockers_except reports bash_id.
+        assert_eq!(jobs.hot_job_blockers_except(std::iter::empty()), vec![(bash_id.clone(), JobKind::Exec)]);
+
+        // Hot-deploy drain promotes foreground bash via hot_update -> blocker clears immediately!
+        assert!(jobs.promote_with_reason(&bash_id, "hot_update").unwrap());
+        assert!(!bash_exec.was_steered(), "hot_update must not set steered=true");
+        assert!(jobs.hot_job_blockers_except(std::iter::empty()).is_empty());
+
+        // Pause & serialize handoff on old brain, then adopt & finish on new brain.
+        let handoffs = jobs.pause_keeper_bash();
+        assert_eq!(handoffs.len(), 1);
+        let wire = serde_json::to_vec(&handoffs[0]).unwrap();
+        let decoded: KeeperBashHandoff = serde_json::from_slice(&wire).unwrap();
+
+        let new_jobs = JobRegistry::new(Some(store.clone()));
+        new_jobs.attach_session(SessionId::new("sess-hot-1"), None);
+        new_jobs.set_keeper_processes(keeper.clone());
+        decoded.prepare(keeper.as_ref()).unwrap();
+        let adopted = new_jobs.adopt_keeper_bash(decoded);
+        keeper.exited.store(true, Ordering::Release);
+        let res = adopted.collect(&new_jobs, &store).unwrap();
+        assert_eq!(res.exit_code, Some(0));
+        assert_eq!(res.stdout, "part-1 part-2\n");
+        assert_eq!(res.stderr, "warn\n");
+        assert_eq!(keeper.forgotten.load(Ordering::Acquire), 1);
+
+        // 2. Foreground promotable run_code respects protection/squash_transaction and clears blockers on hot_update.
+        let rc_exec = JobExecution::default();
+        let rc_cancel = CancelToken::new().with_job_execution(rc_exec.clone());
+        let rc_id = jobs
+            .admit_bridge_call(
+                JobKind::RunCode,
+                "run_code script".into(),
+                rc_cancel,
+                "run-hot-1",
+                &CallId::new("call-fg-rc"),
+            )
+            .unwrap();
+        assert!(jobs.keeper_for_promotable_run_code(&rc_id).is_some());
+        assert!(jobs.is_hot_yieldable_job(&rc_id));
+        let _rc_guard = rc_exec.start_until(Instant::now() + Duration::from_secs(60));
+
+        // While protected (e.g. mid-file-transaction / permission prompt), hot_update waits safely.
+        let prot = rc_exec.protect_from_steer();
+        assert!(!jobs.promote_with_reason(&rc_id, "hot_update").unwrap());
+        drop(prot);
+
+        // Once protection drops, hot_update promotes run_code and handoff clears blockers!
+        assert!(jobs.promote_with_reason(&rc_id, "hot_update").unwrap());
+        assert!(jobs.hot_job_blockers_except([&rc_id]).is_empty());
     }
 }

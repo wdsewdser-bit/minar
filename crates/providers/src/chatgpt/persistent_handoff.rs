@@ -48,7 +48,7 @@ impl ChatGptSession {
 
     pub async fn restore_hot_persistent(&self, run: &str, state: HotPersistentState) -> bool {
         let _op = self.operation.lock().await;
-        if self.current_account_key().is_none() && self.load().is_err() { return false; }
+        if self.current_account_key().is_none() && self.load().await.is_err() { return false; }
         if self.current_account_key().as_deref() != Some(state.account.as_str())
             || !(1..=86_400).contains(&state.policy.budget_seconds)
             || state.policy.refresh_seconds.is_some_and(|v| !(1..state.policy.budget_seconds).contains(&v)) {

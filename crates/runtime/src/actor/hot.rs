@@ -594,7 +594,7 @@ impl<B: RuntimeBackend, T: ToolRunner> SessionActor<B, T> {
                 if eligible {
                     let mut turn = self.active_turn.take().expect("checked");
                     turn.end_reason = Some("hot_deploy_continued".to_string());
-                    self.finish_turn(turn, RunStatus::Succeeded, None);
+                    self.finish_turn(turn, RunStatus::Succeeded, None).await;
                     let _ = reply.send(Ok(()));
                 } else {
                     let _ = reply.send(Err(RuntimeError::SessionBusy));

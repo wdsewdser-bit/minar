@@ -138,7 +138,7 @@ impl Settings {
             (*t, "provider")
         } else {
             (
-                explicit_ttl.unwrap_or(
+                explicit_ttl.filter(|&t| t > 0).unwrap_or(
                     if matches!(
                         kind,
                         "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge"
@@ -613,6 +613,7 @@ mod tests {
     fn precedence() {
         let mut s = Settings::default();
         assert_eq!(s.resolve("g", "m", "chatgpt", None).ttl_secs, 3600);
+        assert_eq!(s.resolve("g", "m", "chatgpt", Some(0)).ttl_secs, 3600);
         s.providers.insert("g".into(), 300);
         s.models
             .entry("g".into())

@@ -797,7 +797,7 @@ async fn multi_account_slots_dedup_switch_and_delete() {
     alice.chatgpt_account_user_id = Some("alice".into());
     let vault = MemoryVault::current(alice.clone());
     let s = ChatGptSession { storage: vault.clone(), ..Default::default() };
-    s.load().unwrap();
+    s.load().await.unwrap();
     let alice_key = ChatGptSession::key(&alice);
     assert!(vault.load_index().unwrap().is_none());
     let old = s.active().unwrap();
@@ -820,7 +820,7 @@ async fn multi_account_slots_dedup_switch_and_delete() {
     assert_eq!(s.quota_snapshot_for_key(&alice_key).unwrap().windows[0].used_percent, 34.0);
     assert_eq!(old.auth.access_token(auth::unix_now()).await.unwrap(), "synthetic-access");
     let reopened = ChatGptSession { storage: vault.clone(), ..Default::default() };
-    reopened.load().unwrap();
+    reopened.load().await.unwrap();
     assert_eq!(reopened.active().unwrap().record.key, bob_key);
     for account in &s.accounts.lock().unwrap().entries { account.usage_attempt.store(auth::unix_now(), Ordering::Release); }
     let status = s.status().await.unwrap();
@@ -929,7 +929,7 @@ async fn credits_fallback_survives_lazy_vault_load() {
     // Configured at server startup before the first lazy vault load.
     session.set_credits_fallback(true);
     assert!(session.accounts.lock().unwrap().credits_fallback);
-    session.load().unwrap();
+    session.load().await.unwrap();
     assert!(
         session.accounts.lock().unwrap().credits_fallback,
         "load() must preserve runtime-configured credits_fallback"

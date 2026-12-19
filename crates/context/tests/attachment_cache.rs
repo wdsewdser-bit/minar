@@ -21,7 +21,7 @@ fn user(seq: u64, blocks: Vec<Block>) -> Message {
     }
 }
 #[test]
-fn active_window_folds_expired_unpinned_images_and_keeps_pinned_or_fresh_images() {
+fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
     let image = user(
         1,
         vec![Block::Image {
@@ -64,6 +64,8 @@ fn active_window_folds_expired_unpinned_images_and_keeps_pinned_or_fresh_images(
     };
     assert!(matches!(find(&first.messages, &image.id).blocks[0], Block::Image { .. }));
 
+    // Appending later user turns past image_ttl_turns MUST keep earlier active-window messages
+    // 100% byte-identical so live KV-cache prefixes are never invalidated mid-epoch.
     for seq in 3..=7 {
         input.window_messages.push(user(
             seq,
@@ -74,26 +76,34 @@ fn active_window_folds_expired_unpinned_images_and_keeps_pinned_or_fresh_images(
     }
     let later = assemble_sandwich(&input);
     assert_eq!(first.prefix_blob, later.prefix_blob);
-    let folded_img = find(&later.messages, &image.id);
-    assert!(
-        !folded_img.blocks.iter().any(|b| matches!(b, Block::Image { .. })),
-        "expired unpinned image must fold to placeholder in active window"
+    assert_eq!(
+        find(&first.messages, &image.id),
+        find(&later.messages, &image.id),
+        "active-window assembly must never rewrite earlier image messages in place"
     );
-    assert!(
-        matches!(&folded_img.blocks[0], Block::Text { text } if text.contains("图片附件") && text.contains("picture")),
-        "expected compact placeholder, got {:?}",
-        folded_img.blocks
+    assert_eq!(
+        find(&first.messages, &pinned.id),
+        find(&later.messages, &pinned.id),
+        "pinned image must never be mutated"
     );
-    assert!(
-        matches!(find(&later.messages, &pinned.id).blocks[0], Block::Image { .. }),
-        "pinned image must never be folded"
-    );
+
+    // Explicit window transitions / compaction boundaries still fold expired unpinned images
+    // while preserving pinned images.
     let transition = fold_expired_images(&input.window_messages, 3);
     assert!(
         !transition[0]
             .blocks
             .iter()
             .any(|b| matches!(b, Block::Image { .. })),
-        "explicit transition also folds old unpinned images"
+        "explicit window transition must fold expired unpinned images"
+    );
+    assert!(
+        matches!(&transition[0].blocks[0], Block::Text { text } if text.contains("图片附件") && text.contains("picture")),
+        "expected compact placeholder on transition, got {:?}",
+        transition[0].blocks
+    );
+    assert!(
+        matches!(&transition[1].blocks[0], Block::Image { .. }),
+        "pinned image must survive transition folding"
     );
 }

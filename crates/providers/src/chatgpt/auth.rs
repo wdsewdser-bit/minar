@@ -153,7 +153,7 @@ impl AuthManager {
                 .await
                 .map_err(|_| AuthError::Temporary)??;
         self.validate(&tokens, unix_now())?;
-        self.keyring.store(&tokens)?;
+        self.keyring_store(&tokens).await?;
         // 显式授权划分独立纪元；普通 token 刷新只推进 generation。
         // Explicit authorization starts a new epoch; ordinary token refresh advances only generation.
         state.authorization_epoch += 1;
@@ -193,7 +193,7 @@ impl AuthManager {
         }
         let tokens = match &state.cached {
             Some(t) => t.clone(),
-            None => self.keyring.load()?.ok_or(AuthError::LoginRequired)?,
+            None => self.keyring_load().await?.ok_or(AuthError::LoginRequired)?,
         };
         self.validate_identity(&tokens)?;
         if !valid_secret(&tokens.access_token) || !valid_secret(&tokens.refresh_token) {
@@ -248,7 +248,7 @@ impl AuthManager {
         now_secs: u64,
     ) -> Result<AccessCredential, AuthError> {
         // A different process may already have rotated this credential.
-        let disk = self.keyring.load()?.ok_or(AuthError::LoginRequired)?;
+        let disk = self.keyring_load().await?.ok_or(AuthError::LoginRequired)?;
         self.validate_identity(&disk)?;
         if !valid_secret(&disk.refresh_token) || !valid_secret(&disk.access_token) {
             return Err(AuthError::InvalidTokens);
@@ -290,7 +290,7 @@ impl AuthManager {
             state.terminal = Some(e.clone());
             return Err(e);
         }
-        if let Err(e) = self.keyring.store(&next) {
+        if let Err(e) = self.keyring_store(&next).await {
             state.terminal = Some(e.clone());
             return Err(e);
         }
@@ -304,6 +304,19 @@ impl AuthManager {
             generation: state.generation,
             authorization_epoch: state.authorization_epoch,
         })
+    }
+    async fn keyring_load(&self) -> Result<Option<TokenSet>, AuthError> {
+        let keyring = Arc::clone(&self.keyring);
+        tokio::task::spawn_blocking(move || keyring.load())
+            .await
+            .map_err(|_| AuthError::KeyringUnavailable)?
+    }
+    async fn keyring_store(&self, tokens: &TokenSet) -> Result<(), AuthError> {
+        let keyring = Arc::clone(&self.keyring);
+        let tokens = tokens.clone();
+        tokio::task::spawn_blocking(move || keyring.store(&tokens))
+            .await
+            .map_err(|_| AuthError::KeyringUnavailable)?
     }
     fn validate_identity(&self, tokens: &TokenSet) -> Result<(), AuthError> {
         if tokens.issuer != self.issuer || tokens.account_id != self.account {

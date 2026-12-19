@@ -1,0 +1,217 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use harness_types::ProviderError;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::config::HARNESS_MCP_SERVER_NAME;
+use super::protocol::tail_utf8_bytes;
+use super::resident_stream::{spawn_system_resident, SpawnedAgyResident};
+/// 进程树终止 / Kill process tree（共享实现在 harness-process）。
+pub use harness_process::kill_process_tree;
+
+/// 抽象进程执行接口，便于单元测试注入假 `agy` 进程与 `/usage` 输出。
+pub trait AgyCommandRunner: Send + Sync + 'static {
+    fn version(&self, agy_bin: &Path) -> Result<String, ProviderError>;
+    fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError>;
+    /// 测试 runner 可复用即时结果；真实进程必须尊重取消与截止时间 / Test runners may return immediately; real processes enforce cancellation/deadline.
+    fn usage_controlled(&self, agy_bin: &Path, cancel: &CancellationToken, _timeout: Duration) -> Result<String, ProviderError> {
+        if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
+        self.usage(agy_bin)
+    }
+    fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError>;
+    fn spawn_turn(
+        &self,
+        agy_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        stdin_payload: &str,
+        env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyTurn, ProviderError>;
+    /// An error must mean AGY could not have received an argv-supplied prompt.
+    fn spawn_resident(
+        &self,
+        _agy_bin: &Path,
+        _args: &[String],
+        _cwd: &Path,
+        _env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyResident, ProviderError> {
+        Err(ProviderError::Transport { message: "resident stream mode not supported by this runner".into(), retryable: true })
+    }
+}
+
+pub struct SpawnedAgyTurn {
+    pub pid: u32,
+    pub stdout_lines: mpsc::UnboundedReceiver<String>,
+    pub stderr_handle: std::thread::JoinHandle<String>,
+    pub wait_handle: std::thread::JoinHandle<Option<i32>>,
+    pub kill_fn: Box<dyn Fn(u32) + Send + Sync>,
+}
+
+/// 拥有 Child 直到 wait 回收；取消后先杀树再回收输出 / Own Child until reaped; kill tree before joining pipe readers.
+pub fn run_usage_command(build: impl Fn() -> Command, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
+    if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
+    let command=|| {
+        let mut cmd=build();cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        { use std::os::unix::process::CommandExt; cmd.process_group(0); }
+        cmd
+    };
+    // 独立 Job 保证父进程先退出时也能回收持有管道的后代 / A dedicated job also kills descendants after the root exits.
+    #[cfg(windows)]
+    let job=harness_tools::JobObject::new().map_err(|e|ProviderError::Transport {message:format!("usage job unavailable: {e}"),retryable:true})?;
+    #[cfg(windows)]
+    let spawned=harness_tools::spawn_in_job(&mut command(),&job);
+    #[cfg(not(windows))]
+    let spawned=crate::process_job::spawn_child(command);
+    let mut child=spawned.map_err(|e|ProviderError::Transport {message:format!("failed to spawn usage: {e}"),retryable:true})?;
+    let pid=child.id();
+    let stdout=child.stdout.take(); let stderr=child.stderr.take();
+    let read_pipe=|pipe: Option<std::process::ChildStdout>| {
+        let mut bytes=Vec::new(); if let Some(mut pipe)=pipe {let _=pipe.read_to_end(&mut bytes);} bytes
+    };
+    let out=std::thread::spawn(move ||read_pipe(stdout));
+    let err=std::thread::spawn(move || {let mut bytes=Vec::new(); if let Some(mut pipe)=stderr {let _=pipe.read_to_end(&mut bytes);} bytes});
+    let deadline=std::time::Instant::now()+timeout;
+    let mut failure=None;
+    let terminate=|| {
+        #[cfg(windows)]
+        if job.terminate(1).is_ok() {return;}
+        // Unix 也按独立进程组终止，覆盖父进程先退出的情形 / Kill the Unix process group even when its root has exited.
+        #[cfg(unix)]
+        { let _=harness_process::command("kill").args(["-KILL", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+        kill_process_tree(pid);
+    };
+    let status=loop {
+        if cancel.is_cancelled() || std::time::Instant::now()>=deadline {
+            failure=Some(if cancel.is_cancelled() {ProviderError::Cancelled} else {ProviderError::Transport {message:"agy usage deadline exceeded".into(),retryable:true}});
+            terminate(); let _=child.kill(); break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if out.is_finished() && err.is_finished() => break Some(status),
+            Ok(_) => {},
+            Err(e) => {failure=Some(ProviderError::Transport {message:e.to_string(),retryable:true});terminate();let _=child.kill();break child.wait().ok();}
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout=out.join().unwrap_or_default(); let stderr=err.join().unwrap_or_default();
+    // 正常退出也清理后台后代，并等待 Job 清空 / Successful roots must also leave no background descendants.
+    #[cfg(windows)]
+    {
+        let _=job.terminate(1);
+        let reap_deadline=std::time::Instant::now()+Duration::from_secs(2);
+        while job.active_process_count().unwrap_or(0)>0 && std::time::Instant::now()<reap_deadline {std::thread::sleep(Duration::from_millis(5));}
+    }
+    if let Some(error)=failure {return Err(error);}
+    if !status.is_some_and(|s|s.success()) {return Err(ProviderError::Transport {message:format!("agy usage failed: {}",String::from_utf8_lossy(&stderr)),retryable:true});}
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+pub struct SystemAgyCommandRunner;
+
+impl AgyCommandRunner for SystemAgyCommandRunner {
+    fn version(&self, agy_bin: &Path) -> Result<String, ProviderError> {
+        run_usage_command(|| {let mut cmd=harness_process::command(agy_bin);cmd.arg("--version");cmd}, &CancellationToken::new(),Duration::from_secs(10))
+    }
+
+    fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError> {
+        self.usage_controlled(agy_bin, &CancellationToken::new(), Duration::from_secs(20))
+    }
+
+    fn usage_controlled(&self, agy_bin: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
+        run_usage_command(|| {
+            let mut cmd=harness_process::command(agy_bin);
+            cmd.args(["--print=/usage", "--output-format", "json"]);
+            cmd
+        }, cancel, timeout)
+    }
+
+    fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError> {
+        run_usage_command(|| {let mut cmd=harness_process::command(agy_bin);cmd.args(["mcp","add",HARNESS_MCP_SERVER_NAME,"node",script_path]);cmd}, &CancellationToken::new(),Duration::from_secs(10)).map(|_|())
+    }
+
+    fn spawn_turn(
+        &self,
+        agy_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        stdin_payload: &str,
+        env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyTurn, ProviderError> {
+        // 子进程统一在 kill-on-close Job Object 内启动：即使服务被强杀也由 OS 清理整棵进程树。
+        let build_cmd = || {
+            let mut cmd = harness_process::command(agy_bin);
+            cmd.args(args)
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in env_vars {
+                cmd.env(k, v);
+            }
+            cmd
+        };
+        let mut child: Child = crate::process_job::spawn_child(build_cmd).map_err(|e| {
+            ProviderError::Transport {
+                message: format!("failed to spawn agy ({}): {e}", agy_bin.display()),
+                retryable: false,
+            }
+        })?;
+        let pid = child.id();
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_payload.as_bytes());
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        std::thread::spawn(move || {
+            if let Some(out) = stdout {
+                let mut reader = BufReader::new(out);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tx.send(line.clone()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_end(&mut buf);
+            }
+            tail_utf8_bytes(&String::from_utf8_lossy(&buf), 8192).to_owned()
+        });
+
+        let wait_handle = std::thread::spawn(move || child.wait().ok().and_then(|st| st.code()));
+
+        Ok(SpawnedAgyTurn {
+            pid,
+            stdout_lines: rx,
+            stderr_handle,
+            wait_handle,
+            kill_fn: Box::new(kill_process_tree),
+        })
+    }
+
+    fn spawn_resident(
+        &self, agy_bin: &Path, args: &[String], cwd: &Path, env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyResident, ProviderError> {
+        spawn_system_resident(agy_bin, args, cwd, env_vars)
+    }
+}

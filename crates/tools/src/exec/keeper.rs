@@ -208,7 +208,6 @@ pub(super) fn capture(
     cancel: &crate::CancelToken,
     timeout: Duration,
 ) -> Result<ProcessTreeOutcome, ToolsError> {
-    let _execution = cancel.start_job_execution(std::time::Instant::now() + timeout);
     let bash = start(
         command,
         cmd,
@@ -223,6 +222,8 @@ pub(super) fn capture(
     let pid = bash.pid;
     let slot = bash.slot();
     jobs.track_keeper_bash(id, pid, slot.clone());
+    // Mark RunningUntil only after `slot` is tracked so hot_update promotion never races startup.
+    let _execution = cancel.start_job_execution(std::time::Instant::now() + timeout);
     collect(host, &slot, cancel).map(|(outcome, _)| outcome)
 }
 
@@ -333,16 +334,17 @@ fn collect(
     slot: &BashSlot,
     cancel: &crate::CancelToken,
 ) -> Result<(ProcessTreeOutcome, KeeperBash), ToolsError> {
+    let mut backoff_ms = 5u64;
     loop {
-        let progress = {
+        let (paused, progress) = {
             let mut slot = slot.lock().unwrap();
             if slot.paused {
-                false
+                (true, false)
             } else {
                 let bash = slot.bash.as_mut().expect("one reader for keeper bash");
                 match bash.poll(host, cancel) {
                     Ok((_, Some(outcome))) => return Ok((outcome, slot.bash.take().unwrap())),
-                    Ok((progress, None)) => progress,
+                    Ok((progress, None)) => (false, progress),
                     Err(err) => {
                         if host.stop(bash.id.as_str()).is_ok() {
                             let _ = host.forget(bash.id.as_str());
@@ -353,8 +355,14 @@ fn collect(
                 }
             }
         };
-        if !progress {
-            std::thread::sleep(Duration::from_millis(100));
+        if paused {
+            std::thread::sleep(Duration::from_millis(50));
+            backoff_ms = 5;
+        } else if progress {
+            backoff_ms = 5;
+        } else {
+            let _ = cancel.wait_timeout(Duration::from_millis(backoff_ms));
+            backoff_ms = (backoff_ms * 2).min(100);
         }
     }
 }

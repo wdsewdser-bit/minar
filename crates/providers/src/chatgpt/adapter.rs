@@ -25,7 +25,7 @@ impl ChatGptProvider {
     fn responses_config() -> ResponsesConfig {
         ResponsesConfig {
             default_quota_bucket_id: super::native::QUOTA_BUCKET.into(),
-            cache_ttl_secs: 0,
+            cache_ttl_secs: 3600,
             strip_historical_thinking: false,
             ..ResponsesConfig::default()
         }

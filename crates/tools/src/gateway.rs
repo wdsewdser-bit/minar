@@ -1442,9 +1442,11 @@ impl ToolGateway {
         let run_tier2 = batch
             .options
             .run_tier2
-            .unwrap_or(batch.options.squash_transaction);
+            .unwrap_or(batch.options.squash_transaction || self.features.enable_tier2_preflight);
         let file_results = Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let reporting = self.checker.reporting_files(Arc::clone(&file_results));
+        let reporting = self
+            .checker
+            .reporting_files_with_tier2(Arc::clone(&file_results), self.features.enable_tier2_preflight);
         let tracked = reporting.is_some();
         let outcome = run_preflight_gate_arc(
             reporting.unwrap_or_else(|| Arc::clone(&self.checker)),
