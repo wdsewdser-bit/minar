@@ -537,7 +537,7 @@ export function WorkbenchInspector(props: WorkbenchInspectorProps) {
                       <option value="constraint">约束 (constraint)</option>
                       <option value="progress">进展 (progress)</option>
                       <option value="decision">决策 (decision)</option>
-                      <option value="note">笔记 (note)</option>
+                      <option value="reasoning">推理 (reasoning)</option>
                     </select>
                     <label class="inline-check">
                       <input type="checkbox" checked={notePin()} onChange={(e) => setNotePin(e.currentTarget.checked)} />
