@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{CapabilityTable, DEFAULT_NATIVE_CACHE_TTL_SECS};
 use crate::stream::{
-    sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec, HttpStatusFailure,
+    HttpRequestSpec, HttpStatusFailure,
     HttpTimeoutConfig, HttpTransport, HttpTransportError, ReqwestTransport, RetryPolicy, SseEvent,
     SseEventDecoder, DEFAULT_CONNECT_TIMEOUT,
 };
@@ -30,8 +30,8 @@ use crate::{
 /// 本地 AGY Gemini 网关默认基础地址 / Default loopback base URL for `sidecars/agy-gateway`.
 pub const DEFAULT_AGY_GATEWAY_BASE_URL: &str = "http://127.0.0.1:8790";
 
-/// 默认流空闲读超时（高于 sidecar 120s deadline，确保优先收到 sidecar 的结构化 AGY_TIMEOUT 错误）。
-/// Default SSE idle timeout (above the sidecar's 120s deadline so structured AGY_TIMEOUT errors arrive cleanly).
+/// 默认流空闲读超时（两次收到字节之间的最大等待；网关本身不再有整回合硬截止）。
+/// Default SSE idle timeout between chunks; the gateway itself no longer enforces a total deadline.
 pub const DEFAULT_AGY_GATEWAY_IDLE_TIMEOUT: Duration = Duration::from_secs(130);
 
 /// `Message.native_items` 中标记 Gemini 原生项的 backend 名称 / Backend tag for Gemini native items.
@@ -276,14 +276,25 @@ impl RequestProvider for GeminiNativeProvider {
                 headers.push(("x-goog-api-key".to_owned(), key));
             }
             let spec = HttpRequestSpec { url, headers, body };
-            let resp = post_gemini_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
-            let decoder = GeminiNativeStreamDecoder::new(bucket);
-            Ok(sse_bytes_to_model_stream_with_idle_timeout(
-                resp.stream,
-                decoder,
+            let opener_transport = Arc::clone(&transport);
+            let opener_policy = retry_policy.clone();
+            let opener = Arc::new(move |cancel: CancellationToken| -> BoxFuture<Result<(crate::stream::HttpSseResponse, HttpRequestSpec), ProviderError>> {
+                let transport = Arc::clone(&opener_transport);
+                let spec = spec.clone();
+                let policy = opener_policy.clone();
+                Box::pin(async move {
+                    let resp = post_gemini_sse_with_retry(&transport, spec.clone(), &policy, cancel).await?;
+                    Ok((resp, spec))
+                })
+            });
+            crate::stream::open_model_stream_with_opener(
+                opener,
+                retry_policy,
                 cancel,
                 idle_timeout,
-            ))
+                move |_signal| GeminiNativeStreamDecoder::new(bucket.clone()),
+            )
+            .await
         })
     }
 }
@@ -449,6 +460,63 @@ fn truncate_preview(raw: &str, max_chars: usize) -> String {
         let head: String = trimmed.chars().take(max_chars).collect();
         format!("{head}...")
     }
+}
+
+fn try_coalesce_gemini_part(prev: &mut Value, next: &Value) -> bool {
+    let (Some(prev_obj), Some(next_obj)) = (prev.as_object_mut(), next.as_object()) else {
+        return false;
+    };
+    let (Some(prev_text), Some(next_text)) = (
+        prev_obj.get("text").and_then(Value::as_str),
+        next_obj.get("text").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    // Plain text: both objects have only {"text": String}.
+    if prev_obj.len() == 1 && next_obj.len() == 1 {
+        let mut merged = String::with_capacity(prev_text.len() + next_text.len());
+        merged.push_str(prev_text);
+        merged.push_str(next_text);
+        prev_obj.insert("text".to_owned(), Value::String(merged));
+        return true;
+    }
+    // Unsigned thought text: prev is {"text": ..., "thought": true} (no thoughtSignature yet),
+    // and next is {"text": ..., "thought": true} optionally carrying the closing thoughtSignature.
+    let prev_is_unsigned_thought = prev_obj.len() == 2
+        && prev_obj.get("thought").and_then(Value::as_bool) == Some(true);
+    if prev_is_unsigned_thought
+        && next_obj.get("thought").and_then(Value::as_bool) == Some(true)
+        && next_obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "text" | "thought" | "thoughtSignature"))
+    {
+        let mut merged = String::with_capacity(prev_text.len() + next_text.len());
+        merged.push_str(prev_text);
+        merged.push_str(next_text);
+        prev_obj.insert("text".to_owned(), Value::String(merged));
+        if let Some(sig) = next_obj.get("thoughtSignature") {
+            prev_obj.insert("thoughtSignature".to_owned(), sig.clone());
+        }
+        return true;
+    }
+    false
+}
+
+fn push_coalesced_part(out: &mut Vec<Value>, part: Value) {
+    if let Some(prev) = out.last_mut() {
+        if try_coalesce_gemini_part(prev, &part) {
+            return;
+        }
+    }
+    out.push(part);
+}
+
+fn coalesce_gemini_parts(parts: Vec<Value>) -> Vec<Value> {
+    let mut coalesced = Vec::with_capacity(parts.len());
+    for part in parts {
+        push_coalesced_part(&mut coalesced, part);
+    }
+    coalesced
 }
 
 fn push_or_merge_content(contents: &mut Vec<Value>, role: &str, mut parts: Vec<Value>) {
@@ -810,6 +878,7 @@ fn convert_gemini_messages(
                         fc_idx += 1;
                     }
                 }
+                let native_parts = coalesce_gemini_parts(native_parts);
                 push_or_merge_content(&mut contents, "model", native_parts);
             }
         }
@@ -1266,8 +1335,9 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
                     .and_then(Value::as_array)
                 {
                     for part in parts {
-                        // 原样保存完整 Part（含 thoughtSignature、thought、functionCall、inlineData 等未知字段）。
-                        self.captured_parts.push(part.clone());
+                        // 原样保存完整 Part（含 thoughtSignature、thought、functionCall、inlineData 等未知字段），
+                        // 同时合并相邻同类无签名文本/思考块以减少历史与存储膨胀。
+                        push_coalesced_part(&mut self.captured_parts, part.clone());
 
                         let is_thought = part
                             .get("thought")
@@ -1387,6 +1457,7 @@ impl SseEventDecoder for GeminiNativeStreamDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::sse_bytes_to_model_stream_with_idle_timeout;
     use bytes::Bytes;
     use harness_types::{
         DeviceId, MessageId, Provenance, ProviderId, RunId, SessionId, StepId, Tier,
@@ -2173,5 +2244,67 @@ mod tests {
         assert!(replayed_fr.get("id").is_none(), "{replayed_fr:?}");
         assert_eq!(replayed_fr["name"], "probe");
         assert_eq!(replayed_fr["response"], json!({ "val": 1 }));
+    }
+
+    #[tokio::test]
+    async fn coalesces_adjacent_same_kind_parts_and_protects_echoed_api_key() {
+        // 1) Adjacent plain text and unsigned thought parts coalesce while preserving signed boundaries.
+        let sse = concat!(
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think A \",\"thought\":true}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Think B\",\"thought\":true,\"thoughtSignature\":\"sig_t\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hello \"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"world!\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[]}}]}\n\n"
+        );
+        let stream: crate::stream::ByteChunkStream =
+            Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(sse))])));
+        let mut model_stream = sse_bytes_to_model_stream_with_idle_timeout(
+            stream,
+            GeminiNativeStreamDecoder::new(QuotaBucketId::new("agy:gemini")),
+            CancellationToken::new(),
+            Duration::from_secs(5),
+        );
+        let mut captured = Vec::new();
+        while let Some(ev) = next_event(&mut model_stream).await {
+            if let ModelEvent::NativeItemCaptured { item } = ev.unwrap() {
+                if item.kind == GEMINI_CONTENT_PART_KIND {
+                    captured.push(item.payload);
+                }
+            }
+        }
+        assert_eq!(
+            captured,
+            vec![
+                json!({ "text": "Think A Think B", "thought": true, "thoughtSignature": "sig_t" }),
+                json!({ "text": "Hello world!" }),
+            ]
+        );
+
+        // 2) GeminiNativeProvider::start wraps decoder with ProtectedDecoder so echoed x-goog-api-key is suppressed.
+        struct EchoKeyTransport;
+        impl HttpTransport for EchoKeyTransport {
+            fn post_sse(&self, _req: HttpRequestSpec, _cancel: CancellationToken) -> BoxFuture<Result<crate::stream::HttpSseResponse, HttpTransportError>> {
+                let body = "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"STOP\",\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"leaked super-secret-gemini-key\"}]}}]}\n\n";
+                Box::pin(async move {
+                    Ok(crate::stream::HttpSseResponse {
+                        status: 200,
+                        stream: Box::pin(VecChunkStream(VecDeque::from(vec![Ok(Bytes::from(body))]))),
+                    })
+                })
+            }
+        }
+        let mut cfg = GeminiNativeConfig::agy_gateway();
+        cfg.api_key = Some("super-secret-gemini-key".to_owned());
+        let provider = GeminiNativeProvider::with_transport(cfg, Arc::new(EchoKeyTransport));
+        let req = sample_prepared(
+            "gemini-4-hydrogen",
+            ThinkingLevel::Low,
+            vec![sample_message("u", 1, Role::User, vec![Block::Text { text: "hi".into() }], vec![])],
+            json!([]),
+        );
+        let wire = provider.prepare(req).unwrap();
+        let mut st = provider.start(wire, CancellationToken::new()).await.unwrap();
+        let first = next_event(&mut st).await.expect("error event");
+        assert!(matches!(first, Err(ProviderError::Protocol { message }) if message.contains("echoed a credential")));
     }
 }

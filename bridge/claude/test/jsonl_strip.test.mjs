@@ -64,7 +64,7 @@ test('jsonl_strip_disabled_by_default_per_handoff_architecture_decision_1', asyn
   assert.equal(initRes.capabilities.can_tail_strip_thinking, false);
   assert.equal(initRes.capabilities.thinking_counts_in_later_input, true);
 
-  assert.throws(
+  await assert.rejects(
     () => session.stripTail(),
     (err) => err.code === 'TAIL_STRIP_DISABLED'
   );
@@ -221,7 +221,7 @@ test('jsonl_strip_verification_failure_auto_restores_from_backup_and_warns', asy
   });
   await session.initialize();
 
-  assert.throws(
+  await assert.rejects(
     () => session.stripTail({ fsOps: corruptedFs }),
     (err) => err instanceof StripVerificationError && err.details.restored === true
   );
@@ -331,7 +331,7 @@ test('jsonl_strip_refused_during_gated_and_active_tool_loop', async (t) => {
   });
 
   assert.equal(session.pendingTools.hasOpenTools(), true);
-  assert.throws(
+  await assert.rejects(
     () => session.stripTail(),
     (err) => err instanceof StripForbiddenError && err.code === 'STRIP_FORBIDDEN_IN_STATE'
   );
@@ -342,7 +342,7 @@ test('jsonl_strip_refused_during_gated_and_active_tool_loop', async (t) => {
   await turn.completion;
   assert.equal(session.state, SessionState.IDLE);
 
-  const okRes = session.stripTail();
+  const okRes = await session.stripTail();
   assert.equal(okRes.changed, true);
   await session.stop();
 });
@@ -401,24 +401,24 @@ test('partial cache loss pauses tail strip for three turns and a second strike d
   const turn = async () => (await session.sendTurn({ prompt: 'next turn' })).completion;
   const guardWarnings = () => events.filter(e => e.event === 'warning' &&
     ['TAIL_STRIP_CACHE_MISS_DEGRADED', 'TAIL_STRIP_RESTORED'].includes(e.data.code));
-  const assertDisabled = () => {
+  const assertDisabled = async () => {
     assert.equal(session.capabilities.can_tail_strip_thinking, false);
     assert.equal(session.capabilities.thinking_counts_in_later_input, true);
-    assert.throws(() => session.stripTail(), { code: 'TAIL_STRIP_DISABLED' });
+    await assert.rejects(() => session.stripTail(), { code: 'TAIL_STRIP_DISABLED' });
   };
 
   await turn();
-  assert.equal(session.stripTail().changed, true);
+  assert.equal((await session.stripTail()).changed, true);
   const firstMiss = await turn();
   assert.equal(firstMiss.cache_check.comparable, true);
   assert.equal(firstMiss.cache_check.degrade, true);
   assert.deepEqual(firstMiss.tail_strip_guard, { strikes: 1, cooldown_turns_remaining: 3 });
-  assertDisabled();
+  await assertDisabled();
   for (const remaining of [2, 1, 0]) {
     const summary = await turn();
     assert.equal(summary.cache_check, null);
     assert.deepEqual(summary.tail_strip_guard, { strikes: 1, cooldown_turns_remaining: remaining });
-    if (remaining > 0) assertDisabled();
+    if (remaining > 0) await assertDisabled();
   }
   assert.equal(session.capabilities.can_tail_strip_thinking, true);
   assert.equal(session.capabilities.thinking_counts_in_later_input, false);
@@ -427,13 +427,13 @@ test('partial cache loss pauses tail strip for three turns and a second strike d
 
   // Emulate new thinking written by the third cooldown turn.
   writeJsonl(file, makeTwoTurnTranscript());
-  assert.equal(session.stripTail().changed, true);
+  assert.equal((await session.stripTail()).changed, true);
   const secondMiss = await turn();
   assert.equal(secondMiss.cache_check.degrade, true);
   assert.deepEqual(secondMiss.tail_strip_guard, { strikes: 2, cooldown_turns_remaining: 0 });
   for (let i = 0; i < 4; i++) {
     await turn();
-    assertDisabled();
+    await assertDisabled();
   }
   assert.deepEqual(guardWarnings().map(e => e.data.code), [
     'TAIL_STRIP_CACHE_MISS_DEGRADED', 'TAIL_STRIP_RESTORED', 'TAIL_STRIP_CACHE_MISS_DEGRADED',
@@ -466,7 +466,7 @@ test('a fresh bridge process resumes a session guard snapshot', async (t) => {
 for (const change of ['model','native_session','expired','prefix']) test('cache comparison excludes '+change,async(t)=>{
  const dir=makeTempDir(t),file=path.join(dir,'compare.jsonl');writeJsonl(file,makeTwoTurnTranscript());let n=0;const warnings=[];
  const session=new ClaudeBridgeSession({cwd:dir,model:'haiku',transcriptPath:file,enableThinkingTailStrip:true,selfCheckFn:OK_SELFCHECK,emitEvent:e=>{if(e.event==='warning')warnings.push(e);},sdkQuery:()=> (async function*(){n++;yield {type:'assistant',session_id:change==='native_session'&&n===2?'new':'same',uuid:'a'+n,message:{id:'m'+n,model:n===2&&change==='model'?'sonnet':'haiku',content:[{type:'text',text:'ok'}],usage:{cache_read_input_tokens:n===1?10000:0}}};yield {type:'result',session_id:change==='native_session'&&n===2?'new':'same',is_error:false,result:'ok'};})()});
- await session.initialize();await (await session.sendTurn({prompt:'one'})).completion;session.stripTail();
+ await session.initialize();await (await session.sendTurn({prompt:'one'})).completion;await session.stripTail();
  const now=Date.now;try{if(change==='expired')Date.now=()=>now()+300000;const sum=await(await session.sendTurn({prompt:'two',...(change==='prefix'?{system_prompt:'new prefix'}:{})})).completion;assert.equal(sum.cache_check.comparable,false);assert.equal(sum.cache_check.degrade,false);assert.equal(session.capabilities.can_tail_strip_thinking,true);assert(!warnings.some(w=>w.data.code==='TAIL_STRIP_CACHE_MISS_DEGRADED'));}finally{Date.now=now;await session.stop();}
 });
 
@@ -580,7 +580,7 @@ test('jsonl_strip_concurrent_append_during_verify_skips_restore_and_preserves_ba
 
   let caughtErr;
   try {
-    session.stripTail({
+    await session.stripTail({
       verifyHook: () => {
         // 模拟 rename 之后、校验完成之前外部进程并发追加了新消息，并触发校验失败
         fs.appendFileSync(file, appended, 'utf8');
@@ -624,4 +624,110 @@ test('jsonl_strip_write_error_with_concurrent_append_preserves_disk_and_backup',
   );
   assert.ok(fs.readFileSync(file, 'utf8').includes('u-race'));
   assert.ok(fs.existsSync(fs.readdirSync(dir).map((f) => path.join(dir, f)).find((f) => f.includes('.bak-'))));
+});
+
+test('jsonl_strip_reclaims_stale_zero_byte_lock_and_abandoned_reclaim_guard', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'stale-empty.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const lockFile = path.join(dir, '.stale-empty.jsonl.strip.lock');
+  const guard = `${lockFile}.reclaim`;
+
+  // 1) Stale 0-byte .strip.lock older than staleLockMs (e.g., 45m) is safely reclaimed.
+  const ancient = new Date(Date.now() - 45 * 60 * 1000);
+  fs.writeFileSync(lockFile, '');
+  fs.utimesSync(lockFile, ancient, ancient);
+  assert.equal(stripTailFile(file).changed, true);
+  assert.equal(fs.existsSync(lockFile), false);
+  assert.equal(fs.existsSync(guard), false);
+
+  // 2) Abandoned .reclaim dir with a dead owner.json is reclaimed immediately even for a dead lock.
+  writeJsonl(file, makeTwoTurnTranscript());
+  const child = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(child.status, 0);
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: child.pid, ts: Date.now() }));
+  fs.mkdirSync(guard);
+  fs.writeFileSync(path.join(guard, 'owner.json'), JSON.stringify({ pid: child.pid, ts: Date.now() }));
+  assert.equal(stripTailFile(file).changed, true);
+  assert.equal(fs.existsSync(lockFile), false);
+  assert.equal(fs.existsSync(guard), false);
+
+  // 3) Ownerless .reclaim dir older than staleLockMs is reclaimed too.
+  writeJsonl(file, makeTwoTurnTranscript());
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: child.pid, ts: Date.now() }));
+  fs.mkdirSync(guard);
+  fs.utimesSync(guard, ancient, ancient);
+  assert.equal(stripTailFile(file).changed, true);
+  assert.equal(fs.existsSync(lockFile), false);
+  assert.equal(fs.existsSync(guard), false);
+});
+
+test('strip_tail_and_cache_keepalive_await_pending_quota_drains', async (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'quota-drain.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+
+  let releaseQuota;
+  let quotaGate = new Promise((resolve) => { releaseQuota = resolve; });
+  let queryCount = 0;
+
+  const session = new ClaudeBridgeSession({
+    cwd: dir,
+    model: 'haiku',
+    transcriptPath: file,
+    enableThinkingTailStrip: true,
+    selfCheckFn: OK_SELFCHECK,
+    sdkQuery: ({ options }) => {
+      queryCount += 1;
+      if (options.forkSession) {
+        return (async function* () {
+          yield {
+            type: 'assistant',
+            session_id: 's-drain',
+            message: { id: 'ka-1', content: [{ type: 'text', text: 'OK' }], usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 100 } },
+          };
+          yield { type: 'result', session_id: 's-drain', is_error: false, result: 'OK', usage: { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 100 } };
+        })();
+      }
+      const gate = quotaGate;
+      const gen = (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 's-drain' };
+        yield {
+          type: 'assistant',
+          uuid: 'a-drain',
+          session_id: 's-drain',
+          message: { id: 'm-drain', model: 'claude-haiku-5-5', content: [{ type: 'text', text: 'done' }], usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 5000 } },
+        };
+        yield { type: 'result', session_id: 's-drain', is_error: false, result: 'done', usage: { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 5000 } };
+      })();
+      gen.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET = async () => {
+        await gate;
+        return { five_hour: { utilization: 12, resets_at: '2030-01-01T00:00:00Z' } };
+      };
+      gen.close = () => {};
+      return gen;
+    },
+  });
+  t.after(() => session.stop());
+  await session.initialize();
+
+  const turn = await session.sendTurn({ prompt: 'work', quota_run_id: 'run-drain-1' });
+  await turn.completion;
+  assert.equal(session.state, SessionState.IDLE);
+
+  // Immediately invoke stripTail while #quotaDrains is still active; release after 80ms.
+  setTimeout(() => releaseQuota(), 80);
+  const stripRes = await session.stripTail({ drain_timeout_ms: 1500 });
+  assert.equal(stripRes.changed, true);
+  assert.equal(stripRes.strippedBlocks, 1);
+
+  // Verify cacheKeepalive also awaits an active pending quota drain instead of failing with KEEPALIVE_NO_BASELINE.
+  quotaGate = new Promise((resolve) => { releaseQuota = resolve; });
+  const turn2 = await session.sendTurn({ prompt: 'work 2', quota_run_id: 'run-drain-2' });
+  await turn2.completion;
+  assert.equal(session.state, SessionState.IDLE);
+  setTimeout(() => releaseQuota(), 80);
+  const ka = await session.cacheKeepalive({ timeout_ms: 5000 });
+  assert.equal(ka.usage.cache_read_input_tokens, 100);
+  assert.equal(queryCount, 3);
 });

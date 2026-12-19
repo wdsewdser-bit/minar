@@ -67,7 +67,7 @@ test('live_smoke_haiku_turn_rewind_and_tail_strip', { skip: !RUN_LIVE }, async (
       // 2. 显式开启尾部剥离
       const transcriptFile = path.join(targetProjDir, `${s1.session_id}.jsonl`);
       if (fs.existsSync(transcriptFile)) {
-        const stripRes = session.stripTail({ transcript_path: transcriptFile });
+        const stripRes = await session.stripTail({ transcript_path: transcriptFile });
         console.log('[live-smoke] tail_strip:', JSON.stringify(stripRes));
       }
 

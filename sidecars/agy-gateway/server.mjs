@@ -1,6 +1,5 @@
 import http from 'node:http'
 import net from 'node:net'
-import os from 'node:os'
 import tls from 'node:tls'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -8,18 +7,29 @@ import crypto from 'node:crypto'
 import zlib from 'node:zlib'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
-import { GatewayError, replaceRequest, cliModel, upstreamEvents, merge, bindAbort } from './protocol.mjs'
+import {
+  GatewayError,
+  replaceRequest,
+  cliModel,
+  upstreamEvents,
+  merge,
+  bindAbort,
+  bindIdleTimeout,
+  parseIdleTimeoutMs,
+  isCachedBinaryFresh,
+} from './protocol.mjs'
 
 const env=process.env, root=import.meta.dirname
 const managed=process.argv.includes('--harness-managed')
 const state=path.resolve(env.AGY_GW_STATE??path.join(root,'.runtime'))
+fs.mkdirSync(state,{recursive:true})
+const idleTimeoutMs=parseIdleTimeoutMs(env.AGY_GW_IDLE_TIMEOUT_MS)
 const log=(id,route,detail)=>console.log(JSON.stringify({time:new Date().toISOString(),id,route,...detail}))
 const HOST='127.0.0.1'
 const ports=[env.AGY_GW_PORT??8790,env.AGY_GW_PROXY_PORT??18877,env.AGY_GW_FORWARD_PORT??18878].map(Number)
 if(ports.some(n=>!Number.isInteger(n)||n<1024||n>65535||[8766,18766,18767,8787,8788].includes(n))||new Set(ports).size!==3) throw Error('Invalid or reserved port configuration')
 const [port,proxyPort,forwardPort]=ports
 let agy=env.AGY_GW_BIN??(env.LOCALAPPDATA?path.join(env.LOCALAPPDATA,'agy','bin','agy.exe'):'agy')
-let buildDir
 let forwarded=env.AGY_GW_FORWARD_EXE??path.join(state,process.platform==='win32'?'upstream.exe':'upstream')
 const key=fs.readFileSync(env.AGY_GW_TLS_KEY??path.join(state,'tls','leaf.key'))
 const cert=fs.readFileSync(env.AGY_GW_TLS_CERT??path.join(state,'tls','leaf.crt'))
@@ -54,9 +64,9 @@ function fail(job,status,code,message) {
   if(job.res.headersSent){job.res.end('data: '+JSON.stringify(payload)+'\n\n');return}
   send(job.res,status,payload)
 }
-async function read(req,n=16*1024*1024){
+async function read(req,n=16*1024*1024,onChunk){
   const chunks=[];let count=0
-  for await(const c of req){count+=c.length;if(count>n)throw new GatewayError('REQUEST_TOO_LARGE',400,'Request too large');chunks.push(c)}
+  for await(const c of req){onChunk?.(c);count+=c.length;if(count>n)throw new GatewayError('REQUEST_TOO_LARGE',400,'Request too large');chunks.push(c)}
   return Buffer.concat(chunks)
 }
 const proxyHeaders = (req,host)=>{const h={...req.headers,'x-upstream-host':host};for(const k of ['connection','proxy-authorization','proxy-connection'])delete h[k];return h}
@@ -64,9 +74,10 @@ const forward=(req,headers,cb)=>http.request({hostname:HOST,port:forwardPort,pat
 const mitm=http.createServer(async(req,res)=>{
   const host=req.socket.servername||req.headers.host?.split(':')[0]
   const job=jobs.get(req.socket.jobToken)
-  if(!hosts.has(host)||!job||job.cancelled){send(res,403,{});return}
+  if(!hosts.has(host)||!job||job.cancelled||job.timedOut){send(res,403,{});return}
   if(req.method!=='POST'||!req.url.startsWith(genPath)){
-    const u=forward(req,proxyHeaders(req,host),r=>{res.writeHead(r.statusCode,r.headers);r.pipe(res)})
+    job.touch?.()
+    const u=forward(req,proxyHeaders(req,host),r=>{job.touch?.();res.writeHead(r.statusCode,r.headers);r.pipe(res)})
     res.on('close',()=>u.destroy());u.on('error',()=>send(res,502,{}));req.pipe(u);return
   }
   // agy may retry or try a follow-on generation. Only the first gets forwarded.
@@ -77,32 +88,35 @@ const mitm=http.createServer(async(req,res)=>{
   }
   if(job.used){ack();return}
   job.used=true
+  job.touch?.()
   try{
-    let raw=await read(req)
-    if(job.cancelled)return
+    let raw=await read(req,16*1024*1024,()=>job.touch?.())
+    if(job.cancelled||job.timedOut)return
     if(req.headers['content-encoding']==='gzip')raw=zlib.gunzipSync(raw,{maxOutputLength:16*1024*1024})
     const envelope=JSON.parse(raw)
     const out=Buffer.from(JSON.stringify(replaceRequest(envelope,job.body)))
     const headers=proxyHeaders(req,host)
     delete headers['content-encoding'];delete headers['transfer-encoding'];headers['content-length']=String(out.length)
     const u=forward(req,headers,async r=>{
+      job.touch?.()
       const unzip=r.headers['content-encoding']==='gzip'?zlib.createGunzip():null
       if(unzip)r.on('error',e=>unzip.destroy(e))
       const body=unzip?r.pipe(unzip):r
       job.abort=()=>{u.destroy();r.destroy();unzip?.destroy()}
-      if(job.cancelled){job.abort();return}
+      if(job.cancelled||job.timedOut){job.abort();return}
       try{
         if(r.statusCode!==200){
-          const raw=await read(body);let obj
+          const raw=await read(body,16*1024*1024,()=>job.touch?.());let obj
           try{obj=JSON.parse(raw)}catch{}
           log(job.ref,'error',{status:r.statusCode,code:'UPSTREAM_REJECTED',model:job.model})
           if(obj?.error)send(job.res,r.statusCode,obj);else fail(job,502,'UPSTREAM_REJECTED','Gemini rejected the upstream request')
           return
         }
         const merged={};let seen=false
-        for await(const event of upstreamEvents(body)){
+        for await(const event of upstreamEvents(body,()=>job.touch?.())){
+          job.touch?.()
           const payload=event.response??event
-          if(job.cancelled)return
+          if(job.cancelled||job.timedOut)return
           if(job.stream){
             if(!job.res.headersSent)job.res.writeHead(200,{'content-type':'text/event-stream; charset=utf-8','cache-control':'no-cache'})
             if(!job.res.write('data: '+JSON.stringify(payload)+'\n\n')) await new Promise(resolve=>{
@@ -112,26 +126,26 @@ const mitm=http.createServer(async(req,res)=>{
           }else merge(merged,payload)
           seen=true
         }
-        if(!job.cancelled){
+        if(!job.cancelled&&!job.timedOut){
           if(!seen)fail(job,502,'UPSTREAM_EMPTY','Gemini returned no events')
           else if(job.stream)job.res.end()
           else send(job.res,200,merged)
         }
-      }catch{if(!job.cancelled)fail(job,502,'UPSTREAM_STREAM_ERROR','Could not read Gemini response')}
+      }catch{if(!job.cancelled&&!job.timedOut)fail(job,502,'UPSTREAM_STREAM_ERROR','Could not read Gemini response')}
       finally{ack()}
     })
     job.abort=()=>u.destroy()
-    u.on('error',()=>{if(!job.cancelled)fail(job,502,'UPSTREAM_CONNECTION_ERROR','Could not reach Gemini');ack()})
+    u.on('error',()=>{if(!job.cancelled&&!job.timedOut)fail(job,502,'UPSTREAM_CONNECTION_ERROR','Could not reach Gemini');ack()})
     u.end(out)
     log(job.ref,'gateway',{model:job.model,stream:job.stream})
-  }catch{if(!job.cancelled)fail(job,502,'AGY_REQUEST_INVALID','Could not read agy generation request');ack()}
+  }catch{if(!job.cancelled&&!job.timedOut)fail(job,502,'AGY_REQUEST_INVALID','Could not read agy generation request');ack()}
 })
 const proxy=http.createServer((_q,res)=>send(res,400,{}))
 proxy.on('connection',conn)
 proxy.on('connect',(req,sock,head)=>{
   const jobToken=Buffer.from(String(req.headers['proxy-authorization']??'').replace(/^Basic /i,''),'base64').toString().split(':')[0]
   const job=jobs.get(jobToken)
-  if(!job||job.cancelled){sock.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');return}
+  if(!job||job.cancelled||job.timedOut){sock.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');return}
   const [host,dest='443']=req.url.split(':')
   if(dest!=='443'||!host){sock.end('HTTP/1.1 403 Forbidden\r\n\r\n');return}
   sock.on('error',()=>{})
@@ -162,19 +176,24 @@ const service=http.createServer(async(req,res)=>{
     Object.assign(job,{model,body,stream:m[2]==='streamGenerateContent'})
     jobs.set(ref,job)
     bindAbort(res,job,kill)
-    const timeout=setTimeout(()=>{job.abort?.();kill(job.child);fail(job,504,'AGY_TIMEOUT','No completed Gemini response before deadline')},120000).unref()
-    res.once('close',()=>{clearTimeout(timeout);jobs.delete(ref);if(job.cancelled)log(ref,'error',{code:'CLIENT_DISCONNECTED',model})})
-    res.once('finish',()=>{clearTimeout(timeout);setTimeout(()=>kill(job.child),12000).unref()})
+    const idle=bindIdleTimeout(res,job,idleTimeoutMs,()=>{
+      job.timedOut=true
+      try{job.abort?.()}finally{if(job.child)kill(job.child)}
+      fail(job,504,'AGY_TIMEOUT','No completed Gemini response before idle deadline')
+    })
+    job.touch=idle.reset
+    res.once('close',()=>{idle.clear();jobs.delete(ref);if(job.cancelled&&!job.timedOut)log(ref,'error',{code:'CLIENT_DISCONNECTED',model})})
+    res.once('finish',()=>{idle.clear();setTimeout(()=>kill(job.child),12000).unref()})
     const proxyUrl='http://'+ref+':x@'+HOST+':'+proxyPort
     const child=track(spawn(agy,['--print=HARNESS-GATEWAY-'+ref,'--model',model,'--output-format','stream-json'],{
       cwd:state,env:{...plainEnv,HTTPS_PROXY:proxyUrl,HTTP_PROXY:proxyUrl,NO_PROXY:'127.0.0.1,localhost,::1'},windowsHide:true,stdio:'ignore',
     }))
     job.child=child
     child.once('spawn',()=>log(ref,'gateway',{event:'agy_spawn',pid:child.pid,model}))
-    child.once('error',()=>fail(job,502,'AGY_SPAWN_FAILED','Could not start agy'))
+    child.once('error',()=>{if(!job.cancelled&&!job.timedOut)fail(job,502,'AGY_SPAWN_FAILED','Could not start agy')})
     child.once('close',()=>{
       log(ref,job.cancelled?'error':'gateway',{event:'agy_exit',pid:child.pid,model})
-      if(!job.used&&!res.writableEnded)fail(job,502,'AGY_NO_REQUEST','agy exited before sending a generation request')
+      if(!job.used&&!job.cancelled&&!job.timedOut&&!res.writableEnded)fail(job,502,'AGY_NO_REQUEST','agy exited before sending a generation request')
     })
   }catch(e){fail(job,e.status??500,e.code??'INTERNAL',e instanceof GatewayError?e.message:'Gateway request failed')}
 })
@@ -208,18 +227,28 @@ function requireExe(name, setting){
   throw Error(setting+' executable not found: '+name)
 }
 
-async function buildUpstream(){
-  buildDir=fs.mkdtempSync(path.join(os.tmpdir(),'harness-agy-gateway-'))
-  process.once('exit',()=>{
-    try{fs.rmSync(buildDir,{recursive:true,force:true})}catch(e){console.error('Cleaning temporary Go build: '+e.message)}
-  })
-  const binary=path.join(buildDir,process.platform==='win32'?'upstream.exe':'upstream')
-  const go=track(spawn('go',['build','-o',binary,'.'],{
-    cwd:path.join(root,'upstream'),env:{...env,GOTOOLCHAIN:'local'},windowsHide:true,stdio:['ignore','inherit','inherit'],
+async function ensureUpstream(){
+  const ext=process.platform==='win32'?'.exe':''
+  const cached=path.join(state,'upstream'+ext)
+  const upstreamDir=path.join(root,'upstream')
+  const sources=[path.join(upstreamDir,'main.go'),path.join(upstreamDir,'go.mod')]
+  if(isCachedBinaryFresh(cached,sources))return cached
+  const tmpBinary=path.join(state,'upstream-'+process.pid+'-'+Date.now()+'.tmp'+ext)
+  const go=track(spawn('go',['build','-o',tmpBinary,'.'],{
+    cwd:upstreamDir,env:{...env,GOTOOLCHAIN:'local'},windowsHide:true,stdio:['ignore','inherit','inherit'],
   }))
   const [code,signal]=await once(go,'close').catch(e=>{throw Error('Could not execute Go (go on PATH): '+e.message)})
-  if(code!==0)throw Error('Go forwarder build failed ('+(signal??code)+')')
-  return binary
+  if(code!==0){
+    try{fs.rmSync(tmpBinary,{force:true})}catch{}
+    throw Error('Go forwarder build failed ('+(signal??code)+')')
+  }
+  try{
+    fs.renameSync(tmpBinary,cached)
+    return cached
+  }catch{
+    process.once('exit',()=>{try{fs.rmSync(tmpBinary,{force:true})}catch{}})
+    return tmpBinary
+  }
 }
 const listen=(s,n)=>new Promise((ok,no)=>{s.once('error',no);s.listen(n,HOST,ok)})
 const open=()=>new Promise(resolve=>{const c=net.connect(forwardPort,HOST);c.setTimeout(200);c.once('timeout',()=>{c.destroy();resolve(false)});c.once('error',()=>resolve(false));c.once('connect',()=>{c.destroy();resolve(true)})})
@@ -231,9 +260,8 @@ try{
     process.stdin.once('end',()=>void shutdown())
     process.stdin.once('error',()=>void shutdown())
     process.stdin.resume()
-    fs.mkdirSync(state,{recursive:true})
     agy=requireExe(agy,'AGY_GW_BIN')
-    forwarded=env.AGY_GW_FORWARD_EXE?requireExe(forwarded,'AGY_GW_FORWARD_EXE'):await buildUpstream()
+    forwarded=env.AGY_GW_FORWARD_EXE?requireExe(forwarded,'AGY_GW_FORWARD_EXE'):await ensureUpstream()
   }else{
     // Exclusive state prevents two manual starters from replacing each other's control token.
     fs.writeFileSync(control,JSON.stringify({pid:process.pid,port,token:stopKey}),{flag:'wx',mode:0o600})

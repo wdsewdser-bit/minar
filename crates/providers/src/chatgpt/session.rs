@@ -39,9 +39,33 @@ struct Account {
     auth: Arc<AuthManager>,
     quota: Arc<Mutex<QuotaSnapshot>>,
     usage_attempt: Arc<AtomicU64>,
+    usage_refresh_in_flight: Arc<AtomicBool>,
+    usage_refresh_notify: Arc<tokio::sync::Notify>,
     needs_login: Arc<AtomicBool>,
     /// The backend refused a request although credits were reported: ignore credits until then.
     credits_denied_until: Arc<std::sync::atomic::AtomicI64>,
+}
+
+struct UsageRefreshGuard {
+    in_flight: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl UsageRefreshGuard {
+    fn enter(account: &Account) -> Self {
+        account.usage_refresh_in_flight.store(true, Ordering::Release);
+        Self {
+            in_flight: Arc::clone(&account.usage_refresh_in_flight),
+            notify: Arc::clone(&account.usage_refresh_notify),
+        }
+    }
+}
+
+impl Drop for UsageRefreshGuard {
+    fn drop(&mut self) {
+        self.in_flight.store(false, Ordering::Release);
+        self.notify.notify_waiters();
+    }
 }
 
 impl Account {
@@ -232,6 +256,8 @@ impl ChatGptSession {
             auth,
             quota: Default::default(),
             usage_attempt: Default::default(),
+            usage_refresh_in_flight: Default::default(),
+            usage_refresh_notify: Arc::new(tokio::sync::Notify::new()),
             needs_login: Default::default(), credits_denied_until: Default::default(),
         })
     }
@@ -273,7 +299,12 @@ impl ChatGptSession {
             accounts.active = Some(record.key.clone());
             accounts.entries.push(self.account(&tokens, record)?);
         }
-        *self.accounts.lock().unwrap() = accounts;
+        {
+            let mut guard = self.accounts.lock().unwrap();
+            // Preserve runtime-only switches configured before lazy vault load.
+            accounts.credits_fallback = guard.credits_fallback;
+            *guard = accounts;
+        }
         self.loaded.store(true, Ordering::Release);
         Ok(())
     }
@@ -318,16 +349,21 @@ impl ChatGptSession {
             if now.saturating_sub(last) >= 60 && account.usage_attempt.compare_exchange(
                 last, now, Ordering::AcqRel, Ordering::Acquire,
             ).is_ok() {
+                let guard = UsageRefreshGuard::enter(account);
                 let account = account.clone();
-                tokio::spawn(async move { let _ = Self::refresh_usage(&account).await; });
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _ = Self::refresh_usage(&account).await;
+                });
             }
         }
     }
 
     /// Refresh one account's usage cache, sharing the per-account 60s throttle with
     /// request_usage: the caller that wins the CAS fetches, concurrent callers wait
-    /// for the cache to change. Callers bound the wait with their own timeout.
+    /// up to a bounded timeout for the in-flight refresh to finish (success or error).
     pub async fn refresh_usage_for_key(&self, key: &str) {
+        const MAX_WAIT: Duration = Duration::from_secs(15);
         let account = self.accounts.lock().unwrap().entries.iter().find(|a| a.record.key == key).cloned();
         let Some(account) = account else { return };
         let before = account.quota.lock().unwrap().observed_at_ms;
@@ -336,11 +372,25 @@ impl ChatGptSession {
         if now.saturating_sub(last) >= 60 && account.usage_attempt.compare_exchange(
             last, now, Ordering::AcqRel, Ordering::Acquire,
         ).is_ok() {
+            let _guard = UsageRefreshGuard::enter(&account);
             let _ = Self::refresh_usage(&account).await;
             return;
         }
-        while account.quota.lock().unwrap().observed_at_ms == before {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let deadline = tokio::time::Instant::now() + MAX_WAIT;
+        loop {
+            let notified = account.usage_refresh_notify.notified();
+            if !account.usage_refresh_in_flight.load(Ordering::Acquire)
+                || account.quota.lock().unwrap().observed_at_ms != before
+            {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return;
+            }
         }
     }
 
@@ -1067,7 +1117,32 @@ impl ChatGptSession {
         Ok(provider)
     }
 }
-type PreparedAdapters = std::collections::VecDeque<(String, Account, Arc<ChatGptProvider>, Option<Value>)>;
+#[derive(Clone)]
+struct PreparedBinding {
+    key: String,
+    account: Account,
+    provider: Arc<ChatGptProvider>,
+    replay: Option<Value>,
+    in_flight: usize,
+}
+type PreparedAdapters = std::collections::VecDeque<PreparedBinding>;
+
+struct PreparedInFlightGuard {
+    bindings: Arc<Mutex<PreparedAdapters>>,
+    key: Option<String>,
+}
+
+impl Drop for PreparedInFlightGuard {
+    fn drop(&mut self) {
+        if let Some(key) = &self.key {
+            if let Ok(mut guard) = self.bindings.lock() {
+                if let Some(entry) = guard.iter_mut().rev().find(|b| &b.key == key) {
+                    entry.in_flight = entry.in_flight.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
 
 struct SessionProvider {
     session: Arc<ChatGptSession>,
@@ -1172,10 +1247,19 @@ impl RequestProvider for SessionProvider {
         self.session.apply_service_tier(&mut wire, &account)?;
         let key = format!("{}:{}", wire.request_key, wire.wire_hash);
         let mut prepared = self.prepared.lock().unwrap();
-        if prepared.len() >= 128 {
-            prepared.pop_front();
+        if prepared.len() >= 512 {
+            // Only evict idle entries so active/in-flight requests never lose their binding.
+            if let Some(idx) = prepared.iter().position(|b| b.in_flight == 0) {
+                prepared.remove(idx);
+            }
         }
-        prepared.push_back((key, account, provider, None));
+        prepared.push_back(PreparedBinding {
+            key,
+            account,
+            provider,
+            replay: None,
+            in_flight: 0,
+        });
         Ok(wire)
     }
     fn start(
@@ -1184,12 +1268,37 @@ impl RequestProvider for SessionProvider {
         c: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
         let key = format!("{}:{}", r.request_key, r.wire_hash);
-        let prepared = self.prepared.lock().unwrap().iter().rev().find(|(k,_,_,_)| k==&key).cloned();
+        let prepared = {
+            let mut guard = self.prepared.lock().unwrap();
+            if let Some(entry) = guard.iter_mut().rev().find(|b| b.key == key) {
+                entry.in_flight += 1;
+                Some((entry.key.clone(), entry.account.clone(), entry.provider.clone(), entry.replay.clone()))
+            } else {
+                None
+            }
+        };
         let session = self.session.clone();
         let resolver = self.resolver.clone();
         let bindings = self.prepared.clone();
         Box::pin(async move {
-            let (key, mut account, mut provider, replay) = prepared.ok_or_else(|| provider_error(AuthError::LoginRequired))?;
+            let has_cached_binding = prepared.is_some();
+            let _in_flight_guard = PreparedInFlightGuard {
+                bindings: bindings.clone(),
+                key: has_cached_binding.then(|| key.clone()),
+            };
+            let (key, mut account, mut provider, replay) = match prepared {
+                Some(found) => found,
+                None => {
+                    if r.payload.get("max_output_tokens").is_some() {
+                        return Err(ProviderError::Protocol {
+                            message: "ChatGPT keepalive request binding is no longer cached; re-prepare required".into(),
+                        });
+                    }
+                    let active = session.active().map_err(provider_error)?;
+                    let provider = Arc::new(session.adapter_for(&active, resolver.clone()).map_err(provider_error)?);
+                    (key, active, provider, None)
+                }
+            };
             // Keepalive lowers the output cap on the exact wire; never move that probe to another account.
             if r.payload.get("max_output_tokens").is_some() {
                 if let Some(mut payload) = replay {
@@ -1231,7 +1340,9 @@ impl RequestProvider for SessionProvider {
                 session.apply_service_tier(&mut r, &account)?;
             }
             let mut replay_wire = r.clone();
-            let mut quota_retried = false;
+            let max_rotations = session.accounts.lock().unwrap().entries.len().max(1);
+            let mut tried = std::collections::HashSet::from([account.record.key.clone()]);
+            let mut rotations = 0usize;
             let result = loop {
                 let error = match provider.start(r.clone(), c.clone()).await {
                     Ok(stream) => break Ok(stream),
@@ -1245,14 +1356,18 @@ impl RequestProvider for SessionProvider {
                     }
                     return Err(error);
                 }
+                if rotations >= max_rotations {
+                    return Err(error);
+                }
                 let next = if login {
                     session.replacement_for(&account).await?
                 } else {
-                    let next = session.on_exhausted(&account, &error, !quota_retried).await?;
-                    quota_retried = true;
-                    next
+                    session.on_exhausted(&account, &error, true).await?
                 };
-                let Some(next) = next else { return Err(error); };
+                let Some(next) = next.filter(|candidate| tried.insert(candidate.record.key.clone())) else {
+                    return Err(error);
+                };
+                rotations += 1;
                 provider = Arc::new(session.adapter_for(&next, resolver.clone()).map_err(provider_error)?);
                 account = next;
                 session.apply_service_tier(&mut r, &account)?;
@@ -1271,8 +1386,10 @@ impl RequestProvider for SessionProvider {
             }
             account.needs_login.store(false, Ordering::Release);
             let account_ref = metering_account_ref(&account.record.key);
-            if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|(k,_,_,_)| k == &key) {
-                *binding = (key, account, provider, Some(replay_wire.payload));
+            if let Some(binding) = bindings.lock().unwrap().iter_mut().rev().find(|b| b.key == key) {
+                binding.account = account;
+                binding.provider = provider;
+                binding.replay = Some(replay_wire.payload);
             }
             result.map(|inner| Box::pin(MeteredAccountStream { account_ref: Some(account_ref), inner }) as ModelStream)
         })

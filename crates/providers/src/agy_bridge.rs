@@ -841,6 +841,7 @@ pub struct AgyStreamParser {
     pub conversation_id: Option<String>,
     pub saw_init: bool,
     pub saw_result: bool,
+    pub emitted_finished: bool,
     emitted_conv_checkpoint: bool,
     emitted_text_any: bool,
     /// 本回合是否已有工具步骤进入 ACTIVE/DONE/ERROR（即已产生副作用）。
@@ -872,6 +873,7 @@ impl AgyStreamParser {
             conversation_id: None,
             saw_init: false,
             saw_result: false,
+            emitted_finished: false,
             emitted_conv_checkpoint: false,
             emitted_text_any: false,
             had_tool_step: false,
@@ -1051,6 +1053,9 @@ impl AgyStreamParser {
         out: &mut Vec<Result<BackendEvent, ProviderError>>,
     ) {
         self.saw_result = true;
+        self.emitted_finished = true;
+        self.rate_limited_message = None;
+        self.rate_limited_summary = None;
         if !self.emitted_text_any {
             if let Some(resp) = fallback_response {
                 self.emit_text_delta(resp, out);
@@ -1586,6 +1591,7 @@ struct AgySessionState {
     conversation_id: Option<String>,
     was_interrupted: bool,
     last_active_tool: Option<String>,
+    pending_steer_text: Option<String>,
     extra_allow_rules: Vec<String>,
 }
 
@@ -1878,6 +1884,7 @@ impl AgyBridge {
                         conversation_id: None,
                         was_interrupted: false,
                         last_active_tool: None,
+                        pending_steer_text: None,
                         extra_allow_rules: Vec::new(),
                     }))
                 })
@@ -2015,6 +2022,7 @@ impl AgyBridge {
                     conversation_id: None,
                     was_interrupted: false,
                     last_active_tool: None,
+                    pending_steer_text: None,
                     extra_allow_rules: Vec::new(),
                 }))
             })
@@ -2196,13 +2204,19 @@ impl AgyBridge {
                     .cloned()
             };
             if let Some(prev) = prev_turn {
+                let notified = prev.done.notified();
+                tokio::pin!(notified);
+                // Register waiter BEFORE checking `finished` to avoid tokio::sync::Notify lost wakeup.
+                notified.as_mut().enable();
                 if !prev.finished.load(std::sync::atomic::Ordering::Acquire) {
                     if !prev.cancel_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         let _ = prev.cancel_tx.send(());
                     }
-                    tokio::select! {
-                        _ = prev.done.notified() => {}
-                        _ = tokio::time::sleep(config.tool_grace_period + Duration::from_secs(2)) => {}
+                    if !prev.finished.load(std::sync::atomic::Ordering::Acquire) {
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = tokio::time::sleep(config.tool_grace_period + Duration::from_secs(2)) => {}
+                        }
                     }
                 }
             }
@@ -2229,12 +2243,23 @@ impl AgyBridge {
 
             let (conv_id, effective_prompt, allow_rules) = {
                 let mut g = session_state.lock().expect("session_state");
+                let steer = g.pending_steer_text.take().filter(|s| !s.trim().is_empty());
+                let combined_prompt = match steer {
+                    Some(steer_txt) if !user_prompt.contains(&steer_txt) => {
+                        if user_prompt.trim().is_empty() {
+                            steer_txt
+                        } else {
+                            format!("[Steer]: {steer_txt}\n\n{user_prompt}")
+                        }
+                    }
+                    _ => user_prompt.clone(),
+                };
                 let prompt = if g.was_interrupted {
                     g.was_interrupted = false;
                     let tool = g.last_active_tool.take();
-                    format_interrupted_resume_prefix(tool.as_deref(), &user_prompt)
+                    format_interrupted_resume_prefix(tool.as_deref(), &combined_prompt)
                 } else {
-                    user_prompt.clone()
+                    combined_prompt
                 };
                 let mut rules = config.extra_allow_rules.clone();
                 for r in &g.extra_allow_rules {
@@ -2479,7 +2504,13 @@ impl AgyBridge {
                                             kill_fn(pid);
                                             reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                         }
-                                        if let Some(rl) = parser.rate_limited_message.take() {
+                                        if parser.emitted_finished {
+                                            pending_rate_limit = None;
+                                            parser.rate_limited_message = None;
+                                            for item in events {
+                                                let _ = ev_tx.send(item);
+                                            }
+                                        } else if let Some(rl) = parser.rate_limited_message.take() {
                                             pending_rate_limit = Some(rl);
                                         } else {
                                             for item in events {
@@ -2507,6 +2538,11 @@ impl AgyBridge {
                                 if parser.active_tool.is_none() {
                                     we_killed = true;
                                     turn_tool_cancel.cancel();
+                                    if let Some(ref mcp) = mcp_env {
+                                        if let Some(ref tc) = mcp.tool_cancel {
+                                            tc.cancel();
+                                        }
+                                    }
                                     kill_fn(pid);
                                     reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                 } else {
@@ -2561,7 +2597,13 @@ impl AgyBridge {
                                 .expect("session_state")
                                 .conversation_id = Some(cid.clone());
                         }
-                        if let Some(rl) = parser.rate_limited_message.take() {
+                        if parser.emitted_finished {
+                            pending_rate_limit = None;
+                            parser.rate_limited_message = None;
+                            for item in events {
+                                let _ = ev_tx.send(item);
+                            }
+                        } else if let Some(rl) = parser.rate_limited_message.take() {
                             pending_rate_limit = Some(rl);
                         } else {
                             for item in events {
@@ -2580,11 +2622,14 @@ impl AgyBridge {
                     }
 
                     let tail_events = parser.finish_on_exit(exit_code, we_killed, &stderr);
-                    if let Some(rl) = parser.rate_limited_message.take() {
+                    if parser.emitted_finished {
+                        pending_rate_limit = None;
+                        parser.rate_limited_message = None;
+                    } else if let Some(rl) = parser.rate_limited_message.take() {
                         pending_rate_limit = Some(rl);
                     }
 
-                    if let Some(rl_msg) = pending_rate_limit {
+                    if let Some(rl_msg) = (!parser.emitted_finished).then_some(pending_rate_limit).flatten() {
                         let bucket_id = bucket_for_model(&model_id);
                         let snap = usage_probe.query().await.ok();
 
@@ -2746,7 +2791,7 @@ impl BackendControl for AgyBridge {
                     })
                 }
             }
-            BackendCommand::Steer { run_id, text: _ } => {
+            BackendCommand::Steer { run_id, text } => {
                 let matched_sid = {
                     let turns = self.active_turns.lock().expect("active_turns");
                     turns
@@ -2755,12 +2800,30 @@ impl BackendControl for AgyBridge {
                         .map(|(sid, c)| (sid.clone(), c.cancel_tx.clone()))
                 };
                 if let Some((sid, tx)) = matched_sid {
+                    let trimmed = text.trim();
+                    let has_steer_text = !trimmed.is_empty();
+                    if has_steer_text {
+                        if let Some(state) = self.sessions.lock().expect("sessions").get(&sid).cloned() {
+                            let mut g = state.lock().expect("session_state");
+                            match &mut g.pending_steer_text {
+                                Some(existing) => {
+                                    existing.push_str("\n\n");
+                                    existing.push_str(trimmed);
+                                }
+                                slot @ None => *slot = Some(trimmed.to_owned()),
+                            }
+                        }
+                    }
                     let _ = tx.send(());
                     Box::pin(async move {
                         Ok(BackendAck {
                             accepted: true,
                             ack_ref: Some(sid),
-                            detail: Some("steer interrupt signaled".to_owned()),
+                            detail: Some(if has_steer_text {
+                                "steer interrupt signaled; steer text queued for next turn".to_owned()
+                            } else {
+                                "steer interrupt signaled".to_owned()
+                            }),
                         })
                     })
                 } else {

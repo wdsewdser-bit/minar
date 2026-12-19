@@ -1451,3 +1451,254 @@ test("h.read_many sends one ordered workspace-read RPC with a shared result", as
     ["h.read_many", { reads:[{path:"a"},{path:"b",start:2,end:3}] }],
   ]);
 });
+
+test("queueMicrotask throw is isolated and warm worker survives for subsequent execs", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const r1 = await runner.exec(
+    "microtask-throw-1",
+    `
+      queueMicrotask(() => {
+        throw new Error("boom in microtask");
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      return "survived-after-await";
+    `,
+    2000,
+  );
+  assert.equal(r1.ok, true, JSON.stringify(r1));
+  assert.equal(r1.value, "survived-after-await");
+
+  const r2 = await runner.exec(
+    "microtask-throw-2",
+    `
+      queueMicrotask(() => {
+        throw new TypeError("boom on immediate return");
+      });
+      return "survived-immediate";
+    `,
+    2000,
+  );
+  assert.equal(r2.ok, true, JSON.stringify(r2));
+  assert.equal(r2.value, "survived-immediate");
+
+  const r3 = await runner.exec("microtask-after", "return 42;", 2000);
+  assert.equal(r3.ok, true, JSON.stringify(r3));
+  assert.equal(r3.value, 42);
+});
+
+test("post-await while(true){} infinite loop terminates on timeout and cancel without killing runner", async (t) => {
+  let readStarted;
+  const readStartedPromise = new Promise((r) => {
+    readStarted = r;
+  });
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.read") {
+      if (msg.args.path === "spin-cancel.txt") readStarted?.();
+      return { path: msg.args.path, content: "ok" };
+    }
+    return { ok: true };
+  });
+  t.after(() => runner.close());
+  const ready = await runner.ready();
+
+  // 1. Post-Promise.resolve() infinite loop hits timeout cleanly and preserves pre-loop logs
+  const r1 = await runner.exec(
+    "post-await-spin-1",
+    `
+      console.log("before-spin");
+      await Promise.resolve();
+      while (true) {}
+    `,
+    80,
+  );
+  assert.equal(r1.ok, false);
+  assert.equal(r1.error.code, "TIMEOUT");
+  assert.deepEqual(r1.logs, ["before-spin"]);
+
+  // Runner process is still alive (ping works) and replacement worker runs next call cleanly
+  const pong = await runner.ping("after-spin-1");
+  assert.equal(pong.type, "pong");
+  assert.equal(runner.child.pid, ready.pid);
+
+  // 2. Post-RPC await infinite loop hits timeout cleanly
+  const r2 = await runner.exec(
+    "post-await-spin-2",
+    `
+      await h.read("spin.txt");
+      while (true) {}
+    `,
+    80,
+  );
+  assert.equal(r2.ok, false);
+  assert.equal(r2.error.code, "TIMEOUT");
+
+  // 3. Cancel terminates a post-await infinite loop promptly even with long timeout
+  const cancelExec = runner.exec(
+    "post-await-spin-cancel",
+    `
+      await h.read("spin-cancel.txt");
+      while (true) {}
+    `,
+    5000,
+  );
+  await readStartedPromise;
+  await new Promise((r) => setTimeout(r, 15));
+  const tCancel = Date.now();
+  runner.cancel("post-await-spin-cancel", "host aborted spin");
+  const r3 = await cancelExec;
+  assert.equal(r3.ok, false);
+  assert.equal(r3.error.code, "CANCELLED");
+  assert.ok(Date.now() - tCancel < 2000, "cancel should terminate spinning worker promptly");
+
+  // 4. Subsequent normal exec succeeds
+  const rAfter = await runner.exec("after-spins", "return 'healthy';", 2000);
+  assert.equal(rAfter.ok, true, JSON.stringify(rAfter));
+  assert.equal(rAfter.value, "healthy");
+});
+
+test("MAX_LOG_CHARS enforces budget before appending a single huge string", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const maxChars = 256 * 1024;
+  const rSingle = await runner.exec(
+    "huge-log-single",
+    `
+      console.log("a".repeat(2 * 1024 * 1024));
+      return "ok";
+    `,
+    2000,
+  );
+  assert.equal(rSingle.ok, true, JSON.stringify(rSingle));
+  assert.equal(rSingle.logs.length, 1);
+  assert.equal(rSingle.logs[0].length, maxChars);
+  assert.equal(rSingle.logs_truncated, true);
+  assert.equal(rSingle.dropped_log_calls, 0);
+  assert.equal(rSingle.dropped_error_calls, 0);
+
+  const rPartial = await runner.exec(
+    "huge-log-partial",
+    `
+      console.log("hello");
+      console.warn("b".repeat(1024 * 1024));
+      console.error("after-budget");
+      return "ok";
+    `,
+    2000,
+  );
+  assert.equal(rPartial.ok, true, JSON.stringify(rPartial));
+  assert.equal(rPartial.logs.length, 2);
+  assert.equal(rPartial.logs[0], "hello");
+  assert.ok(rPartial.logs[1].startsWith("[warn] "));
+  assert.equal(rPartial.logs[0].length + rPartial.logs[1].length, maxChars);
+  assert.equal(rPartial.logs_truncated, true);
+  assert.equal(rPartial.dropped_log_calls, 1);
+  assert.equal(rPartial.dropped_error_calls, 1);
+});
+
+test("draining blocks logging and return/state mutation while waiting on unawaited RPCs", async (t) => {
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.read") {
+      await new Promise((r) => setTimeout(r, 15));
+      return { path: msg.args.path, content: "fast" };
+    }
+    if (msg.tool === "h.write") {
+      await new Promise((r) => setTimeout(r, 60));
+      return { path: msg.args.path, ok: true };
+    }
+    return { ok: true };
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const res = await runner.exec(
+    "draining-blocks-logs",
+    `
+      const out = { status: "clean" };
+      console.log("before-return");
+      const fast = h.read("fast.txt");
+      h.write("slow.txt", "payload");
+      fast.then(() => {
+        console.log("log-from-drained-rpc");
+        out.status = "mutated-by-rpc";
+      });
+      Promise.resolve().then(() => Promise.resolve().then(() => {
+        console.log("log-from-draining-microtask");
+        out.status = "mutated-by-microtask";
+      }));
+      return out;
+    `,
+    2000,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.value, { status: "clean" });
+  assert.deepEqual(res.logs, ["before-return"]);
+  assert.equal(res.drained_rpcs?.length, 2);
+});
+
+test("h.history and h.ledger forward through host JSON-RPC bridge", async (t) => {
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.history") {
+      return { ok: true, forwarded: "history", args: msg.args };
+    }
+    if (msg.tool === "h.ledger") {
+      if (msg.args.action === "delete") {
+        throw Object.assign(new Error("readonly session blocks ledger mutations"), {
+          code: "PERMISSION_DENIED",
+          detail: { action: "delete" },
+        });
+      }
+      return { ok: true, forwarded: "ledger", args: msg.args };
+    }
+    throw new Error("unexpected tool: " + msg.tool);
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const res = await runner.exec(
+    "history-ledger-rpc",
+    `
+      const h1 = await h.history({ action: "search", query: "auth", limit: 5 });
+      const h2 = await h.history("shorthand query");
+      const h3 = await h.history({ action: "read", seq: 42 });
+      const h4 = await h.history();
+      const l1 = await h.ledger({ action: "get", kind: "fact" });
+      const l2 = await h.ledger({ action: "upsert", kind: "plan", content: "step 1", is_pinned: true });
+      const l3 = await h.ledger();
+      let denied = null;
+      try {
+        await h.ledger({ action: "delete", note_id: "n1" });
+      } catch (e) {
+        denied = { isError: e instanceof Error, code: e.code, action: e.detail?.action };
+      }
+      return { h1, h2, h3, h4, l1, l2, l3, denied };
+    `,
+    2000,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.value.h1, { ok: true, forwarded: "history", args: { action: "search", query: "auth", limit: 5 } });
+  assert.deepEqual(res.value.h2, { ok: true, forwarded: "history", args: { action: "search", query: "shorthand query" } });
+  assert.deepEqual(res.value.h3, { ok: true, forwarded: "history", args: { action: "read", seq: 42 } });
+  assert.deepEqual(res.value.h4, { ok: true, forwarded: "history", args: {} });
+  assert.deepEqual(res.value.l1, { ok: true, forwarded: "ledger", args: { action: "get", kind: "fact" } });
+  assert.deepEqual(res.value.l2, { ok: true, forwarded: "ledger", args: { action: "upsert", kind: "plan", content: "step 1", is_pinned: true } });
+  assert.deepEqual(res.value.l3, { ok: true, forwarded: "ledger", args: {} });
+  assert.deepEqual(res.value.denied, { isError: true, code: "PERMISSION_DENIED", action: "delete" });
+  assert.deepEqual(
+    runner.rpcCalls.map(({ tool, args }) => [tool, args]),
+    [
+      ["h.history", { action: "search", query: "auth", limit: 5 }],
+      ["h.history", { action: "search", query: "shorthand query" }],
+      ["h.history", { action: "read", seq: 42 }],
+      ["h.history", {}],
+      ["h.ledger", { action: "get", kind: "fact" }],
+      ["h.ledger", { action: "upsert", kind: "plan", content: "step 1", is_pinned: true }],
+      ["h.ledger", {}],
+      ["h.ledger", { action: "delete", note_id: "n1" }],
+    ],
+  );
+});

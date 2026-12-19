@@ -454,13 +454,20 @@ fn configured_claude_alias_requires_no_code_change() {
     assert_eq!(table.normalize_claude_model("new"), "claude-new");
 }
 
+static DEFAULT_CAPABILITY_TABLE: std::sync::OnceLock<CapabilityTable> = std::sync::OnceLock::new();
+
 impl Default for CapabilityTable {
     fn default() -> Self {
-        Self::new(ChannelTtlConfig::default())
+        Self::shared().clone()
     }
 }
 
 impl CapabilityTable {
+    /// 返回进程级共享的默认能力表（通过 `OnceLock` 缓存，避免高频热路径重复构造）。
+    /// Return a process-wide cached default capability table via `OnceLock`.
+    pub fn shared() -> &'static Self {
+        DEFAULT_CAPABILITY_TABLE.get_or_init(|| Self::new(ChannelTtlConfig::default()))
+    }
     /// 按每通道缓存 TTL 配置构建内置默认能力表（单一来源）。
     /// Construct the default unified capability table with per-channel cache TTL settings.
     pub fn new(ttl: ChannelTtlConfig) -> Self {
