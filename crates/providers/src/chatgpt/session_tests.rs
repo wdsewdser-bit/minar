@@ -102,7 +102,7 @@ mod rotation {
         assert_eq!(http.tiers.lock().unwrap().last(), Some(&None));
         s.set_fast_mode(FastMode::All).await.unwrap();
         let reopened = ChatGptSession { storage: vault, ..Default::default() };
-        reopened.load().unwrap();
+        reopened.load().await.unwrap();
         let mut wire = WireRequest { request_key: "r".into(), provider_id: "chatgpt".into(), model_id: "synthetic".into(), wire_hash: String::new(), payload: json!({}) };
         let personal = reopened.accounts.lock().unwrap().entries[0].clone();
         reopened.apply_service_tier(&mut wire, &personal).unwrap();

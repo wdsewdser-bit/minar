@@ -746,7 +746,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            18,
+            22,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
@@ -779,6 +779,12 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                 } else if key == "anti_slump_mode" {
                     patch["enable_anti_slump"] = json!(true);
                     patch[key] = json!(if enabled { "subagent" } else { "borrow" });
+                } else if key == "image_ttl_turns" {
+                    patch[key] = json!(if enabled { 6 } else { 1 });
+                } else if key == "handoff_soft_remind_percent" {
+                    patch[key] = if enabled { json!(70) } else { Value::Null };
+                } else if key == "handoff_force_percent" {
+                    patch[key] = if enabled { json!(85) } else { Value::Null };
                 } else {
                     patch[key] = json!(enabled);
                 }
@@ -1072,10 +1078,14 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             enabled
                         );
                     }
-                    "agy_resident" | "enable_turn_quota" | "enable_subagents" | "enable_claude_in_turn_handoff" => {
-                        // Behavior lives behind a provider backend and is covered by the server's AGY,
-                        // turn-quota and in-turn handoff tests. Here, verify that both values survive
-                        // the session settings round-trip.
+                    "agy_resident"
+                    | "enable_turn_quota"
+                    | "enable_subagents"
+                    | "enable_claude_in_turn_handoff"
+                    | "enable_tier2_preflight" => {
+                        // Behavior lives behind a provider/preflight/runtime component and is covered
+                        // by dedicated crate tests. Here, verify that both values survive the session
+                        // settings round-trip.
                         let (r, _) = rpc_call(
                             &mut ws,
                             "backend-feature-settings",
@@ -1085,6 +1095,41 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         .await;
                         assert!(r["error"].is_null(), "{r}");
                         assert_eq!(r["result"]["features"][key], enabled, "{r}");
+                    }
+                    "image_ttl_turns" => {
+                        let (r, _) = rpc_call(
+                            &mut ws,
+                            "image-ttl-settings",
+                            "features.get",
+                            json!({"scope":"session","id":sid}),
+                        )
+                        .await;
+                        assert!(r["error"].is_null(), "{r}");
+                        assert_eq!(r["result"]["features"][key], if enabled { 6 } else { 1 }, "{r}");
+                    }
+                    "handoff_soft_remind_percent" | "handoff_force_percent" => {
+                        if !enabled {
+                            // First set a non-null override, then reset via explicit null.
+                            let preset_val = if key == "handoff_soft_remind_percent" { 70 } else { 85 };
+                            patch_features(&mut ws, &sid, "threshold-seed", json!({ key: preset_val })).await;
+                            patch_features(&mut ws, &sid, "threshold-reset", json!({ key: Value::Null })).await;
+                        }
+                        let (r, _) = rpc_call(
+                            &mut ws,
+                            "handoff-threshold-settings",
+                            "features.get",
+                            json!({"scope":"session","id":sid}),
+                        )
+                        .await;
+                        assert!(r["error"].is_null(), "{r}");
+                        let expected = if !enabled {
+                            Value::Null
+                        } else if key == "handoff_soft_remind_percent" {
+                            json!(70)
+                        } else {
+                            json!(85)
+                        };
+                        assert_eq!(r["result"]["features"][key], expected, "{r}");
                     }
                     "soft_gate" => {
                         let large_content: String =
