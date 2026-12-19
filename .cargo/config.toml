@@ -1,3 +1,5 @@
 [build]
-jobs = 6
-incremental = false
+jobs = 12
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=lld-link"]

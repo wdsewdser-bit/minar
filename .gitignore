@@ -18,3 +18,6 @@ bridge/*/fixtures/raw/
 /sidecars/agy-gateway/**/*.p12
 /sidecars/agy-gateway/**/upstream.exe
 nul
+HANDOFF.md
+.tmp/
+worktree/

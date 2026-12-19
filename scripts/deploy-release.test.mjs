@@ -62,10 +62,29 @@ function runBuild(t, root, id, hash, { actual = hash, pauseCopy = false } = {}) 
     function CheckBridge($Directory) {}
     function NewReleaseDescriptor($Hash,$Directory) { [pscustomobject]@{commit=$Hash; release=$Directory} }
     function ReadReleaseBuildCommit($Exe) { [IO.File]::ReadAllText($Exe) }
+    function git {
+      if ($args.Count -ge 4 -and $args[0] -eq '-C' -and $args[2] -eq 'rev-parse' -and $args[3] -eq 'HEAD') {
+        $marker = Join-Path $args[1] '.git'
+        if (Test-Path -LiteralPath $marker -PathType Leaf) {
+          $global:LASTEXITCODE = 0
+          return [IO.File]::ReadAllText($marker).Trim()
+        }
+      }
+      $global:LASTEXITCODE = 1
+      return $null
+    }
     function Native($Program,$Arguments) {
       if ($Program -eq 'git') {
+        if ($Arguments.Count -ge 4 -and $Arguments[2] -eq 'worktree' -and $Arguments[3] -eq 'prune') { return }
+        if ($Arguments.Count -ge 4 -and $Arguments[2] -eq 'clean') { return }
+        if ($Arguments.Count -ge 6 -and $Arguments[2] -eq 'checkout') {
+          [IO.File]::WriteAllText((Join-Path $Arguments[1] '.git'), $Arguments[$Arguments.Count - 1])
+          return
+        }
         $dir=$Arguments[$Arguments.Count - 2]
+        $rev=$Arguments[$Arguments.Count - 1]
         $null=[IO.Directory]::CreateDirectory((Join-Path $dir 'crates/cli/src'))
+        [IO.File]::WriteAllText((Join-Path $dir '.git'),$rev)
         [IO.File]::WriteAllText((Join-Path $dir 'crates/cli/src/build_identity.rs'),'fixture')
         $null=[IO.Directory]::CreateDirectory((Join-Path $dir 'web/dist'))
         [IO.File]::WriteAllText((Join-Path $dir 'web/dist/index.html'),'fixture')

@@ -99,7 +99,7 @@ impl Launch {
         let mut iter = args.iter();
         let mut out = Vec::new();
         let mut deploy_state = None;
-        let (mut port, mut host) = (None, None);
+        let mut port = None;
         while let Some(flag) = iter.next() {
             match flag.as_str() {
                 "--save-lan" | "--web-dist" | "--keeper-ipc" => {
@@ -125,10 +125,8 @@ impl Launch {
                     } else {
                         v.clone()
                     };
-                    match flag.as_str() {
-                        "--port" => port = value.parse::<u16>().ok(),
-                        "--host" => host = Some(value.clone()),
-                        _ => (),
+                    if flag == "--port" {
+                        port = value.parse::<u16>().ok().filter(|&p| p != 0);
                     }
                     out.extend([flag.clone(), value]);
                 }
@@ -143,14 +141,9 @@ impl Launch {
         } else {
             endpoint.to_owned()
         };
-        let health_url = port.map(|port| {
-            let host = match host.as_deref() {
-                None | Some("0.0.0.0") | Some("::") | Some("[::]") | Some("") => "127.0.0.1".to_owned(),
-                Some(h) if h.contains(':') && !h.starts_with('[') => format!("[{h}]"),
-                Some(h) => h.to_owned(),
-            };
-            format!("http://{host}:{port}/healthz")
-        });
+        // `serve` always binds 127.0.0.1:{port}; `--host` only configures the HTTP Host allowlist
+        // (and may contain a port such as `127.0.0.1:8787` or a hostname such as `minar.local`).
+        let health_url = port.map(|port| format!("http://127.0.0.1:{port}/healthz"));
         Ok(Self {
             endpoint,
             args: out,
@@ -1094,3 +1087,68 @@ pub(crate) async fn serve_brain(
 #[cfg(test)]
 #[path = "hot_fault_tests.rs"]
 mod hot_fault_tests;
+
+#[cfg(test)]
+mod launch_tests {
+    use super::Launch;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn health_url_uses_loopback_when_host_contains_port() {
+        let launch = Launch::new("fixture", &args(&["--port", "8787", "--host", "127.0.0.1:8787"]))
+            .unwrap();
+        assert_eq!(
+            launch.health_url.as_deref(),
+            Some("http://127.0.0.1:8787/healthz")
+        );
+        assert_eq!(
+            launch.args,
+            args(&["--port", "8787", "--host", "127.0.0.1:8787"])
+        );
+    }
+
+    #[test]
+    fn health_url_uses_loopback_when_host_is_domain_name() {
+        let launch =
+            Launch::new("fixture", &args(&["--port", "8787", "--host", "minar.local"])).unwrap();
+        assert_eq!(
+            launch.health_url.as_deref(),
+            Some("http://127.0.0.1:8787/healthz")
+        );
+        assert_eq!(
+            launch.args,
+            args(&["--port", "8787", "--host", "minar.local"])
+        );
+    }
+
+    #[test]
+    fn health_url_ignores_multiple_hosts_and_requires_nonzero_port() {
+        let multi = Launch::new(
+            "fixture",
+            &args(&[
+                "--port",
+                "9000",
+                "--host",
+                "127.0.0.1:9000",
+                "--host",
+                "minar.local",
+                "--host",
+                "[::1]:9000",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            multi.health_url.as_deref(),
+            Some("http://127.0.0.1:9000/healthz")
+        );
+
+        let no_port = Launch::new("fixture", &args(&["--host", "minar.local"])).unwrap();
+        assert_eq!(no_port.health_url, None);
+
+        let zero_port = Launch::new("fixture", &args(&["--port", "0"])).unwrap();
+        assert_eq!(zero_port.health_url, None);
+    }
+}

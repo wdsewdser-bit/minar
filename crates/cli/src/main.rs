@@ -26,6 +26,7 @@ type BrainStart = (String, String, PathBuf, hot_managed::Commands);
 
 #[tokio::main]
 async fn main() -> CliResult {
+    harness_server::set_backend_build_commit(build_identity::compiled_commit());
     let mut args = std::env::args().skip(1);
     let command = args.next();
     match command.as_deref() {

@@ -570,9 +570,16 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
 }
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
-/// The identity embedded in this binary by the server build script.
+static BACKEND_BUILD_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Register the build commit injected by the host binary (`harness-cli`).
+pub fn set_backend_build_commit(commit: &'static str) {
+    let _ = BACKEND_BUILD_COMMIT.set(commit);
+}
+
+/// The build commit identity reported by this server instance (defaults to `"unknown"` in tests).
 pub fn backend_build_commit() -> &'static str {
-    env!("HARNESS_BUILD_COMMIT")
+    BACKEND_BUILD_COMMIT.get().copied().unwrap_or("unknown")
 }
 
 async fn healthz(State(server): State<Server>) -> Json<Value> {

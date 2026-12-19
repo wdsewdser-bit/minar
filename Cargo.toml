@@ -31,3 +31,14 @@ debug = 0
 strip = "debuginfo"
 incremental = false
 codegen-units = 16
+
+[profile.hot]
+inherits = "dev"
+opt-level = 1
+debug = 0
+strip = "debuginfo"
+incremental = true
+codegen-units = 256
+
+[profile.hot.package."*"]
+opt-level = 3

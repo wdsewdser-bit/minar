@@ -81,6 +81,18 @@ jobs:
           TMP: ${{ runner.temp }}
         run: cargo test --locked --workspace -- --test-threads=2
 
+  rust-linux:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-check
+      - name: Linux headless workspace check
+        run: cargo check --locked --workspace
+
   bridge:
     runs-on: ubuntu-latest
     defaults:

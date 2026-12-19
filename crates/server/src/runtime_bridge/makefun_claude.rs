@@ -317,7 +317,7 @@ pub(super) fn parse_lines(lines: impl Iterator<Item = Value>, minar_session: &st
             "session_id": uuid,
             "agent": {
                 "name": "minar",
-                "version": env!("HARNESS_BUILD_COMMIT"),
+                "version": crate::backend_build_commit(),
                 "model_name": models.last().cloned().unwrap_or_default(),
                 "extra": {"cwd": cwd, "model_provider": "claude", "channel": "claude-bridge", "models": models.join(",")},
             },
